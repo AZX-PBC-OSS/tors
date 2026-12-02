@@ -13,6 +13,7 @@ Install: ``pip install tors[documents]``, or the payload directly,
 from __future__ import annotations
 
 __all__ = [
+    "HTML_BOILERPLATE_TAGS",
     "Backend",
     "Cell",
     "DocumentStructure",
@@ -24,6 +25,7 @@ __all__ = [
     "DocxTable",
     "Format",
     "HtmlAnnotation",
+    "HtmlExtractResult",
     "HtmlGrid",
     "HtmlGridCell",
     "HtmlNode",
@@ -55,6 +57,8 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "document_structure",
+    "html_extract",
+    "html_title",
     "page_geometry",
     "page_images",
     "page_layout",
@@ -73,6 +77,7 @@ __all__ = [
 
 try:
     from tors_documents import (  # noqa: F401
+        HTML_BOILERPLATE_TAGS,
         Backend,
         Cell,
         DocumentStructure,
@@ -84,6 +89,7 @@ try:
         DocxTable,
         Format,
         HtmlAnnotation,
+        HtmlExtractResult,
         HtmlGrid,
         HtmlGridCell,
         HtmlNode,
@@ -115,6 +121,8 @@ try:
         XlsxStructure,
         __version__,
         document_structure,
+        html_extract,
+        html_title,
         page_geometry,
         page_images,
         page_layout,

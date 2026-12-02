@@ -11,8 +11,11 @@ in Rust (a 40GB `String` allocation, a 2^n node walk over Rust values);
 while the process balloons. The codebase's Rust-side memory oracle is
 the disposable-child discipline (tests/test_rt_sameclass.py, the #86
 lane): run the amplification in a subprocess, read VmHWM (peak RSS) from
-the child's own /proc/self/status, assert the peak in the parent. The
-children are disposable by design: the shapes under test must never
+the child's own /proc/self/status, assert the peak in the parent. Where
+procfs does not exist the child reports the ru_maxrss fallback WITH its
+source and the parent skips the bound (tests/peak_rss.py): a bound read
+from that fork-inherited, byte-scaled watermark would judge a measurement
+the host cannot make. The children are disposable by design: the shapes under test must never
 balloon the pytest process. Where the shape can hang or signal-die, the
 child additionally runs under an RLIMIT_AS belt, the same belt
 test_rt_sameclass.py's probes use.
@@ -42,6 +45,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import peak_rss
 import pytest
 
 _MIB = 1024 * 1024
@@ -56,7 +60,13 @@ _CHILD_TEMPLATE = """\
 import resource, sys
 belt = int(sys.argv[1])
 if belt:
-    resource.setrlimit(resource.RLIMIT_AS, (belt, belt))
+    # The belt is Linux-shaped: off Linux lowering RLIMIT_AS below the
+    # current limit raises at setrlimit itself, and it does not constrain
+    # malloc the same way (issue #86). Crash protection, not an assertion.
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (belt, belt))
+    except (ValueError, OSError):
+        pass
 import tors
 {setup}output = None
 try:
@@ -66,12 +76,9 @@ try:
 except BaseException as exc:
     kind = type(exc).__name__
     message = str(exc)[:200]
-hwm = 0
-with open("/proc/self/status") as status:
-    for line in status:
-        if line.startswith("VmHWM:"):
-            hwm = int(line.split()[1])  # kB
-print(f"RESULT|{kind}|{message}|{hwm}")
+{peak_reader}
+hwm, hwm_source = _peak_kib()
+print(f"RESULT|{kind}|{message}|{hwm}|{hwm_source}")
 """
 
 
@@ -79,7 +86,11 @@ def _run_child(call: str, setup: str = "", *, belt: int = 0, timeout: float = 60
     """Run one amplification child; return (kind, message, peak_kib, done).
     A child that dies (belt abort, signal) reports kind="DEAD" with the
     return code; a child that hangs reports kind="TIMEOUT"."""
-    code = _CHILD_TEMPLATE.replace("{setup}", setup).replace("{call}", call)
+    code = (
+        _CHILD_TEMPLATE.replace("{peak_reader}", peak_rss.CHILD_PEAK_KIB)
+        .replace("{setup}", setup)
+        .replace("{call}", call)
+    )
     try:
         done = subprocess.run(
             [sys.executable, "-c", code, str(belt)],
@@ -88,12 +99,12 @@ def _run_child(call: str, setup: str = "", *, belt: int = 0, timeout: float = 60
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return "TIMEOUT", "", 0, None
+        return "TIMEOUT", "", 0, "", None
     found = [ln for ln in done.stdout.splitlines() if ln.startswith("RESULT|")]
     if not found:
-        return "DEAD", done.stderr[-300:], 0, done
-    parts = found[-1].split("|", 3)
-    return parts[1], parts[2], int(parts[3]), done
+        return "DEAD", done.stderr[-300:], 0, "", done
+    parts = found[-1].split("|", 4)
+    return parts[1], parts[2], int(parts[3]), parts[4], done
 
 
 def _assert_alive(kind: str, message: str, done) -> None:
@@ -124,7 +135,7 @@ class TestReplaceManyOutputPeakBounded:
         value = "y" * 100_000
         input_bytes = len(text) + len(value) + 8
         ceiling_kib = (100 * input_bytes) // 1024 + 64 * 1024  # + 64 MiB baseline slack
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             f"output = tors.replace_many({text!r}, {{'a': {value!r}}})",
             timeout=60.0,
         )
@@ -139,6 +150,7 @@ class TestReplaceManyOutputPeakBounded:
         assert kind == "ValueError", (
             f"expected the documented ceiling refusal, got {kind}: {message}"
         )
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB: the refusal arrived after the allocation"
@@ -157,7 +169,7 @@ class TestReplaceManyOutputPeakBounded:
         twin while #114 is live."""
         text = "a" * 10_000
         value = "y" * 100_000
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             f"output = tors.CompiledPatterns(['a']).replace_many({text!r}, {{'a': {value!r}}})",
             timeout=60.0,
         )
@@ -189,7 +201,7 @@ class TestRepairJsonSharedRefSchemaPeakBounded:
             "for _ in range(26):\n"
             "    x = [x, x]\n"
         )
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             'output = tors.repair_json_loads("{}", schema={"enum": x})',
             setup=setup,
             belt=2 * 1024 * _MIB,
@@ -205,6 +217,7 @@ class TestRepairJsonSharedRefSchemaPeakBounded:
         assert kind == "ValueError", (
             f"expected the documented walk-ceiling refusal, got {kind}: {message}"
         )
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < 512 * 1024, (
             f"peak {peak_kib / 1024:.0f} MiB: the refusal arrived after expanding the graph"
         )
@@ -215,7 +228,7 @@ class TestRepairJsonSharedRefSchemaPeakBounded:
         holds on every branch and anchors the catchable-error half of
         the contract the shared-ref guard awaits."""
         setup = "x = []\nx.append(x)\n"
-        kind, message, _peak_kib, done = _run_child(
+        kind, message, _peak_kib, _source, done = _run_child(
             'output = tors.repair_json_loads("{}", schema={"enum": x})',
             setup=setup,
             timeout=20.0,
@@ -246,11 +259,12 @@ class TestScrubPiiPemFloodPeakBounded:
             "text = ''.join(f'-----BEGIN K{{i}} PRIVATE KEY-----\\n' for i in range(n)) \\\n"
             "       + ''.join(f'-----END L{{i}} PRIVATE KEY-----\\n' for i in range(n))\n"
         )
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             "output = tors.scrub_pii(text)", setup=setup, timeout=60.0
         )
         _assert_alive(kind, message, done)
         assert kind == "OK", f"the flood must scrub cleanly, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
@@ -306,7 +320,7 @@ class TestGroundingBatchMemoryGuards:
         # the input-tied ceiling; the dicts' marshalling peak is Python-
         # side, so the child measures the whole pipeline's peak.
         input_bytes = len("Ab cd. ") * 50_000
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             "output = tors.ground_sentences(text, 'ab cd')",
             setup="text = 'Ab cd. ' * 50_000\n",
             timeout=60.0,
@@ -314,6 +328,7 @@ class TestGroundingBatchMemoryGuards:
         _assert_alive(kind, message, done)
         assert kind == "OK", f"the soup must batch cleanly, got {kind}: {message}"
         ceiling_kib = (100 * input_bytes) // 1024 + 64 * 1024
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
@@ -327,7 +342,7 @@ class TestGroundingBatchMemoryGuards:
         # materialized n*m f64 matrix at this size would be ~2.1 GiB,
         # ~10,000x the input, and trip the input-tied ceiling by far.
         input_bytes = len("word ") * 16_384 * 2
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             "output = tors.grounding_coverage(source, text)",
             setup=(
                 "source = 'word ' * 16_384\n"
@@ -338,6 +353,7 @@ class TestGroundingBatchMemoryGuards:
         _assert_alive(kind, message, done)
         assert kind == "OK", f"the capped DP must complete cleanly, got {kind}: {message}"
         ceiling_kib = (100 * input_bytes) // 1024 + 64 * 1024
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
@@ -370,11 +386,12 @@ class TestScrubSecretsPeakIsTiedToInput:
         input_bytes = units * len(unit)
         ceiling_kib = (30 * input_bytes) // 1024
         setup = f"units = {units}\ntext = {unit!r} * units\n"
-        kind, message, peak_kib, done = _run_child(
+        kind, message, peak_kib, source, done = _run_child(
             "output = tors.scrub_secrets(text)", setup=setup, timeout=60.0
         )
         _assert_alive(kind, message, done)
         assert kind == "OK", f"the dense lane must scrub cleanly, got {kind}: {message}"
+        peak_rss.skip_unmeasurable_peak(source)
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "

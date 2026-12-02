@@ -74,6 +74,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import peak_rss
 import pytest
 
 _TARGET_BYTES = 48 * 1024 * 1024
@@ -159,6 +160,20 @@ def _parse(report: str) -> tuple[str, str, float, float | None]:
     )
 
 
+def _skip_unmeasurable_rss() -> None:
+    """Skip the peak-RSS bound where the child's ru_maxrss is not its own
+    kB peak: off procfs the reading is a fork-inherited watermark in bytes
+    (Darwin), uninterpretable against any ceiling. The behavioural asserts
+    in the same probe have already run (tests/peak_rss.py's policy)."""
+    if not peak_rss.PROCFS_HWM:
+        pytest.skip(
+            "peak RSS is only measurable where /proc/self/status exists: this "
+            "host's child fell back to ru_maxrss (a fork-inherited watermark "
+            "that reports the parent's peak, in bytes on Darwin): the Linux "
+            "leg gates the bound"
+        )
+
+
 def _write_head_rows(path: Path, head: bytes) -> int:
     """An attack file: `head` bytes of attacker-chosen prefix, then the csv
     witness rows, chunked writes so the fixture build never holds the whole
@@ -222,6 +237,7 @@ def test_a1_63k_leader_csv_is_metered_during_the_read(tmp_path: Path) -> None:
         f"(the 32 MiB lane) — the sniffer was evaded:\n{msg}"
     )
     assert "32.0 MiB" in msg, msg
+    _skip_unmeasurable_rss()
     assert rss_mib < 100.0, f"peak RSS {rss_mib:.1f} MiB — the file was buffered:\n{msg}"
 
 
@@ -255,6 +271,7 @@ def test_a1b_leader_past_the_sniff_prefix_evades_read_metering(tmp_path: Path) -
         f"(peak RSS {rss_mib:.1f} MiB) before the core's post-read check "
         f"refused. Refusal actually seen:\n{msg}"
     )
+    _skip_unmeasurable_rss()
     assert rss_mib < 150.0, (
         f"peak RSS {rss_mib:.1f} MiB for a 48 MiB file — evidence reported, "
         f"the message above is the discriminator"
@@ -280,6 +297,7 @@ def test_a1c_a_csv_name_meters_a_blinded_prefix(tmp_path: Path) -> None:
     assert "default read ceiling" in msg, (
         f"the .csv name failed to meter a content-blinded prefix:\n{msg}"
     )
+    _skip_unmeasurable_rss()
     assert rss_mib < 100.0, f"peak RSS {rss_mib:.1f} MiB — the file was buffered:\n{msg}"
 
 
@@ -306,6 +324,7 @@ def test_a2_pdf_content_marker_wins_over_the_csv_name(tmp_path: Path) -> None:
     assert "default read ceiling" not in msg, (
         f"the pdf lane was metered by the read-phase guess (content lost):\n{msg}"
     )
+    _skip_unmeasurable_rss()
     assert rss_mib < 300.0, f"pdf_oxide buffered {rss_mib:.1f} MiB for a 48 MiB input"
     print(f"[a2] pdf lane refusal: {msg}")  # full message for the report log
 
@@ -329,6 +348,7 @@ def test_a3_truncated_zip_refuses_during_the_read_at_the_metered_ceiling(tmp_pat
     )
     assert kind == "ValueError", f"not a clean refusal: {kind}: {msg}"
     assert "default read ceiling" in msg, f"not the read-phase refusal:\n{msg}"
+    _skip_unmeasurable_rss()
     assert rss_mib < 100.0, (
         f"peak RSS {rss_mib:.1f} MiB for a read capped at the 32 MiB metered "
         f"ceiling — the backstop buffered the file:\n{msg}"
@@ -355,7 +375,14 @@ def test_a4_four_threads_of_the_evading_read_stay_bounded(tmp_path: Path) -> Non
     child = textwrap.dedent(
         r"""
         import resource, sys, threading
-        resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2, 1536 * 1024**2))
+        # The RLIMIT_AS belt is Linux-shaped: off Linux (Darwin) lowering
+        # RLIMIT_AS below the current limit raises at setrlimit itself, and
+        # it does not constrain malloc the same way (issue #86). The belt is
+        # crash protection, not an assertion — set it only where it works.
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2, 1536 * 1024**2))
+        except (ValueError, OSError):
+            pass
         from tors_documents import to_text
         results = []
         def attack(p):
@@ -382,6 +409,7 @@ def test_a4_four_threads_of_the_evading_read_stay_bounded(tmp_path: Path) -> Non
     assert len(outcomes) == 4, f"thread outcomes lost:\n{report}"
     for kind, _ in outcomes:
         assert kind == "ValueError", f"a thread escaped the refusal:\n{report}"
+    _skip_unmeasurable_rss()
     assert rss_mib < 1024.0, (
         f"4 concurrent evading reads peaked at {rss_mib:.1f} MiB — more than "
         f"4 input buffers plus sane overhead:\n{report}"
@@ -491,7 +519,11 @@ def test_a6_data_lane_under_none_adds_no_unbounded_copy(tmp_path: Path) -> None:
     child = textwrap.dedent(
         r"""
         import resource, sys, time
-        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
+        # The RLIMIT_AS belt is Linux-shaped: see the note in test_a4's child.
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
+        except (ValueError, OSError):
+            pass
         from tors_documents import to_text
         data = open(sys.argv[1], "rb").read()  # one buffer, sized by fstat
         t0 = time.perf_counter()
@@ -509,6 +541,7 @@ def test_a6_data_lane_under_none_adds_no_unbounded_copy(tmp_path: Path) -> None:
     report = _probe_report(child, str(fixture))
     kind, msg, rss_mib, _ = _parse(report)
     assert kind == "ValueError", f"not a clean refusal: {kind}: {msg}"
+    _skip_unmeasurable_rss()
     assert rss_mib < 2 * 48 + 40, (
         f"peak RSS {rss_mib:.1f} MiB — more than the bytes plus one copy:\n{msg}"
     )
@@ -549,6 +582,7 @@ def test_a6b_data_lane_explicit_budget_refuses_precopy(tmp_path: Path) -> None:
         f"may have preceded it):\n{msg}"
     )
     assert elapsed is not None and elapsed < 5.0, "the pre-copy refusal was not fast"
+    _skip_unmeasurable_rss()
     assert rss_mib < 2 * 48 + 40, (
         f"peak RSS {rss_mib:.1f} MiB — past the input plus an extraction transient:\n{msg}"
     )
@@ -622,7 +656,11 @@ def test_a8_sparse_unresolvable_file_meters_during_the_read(tmp_path: Path) -> N
     child = textwrap.dedent(
         r"""
         import resource, sys, time
-        resource.setrlimit(resource.RLIMIT_AS, (1280 * 1024**2, 1280 * 1024**2))
+        # The RLIMIT_AS belt is Linux-shaped: see the note in test_a4's child.
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (1280 * 1024**2, 1280 * 1024**2))
+        except (ValueError, OSError):
+            pass
         from tors_documents import to_text
         t0 = time.perf_counter()
         try:
@@ -643,6 +681,7 @@ def test_a8_sparse_unresolvable_file_meters_during_the_read(tmp_path: Path) -> N
         f"ceiling during the read (message: {msg!r}) — the backstop lane is "
         f"reachable again by silent content (F-1 regression)"
     )
+    _skip_unmeasurable_rss()
     assert rss_mib < 200.0, (
         f"peak RSS {rss_mib:.1f} MiB for a read capped at 32 MiB — the "
         f"backstop buffered attacker content again:\n{msg}"
@@ -672,6 +711,7 @@ def test_a9_html_lane_meters_during_the_read_under_none(tmp_path: Path) -> None:
     assert kind == "ValueError", f"unexpected outcome: {kind}: {msg}"
     assert "default read ceiling" in msg, f"not the read-phase refusal:\n{msg}"
     assert "32.0 MiB" in msg, msg
+    _skip_unmeasurable_rss()
     assert rss_mib < 200.0, (
         f"the HTML lane buffered {rss_mib:.1f} MiB for a read capped at the "
         f"32 MiB ceiling — the amplification vector is back:\n{msg}"

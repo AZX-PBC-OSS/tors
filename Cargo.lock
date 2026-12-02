@@ -2885,6 +2885,7 @@ dependencies = [
  "flate2",
  "hmac",
  "html-to-markdown-rs",
+ "html5ever",
  "jiff 0.2.46",
  "jsonschema",
  "md-5",

@@ -13,6 +13,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import peak_rss
 import pytest
 
 MiB = 1024 * 1024
@@ -45,6 +46,20 @@ def _probe(code: str, *args: str, timeout: float = 60.0) -> subprocess.Completed
         text=True,
         timeout=timeout,
     )
+
+
+def _skip_unmeasurable_rss() -> None:
+    """Skip the peak-RSS bound where the child's ru_maxrss is not its own
+    kB peak: off procfs the reading is a fork-inherited watermark in bytes
+    (Darwin), uninterpretable against any ceiling. The behavioural asserts
+    in the same probe have already run (tests/peak_rss.py's policy)."""
+    if not peak_rss.PROCFS_HWM:
+        pytest.skip(
+            "peak RSS is only measurable where /proc/self/status exists: this "
+            "host's child fell back to ru_maxrss (a fork-inherited watermark "
+            "that reports the parent's peak, in bytes on Darwin): the Linux "
+            "leg gates the bound"
+        )
 
 
 def _csv_sparse(path: Path, total_bytes: int) -> Path:
@@ -206,16 +221,17 @@ class TestH4PrefixBlindMeteredFile:
         assert done.returncode not in SIGNAL_RCS, f"signal death:\n{done.stderr}"
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
         assert "ERRTYPE ValueError" in done.stdout, done.stdout
+        assert "default read ceiling" in done.stdout, (
+            "refusal did not come from the phase-2 metered read:\n" + done.stdout
+        )
+        assert "32.0 MiB" in done.stdout
+        _skip_unmeasurable_rss()
         maxrss_kb = _maxrss_kb(done.stdout)
         assert maxrss_kb < 200 * 1024, (
             f"child ru_maxrss {maxrss_kb} kB: the read buffered past the 32 MiB "
             "metered ceiling before refusing (the blind prefix starved the "
             f"sniffer):\n{done.stdout}"
         )
-        assert "default read ceiling" in done.stdout, (
-            "refusal did not come from the phase-2 metered read:\n" + done.stdout
-        )
-        assert "32.0 MiB" in done.stdout
 
 
 class TestH5DataPathParity:
@@ -383,6 +399,7 @@ class TestH7ThreadedConvertSmoke:
         assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
         for i in range(4):
             assert f"RESULT {i} True" in done.stdout, done.stdout
+        _skip_unmeasurable_rss()
         assert _maxrss_kb(done.stdout) < 300 * 1024, (
             f"child RSS blew past 300 MiB converting 4x1 MiB files:\n{done.stdout}"
         )

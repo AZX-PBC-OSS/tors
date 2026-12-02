@@ -223,6 +223,7 @@ def _check_lying_len(case: dict) -> None:
 # The child-probe discipline (shared with tests/test_memory_spike_guards.py):
 # a shape that can hang, balloon, or signal-die never runs in the pytest
 # process.
+import peak_rss  # noqa: E402 — the child-probe helpers live below the corpus
 from test_memory_spike_guards import _MIB, _run_child  # noqa: E402
 
 
@@ -230,7 +231,7 @@ def _check_shared_ref_schema(case: dict) -> None:
     doc = (CORPUS / case["file"]).read_text(encoding="utf-8")
     doublings = case["params"]["doublings"]
     setup = f"x = None\nfor _ in range({doublings}):\n    x = [x, x]\n"
-    kind, message, peak_kib, done = _run_child(
+    kind, message, peak_kib, source, done = _run_child(
         f"output = tors.repair_json_loads({doc!r}, schema={{'enum': x}})",
         setup=setup,
         belt=2 * 1024 * _MIB,
@@ -241,6 +242,7 @@ def _check_shared_ref_schema(case: dict) -> None:
         f"{kind}): the walk has no total-node cap"
     )
     assert kind == "ValueError", f"expected a catchable walk-ceiling refusal, got {kind}: {message}"
+    peak_rss.skip_unmeasurable_peak(source)
     assert peak_kib < 512 * 1024, f"the refusal arrived after expanding the graph ({peak_kib} kB)"
 
 
@@ -250,7 +252,7 @@ def _check_replace_many_amplify(case: dict) -> None:
     value = params["value_char"] * params["value_repeat"]
     input_bytes = len(text) + len(value)
     ceiling_kib = (params["peak_ceiling_x_input"] * input_bytes) // 1024 + 64 * 1024
-    kind, message, peak_kib, done = _run_child(
+    kind, message, peak_kib, source, done = _run_child(
         f"output = tors.replace_many({text!r}, {{'a': {value!r}}})",
         timeout=30.0,
     )
@@ -258,6 +260,7 @@ def _check_replace_many_amplify(case: dict) -> None:
     assert kind == "ValueError", (
         f"expected the documented output-ceiling refusal, got {kind}: {message}"
     )
+    peak_rss.skip_unmeasurable_peak(source)
     assert peak_kib < ceiling_kib, (
         f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
         f"{ceiling_kib / 1024:.0f} MiB: the output scaled with the amplification"

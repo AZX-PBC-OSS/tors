@@ -290,6 +290,12 @@ office_oxide = { version = "=0.1.15", optional = true }
 # schemars/serde/image — an HTTP-serving + MCP + image stack) are pure
 # weight for this lane. The caret bounds to <4.
 html-to-markdown-rs = { version = "3.12", default-features = false, optional = true }
+# The HTML lane's `<title>` parser (`src/documents_impl.rs` `TitleSink`):
+# the WHATWG HTML5 tree-construction algorithm as a zero-DOM `TreeSink`.
+# NOT new weight: html-to-markdown-rs already pulls html5ever 0.40 into
+# every lock, so this is a direct API edge to a compiled crate, same as
+# flate2 above. Optional behind `documents` for the same reason.
+html5ever = { version = "0.40", optional = true }
 # Inflate for the PDF depth pre-scan's compressed-object layer
 # (`src/pdf_impl.rs` `scan_stream_object`): a /Type /ObjStm or /Type /XRef
 # payload is a FlateDecode stream whose CONTENTS pdf_oxide parses with the
@@ -321,7 +327,7 @@ extension-module = ["pyo3/extension-module"]
 # base wheel builds with the feature off: it carries none of the engine
 # weight, and the split is what keeps both downstream pipelines (one
 # documents-heavy, one not) on one dependency line each.
-documents = ["dep:pdf_oxide", "dep:anydoc", "dep:office_oxide", "dep:html-to-markdown-rs", "dep:flate2"]
+documents = ["dep:pdf_oxide", "dep:anydoc", "dep:office_oxide", "dep:html-to-markdown-rs", "dep:html5ever", "dep:flate2"]
 
 [dev-dependencies]
 criterion = "0.8"

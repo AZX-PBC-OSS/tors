@@ -69,6 +69,7 @@ The full transitive closure is machine-checked by the gate; the dev tree
 | anydoc *(optional, `documents`)* | 0.2.5 | MIT | the payload's office/text engine (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv) |
 | office_oxide *(optional, `documents`)* | 0.1.15 | MIT OR Apache-2.0 | the payload's caller-selectable `backend="oxide"` lane; already compiled in via pdf_oxide's tree, so the direct edge adds no new package |
 | html-to-markdown-rs *(optional, `documents`)* | 3.19.1 | MIT | the payload's HTML engine; default-features off (its optional HTTP/MCP stack stays out) |
+| html5ever *(optional, `documents`)* | 0.40.1 | MIT OR Apache-2.0 | the HTML lane's `<title>` parser (the WHATWG HTML5 tree-construction algorithm, driven as a zero-DOM sink in `src/documents_impl.rs`); already in the lock as html-to-markdown-rs's own transitive, so the direct edge adds no new package (the aho-corasick/flate2 precedent) |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
@@ -198,7 +199,7 @@ and present in the payload's.
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
 root lock's 365 entries carry
-pdf_oxide/anydoc/office_oxide/html-to-markdown-rs and their transitive trees,
+pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever and their transitive trees,
 resolution is metadata-only (nothing links), and the check passes over all of
 them.
 

@@ -83,6 +83,7 @@ import sys
 import time
 import traceback
 
+import peak_rss
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1860,18 +1861,22 @@ class TestMemoryGuard:
             "spans = [(s, e) for s, e in tors.word_bounds(text) if text[s:e].strip()]\n"
             "chunks = tors.chunk_to_offsets(text, spans, max_tokens=200)\n"
             "assert chunks\n"
-            "hwm = 0\n"
-            "with open('/proc/self/status') as status:\n"
-            "    for line in status:\n"
-            "        if line.startswith('VmHWM:'):\n"
-            "            hwm = int(line.split()[1])\n"
-            "print(f'RESULT|{hwm}')\n"
+        )
+        # The bound is judgeable only where the source is the child's own
+        # procfs VmHWM — off procfs the fallback is a fork-inherited,
+        # byte-scaled watermark (tests/peak_rss.py); the behavioural asserts
+        # in the child (chunks non-empty) have already run.
+        code += peak_rss.CHILD_PEAK_KIB + (
+            "hwm, hwm_source = _peak_kib()\n"
+            "print(f'RESULT|{hwm}|{hwm_source}')\n"
         )
         done = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
         )
         assert done.returncode == 0, done.stderr
-        peak_kib = int(done.stdout.strip().split("|")[1])
+        _, peak_kib, source = done.stdout.strip().split("|")
+        peak_rss.skip_unmeasurable_peak(source)
+        peak_kib = int(peak_kib)
         # The text is ~1.6 MB; the spans list ~1.3M pairs (~30 MB as
         # Python tuples). A superlinear accumulator would blow well past
         # 6x that working set.

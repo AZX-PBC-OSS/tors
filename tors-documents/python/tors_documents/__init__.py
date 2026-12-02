@@ -27,6 +27,7 @@ exactly once.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from enum import Enum
 
 from tors_documents._tors_documents import (
@@ -39,6 +40,7 @@ from tors_documents._tors_documents import (
     DocxStructure,
     DocxTable,
     HtmlAnnotation,
+    HtmlExtractResult,
     HtmlGrid,
     HtmlGridCell,
     HtmlNode,
@@ -77,6 +79,8 @@ from tors_documents._tors_documents import PdfClassification as _NativePdfClassi
 # checkouts).
 from tors_documents._tors_documents import __version__ as __version__
 from tors_documents._tors_documents import document_structure as _native_document_structure
+from tors_documents._tors_documents import html_extract as _native_html_extract
+from tors_documents._tors_documents import html_title as _native_html_title
 from tors_documents._tors_documents import page_geometry as _native_page_geometry
 from tors_documents._tors_documents import page_images as _native_page_images
 from tors_documents._tors_documents import page_layout as _native_page_layout
@@ -99,6 +103,7 @@ from tors_documents._tors_documents import to_markdown as _native_to_markdown
 from tors_documents._tors_documents import to_text as _native_to_text
 
 __all__ = [
+    "HTML_BOILERPLATE_TAGS",
     "Backend",
     "Cell",
     "DocumentStructure",
@@ -110,6 +115,7 @@ __all__ = [
     "DocxTable",
     "Format",
     "HtmlAnnotation",
+    "HtmlExtractResult",
     "HtmlGrid",
     "HtmlGridCell",
     "HtmlNode",
@@ -141,6 +147,8 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "document_structure",
+    "html_extract",
+    "html_title",
     "page_geometry",
     "page_images",
     "page_layout",
@@ -217,6 +225,21 @@ class PageKind(str, Enum):
     EMPTY = "empty"
 
 
+# The canonical HTML boilerplate set for ``exclude_tags=``: the chrome a web
+# page wraps around its own content (navigation, sidebars, footers) plus the
+# inert/scripting blocks. Excluding an element drops it with every descendant,
+# so ``to_markdown(..., exclude_tags=HTML_BOILERPLATE_TAGS)`` is the single
+# call that turns a fetched page into its article text.
+HTML_BOILERPLATE_TAGS: tuple[str, ...] = (
+    "nav",
+    "aside",
+    "footer",
+    "script",
+    "style",
+    "noscript",
+)
+
+
 # `pages=` is annotated as the exact shapes the native validator accepts
 # (int, list of ints, 2-tuple range); the previous `Sequence[int]` promised
 # shapes the validator refuses (a `range`, a generator): an annotation that
@@ -254,6 +277,7 @@ def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document to GFM markdown on the
     measured-best engine (the full contract is the native function's
@@ -268,9 +292,13 @@ def to_markdown(
     the read in two phases: the metered anydoc/oxide/HTML lanes refuse during
     the read at the 32 MiB default ceiling (HTML amplifies ~23x input,
     measured), and the pdf lane reads
-    under the finite 512 MiB backstop. Returns ``(Format, markdown)``: the format the
-    conversion actually used. The whole read+sniff+convert pass runs
-    GIL-free."""
+    under the finite 512 MiB backstop. ``exclude_tags=`` drops HTML
+    elements and all of their descendants before the conversion renders
+    anything (``HTML_BOILERPLATE_TAGS`` is the ready-made web-page set);
+    entries are validated tag names, and a non-empty argument is a clean
+    error on any non-HTML format rather than a silently ignored one. Returns
+    ``(Format, markdown)``: the format the conversion actually used. The
+    whole read+sniff+convert pass runs GIL-free."""
     resolved, output = _native_to_markdown(
         _coerce_path(path),
         data,
@@ -279,6 +307,7 @@ def to_markdown(
         pages,
         password,
         max_bytes,
+        exclude_tags,
     )
     return Format(resolved), output
 
@@ -291,9 +320,11 @@ def to_text(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """The same conversion, routing, source, ``pages=``, ``password=``,
-    and ``max_bytes=`` semantics as ``to_markdown``, with the markdown
+    ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
+    with the markdown
     normalized to plain text: one text shape for every format and
     engine. Returns ``(Format, text)``."""
     resolved, text = _native_to_text(
@@ -304,8 +335,81 @@ def to_text(
         pages,
         password,
         max_bytes,
+        exclude_tags,
     )
     return Format(resolved), text
+
+
+def html_extract(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    exclude_tags: Sequence[str] | None = None,
+    max_bytes: int | None = None,
+    max_title_chars: int | None = None,
+) -> HtmlExtractResult:
+    """The document's own title and its boilerplate-stripped GFM markdown
+    from ONE read and one native pass (the full contract is the native
+    function's docstring), for HTML ingestion: the caller that wants both
+    answers pays for one file read instead of two.
+
+    The bytes are an HTML document by contract (the HTML lane's
+    forced-format entry). ``exclude_tags=`` drops elements and all of their
+    descendants from the markdown (``HTML_BOILERPLATE_TAGS`` is the
+    ready-made web-page set) and never from the title: ``.title`` is
+    scanned from the raw HTML first, so excluding ``head``/``title`` cannot
+    erase it. ``.markdown`` carries no YAML frontmatter, and a body that
+    legitimately opens with a ``---`` rule keeps it. ``max_title_chars``
+    bounds the title's codepoints (a positive int); ``max_bytes`` binds
+    before any read or copy, and with ``None`` the conversion lane's 32 MiB
+    default ceiling applies on both lanes: a ``path=`` read is refused
+    pre-read, while a ``data=`` call copies first and refuses before the
+    scan or the conversion. Runs GIL-free."""
+    return _native_html_extract(
+        _coerce_path(path),
+        data=data,
+        exclude_tags=exclude_tags,
+        max_bytes=max_bytes,
+        max_title_chars=max_title_chars,
+    )
+
+
+def html_title(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    max_bytes: int | None = None,
+    max_chars: int | None = None,
+) -> str | None:
+    """The document's own ``<title>`` text from a file or from bytes,
+    parsed by ``html5ever`` as a zero-DOM sink (the full contract is the
+    native function's docstring). Exactly one of ``path`` (a regular file: FIFOs, devices,
+    and sockets are refused before the read) or ``data`` (the page's
+    bytes). ``None`` is the ordinary answer for a document with no title,
+    an empty one, or one holding only whitespace/controls.
+
+    Fake titles never win in comments, bogus comments, raw-text elements,
+    or ``<template>`` fragments. An SVG/MathML-namespace ``<title>`` is
+    foreign, while a title under an HTML integration point is an HTML
+    element and can win. A frameset document holds no title. Two known
+    limitations: html5ever 0.40 implements no "in select" insertion mode,
+    so a ``<title>`` inside a ``<select>`` becomes the document's title
+    where a browser drops it; and tree construction is quadratic in nesting
+    depth (each start tag scans the open-element stack — the spec's own
+    shape, browsers included). Nested markup is
+    stripped (``Q3 <b>Results</b>``
+    reads as ``Q3 Results``), entities are decoded, C0 controls and DEL
+    become spaces (a NUL can never reach PostgreSQL), whitespace collapses
+    to single spaces, and ``max_chars`` truncates at that many codepoints
+    (a positive int: ``0`` and negatives are refused). ``max_bytes`` binds
+    before any read or copy; with ``None`` a ``path=`` read is bounded by
+    the HTML lane's 32 MiB default ceiling."""
+    return _native_html_title(
+        _coerce_path(path),
+        data=data,
+        max_bytes=max_bytes,
+        max_chars=max_chars,
+    )
 
 
 def sniff(data: bytes) -> Format | None:

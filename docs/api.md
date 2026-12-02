@@ -7927,7 +7927,10 @@ every function above. Beyond conversion, the [`document_structure`](#torsdocumen
 probe serves the office/html families' parse trees — the structure surface for
 docx/xlsx/html; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are [`page_images`](#torsdocumentspage_images) and
-[`page_text_chars`](#torsdocumentspage_text_chars).
+[`page_text_chars`](#torsdocumentspage_text_chars). For web pages, the
+[`html_title`](#torsdocumentshtml_title) / [`html_extract`](#torsdocumentshtml_extract)
+pair answers the title plus the boilerplate-stripped markdown (`exclude_tags=`,
+[`HTML_BOILERPLATE_TAGS`](#torsdocumentshtml_boilerplate_tags)) from one read.
 
 This surface ships in a second wheel: `pip install tors[documents]`. The base `tors`
 wheel re-exports it as `tors.documents` (an `ImportError` with the install hint fires
@@ -8029,6 +8032,7 @@ def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]: ...
 
 
@@ -8040,6 +8044,7 @@ def to_text(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]: ...
 ```
 
@@ -8144,7 +8149,29 @@ history, not current posture. anydoc, by contrast, caps decompression engine-sid
 128 MiB per entry, 512 MiB total; a zip-bomb fixture lane in the suite pins
 both engines' caps firing.)
 
-`to_text` is the same conversion, routing, and `pages=`/`password=`/`max_bytes=`
+`exclude_tags=` is the HTML element-tree filter, `to_markdown`/`to_text` and
+[`html_extract`](#torsdocumentshtml_extract) only: each entry must be one tag
+name (ASCII letters, digits, or `-`, starting with a letter; names are
+lowercased and deduped), and every element so named is dropped from the
+conversion together with all of its nested descendants — the web-page
+boilerplate filter, `["nav", "aside", "footer"]` being the common shape
+([`HTML_BOILERPLATE_TAGS`](#torsdocumentshtml_boilerplate_tags) is the
+ready-made set). A wrong Python type (a non-sequence, a bare `str`, a
+non-`str` entry) is `TypeError`; a CSS-selector spelling (a combinator,
+class, id, attribute, or pseudo-class), a lone surrogate, or a sequence
+yielding past the 256-entry batch cap is `ValueError` — the engine silently
+skips a selector it cannot parse, so a malformed exclusion is refused at the
+boundary instead of silently passing the very content the caller asked to
+drop. `None` and an empty sequence convert unchanged. On any format other
+than HTML a non-empty list is `ValueError` (`pages=`'s non-PDF refusal, same
+doctrine: an argument that could only ever be ignored is an error, never a
+silently-ignored one). Tag-name validation runs before any read; the
+non-HTML refusal follows format resolution inside the detached pass (an
+explicit `format=` names it, otherwise the content markers do), before
+engine conversion.
+
+`to_text` is the same conversion, routing, and
+`pages=`/`password=`/`max_bytes=`/`exclude_tags=`
 semantics, with the markdown normalized to plain text, one text shape for every
 format and engine: headings keep their text (markers dropped), list items keep
 indentation and numbering, table rows join their cells with `" | "`, code blocks
@@ -8209,6 +8236,158 @@ tors.documents.to_markdown(data=data) == tors.documents.to_markdown("engines_rep
 
 **Async**: `await tors.documents.aio.to_markdown(...)` / `to_text(...)` run under
 `asyncio.to_thread` (see [`tors.documents.aio`](#torsdocumentsaio) below).
+
+## `tors.documents.HTML_BOILERPLATE_TAGS`
+
+```python
+HTML_BOILERPLATE_TAGS: tuple[str, ...] = (
+    "nav", "aside", "footer", "script", "style", "noscript",
+)
+```
+
+The ready-made set for `exclude_tags=` on `to_markdown`/`to_text` and
+[`html_extract`](#torsdocumentshtml_extract): the chrome a web page wraps
+around its own content (`nav`, `aside`, `footer`) plus the inert/scripting
+blocks (`script`, `style`, `noscript`). Excluding an element drops it with
+every nested descendant, so one call turns a fetched page into its article
+text. The shim re-exports the payload wheel's own tuple (identity, not a
+copy), and the pair is pinned equal by the suite.
+
+## `tors.documents.html_title`
+
+```python
+def html_title(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    max_bytes: int | None = None,
+    max_chars: int | None = None,
+) -> str | None: ...
+```
+
+The document's own `<title>` text from a file or from bytes, parsed by
+`html5ever` (the WHATWG HTML5 tree-construction algorithm) as a zero-DOM
+sink — no tree survives the call, and the parser stops feeding at the
+chunk boundary after the title closes. Apart from the input copy/decode,
+the bounded feed chunk (an 8 KiB slice, at most 5× grown by the
+`&`-escape that holds the title's character references for the one decode
+below), and one small sink arena entry per node the parser creates before that
+early exit — for a document with no title, the whole document —
+temporary buffers are raw-title-sized, and `max_chars` bounds the returned
+string rather than those pre-truncation buffers. Exactly one of `path` (a
+regular file: FIFOs/devices/sockets are refused before the read) or `data=`.
+
+`None` is the answer "no title": no `<title>` element at all, an empty one,
+or one holding only whitespace/controls — never an error, never an empty
+string for a titleless document. A fake `<title>` never wins: titles inside
+comments, `<!DOCTYPE …>` bogus comments, `<script>`/`<style>`/`<noscript>`/
+`<textarea>`/`<xmp>` raw-text elements, and `<template>` subtrees are
+skipped the way a browser's parser would read them. Foreign content is read
+the same way: an SVG/MathML `<title>` is that element's own, never the
+document's — while a `<title>` inside an HTML integration point
+(`<foreignObject>`, `<mtext>`, a `text/html` `annotation-xml`) IS an HTML
+title in the document tree, and being first, it is the answer. A frameset
+document (a `frameset` start tag the parser accepts) holds no title at all.
+What survives is normalized for a database
+column: nested markup stripped, entities decoded, C0 controls and DEL
+become spaces (no NUL survives — a NUL arrives as U+FFFD and is kept),
+whitespace collapsed; `max_chars=` then
+truncates at that many code points (a positive `int`, validated before
+anything is read). Two known
+parser limitations: html5ever 0.40 implements no "in select" insertion
+mode, so a `<title>` token inside a `<select>` becomes the document's
+title where a browser drops it; and tree construction is quadratic in
+nesting depth (each start tag scans the open-element stack — the spec's
+own shape, browsers included), measured at ~4× per doubling of depth past
+~25k nested elements.
+
+`max_bytes=` is the input budget, checked before the read (`path=`) or
+copy (`data=`). Like every input budget on this surface it bounds the
+INPUT SIZE, not the engine's peak RSS: the parse itself is early-exit and
+zero-DOM, but the ceiling is a byte cap on what is handed in, not on what
+an engine might inflate it to. Under `None`, a `path=` read is bounded by
+the HTML lane's 32 MiB default ceiling; `data=` scans the caller-held bytes
+without that default ceiling.
+
+```python
+import tors.documents
+
+tors.documents.html_title("tests/engines_corpus/engines_page.html")
+# 'Page Title'
+tors.documents.html_title(data=b"<html><body>no head at all</body></html>")
+# None
+```
+
+**Async**: `await tors.documents.aio.html_title(...)` runs this under
+`asyncio.to_thread`.
+
+## `tors.documents.html_extract`
+
+```python
+def html_extract(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    exclude_tags: Sequence[str] | None = None,
+    max_bytes: int | None = None,
+    max_title_chars: int | None = None,
+) -> HtmlExtractResult: ...
+```
+
+The document's own title and its boilerplate-stripped GFM markdown, from
+ONE read of one HTML document — the fused ingestion entry: `html_title`'s
+scan and the conversion lane's forced-HTML render paid once, not twice.
+`exclude_tags=`, `max_bytes=` (and `path=`/`data=`) are
+`to_markdown`'s contract exactly; `max_title_chars=` is a positive
+codepoint budget on the title alone, never the body. The whole pass runs
+GIL-free.
+
+Two ordering laws the composition relies on:
+
+- **The title is scanned from the RAW HTML before `exclude_tags=` applies**, so
+  excluding `head`/`title` cannot erase it: `"head"` in the exclusion list drops
+  the title from `.markdown` but never from `.title`.
+- **`.markdown` carries no YAML frontmatter**, and a body that legitimately
+  opens with a `---` rule keeps it: the leading `---` is the body's own
+  markdown, never a frontmatter strip target.
+
+As with every input budget, `max_bytes=` bounds the input size, not the
+conversion's peak RSS (the HTML lane holds input and output at once, ~23x
+input measured — budget the worker for the amplification, the ceiling for
+the upload). Under `None`, the conversion lane's 32 MiB default ceiling
+applies on both spellings: a `path=` read refuses pre-read; an over-ceiling
+`data=` call refuses before the scan, after its copy.
+
+```python
+import tors.documents
+
+result = tors.documents.html_extract(
+    "tests/engines_corpus/engines_page.html",
+    exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS,
+)
+result.title
+# 'Page Title'
+result.markdown
+# '# Annual Engineering Report\n\n## Transformer Program\n\n...'
+```
+
+**Async**: `await tors.documents.aio.html_extract(...)` runs this under
+`asyncio.to_thread`.
+
+## `tors.documents.HtmlExtractResult`
+
+The `html_extract` answer, the native pyclass exposed directly (no re-typing
+wrapper: both fields are already the surface's types); `==` is structural
+(the two fields), the object is frozen (no interior mutability, no
+`#[setter]` can be added later without a contract change), and `repr` is
+bounded (a document-sized field is previewed, never serialized).
+
+- `title: str | None` — the title, normalized exactly as
+  [`html_title`](#torsdocumentshtml_title) normalizes it (nested markup
+  stripped, entities decoded, C0 controls and DEL as spaces, whitespace
+  collapsed); `None` when the document has none.
+- `markdown: str` — the GFM markdown with every `exclude_tags=` element (and
+  its nested descendants) dropped, and no YAML frontmatter.
 
 ## `tors.documents.sniff`
 
@@ -9633,10 +9812,11 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the fourteen path functions (`to_markdown`, `to_text`,
-`pdf_classify`, `pdf_extract`, `pdf_page_count`, `pdf_page_labels`, `pdf_security`,
-`pdf_link_uris`, `page_geometry`, `page_layout`, `page_tables`, `page_images`,
-`page_text_chars`, `document_structure`), each an
+The awaitable spellings of the sixteen path functions (`to_markdown`, `to_text`,
+`html_extract`, `html_title`, `pdf_classify`, `pdf_extract`, `pdf_page_count`,
+`pdf_page_labels`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
+`page_layout`, `page_tables`, `page_images`, `page_text_chars`,
+`document_structure`), each an
 unconditional `asyncio.to_thread` dispatch, signatures identical to the sync
 spellings, `path`/`data=` flowing through unchanged (pinned by the suite). The same doctrine as `tors.aio`: every one of these calls is a single
 native pass whose cost scales with the document (a small one is milliseconds, a large

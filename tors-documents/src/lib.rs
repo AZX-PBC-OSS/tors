@@ -13,6 +13,9 @@
 //!   measured table in `tors-core`'s `documents_impl`, `pages=` for PDF
 //!   subsets)
 //! - [`sniff`]: the standalone content-marker format detector over bytes
+//! - [`html_title`]/[`html_extract`]: the HTML lane's own `<title>` scan,
+//!   and its fused one-read pass returning that title and the
+//!   boilerplate-stripped GFM markdown together
 //! - [`pdf_extract`]: the per-page text probe + whole-document markdown in
 //!   one pass over one open PDF
 //! - [`pdf_page_count`]: the page tree and nothing else
@@ -59,7 +62,7 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PySequence, PyString, PyTuple};
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
 pyo3::create_exception!(
@@ -1100,6 +1103,7 @@ pub fn page_geometry(
             &documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: None,
             },
         )
     }) {
@@ -1448,6 +1452,7 @@ pub fn page_layout(
             &documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: None,
             },
         )
     }) {
@@ -1969,6 +1974,7 @@ pub fn page_tables(
             &documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: None,
             },
         )
     }) {
@@ -2469,6 +2475,7 @@ pub fn page_images(
             &documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: None,
             },
             decode,
             max_image_bytes,
@@ -2660,6 +2667,7 @@ pub fn page_text_chars(
             &documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: None,
             },
         )
     }) {
@@ -3652,6 +3660,7 @@ pub fn document_structure(
             &documents_impl::ConvertOptions {
                 password: None,
                 max_bytes,
+                exclude_tags: None,
             },
         )
     }) {
@@ -5238,7 +5247,8 @@ pub fn pdf_link_uris(
 }
 
 /// `tors.documents.to_markdown(path, data=None, format=None,
-/// backend="auto", pages=None, password=None, max_bytes=None)
+/// backend="auto", pages=None, password=None, max_bytes=None,
+/// exclude_tags=None)
 /// -> (format, markdown)` (or `to_markdown(data=...)`): convert
 /// any working-format document: pdf, doc/docx, xls/xlsx, ppt/pptx, rtf,
 /// odt/ods/odp, epub, csv, html, to GitHub-Flavored Markdown, on the
@@ -5278,8 +5288,9 @@ pub fn pdf_link_uris(
 /// unmolested; and worse, `to_text(path="/dev/zero", max_bytes=65536)`
 /// read forever: the ceiling ran only in the core, only after the
 /// read). `None` (the default) keeps the default-ceiling doctrine
-/// exactly as before: the measured 32 MiB, checked after the read, on
-/// the lanes that amplify input into resident memory: anydoc
+/// exactly as before: the measured 32 MiB, enforced during the path read
+/// and after the data copy, on the lanes that amplify input into resident
+/// memory: anydoc
 /// (~36x on benign csv shapes but ~146x worst case on adversarial ones (a
 /// 24 MiB many-short-cells csv peaked at 3.4 GiB, stable across sizes,
 /// so the 32 MiB default ceiling budgets ~4.6 GiB worst case: size
@@ -5315,6 +5326,26 @@ pub fn pdf_link_uris(
 /// own inter-page separator, so a full range is byte-identical to the
 /// whole-document conversion.
 ///
+/// `exclude_tags` drops HTML elements from the conversion, together with
+/// every nested descendant: the web-page ingestion caller's boilerplate
+/// filter (`to_markdown(..., exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS)`
+/// for navigation, sidebars, footers, scripts, styles). Each entry must be
+/// one tag name: ASCII letters, digits, or `-`, starting with a letter;
+/// names are lowercased and deduped. A wrong Python type (a non-sequence,
+/// a bare `str`, a non-`str` entry) is a `TypeError`; a CSS selector
+/// spelling (a combinator, class, id, attribute, or pseudo-class), a
+/// lone-surrogate entry, or a sequence yielding more entries than the
+/// exclusion list's batch cap allows is a
+/// `ValueError`. The engine *silently skips* a selector it cannot parse,
+/// so a malformed exclusion would pass the very content the caller asked to
+/// drop. `None` (the default) and an empty sequence convert unchanged. On
+/// any format other than HTML a non-empty `exclude_tags` is a
+/// `ValueError`: the exclusion applies to the HTML element tree only, and
+/// could otherwise only be
+/// ignored (`pages=`' non-PDF refusal, same doctrine). A caller that needs
+/// the document's `<title>` should read it before excluding (`head`
+/// included): the exclusion is content filtering, not metadata routing.
+///
 /// Errors: argument refusals raise under the GIL, before any work runs,
 /// each naming the argument and repr'ing the offending value:
 /// `TypeError` for a wrong-typed `format=`/`backend=`/`path`/`pages=`
@@ -5348,7 +5379,7 @@ pub fn pdf_link_uris(
 // pyo3's #[pyfunction] needs the Python signature flat: one Rust
 // parameter per Python argument, no struct grouping possible, so the
 // Rust-side argument count is the Python surface's count by construction
-// (7 here: a caller-visible API shape, not a design smell).
+// (8 here: a caller-visible API shape, not a design smell).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction(signature = (
     path = None,
@@ -5358,6 +5389,7 @@ pub fn pdf_link_uris(
     pages = None,
     password = None,
     max_bytes = None,
+    exclude_tags = None,
 ))]
 pub fn to_markdown(
     py: Python<'_>,
@@ -5368,6 +5400,7 @@ pub fn to_markdown(
     pages: Option<&Bound<'_, PyAny>>,
     password: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    exclude_tags: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(&'static str, String)> {
     convert(
         py,
@@ -5378,16 +5411,17 @@ pub fn to_markdown(
         pages,
         password,
         max_bytes,
+        exclude_tags,
         "to_markdown",
         documents_impl::to_markdown_with,
     )
 }
 
 /// `tors.documents.to_text(path, data=None, format=None, backend="auto",
-/// pages=None, password=None, max_bytes=None)
+/// pages=None, password=None, max_bytes=None, exclude_tags=None)
 /// -> (format, text)` (or `to_text(data=...)`): the same conversion,
-/// routing, sniffing, source, `pages=`, `password=`, and `max_bytes=`
-/// semantics as `to_markdown`,
+/// routing, sniffing, source, `pages=`, `password=`, `max_bytes=`, and
+/// `exclude_tags=` semantics as `to_markdown`,
 /// with the markdown normalized to
 /// plain text: one text shape for every format and engine (headings keep
 /// their text, list items keep indentation and numbering, table rows keep
@@ -5409,6 +5443,7 @@ pub fn to_markdown(
     pages = None,
     password = None,
     max_bytes = None,
+    exclude_tags = None,
 ))]
 pub fn to_text(
     py: Python<'_>,
@@ -5419,6 +5454,7 @@ pub fn to_text(
     pages: Option<&Bound<'_, PyAny>>,
     password: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    exclude_tags: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(&'static str, String)> {
     convert(
         py,
@@ -5429,6 +5465,7 @@ pub fn to_text(
         pages,
         password,
         max_bytes,
+        exclude_tags,
         "to_text",
         documents_impl::to_text_with,
     )
@@ -5452,7 +5489,8 @@ type CoreConvert = for<'a> fn(
 /// in nothing but which core function the detached pass calls (`to_text`'s
 /// strip runs inside the core, so the binding sees one shape for both):
 /// marshal and validate every argument under the GIL (`parse_path`,
-/// `parse_format`, `parse_backend`, `parse_pages`, every refusal naming
+/// `parse_format`, `parse_backend`, `parse_pages`, `parse_exclude_tags`,
+/// every refusal naming
 /// its argument: repr'ing the value, except the content-bearing
 /// `data=`, which names the type only), run the whole native pass: file
 /// read (regular files only, under an explicit budget), format sniff,
@@ -5475,6 +5513,7 @@ fn convert(
     pages: Option<&Bound<'_, PyAny>>,
     password: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    exclude_tags: Option<&Bound<'_, PyAny>>,
     what: &str,
     core: CoreConvert,
 ) -> PyResult<(&'static str, String)> {
@@ -5491,6 +5530,12 @@ fn convert(
     let pages = parse_pages(pages)?;
     let password = parse_password(password)?;
     let max_bytes = parse_max_bytes(max_bytes)?;
+    // The exclude_tags= names are validated under the GIL too (the house
+    // rule: a bad argument raises before any native work). The
+    // format-kind refusal is the core's, after format resolution inside
+    // the detached pass: "HTML only" is a statement about the resolved
+    // document, not about the argument.
+    let exclude_tags = parse_exclude_tags(exclude_tags, what)?;
     let converted = match py.detach(move || {
         let (bytes, hint) = source
             .into_input(max_bytes, format, backend)
@@ -5504,6 +5549,7 @@ fn convert(
             documents_impl::ConvertOptions {
                 password: password.as_deref(),
                 max_bytes,
+                exclude_tags: exclude_tags.as_deref(),
             },
         )
     }) {
@@ -5514,6 +5560,233 @@ fn convert(
     // so the resolved-format half of the pair marshals straight to a
     // Python str with no intermediate Rust String.
     Ok((converted.format, converted.output))
+}
+
+/// `tors.documents.html_title(path=None, *, data=None, max_bytes=None,
+/// max_chars=None) -> str | None` (or `html_title(data=...)`): the
+/// document's own `<title>` text, read from a file or from bytes.
+///
+/// Exactly one of `path` (a regular file: FIFOs, devices, and sockets are
+/// refused before the read, and the read is bounded) or `data` (the
+/// page's bytes: no name to consult). `None` is the ordinary answer for a
+/// document with no title, an empty one, or one holding only
+/// whitespace/controls: not an error.
+///
+/// The parse is a zero-DOM `html5ever` pass ([`documents_impl::html_title`]):
+/// the WHATWG HTML5 tree-construction algorithm, driven by a sink that
+/// captures the first HTML `<title>` element's text and nothing else.
+/// Comments, bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text
+/// elements (`<script>`, `<style>`, `<noscript>`, `<textarea>`,
+/// `<xmp>`/`<iframe>`/`<noembed>`/`<noframes>`/`<plaintext>`), a `<template>`
+/// fragment, and an SVG/MathML-namespace `<title>` element never yield a
+/// document title, and the first real HTML-namespace `<title>` element in
+/// the document tree does. Foreign content is read the way a parser reads
+/// it, so a template's end tag inside foreign content ends that template
+/// and a breakout tag ends the foreign content; an HTML integration
+/// point's children are HTML again, so a `<title>` under `<foreignObject>`
+/// or `<mtext>` IS an HTML title; nor does a `<title>` token win where
+/// tree construction drops it (a frameset document can hold no title
+/// element at all). Two known limitations: html5ever 0.40 implements no "in
+/// select" insertion mode, so a `<title>` token inside a `<select>`
+/// becomes the document's title where a browser drops it; and tree
+/// construction is quadratic in nesting depth (each start tag scans the
+/// open-element stack — the spec's own shape, browsers included), measured
+/// at ~4× per doubling of depth past ~25k nested elements. The
+/// extracted text is markup-stripped
+/// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded once, and sanitized
+/// for a database column: C0 controls and DEL become spaces (a NUL arrives
+/// as U+FFFD and is kept — no NUL
+/// ever survives into PostgreSQL), Unicode whitespace collapses to single
+/// spaces and trims, and `max_chars` truncates at that many codepoints
+/// (a positive int: `0` and negatives are refused, not silently empty).
+///
+/// `max_bytes` is binding on every lane before a byte is read (path) or
+/// copied (data); with `None`, the `path=` read is bounded by the HTML
+/// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
+/// holds) is scanned as given. Apart from the input copy/decode, the
+/// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
+/// for the decode policy above), and one small sink arena entry per node the
+/// parser creates before the early exit, temporary
+/// buffers are raw-title-sized; `max_chars` bounds the returned string, not
+/// those pre-truncation buffers.
+///
+/// `data=` is strict `bytes` (anything else a `TypeError` naming the
+/// argument and the type only, the shared source-spine convention).
+///
+/// GIL model: the whole argument marshalling under the GIL (`parse_source`,
+/// `parse_max_bytes`, `parse_max_chars`), the whole read+scan pass under
+/// one `py.detach`, then the `str | None` return.
+#[pyfunction(signature = (path = None, *, data = None, max_bytes = None, max_chars = None))]
+pub fn html_title(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_chars: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<String>> {
+    let source = parse_source(path, data, "html_title")?;
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_chars = parse_max_chars(max_chars)?;
+    match py.detach(move || {
+        // The HTML lane's read gate: `format` settles the provisional
+        // ceiling (html is a metered lane, so `None` reads under the 32
+        // MiB default), and an explicit `max_bytes` binds either lane
+        // before the read or the copy.
+        let (bytes, _) = source
+            .into_input(max_bytes, Some("html"), Backend::Auto)
+            .map_err(input_document_error)?;
+        Ok(documents_impl::html_title(&bytes, max_chars))
+    }) {
+        Ok(title) => Ok(title),
+        Err(err) => Err(document_error(py, err)?),
+    }
+}
+
+/// The `html_extract` result: the document's own title (`None` when it has
+/// none) and its boilerplate-stripped GFM markdown, from ONE read of one
+/// HTML document. Exposed directly (no re-typing wrapper: both fields are
+/// already the surface's types); the getters are read-only, `==` is
+/// structural over the two fields, and `__repr__` previews the markdown
+/// rather than serializing a document-sized string.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct HtmlExtractResult {
+    title: Option<String>,
+    markdown: String,
+}
+
+#[pymethods]
+impl HtmlExtractResult {
+    /// The document's `<title>` text, normalized the way
+    /// `tors.documents.html_title` normalizes it (nested markup stripped,
+    /// entities decoded, C0 controls and DEL as spaces, whitespace
+    /// collapsed): `None` for a document with no title, an empty one, or
+    /// one holding only whitespace/controls.
+    #[getter]
+    fn title(&self) -> Option<String> {
+        self.title.clone()
+    }
+
+    /// The GFM markdown with every `exclude_tags=` element (and its nested
+    /// descendants) dropped, and no YAML frontmatter: the page's `<title>`
+    /// is `.title`, not body content.
+    #[getter]
+    fn markdown(&self) -> &str {
+        &self.markdown
+    }
+
+    /// Structural equality (both fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.title == other.title && self.markdown == other.markdown
+    }
+
+    fn __repr__(&self) -> String {
+        html_extract_result_repr(self.title.as_deref(), &self.markdown)
+    }
+}
+
+/// The `HtmlExtractResult` repr, the Python shape (the repr law: never the
+/// Rust Debug): both text fields bounded to previews — a page's title and
+/// markdown can each be document-sized, and the repr is a shape preview,
+/// never a serialization (the `PageLayout` list cap's doctrine).
+fn html_extract_result_repr(title: Option<&str>, markdown: &str) -> String {
+    let title = match title {
+        Some(title) => text_preview_repr(title),
+        None => "None".to_string(),
+    };
+    format!(
+        "HtmlExtractResult(title={title}, markdown={})",
+        text_preview_repr(markdown)
+    )
+}
+
+/// A quoted text preview, bounded by codepoints and char-boundary safe. The
+/// suffix counts the bytes not shown, so the preview stays useful for UTF-8
+/// text without walking or allocating the remainder.
+fn text_preview_repr(text: &str) -> String {
+    // 120 codepoints is the shape of a document opening (a heading or
+    // two), enough to recognize the page without printing a book.
+    const PREVIEW_CHARS: usize = 120;
+    match text.char_indices().nth(PREVIEW_CHARS) {
+        None => format!("{text:?}"),
+        Some((cut, _)) => format!("{:?} + {} more bytes", &text[..cut], text.len() - cut),
+    }
+}
+
+/// `tors.documents.html_extract(path=None, *, data=None, exclude_tags=None,
+/// max_bytes=None, max_title_chars=None) -> HtmlExtractResult` (or
+/// `html_extract(data=...)`): one HTML file read, one native pass, and the
+/// document's own title plus its boilerplate-stripped GFM markdown.
+///
+/// The fused pass for HTML ingestion: the caller that wants both answers
+/// would otherwise read the file twice and run two detached native calls.
+/// The bytes are an HTML document by contract (the lane's forced-format
+/// contract, `format="html"` on `to_markdown`): no resolution step, and
+/// nothing else is sniffed. `.title` is scanned from the RAW input BEFORE
+/// `exclude_tags` reaches the converter, so excluding `head`/`title` can
+/// never erase the title; `.markdown` is the HTML lane's conversion with
+/// `exclude_tags` and no YAML frontmatter (a body that legitimately opens
+/// with a `---` rule keeps it).
+///
+/// `exclude_tags` takes validated bare element names as a sequence
+/// (`HTML_BOILERPLATE_TAGS` is the ready-made web-page set): each entry is
+/// lowercased and deduplicated, an empty sequence is the identity, and a
+/// malformed name is a `ValueError` (a wrong type is a `TypeError`). An
+/// exclusion drops the element and its nested descendants, never merely
+/// unwrapping it.
+///
+/// `max_title_chars` bounds the title's codepoints (a positive int: `0` and
+/// negatives are refused, not silently empty); the markdown is unbounded by
+/// it. An explicit `max_bytes` binds before a byte is read (path) or copied
+/// (data). Under `None` the conversion lane's 32 MiB default ceiling applies
+/// on both lanes: a `path=` read is refused pre-read at the provisional
+/// ceiling, while a `data=` call copies the caller's bytes first and is
+/// refused before the title scan or the conversion (the same ordering
+/// `to_markdown(data=...)` has). `data=` is strict `bytes`, the shared
+/// source-spine convention.
+///
+/// GIL model: the whole argument marshalling under the GIL (`parse_source`,
+/// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`), the
+/// whole read+scan+convert pass under one `py.detach`, then the result's
+/// marshalling. Errors are the conversion pair's own: `OSError` for an
+/// unreadable file, `ValueError` for a refusal.
+#[pyfunction(
+    signature = (path = None, *, data = None, exclude_tags = None, max_bytes = None, max_title_chars = None)
+)]
+pub fn html_extract(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    exclude_tags: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_title_chars: Option<&Bound<'_, PyAny>>,
+) -> PyResult<HtmlExtractResult> {
+    let source = parse_source(path, data, "html_extract")?;
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let exclude_tags = parse_exclude_tags(exclude_tags, "html_extract")?;
+    let max_title_chars = parse_max_title_chars(max_title_chars)?;
+    match py.detach(move || {
+        // The HTML lane's read gate, exactly `html_title`'s: the regular-file
+        // refusal and the explicit `max_bytes` before a byte is read or
+        // copied, the 32 MiB provisional ceiling under `None`.
+        let (bytes, _) = source
+            .into_input(max_bytes, Some("html"), Backend::Auto)
+            .map_err(input_document_error)?;
+        documents_impl::html_extract(
+            bytes,
+            max_title_chars,
+            documents_impl::ConvertOptions {
+                max_bytes,
+                exclude_tags: exclude_tags.as_deref(),
+                ..Default::default()
+            },
+        )
+    }) {
+        Ok(extracted) => Ok(HtmlExtractResult {
+            title: extracted.title,
+            markdown: extracted.markdown,
+        }),
+        Err(err) => Err(document_error(py, err)?),
+    }
 }
 
 /// `tors.documents.sniff(data) -> str | None`: the standalone
@@ -5953,7 +6226,7 @@ fn refuse_non_regular(
 /// sizes. Where the core's message names the engine lane (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
-/// core's post-read check on the anydoc/oxide lanes only. `None` never
+/// core's post-read check on the anydoc/oxide/HTML lanes. `None` never
 /// refuses here. Directories flow past untouched, the same deliberate
 /// pass `refuse_non_regular` gives them: a directory is a kind refusal
 /// (the read's own EISDIR `OSError`, the pinned doctrine), never a size
@@ -6202,7 +6475,7 @@ fn parse_password(password: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String
 /// Marshal the `max_bytes=` argument under the GIL: `None` (the default:
 /// the measured 32 MiB engine-lane ceiling, see the core's
 /// `DEFAULT_ANYDOC_INPUT_LIMIT`: the name is historical, the ceiling
-/// covers the anydoc and office_oxide lanes) or a positive `int` the
+/// covers the anydoc, office_oxide, and HTML lanes) or a positive `int` the
 /// caller budgets instead. An explicit budget is binding on every lane
 /// and is enforced pre-read by the binding itself (see
 /// [`Source::into_input`]); `None` keeps the core's post-read default
@@ -6238,43 +6511,87 @@ fn parse_max_bytes_on(
     max_bytes: Option<&Bound<'_, PyAny>>,
     zero: ZeroRefusal,
 ) -> PyResult<Option<usize>> {
-    let Some(max_bytes) = max_bytes else {
+    parse_positive_count(
+        max_bytes,
+        "max_bytes",
+        "the input ceiling in bytes, binding on every lane when explicit",
+        zero,
+    )
+}
+
+/// The positive-int marshal `max_bytes=` and `max_chars=` share: `None`
+/// passes through, a wrong type is a `TypeError` naming the argument (bool
+/// first: it launders as an int), a non-positive value a `ValueError`
+/// naming the argument and the value, and an i64-overflowing int a
+/// `ValueError`. `detail` is the argument's own description, so each
+/// message says what the count is for without the two spellings drifting.
+fn parse_positive_count(
+    value: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    detail: &str,
+    zero: ZeroRefusal,
+) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
         return Ok(None);
     };
-    if max_bytes.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "max_bytes must be an int (the input ceiling in bytes, binding on every lane \
-             when explicit), not a bool",
-        ));
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an int ({detail}), not a bool"
+        )));
     }
-    let Ok(limit) = max_bytes.extract::<i64>() else {
-        if max_bytes.cast::<PyInt>().is_ok() {
+    let Ok(count) = value.extract::<i64>() else {
+        if value.cast::<PyInt>().is_ok() {
             return Err(PyValueError::new_err(format!(
-                "max_bytes {} is too large",
-                py_repr(max_bytes)
+                "{name} {} is too large",
+                py_repr(value)
             )));
         }
         return Err(PyTypeError::new_err(format!(
-            "max_bytes must be an int (the input ceiling in bytes, binding on every lane \
-             when explicit), not {}",
-            py_repr(max_bytes)
+            "{name} must be an int ({detail}), not {}",
+            py_repr(value)
         )));
     };
-    // Negative budgets are refused at the parse on EVERY surface,
+    // Negative counts are refused at the parse on EVERY surface,
     // `page_geometry` included: they are unrepresentable in the core's
-    // `usize` budget, so they are argument-contract refusals (the same
+    // `usize` count, so they are argument-contract refusals (the same
     // class as a non-int), not sequenced value refusals — zero is the
     // only representable value refusal, and only it can sequence.
-    if limit < 0 || (limit == 0 && matches!(zero, ZeroRefusal::Binding)) {
+    if count < 0 || (count == 0 && matches!(zero, ZeroRefusal::Binding)) {
         return Err(PyValueError::new_err(format!(
-            "max_bytes must be positive (the input ceiling in bytes, binding on every lane \
-             when explicit), not {limit}"
+            "{name} must be positive ({detail}), not {count}"
         )));
     }
-    // Belt-and-braces (wheels are 64-bit-only): a 32-bit `as` would silently lower the caller's budget.
-    let limit = usize::try_from(limit)
-        .map_err(|_| PyValueError::new_err(format!("max_bytes {limit} is too large")))?;
-    Ok(Some(limit))
+    // Belt-and-braces (wheels are 64-bit-only): a 32-bit `as` would silently lower the caller's count.
+    let count = usize::try_from(count)
+        .map_err(|_| PyValueError::new_err(format!("{name} {count} is too large")))?;
+    Ok(Some(count))
+}
+
+/// Marshal the `max_chars=` argument under the GIL: `None` (the whole
+/// title) or the positive codepoint budget a caller truncates to. Same
+/// type-vs-value convention as `max_bytes=`: a bool/non-int is a
+/// `TypeError`, zero or a negative count a `ValueError`, both naming the
+/// argument.
+fn parse_max_chars(max_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_chars,
+        "max_chars",
+        "the maximum number of title characters",
+        ZeroRefusal::Binding,
+    )
+}
+
+/// Marshal `html_extract`'s `max_title_chars=` argument under the GIL: the
+/// same positive-codepoint budget as `html_title`'s `max_chars=`, under the
+/// fused function's own name, so the refusal is attributed to the argument
+/// the caller actually passed.
+fn parse_max_title_chars(max_title_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_title_chars,
+        "max_title_chars",
+        "the maximum number of title characters",
+        ZeroRefusal::Binding,
+    )
 }
 
 /// Parse and validate the `backend=` argument under the GIL, before any
@@ -6448,6 +6765,103 @@ fn parse_pages(pages: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<usize>>>
     Ok(Some(deduped))
 }
 
+/// The cap on `exclude_tags=` entries: an exclusion list names elements
+/// from a finite vocabulary (~120 elements in the HTML Living Standard),
+/// so no honest list approaches this. It is the DoS backstop the walk
+/// needs: [`parse_exclude_tags`] never reads `__len__`, so only the
+/// yielded count is bounded, and a lying or unbounded sequence dies as a
+/// catchable `ValueError` instead of running forever (the
+/// `bounded_str_list` discipline, at this argument's own honest scale).
+const MAX_EXCLUDE_TAGS: usize = 256;
+
+/// Parse and validate the `exclude_tags=` argument under the GIL, before
+/// any work runs: the caller's HTML boilerplate filter, as a sequence of
+/// element names. Each entry must be a `str` naming one bare HTML element:
+/// ASCII letters, digits, or `-`, starting with a letter
+/// (`^[A-Za-z][A-Za-z0-9-]*$`). Anything else: a CSS selector spelling
+/// (`nav a`, `div > p`, `.menu`, `#ad`, `a[href]`, `li:first-child`), an
+/// empty string, a non-ASCII name: is refused here rather than handed to
+/// the HTML engine, which silently skips a selector it cannot parse and
+/// would pass the excluded content straight through. Accepted names are
+/// lowercased (HTML tag names are case-insensitive; the selector engine is
+/// not) and deduped in first-seen order. An empty sequence means "nothing
+/// to exclude" and normalizes to `None`, the identity conversion.
+///
+/// House convention: `TypeError` for a wrong Python type (a bare `str`,
+/// which is a sequence of characters and would otherwise validate one
+/// letter at a time; a non-`Sequence`; a non-`str` entry), `ValueError`
+/// for an invalid value (a malformed name, a lone-surrogate entry, or a
+/// sequence yielding more than [`MAX_EXCLUDE_TAGS`] entries). The walk
+/// iterates the argument and never reads `__len__`, so a `Sequence` whose
+/// `__len__` lies cannot make it reserve memory the real items do not
+/// need.
+fn parse_exclude_tags(
+    exclude_tags: Option<&Bound<'_, PyAny>>,
+    what: &str,
+) -> PyResult<Option<Vec<String>>> {
+    let Some(items) = exclude_tags else {
+        return Ok(None);
+    };
+    if items.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(format!(
+            "{what}() exclude_tags must be a sequence of HTML tag names like \"nav\", \
+             not a str (a str is a sequence of its own characters)"
+        )));
+    }
+    let sequence = items.cast::<PySequence>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{what}() exclude_tags must be a sequence of HTML tag names like \"nav\", not {}",
+            type_name(items)
+        ))
+    })?;
+    let mut tags: Vec<String> = Vec::new();
+    for (index, handle) in sequence.try_iter()?.enumerate() {
+        let handle = handle?;
+        if index == MAX_EXCLUDE_TAGS {
+            return Err(PyValueError::new_err(format!(
+                "{what}() exclude_tags sequence yielded too many items: refusing an unbounded \
+                 batch past {MAX_EXCLUDE_TAGS} tag names"
+            )));
+        }
+        let tag = handle.cast::<PyString>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{what}() exclude_tags entries must be tag-name strings like \"nav\", not {}",
+                type_name(&handle)
+            ))
+        })?;
+        let name = tag.to_str().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{what}() exclude_tags entries must be valid Unicode HTML tag names, \
+                 not a str carrying lone surrogates"
+            ))
+        })?;
+        if !is_html_tag_name(name) {
+            return Err(PyValueError::new_err(format!(
+                "{what}() exclude_tags entries must be HTML tag names like \"nav\": ASCII \
+                 letters, digits, or '-', starting with a letter; a CSS selector is not a tag \
+                 name (give each excluded element its own entry), not {name:?}"
+            )));
+        }
+        // Tag names are case-insensitive in HTML, and the selector engine is
+        // not: normalize here so `NAV` and `nav` cannot select differently.
+        let name = name.to_ascii_lowercase();
+        if !tags.contains(&name) {
+            tags.push(name);
+        }
+    }
+    Ok((!tags.is_empty()).then_some(tags))
+}
+
+/// Whether `name` is one bare HTML tag name: the `exclude_tags=` allow-list
+/// (`^[A-Za-z][A-Za-z0-9-]*$`). Custom elements (`my-widget`) are included
+/// deliberately: the vocabulary is the document's, not a fixed list, and the
+/// engine's selector engine resolves any bare name.
+fn is_html_tag_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// One `pages=` index: the scalar value, or one item of a list or range
 /// tuple: to a 0-based `usize`. `TypeError` for a non-index type (bool
 /// first, then floats, strs, and anything else without `__index__`),
@@ -6563,6 +6977,7 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
             format!("backend {backend:?} cannot read format {format:?}: use backend='auto'"),
         )),
         DocumentError::Pages(what) => Ok(PyValueError::new_err(what)),
+        DocumentError::ExcludeTags(what) => Ok(PyValueError::new_err(what)),
         DocumentError::Convert(what) => Ok(PyValueError::new_err(what)),
     }
 }
@@ -6615,6 +7030,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HtmlGrid>()?;
     m.add_class::<HtmlGridCell>()?;
     m.add_class::<HtmlAnnotation>()?;
+    m.add_class::<HtmlExtractResult>()?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;
     m.add_function(wrap_pyfunction!(page_tables, m)?)?;
@@ -6629,6 +7045,8 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_security, m)?)?;
     m.add_function(wrap_pyfunction!(to_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(to_text, m)?)?;
+    m.add_function(wrap_pyfunction!(html_title, m)?)?;
+    m.add_function(wrap_pyfunction!(html_extract, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
     Ok(())
 }

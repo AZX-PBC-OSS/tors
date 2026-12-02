@@ -17,6 +17,7 @@ change; the runtime surface is the payload's either way)."""
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from enum import Enum
 
 __version__: str
@@ -26,6 +27,12 @@ so they cannot drift apart. Runtime nuance: the re-export exists only
 where the payload is installed (a base-only install refuses the whole
 module with the install hint), so a base-only type check resolves this
 declaration without a runtime behind it."""
+
+HTML_BOILERPLATE_TAGS: tuple[str, ...]
+"""The canonical HTML boilerplate element set for ``exclude_tags=``: the
+chrome a web page wraps around its own content (navigation, sidebars,
+footers) plus the inert/scripting blocks. Excluding an element drops it with
+every descendant, so one call turns a fetched page into its article text."""
 
 class Backend(str, Enum):
     """The engine selector: ``AUTO`` routes by the measured table,
@@ -113,6 +120,22 @@ class PdfClassification:
     def image_only(self) -> bool:
         """Every page is image-only: nothing local can read this
         document; route it to an OCR stage."""
+
+class HtmlExtractResult:
+    """One ``html_extract`` answer: the document's own ``<title>`` text
+    (``None`` when it has none) and its boilerplate-stripped GFM markdown,
+    both from one read of one HTML document — the native pyclass exposed
+    directly (no re-typing wrapper: both fields are already the surface's
+    types); ``==`` is structural (the two fields)."""
+    @property
+    def title(self) -> str | None:
+        """The title, normalized as ``html_title`` normalizes it: nested
+        markup stripped, entities decoded, C0 controls and DEL as spaces,
+        whitespace collapsed."""
+    @property
+    def markdown(self) -> str:
+        """The GFM markdown with every ``exclude_tags=`` element (and its
+        nested descendants) dropped, and no YAML frontmatter."""
 
 class PageGeometry:
     """One ``page_geometry`` entry: a unit's declared render box, in
@@ -807,6 +830,7 @@ def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document (pdf, doc/docx, xls/xlsx,
     ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html) to GitHub-Flavored
@@ -814,8 +838,12 @@ def to_markdown(
     name a regular file (FIFOs/devices/sockets are refused before the
     read). ``password=`` unlocks an encrypted PDF (the PDF kinds only);
     an explicit ``max_bytes=`` is binding on every engine lane, checked
-    before a byte is read or copied, while ``None`` keeps the 32 MiB
-    default (enforced after the read, on the anydoc/oxide lanes only).
+    before a byte is read or copied, while ``None`` bounds the read in two
+    phases: the metered anydoc/oxide/HTML lanes refuse during the read at
+    the 32 MiB default, and the PDF lane reads under the 512 MiB backstop.
+    ``exclude_tags=`` drops HTML elements and all of their descendants
+    before anything renders (``HTML_BOILERPLATE_TAGS`` is the ready-made
+    web-page set); a non-HTML format refuses a non-empty list.
     Returns ``(Format, markdown)``: the format the conversion actually
     used. The whole read+sniff+convert pass runs GIL-free. ⚠ A malformed
     PDF can crash the process (uncatchable native stack exhaustion in the
@@ -829,13 +857,58 @@ def to_text(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """The same conversion, routing, source, ``pages=``, ``password=``,
-    and ``max_bytes=`` semantics as ``to_markdown``, with the markdown
+    ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
+    with the markdown
     normalized to plain text: one text shape for every format and
     engine. Returns ``(Format, text)``. ⚠ A malformed PDF can crash the
     process (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+
+def html_extract(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    exclude_tags: Sequence[str] | None = None,
+    max_bytes: int | None = None,
+    max_title_chars: int | None = None,
+) -> HtmlExtractResult:
+    """The document's own title and its boilerplate-stripped GFM markdown
+    from ONE read: ``.title`` is scanned from the raw HTML before
+    ``exclude_tags=`` applies (excluding ``head``/``title`` cannot erase
+    it), and ``.markdown`` carries no YAML frontmatter (a body that
+    legitimately opens with a ``---`` rule keeps it). ``exclude_tags=``
+    takes validated tag names; ``max_title_chars`` is a positive codepoint
+    budget for the title; ``max_bytes`` binds before the read or copy, and
+    under ``None`` the conversion lane's 32 MiB default ceiling applies on
+    both lanes (a ``path=`` read refuses pre-read; an over-ceiling ``data=``
+    call refuses before the scan, after its copy). Runs GIL-free."""
+
+def html_title(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    max_bytes: int | None = None,
+    max_chars: int | None = None,
+) -> str | None:
+    """The document's own ``<title>`` text from a file or from bytes,
+    parsed by ``html5ever`` as a zero-DOM sink. Exactly one of ``path=``
+    (a regular file) or ``data=``; ``None`` = no title, an empty one, or
+    one holding only whitespace/controls. Fake titles in comments, bogus
+    comments, raw-text elements, and ``<template>`` fragments never win.
+    SVG/MathML-namespace titles are foreign; titles under HTML integration
+    points are HTML and can win. A frameset document holds no title. Two
+    known limitations: html5ever 0.40 implements no "in select" insertion
+    mode, so a title inside ``<select>`` becomes the document's title; and
+    tree construction is quadratic in nesting depth (each start tag scans
+    the open-element stack — the spec's own shape, browsers included).
+    Nested markup is stripped, entities decoded, C0 controls and DEL become
+    spaces (no NUL survives), whitespace collapses, and ``max_chars``
+    truncates at that many codepoints (positive). ``max_bytes`` binds before
+    the read or copy; a ``path=`` read under ``None`` is bounded by the HTML
+    lane's 32 MiB default ceiling. Runs GIL-free."""
 
 def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what

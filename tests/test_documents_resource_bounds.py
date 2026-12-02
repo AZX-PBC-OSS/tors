@@ -93,14 +93,22 @@ def _probe_report(code: str, *args: str, timeout: float = 30.0) -> str:
 
 
 def _hwm_kb(report: str) -> int:
-    """The child's peak RSS (kB) from its printed VmHWM line (ru_maxrss on
-    procfs-less platforms)."""
+    """The child's peak RSS (kB) from its printed VmHWM line.
+
+    The ceiling is only measurable where procfs exists: the probe's
+    documented fallback (`ru_maxrss`) is a fork-inherited watermark, so it
+    reports the pytest parent's peak as readily as the child's, in bytes on
+    Darwin rather than kB. On such a host the measurement is skipped with
+    its reason (the behavioural half of the cell has already run and
+    passed); the Linux leg is this ceiling's gate."""
     found = re.search(r"hwm=(\d+) kB source=(\w+)", report)
     assert found, f"the probe did not report its peak RSS:\n{report}"
-    assert found.group(2) == "VmHWM", (
-        f"the probe fell back to ru_maxrss (fork-inherited watermark: "
-        f"unreliable; the RSS bound is Linux-procfs-shaped):\n{report}"
-    )
+    if found.group(2) != "VmHWM":
+        pytest.skip(
+            "peak RSS is only measurable where /proc/self/status exists: this "
+            "host's probe fell back to ru_maxrss (a fork-inherited watermark that "
+            "reports the parent's peak, in bytes): the Linux leg gates the bound"
+        )
     return int(found.group(1))
 
 

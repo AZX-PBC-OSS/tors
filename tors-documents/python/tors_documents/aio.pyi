@@ -22,11 +22,13 @@ controls. See ``tors_documents.aio``'s docstring for the full statement.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 from tors_documents import (
     Backend,
     DocumentStructure,
     Format,
+    HtmlExtractResult,
     PageCharsData,
     PageGeometry,
     PageImagesData,
@@ -44,6 +46,7 @@ async def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = ...,
     max_bytes: int | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
 async def to_text(
     path: str | os.PathLike[str] | None = ...,
@@ -53,7 +56,23 @@ async def to_text(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = ...,
     max_bytes: int | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
+async def html_extract(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
+    max_bytes: int | None = ...,
+    max_title_chars: int | None = ...,
+) -> HtmlExtractResult: ...
+async def html_title(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    max_bytes: int | None = ...,
+    max_chars: int | None = ...,
+) -> str | None: ...
 async def pdf_extract(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,

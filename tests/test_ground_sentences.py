@@ -25,6 +25,7 @@ import sys
 import unicodedata
 from time import monotonic
 
+import peak_rss
 import pytest
 from grounding_reference import (
     _cov,
@@ -697,17 +698,19 @@ class TestPerformanceCliffs:
     def test_one_100k_token_sentence_memory_stays_two_rows(self):
         """The claimed two-row DP must keep peak RSS flat on the
         one-giant-sentence shape (a materialized matrix would be ~GBs)."""
-        hwm = _child_hwm(
+        hwm, hwm_source = _child_hwm(
             "r = tors.ground_sentences('word ' * 100_000, 'word')",
             timeout=60.0,
         )
+        peak_rss.skip_unmeasurable_peak(hwm_source)
         assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the two-row class"
 
     def test_coverage_at_both_caps_memory_is_two_rows(self):
-        hwm = _child_hwm(
+        hwm, hwm_source = _child_hwm(
             "r = tors.grounding_coverage('word ' * 16_384, 'word ' * 16_384)",
             timeout=120.0,
         )
+        peak_rss.skip_unmeasurable_peak(hwm_source)
         assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the two-row class"
 
     @pytest.mark.timing
@@ -781,22 +784,23 @@ def _unit(n: int) -> str:
 
 
 def _child_hwm(call: str, setup: str = "", timeout: float = 120.0):
+    """(peak_kib, source) from one disposable child. The bound is judgeable
+    only where the source is the child's own procfs VmHWM — off procfs the
+    fallback is a fork-inherited, byte-scaled watermark (tests/peak_rss.py)."""
     code = f"""\
 import tors
 {setup}
 {call}
-hwm = 0
-with open("/proc/self/status") as status:
-    for line in status:
-        if line.startswith("VmHWM:"):
-            hwm = int(line.split()[1])
-print(f"RESULT|{{hwm}}")
+""" + peak_rss.CHILD_PEAK_KIB + """
+hwm, hwm_source = _peak_kib()
+print(f"RESULT|{hwm}|{hwm_source}")
 """
     done = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout
     )
     assert done.returncode == 0, done.stderr[-300:]
-    return int(done.stdout.strip().split("|")[1])
+    _, kib, source = done.stdout.strip().split("|")
+    return int(kib), source
 
 
 # ---------------------------------------------------------------------------
