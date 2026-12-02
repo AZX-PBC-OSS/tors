@@ -37,41 +37,41 @@ The full transitive closure is machine-checked by the gate; the dev tree
 
 | crate | version | license | role |
 |---|---|---|---|
-| pyo3 | 0.29.2 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
+| pyo3 | 0.30.1 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
 | unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 16.0.0); HELD at 0.1.25 `--precise` in all three locks (#215): 0.1.26 ships UCD 17.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | UAX #29 grapheme/word tables (Unicode 17.0.0) |
-| sha2 | 0.11.0 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, and (with the rest of the RustCrypto family below) the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash |
-| const-hex | 1.19.1 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8`, `merkle_root`/`merkle_diff`); no longer in the random family — `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, and (with the rest of the RustCrypto family below) the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash |
+| const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8`, `merkle_root`/`merkle_diff`); no longer in the random family — `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
 | md-5 | 0.11.0 | MIT OR Apache-2.0 | `md5_hex`'s engine (checksum/ETag/legacy-interop only, never security); already resolved in the lock as the documents tree's (pdf_oxide/lopdf) dependency before the hashing surface made it direct, so the direct edge added no new package — the aho-corasick/encoding_rs precedent |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | `sha1_hex`'s engine (checksum/legacy-interop only, never security); default-features off (the digest computation needs none of the crate's std conveniences) |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | `hmac_sha256_hex`'s RFC 2104 HMAC construction over the sha2 engine (the request-signing primitive); default-features off; accepts keys of any length (its `KeyInit::new` cannot fail for HMAC, verified against the vendored source), pulling ctutils/cmov (digest 0.11's constant-time utilities, Apache-2.0 OR MIT) — the lock's only additions from the hashing surface, 4 packages total incl. sha1 and hmac themselves |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode/decode core (`b64_encode_bytes`/`b64_decode`'s `STANDARD` engine); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`), `simd-unsafe` feature enabled (the crate's own AVX2/NEON kernels, runtime-detected with a scalar fallback: already-shipped, widely-exercised unsafe code upstream, not written in tors) |
 | memchr | 2.8.3 | Unlicense OR MIT | SIMD sentinel scans |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | SIMD UTF-8 validity scan |
-| similar | 3.2.0 | Apache-2.0 | Myers diff engine for diff_opcodes |
+| similar | 3.2.1 | Apache-2.0 | Myers diff engine for diff_opcodes |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | leftmost-longest multi-pattern search engine |
 | rs_merkle | 1.5.0 | Apache-2.0 OR MIT | merkle_root/merkle_diff's tree structure (domain-separated SHA-256 Hasher supplied by tors, see merkle_impl.rs) |
 | fastcdc | 5.0.0 | MIT | chunk_cdc's FastCDC 2020 content-defined chunking |
 | chardetng | 1.0.0 | Apache-2.0 OR MIT | detect_encoding's guesser (the engine Firefox ships) |
-| encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | the `Encoding` type chardetng's guess returns: already pulled in transitively by chardetng; named directly only to call `.name()` on it, no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | the `Encoding` type chardetng's guess returns: already pulled in transitively by chardetng; named directly only to call `.name()` on it, no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
 | rust-stemmers | 1.2.0 | MIT OR BSD-3-Clause | tf_idf's/bm25_rank's opt-in Snowball stemmer= knob (18 languages): pulls in serde/serde_derive as a non-optional dependency (an `Algorithm` enum derive, unused by tors's own call sites); recorded here because it is the one real transitive-weight addition in this table |
-| rphonetic | 4.0.0 | Apache-2.0 | soundex/metaphone's phonetic-code algorithms (an Apache Commons Codec port): pulls in enum-iterator/enum-iterator-derive (0BSD, the license-gate addition noted above), nom, and thiserror; tors pre-filters every input to ASCII letters before calling into it, working around a real, verified panic in the crate's own Soundex/DoubleMetaphone encoders on ordinary accented input (see the API docs) |
-| jsonschema | 0.55 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); pulls the num family via its exact-rational multipleOf arithmetic (fraction), the tree's one real transitive-weight addition, the rust-stemmers precedent |
+| rphonetic | 4.0.2 | Apache-2.0 | soundex/metaphone's phonetic-code algorithms (an Apache Commons Codec port): pulls in enum-iterator/enum-iterator-derive (0BSD, the license-gate addition noted above), nom, and thiserror; tors pre-filters every input to ASCII letters before calling into it, working around a real, verified panic in the crate's own Soundex/DoubleMetaphone encoders on ordinary accented input (see the API docs) |
+| jsonschema | 0.60.2 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); pulls the num family via its exact-rational multipleOf arithmetic (fraction), the tree's one real transitive-weight addition, the rust-stemmers precedent |
 | serde_json | 1 | MIT OR Apache-2.0 | the JSON interchange type the validator works over; already in the tree as criterion's transitive, so the direct edge adds no new package (the aho-corasick/encoding_rs precedent) |
 | regex | 1 | MIT OR Apache-2.0 | json_repair's single-number extraction grammars (tier-3 prose/currency/percent tokens and the tier-4 separator readings); already in the tree transitively (aho-corasick/memchr elect it via other consumers), so the direct edge adds no new package |
 | jiff | 0.2 | MIT OR Unlicense | json_repair's date/time normalization engine (`format: date`/`date-time`/`time`): calendar + timezone-instant math from the datetime crate the Rust ecosystem's own docs point at (the memchr Unlicense-election precedent); default-features off, std only, no TZDB backend: the accept-list shapes need none |
-| rand | 0.9.5 | MIT OR Apache-2.0 | the random-generation family's unseeded OS entropy source (`rand::rngs::OsRng`, a re-export of rand_core's zero-sized handle over the getrandom crate's syscall): default-features off, `os_rng` only — none of rand's samplers, distributions, or thread-rng machinery is used (tors owns the u64 stream consumption, Lemire's method, documented in random_impl.rs); already in the lock as the dev tree's transitive, so the direct edge adds no new package (the serde_json precedent) |
-| rand_chacha | 0.9.0 | MIT OR Apache-2.0 | the seeded spelling's deterministic ChaCha20 stream (`ChaCha20Rng::seed_from_u64`, rand_core's PCG32 derivation, re-implemented by the tests' oracle); default-features off (std unneeded); already in the lock as the dev tree's transitive, so no new package; pulls ppv-lite86 (MIT OR Apache-2.0, the SSE2 backend) alongside rand_core |
-| rand_core | 0.9.5 | MIT OR Apache-2.0 | the traits the engine speaks directly (`SeedableRng::seed_from_u64`, `RngCore`/`TryRngCore` for the two fill spellings) and the documented-stable PCG32 seed derivation the seeded pins freeze; no features (the trait surface is core); no new package (already in the tree via rand and rand_chacha) |
-| twox-hash | 2.1.4 | MIT | minhash_signature's XXH64 shingle hash: the frozen-spec algorithm (the digest for a given seed and byte stream is part of the xxHash spec, not the crate's to change), which is exactly the stability the hash half of the signature's determinism contract needs (the other, version-sensitive half is the UAX #29 segmentation via unicode-segmentation -- see api.md's determinism boundary note); default-features off with xxhash64+std only, a zero-dependency leaf that way (the crate's defaults pull `rand` for a random-builder API tors never touches); 240M downloads, releases into 2026-08 |
-| uuid | 1.26.0 | Apache-2.0 OR MIT | one crate, two consumers: the field-reading trio's hex-grammar engine (uuid_parse/uuid_version/uuid7_timestamp_ms, `src/uuid_impl.rs`: parse + canonical encode, the strict-canonical layer staying tors's — the crate's parse_str deliberately accepts the loose forms tors rejects, so tors enforces byte-equality with the re-encoded canonical form) and the random-generation family's field layout and canonical formatting (tors draws its own bytes and hands them to zero-feature builders — `Builder::from_random_bytes`, `Builder::from_unix_timestamp_millis`, both feature-free, verified in the resolved source; the crate's `v4`/`v7`/`rng` features gate only its own-rng constructors, which tors never calls, and `rng` itself is getrandom-per-call in 1.26, not a thread cache); already in the lock as the documents engine tree's transitive (cfb's and pdf_oxide's dependency), so the direct edge adds no new package (the aho-corasick/serde_json precedent) — and the dev-side `v4` feature (the bench's `new_v4()` comparator) unifies only into test/bench builds |
+| rand | 0.10.4 | MIT OR Apache-2.0 | the random-generation family's unseeded OS entropy source (`rand::rngs::SysRng` — rand_core 0.10's split moved the OsRng handle into rand, renamed SysRng over the `sys_rng` feature, a zero-sized handle over the getrandom crate's syscall): default-features off, `sys_rng` only — none of rand's samplers, distributions, or thread-rng machinery is used (tors owns the u64 stream consumption, Lemire's method, documented in random_impl.rs); already in the lock as the dev tree's transitive, so the direct edge adds no new package (the serde_json precedent) |
+| rand_chacha | 0.10.0 | MIT OR Apache-2.0 | the seeded spelling's deterministic ChaCha20 stream (`ChaCha20Rng::seed_from_u64`, rand_core's PCG32 derivation, re-implemented by the tests' oracle); default-features off (std unneeded); already in the lock as the dev tree's transitive, so no new package; pulls ppv-lite86 (MIT OR Apache-2.0, the SSE2 backend) alongside rand_core |
+| rand_core | 0.10.1 | MIT OR Apache-2.0 | the traits the engine speaks directly (`SeedableRng::seed_from_u64`, `RngCore`/`TryRngCore` for the two fill spellings) and the documented-stable PCG32 seed derivation the seeded pins freeze; no features (the trait surface is core); no new package (already in the tree via rand and rand_chacha) |
+| twox-hash | 2.1.5 | MIT | minhash_signature's XXH64 shingle hash: the frozen-spec algorithm (the digest for a given seed and byte stream is part of the xxHash spec, not the crate's to change), which is exactly the stability the hash half of the signature's determinism contract needs (the other, version-sensitive half is the UAX #29 segmentation via unicode-segmentation -- see api.md's determinism boundary note); default-features off with xxhash64+std only, a zero-dependency leaf that way (the crate's defaults pull `rand` for a random-builder API tors never touches); 240M downloads, releases into 2026-08 |
+| uuid | 1.29.3 | Apache-2.0 OR MIT | one crate, two consumers: the field-reading trio's hex-grammar engine (uuid_parse/uuid_version/uuid7_timestamp_ms, `src/uuid_impl.rs`: parse + canonical encode, the strict-canonical layer staying tors's — the crate's parse_str deliberately accepts the loose forms tors rejects, so tors enforces byte-equality with the re-encoded canonical form) and the random-generation family's field layout and canonical formatting (tors draws its own bytes and hands them to zero-feature builders — `Builder::from_random_bytes`, `Builder::from_unix_timestamp_millis`, both feature-free, verified in the resolved source; the crate's `v4`/`v7`/`rng` features gate only its own-rng constructors, which tors never calls, and `rng` itself is getrandom-per-call in 1.29, not a thread cache); already in the lock as the documents engine tree's transitive (cfb's and pdf_oxide's dependency), so the direct edge adds no new package (the aho-corasick/serde_json precedent) — and the dev-side `v4` feature (the bench's `new_v4()` comparator) unifies only into test/bench builds |
 | pdf_oxide *(optional, `documents`)* | 0.3.78 | MIT OR Apache-2.0 | the documents payload's PDF engine (two-column reading order, link annotations, headings); default features only, and the caret bounds the 0.x line (see Cargo.toml's own comment for the measured rationale) |
-| anydoc *(optional, `documents`)* | 0.2.4 | MIT | the payload's office/text engine (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv) |
-| office_oxide *(optional, `documents`)* | 0.1.10 | MIT OR Apache-2.0 | the payload's caller-selectable `backend="oxide"` lane; already compiled in via pdf_oxide's tree, so the direct edge adds no new package |
-| html-to-markdown-rs *(optional, `documents`)* | 3.12 | MIT | the payload's HTML engine; default-features off (its optional HTTP/MCP stack stays out) |
+| anydoc *(optional, `documents`)* | 0.2.5 | MIT | the payload's office/text engine (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv) |
+| office_oxide *(optional, `documents`)* | 0.1.15 | MIT OR Apache-2.0 | the payload's caller-selectable `backend="oxide"` lane; already compiled in via pdf_oxide's tree, so the direct edge adds no new package |
+| html-to-markdown-rs *(optional, `documents`)* | 3.19.1 | MIT | the payload's HTML engine; default-features off (its optional HTTP/MCP stack stays out) |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
-| uuid *(dev, `v4` feature)* | 1.26.0 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
+| uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
 
 ## Maintenance notes
 
@@ -112,37 +112,44 @@ The full transitive closure is machine-checked by the gate; the dev tree
 
 ## Transitive closure
 
-At the current lock state (335 `Cargo.lock` entries including tors-core
-itself, i.e. 334 dependency packages incl. dev and the documents engine
+At the current lock state (365 `Cargo.lock` entries including tors-core
+itself, i.e. 364 dependency packages incl. dev and the documents engine
 tree, re-derived with `cargo metadata --all-features` over the current
 lock; the previous figure recorded here had drifted five entries behind
 the lock before the hashing surface re-derived it):
-181 `MIT OR Apache-2.0`, 60 MIT (fastcdc, strsim, anydoc, and twox-hash
-among them), 21
+178 `MIT OR Apache-2.0`, 63 MIT (fastcdc, strsim, anydoc, and twox-hash
+among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
-ctutils/cmov arrivals), 13 `MIT/Apache-2.0` (version_check, winapi, siphasher) plus 2 `Apache-2.0/MIT`
+ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
+11 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
+and 4 `Unlicense/MIT` (csv, same-file, walkdir), 10 `MIT/Apache-2.0`
+(version_check, winapi, siphasher) plus 2 `Apache-2.0/MIT`
 (rs_merkle, bytecount) and 1 `Apache-2.0 / MIT` (fnv), three more spellings
-of the same dual grant, 10 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
-and 4 `Unlicense/MIT` (csv, same-file, walkdir), 8 Apache-2.0 (rphonetic,
-soundex/metaphone's crate, among them), 3 `Apache-2.0 WITH LLVM-exception
+of the same dual grant, 8 Apache-2.0 (rphonetic,
+soundex/metaphone's crate, among them), 6 BSD-3-Clause (the brotli
+alloc-no-stdlib/alloc-stdlib pairs, both majors, and tiny-skia/
+tiny-skia-path), 2 `Apache-2.0 WITH LLVM-exception
 OR Apache-2.0 OR MIT` (wasip2, wit-bindgen), 3 `Zlib OR Apache-2.0 OR MIT`
 (tinyvec, bytemuck), 3 `MIT OR Apache-2.0 OR Zlib` (tinyvec_macros, the
 zune image crates) and 2 `MIT OR Zlib OR Apache-2.0` (miniz_oxide, both
 versions), 3 Zlib (foldhash, slotmap, zlib-rs: engine-tree arrivals), 2
 `BSD-2-Clause OR Apache-2.0 OR MIT` (zerocopy), 2 `BSD-3-Clause OR
-Apache-2.0` (moxcms, pxfm, the engines' color management), 2 BSD-3-Clause
-(the brotli alloc pair), 2 `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (r-efi,
+Apache-2.0` (moxcms, pxfm, the engines' color management), 2 `MIT OR
+Apache-2.0 OR LGPL-2.1-or-later` (r-efi,
 both major versions, the tri-license noted above), 2 `0BSD`
 (enum-iterator/enum-iterator-derive, rphonetic's own dependencies: the
-license-gate addition above), and 1 each of
+license-gate addition above), 2 `(MIT OR Apache-2.0) AND Unicode-3.0`
+(unicode-ident, unicode-properties), and 2 `BSD-3-Clause/MIT`
+(brotli-decompressor, both versions), plus 1 each of
 the singles: `0BSD OR MIT OR Apache-2.0` (adler2, a miniz_oxide dependency in
-the engine tree), `MIT-0` (borrow-or-share), `Apache-2.0 WITH
-LLVM-exception` (target-lexicon), `(MIT OR Apache-2.0) AND Unicode-3.0`
-(unicode-ident), `(Apache-2.0 OR MIT) AND BSD-3-Clause` (encoding_rs, a
+the engine tree), `MIT-0` (borrow-or-share), `BSD-2-Clause` (arrayref),
+`CC0-1.0 OR MIT-0 OR Apache-2.0` (constant_time_eq, zip 9's
+constant-time comparison), `Apache-2.0 WITH
+LLVM-exception` (target-lexicon), `(MIT OR Apache-2.0) AND BSD-3-Clause`
+(encoding_rs, a
 direct dependency), `CC0-1.0` (tiny-keccak, the documents-tree addition),
 `Apache-2.0 OR BSL-1.0` (ryu, the csv crate's float formatter in anydoc's
-tree: the Apache-2.0 branch elected), `BSD-3-Clause AND MIT` (brotli) and
-`BSD-3-Clause/MIT` (brotli-decompressor), and `MIT/BSD-3-Clause`
+tree: the Apache-2.0 branch elected), `BSD-3-Clause AND MIT` (brotli), and `MIT/BSD-3-Clause`
 (rust-stemmers, a fourth spelling of the same dual-grant idea). Every one
 satisfies the allowlist.
 
@@ -170,11 +177,11 @@ all of them `MIT OR Apache-2.0`/`Apache-2.0 OR MIT` and all already
 license-gated in their dev/engine positions.
 
 Pre-existing, flagged — not fixed by the random-generation branch (review
-notes, no action taken here): three getrandom majors coexist in the lock
-(0.2/0.3/0.4 via the ahash, rand_core, and uuid/dev paths — a future
-consolidation review, not this branch's scope); rand stays at 0.9 for the
-family's `os_rng` edge (0.10 is in the lock only as another tree's
-transitive); the dev-dependency `uuid v4` feature unifies only into
+notes, no action taken here): getrandom majors coexist in the lock (0.3/0.4
+via the rand_core and uuid/dev paths — a future consolidation review, not
+this branch's scope); rand has since moved to the 0.10 line for the family's
+`sys_rng` edge (rand_core 0.10's split moved the OS handle into rand as
+`SysRng`); the dev-dependency `uuid v4` feature unifies only into
 test/bench builds, never the published crate's zero-feature graph
 (`cargo tree -e normal --no-default-features` shows uuid with no children);
 and VM snapshot/restore replay is out of scope — the fork-safety contract
@@ -190,7 +197,7 @@ and present in the payload's.
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 335 entries carry
+root lock's 365 entries carry
 pdf_oxide/anydoc/office_oxide/html-to-markdown-rs and their transitive trees,
 resolution is metadata-only (nothing links), and the check passes over all of
 them.
@@ -218,4 +225,11 @@ Two documents-tree entries the engine tree forced into `deny.toml`:
 pulled by html-to-markdown-rs's `compile-time-rng` ahash feature; it is not
 in the base graph), and RUSTSEC-2026-0192 (`ttf-parser` unmaintained, an
 unconditional transitive of both pdf_oxide's and anydoc's PDF stacks) is
-ignored with its reason recorded in `deny.toml`.
+ignored with its reason recorded in `deny.toml`. The 2026 deps refresh added
+two more unmaintained-informational ignores for the same engine tree:
+RUSTSEC-2026-0444 (`astral-tl`, html-to-markdown-rs's tokenizer — no safe
+upgrade under MSRV 1.90) and RUSTSEC-2026-0543 (`chrono`, unconditional
+via pdf_oxide and anydoc's lopdf → pdf-inspector), while the zip-8.x
+ignores were lifted (`anydoc 0.2.5` moved the tree to zip 9.9.0, clearing
+all four zip advisories; the url 2.5.9 and aes 0.9.4 bumps cleared two
+more).
