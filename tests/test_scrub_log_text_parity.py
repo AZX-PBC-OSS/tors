@@ -242,7 +242,7 @@ class TestQuotedPin:
 # only) are nightly/once-per-push, not per-PR. Headline cell counts must
 # name their lane (e.g. "67k sweep (nightly)" vs "per-PR corpus"), never a
 # combined total presented as the per-PR gate.
-PINNED_RUSTC = "1.98.1"
+PINNED_RUSTC = "1.100"
 PINNED_UNIDATA = "16.0.0"
 
 

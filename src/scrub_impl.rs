@@ -200,8 +200,8 @@ use memchr::{memchr, memchr_iter, memmem, memrchr};
 
 /// Chars Rust's std classifies as alphanumeric but CPython's `re` `\w`
 /// (`L* ∪ N* ∪ _`) does not: the Other_Alphabetic codepoints that are
-/// neither letters nor numbers. 6,167 codepoints in 273 sorted,
-/// non-adjacent ranges, covering U+0345 through U+33479.
+/// neither letters nor numbers. 19,000 codepoints in 302 sorted,
+/// non-adjacent ranges, covering U+0345 through U+3FC3F.
 ///
 /// Provenance: generated 2026-09-12 by intersecting a rustc enumeration of
 /// `char::is_alphanumeric()` with the running CPython 3.14's `re.compile(
@@ -216,7 +216,7 @@ use memchr::{memchr, memchr_iter, memmem, memrchr};
 /// python3 tools/gen_word_demote_table.py /tmp/rust_alnum.txt
 /// ```
 ///
-/// Pinned inputs: rustc 1.98.1, UCD 16.0.0 (see PINNED_RUSTC /
+/// Pinned inputs: rustc 1.100, UCD 16.0.0 (see PINNED_RUSTC /
 /// PINNED_UNIDATA in the script and the version-pin test in
 /// tests/test_scrub_log_text_parity.py — a toolchain or UCD jump that moves
 /// the recomputed ranges is a deliberate re-sync of the table, the pins,
@@ -229,11 +229,13 @@ use memchr::{memchr, memchr_iter, memmem, memrchr};
 const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x0345, 0x0345),
     (0x0363, 0x036F),
+    (0x0558, 0x0558),
+    (0x058B, 0x058C),
     (0x05B0, 0x05BD),
     (0x05BF, 0x05BF),
     (0x05C1, 0x05C2),
     (0x05C4, 0x05C5),
-    (0x05C7, 0x05C7),
+    (0x05C7, 0x05C9),
     (0x0610, 0x061A),
     (0x064B, 0x0657),
     (0x0659, 0x065F),
@@ -358,6 +360,8 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x1BE7, 0x1BF1),
     (0x1C24, 0x1C36),
     (0x1DD3, 0x1DF4),
+    (0x208F, 0x208F),
+    (0x209D, 0x209F),
     (0x24B6, 0x24E9),
     (0x2DE0, 0x2DFF),
     (0xA674, 0xA67B),
@@ -365,6 +369,8 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0xA7CE, 0xA7CF),
     (0xA7D2, 0xA7D2),
     (0xA7D4, 0xA7D4),
+    (0xA7DD, 0xA7DD),
+    (0xA7E2, 0xA7E2),
     (0xA7F1, 0xA7F1),
     (0xA802, 0xA802),
     (0xA80B, 0xA80B),
@@ -388,9 +394,11 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0xAABE, 0xAABE),
     (0xAAEB, 0xAAEF),
     (0xAAF5, 0xAAF5),
+    (0xAB6C, 0xAB6D),
     (0xABE3, 0xABEA),
     (0xFB1E, 0xFB1E),
     (0x10376, 0x1037A),
+    (0x107BB, 0x107BF),
     (0x10940, 0x10959),
     (0x10A01, 0x10A03),
     (0x10A05, 0x10A06),
@@ -399,6 +407,11 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x10D69, 0x10D69),
     (0x10EAB, 0x10EAC),
     (0x10EC5, 0x10EC7),
+    (0x10ECB, 0x10ECD),
+    (0x10ED9, 0x10EEE),
+    (0x10EF3, 0x10EF3),
+    (0x10EF5, 0x10EF5),
+    (0x10EF7, 0x10EF8),
     (0x10EFA, 0x10EFC),
     (0x11000, 0x11002),
     (0x11038, 0x11045),
@@ -452,6 +465,7 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x11A3B, 0x11A3E),
     (0x11A51, 0x11A5B),
     (0x11A8A, 0x11A97),
+    (0x11B0A, 0x11B0A),
     (0x11B60, 0x11B67),
     (0x11C2F, 0x11C36),
     (0x11C38, 0x11C3E),
@@ -468,11 +482,15 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x11D93, 0x11D96),
     (0x11DB0, 0x11DDB),
     (0x11DE0, 0x11DE9),
+    (0x11DF0, 0x11DF1),
     (0x11EF3, 0x11EF6),
     (0x11F00, 0x11F01),
     (0x11F03, 0x11F03),
     (0x11F34, 0x11F3A),
     (0x11F3E, 0x11F40),
+    (0x1246F, 0x1246F),
+    (0x12475, 0x1247F),
+    (0x12550, 0x12686),
     (0x1611E, 0x1612E),
     (0x16EA0, 0x16EB8),
     (0x16EBB, 0x16ED3),
@@ -481,10 +499,19 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x16F8F, 0x16F92),
     (0x16FF0, 0x16FF6),
     (0x187F8, 0x187FF),
-    (0x18D09, 0x18D1E),
+    (0x18CD6, 0x18CDA),
+    (0x18D09, 0x18D20),
     (0x18D80, 0x18DF2),
+    (0x18E00, 0x19191),
+    (0x191A0, 0x191D2),
+    (0x1B123, 0x1B128),
+    (0x1B168, 0x1B168),
     (0x1BC9E, 0x1BC9E),
-    (0x1E000, 0x1E006),
+    (0x1D6A6, 0x1D6A6),
+    (0x1DF1F, 0x1DF24),
+    (0x1DF2B, 0x1DF81),
+    (0x1DF90, 0x1DF96),
+    (0x1DFCD, 0x1E006),
     (0x1E008, 0x1E018),
     (0x1E01B, 0x1E021),
     (0x1E023, 0x1E024),
@@ -498,8 +525,10 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
     (0x1F150, 0x1F169),
     (0x1F170, 0x1F189),
     (0x2B73A, 0x2B73F),
+    (0x2B81E, 0x2B81E),
     (0x2CEA2, 0x2CEAD),
     (0x323B0, 0x33479),
+    (0x3D000, 0x3FC3F),
 ];
 
 /// The selected rules, as a bit set. Construction is the py layer's
@@ -1319,7 +1348,7 @@ mod tests {
 
     #[test]
     fn word_demote_table_is_sorted_disjoint_and_populated() {
-        assert!(WORD_DEMOTE_RANGES.len() == 273);
+        assert!(WORD_DEMOTE_RANGES.len() == 302);
         for pair in WORD_DEMOTE_RANGES.windows(2) {
             assert!(pair[0].1 < pair[1].0, "overlapping or unsorted ranges");
         }
