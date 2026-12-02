@@ -84,14 +84,33 @@
 //! byte-identical to the whole-document conversion. PDF on the pdf_oxide
 //! lane only: any other format, or `backend="anydoc"` on a PDF, is a
 //! `Pages` error, never a silent whole-document fallback.
+//!
+//! # HTML titles
+//!
+//! [`html_title`] is the linear, zero-DOM scanner behind
+//! `tors.documents.html_title`: a page's own `<title>` text, decoded and
+//! sanitized for a database column (no NUL, and no C0/DEL control, ever
+//! survives). Markup structure alone decides what a title is: comments,
+//! bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text elements
+//! (`<script>`, `<style>`, `<noscript>`) and the inert/foreign subtrees
+//! (`<template>`, `<svg>`) are skipped whole, so a `<title>` spelling
+//! inside any of them never wins, and the first real `<title>` element
+//! does. The extracted text is RCDATA's content, not a DOM: nested markup
+//! is stripped, entities are decoded through [`crate::html_impl::unescape`]
+//! (the Python-parity implementation this crate already owns), controls
+//! become spaces, whitespace collapses, and the result truncates at a
+//! caller-supplied codepoint budget.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 
 use anydoc::ConvertError as AnydocError;
 use anydoc::Format;
+use memchr::memchr;
 
 use crate::documents_impl::DocumentError::{Convert, Io};
 use crate::gfm_strip_impl;
+use crate::html_impl;
 use crate::pdf_impl;
 
 /// Which engine a conversion runs on. `Auto` follows the routing table in
@@ -4552,11 +4571,7 @@ mod docx_prose {
 /// an unparseable selector as matching nothing, which is why the names are
 /// validated at the boundary rather than passed through.
 fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, DocumentError> {
-    let html = String::from_utf8_lossy(
-        bytes
-            .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-            .unwrap_or(bytes),
-    );
+    let html = html_text(bytes);
     let options = html_to_markdown_rs::ConversionOptions {
         extract_metadata: false,
         exclude_selectors: exclude_tags.to_vec(),
@@ -4569,6 +4584,597 @@ fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, Docume
                 .content
                 .ok_or_else(|| Convert("html-to-markdown-rs: no content".into()))
         })
+}
+
+/// The HTML lane's text: the input decoded lossily as UTF-8 (invalid
+/// sequences become U+FFFD, the same contract html-to-markdown-rs gets)
+/// with the UTF-8 BOM stripped at the door: it is an encoding signature,
+/// not content, and left in place it rides into the output as an
+/// invisible U+FEFF.
+fn html_text(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(
+        bytes
+            .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
+            .unwrap_or(bytes),
+    )
+}
+
+/// The first real HTML `<title>` element's text, or `None` when the
+/// document has no title (or only an empty/whitespace/control one).
+///
+/// `max_chars` bounds the returned title's codepoints (the binding layer
+/// validates it as a positive int before this runs; `Some(0)` degenerates
+/// to `None`, the only answer zero codepoints admit).
+///
+/// Markup structure decides what is a title; only the contexts that
+/// cannot hold one are skipped: comments, bogus comments, the raw-text
+/// elements, and the inert/foreign subtrees. A `<title>` spelling inside
+/// any of them is text, never an element, so the adversarial page
+/// (`<!-- <title>fake</title> -->`, `<script>`/`<style>` strings holding a
+/// fake title, `<noscript>`, nested `<template>`/`<svg>`) yields the
+/// document's own title instead of the embedded one.
+///
+/// The scan is single-pass and linear in the input: no DOM, no node
+/// allocation, and the only heap buffers are the extracted text, the
+/// unescaped form of an entity-bearing title, and the collapsed result.
+pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
+    let html = html_text(bytes);
+    let raw = title_text(&html)?;
+    normalize_title(&strip_markup(raw), max_chars)
+}
+
+/// The raw-text elements, the whole class the HTML tokenizer switches to
+/// text for: their content is script/CSS/fallback/preformatted text, so
+/// only their own end tag closes them and a `<title>` spelling in that
+/// text is never an element. `textarea` matters most in practice (a page
+/// showing sample HTML in a form field); `plaintext` has no end tag at
+/// all, so it correctly swallows every later title.
+const RAW_TEXT_ELEMENTS: [&[u8]; 9] = [
+    b"script",
+    b"style",
+    b"noscript",
+    b"textarea",
+    b"xmp",
+    b"iframe",
+    b"noembed",
+    b"noframes",
+    b"plaintext",
+];
+
+/// The inert/foreign subtrees: real markup, but content a document title
+/// never lives in (a `<template>`'s inert fragment, an SVG's own titles).
+/// They nest, so their skip counts depth.
+const INERT_ELEMENTS: [&[u8]; 2] = [b"template", b"svg"];
+
+/// The first real `<title>` element's raw inner text (RCDATA: markup
+/// syntax stays text inside it, so nested tags are not parsed here).
+fn title_text(html: &str) -> Option<&str> {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at = i + memchr(b'<', &bytes[i..])?;
+        match bytes.get(at + 1) {
+            Some(b'!') => {
+                i = if bytes[at..].starts_with(b"<!--") {
+                    skip_comment(bytes, at)?
+                } else {
+                    skip_declaration(bytes, at)?
+                };
+            }
+            Some(b'?') => i = skip_bogus_comment(bytes, at)?,
+            Some(b'/') => i = skip_end_tag(bytes, at)?,
+            Some(_) => {
+                let name = tag_name(bytes, at + 1);
+                if !name.first().is_some_and(u8::is_ascii_alphabetic) {
+                    // A bare `<` in text (`2 < 3`): not a tag at all.
+                    i = at + 1;
+                } else if name.eq_ignore_ascii_case(b"title") {
+                    return title_element_text(html, at);
+                } else if RAW_TEXT_ELEMENTS
+                    .iter()
+                    .any(|raw| name.eq_ignore_ascii_case(raw))
+                {
+                    i = skip_raw_text(bytes, name, at)?;
+                } else if INERT_ELEMENTS
+                    .iter()
+                    .any(|inert| name.eq_ignore_ascii_case(inert))
+                {
+                    i = skip_inert_subtree(bytes, name, at)?;
+                } else {
+                    i = skip_tag(bytes, at)?;
+                }
+            }
+            // A trailing `<` with nothing after it: no title follows.
+            None => return None,
+        }
+    }
+    None
+}
+
+/// The `<title>` element's inner text, `lt` being its start tag's `<`.
+/// A self-closing spelling (`<title/>`) is the empty element; an
+/// unclosed one runs to EOF (RCDATA's own rule).
+fn title_element_text(html: &str, lt: usize) -> Option<&str> {
+    let bytes = html.as_bytes();
+    let (content, self_closing) = scan_tag(bytes, lt)?;
+    if self_closing {
+        return Some("");
+    }
+    let end = find_end_tag(bytes, content, b"title").unwrap_or(bytes.len());
+    Some(&html[content..end])
+}
+
+/// The tag-name run at `at`: HTML ends a name at whitespace, `/`, or `>`.
+/// Runs are compared whole, so `<title` matches only when the byte after
+/// the name is one of those three (or EOF): `<titlex>` and `<title:x>` are
+/// different tags.
+fn tag_name(bytes: &[u8], at: usize) -> &[u8] {
+    let mut end = at;
+    while let Some(&byte) = bytes.get(end) {
+        if byte.is_ascii_whitespace() || byte == b'/' || byte == b'>' {
+            break;
+        }
+        end += 1;
+    }
+    &bytes[at..end]
+}
+
+/// Just past the tag starting at `lt`, honouring quoted attribute values: a
+/// `>` inside `"…"`/`'…'` does not close the tag. Quotes only open a value
+/// immediately after `=` (plus optional whitespace); in a tag/attribute name
+/// or an unquoted value they are parse-error text and do not hide a later
+/// `>`. Returns the position after it and whether the tokenizer acknowledged
+/// a self-closing slash (one inside an unquoted value is only value text).
+/// `None` = EOF before the tag closed (the HTML parser drops the
+/// unterminated tag, so no element follows from it).
+fn scan_tag(bytes: &[u8], lt: usize) -> Option<(usize, bool)> {
+    #[derive(Clone, Copy)]
+    enum State {
+        TagName,
+        BeforeAttributeName,
+        AttributeName,
+        AfterAttributeName,
+        BeforeAttributeValue,
+        UnquotedAttributeValue,
+        QuotedAttributeValue(u8),
+        AfterQuotedAttributeValue,
+        SelfClosing,
+    }
+
+    // An end tag's opening slash is markup, not a self-closing marker;
+    // start its name scan after that byte so `=` stays in the name.
+    let start = lt + 1 + usize::from(bytes.get(lt + 1) == Some(&b'/'));
+    let mut state = State::TagName;
+    for (offset, &byte) in bytes.get(start..)?.iter().enumerate() {
+        if byte == b'>' && !matches!(state, State::QuotedAttributeValue(_)) {
+            return Some((start + 1 + offset, matches!(state, State::SelfClosing)));
+        }
+        state = match state {
+            State::TagName => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::TagName,
+            },
+            State::BeforeAttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+            State::AttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterAttributeName,
+                b'/' => State::SelfClosing,
+                b'=' => State::BeforeAttributeValue,
+                _ => State::AttributeName,
+            },
+            State::AfterAttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterAttributeName,
+                b'/' => State::SelfClosing,
+                b'=' => State::BeforeAttributeValue,
+                _ => State::AttributeName,
+            },
+            State::BeforeAttributeValue => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeValue,
+                b'"' | b'\'' => State::QuotedAttributeValue(byte),
+                _ => State::UnquotedAttributeValue,
+            },
+            State::UnquotedAttributeValue => {
+                if byte.is_ascii_whitespace() {
+                    State::BeforeAttributeName
+                } else {
+                    State::UnquotedAttributeValue
+                }
+            }
+            State::QuotedAttributeValue(open) => {
+                if byte == open {
+                    State::AfterQuotedAttributeValue
+                } else {
+                    State::QuotedAttributeValue(open)
+                }
+            }
+            State::AfterQuotedAttributeValue => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+            State::SelfClosing => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+        };
+    }
+    None
+}
+
+fn skip_tag(bytes: &[u8], lt: usize) -> Option<usize> {
+    scan_tag(bytes, lt).map(|(after, _)| after)
+}
+
+/// Just past an end tag. A letter after `</` enters the tag tokenizer;
+/// anything else starts a bogus comment, where quotes have no special
+/// meaning and the first `>` closes it.
+fn skip_end_tag(bytes: &[u8], lt: usize) -> Option<usize> {
+    if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
+        skip_tag(bytes, lt)
+    } else {
+        skip_bogus_comment(bytes, lt)
+    }
+}
+
+/// Just past a DOCTYPE. Quotes hide `>` only while the tokenizer is in a
+/// quoted public/system identifier; in the name, after the identifier, or in
+/// the bogus state they are ordinary bytes and the declaration still ends at
+/// its first `>`.
+fn skip_doctype(bytes: &[u8], lt: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum State {
+        BeforeName,
+        Name,
+        AfterName,
+        BeforePublic,
+        PublicQuoted(u8),
+        BeforeSystem,
+        SystemQuoted(u8),
+        AfterSystem,
+        Bogus,
+    }
+
+    let mut state = State::BeforeName;
+    let mut i = lt + 9; // past `<!DOCTYPE`
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'>' && !matches!(state, State::PublicQuoted(_) | State::SystemQuoted(_)) {
+            return Some(i + 1);
+        }
+        state = match state {
+            State::BeforeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeName,
+                _ => State::Name,
+            },
+            State::Name => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterName,
+                _ => State::Name,
+            },
+            State::AfterName => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterName,
+                _ if bytes
+                    .get(i..)
+                    .and_then(|rest| rest.get(..6))
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"PUBLIC")) =>
+                {
+                    i += 5;
+                    State::BeforePublic
+                }
+                _ if bytes
+                    .get(i..)
+                    .and_then(|rest| rest.get(..6))
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"SYSTEM")) =>
+                {
+                    i += 5;
+                    State::BeforeSystem
+                }
+                _ => State::Bogus,
+            },
+            State::BeforePublic => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforePublic,
+                b'"' | b'\'' => State::PublicQuoted(byte),
+                _ => State::Bogus,
+            },
+            State::PublicQuoted(open) => {
+                if byte == open {
+                    State::BeforeSystem
+                } else {
+                    State::PublicQuoted(open)
+                }
+            }
+            State::BeforeSystem => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeSystem,
+                b'"' | b'\'' => State::SystemQuoted(byte),
+                _ => State::Bogus,
+            },
+            State::SystemQuoted(open) => {
+                if byte == open {
+                    State::AfterSystem
+                } else {
+                    State::SystemQuoted(open)
+                }
+            }
+            State::AfterSystem => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterSystem,
+                _ => State::Bogus,
+            },
+            State::Bogus => State::Bogus,
+        };
+        i += 1;
+    }
+    None
+}
+
+/// Whether an appropriate `</name` end tag starts at `at`.
+fn is_end_tag(bytes: &[u8], at: usize, name: &[u8]) -> bool {
+    bytes.get(at + 1) == Some(&b'/') && tag_name(bytes, at + 2).eq_ignore_ascii_case(name)
+}
+
+/// The first `</name` at or past `from`, as the index of its `<`.
+fn find_end_tag(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        let at = i + memchr(b'<', &bytes[i..])?;
+        if is_end_tag(bytes, at, name) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Just past a script element. Script data has escaped and double-escaped
+/// states that the other raw-text elements do not: after `<!--<script>`, an
+/// inner `</script>` only returns to the escaped state; it does not close
+/// the element and expose the remaining script text as document markup.
+fn skip_script(bytes: &[u8], lt: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+
+    let mut state = State::Data;
+    let mut i = skip_tag(bytes, lt)?;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        match state {
+            State::Data if rest.starts_with(b"<!--") => {
+                state = State::Escaped;
+                i += 4;
+            }
+            State::Data | State::Escaped if is_end_tag(bytes, i, b"script") => {
+                return skip_tag(bytes, i);
+            }
+            State::Escaped if rest.starts_with(b"-->") => {
+                state = State::Data;
+                i += 3;
+            }
+            State::Escaped
+                if rest.first() == Some(&b'<')
+                    && tag_name(bytes, i + 1).eq_ignore_ascii_case(b"script") =>
+            {
+                state = State::DoubleEscaped;
+                i += 6;
+            }
+            State::DoubleEscaped if rest.starts_with(b"-->") => {
+                state = State::Data;
+                i += 3;
+            }
+            State::DoubleEscaped if is_end_tag(bytes, i, b"script") => {
+                state = State::Escaped;
+                i += 8;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Just past a raw-text element, `lt` being its start tag's `<`. Only its
+/// own appropriate end tag closes it; every other markup spelling is text.
+fn skip_raw_text(bytes: &[u8], name: &[u8], lt: usize) -> Option<usize> {
+    if name.eq_ignore_ascii_case(b"plaintext") {
+        // PLAINTEXT switches the tokenizer for the rest of the document;
+        // even a literal `</plaintext>` is text, not an end tag.
+        return None;
+    }
+    if name.eq_ignore_ascii_case(b"script") {
+        return skip_script(bytes, lt);
+    }
+    let content = skip_tag(bytes, lt)?;
+    let close = find_end_tag(bytes, content, name)?;
+    skip_tag(bytes, close)
+}
+
+/// Just past a bogus comment, `lt` being its `<`. Unlike a tag, a bogus
+/// comment ends at the first `>` even when that byte follows a quote.
+fn skip_bogus_comment(bytes: &[u8], lt: usize) -> Option<usize> {
+    memchr(b'>', bytes.get(lt + 2..)?).map(|offset| lt + 3 + offset)
+}
+
+/// Just past a `<!…>` declaration. A DOCTYPE has quoted strings and needs
+/// quote-aware scanning; every other non-comment declaration is a bogus
+/// comment and ends at its first `>`.
+fn skip_declaration(bytes: &[u8], lt: usize) -> Option<usize> {
+    let doctype = bytes
+        .get(lt + 2..)
+        .and_then(|rest| rest.get(..7))
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"DOCTYPE"));
+    if doctype {
+        skip_doctype(bytes, lt)
+    } else {
+        skip_bogus_comment(bytes, lt)
+    }
+}
+
+/// Just past a comment, `lt` being its `<`. `-->` and the parse-error
+/// spelling `--!>` close it, and so does the parser's abrupt close of an
+/// otherwise empty comment (`<!-->`, `<!--->`). Searching only for `-->`
+/// would run either other close to EOF and hide every following title.
+fn skip_comment(bytes: &[u8], lt: usize) -> Option<usize> {
+    let body = bytes.get(lt + 4..)?;
+    let dashes = body.iter().take_while(|&&byte| byte == b'-').count();
+    if body.get(dashes) == Some(&b'>') {
+        return Some(lt + 4 + dashes + 1);
+    }
+    let mut from = lt + 4;
+    while let Some(offset) = memchr(b'>', &bytes[from..]) {
+        let gt = from + offset;
+        if bytes.get(gt - 2..gt) == Some(&b"--"[..]) || bytes.get(gt - 3..gt) == Some(&b"--!"[..]) {
+            return Some(gt + 1);
+        }
+        from = gt + 1;
+    }
+    None
+}
+
+/// Past a whole inert/foreign subtree, `lt` being its start tag's `<`.
+/// Nested opens of the same name are counted (a `<template>` inside a
+/// template, an `<svg>` inside an SVG fragment) and comments are stepped
+/// over, so a tag spelling inside one cannot close the subtree early. The
+/// self-closing spelling closes an `<svg>` (foreign content honours it)
+/// and is ignored on a `<template>` (HTML content does not), exactly as a
+/// parser reads them; `None` = the document ends inside the subtree.
+fn skip_inert_subtree(bytes: &[u8], name: &[u8], lt: usize) -> Option<usize> {
+    let foreign = name.eq_ignore_ascii_case(b"svg");
+    let (mut i, self_closing) = scan_tag(bytes, lt)?;
+    if foreign && self_closing {
+        return Some(i);
+    }
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let at = i + memchr(b'<', &bytes[i..])?;
+        match bytes.get(at + 1) {
+            Some(b'!') => {
+                i = if bytes[at..].starts_with(b"<!--") {
+                    skip_comment(bytes, at)?
+                } else if foreign && bytes[at..].starts_with(b"<![CDATA[") {
+                    // CDATA exists only in foreign content. Its body is
+                    // text through `]]>`; markup spelled there cannot
+                    // change the surrounding SVG's depth.
+                    let body = at + 9;
+                    memchr::memmem::find(bytes.get(body..)?, b"]]>")
+                        .map(|offset| body + offset + 3)?
+                } else {
+                    skip_declaration(bytes, at)?
+                };
+            }
+            Some(b'?') => i = skip_bogus_comment(bytes, at)?,
+            Some(b'/') => {
+                let after = skip_end_tag(bytes, at)?;
+                if tag_name(bytes, at + 2).eq_ignore_ascii_case(name) {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(after);
+                    }
+                }
+                i = after;
+            }
+            Some(_) => {
+                let child = tag_name(bytes, at + 1);
+                if !foreign
+                    && (child.eq_ignore_ascii_case(b"title")
+                        || RAW_TEXT_ELEMENTS
+                            .iter()
+                            .any(|raw| child.eq_ignore_ascii_case(raw)))
+                {
+                    // HTML raw text inside a template cannot open or close
+                    // template elements. Foreign SVG content has different
+                    // tokenization and deliberately does not take this arm.
+                    i = skip_raw_text(bytes, child, at)?;
+                    continue;
+                }
+                let (after, self_closing) = scan_tag(bytes, at)?;
+                if child.eq_ignore_ascii_case(name) && !(foreign && self_closing) {
+                    depth += 1;
+                }
+                i = after;
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
+/// A title's raw text with any inline markup dropped: browsers keep tags
+/// as RCDATA text, but a title carrying nested markup (`Q3 <b>Results</b>`)
+/// reads as its text content. A `<` that starts no tag (`2 < 3`) stays
+/// text.
+fn strip_markup(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    if memchr(b'<', bytes).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(offset) = memchr(b'<', &bytes[i..]) {
+        let at = i + offset;
+        let starts_tag =
+            matches!(bytes.get(at + 1), Some(byte) if byte.is_ascii_alphabetic() || *byte == b'/');
+        let close = if starts_tag {
+            skip_tag(bytes, at)
+        } else {
+            None
+        };
+        let Some(close) = close else {
+            if starts_tag {
+                // EOF in a tag drops the whole unterminated tag. It also
+                // proves no later `>` exists, so rescanning each remaining
+                // `<` would be both wrong and quadratic.
+                out.push_str(&text[last..at]);
+                return Cow::Owned(out);
+            }
+            i = at + 1;
+            continue;
+        };
+        out.push_str(&text[last..at]);
+        last = close;
+        i = close;
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+/// The title's text content, sanitized for a database column: entities
+/// decoded, C0 controls and DEL replaced with spaces (PostgreSQL cannot
+/// store a NUL, and a control character in a title is noise, not
+/// identity), Unicode whitespace collapsed to single spaces and trimmed,
+/// then truncated at `max_chars` codepoints. `None` when nothing but
+/// whitespace/controls was left.
+fn normalize_title(text: &str, max_chars: Option<usize>) -> Option<String> {
+    let unescaped = html_impl::unescape(text);
+    let limit = max_chars.unwrap_or(usize::MAX);
+    // A codepoint is at most four UTF-8 bytes, so this reserves the whole
+    // output without ever allocating past the caller's budget.
+    let mut out = String::with_capacity(unescaped.len().min(limit.saturating_mul(4)));
+    let mut emitted = 0usize;
+    let mut pending_space = false;
+    for ch in unescaped.chars() {
+        let ch = if ch.is_ascii_control() { ' ' } else { ch };
+        if ch.is_whitespace() {
+            pending_space = emitted > 0;
+            continue;
+        }
+        let needed = usize::from(pending_space) + 1;
+        if emitted + needed > limit {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            emitted += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        emitted += 1;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn pages_error(err: pdf_impl::PagesError) -> DocumentError {
@@ -5048,6 +5654,252 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none.format, "csv");
+    }
+
+    /// The title of an HTML document's bytes, no char budget: the pins'
+    /// one-liner.
+    fn title_of(html: &str) -> Option<String> {
+        html_title(html.as_bytes(), None)
+    }
+
+    #[test]
+    fn html_title_finds_the_document_title_from_a_path_like_document() {
+        // The whole-document shape: the real `<title>` is the one in the
+        // head, entities and nested markup and all.
+        assert_eq!(
+            title_of(
+                "<!DOCTYPE html><html><head><title>Q3 <b>Results</b> &amp; \
+                 &#x2014; caf&eacute;</title></head><body><p>body</p></body></html>"
+            ),
+            Some("Q3 Results & — café".to_string())
+        );
+        // Implicit head (`<title>` with no `<html>`/`<head>`), mixed-case
+        // tags, and a title attribute carrying a quoted `>`.
+        assert_eq!(title_of("<TITLE>Real</TITLE>"), Some("Real".to_string()));
+        assert_eq!(
+            title_of("<title lang=\"en\" data-x=\"a>b\">Real</title>"),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_skips_every_embedded_fake_title_context() {
+        // Review Focus #2: each trap spells a fake `<title>` first; the
+        // document's own title must still win. Each is a real parsing
+        // context, not a string-only spelling.
+        let traps = [
+            "<!-- <title>fake</title> --><title>Real</title>",
+            "<script>var s = \"<title>fake</title>\";</script><title>Real</title>",
+            "<script><!--<script></script><title>fake</title>--></script><title>Real</title>",
+            "<style>/* <title>fake</title> */</style><title>Real</title>",
+            "<noscript><title>fake</title></noscript><title>Real</title>",
+            "<template><title>fake</title></template><title>Real</title>",
+            "<svg><title>Logo</title></svg><title>Real</title>",
+            // the depth cases: a nested template / SVG fragment must not
+            // end the subtree early, so the inner fake stays skipped
+            "<template><template><title>fake</title></template><title>fake</title></template>\
+             <title>Real</title>",
+            "<svg><svg><title>Logo</title></svg><title>Logo</title></svg><title>Real</title>",
+            "<svg><![CDATA[><svg>]]></svg><title>Real</title>",
+            // an empty self-closing `<svg/>` closes (foreign content
+            // honours the spelling), so the real title after it is found
+            "<svg/><title>Real</title>",
+            "<svg><svg/></svg><title>Real</title>",
+            // No whitespace before `/>`: the slash belongs to the unquoted
+            // value, so this SVG stays open and its own title stays foreign.
+            "<svg x=y/><title>Logo</title></svg><title>Real</title>",
+            // the raw-text class beyond script/style/noscript: sample HTML
+            // shown in a textarea (or a legacy xmp/iframe/noembed/noframes
+            // block) is text, not markup
+            "<textarea><title>fake</title></textarea><title>Real</title>",
+            "<xmp><title>fake</title></xmp><title>Real</title>",
+            // Raw text inside a template cannot close it or open a nested
+            // one, even when a script string spells those tags.
+            "<template><script>var s = \"</template><title>fake</title>\";</script></template>\
+             <title>Real</title>",
+            "<template><script>var s = \"<template>\";</script></template><title>Real</title>",
+            // a fake title inside a start tag's quoted attribute value
+            "<div data-x=\"<title>fake</title>\"><title>Real</title></div>",
+            // Quotes in an attribute name or unquoted value do not open a
+            // quoted value; nor does one after `=` in before-attribute-name.
+            "<div \"><title>Real</title>",
+            "<div =\"><title>Real</title>",
+            "<div x=a\"><title>Real</title>",
+            "</div=\"><title>Real</title>",
+            "</ =x=\"><title>Real</title>",
+            "<!DOCTYPE \"><title>Real</title>",
+            "<!DOCTYPE html PUBLIC \"><title>fake</title>\"><title>Real</title>",
+        ];
+        for trap in traps {
+            assert_eq!(title_of(trap), Some("Real".to_string()), "trap: {trap}");
+        }
+        // A comment and a bogus comment are skipped whole; a title inside
+        // an unterminated comment is not a title at all.
+        assert_eq!(
+            title_of("<!DOCTYPE html><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<?xml version=\"1.0\"?><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(title_of("<!-- <title>fake</title>"), None);
+        // The parser's abrupt close of an empty comment ends it too: a
+        // `--`-only search would run `<!-->` to EOF and lose the real title.
+        assert_eq!(
+            title_of("<!--><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<!----><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // The parse-error `--!>` spelling closes a comment too, while a
+        // bogus comment ends at its first `>` even after a quote.
+        assert_eq!(
+            title_of("<!-- <title>fake</title> --!><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<!bogus \"><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // ...and the asymmetry the parser has: a self-closing `<template/>`
+        // is still an open template (HTML content ignores the spelling),
+        // so the title after it is inert content, not the document's.
+        assert_eq!(title_of("<template/><title>fake</title>"), None);
+        // `<plaintext>` is raw text to EOF: every later title is text too,
+        // including one after a literal `</plaintext>` spelling.
+        assert_eq!(title_of("<plaintext><title>fake</title>"), None);
+        assert_eq!(title_of("<plaintext></plaintext><title>fake</title>"), None);
+    }
+
+    #[test]
+    fn html_title_skips_only_whole_elements_named_like_the_skipped_ones() {
+        // `<titlex>`/`<title:x>` are different tags, not the title; a bare
+        // `<` in body text is text, not a tag, so scanning continues past
+        // it to the real title.
+        assert_eq!(
+            title_of("<titlex>no</titlex><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<p>2 <3 and 4</p><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<p>2 < 3</p><title>Real</title>"),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_normalizes_nul_controls_markup_and_whitespace() {
+        // Review Focus #3: raw NUL and C0/DEL controls become spaces (a NUL
+        // can never reach PostgreSQL), nested markup is stripped, and runs
+        // of Unicode whitespace collapse to one space with the ends trimmed.
+        let title = title_of("<title>  Q3\u{0}\u{1}\u{7f}\r\n\t  Results  </title>")
+            .expect("the control-bearing title still has text");
+        assert_eq!(title, "Q3 Results");
+        assert!(!title.contains('\u{0}'));
+        // A numeric CR reference decodes to a control character too, so the
+        // sanitization runs after the entity decode.
+        assert_eq!(title_of("<title>a&#13;b</title>"), Some("a b".to_string()));
+        // Raw lone CR and CRLF are whitespace too, not only an entity-decoded CR.
+        assert_eq!(
+            title_of("<title>a\rb\r\nc</title>"),
+            Some("a b c".to_string())
+        );
+        // A non-breaking space is Unicode whitespace: collapsed, not kept.
+        assert_eq!(title_of("<title>a&nbsp;b</title>"), Some("a b".to_string()));
+    }
+
+    #[test]
+    fn html_title_returns_none_for_empty_and_titleless_documents() {
+        for empty in [
+            "<title></title>",
+            "<title/>",
+            "<title>   </title>",
+            "<title>\u{0}\u{1}</title>",
+            "<html><head></head><body>no title</body></html>",
+            "",
+            // an unterminated start tag is not an element (the parser
+            // drops it), so it yields no title
+            "<title",
+        ] {
+            assert_eq!(title_of(empty), None, "document: {empty:?}");
+        }
+    }
+
+    #[test]
+    fn html_title_takes_the_first_element_and_runs_to_eof_when_unclosed() {
+        assert_eq!(
+            title_of("<title>First</title><title>Second</title>"),
+            Some("First".to_string())
+        );
+        assert_eq!(title_of("<title>Open"), Some("Open".to_string()));
+        // EOF inside nested markup drops that unterminated tag rather than
+        // leaking its spelling into the normalized title.
+        assert_eq!(title_of("<title>before <b"), Some("before".to_string()));
+        // An RCDATA end tag needs a name boundary: `</titlex>` does not
+        // close the element, so the text runs on to `</title>` (with the
+        // tag syntax stripped, like any other nested markup).
+        assert_eq!(
+            title_of("<title>Open</titlex>still</title>"),
+            Some("Openstill".to_string())
+        );
+        assert_eq!(
+            title_of("<title>a</title ><title>b</title>"),
+            Some("a".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_truncates_at_a_codepoint_budget() {
+        let html = "<title>Quarterly Results</title>";
+        assert_eq!(
+            html_title(html.as_bytes(), Some(9)),
+            Some("Quarterly".to_string())
+        );
+        // a cut that would leave a trailing space trims it
+        assert_eq!(
+            html_title(html.as_bytes(), Some(10)),
+            Some("Quarterly".to_string())
+        );
+        // multibyte codepoints truncate on their own boundary, never
+        // splitting a character
+        let japanese = "<title>日本語のテキスト</title>";
+        assert_eq!(
+            html_title(japanese.as_bytes(), Some(3)),
+            Some("日本語".to_string())
+        );
+        // Markup stripping and entity decoding precede the budget.
+        assert_eq!(
+            html_title("<title>Q3 <b>Results</b></title>".as_bytes(), Some(10)),
+            Some("Q3 Results".to_string())
+        );
+        assert_eq!(
+            html_title("<title>&amp;x</title>".as_bytes(), Some(1)),
+            Some("&".to_string())
+        );
+        // a budget past the title changes nothing; zero admits nothing
+        assert_eq!(
+            html_title(html.as_bytes(), Some(99)),
+            Some("Quarterly Results".to_string())
+        );
+        assert_eq!(html_title(html.as_bytes(), Some(0)), None);
+    }
+
+    #[test]
+    fn html_title_decodes_lossily_and_strips_the_bom() {
+        // The HTML lane's UTF-8 contract: invalid sequences become U+FFFD.
+        let mut bytes = b"<title>caf\xe9".to_vec();
+        bytes.extend_from_slice(b"</title>");
+        assert_eq!(html_title(&bytes, None), Some("caf\u{fffd}".to_string()));
+        // A BOM is an encoding signature, not title text.
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend_from_slice(b"<title>Real</title>");
+        assert_eq!(html_title(&bom, None), Some("Real".to_string()));
     }
 
     #[test]

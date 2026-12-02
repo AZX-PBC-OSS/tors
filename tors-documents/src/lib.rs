@@ -5558,6 +5558,68 @@ fn convert(
     Ok((converted.format, converted.output))
 }
 
+/// `tors.documents.html_title(path=None, *, data=None, max_bytes=None,
+/// max_chars=None) -> str | None` (or `html_title(data=...)`): the
+/// document's own `<title>` text, read from a file or from bytes.
+///
+/// Exactly one of `path` (a regular file: FIFOs, devices, and sockets are
+/// refused before the read, and the read is bounded) or `data` (the
+/// page's bytes: no name to consult). `None` is the ordinary answer for a
+/// document with no title, an empty one, or one holding only
+/// whitespace/controls: not an error.
+///
+/// The scan is a linear, zero-DOM pass ([`documents_impl::html_title`]):
+/// comments, bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text
+/// elements (`<script>`, `<style>`, `<noscript>`, `<textarea>`,
+/// `<xmp>`/`<iframe>`/`<noembed>`/`<noframes>`/`<plaintext>`), and the
+/// inert/foreign subtrees (`<template>`, `<svg>`) are skipped whole, so a
+/// `<title>` spelling embedded in any of them never wins, and the first
+/// real `<title>` element does. The extracted text is markup-stripped
+/// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded, and sanitized
+/// for a database column: C0 controls and DEL become spaces (a NUL can
+/// never survive into PostgreSQL), Unicode whitespace collapses to single
+/// spaces and trims, and `max_chars` truncates at that many codepoints
+/// (a positive int: `0` and negatives are refused, not silently empty).
+///
+/// `max_bytes` is binding on every lane before a byte is read (path) or
+/// copied (data); with `None`, the `path=` read is bounded by the HTML
+/// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
+/// holds) is scanned as given. Apart from the input copy/decode, temporary
+/// buffers are raw-title-sized; `max_chars` bounds the returned string, not
+/// those pre-truncation buffers.
+///
+/// `data=` is strict `bytes` (anything else a `TypeError` naming the
+/// argument and the type only, the shared source-spine convention).
+///
+/// GIL model: the whole argument marshalling under the GIL (`parse_source`,
+/// `parse_max_bytes`, `parse_max_chars`), the whole read+scan pass under
+/// one `py.detach`, then the `str | None` return.
+#[pyfunction(signature = (path = None, *, data = None, max_bytes = None, max_chars = None))]
+pub fn html_title(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+    max_chars: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<String>> {
+    let source = parse_source(path, data, "html_title")?;
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_chars = parse_max_chars(max_chars)?;
+    match py.detach(move || {
+        // The HTML lane's read gate: `format` settles the provisional
+        // ceiling (html is a metered lane, so `None` reads under the 32
+        // MiB default), and an explicit `max_bytes` binds either lane
+        // before the read or the copy.
+        let (bytes, _) = source
+            .into_input(max_bytes, Some("html"), Backend::Auto)
+            .map_err(input_document_error)?;
+        Ok(documents_impl::html_title(&bytes, max_chars))
+    }) {
+        Ok(title) => Ok(title),
+        Err(err) => Err(document_error(py, err)?),
+    }
+}
+
 /// `tors.documents.sniff(data) -> str | None`: the standalone
 /// content-marker format detector: what `to_markdown`/`to_text` would
 /// resolve these bytes to from content alone, with no path and no
@@ -6280,43 +6342,74 @@ fn parse_max_bytes_on(
     max_bytes: Option<&Bound<'_, PyAny>>,
     zero: ZeroRefusal,
 ) -> PyResult<Option<usize>> {
-    let Some(max_bytes) = max_bytes else {
+    parse_positive_count(
+        max_bytes,
+        "max_bytes",
+        "the input ceiling in bytes, binding on every lane when explicit",
+        zero,
+    )
+}
+
+/// The positive-int marshal `max_bytes=` and `max_chars=` share: `None`
+/// passes through, a wrong type is a `TypeError` naming the argument (bool
+/// first: it launders as an int), a non-positive value a `ValueError`
+/// naming the argument and the value, and an i64-overflowing int a
+/// `ValueError`. `detail` is the argument's own description, so each
+/// message says what the count is for without the two spellings drifting.
+fn parse_positive_count(
+    value: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    detail: &str,
+    zero: ZeroRefusal,
+) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
         return Ok(None);
     };
-    if max_bytes.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "max_bytes must be an int (the input ceiling in bytes, binding on every lane \
-             when explicit), not a bool",
-        ));
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an int ({detail}), not a bool"
+        )));
     }
-    let Ok(limit) = max_bytes.extract::<i64>() else {
-        if max_bytes.cast::<PyInt>().is_ok() {
+    let Ok(count) = value.extract::<i64>() else {
+        if value.cast::<PyInt>().is_ok() {
             return Err(PyValueError::new_err(format!(
-                "max_bytes {} is too large",
-                py_repr(max_bytes)
+                "{name} {} is too large",
+                py_repr(value)
             )));
         }
         return Err(PyTypeError::new_err(format!(
-            "max_bytes must be an int (the input ceiling in bytes, binding on every lane \
-             when explicit), not {}",
-            py_repr(max_bytes)
+            "{name} must be an int ({detail}), not {}",
+            py_repr(value)
         )));
     };
-    // Negative budgets are refused at the parse on EVERY surface,
+    // Negative counts are refused at the parse on EVERY surface,
     // `page_geometry` included: they are unrepresentable in the core's
-    // `usize` budget, so they are argument-contract refusals (the same
+    // `usize` count, so they are argument-contract refusals (the same
     // class as a non-int), not sequenced value refusals — zero is the
     // only representable value refusal, and only it can sequence.
-    if limit < 0 || (limit == 0 && matches!(zero, ZeroRefusal::Binding)) {
+    if count < 0 || (count == 0 && matches!(zero, ZeroRefusal::Binding)) {
         return Err(PyValueError::new_err(format!(
-            "max_bytes must be positive (the input ceiling in bytes, binding on every lane \
-             when explicit), not {limit}"
+            "{name} must be positive ({detail}), not {count}"
         )));
     }
-    // Belt-and-braces (wheels are 64-bit-only): a 32-bit `as` would silently lower the caller's budget.
-    let limit = usize::try_from(limit)
-        .map_err(|_| PyValueError::new_err(format!("max_bytes {limit} is too large")))?;
-    Ok(Some(limit))
+    // Belt-and-braces (wheels are 64-bit-only): a 32-bit `as` would silently lower the caller's count.
+    let count = usize::try_from(count)
+        .map_err(|_| PyValueError::new_err(format!("{name} {count} is too large")))?;
+    Ok(Some(count))
+}
+
+/// Marshal the `max_chars=` argument under the GIL: `None` (the whole
+/// title) or the positive codepoint budget a caller truncates to. Same
+/// type-vs-value convention as `max_bytes=`: a bool/non-int is a
+/// `TypeError`, zero or a negative count a `ValueError`, both naming the
+/// argument.
+fn parse_max_chars(max_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_chars,
+        "max_chars",
+        "the maximum number of title characters",
+        ZeroRefusal::Binding,
+    )
 }
 
 /// Parse and validate the `backend=` argument under the GIL, before any
@@ -6769,6 +6862,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_security, m)?)?;
     m.add_function(wrap_pyfunction!(to_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(to_text, m)?)?;
+    m.add_function(wrap_pyfunction!(html_title, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
     Ok(())
 }

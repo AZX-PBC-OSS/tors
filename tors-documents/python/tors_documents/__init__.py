@@ -78,6 +78,7 @@ from tors_documents._tors_documents import PdfClassification as _NativePdfClassi
 # checkouts).
 from tors_documents._tors_documents import __version__ as __version__
 from tors_documents._tors_documents import document_structure as _native_document_structure
+from tors_documents._tors_documents import html_title as _native_html_title
 from tors_documents._tors_documents import page_geometry as _native_page_geometry
 from tors_documents._tors_documents import page_images as _native_page_images
 from tors_documents._tors_documents import page_layout as _native_page_layout
@@ -143,6 +144,7 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "document_structure",
+    "html_title",
     "page_geometry",
     "page_images",
     "page_layout",
@@ -332,6 +334,39 @@ def to_text(
         exclude_tags,
     )
     return Format(resolved), text
+
+
+def html_title(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    max_bytes: int | None = None,
+    max_chars: int | None = None,
+) -> str | None:
+    """The document's own ``<title>`` text from a file or from bytes, by a
+    linear, zero-DOM scan (the full contract is the native function's
+    docstring). Exactly one of ``path`` (a regular file: FIFOs, devices,
+    and sockets are refused before the read) or ``data`` (the page's
+    bytes). ``None`` is the ordinary answer for a document with no title,
+    an empty one, or one holding only whitespace/controls.
+
+    Fake titles never win: comments, ``<!DOCTYPE …>``/``<?…?>`` bogus
+    comments, the raw-text elements (``<script>``/``<style>``/
+    ``<noscript>``/``<textarea>``/``<xmp>``/…), and the inert/foreign
+    subtrees (``<template>``/``<svg>``) are skipped whole, so the first
+    real ``<title>`` element supplies the text. Nested markup is stripped (``Q3 <b>Results</b>``
+    reads as ``Q3 Results``), entities are decoded, C0 controls and DEL
+    become spaces (a NUL can never reach PostgreSQL), whitespace collapses
+    to single spaces, and ``max_chars`` truncates at that many codepoints
+    (a positive int: ``0`` and negatives are refused). ``max_bytes`` binds
+    before any read or copy; with ``None`` a ``path=`` read is bounded by
+    the HTML lane's 32 MiB default ceiling."""
+    return _native_html_title(
+        _coerce_path(path),
+        data=data,
+        max_bytes=max_bytes,
+        max_chars=max_chars,
+    )
 
 
 def sniff(data: bytes) -> Format | None:

@@ -838,6 +838,25 @@ def to_text(
     process (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
 
+def html_title(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    max_bytes: int | None = None,
+    max_chars: int | None = None,
+) -> str | None:
+    """The document's own ``<title>`` text from a file or from bytes, by a
+    linear, zero-DOM scan. Exactly one of ``path=`` (a regular file) or
+    ``data=``; ``None`` = no title, an empty one, or one holding only
+    whitespace/controls. Fake titles in comments, ``<!DOCTYPE …>`` bogus
+    comments, ``<script>``/``<style>``/``<noscript>``/``<textarea>``/``<xmp>``/…, and
+    ``<template>``/``<svg>`` subtrees never win; nested markup is stripped,
+    entities decoded, C0 controls and DEL become spaces (no NUL survives),
+    whitespace collapses, and ``max_chars`` truncates at that many
+    codepoints (positive). ``max_bytes`` binds before the read or copy; a
+    ``path=`` read under ``None`` is bounded by the HTML lane's 32 MiB
+    default ceiling. Runs GIL-free."""
+
 def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what
     ``to_markdown`` would resolve ``data`` to with no path and no

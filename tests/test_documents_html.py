@@ -1,5 +1,4 @@
-"""The HTML lane's ``exclude_tags`` contract: validated subtree exclusion on
-the conversion pair, plus the canonical ``HTML_BOILERPLATE_TAGS`` set.
+"""The HTML lane's ``exclude_tags`` and ``html_title`` contract.
 
 What this gate pins:
 
@@ -23,9 +22,18 @@ What this gate pins:
   claim) and one that keeps yielding is refused at the cap, and a
   non-empty list on a non-HTML format is a ``ValueError`` instead of a
   silently ignored argument.
-- the async twins: both ``aio`` modules carry ``exclude_tags`` through the
-  thread hop with the same answers (and the same refusals) as the sync
-  spellings.
+- the async twins: both ``aio`` modules carry ``exclude_tags`` and
+  ``html_title`` through the thread hop with the same answers (and the
+  same refusals) as the sync spellings.
+- the title scanner: the document's own ``<title>`` text from ``path=``
+  and ``data=``; every embedded fake-title context skipped (comments,
+  script/style/noscript/textarea raw text, nested template/SVG, a start tag's
+  quoted attribute); NUL/C0/DEL sanitized to spaces, nested markup
+  stripped, entities decoded, whitespace collapsed; empty/control-only
+  and missing titles ``None``; ``max_chars`` codepoint truncation and its
+  positive-int validation; ``max_bytes`` binding before the read and the
+  copy; the shared source-spine refusals (``path``/``data`` exclusivity,
+  strict ``bytes``, non-regular files).
 """
 
 from __future__ import annotations
@@ -40,7 +48,7 @@ import pytest
 try:  # the payload wheel (tors[documents])
     import tors_documents
     from tors_documents import aio as payload_aio
-    from tors_documents import to_markdown, to_text
+    from tors_documents import html_title, to_markdown, to_text
 
     import tors.documents as documents
     from tors.documents import aio as shim_aio
@@ -128,6 +136,11 @@ class TestTheExport:
         assert documents.HTML_BOILERPLATE_TAGS is tors_documents.HTML_BOILERPLATE_TAGS
         assert "HTML_BOILERPLATE_TAGS" in documents.__all__
         assert "HTML_BOILERPLATE_TAGS" in tors_documents.__all__
+
+    def test_html_title_is_the_same_callable_on_both_modules(self) -> None:
+        assert "html_title" in documents.__all__
+        assert "html_title" in tors_documents.__all__
+        assert documents.html_title is html_title
 
 
 class TestExclusion:
@@ -456,3 +469,240 @@ class TestAsyncTwins:
                     data=HTML_PAGE.encode(), format="html", exclude_tags=["nav a"]
                 )
             )
+
+
+# The title-scanning gate's fixtures. TITLE_PAGE is a whole document whose
+# head carries the real title (entities and all) ahead of a body; the traps
+# below each spell a fake `<title>` in a context that is not the document's
+# title element, always in front of the real one.
+TITLE_PAGE = (
+    "<!DOCTYPE html><html><head>"
+    "<title>Quarterly report &amp; appendices &#x2014; caf&eacute;</title>"
+    "</head><body><h1>Pump overhaul</h1></body></html>"
+)
+TITLE_PAGE_TITLE = "Quarterly report & appendices — café"
+
+FAKE_TITLE_TRAPS = {
+    "comment": "<!-- <title>fake</title> -->",
+    "script": '<script>var s = "<title>fake</title>";</script>',
+    # An inner </script> in double-escaped script data changes the
+    # tokenizer state; it does not close the script element.
+    "script-double-escaped": (
+        "<script><!--<script></script><title>fake</title>--></script>"
+    ),
+    "style": "<style>/* <title>fake</title> */</style>",
+    "noscript": "<noscript><title>fake</title></noscript>",
+    "template": "<template><title>fake</title></template>",
+    "nested-template": (
+        "<template><template><title>fake</title></template>"
+        "<title>fake</title></template>"
+    ),
+    "svg": "<svg><title>Logo</title></svg>",
+    "nested-svg": "<svg><svg><title>Logo</title></svg><title>Logo</title></svg>",
+    # CDATA is text in foreign content: an SVG spelling inside it cannot
+    # add depth and hide the document title that follows the real SVG.
+    "svg-cdata": "<svg><![CDATA[><svg>]]></svg>",
+    # With no whitespace before />, the slash is part of the unquoted value,
+    # not a self-closing flag; the SVG title remains foreign content.
+    "svg-unquoted-value-slash": '<svg x=y/><title>Logo</title></svg>',
+    "attribute": '<div data-x="<title>fake</title>"></div>',
+    "textarea": "<textarea><title>fake</title></textarea>",
+    # HTML closes a comment on --!> as well as -->; treating the former as
+    # unterminated hides the document title that follows it.
+    "comment-end-bang": "<!-- <title>fake</title> --!>",
+    # HTML raw text inside a template is still raw text: markup spelled by
+    # a script string can neither close nor open a template element.
+    "template-script-close": (
+        '<template><script>var s = "</template><title>fake</title>";'
+        "</script></template>"
+    ),
+    "template-script-open": '<template><script>var s = "<template>";</script></template>',
+    # Quotes only open quoted values in HTML's before-attribute-value state.
+    # In an attribute name or an unquoted value they are parse-error text,
+    # so the following > still closes the tag and exposes the real title.
+    "attribute-name-quote": '<div ">',
+    "before-attribute-name-equals": '<div =">',
+    "unquoted-attribute-quote": '<div x=a">',
+    "end-tag-name-equals": '</div=">',
+    # A non-letter after </ starts a bogus comment, whose first > closes
+    # it; the quote after = does not open an attribute value.
+    "bogus-end-tag": '</ =x=">',
+    # A bogus comment ends at its first >; quotes have no special meaning.
+    "bogus-comment-quoted-gt": '<!bogus ">',
+    # So does a malformed DOCTYPE once it enters its bogus state. A valid
+    # public identifier is the opposite arm: its quoted > is genuinely text.
+    "doctype-malformed-quote": '<!DOCTYPE ">',
+    "doctype-quoted-public-id": '<!DOCTYPE html PUBLIC "><title>fake</title>">',
+}
+
+
+class TestHtmlTitle:
+    def test_the_title_comes_from_both_the_path_and_data_spellings(self, tmp_path: Path) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(TITLE_PAGE, encoding="utf-8")
+
+        assert documents.html_title(page) == TITLE_PAGE_TITLE
+        assert documents.html_title(data=TITLE_PAGE.encode()) == TITLE_PAGE_TITLE
+        assert html_title(data=TITLE_PAGE.encode()) == TITLE_PAGE_TITLE
+
+    @pytest.mark.parametrize("trap", list(FAKE_TITLE_TRAPS.values()), ids=list(FAKE_TITLE_TRAPS))
+    def test_an_embedded_fake_title_never_wins(self, trap: str) -> None:
+        """Review Focus #2: a `<title>` spelling inside a comment, a raw-text
+        element, an inert/foreign subtree (nested included), or a start tag's
+        quoted attribute is never an element, so the document's own title
+        wins."""
+        page = f"<!DOCTYPE html><html><head>{trap}<title>Real</title></head><body></body></html>"
+        assert documents.html_title(data=page.encode()) == "Real"
+
+    def test_a_title_inside_an_unterminated_comment_is_not_a_title(self) -> None:
+        assert documents.html_title(data=b"<!-- <title>fake</title>") is None
+
+    def test_plaintext_has_no_end_tag(self) -> None:
+        assert documents.html_title(data=b"<plaintext></plaintext><title>fake</title>") is None
+
+    def test_the_first_title_wins_and_an_unclosed_title_runs_to_eof(self) -> None:
+        assert documents.html_title(data=b"<title>First</title><title>Second</title>") == "First"
+        assert documents.html_title(data=b"<title>Open") == "Open"
+
+    def test_an_unterminated_nested_tag_is_dropped_at_eof(self) -> None:
+        assert documents.html_title(data=b"<title>before <b") == "before"
+
+    def test_implicit_head_and_case_insensitive_title_tags(self) -> None:
+        assert documents.html_title(data=b"<TITLE>Real</TITLE>") == "Real"
+
+    def test_raw_cr_and_crlf_are_whitespace(self) -> None:
+        assert documents.html_title(data=b"<title>a\rb\r\nc</title>") == "a b c"
+
+    def test_the_output_is_sanitized_for_a_database_column(self) -> None:
+        """Review Focus #3: nested markup stripped, entities decoded, raw NUL
+        and C0/DEL controls replaced with spaces (a NUL never survives), and
+        Unicode whitespace collapsed and trimmed."""
+        page = "<title>  Q3 \x00<b>Results</b>  \x01\x7f\r\n &amp;  caf&eacute;  </title>"
+
+        title = documents.html_title(data=page.encode())
+
+        assert title == "Q3 Results & café"
+        assert "\x00" not in title
+        # a numeric reference to a control character decodes to CR, which the
+        # sanitization (running after the entity decode) turns into a space
+        assert documents.html_title(data=b"<title>a&#13;b</title>") == "a b"
+        # a non-breaking space is Unicode whitespace: collapsed, not kept
+        assert documents.html_title(data=b"<title>a&nbsp;b</title>") == "a b"
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            b"<title></title>",
+            b"<title/>",
+            b"<title>   </title>",
+            b"<title>\x00\x01</title>",
+            b"<html><body>no title here</body></html>",
+            b"",
+        ],
+        ids=["empty", "self-closing", "whitespace", "controls-only", "no-title", "empty-input"],
+    )
+    def test_a_title_less_document_is_none_not_an_error(self, document: bytes) -> None:
+        assert documents.html_title(data=document) is None
+
+    def test_max_chars_truncates_at_codepoints_never_mid_character(self) -> None:
+        html = b"<title>Quarterly Results</title>"
+        assert documents.html_title(data=html, max_chars=9) == "Quarterly"
+        # a cut that would land on a space drops it
+        assert documents.html_title(data=html, max_chars=10) == "Quarterly"
+        assert documents.html_title(data=html, max_chars=99) == "Quarterly Results"
+        multibyte = "<title>日本語のテキスト</title>".encode()
+        assert documents.html_title(data=multibyte, max_chars=3) == "日本語"
+        # Markup stripping and entity decoding precede the codepoint budget.
+        assert (
+            documents.html_title(data=b"<title>Q3 <b>Results</b></title>", max_chars=10)
+            == "Q3 Results"
+        )
+        assert documents.html_title(data=b"<title>&amp;x</title>", max_chars=1) == "&"
+
+    @pytest.mark.parametrize(
+        ("bad", "error"),
+        [
+            (0, ValueError),
+            (-1, ValueError),
+            (2**70, ValueError),
+            (True, TypeError),
+            (1.5, TypeError),
+            ("5", TypeError),
+        ],
+        ids=["zero", "negative", "too-large", "bool", "float", "str"],
+    )
+    def test_max_chars_must_be_a_positive_int(
+        self, bad: object, error: type[Exception]
+    ) -> None:
+        with pytest.raises(error, match="max_chars"):
+            documents.html_title(data=b"<title>Real</title>", max_chars=bad)
+
+    def test_max_bytes_binds_before_the_read_and_before_the_copy(self, tmp_path: Path) -> None:
+        page = tmp_path / "report.html"
+        page.write_bytes(TITLE_PAGE.encode())
+        budget = len(TITLE_PAGE.encode())
+
+        assert documents.html_title(page, max_bytes=budget) == TITLE_PAGE_TITLE
+        for call in (
+            lambda: documents.html_title(page, max_bytes=budget - 1),
+            lambda: documents.html_title(data=TITLE_PAGE.encode(), max_bytes=budget - 1),
+        ):
+            with pytest.raises(ValueError, match="max_bytes"):
+                call()
+
+    def test_max_chars_is_validated_before_anything_is_read(self, tmp_path: Path) -> None:
+        """The argument contract runs under the GIL, before the detached pass:
+        a bad budget on an absent path answers its own refusal, not the file
+        error (nothing was read for a call that could never run)."""
+        with pytest.raises(ValueError, match="max_chars"):
+            documents.html_title(tmp_path / "absent.html", max_chars=0)
+
+    def test_path_and_data_are_exclusive_and_data_is_strict_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(TITLE_PAGE, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="either path or data"):
+            documents.html_title(page, data=TITLE_PAGE.encode())
+        with pytest.raises(TypeError, match="missing required argument"):
+            documents.html_title()
+        for not_bytes in (bytearray(b"<title>x</title>"), "<title>x</title>", 5):
+            with pytest.raises(TypeError, match="data must be bytes"):
+                documents.html_title(data=not_bytes)
+
+    def test_a_non_regular_path_is_refused_before_the_read(self) -> None:
+        with pytest.raises(ValueError, match="path must name a regular file"):
+            documents.html_title("/dev/null")
+
+    def test_a_path_read_under_no_budget_is_bounded_by_the_html_lane_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """The docstring's documented read bound: under ``max_bytes=None`` a
+        ``path=`` call reads under the HTML lane's 32 MiB default ceiling
+        (the phase-2 provisional refusal), while the same bytes handed as
+        ``data=`` are scanned: the caller already holds them and the scan is
+        linear, so no read ceiling applies."""
+        page = tmp_path / "huge.html"
+        page.write_bytes(b"<title>Real</title>" + b"<p>filler</p>" * 3_000_000)
+        assert page.stat().st_size > 32 * 1024 * 1024
+
+        with pytest.raises(ValueError, match="default read ceiling"):
+            documents.html_title(page)
+        assert documents.html_title(data=page.read_bytes()) == "Real"
+
+
+class TestHtmlTitleAsyncTwins:
+    @pytest.mark.parametrize("aio_module", [payload_aio, shim_aio], ids=["payload", "shim"])
+    def test_both_aio_modules_carry_html_title(
+        self, aio_module: ModuleType, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(TITLE_PAGE, encoding="utf-8")
+
+        assert asyncio.run(aio_module.html_title(data=TITLE_PAGE.encode())) == TITLE_PAGE_TITLE
+        assert asyncio.run(aio_module.html_title(page, max_chars=9)) == "Quarterly"
+
+    def test_the_async_spelling_surfaces_the_same_refusals(self) -> None:
+        with pytest.raises(ValueError, match="max_chars"):
+            asyncio.run(payload_aio.html_title(data=b"<title>Real</title>", max_chars=0))

@@ -62,6 +62,7 @@ from typing import Any
 import pytest
 from tors_documents import (
     document_structure,
+    html_title,
     page_geometry,
     page_layout,
     page_tables,
@@ -182,6 +183,7 @@ class TestNonRegularPathsAreTypedRefusals:
         for call in (
             to_markdown,
             to_text,
+            html_title,
             page_geometry,
             page_layout,
             page_tables,
@@ -440,6 +442,7 @@ class TestNulInPathIsAValueError:
         for call in (
             to_markdown,
             to_text,
+            html_title,
             page_geometry,
             page_layout,
             page_tables,
@@ -481,6 +484,7 @@ class TestPathCoercionNamesTheArgument:
         [
             to_markdown,
             to_text,
+            html_title,
             page_geometry,
             page_layout,
             page_tables,

@@ -63,6 +63,7 @@ _WRAPPED = (
     "pdf_security",
     "to_markdown",
     "to_text",
+    "html_title",
 )
 
 

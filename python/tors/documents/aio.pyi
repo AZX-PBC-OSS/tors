@@ -57,6 +57,13 @@ async def to_text(
     max_bytes: int | None = ...,
     exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
+async def html_title(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    max_bytes: int | None = ...,
+    max_chars: int | None = ...,
+) -> str | None: ...
 async def pdf_extract(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,
