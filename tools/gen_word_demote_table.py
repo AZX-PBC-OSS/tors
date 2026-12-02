@@ -14,8 +14,8 @@ folds it to sorted non-adjacent (lo, hi) ranges, and diffs against the
 committed WORD_DEMOTE_RANGES table. Exits nonzero on any drift, printing
 the Rust replacement block.
 
-Pinned inputs the committed table was generated against (2026-09-12):
-    PINNED_RUSTC = 1.98.1, PINNED_UNIDATA = 16.0.0, CPython 3.14.
+Pinned inputs the committed table was generated against (2026-12-01):
+    PINNED_RUSTC = 1.100, PINNED_UNIDATA = 16.0.0, CPython 3.14.
 On an older interpreter the only possible divergence is on codepoints the
 older UCD leaves unassigned; a rustc that adopts a newer UCD can classify
 newly-assigned Other_Alphabetic codepoints the table does not list. Either
@@ -31,7 +31,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-PINNED_RUSTC = "1.98.1"
+PINNED_RUSTC = "1.100"
 PINNED_UNIDATA = "16.0.0"
 
 WORD = re.compile(r"\w")
