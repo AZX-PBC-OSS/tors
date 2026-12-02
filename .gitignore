@@ -32,3 +32,12 @@ build/
 /.serena/
 .worktrees/
 tors-documents/target/
+
+# tors-wasm is a standalone crate (its own lockfile and target dir) and its
+# JavaScript package is built by wasm-pack/npm: the compiled module, the
+# bundled dist, and installed dependencies are build state, never shipped from
+# this tree.
+/tors-wasm/target/
+/tors-wasm/js/pkg/
+/tors-wasm/js/dist/
+/tors-wasm/js/node_modules/
