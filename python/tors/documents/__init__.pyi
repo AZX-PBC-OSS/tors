@@ -17,6 +17,7 @@ change; the runtime surface is the payload's either way)."""
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from enum import Enum
 
 __version__: str
@@ -26,6 +27,12 @@ so they cannot drift apart. Runtime nuance: the re-export exists only
 where the payload is installed (a base-only install refuses the whole
 module with the install hint), so a base-only type check resolves this
 declaration without a runtime behind it."""
+
+HTML_BOILERPLATE_TAGS: tuple[str, ...]
+"""The canonical HTML boilerplate element set for ``exclude_tags=``: the
+chrome a web page wraps around its own content (navigation, sidebars,
+footers) plus the inert/scripting blocks. Excluding an element drops it with
+every descendant, so one call turns a fetched page into its article text."""
 
 class Backend(str, Enum):
     """The engine selector: ``AUTO`` routes by the measured table,
@@ -807,6 +814,7 @@ def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document (pdf, doc/docx, xls/xlsx,
     ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html) to GitHub-Flavored
@@ -816,6 +824,9 @@ def to_markdown(
     an explicit ``max_bytes=`` is binding on every engine lane, checked
     before a byte is read or copied, while ``None`` keeps the 32 MiB
     default (enforced after the read, on the anydoc/oxide lanes only).
+    ``exclude_tags=`` drops HTML elements and all of their descendants
+    before anything renders (``HTML_BOILERPLATE_TAGS`` is the ready-made
+    web-page set); a non-HTML format refuses a non-empty list.
     Returns ``(Format, markdown)``: the format the conversion actually
     used. The whole read+sniff+convert pass runs GIL-free. ⚠ A malformed
     PDF can crash the process (uncatchable native stack exhaustion in the
@@ -829,9 +840,11 @@ def to_text(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """The same conversion, routing, source, ``pages=``, ``password=``,
-    and ``max_bytes=`` semantics as ``to_markdown``, with the markdown
+    ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
+    with the markdown
     normalized to plain text: one text shape for every format and
     engine. Returns ``(Format, text)``. ⚠ A malformed PDF can crash the
     process (uncatchable native stack exhaustion in the pdf_oxide engine):

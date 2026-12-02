@@ -368,6 +368,19 @@ def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: s
     )
     if done.returncode == 0 and "CONVERTED" in done.stdout:
         hwm_line = next(line for line in done.stdout.splitlines() if "hwm=" in line)
+        # The ceiling is only measurable where procfs exists: the probe's
+        # documented `ru_maxrss` fallback reports a fork-inherited watermark
+        # (the pytest parent's peak, in bytes on Darwin), so this host skips
+        # the measurement with its reason instead of judging a bound it
+        # cannot see; the refusal/no-crash contract above still ran, and the
+        # Linux leg gates the ceiling.
+        if "source=VmHWM" not in hwm_line:
+            pytest.skip(
+                "peak RSS is only measurable where /proc/self/status exists: this "
+                "host's probe fell back to ru_maxrss (a fork-inherited watermark "
+                "that reports the parent's peak, in bytes): the Linux leg gates "
+                "the bound"
+            )
         peak = int(hwm_line.split("hwm=")[1].split()[0])
         assert peak < _BOMB_RSS_CAP_KB, (
             f"the hostile zip CONVERTED ({detail}) at {peak} kB peak RSS (pre-fix red: "

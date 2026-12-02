@@ -272,6 +272,10 @@ pub enum DocumentError {
     /// format, the `anydoc` PDF lane, or (from `pdf_impl`) an out-of-range
     /// or empty selection.
     Pages(String),
+    /// `exclude_tags=` was given for a non-HTML conversion. The HTML lane
+    /// is the only one with an element tree to exclude from, so on any
+    /// other format the exclusion could only be ignored: never silently.
+    ExcludeTags(String),
     /// anydoc's page-precise signal that these pages are image-only and need
     /// OCR: routing information, not a generic failure: the caller's chain
     /// should send this document to its OCR stage. `pages` holds 0-based
@@ -300,6 +304,7 @@ impl std::fmt::Display for DocumentError {
                 "backend {backend:?} cannot read format {format:?}: use backend='auto'"
             ),
             DocumentError::Pages(what) => write!(f, "{what}"),
+            DocumentError::ExcludeTags(what) => write!(f, "{what}"),
             DocumentError::NeedsOcr { pages, page_count } => write!(
                 f,
                 "pages {} of {page_count} need OCR (indices are 0-based, like pages=): \
@@ -622,7 +627,7 @@ fn resolved_name(kind: Kind, bytes: &[u8]) -> &'static str {
 /// The caller-tuned conversion knobs beyond the routing arguments: one
 /// struct so later knobs (an HTML title mode, positioned-output shape,
 /// …) extend the surface without re-breaking every signature. `Default`
-/// is the measured-safe posture: no password, the default input ceiling.
+/// is the measured-safe posture: no password, no exclusions, the default input ceiling.
 #[derive(Default)]
 pub struct ConvertOptions<'a> {
     /// The PDF's password, when it is encrypted. `None` keeps pdf_oxide's
@@ -656,6 +661,19 @@ pub struct ConvertOptions<'a> {
     /// output-size cap beyond those. The pdf_oxide lane is unmetered by
     /// this knob: its own limits govern.
     pub max_bytes: Option<usize>,
+    /// HTML elements to drop from the conversion, with all of their
+    /// nested descendants: the caller's boilerplate filter (navigation,
+    /// sidebars, footers, scripts, styles) for web-page ingestion, applied
+    /// by the HTML lane before its DOM walk renders anything. Each entry
+    /// is one CSS type selector (a bare tag name, lowercased and
+    /// validated by the binding layer: the engine silently skips a
+    /// selector it cannot parse, which would pass excluded content
+    /// straight through). `None` or an empty list leaves the conversion
+    /// unchanged; a non-empty list on any other format is a
+    /// [`DocumentError`] refusal, mirroring `pages=`: a silently-ignored
+    /// exclusion would leave the boilerplate the caller asked to drop in
+    /// the output.
+    pub exclude_tags: Option<&'a [String]>,
 }
 
 /// Convert document bytes to GitHub-Flavored Markdown on the routed (or
@@ -683,7 +701,7 @@ pub fn to_markdown(
     )
 }
 
-/// [`to_markdown`] with the caller-tuned knobs (password, input ceiling).
+/// [`to_markdown`] with the caller-tuned knobs (password, input ceiling, HTML exclusions).
 pub fn to_markdown_with<'a>(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -721,7 +739,7 @@ pub fn to_text(
     )
 }
 
-/// [`to_text`] with the caller-tuned knobs (password, input ceiling).
+/// [`to_text`] with the caller-tuned knobs (password, input ceiling, HTML exclusions).
 pub fn to_text_with<'a>(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -810,6 +828,15 @@ fn convert(
                 .into(),
         ));
     }
+    if options.exclude_tags.is_some_and(|tags| !tags.is_empty()) && kind != Kind::Html {
+        // Only the HTML lane has an element tree to drop subtrees from;
+        // on any other format the exclusion would be ignored, leaving the
+        // boilerplate the caller asked to drop in the output.
+        return Err(DocumentError::ExcludeTags(format!(
+            "exclude_tags= applies to HTML documents only, not {:?}",
+            resolved_name(kind, &bytes)
+        )));
+    }
     // The input ceiling: the lanes that amplify their input into resident
     // memory: anydoc (~146x worst case on adversarial delimiter formats, and
     // engine-side decompression caps on top; see [DEFAULT_ANYDOC_INPUT_LIMIT]),
@@ -847,7 +874,7 @@ fn convert(
         Engine::Anydoc => {
             anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())).map_err(anydoc_error)?
         }
-        Engine::Html2Md => html_markdown(&bytes)?,
+        Engine::Html2Md => html_markdown(&bytes, options.exclude_tags.unwrap_or_default())?,
     };
     Ok((resolved, engine, markdown))
 }
@@ -4516,7 +4543,15 @@ mod docx_prose {
 /// signature, not content, and left in place it rides into the markdown as
 /// an invisible U+FEFF (measured on a BOM-prefixed page: the output opened
 /// with one, and a BOM-only file converted to its BOM and nothing else).
-fn html_markdown(bytes: &[u8]) -> Result<String, DocumentError> {
+///
+/// `exclude_tags` are the caller's element exclusions (validated bare tag
+/// names), handed to the engine as `exclude_selectors`: its DOM-walk pass
+/// drops every matching element together with its nested descendants, and
+/// `TierStrategy::Auto` routes a non-empty list to that pass by itself
+/// (the Tier-1 byte scanner cannot evaluate selectors). The engine treats
+/// an unparseable selector as matching nothing, which is why the names are
+/// validated at the boundary rather than passed through.
+fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, DocumentError> {
     let html = String::from_utf8_lossy(
         bytes
             .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
@@ -4524,6 +4559,7 @@ fn html_markdown(bytes: &[u8]) -> Result<String, DocumentError> {
     );
     let options = html_to_markdown_rs::ConversionOptions {
         extract_metadata: false,
+        exclude_selectors: exclude_tags.to_vec(),
         ..Default::default()
     };
     html_to_markdown_rs::convert(&html, options)
@@ -4855,6 +4891,163 @@ mod tests {
             "no GFM table delimiter row in: {:?}",
             converted.output
         );
+    }
+
+    /// A page with every boilerplate family around one article: the
+    /// `exclude_tags` pins' fixture. Each excluded element carries nested
+    /// markup of its own (links, a list, a div wrapper), so a caller
+    /// relying on the exclusion can see whether the whole subtree goes or
+    /// only the wrapper tag was unwrapped.
+    const BOILERPLATE_HTML: &str = "<!DOCTYPE html>\
+<html><head><title>Quarterly report</title><style>.nav { display: block; }</style></head>\
+<body><nav><ul><li><a href=\"/\">Home</a></li><li><a href=\"/q3\">Q3</a></li></ul></nav>\
+<aside><p>Related: <em>torque specs</em></p></aside>\
+<main><h1>Pump overhaul</h1><p>The bushing torque spec is 42 Nm.</p></main>\
+<footer><div><p>&copy; 2026 &mdash; legal boilerplate</p></div></footer>\
+<script>window.tracker = \"noise\";</script>\
+<noscript><p>Enable JavaScript to see navigation</p></noscript>\
+</body></html>";
+
+    fn html_with_exclusions(tags: &[&str]) -> Converted {
+        let owned: Vec<String> = tags.iter().map(|tag| (*tag).to_string()).collect();
+        to_markdown_with(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            Some("report.html"),
+            None,
+            Backend::Auto,
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&owned),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn html_exclude_tags_drop_the_whole_subtree_and_keep_sibling_content() {
+        // Review Focus #1: the exclusion drops the elements AND every
+        // nested descendant (the em inside aside, the p inside footer's
+        // div), never merely unwrapping the tag and keeping the text. The
+        // baseline conversion comes first for the tags this engine renders
+        // by default: a tag it already drops would prove nothing.
+        let default_output = to_markdown(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            Some("report.html"),
+            None,
+            Backend::Auto,
+            None,
+        )
+        .unwrap();
+        assert!(default_output.output.contains("torque specs"));
+        assert!(default_output.output.contains("legal boilerplate"));
+
+        let converted =
+            html_with_exclusions(&["nav", "aside", "footer", "script", "style", "noscript"]);
+        assert_eq!(converted.format, "html");
+        for noise in [
+            "Home",
+            "Q3",
+            "Related",
+            "torque specs",
+            "legal boilerplate",
+            "noise",
+            "Enable JavaScript",
+            "display: block",
+        ] {
+            assert!(
+                !converted.output.contains(noise),
+                "an excluded subtree leaked into the output: {noise:?}"
+            );
+        }
+        assert!(converted.output.contains("# Pump overhaul"));
+        assert!(
+            converted
+                .output
+                .contains("The bushing torque spec is 42 Nm.")
+        );
+        // The page carries a <title>; metadata extraction stays off, so the
+        // exclusion path emits no YAML frontmatter either.
+        assert!(!converted.output.starts_with("---"));
+        assert!(!converted.output.contains("title:"));
+    }
+
+    #[test]
+    fn html_exclude_tags_of_nothing_is_the_identity() {
+        // An empty exclusion list is the same call as none at all (the
+        // binding layer normalizes it to `None`, but the core's own
+        // contract must hold too).
+        let plain = to_markdown(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            Some("report.html"),
+            None,
+            Backend::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(html_with_exclusions(&[]).output, plain.output);
+    }
+
+    #[test]
+    fn html_exclude_tags_apply_to_the_text_lane_too() {
+        // to_text normalizes the same conversion's markdown, so the
+        // exclusion is already in force; a boilerplate line leaking into
+        // the plain text is the same bug the markdown pin catches.
+        let owned = vec!["nav".to_string(), "footer".to_string()];
+        let text = to_text_with(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            Some("report.html"),
+            None,
+            Backend::Auto,
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&owned),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!text.output.contains("Home"));
+        assert!(!text.output.contains("legal boilerplate"));
+        assert!(text.output.contains("Pump overhaul"));
+    }
+
+    #[test]
+    fn html_exclude_tags_refuse_non_html_formats() {
+        // Review Focus #4: an exclusion on a format with no element tree
+        // could only be ignored, so it is refused, naming the argument and
+        // the resolved format.
+        let tags = vec!["nav".to_string()];
+        let err = to_markdown_with(
+            b"unit,status\nT-101,healthy\n".to_vec(),
+            Some("table.csv"),
+            None,
+            Backend::Auto,
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&tags),
+                ..Default::default()
+            },
+        );
+        let Err(DocumentError::ExcludeTags(what)) = err else {
+            panic!("a non-HTML exclusion must be refused");
+        };
+        assert!(what.contains("exclude_tags"), "{what}");
+        assert!(what.contains("csv"), "{what}");
+        // The empty list stays the identity on every format: nothing was
+        // asked for, so nothing is refused.
+        let none = to_markdown_with(
+            b"unit,status\nT-101,healthy\n".to_vec(),
+            Some("table.csv"),
+            None,
+            Backend::Auto,
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&[]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(none.format, "csv");
     }
 
     #[test]
@@ -6191,6 +6384,7 @@ mod tests {
             &ConvertOptions {
                 password: Some("torque"),
                 max_bytes: Some(0),
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -6480,6 +6674,7 @@ mod tests {
             &ConvertOptions {
                 password: Some("torque"),
                 max_bytes: Some(0),
+                ..Default::default()
             },
         )
         .unwrap_err();

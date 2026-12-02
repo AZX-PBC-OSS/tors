@@ -22,6 +22,7 @@ controls. See ``tors_documents.aio``'s docstring for the full statement.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 from tors.documents import (
     Backend,
@@ -44,6 +45,7 @@ async def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = ...,
     max_bytes: int | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
 async def to_text(
     path: str | os.PathLike[str] | None = ...,
@@ -53,6 +55,7 @@ async def to_text(
     pages: int | list[int] | tuple[int, int] | None = ...,
     password: str | None = ...,
     max_bytes: int | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
 async def pdf_extract(
     path: str | os.PathLike[str] | None = ...,

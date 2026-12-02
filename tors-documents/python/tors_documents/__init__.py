@@ -27,6 +27,7 @@ exactly once.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from enum import Enum
 
 from tors_documents._tors_documents import (
@@ -99,6 +100,7 @@ from tors_documents._tors_documents import to_markdown as _native_to_markdown
 from tors_documents._tors_documents import to_text as _native_to_text
 
 __all__ = [
+    "HTML_BOILERPLATE_TAGS",
     "Backend",
     "Cell",
     "DocumentStructure",
@@ -217,6 +219,21 @@ class PageKind(str, Enum):
     EMPTY = "empty"
 
 
+# The canonical HTML boilerplate set for ``exclude_tags=``: the chrome a web
+# page wraps around its own content (navigation, sidebars, footers) plus the
+# inert/scripting blocks. Excluding an element drops it with every descendant,
+# so ``to_markdown(..., exclude_tags=HTML_BOILERPLATE_TAGS)`` is the single
+# call that turns a fetched page into its article text.
+HTML_BOILERPLATE_TAGS: tuple[str, ...] = (
+    "nav",
+    "aside",
+    "footer",
+    "script",
+    "style",
+    "noscript",
+)
+
+
 # `pages=` is annotated as the exact shapes the native validator accepts
 # (int, list of ints, 2-tuple range); the previous `Sequence[int]` promised
 # shapes the validator refuses (a `range`, a generator): an annotation that
@@ -254,6 +271,7 @@ def to_markdown(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document to GFM markdown on the
     measured-best engine (the full contract is the native function's
@@ -268,9 +286,13 @@ def to_markdown(
     the read in two phases: the metered anydoc/oxide/HTML lanes refuse during
     the read at the 32 MiB default ceiling (HTML amplifies ~23x input,
     measured), and the pdf lane reads
-    under the finite 512 MiB backstop. Returns ``(Format, markdown)``: the format the
-    conversion actually used. The whole read+sniff+convert pass runs
-    GIL-free."""
+    under the finite 512 MiB backstop. ``exclude_tags=`` drops HTML
+    elements and all of their descendants before the conversion renders
+    anything (``HTML_BOILERPLATE_TAGS`` is the ready-made web-page set);
+    entries are validated tag names, and a non-empty argument is a clean
+    error on any non-HTML format rather than a silently ignored one. Returns
+    ``(Format, markdown)``: the format the conversion actually used. The
+    whole read+sniff+convert pass runs GIL-free."""
     resolved, output = _native_to_markdown(
         _coerce_path(path),
         data,
@@ -279,6 +301,7 @@ def to_markdown(
         pages,
         password,
         max_bytes,
+        exclude_tags,
     )
     return Format(resolved), output
 
@@ -291,9 +314,11 @@ def to_text(
     pages: int | list[int] | tuple[int, int] | None = None,
     password: str | None = None,
     max_bytes: int | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """The same conversion, routing, source, ``pages=``, ``password=``,
-    and ``max_bytes=`` semantics as ``to_markdown``, with the markdown
+    ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
+    with the markdown
     normalized to plain text: one text shape for every format and
     engine. Returns ``(Format, text)``."""
     resolved, text = _native_to_text(
@@ -304,6 +329,7 @@ def to_text(
         pages,
         password,
         max_bytes,
+        exclude_tags,
     )
     return Format(resolved), text
 

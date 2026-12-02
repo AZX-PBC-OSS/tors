@@ -13,6 +13,7 @@ Install: ``pip install tors[documents]``, or the payload directly,
 from __future__ import annotations
 
 __all__ = [
+    "HTML_BOILERPLATE_TAGS",
     "Backend",
     "Cell",
     "DocumentStructure",
@@ -73,6 +74,7 @@ __all__ = [
 
 try:
     from tors_documents import (  # noqa: F401
+        HTML_BOILERPLATE_TAGS,
         Backend,
         Cell,
         DocumentStructure,
