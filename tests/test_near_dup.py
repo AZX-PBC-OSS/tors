@@ -1682,7 +1682,10 @@ class TestGilHeartbeat:
         asyncio.run(run())
 
     def test_aio_shingle_jaccard_keeps_the_loop_responsive(self) -> None:
-        text_a = ("the quarterly oil sample interval for field outages " * 8_000).strip()
+        # Sized into the judgeable band (~140ms under thin-LTO release wheels;
+        # * 8_000 sped up to ~35ms, where a single unblocked 11ms heartbeat
+        # interval reads 31% > 30% — the sub-ping artifact fixed in #235).
+        text_a = ("the quarterly oil sample interval for field outages " * 32_000).strip()
         text_b = text_a.replace("quarterly", "QUARTERLY", 1)
 
         from test_gil_release import _assert_loop_stays_responsive
