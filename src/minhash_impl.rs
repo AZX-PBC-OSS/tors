@@ -690,7 +690,7 @@ fn superminhash_rows(shingles: &[u64], num_perm: usize, seed: u64) -> Vec<u64> {
 /// same budget gates) with the sweep swapped for Ertl's Algorithm 4. The
 /// distinct hashes are sorted ascending before the sweep -- the pinned
 /// deterministic order the order-sensitive algorithm needs (see
-/// [`superminhash_rows`]).
+/// `superminhash_rows`).
 pub fn superminhash_signature(
     text: &str,
     num_perm: usize,

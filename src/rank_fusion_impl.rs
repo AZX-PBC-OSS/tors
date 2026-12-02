@@ -20,7 +20,7 @@
 //!
 //! Cormack, Clarke & Buüttcher, "Reciprocal Rank Fusion outperforms
 //! Condorcet and individual Rank Learning Methods", SIGIR 2009
-//! (https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf): with `r(d)`
+//! (<https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf>): with `r(d)`
 //! a document's rank in one list (ranks begin at 1), fused over `L`
 //! lists:
 //!
@@ -46,7 +46,7 @@
 //! Elasticsearch's weighted RRF (the RRF retriever's per-child-retriever
 //! `weight`, GA 9.2: "the weight that each score of this retriever's top
 //! docs will be multiplied in the RRF formula",
-//! https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/rrf-retriever,
+//! <https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/rrf-retriever>,
 //! and the Elastic Search Labs writeup "Weighted reciprocal rank fusion
 //! (RRF) in Elasticsearch", which spells the same formula
 //! `weight × 1 / (rank + rank_constant)`), and the same per-source

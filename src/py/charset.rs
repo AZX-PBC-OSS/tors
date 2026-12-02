@@ -185,7 +185,7 @@ pub fn first_invalid_charset(
 /// battery pins it against the reference oracle anyway.
 ///
 /// The argument contract is the sibling's exactly — the same
-/// [`borrow_str_sequence`] walk, so every boundary refusal (bare `str`,
+/// `borrow_str_sequence` walk, so every boundary refusal (bare `str`,
 /// non-sequences, non-`str` entries, non-`str` `first`/`rest`, lone
 /// surrogates) raises the same exception with the byte-identical
 /// message; the walk still validates the whole sequence up front (a bad

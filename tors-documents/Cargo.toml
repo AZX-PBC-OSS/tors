@@ -37,3 +37,18 @@ crate-type = ["cdylib"]
 # src/gfm_strip_impl.rs); the engines come in through this feature.
 tors-core = { path = "..", features = ["documents"] }
 pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
+
+# This independent manifest owns the payload wheel's release profile; the
+# root package's profile is not inherited through the path dependency.
+# `panic` stays at its default "unwind" so PyO3 can convert Rust panics
+# into Python exceptions instead of aborting the interpreter.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Zero-unsafe discipline: the payload crate contains no unsafe code at all
+# (it is pure pyo3 bindings), and forbid keeps it that way — no exception
+# path exists to justify a lower level.
+[lints.rust]
+unsafe_code = "forbid"

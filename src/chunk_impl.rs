@@ -376,7 +376,7 @@ pub fn chunk_text(text: &str, max_chars: usize, boundary: Boundary) -> Vec<(usiz
 /// at or before this chunk's own end: accepting it would emit a span
 /// strictly contained in its predecessor (the same text re-embedded, no
 /// new context for the overlap to buy). The candidate is accepted only
-/// when a lookahead cut from it ([`cut_end`], the loop body's own rule)
+/// when a lookahead cut from it (`cut_end`, the loop body's own rule)
 /// ends strictly past `chunk_end`; otherwise that transition degrades to
 /// zero overlap, the same rule as above. Either way the next chunk's end
 /// strictly advances past the current one's.

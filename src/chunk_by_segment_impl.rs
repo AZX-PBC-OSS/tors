@@ -6,15 +6,15 @@
 //! segments from one of the crate's segmenters: real word tokens
 //! ([`crate::segmentation_impl::word_bounds`], filtered), UAX #29
 //! sentences ([`crate::segmentation_impl::sentence_bounds`]),
-//! newline-run-delimited paragraphs ([`paragraph_bounds`], a heuristic: no
-//! UAX exists for paragraphs), or newline-terminated lines ([`line_bounds`],
+//! newline-run-delimited paragraphs (`paragraph_bounds`, a heuristic: no
+//! UAX exists for paragraphs), or newline-terminated lines (`line_bounds`,
 //! the same CR/CRLF-folding convention). Split from `chunk_impl.rs` per the
-//! crate's own "one concern per file" rule: [`chunk_text`] and `chunk_cdc`
+//! crate's own "one concern per file" rule: `chunk_text` and `chunk_cdc`
 //! are character/byte-budget chunkers, these four are unit-count chunkers, a
 //! different windowing shape sharing only the `Boundary`-safety discipline,
 //! not the cut logic.
 //!
-//! [`chunk_by_segments`] is the one windowing walk behind all four unit
+//! `chunk_by_segments` is the one windowing walk behind all four unit
 //! chunkers: "N segments per chunk, Y segments of overlap" over whatever
 //! `(start, end)` segment list the caller already produced: the dry point
 //! this file exists to keep in one place rather than copied per unit.
@@ -210,14 +210,14 @@ fn chunk_by_segments(
 /// with no word tokens at all (pure whitespace), yields `[]`.
 /// `words_per_chunk == 0` or `overlap >= words_per_chunk` are the pyo3
 /// layer's `ValueError`s (this core trusts its precondition, matching
-/// [`chunk_by_segments`]'s own contract).
+/// `chunk_by_segments`'s own contract).
 ///
 /// Grapheme-cluster-safe at every window edge, the same fix
 /// `crate::chunk_impl::chunk_text` applies: `word_bounds` occasionally
 /// scores a combining sequence (e.g. Thai SARA AM) as its own
 /// word-segment even though it's one grapheme cluster, and a chunk
 /// boundary landing there would silently split it:
-/// [`merge_mid_cluster_boundaries`] closes this before windowing starts.
+/// `merge_mid_cluster_boundaries` closes this before windowing starts.
 pub fn chunk_by_words(text: &str, words_per_chunk: usize, overlap: usize) -> Vec<(usize, usize)> {
     // Merge any word_bounds segment edge that would split a grapheme
     // cluster (the SARA AM edge, see `merge_mid_cluster_boundaries`)
@@ -634,9 +634,9 @@ pub(crate) fn paragraph_bounds(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// [`chunk_by_words`]'s paragraph-count twin: each chunk spans
-/// `paragraphs_per_chunk` consecutive [`paragraph_bounds`] segments,
+/// `paragraphs_per_chunk` consecutive `paragraph_bounds` segments,
 /// `overlap` paragraphs repeated. Same contract, same preconditions,
-/// same empty-input answer: see [`paragraph_bounds`] for exactly what
+/// same empty-input answer: see `paragraph_bounds` for exactly what
 /// counts as a paragraph boundary here (a heuristic, not a Unicode
 /// Standard segmentation). Unlike the word/line twins, paragraphs have
 /// no content filter: a whitespace-only paragraph is emitted as a chunk
@@ -1018,13 +1018,13 @@ pub(crate) fn line_bounds(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// [`chunk_by_words`]'s line-count twin: each chunk spans
-/// `lines_per_chunk` consecutive [`line_bounds`] segments, `overlap`
+/// `lines_per_chunk` consecutive `line_bounds` segments, `overlap`
 /// lines repeated at the start of the next chunk. Same contract, same
 /// preconditions, same empty-input answer as its siblings; see
-/// [`line_bounds`] for exactly what counts as a line here (a
+/// `line_bounds` for exactly what counts as a line here (a
 /// content-carrying, newline-terminated segment: blank lines neither
 /// count nor split a chunk's interior, "content" being the Unicode
-/// `White_Space` reading [`line_bounds`] pins, not Python's
+/// `White_Space` reading `line_bounds` pins, not Python's
 /// `str.isspace()` notion).
 pub fn chunk_by_lines(text: &str, lines_per_chunk: usize, overlap: usize) -> Vec<(usize, usize)> {
     let bounds = line_bounds(text);
@@ -1871,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // the pre-PR long-run sweep: `cargo test -- --ignored` runs it
+    #[ignore] // the pre-PR long-run sweep: `cargo test -- --ignored` (or `cargo nextest run --run-ignored only`) runs it
     fn both_scanners_survive_a_200k_case_whitespace_bearing_newline_soup() {
         // The committed long-run artifact for the byte scans: a
         // long-run claim needs a committed test, not a prose note.

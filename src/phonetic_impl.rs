@@ -16,7 +16,7 @@
 //! the algorithms is Unicode-aware beyond that (per Apache Commons
 //! Codec, which `rphonetic` faithfully ports, itself
 //! ASCII/English-oriented). This is enforced explicitly by
-//! [`ascii_alphabetic`], not left to the crate: a **real, verified
+//! `ascii_alphabetic`, not left to the crate: a **real, verified
 //! upstream defect** in `rphonetic` 4.0.0 makes both `Soundex::encode`
 //! and `DoubleMetaphone::encode` panic on ordinary accented input:
 //! `Soundex`'s "clean" step filters by Unicode `char::is_alphabetic`

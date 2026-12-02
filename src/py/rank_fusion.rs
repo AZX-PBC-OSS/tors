@@ -123,7 +123,7 @@ pub(crate) fn check_weights(
 
 /// `tors.rank_fuse(ranked_lists, *, k=60, weights=None) -> list[tuple[Hashable, float]]`:
 /// Reciprocal Rank Fusion (Cormack, Clarke & Buüttcher, SIGIR 2009,
-/// https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf): fuses multiple
+/// <https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf>): fuses multiple
 /// ranked lists of hashable doc ids into one ranking,
 /// `score(d) = sum over lists of 1 / (k + rank(d))`, ranks 1-based,
 /// `k=60` (the paper's own default, unchanged across its experiments).

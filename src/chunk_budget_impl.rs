@@ -12,14 +12,14 @@
 //! GIL-free twin for hot paths.
 //!
 //! Prior art, and what is borrowed from each: semchunk
-//! (https://github.com/isaacus-dev/semchunk) packs whole semantic units
+//! (<https://github.com/isaacus-dev/semchunk>) packs whole semantic units
 //! (sentences, falling back to words) greedily under a token budget
 //! measured by a tokenizer callable, the same segment-then-pack shape
 //! implemented here, with tors's own UAX #29 segmenters in place of
 //! semchunk's regex split. LangChain's text splitters and LlamaIndex's
 //! `SentenceSplitter` popularized the token-budget-with-overlap shape
 //! this family ships (`overlap` repeating trailing context into the next
-//! chunk). The study at https://arxiv.org/abs/2410.13070 ("Is Semantic
+//! chunk). The study at <https://arxiv.org/abs/2410.13070> ("Is Semantic
 //! Chunking Worth the Computational Cost?", Qu/Tu/Bao 2024) found the
 //! expensive semantic-chunking variants not consistently worth their
 //! cost over simpler splitters: the reason this surface ships the

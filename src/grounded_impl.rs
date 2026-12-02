@@ -67,8 +67,8 @@
 //! overlaps its nearest window by as little as ~`3L/4`, scoring ~`r - 1/4`
 //! for an aligned ratio `r`: one typo in a 41-char claim straddled to
 //! ~0.73 and fell below the 0.85 default). The coarse scan tracks its
-//! best-scoring windows (the top [`REFINE_CANDIDATES`] windows scoring at
-//! least [`CANDIDATE_MIN_SCORE`], content-deduped at admission — identical
+//! best-scoring windows (the top `REFINE_CANDIDATES` windows scoring at
+//! least `CANDIDATE_MIN_SCORE`, content-deduped at admission — identical
 //! windows refine identically, so repetitive filler cannot flood the cap
 //! and starve a distinct near-match region — and the truncated tail window
 //! competing like
@@ -79,7 +79,7 @@
 //! the source — so end-truncated evidence scores exactly like the same
 //! evidence mid-source, the region-score invariance above); if the coarse
 //! best falls short of `threshold`, each
-//! candidate is re-scanned at a fine stride (`L / `[`REFINE_STRIDE_DIV`]`)
+//! candidate is re-scanned at a fine stride (`L / REFINE_STRIDE_DIV`)
 //! across its neighborhood. The guarantee, from the grid arithmetic and
 //! validated by a brute-force differential geometry search (see
 //! `fuzzy_the_guarantee_band_survives_the_tail_region_score`'s comment for

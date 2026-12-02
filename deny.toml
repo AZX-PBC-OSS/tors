@@ -5,8 +5,9 @@
 # UNLICENSE") pass when any one branch is allowed — SPDX expression
 # evaluation, not string matching.
 #
-# Run locally with `make deny` (cargo deny check licenses advisories bans);
-# CI runs the same three checks in the lint job (see .github/workflows/ci.yml).
+# Run locally with `make deny` (cargo deny check licenses advisories bans
+# sources); CI runs the same four checks in the lint job (see
+# .github/workflows/ci.yml).
 # Every dependency's license is also recorded in the README's dependency
 # table — this file is the enforcement, that table is the human-readable
 # record.
@@ -27,8 +28,8 @@
 # them the payload's whole multiversion lane, plus 8 version-skewed
 # pairs). Both lockfiles are therefore gated — the root graph here, and a
 # second run over the payload manifest (`cargo deny --manifest-path
-# tors-documents/Cargo.toml check licenses advisories bans`, wired in
-# ci.yml's lint job and `make deny`).
+# tors-documents/Cargo.toml check licenses advisories bans sources`, wired
+# in ci.yml's lint job and `make deny`).
 all-features = true
 
 [licenses]
@@ -92,6 +93,9 @@ unused-allowed-license = "allow"
 
 [advisories]
 version = 2
+# A yanked release in the lockfile is a supply-chain failure the next
+# `cargo update` would paper over: deny it, never warn.
+yanked = "deny"
 ignore = [
     # RUSTSEC-2026-0192 (`ttf-parser` unmaintained): an unconditional
     # transitive of BOTH documents engines' PDF stacks — pdf_oxide 0.3.78's
@@ -131,3 +135,19 @@ ignore = [
 # denying there would be noise without protecting anything — the runtime
 # dependency set is small enough to eyeball on every bump (README table).
 multiple-versions = "warn"
+# A `*` version requirement on a REGISTRY dependency is denied: an unlocked
+# crates.io edge is exactly how a lockfile stops meaning anything.
+# allow-wildcard-paths keeps the intentional shape of the two non-root
+# manifests working: tors-documents and fuzz/ are not workspace members and
+# depend on tors-core as a PATH dependency with no version requirement (the
+# only edges the wildcard lint then tolerates) — pinning a version there
+# would create a hand-bump surface release-please does not own.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# Sources: the crates.io registry is the only accepted source. A git
+# dependency or any other registry must fail the gate loudly — a git edge
+# is unaudited code with no checksum.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

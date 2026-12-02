@@ -1,5 +1,5 @@
 //! The object-repair parser: a port of json_repair's `parse_object.py`
-//! (upstream: https://github.com/mangiucugna/json_repair by Stefano
+//! (upstream: <https://github.com/mangiucugna/json_repair> by Stefano
 //! Baccianella, MIT, pinned at commit
 //! 251d141786d0f6ff561f6ec04d90188a338e2470, version 0.63.4): the object
 //! main loop, the key/value sub-parsers, the duplicate-key split, the

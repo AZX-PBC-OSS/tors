@@ -1,5 +1,5 @@
 //! The repair parser core: a port of json_repair's `json_parser.py`
-//! (upstream: https://github.com/mangiucugna/json_repair, MIT, commit
+//! (upstream: <https://github.com/mangiucugna/json_repair>, MIT, commit
 //! 251d141786d0f6ff561f6ec04d90188a338e2470). This file holds the shared
 //! `Parser` state and the utility methods every sibling file drives
 //! (the `get`/`skip`/`scroll`/`skip_to_character` trio, the context stack,

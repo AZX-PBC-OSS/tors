@@ -87,7 +87,7 @@
 //! The pattern list may be empty (answers empty, and building a zero-pattern
 //! automaton is legal), but every entry must be non-empty: an empty pattern
 //! would match at every position and has no leftmost-longest meaning. The
-//! precondition is enforced twice over: [`build_leftmost`] asserts it (the
+//! precondition is enforced twice over: `build_leftmost` asserts it (the
 //! one choke point every entry path here shares, `scan_impl::
 //! find_unescaped`'s pattern), and the pyo3 wrapper refuses it with
 //! `ValueError("empty pattern")` — the Python spelling of the same refusal.
@@ -405,7 +405,7 @@ impl From<BuildError> for ReplaceError {
     }
 }
 
-/// The replace output's byte ceiling: [`scan_replace`] computes the
+/// The replace output's byte ceiling: `scan_replace` computes the
 /// spliced output's size first and refuses over this with a catchable
 /// `ValueError` ([`ReplaceError::OutputOverCeiling`]) — the #114 fix, the
 /// short-key-huge-value amplification (`"a"*1000` with a 40MB value asked
@@ -505,7 +505,7 @@ fn scan_replace<'a>(
 
 /// The length-preserving redaction spelling of [`replace_many`]: the same
 /// one-automaton leftmost-longest, non-overlapping, never-rescanned scan
-/// (the shared [`replace_automaton`] build, the same `find_iter(text)` walk,
+/// (the shared `replace_automaton` build, the same `find_iter(text)` walk,
 /// resume at each match's end, first-duplicate-wins value lookup), but each
 /// matched span is replaced by a masked value of exactly the span's
 /// character count, and every non-matching span passes through untouched in
@@ -743,8 +743,8 @@ impl ReplacementsMismatch {
 /// `Arc` across many calls and threads is sound with no synchronization
 /// beyond the refcount itself (the `CompiledLemmaDict` discipline).
 ///
-/// The scans are the free functions' own ([`scan_matches`],
-/// [`scan_replace`], [`scan_replace_masked`], and the count spelling's
+/// The scans are the free functions' own (`scan_matches`,
+/// `scan_replace`, `scan_replace_masked`, and the count spelling's
 /// `find_iter(text).count()`), driven over the held automaton: a compiled
 /// call is the free call's scan classes minus the build, by construction
 /// rather than by reimplementation, which is what the parity gates in
@@ -768,7 +768,7 @@ impl CompiledPatterns {
     /// pattern strings, from a non-empty-entry pattern list (the empty
     /// list is legal and compiles to a zero-pattern automaton that finds
     /// nothing; the entry-level empty-pattern refusal is
-    /// [`build_leftmost`]'s assert — the same contract the free functions'
+    /// `build_leftmost`'s assert — the same contract the free functions'
     /// wrapper enforces as `ValueError("empty pattern")`).
     pub fn build(patterns: &[&str]) -> Result<Self, BuildError> {
         let ac = build_leftmost(patterns)?;
@@ -810,7 +810,7 @@ impl CompiledPatterns {
     /// honored), and every compiled pattern must carry a value (a matched
     /// pattern with no value could never be spliced; the free spelling
     /// would simply not have that key in its automaton). Duplicate keys
-    /// in the slice spelling route first-pair-wins, [`first_values`]'s
+    /// in the slice spelling route first-pair-wins, `first_values`'s
     /// own rule.
     pub fn replace_values<'a>(
         &self,
@@ -861,7 +861,7 @@ impl CompiledPatterns {
     /// The masked replace spelling: [`replace_many_masked`]'s scan over
     /// the held automaton and the validated call-time values, routed
     /// into the first-index value table the splice reads
-    /// ([`masked_values_by_id`]' shape over the validated pairs; the
+    /// (`masked_values_by_id`' shape over the validated pairs; the
     /// table is per-call like the values themselves, and the routing is
     /// the same first-index arithmetic the free spelling pays at its
     /// own seam).

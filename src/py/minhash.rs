@@ -189,6 +189,14 @@ fn normalize_seed(seed: &Bound<'_, PyAny>) -> PyResult<u64> {
     // `extract_index` guarantees an exact int, over which the Mask
     // reduction cannot fail (it truncates; only a non-int errors, excluded
     // above), so the sentinel return is unreachable.
+    // The crate's `unsafe_code = "deny"` lint is satisfied here by an
+    // #[expect] rather than an #[allow]: if the block is ever removed or
+    // replaced with a safe spelling, the unfulfilled expectation itself
+    // becomes an error — the expectation is a self-checking assertion.
+    #[expect(
+        unsafe_code,
+        reason = "PyO3 FFI PyLong_AsUnsignedLongLongMask for exact CPython 64-bit integer truncation"
+    )]
     Ok(unsafe { pyo3::ffi::PyLong_AsUnsignedLongLongMask(index.as_ptr()) })
 }
 

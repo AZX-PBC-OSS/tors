@@ -69,7 +69,7 @@ eager_iter_class! {
     /// the crate exposes no safe-restart points), so the buffer is filled by one
     /// whole-text pass up front rather than per-batch re-segmentation.
     ///
-    /// The iterator machinery itself is the shared [`EagerIter`] core (below).
+    /// The iterator machinery itself is the shared `EagerIter` core (below).
     /// `sentence_bounds_iter` (v0.8) and `find_patterns_iter` (v0.9) use the
     /// same design over UAX #29 sentence boundaries and search matches; the
     /// eager-at-construction argument holds identically for both (SB6/SB7/SB8
@@ -158,7 +158,7 @@ pub fn sentence_count(py: Python<'_>, text: &str) -> usize {
 /// `tors.sentence_bounds_iter(text)`: the streaming spelling of
 /// `sentence_bounds` (v0.8); see [`SentenceBoundsIter`]'s docs for the
 /// design and the GIL model (the `word_bounds_iter` precedent, shared
-/// [`BoundsSeq`] core).
+/// `BoundsSeq` core).
 #[pyfunction]
 pub fn sentence_bounds_iter(
     py: Python<'_>,
