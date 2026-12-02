@@ -703,6 +703,17 @@ _QC_YES_12MIB_RATIO_BUDGET = 0.60
 # 100ms ceiling independently holds ~8x over the worst gap.
 _SCRUB_PII_12MIB_RATIO_BUDGET = 0.60
 
+# The 12 MiB CompiledRedactor scrub cell's ratio budget, the scrub_pii
+# derivation shape: the compiled pipeline is fast enough that the 12 MiB
+# consumer corpus (four rules, one staged built-in) scrubs in ~38-40ms, so
+# the ~10-12ms heartbeat floor plus the one output string's marshalling is
+# structurally ~27-32% of the wall (measured, every sample) where the
+# shared 0.30 is a coin flip. 0.60 sits ~1.9x above the worst measured
+# ratio and ~40% below the ~1.0 a detach regression shows (the whole staged
+# pipeline pinned as one gap); the 100ms ceiling independently holds ~8x
+# over the worst gap.
+_REDACTOR_12MIB_RATIO_BUDGET = 0.60
+
 # content_hash's own ratio budget (the object-walk residue class, a new
 # class: the GIL-held walk materializes the whole value tree -- one borrow
 # plus copy per str, one i64 read per int, one repr call per float -- and
@@ -3025,13 +3036,12 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     size_bytes: int,
 ) -> None:
     """The scrub claim, the replace_many dense cell's shape over the
-    surface it exists for: the whole multi-pass rule chain (DETAIL line
-    scan, escaped-run scan, userinfo scan, query-param scan — the
-    conninfo pass answering to its three names with the EXTENDED key set
-    the uri_query_creds_extended rule added, whose 16-entry name walk is
-    O(#names) per ``=`` and invisible at the ping-floor granularity —
-    plus the splice) detached under one ``py.detach``, over the
-    exception-shaped scrub corpus where every rule fires once per unit,
+    surface it exists for: the whole canonical rule chain (DETAIL's two
+    segmenters, userinfo, the four protocol rules, the combined conninfo
+    pass answering to its three names with the EXTENDED key set, the
+    unified secret pass, and the splice) detached under one ``py.detach``, over the
+    exception-shaped scrub corpus whose DETAIL/userinfo/conninfo rules fire
+    once per unit (the protocol and unified secret no-fire lanes execute too),
     and the return is one string, so the GIL-held residue is the argument
     borrow plus that single string's marshalling — ``detached_transform``'s
     classes, the no-list-shape prediction again. The base cell's
@@ -3051,11 +3061,10 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     0.30 ratio sits ~1.5x above the worst measured ratio and ~70% below
     the ~1.0 a detach regression shows, and the 100ms ceiling holds ~7x
     over the worst gap. The red side, measured in the same placement: the
-    four-pass ``re.sub`` chain this port replaces holds the loop for
+    compiled ``re.sub`` chain this port replaces holds the loop for
     2487-2489ms of 2759-2762ms walls (ratio 0.90) over the same corpus —
     ``re.sub`` never releases the GIL, the exact GIL-tax the port exists
-    to remove (up to four passes per text and ~24 per failed job in the
-    consumer's error path)."""
+    to remove across the consumer's exception texts)."""
     text = scrub_corpus(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.scrub_log_text, text))
@@ -3146,6 +3155,140 @@ def test_scrub_secrets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     corpus = _secrets_corpus(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.scrub_secrets, corpus))
+    )
+
+
+def _fold_corpus(size_bytes: int) -> str:
+    """Prose with a zero-width space spliced after every word and a soft
+    hyphen after every third: the non-identity fold shape, so the cells below
+    measure the real output path (a fresh string plus the O(text) offset
+    vector), never the pure-ASCII identity fast path."""
+    words = prose(size_bytes).split(" ")
+    return "".join(
+        f"{word}{chr(0x200B) if index % 3 else chr(0x00AD)} "
+        for index, word in enumerate(words)
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_fold_with_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The fold claim on the shape it exists for: the whole fold (every
+    scalar's table lookup or NFKC rewrite, the output string, and the
+    per-character offset vector) under one ``py.detach``, returning a
+    ``FoldedText`` whose text is ONE marshalled string plus a retained native
+    index vector. The GIL-held residue is therefore the argument borrow and
+    that one string -- the no-list-shape class -- plus each ``.origins`` read,
+    which this cell does NOT do (the vector stays native until a caller asks,
+    so it is not part of the detached pass's residue).
+
+    Measured on the dev box (ambient load ~4, 3 samples): worst gaps 11-12ms
+    of 190-200ms walls (ratio 0.06) -- the NFKC walk dominates the wall, so
+    the single output string's marshalling is a small share. The shared
+    budgets hold with ~5x ratio margin, and the 100ms ceiling holds ~8x over
+    the worst gap."""
+    corpus = _fold_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.fold_with_offsets, corpus)
+        )
+    )
+
+
+_REDACTOR_UNIT = (
+    "INFO deploy account=sk-12345678 accepted\n"
+    "INFO poll health ok latency=12ms\n"
+    "WARN creds ?api_key=kk1234&password=hunter2 in the query\n"
+    "INFO poll queue depth 0\n"
+    "INFO see https://user:pass@host/var/app/file.py for the detail\n"
+    "INFO auth Bearer tok1234567890abcdef accepted\n"
+    "INFO poll health ok latency=11ms\n"
+)
+
+
+def _redactor_corpus(size_bytes: int) -> str:
+    """The consumer-shaped redaction corpus: one hold token, one query-cred
+    pair, one userinfo URL, and one bare-auth bearer value per unit, with
+    no-fire lines between them. Pure ASCII, so the borrow is zero-copy and
+    the cells' bands isolate the scan."""
+    return _REDACTOR_UNIT * max(1, size_bytes // len(_REDACTOR_UNIT))
+
+
+def _consumer_redactor() -> tors.CompiledRedactor:
+    """The TaskQ/Warden-shaped spec (the test_redactor.py battery's own
+    consumer shapes, reduced to the four kinds a log pipeline stages)."""
+    return tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
+            tors.Rule.prefix(
+                "hold_token", ["sk-", "pk-"], min_tail=7, tail_charset="token_dot"
+            ),
+            tors.Rule.context(
+                "bare_auth",
+                ["bearer", "basic", "token"],
+                [tors.Seg.run("non_ws_delim", min=16)],
+                sep_chars=" \t",
+                max_sep_bytes=4,
+                validator="has_digit",
+            ),
+            tors.Rule.kv("query_creds", ["api-key", "password"], anchors=["query"]),
+        ]
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_compiled_redactor_scrub_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The compiled-redaction claim on the log shape a consumer runs it on:
+    four rules (one staged built-in log rule, one prefix, one context with a
+    validator, one kv) over a fire-dense 12 MiB corpus, the whole staged
+    pipeline (candidate generation, filters, overlap resolution, splice) under
+    one ``py.detach``, returning ONE string. The GIL-held residue is the
+    argument borrow plus that string: the no-list-shape class, and the reason
+    ``scrub`` (not ``find_spans``) is the cell -- a span report's O(spans)
+    list marshalling is its own band, not this contract.
+
+    Measured on the dev box (ambient load ~4, 3 samples): worst gaps 10-12ms
+    of 38-40ms walls (ratio 0.27-0.32) -- the compiled pipeline is fast
+    enough that the heartbeat floor is structurally a third of the wall, so
+    this cell takes the bespoke 0.60 ratio budget
+    (``_REDACTOR_12MIB_RATIO_BUDGET``: ~1.9x above the measured band, ~40%
+    below the ~1.0 a lost detach shows); the 100ms ceiling holds ~8x over
+    the worst gap."""
+    redactor = _consumer_redactor()
+    corpus = _redactor_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(redactor.scrub, corpus),
+            ratio_budget=_REDACTOR_12MIB_RATIO_BUDGET,
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_compiled_redactor_scrub_folded_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The fold-then-detect path under one detach: ``scrub_folded`` folds the
+    whole text, scans the folded copy, maps every span back through the offset
+    map, and splices the ORIGINAL text -- all inside the single ``py.detach``
+    ``scrub_folded`` owns, returning one string. The corpus carries a
+    zero-width splice inside the hold token so the fold is never the identity
+    fast path and the offset map is materialized.
+
+    Measured on the dev box (ambient load ~4, 3 samples): worst gaps 11-12ms
+    of 160-165ms walls (ratio 0.07). The shared budgets hold with ~4x ratio
+    margin; the 100ms ceiling holds ~8x over the worst gap."""
+    redactor = _consumer_redactor()
+    corpus = _redactor_corpus(size_bytes).replace("sk-", "sk-\u200b", 2000)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(
+                redactor.scrub_folded, corpus, mode="ascii_printable"
+            )
+        )
     )
 
 

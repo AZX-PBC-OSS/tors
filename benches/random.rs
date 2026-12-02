@@ -47,11 +47,12 @@
 //! hence every seeded pin) is buffer-size-independent by construction, so
 //! such a tuning changes cost, never output.
 //!
-//! Run locally with `cargo bench --no-default-features --bench random` —
-//! the `--no-default-features` is required because `extension-module`
-//! deliberately does not link libpython, which a bench binary needs. CI
-//! only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`). Sample sizes are criterion's defaults.
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! random` — `--no-default-features` because `extension-module` deliberately
+//! does not link libpython, which a bench binary needs, and `--features full`
+//! because every bench target declares that required feature. CI only compiles
+//! it (`cargo bench --no-run`, equally with both flags). Sample sizes are
+//! criterion's defaults.
 //!
 //! Results are recorded in docs/performance.md from a local run on the
 //! dev box with load disclosed; re-run quiet before quoting release

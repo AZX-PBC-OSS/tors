@@ -1,5 +1,5 @@
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import Any, Literal, SupportsIndex, TypedDict
+from typing import Any, Literal, NoReturn, SupportsIndex, TypedDict
 
 # The recursive JSON value: what `content_hash` accepts — the JSON
 # grammar's set plus tuple, with dict keys restricted to
@@ -42,12 +42,46 @@ class ScrubPiiReport(TypedDict):
 # `text` is the scrubbed output (== scrub_secrets(...) byte-exact),
 # `redacted` the per-kind counts (lowercase names, absent kinds omitted;
 # the stripe rule reports stripe_live / stripe_test separately and the
-# github rule reports github_token / github_legacy_token), `spans` the
+# github lanes report github_token / github_pat / github_legacy_token),
+# `spans` the
 # redaction spans (one scan, input codepoint indices, no offset mapping).
 class ScrubSecretsReport(TypedDict):
     text: str
     redacted: dict[str, int]
     spans: list[Span]
+
+SecretRuleName = Literal[
+    "aws_access_key",
+    "slack_token",
+    "stripe_key",
+    "github_token",
+    "pem_key",
+    "github_pat",
+    "github_legacy_token",
+    "pem_key_truncated",
+    "airtable_token",
+    "sendgrid_key",
+    "webhook_secret",
+    "huggingface_token",
+    "groq_key",
+    "npm_token",
+    "pypi_token",
+]
+SecretRulePreset = Literal["default", "all"]
+
+LogRuleName = Literal[
+    "pg_detail_lines",
+    "uri_userinfo",
+    "auth_headers",
+    "oauth_tokens",
+    "jwt_tokens",
+    "presigned_url_sigs",
+    "uri_query_creds",
+    "uri_query_creds_extended",
+    "libpq_conninfo_creds",
+    "secret_tokens",
+    "pem_key_truncated",
+]
 
 # One `highlight` snippet: CHARACTER offsets (`start`/`end`, Python
 # codepoint indices) into the ORIGINAL text argument — `text[start:end]`
@@ -191,9 +225,34 @@ def finalize(text: str) -> tuple[str, str]: ...
 # GIL note: detached_transform's shape, the same as normalize.
 def strip_controls(text: str) -> str: ...
 
-# Replace contact material (email addresses, phone numbers) and
-# credential material (the evidence-backed api-key families) inside
-# free text with correlation tokens: `@domain~<12 hex>` for an email,
+# The `rules=` closed set: the two contact rules, the keys rule, and the
+# four opt-in structured rules.
+PiiRuleName = Literal[
+    "contact_email",
+    "contact_phone",
+    "api_keys",
+    "iban",
+    "credit_card",
+    "us_ssn",
+    "ipv4",
+]
+
+# The three `scrub_pii` rule presets, in their published order: the
+# default `rules=None` selects (contacts, then keys), the opt-in
+# structured set alone (canonical precedence order), and the full set in
+# canonical PIPELINE order (api_keys -> contact_email -> the structured
+# pass -> contact_phone). Passing a preset tuple back as `rules=` selects
+# the same set; the ALL tuple is also the accepted set the unknown-name
+# ValueError prints.
+PII_RULES_DEFAULT: tuple[PiiRuleName, ...]
+PII_RULES_STRUCTURED: tuple[PiiRuleName, ...]
+PII_RULES_ALL: tuple[PiiRuleName, ...]
+
+# Replace contact material (email addresses, phone numbers), credential
+# material (the evidence-backed api-key families) and -- opt-in --
+# checksum/structurally validated identifiers (payment cards, US SSNs,
+# IBANs, IPv4 addresses) inside free text with correlation tokens:
+# `@domain~<12 hex>` for an email,
 # `prefix~<12 hex>` for a phone number: a `+`-led match keeps its
 # dialling prefix, the first three code points ("+47" compact, "+1 "
 # for the international spelling of a NANP number); a domestic match
@@ -207,19 +266,33 @@ def strip_controls(text: str) -> str: ...
 # oracle is the transcription); the api_keys rule is the credential
 # extension past that contract (the JWT family is marker-scoped: a
 # bare eyJ triple is never touched, the non-secret-cursor hazard).
-# rules=None applies every rule in the canonical order (the keys pass
-# FIRST -- a key's tail can spell a domestic phone run and a whole key
-# an email local part -- then email, then phone over its result); []
-# is the identity (the original object); an unknown name is a
-# ValueError naming the accepted set. salt=None resolves PER RULE: the
-# contact rules keep "tors/scrub_pii/v1" and the keys rule its own
-# "tors/scrub_keys/v1" tag (a fixed, non-secret domain-separation tag
-# per rule -- a key digest can never alias a contact digest; a KNOWN
-# salt still leaves candidate-list confirmation possible -- the
-# tokens are redaction, not pseudonymization crypto; deployments that
-# care pass their own salt, and a consumer migrating from an unsalted
-# scrubber passes salt="" to keep its token values byte-identical for
-# every rule). The phone rule's digit class is Unicode Nd (every
+#
+# rules=None applies PII_RULES_DEFAULT -- the canonical order (the keys
+# pass FIRST -- a key's tail can spell a domestic phone run and a whole
+# key an email local part -- then email, then the STRUCTURED pass, then
+# phone over its result); [] is the identity (the original object); an
+# unknown name is a ValueError naming the accepted set. The four
+# structured rules are OPT-IN (PII_RULES_STRUCTURED, PII_RULES_ALL):
+# each validates before it fires -- `credit_card` ISO/IEC 7812 Luhn over
+# 13-19 digits with optional single space/hyphen separators,
+# `us_ssn` the SSA assignment rules over `AAA-GG-SSSS`,
+# `iban` ISO 13616 country length + MOD-97, `ipv4` four decimal octets
+# 0-255 -- and each emits its own prefix (`cc~`, `ssn~`, `iban~`,
+# `ipv4~`) so the operator can tell WHAT was redacted. The structured
+# pass runs BEFORE the phone pass, so the domestic group re-cut cannot
+# rewrite a digit window inside a spaced candidate (a spaced IBAN is one
+# `iban~` token, not two phone tokens), and a structured token's digest
+# tail is a phone breaker afterwards.
+#
+# salt=None resolves to ONE unified default tag, "tors/scrub_pii/v1",
+# for EVERY rule -- contacts, keys and the structured rules share it (a
+# fixed, non-secret, versioned domain-separation tag: a KNOWN salt still
+# leaves candidate-list confirmation possible -- the tokens are
+# redaction, not pseudonymization crypto; deployments that care pass
+# their own salt, and a consumer migrating from an unsalted scrubber
+# passes salt="" to keep its token values byte-identical for every
+# rule). An explicit salt= overrides that default uniformly.
+# The phone rule's digit class is Unicode Nd (every
 # decimal digit script). Two grammars feed it: the `+`-led
 # international one and the domestic NANP shapes (an un-plussed run of
 # exactly ten digits, or eleven with an ASCII leading `1`, carrying a
@@ -234,11 +307,10 @@ def strip_controls(text: str) -> str: ...
 # tors.scrub_pii(s, ...) is s exactly when no active rule matches.
 #
 # GIL note: detached_transform's shape, the same as
-# normalize/strip_controls -- the keys pass rides the same single
-# detach.
+# normalize/strip_controls -- every pass rides the same single detach.
 def scrub_pii(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
@@ -254,7 +326,9 @@ KEY_FAMILIES: tuple[str, ...]
 # The report twin of scrub_pii: the same scrub for the same arguments
 # (report["text"] == scrub_pii(...) byte-exact) plus the accounting --
 # per-rule counts plus per-family counts (lowercase family names,
-# absent types omitted) under "redacted", the detected-but-preserved
+# absent types omitted) under "redacted" (the structured rules report
+# under their own names: "iban", "credit_card", "us_ssn", "ipv4"),
+# the detected-but-preserved
 # families under "skipped" (the "preserved a JWT, log it separately"
 # signal; always {} when families=None), and the redaction spans under
 # "spans" (ordered by start, codepoint indices into the INPUT text,
@@ -262,27 +336,42 @@ KEY_FAMILIES: tuple[str, ...]
 # Empty input is the empty accounting. Same single-detach GIL model.
 def scrub_pii_report(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
 ) -> ScrubPiiReport: ...
 
 
-# Secret-token redaction grammars, the cited vendor shapes scrub_pii's
-# evidence-backed keys rule deliberately does not carry (see
+# Secret-token redaction grammars: the core vendor shapes (see
 # src/secret_impl.rs for the pins and the per-grammar false-positive
-# posture; prefix + length classes are intentionally recall-biased, and
-# the legacy GitHub 40-hex class matches every clean 40-char hex run,
-# SHA-1s and git commit ids included). Rules (None = all five):
-# aws_access_key (AKIA/ASIA + exactly 16 uppercase alphanumerics),
+# posture; prefix + length classes are intentionally recall-biased) plus
+# the major-service grammars that share their canonical spelling with
+# the keys rule (src/pii_impl.rs::KeyGrammar, the single source both
+# scanners consume).
+#
+# Rules:
+# aws_access_key (AKIA/ASIA + 16+ uppercase alphanumerics),
 # slack_token (case-insensitive xox[abprso]- + digit sections + alnum
 # tail), stripe_key (sk/rk/pk x live/test + 24+ alnum; the report says
-# live vs test), github_token (ghp/gho/ghu/ghs/ghr_ + exactly 36 base62,
-# plus the legacy exactly-40 hex class), pem_key (the whole
-# -----BEGIN/END PRIVATE KEY----- block span). Tokens are
-# <head>~<12-hex digest> over sha256(salt + match); salt=None resolves
-# to tors's "tors/scrub_secrets/v1" tag. Strictly idempotent: tokens are
+# live vs test), github_token (ghp/gho/ghu/ghs/ghr_ + 36+ base62 -- the
+# PREFIXED lane only), pem_key (the whole -----BEGIN/END PRIVATE KEY-----
+# block span; RFC 7468 section 4's zero-word PKCS#8 label included),
+# github_pat (github_pat_ + 22+), airtable_token (pat + 14 alnum + . +
+# 64+ hex), sendgrid_key (SG.<22>.<43+>), webhook_secret (whsec_/whsk_ +
+# 24+), huggingface_token (hf_ + 20+ alnum), groq_key (gsk_ + 20+
+# alnum), npm_token (npm_ + 36+ alnum), pypi_token (pypi-AgE + 50+). The
+# two opt-in lanes: github_legacy_token (bare 40-hex only --
+# indistinguishable from a git SHA, so never in the default set) and
+# pem_key_truncated (fused superset of pem_key: a complete block keeps
+# its span, an unterminated BEGIN redacts through EOF).
+#
+# rules=None / "default" is the high-precision lane (every
+# prefixed/marker grammar plus pem_key; NO bare 40-hex and NO truncated
+# PEM); "all" adds github_legacy_token and pem_key_truncated. A
+# sequence selects exactly its names; [] is the identity. Tokens are
+# <head>~<12-hex digest> over sha256(salt + match); salt=None resolves to
+# tors's "tors/scrub_secrets/v1" tag. Strictly idempotent: tokens are
 # fixed points. tors.scrub_secrets(s, rules) is s exactly when no
 # grammar matched.
 #
@@ -290,13 +379,17 @@ def scrub_pii_report(
 # under the GIL, the whole scan under one detach).
 def scrub_secrets(
     text: str,
-    rules: Sequence[
-        Literal["aws_access_key", "slack_token", "stripe_key", "github_token", "pem_key"]
-    ]
-    | None = None,
+    rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
 ) -> str: ...
+
+# The two `scrub_secrets` rule presets, in canonical rule order: the base
+# for "default minus X" comprehensions and the exact membership
+# `rules="default"`/`"all"` select. Passing a preset tuple back as
+# `rules=` selects the same set.
+SECRET_RULES_DEFAULT: tuple[SecretRuleName, ...]
+SECRET_RULES_ALL: tuple[SecretRuleName, ...]
 
 # The report twin of scrub_secrets: the same scrub for the same arguments
 # (report["text"] == scrub_secrets(...) byte-exact) plus the accounting --
@@ -308,10 +401,7 @@ def scrub_secrets(
 # single-detach GIL model.
 def scrub_secrets_report(
     text: str,
-    rules: Sequence[
-        Literal["aws_access_key", "slack_token", "stripe_key", "github_token", "pem_key"]
-    ]
-    | None = None,
+    rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
 ) -> ScrubSecretsReport: ...
@@ -320,21 +410,25 @@ def scrub_secrets_report(
 # Named-rule log and exception-text scrubbing, byte-identical to the
 # grammar definition it ships with (the compiled regexes are quoted
 # in tests/reference.py and differentially enforced by
-# tests/test_scrub_log_text_parity.py). rules=None
-# runs the full chain in canonical order (pg_detail_lines -> uri_userinfo
-# -> the conninfo pass, whose uri_query_creds / uri_query_creds_extended /
-# libpq_conninfo_creds names select the anchor grammars and key sets of
-# ONE pass: uri_query_creds is the [?&] anchor over the five shared
-# credential names, uri_query_creds_extended the SAME anchor over the
-# extended ops-standard key set (sig, api_key, sas_token, ... the shared
-# five included), libpq_conninfo_creds the libpq keyword lookbehind over
-# the shared five; then secret_tokens, the
-# secret_impl grammars, spliced to ***). [] is the identity;
-# duplicates dedupe and caller order is irrelevant. An unknown name raises
-# ValueError naming the accepted set. SECURITY POLICY (issue #107,
-# inverting 0.7.0): the repr-flattened DETAIL run is FAIL-CLOSED — a
-# delimiter miss (an unterminated repr, or one with text after the quote)
-# scrubs through end of line, never left alone.
+# tests/test_scrub_log_text_parity.py). rules=None runs the ten-rule
+# LOG_RULES_DEFAULT in canonical order (caller order is irrelevant):
+# pg_detail_lines, uri_userinfo, auth_headers, oauth_tokens,
+# jwt_tokens, presigned_url_sigs, then the ONE conninfo pass, whose
+# uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds
+# names select the anchor grammars and key sets (uri_query_creds is the
+# [?&] anchor over the five shared credential names,
+# uri_query_creds_extended the SAME anchor over the extended
+# ops-standard key set -- sig, api_key, sas_token, ... the shared five
+# included -- and libpq_conninfo_creds the libpq keyword lookbehind over
+# the shared five, with optional horizontal whitespace around the `=`
+# and single-quoted / double-quoted / unquoted values), then
+# secret_tokens, the secret_impl high-precision grammars, spliced to
+# ***. LOG_RULES_ALL adds the opt-in pem_key_truncated lane. [] is the
+# identity; duplicates dedupe. An unknown name raises ValueError naming
+# the accepted set. SECURITY POLICY (issue #107, inverting 0.7.0): the
+# repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
+# unterminated repr, or one with text after the quote) scrubs through
+# end of line, never left alone.
 # tors.scrub_log_text(s, rules) is s exactly when no rule fires (the ***
 # fixed points fire and return a fresh, equal string).
 #
@@ -342,18 +436,84 @@ def scrub_secrets_report(
 # GIL, the whole multi-rule pass under one detach).
 def scrub_log_text(
     text: str,
-    rules: Sequence[
-        Literal[
-            "pg_detail_lines",
-            "uri_userinfo",
-            "uri_query_creds",
-            "uri_query_creds_extended",
-            "libpq_conninfo_creds",
-            "secret_tokens",
-        ]
-    ]
-    | None = None,
+    rules: Sequence[LogRuleName] | None = None,
 ) -> str: ...
+
+# The `scrub_log_text` rule presets, in canonical pass order: the exact
+# membership `rules=None` (= LOG_RULES_DEFAULT) and the opt-in
+# `pem_key_truncated` lane (= LOG_RULES_ALL) select. Passing a preset
+# tuple back as `rules=` selects the same set.
+LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
+LOG_RULES_ALL: tuple[LogRuleName, ...]
+
+# Evasion-resistant character folding. The modes are closed sets, each a
+# fixed Unicode 16.0.0 table or transformation (no configuration):
+#   "minimal"           exactly U+200B..=U+200F, U+2060, U+FEFF, U+00AD.
+#   "default_ignorable" exactly the 17 Default_Ignorable_Code_Point ranges.
+#   "renderless"        everything that renders nothing: non-printable
+#                       scalars (C0/C1 controls included; ASCII space is
+#                       printable and kept), default-ignorables, the
+#                       blank-width fillers, and the combining joiners.
+#   "ascii_printable"   keeps only 0x20..=0x7E.
+#   "nfkc_invisible"    drops "minimal", then per-scalar NFKC (and folds
+#                       U+3002 to "." unless fold_fullstop=False).
+class FoldedText:
+    """A folded text plus its offset map back to the source string.
+
+    Produced by ``fold_with_offsets``; frozen and not constructible.
+    ``origins`` is a fresh list on each access, or ``None`` when the fold is
+    the identity (folded indices are then source indices) or when
+    ``with_offsets=False`` was requested.
+    """
+
+    @property
+    def original(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def origins(self) -> list[int] | None: ...
+    def __init__(self) -> NoReturn: ...
+
+# True iff the text holds a scalar that renders as something other than
+# whitespace: empty, all-invisible, and all-space text answer False.
+def has_visible_ink(text: str) -> bool: ...
+# Deletes every scalar the mode's table marks as invisible. Identity
+# return: tors.strip_invisible(s) is s exactly when nothing was stripped.
+def strip_invisible(
+    text: str,
+    *,
+    mode: Literal["renderless", "default_ignorable", "minimal"] = "renderless",
+) -> str: ...
+# Folds text under the mode and (by default) reports each output
+# character's source index in .origins. fold_fullstop=None resolves to
+# True for "nfkc_invisible" and False for every other mode; passing True
+# explicitly with a non-NFKC mode raises ValueError. max_chars bounds the
+# folded output's character count and raises ValueError at the cap (checked
+# inside the per-scalar NFKC expansion loop, so an 18x U+FDFA expansion
+# aborts instead of being materialized). Pure-ASCII input that the mode
+# drops nothing from reuses the argument as .text (.text is text,
+# .origins is None).
+def fold_with_offsets(
+    text: str,
+    *,
+    mode: Literal[
+        "nfkc_invisible",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    ] = "nfkc_invisible",
+    fold_fullstop: bool | None = None,
+    max_chars: int | None = None,
+    with_offsets: bool = True,
+) -> FoldedText: ...
+# Maps spans found in folded.text back to spans in folded.original,
+# accepting (start, end) tuples and {"start": int, "end": int, ...}
+# dicts (extra keys preserved). Spans must be non-empty (start < end) and
+# inside the folded text; they pass through unchanged whenever .origins is
+# None (identity or with_offsets=False), so source-coordinate callers must
+# request offsets. Anything else in the sequence is a TypeError.
+def unfold_spans(folded: FoldedText, spans: Sequence[Any]) -> list[Any]: ...
 def nfc(text: str) -> str: ...
 def nfd(text: str) -> str: ...
 def nfkc(text: str) -> str: ...
@@ -663,6 +823,229 @@ class CompiledPatterns:
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
+
+# One redaction span, in codepoint indices of the input text: the rule and
+# label names that produced it, ordered by start.
+class RedactorSpan(TypedDict):
+    start: int
+    end: int
+    rule: str
+    label: str
+
+# `scrub_report`'s shape, all three keys present every time: `text` is the
+# scrubbed output (identical to `scrub(text)`), `counts` the per-rule
+# redacted counts (absent rules omitted), `spans` the redaction spans.
+class RedactorReport(TypedDict):
+    text: str
+    counts: dict[str, int]
+    spans: list[RedactorSpan]
+
+RedactorRule = Mapping[str, Any]
+RedactorMatchMode = Literal["exact", "segment", "substring"]
+
+class CompiledRedactor:
+    """A declarative redaction spec compiled once: zero regex, strictly
+    linear scanning, immutable and shareable across threads. The rules are
+    the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
+    builders for it), and every scan method releases the GIL.
+
+    ``default_replace`` is the replacement used by rules that carry no
+    ``replace`` field (``None`` means the ``"***"`` literal). ``salt=None``
+    salts ``Token`` replacements with the frozen default tag; ``salt=""``
+    selects unsalted digests.
+    """
+
+    def __init__(
+        self,
+        rules: Sequence[RedactorRule],
+        *,
+        default_replace: str | Mapping[str, Any] | None = None,
+        salt: str | None = None,
+        max_spans: int | None = None,
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    def scrub(self, text: str) -> str: ...
+    def contains(self, text: str) -> bool: ...
+    def find_spans(
+        self, text: str, *, resolve_overlaps: bool = True
+    ) -> list[RedactorSpan]: ...
+    def scrub_report(self, text: str) -> RedactorReport: ...
+    def scrub_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> str: ...
+
+class CompiledKeyMatcher:
+    """A compiled sensitive-key matcher over metadata key paths
+    (``http.request.header.authorization``), immutable and shareable."""
+
+    def __init__(
+        self,
+        keys: Sequence[str],
+        *,
+        match_mode: RedactorMatchMode = "segment",
+        separators: str = "._-",
+        exact_keys: Sequence[str] | None = None,
+        case_insensitive: bool = True,
+    ) -> None: ...
+    def matching_key(self, key: str) -> str | None: ...
+    def is_sensitive(self, key: str) -> bool: ...
+
+class Seg:
+    """Builders for one ``segment``/``context`` value segment (pure data
+    constructors for the direct mapping schema; the engine validates)."""
+
+    def __init__(self) -> None: ...
+    @staticmethod
+    def literal(
+        value: str, *, case_insensitive: bool = False, capture: bool = False
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def run(
+        charset: str | dict[str, Any],
+        *,
+        min: int = 1,
+        max: int | None = None,
+        maximal: bool = True,
+        capture: bool = False,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def digits(
+        min: int, max: int | None = None, *, capture: bool = False
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def delimited(
+        delim: str,
+        charset: str | dict[str, Any],
+        *,
+        min_parts: int = 1,
+        max_parts: int | None = None,
+        min_part_len: int = 1,
+        max_part_len: int | None = None,
+        trailing_delim: bool = False,
+        capture: bool = False,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def repeat(
+        item: dict[str, Any],
+        *,
+        min: int,
+        max: int,
+        sep: str | None = None,
+        capture: bool = False,
+    ) -> dict[str, Any]: ...
+
+class Replace:
+    """Builders for one rule's ``replace`` descriptor."""
+
+    def __init__(self) -> None: ...
+    @staticmethod
+    def literal(value: str) -> dict[str, Any]: ...
+    @staticmethod
+    def template(template: str) -> dict[str, Any]: ...
+    @staticmethod
+    def token(prefix: str | None = None) -> dict[str, Any]: ...
+    @staticmethod
+    def drop() -> dict[str, Any]: ...
+    @staticmethod
+    def mask_capture(mask: str = "***") -> dict[str, Any]: ...
+
+class Rule:
+    """Builders for one rule mapping, one per rule kind (pure data
+    constructors for the direct mapping schema; the engine validates)."""
+
+    def __init__(self) -> None: ...
+    @staticmethod
+    def builtin(
+        name: str,
+        builtin: str,
+        *,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def prefix(
+        name: str,
+        prefixes: Sequence[str],
+        *,
+        min_tail: int = 8,
+        max_tail: int | None = None,
+        maximal: bool = True,
+        tail_charset: str | dict[str, Any] = "token",
+        case_insensitive: bool = False,
+        left_boundary: str | dict[str, Any] = "token",
+        right_boundary: str | dict[str, Any] = "none",
+        escape_carveouts: bool = False,
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def segment(
+        name: str,
+        segments: Sequence[dict[str, Any]],
+        *,
+        case_insensitive: bool = False,
+        left_boundary: str | dict[str, Any] = "word",
+        right_boundary: str | dict[str, Any] = "word",
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def context(
+        name: str,
+        phrases: Sequence[str],
+        value_segments: Sequence[dict[str, Any]],
+        *,
+        sep_chars: str = " \t:#-.",
+        max_sep_bytes: int = 8,
+        case_insensitive: bool = True,
+        left_boundary: str | dict[str, Any] = "word",
+        right_boundary: str | dict[str, Any] = "word",
+        redact_target: Literal["value", "full"] = "value",
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def kv(
+        name: str,
+        keys: Sequence[str],
+        *,
+        key_match: RedactorMatchMode = "exact",
+        separators: str = "._-",
+        anchors: Sequence[str] = ("query", "conninfo"),
+        allow_spaces: bool = False,
+        quote_modes: Sequence[str] = ("single", "double", "unquoted"),
+        case_insensitive: bool = True,
+        preserve_key: bool = True,
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 # GIL note: the grapheme_count precedent for the word segmenter: a single
 # int return (no marshalling class), the whole scan GIL-released, and O(1)

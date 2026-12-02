@@ -23,9 +23,9 @@
 //!   workload: the adversarial side of the emitter's cost, the shape the
 //!   fuzz target attacks.
 //!
-//! Run locally with `cargo bench --no-default-features --bench canon`.
+//! Run locally with `cargo bench --no-default-features --features full --bench canon`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no canon-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

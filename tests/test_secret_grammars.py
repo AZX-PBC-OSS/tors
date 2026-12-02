@@ -1,7 +1,9 @@
 """Contract gate for the secret-token redaction grammars
 (``tors.scrub_secrets``/``scrub_secrets_report`` and the
-``secret_tokens`` rule of ``tors.scrub_log_text``): the five cited
-vendor shapes, their anchored boundaries, and the accounting.
+``secret_tokens`` rule of ``tors.scrub_log_text``): the core cited
+vendor shapes plus the major-service grammars that share their
+canonical spelling with the keys rule, their anchored boundaries, the
+rule presets, and the accounting.
 
 What this gate pins:
 
@@ -10,12 +12,19 @@ What this gate pins:
   docs' own example spellings (Amazon's `AKIA`+`IOSFODNN7EXAMPLE`) --
   never a real credential. Full-shape literals are assembled at runtime
   so no pushed blob ever carries the contiguous token.
-- near-miss boundary sweeps: prefix/suffix extension attacks per
-  grammar (``XAKIA...`` never matches; an ``AKIA...`` inside a longer
-  base32 run never matches; lowercase variants of case-sensitive
-  grammars are rejected); the legacy 40-hex class refuses word-glued
-  runs on both sides.
-- regex parity: the five grammars are pinned differentially against
+- near-miss boundary sweeps: head-glue attacks per grammar
+  (``XAKIA...`` never matches; tail-class extensions are consumed
+  maximally; lowercase variants of case-sensitive grammars are
+  rejected); the opt-in legacy 40-hex class refuses
+  word-glued runs on both sides.
+- the preset contract: ``rules=None`` and ``"default"`` both select
+the
+  high-precision ``SECRET_RULES_DEFAULT`` (no bare 40-hex, no truncated
+  PEM); ``"all"`` adds ``github_legacy_token`` and
+  ``pem_key_truncated``; ``github_token`` is the prefixed lane only. The
+  ``"legacy"`` preset, ``SECRET_RULES_LEGACY`` and the
+  ``github_prefixed`` alias are absent from the sub-1.0 surface.
+- regex parity: the grammars are pinned differentially against
   their cited Python ``re`` transcriptions (detect-secrets' Slack
   detector verbatim, the AWS/Stripe/GitHub/PEM shapes as the docs spell
   them), over crafted corpora, hypothesis-generated random text, and
@@ -38,15 +47,17 @@ What this gate pins:
   from the text by offset round-trip (``text[start:end]`` is the
   matched shape; the token reconstruction equals ``report["text"]``).
 - the report shape: all three keys present every time; the stripe rule
-  reports live and test separately; the github rule reports modern and
-  legacy separately.
+  reports live and test separately; the github rules report the prefixed,
+  fine-grained and legacy classes separately.
 - composition: ``secret_tokens`` composes with the other
   ``scrub_log_text`` rules exactly as ``uri_query_creds`` does (one
-  name in the closed set, LAST in the canonical order).
+  name in the closed set, LAST in the canonical order, on the
+  high-precision ``SECRET_RULES_DEFAULT`` set).
 """
 
 from __future__ import annotations
 
+import collections.abc
 import hashlib
 import re
 import string
@@ -166,7 +177,7 @@ class TestAwsAccessKey:
         text = f"akia{_AWS_TAIL} Akia{_AWS_TAIL} aKIA{_AWS_TAIL}"
         assert tors.scrub_secrets(text, ["aws_access_key"]) == text
 
-    def test_short_tails_are_rejected_long_tails_cut_at_the_width(self) -> None:
+    def test_short_tails_are_rejected_long_tails_are_consumed(self) -> None:
         # A 15-char tail is still the near-miss refusal (a shorter run
         # is not the shape); a longer run consumes the whole tail (one
         # long key).
@@ -217,6 +228,25 @@ class TestSlackToken:
     def test_case_insensitive_per_the_cited_grammar(self) -> None:
         token = "XOXB-123-456-ABCDEFABCDEF"
         assert tors.scrub_secrets(token, ["slack_token"], salt="") == f"XOXB~{_digest('', token)}"
+
+    def test_the_cited_ignorecase_head_admits_the_unicode_long_s(self) -> None:
+        token = "xox\u017f-1-abcdef"
+        assert SLACK_RE.fullmatch(token)
+        assert tors.scrub_secrets(token, ["slack_token"], salt="") == (
+            f"xox\u017f~{_digest('', token)}"
+        )
+        assert tors.scrub_log_text(token, ["secret_tokens"]) == "***"
+        assert tors.scrub_pii(token, ["api_keys"], salt="") == (
+            f"xox\u017f~{_digest('', token)}"
+        )
+        secret_rep = tors.scrub_secrets_report(token, ["slack_token"], salt="")
+        pii_rep = tors.scrub_pii_report(token, ["api_keys"], salt="")
+        assert secret_rep["spans"] == [
+            {"type": "slack_token", "start": 0, "end": len(token)}
+        ]
+        assert pii_rep["spans"] == [
+            {"type": "api_keys:slack", "start": 0, "end": len(token)}
+        ]
 
     def test_extension_and_shape_attacks(self) -> None:
         token = "xox" "b-123456789012-1234567890123-abcdefghijklmnop"
@@ -314,16 +344,16 @@ class TestGithubToken:
 
     def test_legacy_hex_class_matches(self) -> None:
         assert (
-            tors.scrub_secrets(_LEGACY40, ["github_token"], salt="")
+            tors.scrub_secrets(_LEGACY40, ["github_legacy_token"], salt="")
             == f"github~{_digest('', _LEGACY40)}"
         )
         upper = _LEGACY40.upper()
-        assert tors.scrub_secrets(upper, ["github_token"], salt="") == (
+        assert tors.scrub_secrets(upper, ["github_legacy_token"], salt="") == (
             f"github~{_digest('', upper)}"
         )
         text = f"commit {_LEGACY40} ok"
         assert (
-            tors.scrub_secrets(text, ["github_token"], salt="")
+            tors.scrub_secrets(text, ["github_legacy_token"], salt="")
             == f"commit github~{_digest('', _LEGACY40)} ok"
         )
 
@@ -406,14 +436,32 @@ class TestPemKey:
     def test_unterminated_and_mismatched_are_non_matches(self) -> None:
         open_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz\n"
         assert tors.scrub_secrets(open_block, ["pem_key"]) == open_block
-        bare = "-----BEGIN PRIVATE KEY-----\naaa\n-----END PRIVATE KEY-----"
-        assert tors.scrub_secrets(bare, ["pem_key"]) == bare
         mismatched = (
             "-----BEGIN RSA PRIVATE KEY-----\naaa\n"
             "-----END EC PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----"
         )
         out = tors.scrub_secrets(mismatched, ["pem_key"], salt="")
         assert out == f"PEM~{_digest('', mismatched)}"
+
+    def test_the_bare_pkcs8_label_scrubs(self) -> None:
+        # RFC 7468 section 4 pins the PKCS#8 label as `PRIVATE KEY` with
+        # ZERO algorithm words, so the bare block is a private-key block
+        # and redacts whole (the old no-words refusal leaked it).
+        bare = "-----BEGIN PRIVATE KEY-----\naaa\n-----END PRIVATE KEY-----"
+        assert tors.scrub_secrets(bare, ["pem_key"], salt="") == (
+            f"PEM~{_digest('', bare)}"
+        )
+        # A doubled-space label is still not the grammar.
+        doubled = "-----BEGIN  PRIVATE KEY-----\naaa\n-----END  PRIVATE KEY-----"
+        assert tors.scrub_secrets(doubled, ["pem_key"]) == doubled
+
+    def test_a_zero_word_pgp_shaped_label_is_not_pkcs8(self) -> None:
+        # Only `PRIVATE KEY` is RFC 7468's zero-word label. `PRIVATE KEY
+        # BLOCK` belongs to `PGP PRIVATE KEY BLOCK`; dropping the PGP word
+        # does not create another accepted spelling.
+        block = "-----BEGIN PRIVATE KEY BLOCK-----\naaa\n-----END PRIVATE KEY BLOCK-----"
+        assert tors.scrub_secrets(block, ["pem_key"]) is block
+        assert tors.scrub_pii(block, ["api_keys"]) is block
 
     def test_adjacent_blocks_each_scrub(self) -> None:
         a = "-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY-----"
@@ -508,10 +556,8 @@ def test_aws_and_slack_and_stripe_and_pem_regex_parity_over_random_text(text: st
 @given(_DIFF_TEXT)
 @settings(max_examples=300, deadline=None)
 def test_github_regex_parity_over_random_text(text: str) -> None:
-    # Both classes under one rule: the modern oracle fires on its
-    # prefix, the legacy oracle on a clean 40-hex run; the scanner's
-    # single pass must equal the union (modern first, legacy on the
-    # runs the modern class cannot open). Scoped to draws without the
+    # The modern prefixed lane fires on its prefix; the bare 40-hex
+    # class is a separate opt-in rule. Scoped to draws without the
     # documented escape-carve-out divergence, same as the four-grammar
     # lane above.
     assume(not _slack_divergences(text))
@@ -538,8 +584,8 @@ def test_github_legacy_regex_parity_on_word_boundary_runs(text: str) -> None:
     def sub(match: re.Match[str]) -> str:
         return f"github~{_digest('', match.group(0))}"
 
-    assert tors.scrub_secrets(cleaned, ["github_token"], salt="") == GITHUB_LEGACY_RE.sub(
-        sub, cleaned
+    assert tors.scrub_secrets(cleaned, ["github_legacy_token"], salt="") == (
+        GITHUB_LEGACY_RE.sub(sub, cleaned)
     )
 
 
@@ -640,7 +686,9 @@ _GRAMMAR_TOKEN = st.one_of(
         st.just("github_token"), st.just("github_modern"), _github_modern_token_strategy
     ),
     st.tuples(
-        st.just("github_token"), st.just("github_legacy"), _github_legacy_token_strategy
+        st.just("github_legacy_token"),
+        st.just("github_legacy"),
+        _github_legacy_token_strategy,
     ),
 )
 
@@ -815,9 +863,14 @@ class TestScrubLogTextComposition:
         block = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
         assert tors.scrub_log_text(f"loaded {block}", ["secret_tokens"]) == "loaded ***"
 
-    def test_legacy_hex_masks_in_log_text(self) -> None:
-        text = f"token {_LEGACY40} end"
-        assert tors.scrub_log_text(text, ["secret_tokens"]) == "token *** end"
+    def test_legacy_hex_stays_out_of_log_text(self) -> None:
+        # The log chain's `secret_tokens` rule is the high-precision set:
+        # a bare 40-hex run (indistinguishable from a git SHA) survives
+        # it, and a prefixed token masks.
+        sha = f"token {_LEGACY40} end"
+        assert tors.scrub_log_text(sha, ["secret_tokens"]) == sha
+        token = f"token ghp_{_GH_BODY36} end"
+        assert tors.scrub_log_text(token, ["secret_tokens"]) == "token *** end"
 
 
 # --- red-team pins (fresh-eyes attack pass) ------------------------------
@@ -837,7 +890,7 @@ class TestScrubLogTextComposition:
         ("slack_token", "xoxb-1-2-abcdefabcdef"),
         ("stripe_key", f"sk_live_{_STRIPE_TAIL24}"),
         ("github_token", f"ghp_{_GH_BODY36}"),
-        ("github_token", _LEGACY40),
+        ("github_legacy_token", _LEGACY40),
     ],
 )
 class TestRedteamLeakHunts:
@@ -915,10 +968,10 @@ class TestRedteamLeakHunts:
             "aws_access_key": 1,
             "slack_token": 1,
             "stripe_key": 1,
-            # Two parametrized github_token rows: the modern prefixed
-            # class consumes the join once; the prefixless legacy class
-            # refuses.
-            "github_token": 0 if re.fullmatch(r"[0-9a-fA-F]{40}", token) else 1,
+            # Two parametrized github rows: the prefixed class consumes
+            # the join once; the prefixless legacy class refuses.
+            "github_token": 1,
+            "github_legacy_token": 0,
         }[rule]
         assert sum(rep["redacted"].values()) == expected, (rule, run)
 
@@ -956,7 +1009,7 @@ class TestRedteamPemArmor:
         # lookbehind agrees; pinned so the asymmetry with the prefix
         # grammars (which DO fire after the same escape) is deliberate.
         text = '{"m": "x\\ny' + _LEGACY40 + '"}'
-        assert tors.scrub_secrets(text, ["github_token"]) == text
+        assert tors.scrub_secrets(text, ["github_legacy_token"]) == text
 
 
 class TestRedteamReplacementRecatch:
@@ -972,6 +1025,17 @@ class TestRedteamReplacementRecatch:
             f"ghp_{_GH_BODY36}",
             _LEGACY40,
             "-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY-----",
+            # The new lanes: hostile salts must not spell a head here
+            # either, and every digest half stays inert.
+            "github_pat_" + _alnum(22),
+            "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4),
+            "SG." + _alnum(22) + "." + _alnum(43),
+            "whsec_" + _alnum(24),
+            "whsk_" + _alnum(24),
+            "hf_" + _alnum(20),
+            "gsk_" + _alnum(20),
+            "npm_" + _alnum(36),
+            "pypi-AgE" + _alnum(50),
         ]
         for salt in ["", "a", "tors/scrub_secrets/v1", "\u30ed\u30b0\U0001f600", "~"]:
             for token in tokens:
@@ -986,8 +1050,10 @@ class TestRedteamApiAbuse:
             tors.scrub_secrets(b"x")  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             tors.scrub_secrets("x", 42)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            tors.scrub_secrets("x", "aws_access_key")  # type: ignore[arg-type]
+        # A bare string is a PRESET name, so a rule name spelled bare is
+        # not a rule selection: the ValueError names the presets.
+        with pytest.raises(ValueError, match="'default', 'all'"):
+            tors.scrub_secrets("x", "aws_access_key")
         with pytest.raises(TypeError):
             tors.scrub_secrets("x", (r for r in ["aws_access_key"]))  # type: ignore[arg-type]
 
@@ -1049,6 +1115,14 @@ def test_redteam_report_spans_tile_the_input_and_round_trip(text: str) -> None:
             "github_token",
             "github_legacy_token",
             "pem_private_key",
+            "github_pat",
+            "airtable_token",
+            "sendgrid_key",
+            "webhook_secret",
+            "huggingface_token",
+            "groq_key",
+            "npm_token",
+            "pypi_token",
         }
         assert span["start"] >= cursor
         # Codepoint indices into the INPUT re-derive the matched shape.
@@ -1072,7 +1146,600 @@ def test_redteam_report_spans_round_trip_on_cjk_adjacency() -> None:
 def test_redteam_100kb_token_dense_smoke() -> None:
     unit = f"key=AKIA{_AWS_TAIL} sha1={_LEGACY40} ok\n"
     text = unit * (100_000 // len(unit) + 1)
-    out = tors.scrub_secrets(text)
-    assert tors.scrub_secrets(out) is out
+    out = tors.scrub_secrets(text, "all")
+    assert tors.scrub_secrets(out, "all") is out
     assert f"AKIA{_AWS_TAIL}" not in out
     assert _LEGACY40 not in out
+
+
+# --- The major-service vendor grammars and the presets -------------------
+#
+# One vector per new grammar, every credential SYNTHESIZED (the shapes are
+# assembled at runtime from cyclic alphabets, never a real token). The
+# canonical spellings are `pii_impl::KeyGrammar`'s rows; `scrub_pii`
+# carries the same shapes as key families, so the cross-surface pins below
+# keep the two scanners on one grammar.
+
+_ALNUM = string.ascii_letters + _DIGITS
+_HEX_CHARS = "abcdef"
+
+
+def _alnum(n: int) -> str:
+    return "".join(_ALNUM[i % len(_ALNUM)] for i in range(n))
+
+
+def _hex_tail(n: int) -> str:
+    return "".join(_HEX_CHARS[i % len(_HEX_CHARS)] for i in range(n))
+
+
+# (rule, token, token head): one synthesized vector per new grammar.
+_VENDOR_VECTORS: tuple[tuple[str, str, str], ...] = (
+    ("github_pat", "github_pat_" + _alnum(22), "github_pat_"),
+    ("airtable_token", "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4), "pat"),
+    ("sendgrid_key", "SG." + _alnum(22) + "." + _alnum(43), "SG."),
+    ("webhook_secret", "whsec_" + _alnum(24), "whsec_"),
+    ("webhook_secret", "whsk_" + _alnum(24), "whsk_"),
+    ("huggingface_token", "hf_" + _alnum(20), "hf_"),
+    ("groq_key", "gsk_" + _alnum(20), "gsk_"),
+    ("npm_token", "npm_" + _alnum(36), "npm_"),
+    ("pypi_token", "pypi-AgE" + _alnum(50), "pypi-AgE"),
+)
+
+
+class TestMajorServiceGrammars:
+    @pytest.mark.parametrize(
+        ("rule", "token", "head"), _VENDOR_VECTORS, ids=[v[0] + "-" + v[2] for v in _VENDOR_VECTORS]
+    )
+    def test_the_grammar_scrubs_with_its_verbatim_head(
+        self, rule: str, token: str, head: str
+    ) -> None:
+        rep = tors.scrub_secrets_report(token, [rule], salt="")
+        assert rep["text"] == f"{head}~{_digest('', token)}"
+        assert len(rep["spans"]) == 1
+        span = rep["spans"][0]
+        assert (span["start"], span["end"]) == (0, len(token))
+        assert token[span["start"] : span["end"]] == token
+        # Strictly idempotent under the same and the all-rules lane.
+        once = tors.scrub_secrets(token, [rule], salt="")
+        assert tors.scrub_secrets(once, [rule], salt="") is once
+        assert tors.scrub_secrets(once, salt="") is once
+
+    @pytest.mark.parametrize(
+        ("rule", "text"),
+        [
+            ("github_pat", "github_pat_" + _alnum(21)),
+            ("airtable_token", "pat" + _alnum(13) + "." + _hex_tail(64)),
+            ("airtable_token", "pat" + _alnum(14) + "." + _hex_tail(63)),
+            ("sendgrid_key", "SG." + _alnum(21) + "." + _alnum(43)),
+            ("sendgrid_key", "SG." + _alnum(22) + "." + _alnum(42)),
+            ("webhook_secret", "whsec_" + _alnum(23)),
+            ("webhook_secret", "whsk_" + _alnum(23)),
+            ("huggingface_token", "hf_" + _alnum(19)),
+            ("groq_key", "gsk_" + _alnum(19)),
+            ("npm_token", "npm_" + _alnum(35)),
+            ("pypi_token", "pypi-AgE" + _alnum(49)),
+            # Benign prose the recall-broadened floors must not eat.
+            ("huggingface_token", "hf_model_checkpoint_dir"),
+            ("groq_key", "gsk_config_var"),
+            ("airtable_token", "pat" + _alnum(14) + ".not-a-hex-secret-" + _alnum(40)),
+            ("github_pat", "xgithub_pat_" + _alnum(22)),
+        ],
+    )
+    def test_near_misses_and_benign_prose_stay_identity(self, rule: str, text: str) -> None:
+        assert tors.scrub_secrets(text, [rule]) == text
+        assert tors.scrub_secrets(text, "all") == text
+
+    def test_the_cennan_segmented_pat_scrubs_beside_the_legacy_run(self) -> None:
+        # The Cennan grammar pair: 12 chars, `.`, 43+ chars, and the
+        # legacy 20+ run — both under the one `minted` key family.
+        segmented = "cn-" + _alnum(12) + "." + _alnum(43)
+        legacy = "cn-" + _alnum(20)
+        for token in (segmented, legacy):
+            rep = tors.scrub_pii_report(segmented if token is segmented else legacy)
+            # The report carries the rule total and the per-family count.
+            assert rep["redacted"] == {"api_keys": 1, "minted": 1}, token
+            assert tors.scrub_pii(token, salt="").startswith("cn-~")
+
+    def test_the_secret_and_keys_scanners_share_one_grammar(self) -> None:
+        # Single source of truth: each vendor vector is one span in
+        # `scrub_pii` too, at exactly the same coordinates.
+        family = {
+            "github_pat": "github",
+            "airtable_token": "airtable",
+            "sendgrid_key": "sendgrid",
+            "webhook_secret": "webhook_secret",
+            "huggingface_token": "huggingface",
+            "groq_key": "groq",
+            "npm_token": "npm",
+            "pypi_token": "pypi",
+        }
+        for rule, token, _head in _VENDOR_VECTORS:
+            secret = tors.scrub_secrets_report(token, [rule], salt="")["spans"]
+            pii = tors.scrub_pii_report(token, families=[family[rule]], salt="")["spans"]
+            assert len(secret) == len(pii) == 1, token
+            assert (secret[0]["start"], secret[0]["end"]) == (
+                pii[0]["start"],
+                pii[0]["end"],
+            ), token
+
+    def test_vendor_specific_tail_alphabets_reach_both_scanners(self) -> None:
+        cases = [
+            ("github_pat", "github", "github_pat_" + "-" * 22, "github_pat_"),
+            (
+                "airtable_token",
+                "airtable",
+                "pat" + _alnum(14) + "." + "0123456789ABCDEF" * 4,
+                "pat",
+            ),
+            (
+                "sendgrid_key",
+                "sendgrid",
+                "SG." + "_-" * 11 + "." + "-_" * 21 + "_",
+                "SG.",
+            ),
+            ("webhook_secret", "webhook_secret", "whsec_" + "+/=_-" * 5, "whsec_"),
+            ("webhook_secret", "webhook_secret", "whsk_" + "+/=" * 8, "whsk_"),
+            ("pypi_token", "pypi", "pypi-AgE" + "_-" * 25, "pypi-AgE"),
+            (
+                # The shared Cennan charset is part of both frozen shapes.
+                "minted",
+                "minted",
+                "cn-" + "_-" * 6 + "." + "-_" * 21 + "_",
+                "cn-",
+            ),
+        ]
+        for rule, family, token, head in cases:
+            expected = f"{head}~{_digest('', token)}"
+            secret_rules = [] if rule == "minted" else [rule]
+            assert tors.scrub_secrets(token, secret_rules, salt="") == (
+                token if rule == "minted" else expected
+            )
+            assert tors.scrub_pii(token, ["api_keys"], families=[family], salt="") == expected
+
+    def test_case_insensitive_slack_grammar_reaches_both_scanners(self) -> None:
+        token = "XOXB-123-456-ABCDEFABCDEF"
+        expected = f"XOXB~{_digest('', token)}"
+
+        assert tors.scrub_secrets(token, ["slack_token"], salt="") == expected
+        assert tors.scrub_pii(token, ["api_keys"], families=["slack"], salt="") == expected
+
+    def test_the_pkcs8_bare_label_scrubs_in_both_scanners(self) -> None:
+        bare = "-----BEGIN PRIVATE KEY-----\naaa\n-----END PRIVATE KEY-----"
+        assert tors.scrub_secrets(bare, ["pem_key"], salt="") == f"PEM~{_digest('', bare)}"
+        assert tors.scrub_pii(bare, ["api_keys"], salt="").startswith("PEM~")
+
+    def test_pem_key_truncated_redacts_through_eof(self) -> None:
+        open_block = "key=-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz"
+        # `pem_key` refuses; the truncated lane redacts to EOF.
+        assert tors.scrub_secrets(open_block, ["pem_key"]) == open_block
+        out = tors.scrub_secrets(open_block, ["pem_key_truncated"], salt="")
+        assert out == f"key=PEM~{_digest('', open_block[len('key='):])}"
+        # A complete block keeps its normal span in the same lane.
+        complete = "-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY----- tail"
+        out = tors.scrub_secrets(complete, ["pem_key_truncated"], salt="")
+        assert out.endswith(" tail")
+        # Selecting both is one fused scan with the same output.
+        both = ["pem_key", "pem_key_truncated"]
+        for text in (open_block, complete):
+            assert tors.scrub_secrets(text, both, salt="") == tors.scrub_secrets(
+                text, ["pem_key_truncated"], salt=""
+            )
+        # An unterminated block followed by a complete block never leaves
+        # raw key bytes behind.
+        dense = open_block + "\n" + complete
+        dense_out = tors.scrub_secrets(dense, both, salt="")
+        assert "MIIB" not in dense_out
+        assert "BEGIN RSA" not in dense_out
+        # The zero-word PKCS#8 header uses the same fail-closed lane.
+        open_bare = "-----BEGIN PRIVATE KEY-----\nMIIB\nxyz"
+        assert tors.scrub_secrets(open_bare, ["pem_key"]) == open_bare
+        assert tors.scrub_secrets(open_bare, ["pem_key_truncated"], salt="") == (
+            f"PEM~{_digest('', open_bare)}"
+        )
+        # The report names the same kind for both lanes.
+        rep = tors.scrub_secrets_report(open_block, ["pem_key_truncated"], salt="")
+        assert rep["redacted"] == {"pem_private_key": 1}
+
+    @pytest.mark.parametrize("terminated", [True, False], ids=["complete", "truncated"])
+    def test_a_vendor_tail_cannot_hide_an_adjacent_pem_body(self, terminated: bool) -> None:
+        # A shared-charset tail must not consume just the BEGIN half of an
+        # adjacent block: doing so hides the header from the PEM lane while
+        # leaving the secret body verbatim.
+        body = "RAWKEYBODY"
+        end = "\n-----END RSA PRIVATE KEY-----" if terminated else ""
+        token = "github_pat_" + _alnum(22)
+        armor = "-----BEGIN RSA PRIVATE KEY-----\n"
+        text = token + armor + body + end
+        pem_rule = "pem_key" if terminated else "pem_key_truncated"
+
+        out = tors.scrub_secrets(text, ["github_pat", pem_rule], salt="")
+        assert body not in out
+
+        # The report shape this fix defines: TWO adjacent spans — the
+        # vendor token clamped before the armor, then the block — each
+        # kind counted once, never one span swallowing the other.
+        rep = tors.scrub_secrets_report(text, ["github_pat", pem_rule], salt="")
+        assert rep["text"] == out
+        assert rep["redacted"] == {"github_pat": 1, "pem_private_key": 1}
+        assert [(s["type"], s["start"], s["end"]) for s in rep["spans"]] == [
+            ("github_pat", 0, len(token)),
+            ("pem_private_key", len(token), len(text)),
+        ]
+
+        if terminated:
+            pii_out = tors.scrub_pii(text, ["api_keys"], salt="")
+            assert body not in pii_out
+
+
+    @pytest.mark.parametrize("terminated", [True, False], ids=["complete", "truncated"])
+    @pytest.mark.parametrize(
+        ("rule", "token"),
+        [
+            *((rule, token) for rule, token, _head in _VENDOR_VECTORS),
+            ("aws_access_key", f"AKIA{_AWS_TAIL}"),
+            ("github_token", f"ghp_{_GH_BODY36}"),
+            ("slack_token", "xoxb-1-2-abcdefabcdef"),
+        ],
+        ids=[f"{rule}-{head}" for rule, _token, head in _VENDOR_VECTORS]
+        + ["aws", "github-modern", "slack"],
+    )
+    def test_every_secret_tail_class_preserves_pem_adjacency(
+        self, terminated: bool, rule: str, token: str
+    ) -> None:
+        """The PEM-head cut must hold beyond the original github_pat probe.
+
+        Shared, base64, split, and custom-match tails all meet the same
+        armor boundary; a complete block and the fail-closed lane must each
+        produce two adjacent spans without exposing the key body.
+        """
+        body = "RAWKEYBODY"
+        end = "\n-----END RSA PRIVATE KEY-----" if terminated else ""
+        armor = "-----BEGIN RSA PRIVATE KEY-----\n"
+        text = token + armor + body + end
+        pem_rule = "pem_key" if terminated else "pem_key_truncated"
+
+        rep = tors.scrub_secrets_report(text, [rule, pem_rule], salt="")
+
+        assert body not in rep["text"]
+        assert rep["redacted"] == {rule: 1, "pem_private_key": 1}
+        assert [(s["type"], s["start"], s["end"]) for s in rep["spans"]] == [
+            (rule, 0, len(token)),
+            ("pem_private_key", len(token), len(text)),
+        ]
+
+
+class TestSecretRulePresets:
+    def test_the_exported_presets_are_the_pinned_name_tuples(self) -> None:
+        assert tors.SECRET_RULES_DEFAULT == (
+            "aws_access_key",
+            "slack_token",
+            "stripe_key",
+            "github_token",
+            "pem_key",
+            "github_pat",
+            "airtable_token",
+            "sendgrid_key",
+            "webhook_secret",
+            "huggingface_token",
+            "groq_key",
+            "npm_token",
+            "pypi_token",
+        )
+        assert tors.SECRET_RULES_ALL == (
+            "aws_access_key",
+            "slack_token",
+            "stripe_key",
+            "github_token",
+            "pem_key",
+            "github_pat",
+            "github_legacy_token",
+            "pem_key_truncated",
+            "airtable_token",
+            "sendgrid_key",
+            "webhook_secret",
+            "huggingface_token",
+            "groq_key",
+            "npm_token",
+            "pypi_token",
+        )
+        for preset in (tors.SECRET_RULES_DEFAULT, tors.SECRET_RULES_ALL):
+            assert isinstance(preset, tuple)
+        # The `"legacy"` preset and its exported tuple are gone from the
+        # sub-1.0 surface.
+        assert not hasattr(tors, "SECRET_RULES_LEGACY")
+
+    def test_none_is_the_default_preset_byte_for_byte(self) -> None:
+        text = (
+            f"AKIA{_AWS_TAIL} xoxb-1-2-abcdefabcdef sk_live_{_STRIPE_TAIL24} "
+            f"ghp_{_GH_BODY36} {_LEGACY40} "
+            "-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY----- "
+            "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4)
+        )
+        for preset in (
+            None,
+            "default",
+            list(tors.SECRET_RULES_DEFAULT),
+            tors.SECRET_RULES_DEFAULT,
+        ):
+            assert tors.scrub_secrets(text, preset) == tors.scrub_secrets(text)
+        # The bare SHA is the one shape the default set deliberately
+        # leaves alone.
+        assert _LEGACY40 in tors.scrub_secrets(text)
+
+    def test_default_excludes_the_recall_biased_lanes(self) -> None:
+        sha = f"commit {_LEGACY40}"
+        assert tors.scrub_secrets(sha, "default") == sha
+        assert tors.scrub_secrets(sha, "all") != sha
+        # An unterminated PEM block is the truncated lane's business.
+        open_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz"
+        assert tors.scrub_secrets(open_block, "default") == open_block
+        assert tors.scrub_secrets(open_block, "all") != open_block
+
+    def test_empty_sequence_is_the_identity(self) -> None:
+        text = f"AKIA{_AWS_TAIL}"
+        out = tors.scrub_secrets(text, [])
+        assert out is text
+
+    def test_malformed_names_are_value_errors(self) -> None:
+        with pytest.raises(ValueError, match="pypi_token"):
+            tors.scrub_secrets("x", ["nope"])
+        with pytest.raises(ValueError, match="'default', 'all'"):
+            tors.scrub_secrets("x", "nope")
+        # The removed 0.19-adjacent aliases are not accepted names.
+        for gone in ("legacy", "github_prefixed"):
+            with pytest.raises(ValueError):
+                tors.scrub_secrets("x", [gone])
+            with pytest.raises(ValueError):
+                tors.scrub_secrets("x", gone)
+        with pytest.raises(TypeError):
+            tors.scrub_secrets("x", tuple(range(3)))  # type: ignore[arg-type]
+
+    def test_a_lying_len_sequence_is_walked_not_reserved(self) -> None:
+        # The #112 class: pyo3's `Option<Vec<String>>` sized the Vec from
+        # `__len__` (2**62) and died as an UNCAUGHT `PanicException`
+        # (capacity overflow). The bounded walk never reads `__len__`, so
+        # the two real items are taken and the selection folds normally.
+        class Liar(collections.abc.Sequence):
+            def __len__(self) -> int:
+                return 2**62
+
+            def __getitem__(self, i: int) -> str:
+                if i >= 2:
+                    raise IndexError
+                return ("aws_access_key", "pypi_token")[i]
+
+        key = f"AKIA{_AWS_TAIL}"
+        token = "pypi-AgE" + _alnum(50)
+        assert tors.scrub_secrets(f"{key} {token}", Liar(), salt="") == (
+            f"AKIA~{_digest('', key)} pypi-AgE~{_digest('', token)}"
+        )
+
+        # A sequence that never runs out aborts at the walk's cap with a
+        # catchable ValueError, never an unbounded walk or a panic.
+        class Endless(collections.abc.Sequence):
+            def __len__(self) -> int:
+                return 2**62
+
+            def __getitem__(self, i: int) -> str:
+                return "aws_access_key"
+
+        with pytest.raises(ValueError, match="too many items"):
+            tors.scrub_secrets("x", Endless())
+
+    def test_the_github_lanes_select_their_own_rules(self) -> None:
+        pat = "github_pat_" + _alnum(22)
+        ghp = "ghp_" + _GH_BODY36
+        # `github_token` is the PREFIXED lane: the five heads, never the
+        # fine-grained head and never the bare hex run.
+        assert tors.scrub_secrets(pat, ["github_token"]) == pat
+        assert tors.scrub_secrets(ghp, ["github_token"]) != ghp
+        assert tors.scrub_secrets(_LEGACY40, ["github_token"]) == _LEGACY40
+        # `github_pat` alone: the fine-grained head only.
+        assert tors.scrub_secrets(pat, ["github_pat"]) != pat
+        assert tors.scrub_secrets(ghp, ["github_pat"]) == ghp
+        # `github_legacy_token` alone: the bare hex class only.
+        assert tors.scrub_secrets(_LEGACY40, ["github_legacy_token"]) != _LEGACY40
+        assert tors.scrub_secrets(ghp, ["github_legacy_token"]) == ghp
+        # The report labels each lane's kind.
+        for rules, text, kind in [
+            (["github_pat"], pat, "github_pat"),
+            (["github_token"], ghp, "github_token"),
+            (["github_legacy_token"], _LEGACY40, "github_legacy_token"),
+        ]:
+            rep = tors.scrub_secrets_report(text, rules, salt="")
+            assert [s["type"] for s in rep["spans"]] == [kind], (rules, text)
+
+
+class TestMultiRuleComposition:
+    """The golden composition lane: overlapping selectors fold into one
+    left-to-right scan, deterministic output/counts/spans regardless of
+    the caller's order or duplication."""
+
+    _PAT = "github_pat_" + "aB3xY9kL2mN5pQ7rS4tU8vW"
+    _GHP = "ghp_" + _GH_BODY36
+    _LEGACY = _LEGACY40
+
+    def test_overlapping_github_selectors_fold_into_one_scan(self) -> None:
+        text = f"{self._PAT} {self._GHP} {self._LEGACY}"
+        rules = ["github_pat", "github_token", "github_legacy_token"]
+        rep = tors.scrub_secrets_report(text, rules, salt="")
+        assert [s["type"] for s in rep["spans"]] == [
+            "github_pat",
+            "github_token",
+            "github_legacy_token",
+        ]
+        assert rep["redacted"] == {
+            "github_pat": 1,
+            "github_token": 1,
+            "github_legacy_token": 1,
+        }
+        # Caller order and duplicates are irrelevant; the same input set
+        # folds to the same bits.
+        for permutation in (
+            list(reversed(rules)),
+            rules + rules,
+            ["github_token", "github_legacy_token", "github_pat"],
+        ):
+            assert tors.scrub_secrets_report(text, permutation, salt="") == rep
+
+    def test_the_pem_lanes_fuse_into_one_scan(self) -> None:
+        open_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz"
+        complete = "-----BEGIN EC PRIVATE KEY-----\naaa\n-----END EC PRIVATE KEY-----"
+        text = f"{complete}\n{open_block}"
+        for rules in (
+            ["pem_key", "pem_key_truncated"],
+            ["pem_key_truncated", "pem_key"],
+            ["pem_key_truncated"],
+        ):
+            rep = tors.scrub_secrets_report(text, rules, salt="")
+            # The complete block keeps its span; the unterminated head
+            # redacts the rest: two exact spans and one digest per block.
+            assert rep["text"] == (
+                f"PEM~{_digest('', complete)}\nPEM~{_digest('', open_block)}"
+            )
+            assert rep["redacted"] == {"pem_private_key": 2}
+            assert rep["spans"] == [
+                {"type": "pem_private_key", "start": 0, "end": len(complete)},
+                {
+                    "type": "pem_private_key",
+                    "start": len(complete) + 1,
+                    "end": len(text),
+                },
+            ], rules
+
+    def test_an_explicit_sequence_equals_its_preset(self) -> None:
+        for preset in ("default", "all"):
+            airtable = "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4)
+            text = f"AKIA{_AWS_TAIL} {_LEGACY40} {airtable}"
+            names = getattr(tors, f"SECRET_RULES_{preset.upper()}")
+            assert tors.scrub_secrets(text, list(names)) == tors.scrub_secrets(text, preset)
+
+
+# --- the new grammars' differential lane ---------------------------------
+#
+# Each row is an INDEPENDENT `re` transcription of the vendor shape the
+# scanner pins (the same posture as the 0.18 grammars' `_ORACLES` lane):
+# the scanner's span set must equal the regex's over a corpus of
+# positives, near-misses and benign prose, so a drift on either side
+# fails as a mismatch naming the input. The lookbehind is the shared
+# boundary gate as the prefix grammars spell it; the samples stay clear
+# of the escape/CSI/PEM carve-outs, where the scanner deliberately
+# fires and a bare lookbehind would not. Each entry carries an
+# independent `re` transcription, the corpus, and the token head's width
+# (`0` for the multi-head rows, whose head is read off the match).
+_VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = {
+    "github_pat": (
+        re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_-]{22,}"),
+        (
+            "github_pat_" + _alnum(22),
+            "github_pat_" + _alnum(21),
+            "xgithub_pat_" + _alnum(22),
+            "pat " + _alnum(30) + " github_pat_" + _alnum(40) + " tail",
+        ),
+        11,
+    ),
+    "airtable_token": (
+        re.compile(r"(?<![A-Za-z0-9_-])pat[A-Za-z0-9]{14}\.[0-9a-fA-F]{64,}"),
+        (
+            "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4),
+            "pat" + _alnum(13) + "." + ("abcdef" * 11),
+            "pat" + _alnum(14) + "." + ("abcdef" * 8),
+            "id pat" + _alnum(14) + "." + ("0123456789abcdef" * 5) + " end",
+        ),
+        3,
+    ),
+    "sendgrid_key": (
+        re.compile(r"(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}"),
+        (
+            "SG." + _alnum(22) + "." + _alnum(43),
+            "SG." + _alnum(21) + "." + _alnum(43),
+            "SG." + _alnum(22) + "." + _alnum(42),
+            "key SG." + _alnum(22) + "." + _alnum(60) + " ok",
+        ),
+        3,
+    ),
+    "webhook_secret": (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(?:whsec_[A-Za-z0-9+/=_-]{24,}|whsk_[A-Za-z0-9+/=]{24,})"
+        ),
+        (
+            "whsec_" + _alnum(24),
+            "whsk_" + _alnum(24),
+            "whsec_" + _alnum(23),
+            "whsk_" + _alnum(23),
+            "a whsec_" + _alnum(24) + " b whsk_" + _alnum(30) + " c",
+        ),
+        0,
+    ),
+    "huggingface_token": (
+        re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}"),
+        (
+            "hf_" + _alnum(20),
+            "hf_" + _alnum(19),
+            "hf_model_checkpoint_dir",
+            "tok hf_" + _alnum(34) + " end",
+        ),
+        3,
+    ),
+    "groq_key": (
+        re.compile(r"(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{20,}"),
+        (
+            "gsk_" + _alnum(20),
+            "gsk_" + _alnum(19),
+            "gsk_config_var",
+            "key gsk_" + _alnum(52) + " ok",
+        ),
+        4,
+    ),
+    "npm_token": (
+        re.compile(r"(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{36,}"),
+        (
+            "npm_" + _alnum(36),
+            "npm_" + _alnum(35),
+            "key npm_" + _alnum(36) + " more",
+        ),
+        4,
+    ),
+    "pypi_token": (
+        re.compile(r"(?<![A-Za-z0-9_-])pypi-AgE[A-Za-z0-9_-]{50,}"),
+        (
+            "pypi-AgE" + _alnum(50),
+            "pypi-AgE" + _alnum(49),
+            "pypi-AgE" + _alnum(50) + "." + _alnum(20),
+        ),
+        8,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("rule", "cases", "head_len"),
+    [(rule, spec[1], spec[2]) for rule, spec in _VENDOR_DIFFERENTIAL.items()],
+    ids=list(_VENDOR_DIFFERENTIAL),
+)
+def test_the_new_grammars_match_their_regex_transcription(
+    rule: str, cases: tuple[str, ...], head_len: int
+) -> None:
+    pattern = _VENDOR_DIFFERENTIAL[rule][0]
+    for text in cases:
+        expected = [m.group(0) for m in pattern.finditer(text)]
+        rep = tors.scrub_secrets_report(text, [rule], salt="")
+        actual = [text[s["start"] : s["end"]] for s in rep["spans"]]
+        assert actual == expected, (rule, text)
+        # And the reported text is exactly the span splice.
+        assert rep["text"] == pattern.sub(
+            lambda m: f"{m.group(0)[: _token_head_len(head_len, m.group(0))]}~"
+            f"{_digest('', m.group(0))}",
+            text,
+        ), (rule, text)
+
+
+def _token_head_len(head_len: int, matched: str) -> int:
+    """The token head's width for one oracle match: the row's literal
+    head, or — for the multi-head rows — the prefix the match spells."""
+    if head_len:
+        return head_len
+    for head in ("github_pat_", "whsec_", "whsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"):
+        if matched.startswith(head):
+            return len(head)
+    raise AssertionError(f"no head in {matched!r}")

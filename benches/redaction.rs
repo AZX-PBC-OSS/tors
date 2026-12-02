@@ -15,9 +15,9 @@
 //! several sizes, both grounded (claim present, early exit via the
 //! threshold check) and ungrounded (claim absent, full scan) shapes.
 //!
-//! Run locally with `cargo bench --no-default-features --bench redaction`.
+//! Run locally with `cargo bench --no-default-features --features full --bench redaction`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no redaction-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

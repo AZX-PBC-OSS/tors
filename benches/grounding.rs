@@ -10,9 +10,10 @@
 //! (every token matches — the adversarial-anchor ceiling the
 //! MAX_CANDIDATES cap bounds).
 //!
-//! Run locally with `cargo bench --no-default-features --bench grounding`.
+//! Run locally with
+//! `cargo bench --no-default-features --features full --bench grounding`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`); the wall-clock gate a CI leg CAN run is
+//! `--no-default-features --features full`); the wall-clock gate a CI leg CAN run is
 //! `tests/test_grounding_performance.py` (machine-speed-immune ratios).
 
 #[expect(dead_code)] // `repeat_to`/`prose`/`decomposed`/`crlf` have no

@@ -52,6 +52,13 @@ fuzz_target!(|s: &str| {
         RuleSet::URI_USERINFO,
         RuleSet::URI_QUERY_CREDS,
         RuleSet::URI_QUERY_CREDS_EXTENDED,
+        RuleSet::LIBPQ_CONNINFO_CREDS,
+        RuleSet::SECRET_TOKENS,
+        RuleSet::AUTH_HEADERS,
+        RuleSet::OAUTH_TOKENS,
+        RuleSet::JWT_TOKENS,
+        RuleSet::PRESIGNED_URL_SIGS,
+        RuleSet::PEM_KEY_TRUNCATED,
     ] {
         let mut cur = scrub_log_text(s, rule);
         let mut converged = false;
@@ -118,7 +125,22 @@ fuzz_target!(|s: &str| {
         format!("?passkey={secret}&x=1"),
         format!("?auth={secret}&x=1"),
         format!("x\nDETAIL:{secret}\ny"),
+        format!("x\n| | DETAIL:{secret}\ny"),
         format!("E('x\\nDETAIL:{secret}')"),
+        format!("E('x\\n+ DETAIL:{secret}')"),
+        // The protocol rules' shapes: the value classes all accept an
+        // alnum-only secret whole, so a survivor is unambiguously a miss.
+        format!("Authorization: Bearer {secret}"),
+        format!("Authorization: Basic {secret}"),
+        format!("access_token={secret}&x=1"),
+        format!("refreshToken: {secret}"),
+        format!("sig={secret}"),
+        format!("eyJaaaaaaaaaa.eyJbbbbbbbbbb.{secret}{secret}"),
+        format!("-----BEGIN RSA PRIVATE KEY-----\n{secret}"),
+        // The libpq conninfo value grammar's quoted and spaced legs.
+        format!("password = '{secret}'"),
+        format!("password=\"{secret}\""),
+        format!("pwd = '{secret}''tail'"),
     ] {
         let out = scrub_log_text(&planted, RuleSet::ALL);
         assert!(

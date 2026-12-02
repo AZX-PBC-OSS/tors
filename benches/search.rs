@@ -157,10 +157,11 @@
 //! core over the pinned prose recipe), and iterations are µs-scale at
 //! the ladder top, so default sampling everywhere.
 //!
-//! Run locally with `cargo bench --no-default-features --bench search` — the
-//! `--no-default-features` is required because `extension-module`
-//! deliberately does not link libpython, which a bench binary needs. CI only
-//! compiles it (`cargo bench --no-run`, equally with `--no-default-features`).
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! search` — `--no-default-features` because `extension-module` deliberately
+//! does not link libpython, which a bench binary needs, and `--features full`
+//! because every bench target declares that required feature. CI only compiles
+//! it (`cargo bench --no-run`, equally with both flags).
 //! Results are recorded in the README (performance table) from a local run on
 //! the shared dev box with load disclosed.
 

@@ -2,12 +2,19 @@
 
 Every function releases the GIL for its whole native pass (`py.detach`); the
 GIL-held residue of a call is only pyo3's argument borrow and the return
-marshalling. The one deliberate exception is `utf8_byte_len`'s no-detach
-spelling — its whole body is the argument borrow plus an O(1) read, so a
-detach would bracket no work and starve a co-resident event loop's
+marshalling. Two deliberate exceptions. The first is `utf8_byte_len`'s
+no-detach spelling — its whole body is the argument borrow plus an O(1) read,
+so a detach would bracket no work and starve a co-resident event loop's
 heartbeat instead of feeding it (the inverted static pin in
 `tests/test_utf8_byte_len.py` holds this both ways: utf8 must NOT detach,
-utf16's twin must). Signatures below are the typed surface of
+utf16's twin must). The second is `unfold_spans`: it has no native pass to
+release — the call is an O(spans) walk over the argument sequence plus the
+per-span output construction, so its GIL-held residue is the whole argument
+walk plus the output marshalling (the same class the `replace_many` section
+documents), paid inline even for a very large span list (the static
+detach-routing pin in `tests/test_fold.py` holds this both ways too:
+`unfold_spans` must NOT detach, the other fold-family functions must).
+Signatures below are the typed surface of
 `python/tors/__init__.pyi`, pinned to the live functions by
 `tests/test_pyi_drift.py`.
 
@@ -124,15 +131,20 @@ tors.strip_controls("score: 4\x00\x01great\x7f")
 ```python
 def scrub_pii(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
 ) -> str: ...
+
+# PiiRuleName = Literal["contact_email", "contact_phone", "api_keys",
+#                      "iban", "credit_card", "us_ssn", "ipv4"]
 ```
 
 Replace contact material — email addresses and phone numbers —
-and credential material — provider/platform API keys — inside
+credential material — provider/platform API keys — and, opt-in,
+checksum/structurally validated identifiers — payment cards, US SSNs,
+IBANs and IPv4 addresses — inside
 free text with correlation tokens, in one GIL-released pass. The call-site
 driver: telemetry is the one store a data purge cannot reach, so an error
 excerpt, rejection message, or response-body excerpt that echoes a person's
@@ -169,7 +181,7 @@ tors.scrub_pii("ring +1 (415) 555-2671 about ticket 4096")
 # "ring +1 ~dc750721a848 about ticket 4096"
 ```
 
-The three rules, a closed set (anything else is a `ValueError` naming it):
+The seven rules, a closed set (anything else is a `ValueError` naming it):
 
 - `contact_email` — the deliberately permissive local part
   `[A-Za-z0-9._%+\-]+`, a domain of ASCII letters/digits/dots/hyphens, and a
@@ -263,18 +275,36 @@ The three rules, a closed set (anything else is a `ValueError` naming it):
   | Modal | `ak-` / `wk-` + tail{20,} | verbatim |
   | GitHub | `ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` + tail{36,}; `github_pat_` + tail{22,} | verbatim |
   | GitLab | `glpat-` / `glagent-` / `glsoat-` / `glrtr-` / `glcbt-` / `glptt-` / `glimt-` / `gloas-` / `glft-` / `gldt-` / `glrt-` / `glwt-` / `glffct-` + tail{20,} and `_gitlab_session=` + `[A-Za-z0-9+/=]{40,}` (the token-prefix set of GitLab's documented token overview, the session-cookie marker included) | verbatim |
-  | Minted | `azxdev_` + tail{20,}; `wd-` / `w-` + tail{43,}; `cn-` + tail{20,} | verbatim |
+  | Minted | `azxdev_` + tail{20,}; `wd-` / `w-` + tail{43,}; `cn-` + the first-party Cennan segmented grammar `[A-Za-z0-9_-]{12}` `.` `[A-Za-z0-9_-]{43,}`, alongside the legacy `cn-` + tail{20,} (the Cennan pair is FROZEN) | verbatim |
   | JWT | `Bearer eyJ` + three base64url segments, single-dot separated | `Bearer` |
   | AWS | `AKIA` / `ASIA` + `[0-9A-Z]{16,}`; `A3T` + `[0-9A-Z]{17,}`; `AGPA` / `AIDA` / `AIPA` / `ANPA` / `ANVA` / `AROA` + `[0-9A-Z]{16,}` (the access-key-ID regex's full prefix set — the legacy and resource-ID siblings the same regex carries, every row 20 chars total) | the matched head verbatim |
   | XAI | `xai-` + tail{20,} | `xai-` |
   | GCP OAuth | `ya29.` + tail{20,} | `ya29.` |
-  | PEM | `-----BEGIN <words> PRIVATE KEY-----` … `-----END <same words> PRIVATE KEY-----` (the PGP label's ` PRIVATE KEY BLOCK-----` close accepted the same way, both markers required); an unterminated BEGIN is a non-match and the whole block is the match (the PKCS#8 bare `BEGIN PRIVATE KEY` header carries no algorithm words and is excluded) | `PEM` |
+  | PEM | `-----BEGIN [words] PRIVATE KEY-----` … `-----END [same words] PRIVATE KEY-----` (the PGP label's ` PRIVATE KEY BLOCK-----` close accepted the same way with at least one label word, both markers required); an unterminated BEGIN is a non-match and the whole block is the match. ZERO algorithm words is RFC 7468 §4's PKCS#8 `PRIVATE KEY` label, so the bare block redacts like any other; a doubled space, a mismatched label and an unterminated block stay refused | `PEM` |
   | Azure | `AccountKey=` + `[A-Za-z0-9+/=]{40,}` | `AccountKey=` |
+  | Airtable | `pat` + `[A-Za-z0-9]{14}` `.` + `[0-9a-fA-F]{64,}` (Airtable's 17-character ID, a period, then the secret; the `64+` tail is the maximal-tail broadening) | `pat` |
+  | SendGrid | `SG.` + `[A-Za-z0-9_-]{22}` `.` + `[A-Za-z0-9_-]{43,}` (the fixed 69-character key; `43+` maximal tail) | `SG.` |
+  | Webhook secret | `whsec_` + `[A-Za-z0-9+/=_-]{24,}`; `whsk_` + `[A-Za-z0-9+/=]{24,}` (Standard Webhooks v1/v2a AND Stripe's `whsec_`, which is not always padded base64) | the matched head verbatim |
+  | Hugging Face | `hf_` + `[A-Za-z0-9]{20,}` (alnum-only, so `hf_model_name` never matches) | `hf_` |
+  | Groq | `gsk_` + `[A-Za-z0-9]{20,}` (alnum-only, so `gsk_api_key_value` never matches) | `gsk_` |
+  | npm | `npm_` + `[A-Za-z0-9]{36,}` | `npm_` |
+  | PyPI | `pypi-AgE` + `[A-Za-z0-9_-]{50,}` (both `pypi.org` and `test.pypi.org` macaroons) | `pypi-AgE` |
+  | Slack | case-insensitive `xox[abprso]-` + one-or-more digit-run/dash sections + a maximal alnum final run (detect-secrets' Slack detector) | the first four code points (`xoxb`) |
+  | Stripe | `sk` / `rk` / `pk` + `_live_` / `_test_` + `[A-Za-z0-9]{24,}` | the matched 8-char prefix verbatim |
 
-  AWS `AKIA`/`ASIA` access-key IDs are now INCLUDED, evidence-backed
-  (the table's `aws` row). Deliberately EXCLUDED, on zero evidence:
-  Slack `xox…` and Stripe `sk_live_`/`pk_live_`. Three further
-  exclusions are shape decisions, not evidence gaps, each with its why:
+  Provenance is per grammar, honestly labelled: PKCS#8 PEM, Airtable,
+  SendGrid, Standard Webhooks and the first-party Cennan grammar carry
+  verified primary-source locators; `github_pat`'s 22+ floor, Stripe's
+  `whsec_`, Hugging Face, Groq, npm and PyPI are OBSERVED/CONSUMER
+  grammars with deliberate recall-broadening floors rather than
+  published specs (`src/pii_impl.rs`'s `KeyGrammar` doc carries the
+  locators and each broadening).
+
+  AWS `AKIA`/`ASIA` access-key IDs are INCLUDED, evidence-backed
+  (the table's `aws` row), and so are the Slack `xox…` and Stripe
+  `sk_live_`/`pk_live_` shapes and the major-service grammars above.
+  Further exclusions are shape decisions, not evidence gaps, each with
+  its why:
   the AWS secret key (the 40-char secret carries no public prefix —
   undetectable without false-positive shape matching), Azure client
   secrets (no distinctive public prefix), and Mistral keys (no
@@ -323,15 +353,25 @@ The three rules, a closed set (anything else is a `ValueError` naming it):
   control-char spelling `\cX` (shell/Perl) stays a documented
   non-match — the escape grammar is closed on evidence like the
   family set. A `-----BEGIN `
-  head directly after a DASH RUN or a SHARED CLOSE is likewise a clean
-  boundary — a preceding block's `-----END …-----` close is armor, not
-  a word: either a dash run directly before the head (the close's own
-  run, `END CERTIFICATE----------BEGIN …`), or the shared close, the
-  head's five dashes doubling as the preceding close's five
-  (`…CERTIFICATE-----BEGIN …`, a word directly before the head). The
+  head is likewise a clean boundary whatever precedes it: the carve
+  does not consult the preceding byte's class at all, because a
+  preceding block's `-----END …-----` close is armor, not a word — a
+  dash run directly before the head
+  (`END CERTIFICATE----------BEGIN …`), the SHARED CLOSE whose five
+  dashes double as the preceding close's
+  (`…CERTIFICATE-----BEGIN …`), a vendor token's tail
+  (`_`, `+`, `/`, `=`, `.`) and prose are all the same case. The
   carve only opens the boundary; the PEM match downstream still
   requires both markers with the same words, so only a complete,
-  self-validating private-key block redacts, its glue word verbatim.
+  self-validating private-key block redacts, its glue verbatim. And no
+  other family's tail may consume a head — the tail run is CUT there,
+  because a vendor token swallowing `-----BEGIN` would leave the block
+  unanchored and its body in clear text. A glued pair therefore
+  redacts as TWO adjacent spans — the token, clamped before the
+  armor, then the block — each counted once in the report (the `github`
+  family plus `pem` in this rule's accounting; `github_pat` plus
+  `pem_private_key` in `scrub_secrets`), never one span swallowing the
+  other.
   (3) The tail run is
   MAXIMAL, dots included nowhere: `sk-….x.co`
   scrubs the key and leaves `.x.co` (only the JWT grammar carries dots,
@@ -339,12 +379,90 @@ The three rules, a closed set (anything else is a `ValueError` naming it):
   tail — see the table). The digest is of the FULL match
   (prefix + tail).
 
+**The presets.** Three exported tuples name the closed set's memberships,
+in their published order, and each round-trips through `rules=`:
+
+```python
+tors.PII_RULES_DEFAULT = ("contact_email", "contact_phone", "api_keys")
+tors.PII_RULES_STRUCTURED = ("iban", "credit_card", "us_ssn", "ipv4")
+tors.PII_RULES_ALL = ("api_keys", "contact_email", "iban", "credit_card",
+                      "us_ssn", "ipv4", "contact_phone")
+```
+
+`rules=None` is `PII_RULES_DEFAULT`. The four structured rules are
+**opt-in**: the default call never redacts a plain number that happens to
+look like a card, an SSN, a bank account or an address, because those
+shapes are indistinguishable from order numbers and build versions by
+shape alone. `PII_RULES_STRUCTURED` is the four alone (leaving emails,
+phones and keys verbatim); `PII_RULES_ALL` is every rule in canonical
+PIPELINE order, which is the order the passes run whatever order the
+caller lists them in: `api_keys` first (a key's tail can spell a card or
+a phone run, so the credential must be eaten first), then
+`contact_email`, then the single structured pass (`iban` →
+`credit_card` → `us_ssn` → `ipv4`), then `contact_phone` last. The
+structured pass running BEFORE the phone pass matters in one direction,
+and it is worth stating exactly: the domestic matcher's space-bridged
+group re-cut rewrites ten/eleven-digit windows of a longer digit run, so
+with `iban` enabled a spaced IBAN (`DE89 3704 0044 0532 0130 00`) is ONE
+`iban~` token instead of the two `phone` tokens the phone pass leaves
+behind on its own. A dash-separated card and a dashed SSN are not
+domestic phone shapes (that grammar wants ten or eleven digits), so for
+them the order is belt-and-braces; in the other direction a structured
+token's `~<12hex>` tail is a phone breaker, so the second scrub is the
+identity whatever order a caller lists the rules in.
+
+**The four structured rules** (opt-in; each validates before it fires,
+and a validation failure leaves the candidate in clear — never a partial
+redaction):
+
+- `credit_card` — 13–19 ASCII digits with optional single ASCII space or
+  hyphen separators (`4111-1111-1111-1111`, `4111 1111 1111 1111`,
+  `4111111111111111`) at clean boundaries, validated by the ISO/IEC 7812
+  Luhn checksum. Candidates end only at digit-group ends, so the
+  redaction boundary never falls inside a printed group and a card
+  followed by another number (`… 2025`) still redacts instead of
+  leaking. Token: `cc~<digest>`. An all-zero run is vacuously Luhn-valid
+  and therefore matches — the spec'd grammar is digits + checksum, and
+  redacting a placeholder is the safe direction.
+- `us_ssn` — the dashed `AAA-GG-SSSS` spelling only, with the SSA
+  assignment rules: area `001..=899` excluding `666`, group `01..=99`,
+  serial `0001..=9999`. `000-…`, `666-…`, `9xx-…`, `…-00-…` and
+  `…-0000` are the identity, as is an undashed nine-digit run. Token:
+  `ssn~<digest>`.
+- `iban` — ISO 13616: `[A-Z]{2}` country code + two check digits, the
+  country's registered total length (111 prefixes this version knows: the
+  89 ISO-registry rows plus the 22 national-format prefixes in use
+  outside the registry, included because omitting one would leak that
+  country's accounts), single-space grouping,
+  and MOD-97 == 1 computed incrementally (no bigint). Lowercase is
+  refused: an IBAN is uppercase by definition. Token: `iban~<digest>`.
+  Note this is the rule that repairs a pre-existing phone over-match: a
+  spaced IBAN carries space-bridged ten-digit windows the domestic
+  matcher tokenizes, and the structured pass takes the whole IBAN first.
+- `ipv4` — exactly four decimal octets `0..=255`, one to three digits
+  each, single dots, at a clean start: a candidate glued to a digit or a
+  dot is refused, so `256.0.0.1`, `1.2.3`, `x256.0.0.1` and
+  `999.1.2.3.4` are the identity, while a sentence-final `10.0.0.1.`
+  still matches. A quad inside a longer dotted numeral is still a
+  complete address (`1.2.3.4.5` redacts the quad and leaves `.5`) —
+  over-redaction in the safe direction, chosen over a chain lookahead
+  that would make the decision depend on bytes a neighbouring
+  redaction rewrites. Token:
+  `ipv4~<digest>`.
+
+A structured token keeps no input verbatim: the prefix is the rule's
+identity (`cc`, `ssn`, `iban`, `ipv4`), and the digest is
+`sha256(salt + match)` over the whole matched spelling (separators
+included), so the same card printed two ways yields two tokens.
+
 **Key-family selection (`families=`).** The family set is closed:
 
 ```python
 tors.KEY_FAMILIES: tuple[str, ...]
 # ("openai", "anthropic", "google", "fireworks", "modal", "github",
-#  "minted", "jwt", "aws", "xai", "gcp_oauth", "pem", "azure", "gitlab")
+#  "minted", "jwt", "aws", "xai", "gcp_oauth", "pem", "azure", "gitlab",
+#  "airtable", "sendgrid", "webhook_secret", "huggingface", "groq",
+#  "npm", "pypi", "slack", "stripe")
 ```
 
 the canonical tuple, in the KeyFamily discriminant order, and the base for all-but-X
@@ -355,7 +473,7 @@ explicitly. A list selects exactly those families (order irrelevant,
 duplicates deduped; tuples accepted); a bare string is a `TypeError`,
 never an iterated character list. A valid selection is harmless —
 ignored — when `api_keys` is not in the active rules, but validation is
-still at the boundary: an unknown name is a `ValueError` naming the accepted set — `families must be one of ('openai', 'anthropic', 'google', 'fireworks', 'modal', 'github', 'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab'), not "ssn"` — and `[]` is a `ValueError`, never a silent no-op — `families selects no key families; use None for all or list names`.
+still at the boundary: an unknown name is a `ValueError` naming the accepted set — `families must be one of ('openai', 'anthropic', 'google', 'fireworks', 'modal', 'github', 'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab', 'airtable', 'sendgrid', 'webhook_secret', 'huggingface', 'groq', 'npm', 'pypi', 'slack', 'stripe'), not "ssn"` — and `[]` is a `ValueError`, never a silent no-op — `families selects no key families; use None for all or list names`.
 
 **Threat model: diagnostic-preserving, NOT adversarial-robust.** The
 grammars above are parity-correct against the ported source at
@@ -382,12 +500,15 @@ timestamps:
   display-names) before scrubbing if quoted locals are in threat; no
   grammar widening — widening would break the `salt=""` byte-identical
   contract.
-- IP-literal and dotted-quad domains leak WHOLE: `user@[192.168.1.1]`
-  never matches (`[` breaks the domain run) and `user@192.168.1.1` never
-  matches (the trailing quad has no two-letter ASCII tail), so the whole
-  address survives. Canonicalize (normalize IP literals / dotted quads to
-  a scrubbed spelling) before scrubbing if these spellings are in threat;
-  no grammar widening (parity).
+- Without the opt-in `ipv4` rule, IP-literal and dotted-quad domains
+  leak WHOLE: `user@[192.168.1.1]` never matches the email rule (`[` breaks
+  the domain run) and `user@192.168.1.1` never matches it either (the
+  trailing quad has no two-letter ASCII tail), so the whole address
+  survives. Enabling `ipv4` still redacts the address half, including
+  inside brackets, although neither spelling produces an email span.
+  Canonicalize (normalize IP literals / dotted quads to a scrubbed
+  spelling) before scrubbing if these spellings are in threat and `ipv4`
+  is not enabled; no email-grammar widening (parity).
 - IDN / non-ASCII domains leak whole: the email classes are ASCII-only,
   so `a@exämple.com` never matches (the documented non-match). For
   internationalized domains, idna-to-punycode BEFORE scrubbing
@@ -437,11 +558,9 @@ timestamps:
   clean (pinned). Canonicalize (strip Cf, map combining marks away)
   before scrubbing if invisible-character insertion is in threat.
 - An unlisted provider's key shape leaks WHOLE: the family table is the
-  evidence-backed closed set above — Slack `xox…` and Stripe are
-  excluded on zero evidence (AWS `AKIA`/`ASIA` moved to the table on
-  evidence), the prefix-less shapes pass through as documented above —
-  and a new family is a new-evidence decision with its own pins, never
-  a silent widening.
+  evidence-backed closed set above — a new family is a new-evidence
+  decision with its own pins, never a silent widening — and the
+  prefix-less shapes pass through as documented above.
 - Contact-glue under-redaction: a key glued with ZERO separator to
   preceding contact material is mid-token under the boundary rule and
   survives whole, and no later pass recovers it — a phone number's last
@@ -497,9 +616,11 @@ def canonicalize_for_scrub(text: str) -> str:
 
 Then scrub the canonicalized text.
 
-`rules=None` applies every rule in the canonical order — the keys
+`rules=None` applies `PII_RULES_DEFAULT` in the canonical order — the keys
 substitution over the whole string first, then the email substitution over
-its result, then the phone substitution over that, each exactly once —
+its result, then the opt-in structured pass over that (skipped when no
+structured rule is selected), then the phone substitution over that, each
+exactly once —
 because the credential must be eaten whole before the contact passes scan
 (a key's tail can spell a dash-separated domestic phone run, and a whole
 key can spell an email local part: `sk-…@x.co` would otherwise be one
@@ -522,7 +643,7 @@ same single GIL-released pass, plus the accounting:
 ```python
 def scrub_pii_report(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
@@ -538,7 +659,9 @@ for that string:
 ```
 
 `redacted` counts what scrubbed: per-rule totals (`contact_email`,
-`contact_phone`, `api_keys`) plus per-family totals under their lowercase
+`contact_phone`, `api_keys`, and the structured rules under their own
+names — `iban`, `credit_card`, `us_ssn`, `ipv4`) plus per-family totals
+under their lowercase
 names (`openai`, `jwt`, …) — absent types omitted. `skipped` counts what
 detection saw but redaction preserved: families NOT in the active
 selection that would have matched anyway (detection runs, redaction does
@@ -547,29 +670,31 @@ all-but-jwt, scrub, then route `report["skipped"]` to the separate
 credential-rotation queue. Always `{}` when `families=None`; `{}` when
 `api_keys` is inactive. `spans` mark every redaction, ordered by start —
 codepoint indices into the INPUT, each typed `<rule>`
-(`contact_email`, `contact_phone`) or `api_keys:<family>`
+(`contact_email`, `contact_phone`, `iban`, `credit_card`, `us_ssn`,
+`ipv4`) or `api_keys:<family>`
 (`api_keys:openai`, `api_keys:jwt`, …). `text[start:end]` is the match
 it replaced, with two documented exceptions where passes compose: a
 match that began inside a prior token's digest is recorded from that
 token's input end (only the input-side suffix is addressable), and a
 match that ran into a prior token's verbatim head overlaps the
 producing span (the input bytes fed two tokens; both spans are
-recorded, keys before email before phone at shared starts; a span END
+recorded, keys before email before the structured pass before phone at
+shared starts; a span END
 at the head boundary maps affinely to the head end, so the span text
 is exactly what the match ate). Empty input
 is the empty report: `{"text": "", "redacted": {}, "skipped": {},
 "spans": []}`. Salt, idempotence, and the surrogate boundary behave
 exactly as documented above.
 
-**The salt trade-off, stated plainly.** `salt=None` resolves PER RULE:
-the contact rules use tors's documented default `"tors/scrub_pii/v1"`
-and the keys rule its own `"tors/scrub_keys/v1"` — a fixed, non-secret,
-versioned domain-separation tag each (frozen: changing either would
-silently change every deployment's token values), and deliberately
-different so a key digest can never alias a contact digest at the
-default settings. An explicit salt string salts every rule alike (the
+**The salt trade-off, stated plainly.** `salt=None` resolves to ONE
+unified default tag, `"tors/scrub_pii/v1"`, for EVERY rule — the two
+contact rules, the keys rule and the four structured rules share it
+(there is deliberately no second, rule-specific constant). It is a
+fixed, non-secret, versioned domain-separation tag (frozen: changing it
+would silently change every deployment's token values). An explicit
+salt string salts every rule alike (the
 `""` spelling is unsalted for every rule — the migration lane:
-byte-identical tokens with an unsalted upstream). A KNOWN salt, the public defaults
+byte-identical tokens with an unsalted upstream). A KNOWN salt, the public default
 included, does
 not make the digest secret: the E.164 space is small enough to enumerate, so
 an attacker with a candidate list can still confirm whether a specific
@@ -577,7 +702,8 @@ number appeared — and the same holds for EMAIL addresses (common
 local-parts on common domains are enumerable too), for API keys
 (provider key alphabets are smaller than their length suggests: the
 secret tail of an `sk-` key is ~62^20, far beyond enumeration, but the
-PREFIX half is kept in the clear by design — see above), and for `salt=""`
+PREFIX half is kept in the clear by design — see above), for the
+structured rules (the card and address spaces are enumerable), and for `salt=""`
 (the unsalted migration lane re-publishes the source chain's documented
 weakness by design: byte-identical tokens with an unsalted upstream).
 The digest is `sha256(salt + match)` with plain concatenation, so
@@ -605,7 +731,15 @@ asserts convergence structurally — no input match survives verbatim into
 the converged output and the third pass is the identity — not token-exact
 values, which the parity gates pin; the hypothesis ports mirror that
 boundary); everything else is one pass. Phone-only is strictly idempotent,
-and keys-only is too, by construction: a key token's family prefix ends
+the structured rules are strictly idempotent in isolation (a structured
+token's prefix
+is lowercase letters and its `~<12hex>` tail carries no `-`/space/dot
+spelling any of the four grammars accepts, and a candidate starting
+inside a digest half is a breaker) — with one converging seam: the
+phone pass's domestic group re-cut can split a long digit run the
+structured pass declined, exposing one further candidate on the second
+scrub — and keys-only is too, by
+construction: a key token's family prefix ends
 `-`, `_`, `=`, or `.`, or is a bare head (`AIza`, `Bearer`, `PEM`, the
 4-char `AKIA`/`ASIA` head), the byte after it is `~` — never tail
 charset — and no family prefix can be spelled inside 12 lowercase digest
@@ -638,17 +772,28 @@ def scrub_log_text(
         Literal[
             "pg_detail_lines",
             "uri_userinfo",
+            "auth_headers",
+            "oauth_tokens",
+            "jwt_tokens",
+            "presigned_url_sigs",
             "uri_query_creds",
             "uri_query_creds_extended",
             "libpq_conninfo_creds",
             "secret_tokens",
+            "pem_key_truncated",
         ]
     ]
     | None = None,
 ) -> str: ...
+
+#: The `rules=None` default: the ten high-precision rules, in canonical
+#: pass order.
+tors.LOG_RULES_DEFAULT: tuple[str, ...]
+#: The default plus the opt-in truncated-PEM lane.
+tors.LOG_RULES_ALL: tuple[str, ...]
 ```
 
-Named-rule log and exception-text scrubbing, five linear scans + splice
+Named-rule log and exception-text scrubbing, linear scans + splice
 under one `py.detach`: the scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
 line, a span, or an exported attribute, byte-identical to the compiled
@@ -657,7 +802,7 @@ harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
-Six names, one closed set:
+Eleven names, one closed set:
 
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
@@ -735,33 +880,72 @@ Six names, one closed set:
   parameters `password`, `passphrase`, `passwd`, `pwd`, `sslpassword`;
   `uri_query_creds_extended` the extended superset) matched
   CASE-INSENSITIVELY (libpq names are case-insensitive and operators'
-  DSNs echo back whatever casing was written), and the value is either
-  a libpq single-quoted string — which may carry spaces and honors the
-  `\'` and `\\` escapes — or an unquoted token running to whitespace or
-  `&`, deliberately NOT stopping at `@` (a password may legally contain
-  an unencoded `@`, and a mask that stops there leaves the tail riding
-  after the `***`). Name and delimiter are preserved: `?password=a@b` →
-  `?password=***`.
-- `secret_tokens` — the secret-token grammars of
-  [`tors.scrub_secrets`](#torsscrub_secrets) over the SAME closed
-  five-grammar set, each span spliced to `***` (this family's mask
-  convention; run `scrub_secrets` when the token digests are wanted
-  instead). It runs LAST in the chain, after the conninfo pass: its
-  spans ride no other rule's anchors and no established rule sees its
-  masks.
+  DSNs echo back whatever casing was written). `[ \t]*` may surround the
+  `=` (PostgreSQL's own conninfo grammar tolerates
+  `password = 'x'`; horizontal whitespace only, so an arm never crosses a
+  line), and the value is a libpq single-quoted string — which may carry
+  spaces, honors the `\'` and `\\` escapes and SQL's `''` doubling — a
+  double-quoted string (the same with `"`), or an unquoted token running
+  to whitespace or `&`, deliberately NOT stopping at `@` (a password may
+  legally contain an unencoded `@`, and a mask that stops there leaves
+  the tail riding after the `***`). Name, delimiter and spacing are
+  preserved: `?password=a@b` → `?password=***`, `pwd = 'my''pass'` →
+  `pwd = ***`.
+- `auth_headers` — `Authorization` credentials, raw
+  (`Authorization: Bearer x`), JSON/repr quoted
+  (`"Authorization": "Bearer x"`, `'Authorization': 'Bearer x'`) and
+  escaped (`\"Authorization\": \"Bearer x\"`), with the schemes
+  `Bearer`/`Token`/`Basic`, plus a standalone `Bearer <token>`. Header
+  name and scheme are preserved and only the value becomes `***`; the
+  scheme-to-value separator is horizontal whitespace, so a mask never
+  crosses a line. `Basic`/`Token` mask only behind the header name
+  (standalone they would fire on ordinary prose).
+- `oauth_tokens` — the RFC 6749 parameters `access_token`,
+  `refresh_token`, `id_token` and their camelCase spellings
+  (`accessToken`, `refreshToken`, `idToken`), case-insensitively, behind
+  a `=` (query or bare) or a `:` (bare, JSON, repr, or escaped) — key and
+  delimiter preserved, value `***`.
+- `jwt_tokens` — a bare JWS compact token (`eyJ…​.eyJ…​.…`, three
+  base64url segments at word boundaries) becomes `***`. The strict
+  segment grammar is what keeps a three-label hostname from matching
+  (`a.eyJhbGciOiJIUzI1NiJ9.c.example` is untouched).
+- `presigned_url_sigs` — `X-Amz-Signature`, `X-Amz-Security-Token`,
+  `X-Goog-Signature`, `signature` and `sig` values, case-insensitively,
+  behind a `=` at an anchor (`?`, `&`, `;`, start of text, or any
+  non-identifier char); name and `=` preserved, value `***`. The value
+  class is the URL grammar `[0-9A-Za-z_%-]+` (percent-encoded signatures,
+  which is what the cited vendors emit, mask whole; a raw base64 `+`/`/`
+  tail stays visible under this rule alone, and the default chain re-masks
+  the `sig` parameter whole through the extended conninfo pass).
+- `secret_tokens` — the high-precision secret-token grammars of
+  [`tors.SECRET_RULES_DEFAULT`](#torsscrub_secrets) (every
+  prefixed/marker vendor rule plus complete PEM blocks — no bare 40-hex
+  git SHAs), each span spliced to `***` (this family's mask convention;
+  run `scrub_secrets` when the token digests are wanted instead). It runs
+  LAST in the chain, after the conninfo pass: its spans ride no other
+  rule's anchors and no established rule sees its masks.
+- `pem_key_truncated` — the opt-in, fail-closed lane: a PEM private-key
+  BEGIN header whose matching END never arrives redacts through end of
+  text (`***`), so a cut-off log line cannot leave key bytes behind. It
+  joins `secret_tokens` in ONE unified scan when both are selected, and
+  is part of `LOG_RULES_ALL`, never the default.
 
-`rules=None` (the default) runs the full chain in canonical order:
-`pg_detail_lines` → `uri_userinfo` → the conninfo credential pass →
-`secret_tokens`, each
+`rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
+order: `pg_detail_lines` → `uri_userinfo` → `auth_headers` →
+`oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
+credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (a DETAIL
-deletion can eat the `@` a userinfo mask anchors on — rule interaction is
+deletion can eat the `@` a userinfo mask anchors on, and `auth_headers`
+must run before `jwt_tokens` so `Authorization: Bearer eyJ…` keeps its
+frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the
 shared five, `uri_query_creds_extended` the same anchor over the extended
 set, `libpq_conninfo_creds` the libpq keyword lookbehind over the shared
 five); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
-anchor selects, never two sequential substitutions.
+anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
+adds `pem_key_truncated`; `rules=[]` is the identity object.
 
 > [!WARNING]
 > The default chain can leave a credential fragment by design:
@@ -770,8 +954,8 @@ anchor selects, never two sequential substitutions.
 > password `p` survives). The order is the documented contract (the
 > scrub a worker applies to `str(exc)`/`repr(exc)`/rendered tracebacks
 > before any of it reaches a log line, a span, or an exported attribute —
-> up to four passes per text, ~24 per failed job across its
-> message/traceback/span texts); do NOT reorder to "fix" the fragment.
+> the full canonical chain across its message/traceback/span texts); do NOT
+> reorder to "fix" the fragment.
 > Safe pattern when credential removal outranks DETAIL handling: run
 > `uri_userinfo` separately (e.g.
 > `scrub_log_text(text, ["uri_userinfo"])`, which gives
@@ -793,13 +977,12 @@ naming the accepted set. A pass never rescans its own output.
 
 `tors.scrub_log_text(s, rules) is s` exactly when no rule fires — including
 the `***` fixed points, where a rule fires and splices to an equal value:
-those return a fresh, equal string. Scrubbing the scrubbed output is a
-fixed point by the second pass, with one documented cross-rule exception
-to strict idempotence: a password-param replacement deletes a `/` that was
-capping a userinfo user run, so the second pass can find one more
-redaction (`x://u?pwd=a/b&:pw@h` scrubs to `x://u?pwd=***&:pw@h`, and a
-second scrub claims the password too) — the ported chain behaves
-identically, and a third scrub is always the fixed point.
+those return a fresh, equal string. The chain is convergent, not strictly
+idempotent: a password-param replacement can delete a `/` that was capping
+a userinfo user run, so a later pass finds one more redaction
+(`x://u?pwd=a/b&:pw@h` scrubs to `x://u?pwd=***&:pw@h`, and a second scrub
+claims the password too). The ported chain behaves identically. Reapply
+until the value stops changing; no fixed pass count is promised.
 
 ```python
 tors.scrub_log_text(
@@ -840,8 +1023,25 @@ tors.scrub_log_text(
 ```python
 def scrub_secrets(
     text: str,
-    rules: Sequence[
-        Literal["aws_access_key", "slack_token", "stripe_key", "github_token", "pem_key"]
+    rules: Literal["default", "all"]
+    | Sequence[
+        Literal[
+            "aws_access_key",
+            "slack_token",
+            "stripe_key",
+            "github_token",
+            "pem_key",
+            "github_pat",
+            "github_legacy_token",
+            "pem_key_truncated",
+            "airtable_token",
+            "sendgrid_key",
+            "webhook_secret",
+            "huggingface_token",
+            "groq_key",
+            "npm_token",
+            "pypi_token",
+        ]
     ]
     | None = None,
     *,
@@ -850,8 +1050,9 @@ def scrub_secrets(
 ```
 
 Replace secret-token material — the credential shapes operators hit in
-logs that `scrub_pii`'s evidence-backed keys rule deliberately does not
-carry — with correlation tokens, in one GIL-released pass. Each span
+logs, including the major-service shapes shared with `scrub_pii`'s
+evidence-backed keys rule — with correlation tokens, in one
+GIL-released pass. Each span
 becomes `<head>~<digest>`: the head is the match's own non-secret prefix
 verbatim (`AKIA`, `xoxb`, `sk_live_`, `ghp_` — the half that tells the
 operator WHICH credential to rotate), or a constant when the grammar has
@@ -876,14 +1077,17 @@ tors.scrub_secrets(f"bot token {token} in the log")
 # "bot token xoxb~10708077e3b8 in the log"
 ```
 
-The five grammars, a closed set (anything else is a `ValueError` naming
-it). Every grammar is a hand-rolled single-pass scanner with anchored
+The core grammars below plus the major-service grammars whose canonical
+spelling the keys rule shares (one source: `scrub_secrets` and
+`scrub_pii` can never drift apart). Every grammar is a hand-rolled
+single-pass scanner with anchored
 boundaries, the same architecture as `scrub_pii`: a prefix (or hex-run
 head) glued to a preceding key-charset char `[A-Za-z0-9_-]` is
 mid-token and never fires (`XAKIA…`), unless that char ends a complete
 escape sequence (`%XX`, `\uXXXX`, …) or an ANSI CSI sequence
 (formatting material, not a word), or the position opens a PEM BEGIN
-head after a dash run. The prefixed grammars consume their tails
+head (a head is never a word's fragment). The prefixed grammars consume
+their tails
 MAXIMALLY at the pinned minimum width: a SHORTER run is the near-miss
 refusal (a longer word's fragment, never a match), and a LONGER run is
 ONE LONG key — the keys rule's own doctrine, over-redaction in the safe
@@ -914,8 +1118,9 @@ identifier).
 - `slack_token` — case-insensitive `xox[abprso]-` + one or more
   digit-run/dash sections + a final alphanumeric run: detect-secrets'
   Slack detector (`xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+` under
-  IGNORECASE), pinned verbatim. The classes are ASCII digits and
-  letters only: Python's `\d` under the cited pattern would also match
+  IGNORECASE), pinned verbatim, including the head's Unicode simple case
+  folds. The digit and final-run classes are ASCII only: Python's `\d`
+  under the cited pattern would also match
   Unicode digits (`xoxb-١٢٣-…`), which the scanner refuses — a
   documented scanner/oracle divergence. Slack's docs pin the prefixes it
   documents today (`xoxb-` bot, `xoxp-` user) and the dash-separated
@@ -937,38 +1142,84 @@ identifier).
   the organization prefix `sk_org_` (no live/test half in Stripe's
   docs) stays a documented exclusion. The REPORT says which environment
   a key belongs to (`stripe_live`/`stripe_test`).
-- `github_token` — two classes under one name. Modern:
-  `(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}` — at least 36, the tail
-  consumed maximally (the aws grammar's own posture; a shorter run is
-  the near-miss refusal) — GitHub's
-  token-format post pins the five prefixes, the `_` separator, and the
-  base62 body (30 random chars plus a 6-char checksum tail). GitHub
-  DEFINES that checksum (a 32-bit CRC32 base62-encoded) but does not
-  publish its exact construction, so tors validates no checksum and
-  claims none: recall-biased by design. Legacy: a maximal hex run of
-  exactly 40 chars at a word boundary — GitHub's post describes its own
-  pre-2021 tokens as "hex-encoded 40 character strings that are
-  indistinguishable from other encoded data like SHA hashes". That
-  legacy class is the maximally recall-biased rule in this family: EVERY
-  clean 40-char hex run matches, SHA-1 digests and git commit ids
-  included; a log stream dense with bare SHA-1s selects it knowingly.
-  The fine-grained `github_pat_` shape is not here — `scrub_pii`'s
-  `api_keys` rule carries it and the rest of its own evidence-backed
-  set.
-- `pem_key` — the `-----BEGIN <words> PRIVATE KEY-----` …
-  `-----END <same words> PRIVATE KEY-----` block span (RFC 7468's
+- `github_token` — `(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}` — at
+  least 36, the tail consumed maximally (the aws grammar's own posture;
+  a shorter run is the near-miss refusal). GitHub's token-format post
+  pins the five prefixes, the `_` separator, and the base62 body (30
+  random chars plus a 6-char checksum tail). GitHub DEFINES that
+  checksum (a 32-bit CRC32 base62-encoded) but does not publish its
+  exact construction, so tors validates no checksum and claims none:
+  recall-biased by design. The prefixed lane ONLY: the pre-2021 legacy
+  class — a maximal hex run of exactly 40 chars at a word boundary,
+  which GitHub's post describes as "hex-encoded 40 character strings
+  that are indistinguishable from other encoded data like SHA hashes" —
+  is the separate opt-in `github_legacy_token` rule, because it is the
+  maximally recall-biased rule in this family (EVERY clean 40-char hex
+  run matches, SHA-1 digests and git commit ids included).
+- `github_pat` — `github_pat_[A-Za-z0-9_-]{22,}`, the fine-grained PAT
+  head. An OBSERVED/CONSUMER grammar: GitHub publishes the prefix and
+  no fixed length, so the 22+ floor is a deliberate recall broadening on
+  the shared key charset (the documented class is `[A-Za-z0-9_]`).
+- `github_legacy_token` — the bare 40-hex class alone (opt-in: it is
+  part of `"all"` / `SECRET_RULES_ALL`, never the default).
+- `airtable_token` — `pat` + 14 alphanumerics + `.` + 64+ hex chars
+  (Airtable's 17-character ID, a period, then the secret; the `64+`
+  tail is the maximal-tail broadening of the documented width).
+- `sendgrid_key` — `SG.` + 22 + `.` + 43+ (SendGrid's fixed
+  69-character key; `43+` maximal tail).
+- `webhook_secret` — `whsec_[A-Za-z0-9+/=_-]{24,}` and
+  `whsk_[A-Za-z0-9+/=]{24,}`: Standard Webhooks' v1/v2a secrets AND
+  Stripe's `whsec_` (which is not always padded base64), caught without
+  false misses by a deliberately loosened `whsec_` tail.
+- `huggingface_token` — `hf_[A-Za-z0-9]{20,}` (OBSERVED/CONSUMER; the
+  alnum-only tail keeps identifiers like `hf_model_name` out).
+- `groq_key` — `gsk_[A-Za-z0-9]{20,}` (OBSERVED/CONSUMER; alnum-only so
+  `gsk_api_key_value` never matches).
+- `npm_token` — `npm_[A-Za-z0-9]{36,}` (OBSERVED/CONSUMER, maximal
+  tail).
+- `pypi_token` — `pypi-AgE[A-Za-z0-9_-]{50,}` (OBSERVED/CONSUMER over
+  the PyPI macaroon shape; the shared head catches both `pypi.org` and
+  `test.pypi.org`).
+- `pem_key_truncated` — the fused superset lane of `pem_key`: a
+  complete block keeps its normal span, an unterminated
+  `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----` redacts through end of text
+  (a truncated key dump never leaves raw key bytes behind). Selecting
+  both PEM names runs ONE fused scan.
+- `pem_key` — the `-----BEGIN [words] PRIVATE KEY-----` …
+  `-----END [same words] PRIVATE KEY-----` block span (RFC 7468's
   framing), the WHOLE block the redacted span. Both markers required,
   the label's words equal, the PGP ` PRIVATE KEY BLOCK-----` close
-  accepted the same way — the keys rule's own marker machinery, reused
-  rather than reimplemented. An unterminated BEGIN is a documented
-  non-match. The false-positive rate is negligible: the grammar is
-  self-validating.
+  accepted the same way with at least one label word — the keys rule's
+  own marker machinery, reused rather than reimplemented. ZERO algorithm
+  words is RFC 7468 §4's
+  PKCS#8 `PRIVATE KEY` label, so the bare block redacts too. An
+  unterminated BEGIN is a documented non-match here (the
+  `pem_key_truncated` lane is its opt-in superset). The false-positive
+  rate is negligible: the grammar is self-validating.
 
-`rules=None` runs every grammar; `rules=[]` is the identity; each name
-selects that grammar. Tokens are fixed points by construction (every
-prefix's tail check lands on the `~`, never its own alphabet; the digest
-hex spells no prefix), so `scrub_secrets` is strictly idempotent —
-stronger than `scrub_pii`'s single re-fire corner.
+### The rule presets
+
+```python
+tors.SECRET_RULES_DEFAULT: tuple[str, ...]
+# the high-precision lane: aws_access_key, slack_token, stripe_key,
+# github_token, pem_key, github_pat, airtable_token, sendgrid_key,
+# webhook_secret, huggingface_token, groq_key, npm_token, pypi_token
+# (NO bare 40-hex, NO truncated PEM)
+tors.SECRET_RULES_ALL: tuple[str, ...]
+# every grammar: the default plus github_legacy_token and
+# pem_key_truncated
+```
+
+`rules=None` and `"default"` BOTH select `SECRET_RULES_DEFAULT`, the
+high-precision lane that avoids git-SHA false positives; `"all"` adds
+the two opt-in lanes (`github_legacy_token`, `pem_key_truncated`). A
+sequence of names selects exactly those (duplicates deduped,
+order irrelevant), and passing one of the exported tuples back as
+`rules=` selects the same set. `rules=[]` is the identity; an unknown
+name is a `ValueError` naming the accepted set, and an unknown preset
+name is a `ValueError` naming the presets (`"default"`/`"all"`; the
+`"legacy"` preset and the `github_prefixed` alias are gone from the
+sub-1.0 surface).
 
 `tors.scrub_secrets(s, rules) is s` exactly when no grammar matched.
 
@@ -997,9 +1248,12 @@ tors.scrub_secrets_report(f"live {live} test {test}")
 #            {"type": "stripe_test", "start": 43, "end": 76}]}
 ```
 
-In `scrub_log_text`, the rule name `secret_tokens` runs these same five
-grammars over a log line and splices `***` over each span (this
-family's mask convention, no digests), last in the chain:
+In `scrub_log_text`, the rule name `secret_tokens` runs the
+high-precision `SECRET_RULES_DEFAULT` set (no bare 40-hex) over a log
+line and
+splices `***` over each span (this family's mask convention, no
+digests), last in the chain; `pem_key_truncated` joins that one unified
+scan when selected:
 
 ```python
 token = "xox" + "b-123456789012-1234567890123-abcdefghijklmnop"
@@ -1008,6 +1262,237 @@ tors.scrub_log_text(f"auth {token} ok", ["secret_tokens"])
 ```
 
 **Async**: `await tors.aio.scrub_secrets(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). `await tors.aio.scrub_secrets_report(...)` is the report twin under the same hop.
+
+## `tors.has_visible_ink`
+
+```python
+
+def has_visible_ink(text: str) -> bool: ...
+```
+
+Does the text hold a scalar that renders as something other than
+whitespace? `True` iff some scalar `c` satisfies
+`!is_renderless(c) && !c.is_whitespace()` — the ask-before-acting
+predicate ("is there anything here a human would see?") a message gate
+runs before it treats a payload as content. Empty text, whitespace-only
+text, and text made entirely of renderless characters all answer
+`False`; a non-breaking space (`U+00A0`) is whitespace, so it answers
+`False` too. "Renderless" is the same set `strip_invisible(mode="renderless")`
+drops: every non-printable scalar (Unicode 16.0.0 `str.isprintable()`
+semantics, so C0/C1 controls included), every `Default_Ignorable_Code_Point`,
+the blank-width fillers (`U+2800`, `U+16FE4`, `U+13441`, `U+13442`, plus
+the Hangul fillers already default-ignorable), and the seven combining
+joiners UCD calls printable (`U+2D7F`, `U+1107F`, `U+113D0`, `U+11A47`,
+`U+11A99`, `U+11F42`, `U+1BC9D`).
+
+One detached scan that stops at the first visible scalar, so a normal
+text answers after one character and every answer allocates nothing. No
+`tors.aio` twin: the common case has no whole-text pass for a thread hop to hide.
+
+```python
+import tors
+
+tors.has_visible_ink("")
+# False
+tors.has_visible_ink("   \t\r\n")
+# False
+tors.has_visible_ink("\u3164\u2800\u200b\u034f")   # filler, blank, ZWSP, CGJ
+# False
+tors.has_visible_ink("\u00a0")                    # NBSP is whitespace
+# False
+tors.has_visible_ink(" \u3164my agent\u200b ")
+# True
+tors.has_visible_ink("日本語")
+# True
+```
+
+## `tors.strip_invisible`
+
+```python
+
+def strip_invisible(
+    text: str,
+    *,
+    mode: Literal["renderless", "default_ignorable", "minimal"] = "renderless",
+) -> str: ...
+```
+
+Delete every scalar the mode's table marks as invisible, one detached
+pass. Three modes, each a fixed table with no configuration:
+
+- `renderless` (the default) — every scalar the `has_visible_ink`
+  section's predicate above calls renderless. **This includes C0/C1
+  controls**, so `\t`, `\n`, and `\r` are dropped: on multi-line prose
+  you want to keep line-shaped, use `minimal` or `default_ignorable`.
+- `default_ignorable` — exactly the 17 Unicode 16.0.0
+  `Default_Ignorable_Code_Point` ranges (the soft hyphen, the
+  Arabic/Kaithi letter marks, the Hangul fillers, the variation
+  selectors, the bidi controls, the tag characters, and
+  `U+E0000`–`U+E0FFF`).
+- `minimal` — exactly eight codepoints: `U+200B`–`U+200F`, `U+2060`,
+  `U+FEFF`, `U+00AD`. The tightest set, for text whose author may have
+  pasted zero-width characters but whose formatting (tabs, newlines,
+  variation selectors) must survive.
+
+`tors.strip_invisible(s) is s` exactly when nothing was stripped, so a
+clean string costs one borrow and no copy.
+
+```python
+import tors
+
+tors.strip_invisible("a\u200bb\u00adc")
+# 'abc'
+tors.strip_invisible("a\tb\nc")
+# 'abc'      (renderless drops C0 controls too)
+s = "plain ascii"
+tors.strip_invisible(s) is s
+# True
+```
+
+**Async**: `await tors.aio.strip_invisible(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.fold_with_offsets` / `tors.FoldedText`
+
+```python
+
+class FoldedText:
+    @property
+    def original(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def origins(self) -> list[int] | None: ...
+
+def fold_with_offsets(
+    text: str,
+    *,
+    mode: Literal[
+        "nfkc_invisible",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    ] = "nfkc_invisible",
+    fold_fullstop: bool | None = None,
+    max_chars: int | None = None,
+    with_offsets: bool = True,
+) -> FoldedText: ...
+```
+
+Fold text so a detector sees what a reader sees, and report *where* every
+folded character came from. This is the evasion-folding core for
+text that must be scanned without trusting its bytes: zero-width
+characters spliced into a token, fullwidth lookalikes, compatibility
+ideographs, and an ideographic full stop where an ASCII one was
+expected. A detector that scans the raw bytes is defeated by one
+`U+200B`; a detector that folds and loses the offsets cannot redact (it
+no longer knows which original span to mask). `fold_with_offsets` answers
+both, and `unfold_spans` walks a folded hit back to the original.
+
+Five modes, each a fixed table or transformation, no configuration:
+
+- `nfkc_invisible` (the default) — drop the `minimal` set, then apply
+  per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
+  ideographic full stop `U+3002` to `.`. This is the mode that folds
+  widths and compatibility forms onto their canonical spellings.
+- `renderless`, `default_ignorable`, `minimal` — the three
+  `strip_invisible` modes, with the offset map.
+- `ascii_printable` — keep only ASCII `0x20..=0x7E`, dropping every
+  non-ASCII scalar and every ASCII control character. The skeleton mode
+  for identifiers wrapped in decoration (the Cennan PAT shape: one
+  zero-width or en-dash separator inside the token).
+
+The fold is the identity when nothing changes, and there the same object is
+returned with `origins is None`: folded indices *are* original indices, so
+the O(text) index vector would carry no information. A pure-ASCII text the
+mode drops nothing from therefore costs one borrow, no text allocation, and
+no offset vector — the fast path is taken after `max_chars` is checked.
+
+`origins[i]` is the index, in `original`, of the character that produced
+`text[i]`; the vector is non-decreasing because the fold is a stable
+left-to-right rewrite.
+
+`fold_fullstop=None` resolves to `True` for `nfkc_invisible` and `False`
+for every other mode; passing `True` explicitly with a non-NFKC mode is a
+`ValueError` rather than a silently ignored argument.
+
+`max_chars` bounds the folded output's length and raises `ValueError` at
+the cap instead of materializing past it: NFKC is not length-preserving
+(`U+FDFA` expands to 18 scalars), so the cap is checked inside the
+per-scalar expansion loop. An expansion bomb therefore aborts at the cap,
+not at the bomb's full size.
+
+```python
+import tors
+
+folded = tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。")
+folded.original
+# 'Ｆｕｌｌ\u200bwidth。'
+folded.text
+# 'Fullwidth.'
+folded.origins
+# [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]   (index 4 is the dropped ZWSP)
+tors.fold_with_offsets("plain text", mode="ascii_printable").origins is None
+# True: that fold is the identity
+tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
+# 'width'   (ascii_printable keeps only 0x20..=0x7E)
+tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
+# ValueError: folded output exceeds max_chars (1024)
+tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
+# ValueError: fold_fullstop=True requires mode='nfkc_invisible'
+```
+
+`FoldedText` is frozen and not constructible from Python: the only
+producer is `fold_with_offsets`. `.origins` is a fresh list on every
+access (a copy of the native map), and it is `None` when the fold was the
+identity *or* `with_offsets=False` was requested — so a source-coordinate
+caller must ask for offsets.
+
+**Async**: `await tors.aio.fold_with_offsets(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.unfold_spans`
+
+```python
+
+def unfold_spans(folded: FoldedText, spans: Sequence[Any]) -> list[Any]: ...
+```
+
+Map spans found in `folded.text` back to spans in `folded.original`:
+`(start, end)` becomes `(origins[start], origins[end - 1] + 1)`. Input
+spans may be `(start, end)` tuples or `{"start": int, "end": int, ...}`
+dicts; a dict's extra keys (`type`, `rule`, `label`) are preserved, so a
+detector's own span records round-trip untouched. Every span must be
+non-empty (`start < end`) and inside the folded text, else `ValueError`;
+anything else in the sequence is a `TypeError`. When `folded.origins` is
+`None` the spans pass through unchanged. That is exact for an identity fold;
+after a non-identity fold with `with_offsets=False` it is deliberately an
+unmapped pass-through, so source-coordinate callers must request offsets.
+
+```python
+import tors
+
+folded = tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。")
+tors.unfold_spans(folded, [{"start": 0, "end": 4, "type": "word"}])
+# [{'start': 0, 'end': 4, 'type': 'word'}]
+```
+
+No `tors.aio` twin: the walk is O(spans) index arithmetic over a span
+list the caller already built, with no whole-text pass to hide.
+
+**GIL behavior**: the deliberate second exception to the opening
+contract — there is no native pass to release. The argument walk and the
+per-span output construction (tuple or fresh dict) all run under the GIL,
+so a very large span list is walked and marshalled inline: from an async
+caller, hop to a thread (`asyncio.to_thread`) the way the no-twin guidance
+in [Async use](async.md) spells for the sync shapes, or keep span lists
+small. A `py.detach` here would bracket real O(spans) work, but work that
+itself requires the GIL — every step reads or constructs Python objects
+(the span extraction, the per-span tuple or dict, the output list), so
+there is no native pass to release and the wrapper keeps the GIL, its
+residue the size of its argument (the deliberate choice the binding
+layer's module docs record); the static detach-routing pin in
+`tests/test_fold.py` holds this both ways (no `py.detach` in
+`unfold_spans`, detach-routed cores in the other three).
 
 ## `tors.nfc` / `tors.nfd` / `tors.nfkc` / `tors.nfkd`
 
@@ -2033,6 +2518,597 @@ for doc in corpus:
     cp.find(doc)  # O(1) automaton reuse per call
 cp.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
 # 'the dog sat'
+```
+
+## `tors.CompiledRedactor`
+
+```python
+
+class CompiledRedactor:
+    def __init__(
+        self,
+        rules: Sequence[Mapping[str, Any]],
+        *,
+        default_replace: str | Mapping[str, Any] | None = None,
+        salt: str | None = None,
+        max_spans: int | None = None,
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    def scrub(self, text: str) -> str: ...
+    def contains(self, text: str) -> bool: ...
+    def find_spans(
+        self, text: str, *, resolve_overlaps: bool = True
+    ) -> list[dict[str, Any]]: ...
+    def scrub_report(self, text: str) -> dict[str, Any]: ...
+    def scrub_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> str: ...
+```
+
+A declarative redaction spec compiled once, scanned in strict O(n). This
+is the surface for the redaction *a consumer writes themselves* — an
+application-specific token format, a path allowlist, a structured field
+with a checksum, a metadata key path — where the built-in rule families
+(`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
+The rules are plain mappings (the portable, JSON-shaped spec a config
+file or database row can carry; `tors.Rule`, `tors.Seg`, and
+`tors.Replace` are typed builders for the same mappings).
+
+The engine is a **closed declarative vocabulary, not a pattern
+language**: five rule kinds compiled to finite-state walkers over
+`aho-corasick` + `memchr`, with no user regex, no callbacks, and no
+backtracking — so scan time is linear in the input for every compiled
+spec, and an adversarial near-miss flood cannot make a rule quadratic.
+Nine closed pure-Rust validators replace predicate callbacks; a shape
+the vocabulary cannot express is a new rule kind with its own pinned
+contract, not a new syntax (see [Design and scope](design.md)). Why a
+compiled handle is the right shape at all is argued there too: compilation
+is where every refusal lives, and it is what lets each stage know its
+automaton and its run bounds up front.
+
+`default_replace` is used by rules that carry no `replace` of their own;
+`None` means the `"***"` literal. `salt` follows `Replace.token`'s
+contract (see [Replacements](#replacements)): `None` resolves to the
+frozen domain-separation constant
+`REDACTOR_DEFAULT_SALT = "tors/compiled_redactor/v1"`, `""` selects
+unsalted digests, and any other string is used literally. `max_spans` is
+the runtime redaction budget: past it the scan raises `ValueError`
+rather than silently truncating.
+
+Handles are immutable, `Send + Sync`, and hold no data from the text
+they have seen, so one compiled spec is shared across threads and calls;
+every scan method releases the GIL for its whole native pass.
+`scrub` keeps the family's identity contract:
+`redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
+
+### The rule mapping
+
+Every rule takes the same common fields:
+
+| field | type | default | meaning |
+| --- | --- | --- | --- |
+| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv"` | required | which compiler |
+| `name` | `str` (non-empty) | required | the rule's identity in `counts`/`spans` and the `{rule}` template |
+| `label` | `str \| None` | `name` | the human label in `spans` and the `{label}` template |
+| `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
+| `stage` | `int` in `0..=3` | `0` | stages run sequentially, each over the previous stage's output |
+| `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin`) |
+| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match *starts with* one of these (case-sensitive, max 128) |
+| `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match *equals* one of these (case-sensitive, max 128) |
+| `replace` | descriptor (see [Replacements](#replacements)) | `default_replace` | how a surviving match is rendered |
+
+The nine validators are `luhn`, `iban_mod97`, `ipv4`, `us_ssn`,
+`us_aba_routing` (the ABA 3-7-1 routing checksum), `us_npi_luhn` (the
+80840-prefixed NPI Luhn), `has_digit` (any ASCII digit),
+`geo_coordinates` (a `lat, lon` pair inside ±90/±180), and
+`calendar_date` (a leap-year-aware `D/M/Y` or `M/D/Y` date). Each
+validates the rule's *captured value* when the kind defines one (see
+[Captures and `mask_capture`](#captures-and-mask_capture)) and the full
+match otherwise.
+
+`geo_coordinates` has one compile-time linearity constraint: a prefix tail,
+a context value, or a segment rule's last captured segment (the whole match
+when no segment is marked) that can contain `,` must be finite (`max_tail`,
+or finite bounds on the runs/parts). Otherwise compilation raises
+`ValueError` naming the field to bound. Comma-free captures need no such
+bound. So do `kv` captures: only a quoted one can carry `,`, and the geo
+validator rejects that opening quote in constant time. Candidates nested in
+an unquoted value are comma-free because that value class stops at `,`.
+
+`allow_prefixes`/`allow_exact` and `validator` are applied to every
+candidate **before** overlap resolution. That ordering is the security
+property: a dropped candidate is never visible to the overlap pass, so it
+cannot suppress another rule's candidate even when it outranks it.
+
+Inside one rule the two filters mean different things, and the difference is
+deliberate. An **exempt** match is the operator declaring a *region* safe, so
+its whole span is skipped and nothing nested inside it is re-examined —
+`allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py` entirely
+rather than redacting the `/file.py` inside it. A match its **validator**
+rejects is a per-candidate verdict ("this is not the number"): it is dropped
+without spending its span, so an overlapping match starting inside it — a
+15-digit run whose 16-digit outer match fails Luhn, say — is still
+enumerated and can fire. `kv` reads the same way: an unquoted value runs
+past `:`/`=`, so the pairs nested inside a rejected value are enumerated
+too. A `segment` or `kv` match wholly contained in an earlier survivor of
+the same rule is redundant and suppressed, but a later match that extends
+beyond it is still enumerated: same-rule and cross-rule partial overlaps
+alike resolve as [The pipeline](#the-pipeline) step 5 spells. Only an exempt
+region spends its whole span during enumeration.
+
+**`CharsetSpec`** (a tail/run alphabet): one of the named sets `alnum`,
+`alpha`, `digits`, `hex`, `upper_alnum`, `token` (`[A-Za-z0-9_-]`),
+`token_dot` (`[A-Za-z0-9._-]`), `base64` (`[A-Za-z0-9+/=]`),
+`path_seg` (`[A-Za-z0-9_.-]`), `non_ws_delim` (non-whitespace excluding
+`,;"'\``), or `{"chars": str}` for an explicit non-empty ASCII set.
+
+Run lengths (`min_tail`/`max_tail` and the segment run/part bounds) are UTF-8
+byte budgets. A maximal cap that lands inside a multibyte scalar backs off to
+the previous boundary; a fixed-width run that would split a scalar does not
+match. No reported or spliced span can cut through UTF-8.
+
+**`Boundary`**:},{ `"none"`, `"word"` (ASCII `[A-Za-z0-9_]`), `"token"`
+(`[A-Za-z0-9_-]`), or `{"exclude": CharsetSpec}` — the charset a
+character *may not* be for the edge to count as a boundary (the Warden
+path rule's shape: no `:` or digit or `/` before the slash).
+
+**`Seg` descriptors** (a `segment` rule's sequence, or a `context`
+rule's value):
+
+- `{"kind": "literal", "value": str, "case_insensitive"?: bool, "capture"?: bool}`
+- `{"kind": "run", "charset": CharsetSpec, "min": int, "max"?: int | None, "maximal"?: bool (default `True`), "capture"?: bool}` — `maximal=False` consumes exactly `min` (a fixed-width field); `maximal=True` consumes the whole run up to `max`.
+- `{"kind": "delimited", "delim": str (one ASCII byte), "charset": CharsetSpec, "min_parts": int, "max_parts"?: int | None, "min_part_len"?: int, "max_part_len"?: int | None, "trailing_delim"?: bool, "capture"?: bool}` — `part (delim part)*`, the `/seg/seg` path shape.
+- `{"kind": "repeat", "item": Seg, "min": int, "max": int (<= 16), "sep"?: str | None, "capture"?: bool}` — an explicit bounded-state repetition (`123 Main Street`'s word run), never a backtracking quantifier.
+
+**Kind `builtin`** — `{"kind": "builtin", "builtin": "log:<rule>" |
+"secret:<rule>" | "pii:<rule>"}`: one of the built-in named rules of
+`scrub_log_text` / `scrub_secrets` / `scrub_pii`, invoked atomically (its
+own pass order preserved). This is how a consumer stages a built-in
+scrub beside its own rules, and it also gets a built-in's span set back
+from `find_spans`.
+
+**Kind `prefix`** — a marker set plus a charset-bounded tail:
+`prefixes` (non-empty), `min_tail` (>= 1, builder default 8),
+`max_tail` (default unbounded), `maximal` (default `True`),
+`tail_charset` (default `"token"`), `case_insensitive` (default
+`False`), `left_boundary` (default `"token"`), `right_boundary` (default
+`"none"`), `escape_carveouts` (default `False`; admits a marker past a
+failed left boundary when an escape sequence ends right before it,
+`%2Fsk-…`).
+
+**Kind `segment`** — `segments` (1..=16), `case_insensitive` (default
+`False`), `left_boundary`/`right_boundary` (default `"word"`).
+
+**Kind `context`** — `phrases` (non-empty), `value_segments` (1..=16),
+`sep_chars` (default `" \t:#-."`, must contain no `\n` or `\r`),
+`max_sep_bytes` (default 8, `1..=32`), `case_insensitive` (default
+`True`), `left_boundary`/`right_boundary` (default `"word"`),
+`redact_target` (`"value"` default, or `"full"`). At least one
+separator byte is required (a zero-separator context is a `prefix`
+rule, and would match `mrnabc` as readily as `mrn abc`).
+
+**Kind `kv`** — `keys` (non-empty), `key_match` (`"exact"` default, or
+`"segment"`/`"substring"`), `separators` (default `"._-"`, used by
+`segment` key matching), `anchors` (default `("query", "conninfo")`;
+any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
+(default `False`; optional horizontal bytes around `=`/`:`),
+`quote_modes` (default `("single", "double", "unquoted")`; any of
+`"single"`, `"double"`, `"json_escaped"`, `"libpq_single"`,
+`"unquoted"`), `case_insensitive` (default `True`), and `preserve_key`
+(default `True`). The scanner walks the delimiters once with
+`memchr2(b'=', b':')` and reads each key backwards from them, so it is
+linear in the text however many keys are configured.
+
+### The pipeline
+
+Every scan runs the stages `0`, `1`, `2`, `3` in order, each over the
+previous stage's *output*, and within a stage:
+
+1. generate candidates for every rule in that stage;
+2. drop empty spans;
+3. apply `allow_exact`/`allow_prefixes`;
+4. apply the rule's validator;
+5. resolve overlaps — highest `priority`, then longest original span,
+   then earliest start, then lowest rule index;
+6. splice once.
+
+Two candidates that **partially** overlap are merged into a fail-closed
+union — never left as two spans with a shared byte, which would expose
+the overlap. The union `[min(start)..max(end)]` is redacted whole and
+inherits the winning rule's name, label, and replacement, and only the
+winning rule's count increments. A `Token` replacement hashes the whole
+merged slice; a `mask_capture` whose union grew past the winning rule's
+own bounds falls back to masking the whole union (it must not preserve a
+frame around a tail that is now part of the secret).
+
+### Captures and `mask_capture`
+
+A rule defines at most **one** capture sub-span inside its match, and
+that is what `mask_capture` preserves a frame around:
+
+- `prefix` — the tail after the matched prefix (`sk-abc12345` with
+  `mask_capture` becomes `sk-***`);
+- `context` — the value segments after the trigger and separator
+  (`Bearer secret1234567890` becomes `Bearer ***`);
+- `kv` — the value after the delimiter (`password=hunter2` becomes
+  `password=***`);
+- `segment` — the span of the single segment marked `"capture": true`
+  (two marked segments are refused at compile time). A nested `repeat` item
+  may not carry the flag; mark the `repeat` itself instead;
+- `builtin` — no capture at all, so `mask_capture` on a `builtin` rule
+  is refused at compile time.
+
+### Replacements
+
+```python
+{"mode": "literal", "value": str}    # a bare str is shorthand for this
+{"mode": "template", "template": str}
+{"mode": "token", "prefix": str | None}
+{"mode": "drop"}
+{"mode": "mask_capture", "mask": str}   # mask defaults to "***"
+```
+
+`template` substitutes only `{label}` and `{rule}`; any other `{...}` is
+a `ValueError` at compile time. `drop` emits nothing (for a `kv` rule
+with `preserve_key`, a `drop` removes the whole `key=value` span rather
+than just the value). `token` emits
+`<prefix>~<first 12 lowercase hex chars of sha256(salt || matched)>`, or
+`~<12hex>` when no prefix is given; the digest is domain-separated by
+`salt` exactly as below. `mask_capture` preserves the match frame and
+replaces only the capture, so `kv`'s `password=hunter2` becomes
+`password=***` while the key survives.
+
+`Replace.token`'s salt spellings, pinned as golden digests (the match is
+`secret1234567890`, prefix `tok`):
+
+```python
+import tors
+
+tors.CompiledRedactor([
+    tors.Rule.prefix("token", ["secret"], min_tail=6, replace=tors.Replace.token("tok")),
+]).scrub("secret1234567890")
+# 'tok~a53aa2d1d971'   (salt=None: the frozen REDACTOR_DEFAULT_SALT)
+tors.CompiledRedactor([
+    tors.Rule.prefix("token", ["secret"], min_tail=6, replace=tors.Replace.token("tok")),
+], salt="").scrub("secret1234567890")
+# 'tok~23f4d99f562b'   (salt="": unsalted digest)
+tors.CompiledRedactor([
+    tors.Rule.prefix("token", ["secret"], min_tail=6, replace=tors.Replace.token("tok")),
+], salt="custom").scrub("secret1234567890")
+# 'tok~571dab0e0062'   (an explicit salt is used literally)
+```
+
+### Budgets
+
+Compile enforces: at most 256 rules, at most 64 KiB of total rule-spec
+text, at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
+at most 32 separator bytes, at most 128 allowlist entries per field, and
+non-empty names, prefixes, phrases, keys, and allowlist entries. Every
+str-sequence argument is extracted with the bounded walk (a bare `str`
+is refused: it is structurally a sequence, and splitting it into
+characters is never what the caller meant). Runtime enforces
+`max_spans`. All of these raise `ValueError`/`TypeError`; none truncates.
+
+```python
+import tors
+from tors import Rule, Seg, Replace
+
+tors.CompiledRedactor([Rule.prefix("p", ["sk-"], min_tail=4) for _ in range(300)])
+# ValueError: CompiledRedactor() rules must hold at most 256 entries
+tors.CompiledRedactor([Rule.builtin("b", "log:jwt_tokens", replace=Replace.mask_capture())])
+# ValueError: rule 0 (b): mask_capture requires a rule that defines a capture ...
+tors.CompiledRedactor([Rule.context("c", ["dob"], [Seg.digits(8)], sep_chars=" \n")])
+# ValueError: rule c: sep_chars must not contain a newline or carriage return
+tors.CompiledRedactor(
+    [Rule.prefix("p", ["sk-"], min_tail=4)], max_spans=1
+).scrub("sk-aaaa sk-bbbb")
+# ValueError: max_spans exceeded: more than 1 redactions
+```
+
+### Methods
+
+`scrub(text)` returns the redacted string (the original object whenever the final output equals the input, whether no rule fired or its replacements reproduced it).
+`contains(text)` is the early-exit boolean: it stops at the first
+surviving span rather than building the output. `find_spans(text)`
+returns `{"start", "end", "rule", "label"}` records in **codepoint**
+indices of the input, ordered by start; `resolve_overlaps=False` reports
+every rule's surviving candidates against the input with no stage
+splicing (the diagnostic view), while the default replays the staged
+pipeline and maps each span back to input coordinates. A later-stage match
+inside an earlier replacement reports that replacement's whole source span,
+never an empty range. `scrub_report`
+returns `{"text", "counts", "spans"}`, all three keys present every
+time: `text` is exactly `scrub`'s output, `counts` is the per-rule
+redaction count (absent rules omitted, only winners counted), and
+`spans` is the same list `find_spans` returns. `scrub_folded` is the
+fold-then-detect-then-splice path, below.
+
+A span names what a rule MATCHED, which is not always the byte range its
+replacement rewrote: a context rule with `redact_target="value"` whose
+replacement is a literal or `drop` reports the whole `trigger + separator +
+value` frame while rewriting only the value, and `mask_capture` likewise
+reports the frame and rewrites only the capture. `counts` still counts one
+redaction per reported span.
+
+```python
+import tors
+from tors import Rule, Seg
+
+taskq = tors.CompiledRedactor([
+    # TaskQ's _HOLD_TOKEN_RE: a hold-token marker plus its tail.
+    Rule.prefix("hold_token", ["sk-", "pk-"], min_tail=7, tail_charset="token_dot"),
+    # TaskQ's bare auth scheme: the trigger, then any 16+ non-delimiter
+    # value that contains a digit (the has_digit validator).
+    Rule.context(
+        "bare_auth",
+        ["bearer", "basic", "token"],
+        [Seg.run("non_ws_delim", min=16)],
+        sep_chars=" \t",
+        max_sep_bytes=4,
+        validator="has_digit",
+    ),
+])
+taskq.scrub("account=sk-12345678")
+# 'account=***'
+taskq.scrub("ask-12345678")
+# 'ask-12345678'   (no clean left boundary before the marker)
+taskq.scrub("Bearer tok1234567890abcdef")
+# 'Bearer ***'
+taskq.scrub("token revocation-algorithm")
+# 'token revocation-algorithm'   (no digit: the validator refuses it)
+taskq.find_spans("account=sk-12345678 and Bearer tok1234567890abcdef")
+# [{'start': 8, 'end': 19, 'rule': 'hold_token', 'label': 'hold_token'},
+#  {'start': 24, 'end': 50, 'rule': 'bare_auth', 'label': 'bare_auth'}]
+taskq.scrub_report("account=sk-12345678")
+# {'text': 'account=***', 'counts': {'hold_token': 1},
+#  'spans': [{'start': 8, 'end': 19, 'rule': 'hold_token', 'label': 'hold_token'}]}
+len(taskq), taskq.contains("sk-12345678"), taskq.contains("nothing here")
+# (2, True, False)
+```
+
+Staging is what lets a consumer put a built-in scrub and its own rules in
+one pass. Warden's shape — mask the userinfo, then remove *unlisted*
+filesystem paths but keep the API prefixes:
+
+```python
+import tors
+from tors import Rule, Seg
+
+warden = tors.CompiledRedactor([
+    Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
+    Rule.segment(
+        "fs_path",
+        [Seg.literal("/"), Seg.delimited("/", "path_seg")],
+        left_boundary={"exclude": {"chars": ":/0123456789"}},
+        right_boundary="none",
+        allow_prefixes=["/v1/", "/admin/", "/api/"],
+        replace="[removed]",
+        stage=1,
+    ),
+])
+warden.scrub("https://user:pass@host/var/app/file.py")
+# 'https://user:***@host[removed]'
+warden.scrub("https://user:pass@host/v1/file.py")
+# 'https://user:***@host/v1/file.py'   (allow_prefixes exempted the path)
+```
+
+### `scrub_folded`
+
+`scrub_folded` runs the fold → detect → unfold → splice-the-original
+path: it folds the input under `mode`/`fold_fullstop`/
+`max_chars` (`fold_with_offsets`'s arguments and errors), detects on the
+folded text, maps each candidate back with the offset map, then applies
+the allowlist/validator/resolution pipeline and splices the **original**
+text. That order is the correctness property: detection sees
+what a reader sees, while the output is the input with only the matched
+spans replaced — an invisibly-spliced token is removed whole, and the
+surrounding text is never folded away.
+
+The allowlist and validator run against each candidate's mapped **original**
+text during enumeration, with the same consumption rules as a direct scan:
+an exempt `segment` region is skipped whole, while a validator-rejected
+match does not hide a valid overlapping match. Cennan's PAT shape (a
+zero-width or en-dash separator inside the key):
+
+```python
+import tors
+from tors import Rule
+
+cennan = tors.CompiledRedactor([
+    Rule.prefix("cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"),
+    Rule.prefix("cennan_minted", ["cn-"], min_tail=56, tail_charset="token_dot"),
+])
+token = "w-\u200b" + "a" * 32
+cennan.scrub(token) == token
+# True   (the raw bytes do not match the grammar)
+cennan.scrub_folded(token, mode="ascii_printable")
+# '***'  (folded, detected, and the ORIGINAL span spliced)
+cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
+# '***'
+```
+
+## `tors.CompiledKeyMatcher`
+
+```python
+
+class CompiledKeyMatcher:
+    def __init__(
+        self,
+        keys: Sequence[str],
+        *,
+        match_mode: Literal["exact", "segment", "substring"] = "segment",
+        separators: str = "._-",
+        exact_keys: Sequence[str] | None = None,
+        case_insensitive: bool = True,
+    ) -> None: ...
+    def matching_key(self, key: str) -> str | None: ...
+    def is_sensitive(self, key: str) -> bool: ...
+```
+
+The WFA/Cennan shape: given one metadata key path, is it sensitive — and
+which configured rule matched? Keys are matched ASCII-case-insensitively
+by default, in one of three modes:
+
+- `"exact"` — the whole key equals an entry;
+- `"segment"` (default) — an entry occurs bounded by the start/end of the
+  key or by a `separators` byte, which is what makes
+  `"authorization"` match `http.request.header.authorization` and
+  `tokenizer.version` stay insensitive;
+- `"substring"` — an entry occurs at any offset.
+
+`exact_keys` is additive and highest precedence: an entry there matches
+by whole-key equality first, whatever `match_mode` says. The constructor
+refuses both lists empty, any empty-string entry, a bare `str` where a
+sequence is expected, empty `separators` in `segment` mode, and non-ASCII
+`separators` in every mode.
+
+`matching_key(key)` returns the matched entry **in its original
+registration spelling** (`"api_key"` comes back as `"api_key"`, not the
+folded form), or `None`. Ties break deterministically: an `exact_keys`
+hit wins over any `keys` hit, with the earliest registration winning inside
+`exact_keys`; among `keys` hits the earliest start in the key wins, then the
+longest entry in bytes, then the earliest registration index.
+`is_sensitive(key)` is exactly `matching_key(key) is not None`.
+
+```python
+import tors
+
+matcher = tors.CompiledKeyMatcher([
+    "authorization", "cookie", "password", "passwd", "secret", "token",
+    "credential", "credentials", "session", "api.key", "api-key", "api_key",
+    "apikey", "email",
+])
+matcher.is_sensitive("http.request.header.authorization"), matcher.matching_key("http.request.header.authorization")
+# (True, 'authorization')
+matcher.is_sensitive("gen_ai.session.id"), matcher.is_sensitive("user.email")
+# (True, True)
+matcher.is_sensitive("tokenizer.version")
+# False
+matcher.matching_key("tokenizer.version")
+# None
+tors.CompiledKeyMatcher(["token"], match_mode="exact").matching_key("x.token")
+# None
+tors.CompiledKeyMatcher(["token"], match_mode="substring").matching_key("x.tokenizer")
+# 'token'
+tors.CompiledKeyMatcher([])
+# ValueError: keys and exact_keys cannot both be empty
+```
+
+## `tors.Rule` / `tors.Seg` / `tors.Replace`
+
+```python
+
+class Rule:
+    @staticmethod
+    def builtin(name, builtin, *, label=None, priority=0, stage=0, replace=None) -> dict[str, Any]: ...
+    @staticmethod
+    def prefix(name, prefixes, *, min_tail=8, max_tail=None, maximal=True,
+               tail_charset="token", case_insensitive=False, left_boundary="token",
+               right_boundary="none", escape_carveouts=False, validator=None,
+               allow_prefixes=(), allow_exact=(), label=None, priority=0, stage=0,
+               replace=None) -> dict[str, Any]: ...
+    @staticmethod
+    def segment(name, segments, *, case_insensitive=False, left_boundary="word",
+                right_boundary="word", validator=None, allow_prefixes=(),
+                allow_exact=(), label=None, priority=0, stage=0,
+                replace=None) -> dict[str, Any]: ...
+    @staticmethod
+    def context(name, phrases, value_segments, *, sep_chars=" \t:#-.", max_sep_bytes=8,
+                case_insensitive=True, left_boundary="word", right_boundary="word",
+                redact_target="value", validator=None, allow_prefixes=(),
+                allow_exact=(), label=None, priority=0, stage=0,
+                replace=None) -> dict[str, Any]: ...
+    @staticmethod
+    def kv(name, keys, *, key_match="exact", separators="._-", anchors=("query", "conninfo"),
+           allow_spaces=False, quote_modes=("single", "double", "unquoted"),
+           case_insensitive=True, preserve_key=True, validator=None,
+           allow_prefixes=(), allow_exact=(), label=None, priority=0, stage=0,
+           replace=None) -> dict[str, Any]: ...
+
+class Seg:
+    @staticmethod
+    def literal(value, *, case_insensitive=False, capture=False) -> dict[str, Any]: ...
+    @staticmethod
+    def run(charset, *, min=1, max=None, maximal=True, capture=False) -> dict[str, Any]: ...
+    @staticmethod
+    def digits(min, max=None, *, capture=False) -> dict[str, Any]: ...
+    @staticmethod
+    def delimited(delim, charset, *, min_parts=1, max_parts=None, min_part_len=1,
+                  max_part_len=None, trailing_delim=False, capture=False) -> dict[str, Any]: ...
+    @staticmethod
+    def repeat(item, *, min, max, sep=None, capture=False) -> dict[str, Any]: ...
+
+class Replace:
+    @staticmethod
+    def literal(value) -> dict[str, Any]: ...
+    @staticmethod
+    def template(template) -> dict[str, Any]: ...
+    @staticmethod
+    def token(prefix=None) -> dict[str, Any]: ...
+    @staticmethod
+    def drop() -> dict[str, Any]: ...
+    @staticmethod
+    def mask_capture(mask="***") -> dict[str, Any]: ...
+```
+
+The typed convenience layer over the mapping schema above: each builder
+returns exactly the mapping the constructor accepts, so a rule built with
+`Rule.prefix(...)` and the identical literal dict are interchangeable
+(scanning identically, and refused identically). They are pure data
+constructors — every rule check belongs to the engine, so a mistake
+surfaces once, at `CompiledRedactor(...)` — with the one exception of
+sequence-argument handling: a bare `str` where a `Sequence[str]` is expected
+is refused with `TypeError` here, because `list("Bearer")` would
+otherwise silently become six one-letter phrases. Sequence copies also use
+the engine's bounded, length-independent walk, so a lying `__len__` or an
+unbounded batch fails safely before compilation.
+
+`Seg.digits(min, max)` is sugar for `Seg.run("digits", ...)` with the
+sugar's own rule: passing `max` makes the run FIXED-WIDTH at `min`
+(`maximal=False`), so `Seg.digits(6, 10)` means "exactly six digits".
+For a maximal run capped at `max` spell `Seg.run("digits", min=6,
+max=10)`.
+
+```python
+import tors
+from tors import Rule, Seg, Replace
+
+Rule.prefix("sk", ["sk-"], min_tail=4)
+# {'kind': 'prefix', 'name': 'sk', 'prefixes': ['sk-'], 'min_tail': 4,
+#  'max_tail': None, 'maximal': True, 'tail_charset': 'token',
+#  'case_insensitive': False, 'left_boundary': 'token',
+#  'right_boundary': 'none', 'escape_carveouts': False, 'validator': None,
+#  'allow_prefixes': [], 'allow_exact': [], 'label': None, 'priority': 0,
+#  'stage': 0, 'replace': None}
+tors.CompiledRedactor([Rule.prefix("sk", ["sk-"], min_tail=4)]).scrub("a sk-abc12345 b")
+# 'a *** b'
+tors.CompiledRedactor([
+    Rule.prefix("sk", ["sk-"], min_tail=4, replace=Replace.mask_capture())
+]).scrub("a sk-abc12345 b")
+# 'a sk-*** b'
+tors.CompiledRedactor([
+    Rule.prefix("sk", ["sk-"], min_tail=4, replace=Replace.template("[{label}|{rule}]"))
+]).scrub("sk-abc12345")
+# '[sk|sk]'
+tors.CompiledRedactor([
+    Rule.segment(
+        "ticket",
+        [Seg.literal("#"), Seg.run("digits", min=1, max=4, capture=True)],
+        replace=Replace.mask_capture("###"),
+    )
+]).scrub("ticket #1234")
+# 'ticket ####'   (the '#' frame preserved, the four-digit capture masked)
+tors.CompiledRedactor([Rule.kv("password", ["password"])]).scrub("password=hunter2&ok=1")
+# 'password=***&ok=1'
+tors.CompiledRedactor([Rule.kv("password", ["password"], preserve_key=False)]).scrub(
+    "password=hunter2"
+)
+# '***'
 ```
 
 ## `tors.extract_code_blocks`
@@ -7797,7 +8873,7 @@ length/uniqueness/subset algebra that makes the family coherent
 and is held to `tors.__all__` by the same drift guard as every function
 (tests/test_pyi_drift.py).
 
-## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES`
+## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
 
 ```python
 tors.CHARSET_B62: str
@@ -7806,11 +8882,17 @@ tors.CHARSET_HEX_LOWER: str
 tors.CHARSET_HEX_MIXED: str
 tors.CHARSET_HEX_UPPER: str
 tors.KEY_FAMILIES: tuple[str, ...]
+tors.SECRET_RULES_DEFAULT: tuple[str, ...]
+tors.SECRET_RULES_ALL: tuple[str, ...]
+tors.LOG_RULES_DEFAULT: tuple[str, ...]
+tors.LOG_RULES_ALL: tuple[str, ...]
 ```
 
-Six published module data constants: the five pinned alphabets the
-batch validators consume and the canonical key-family tuple the
-credential scrubber consumes. They are data, not functions, on purpose
+Ten published module data constants: the five pinned alphabets the
+batch validators consume, the canonical key-family tuple the credential
+scrubber consumes, and the four rule presets documented under
+`scrub_secrets` (`SECRET_RULES_*`) and `scrub_log_text`
+(`LOG_RULES_*`). They are data, not functions, on purpose
 (the [Common alphabets](#common-alphabets) subsection under
 `first_invalid_charset` records the scope decision): named per-alphabet
 validator wrappers would each delegate to the same core for zero
@@ -7820,7 +8902,7 @@ transcription risk of re-spelling a 62-character alphabet (a wrong
 closed family set by hand, at every call site. Being data, they carry
 no argument contract, no GIL story (nothing runs), and no `tors.aio`
 twin (`aio` wraps functions; a constant read is not a call to hide).
-All six sit in `tors.__all__`, and the stub is held to it by the same
+All ten sit in `tors.__all__`, and the stub is held to it by the same
 drift guard as every function (`tests/test_pyi_drift.py`).
 
 The five alphabets are plain `str` literals defined in the package's
@@ -7873,14 +8955,16 @@ Rust core, built from the same single source (`pii_impl`'s
 `KEY_FAMILY_NAMES`) the `api_keys` scanner's grammar table and the
 `families=` unknown-name error are spelled from, so the tuple, the
 accepted names, and the error message cannot drift apart. It is the
-fourteen key-family names in the `KeyFamily` discriminant order:
+key-family names in the `KeyFamily` discriminant order:
 
 ```python
 import tors
 
 tors.KEY_FAMILIES
 # ('openai', 'anthropic', 'google', 'fireworks', 'modal', 'github',
-#  'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab')
+#  'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab',
+#  'airtable', 'sendgrid', 'webhook_secret', 'huggingface', 'groq',
+#  'npm', 'pypi', 'slack', 'stripe')
 tuple(f for f in tors.KEY_FAMILIES if f != "jwt")[:3]
 # ('openai', 'anthropic', 'google')
 ```
@@ -7896,7 +8980,7 @@ set, which is the tuple itself:
 import tors
 
 tors.scrub_pii("ssn 123-45-6789", families=["ssn"])
-# ValueError: families must be one of ('openai', 'anthropic', 'google', 'fireworks', 'modal', 'github', 'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab'), not "ssn"
+# ValueError: families must be one of ('openai', 'anthropic', 'google', 'fireworks', 'modal', 'github', 'minted', 'jwt', 'aws', 'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab', 'airtable', 'sendgrid', 'webhook_secret', 'huggingface', 'groq', 'npm', 'pypi', 'slack', 'stripe'), not "ssn"
 ```
 
 ## `tors.__version__`

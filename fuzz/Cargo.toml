@@ -52,16 +52,20 @@ package = "tors-core"
 path = ".."
 # The library target only: pulling in `extension-module` would try to link
 # libpython, which a bare fuzz binary neither has nor needs (the same reason
-# `cargo test`/`cargo build` on this crate run --no-default-features).
+# the root `cargo test` lanes run --no-default-features with the pure Rust
+# surface named explicitly).
 default-features = false
-# The documents engines ON: without the feature the whole document-parsing
+# `full` + `documents`: every target drives a pure-Rust core (`normalize_impl`,
+# `scrub_impl`, `pii_impl`, `documents_impl`, ...), and tors-core gates each
+# module on the feature that owns its dependencies, so the whole surface the
+# targets reach has to be named here. Without `documents` the document-parsing
 # surface (documents_impl/pdf_impl/gfm_strip_impl) is cfg-gated out of every
 # fuzz binary, unreachable from any target — the red-team finding behind the
 # documents_markdown/gfm_strip targets. The engines compile into every
 # target's binary (cargo features are crate-wide, not per-target), the same
 # lean-base trade the tors-documents payload wheel makes in the opposite
 # direction.
-features = ["documents"]
+features = ["full", "documents"]
 
 [[bin]]
 name = "decode_utf8"
@@ -374,6 +378,20 @@ bench = false
 [[bin]]
 name = "weighted_minhash"
 path = "fuzz_targets/weighted_minhash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fold"
+path = "fuzz_targets/fold.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redactor"
+path = "fuzz_targets/redactor.rs"
 test = false
 doc = false
 bench = false

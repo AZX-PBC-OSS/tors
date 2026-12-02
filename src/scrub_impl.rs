@@ -1,15 +1,18 @@
 //! Named-rule log and exception-text scrubbing, the pure-Rust core of
 //! `tors.scrub_log_text`: a hand-rolled scanner over a documented
-//! five-rule grammar, for scrubbing `str(exc)`/`repr(exc)`/rendered
+//! named-rule grammar, for scrubbing `str(exc)`/`repr(exc)`/rendered
 //! tracebacks before any of it reaches a log line, a span, or an
 //! exported attribute.
 //!
-//! Six rules, one name each, five pinned to the documented grammar (the
-//! five compiled regexes this module implements are quoted in
+//! Eleven rules, one name each. Ten are pinned to the documented grammar
+//! (the compiled regexes this module implements are quoted in
 //! `tests/reference.py` and differentially enforced by
-//! `tests/test_scrub_log_text_parity.py`; the sixth, `secret_tokens`,
-//! delegates to `secret_impl`'s cited vendor grammars and splices each
-//! span to `***`):
+//! `tests/test_scrub_log_text_parity.py`); the eleventh, `pem_key_truncated`,
+//! is the opt-in lane of the unified secret pass, which delegates to
+//! `secret_impl`'s cited vendor grammars and splices each span to `***`.
+//! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
+//! the ten high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
+//! truncated-PEM lane:
 //!
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
@@ -54,6 +57,31 @@
 //!   ending at the first `@`, and the `\b` word boundary before the scheme
 //!   honored exactly (see `WORD_DEMOTE_RANGES` for the Unicode seam that
 //!   makes a naive `is_alphanumeric` check under-redact).
+//! * `auth_headers`: `Authorization` credentials — raw
+//!   (`Authorization: Bearer x`), JSON/repr quoted, or escaped — with the
+//!   schemes `Bearer`/`Token`/`Basic`, plus a standalone `Bearer <token>`.
+//!   Header name and scheme are preserved and only the value becomes `***`;
+//!   the scheme-to-value separator is horizontal whitespace only, so a mask
+//!   never crosses a line. `Basic`/`Token` mask only behind the header name
+//!   (standalone they would fire on ordinary prose). Runs BEFORE
+//!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
+//! * `oauth_tokens`: the RFC 6749 parameters (`access_token`,
+//!   `refresh_token`, `id_token`, and the camelCase spellings),
+//!   case-insensitively, behind a `=` (query or bare) or a `:` (bare, JSON,
+//!   repr, escaped) — key and delimiter preserved, value `***`.
+//! * `jwt_tokens`: a bare JWS compact token (two `eyJ`-led base64url
+//!   segments plus a signature segment, at word boundaries) becomes `***`; the strict segment grammar
+//!   keeps a three-label hostname from matching.
+//! * `presigned_url_sigs`: `X-Amz-Signature`, `X-Amz-Security-Token`,
+//!   `X-Goog-Signature`, `signature` and `sig` values behind a `=` at an
+//!   anchor — name and `=` preserved, value `***`.
+//! * `secret_tokens`: the high-precision `secret_impl` grammars (every
+//!   prefixed/marker vendor rule plus complete PEM blocks; NO bare 40-hex
+//!   git SHAs), each span spliced to `***`. It runs LAST, after the conninfo
+//!   pass, and the opt-in `pem_key_truncated` lane joins it in the SAME
+//!   unified scan: a PEM BEGIN whose matching END never arrives redacts
+//!   through end of text (fail-closed — a cut-off log line cannot leave key
+//!   bytes behind).
 //! * `uri_query_creds`: the URI-query anchor of the conninfo credential
 //!   pass — `[?&]name=value` → `[?&]name=***` over the five shared
 //!   credential names, the grammar documented under
@@ -123,25 +151,34 @@
 //!   written; the one classification seam: CPython `re.IGNORECASE` also
 //!   folds exotic Unicode variants of ASCII letters — `ſ` U+017F folds to
 //!   `s`, `K` U+212A to `k` — where the scanner folds ASCII only; the
-//!   same accepted-seam class as `WORD_DEMOTE_RANGES`, hyp-lane policed),
-//!   and the value is either a libpq single-quoted string — which may
-//!   carry spaces and honors the `\'` and `\\` escapes, so the quote run
+//!   same accepted-seam class as `WORD_DEMOTE_RANGES`, hyp-lane policed).
+//!   `[ \t]*` may surround the `=` (PostgreSQL's conninfo grammar tolerates
+//!   `password = 'x'`; horizontal whitespace only, never a newline), and
+//!   the value is a libpq single-quoted string — which may
+//!   carry spaces, honors the `\'` and `\\` escapes and SQL's `''`
+//!   doubling, so the quote run
 //!   must be consumed whole or the tail of the secret rides along after
-//!   the `***` — or an unquoted token running to whitespace or `&`. The
+//!   the `***` — a double-quoted string (the same with `\"` and `\"\"`), or
+//!   an unquoted token running to whitespace or `&`. The
 //!   token deliberately does NOT stop at `@` (issue #107's tail-leak row:
 //!   a password may legally contain an unencoded `@`, and the 0.7.0
 //!   class stopped there, leaving the tail riding after the `***`).
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): `pg_detail_lines` (real pass, then escaped pass), then
-//! `uri_userinfo`, then the conninfo credential pass (its anchor
-//! grammars and key sets under their three names), then `secret_tokens`
-//! last (its
+//! `uri_userinfo`, then the protocol rules — `auth_headers`,
+//! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
+//! credential pass (its anchor
+//! grammars and key sets under their three names), then the unified secret
+//! pass (`secret_tokens` plus the opt-in `pem_key_truncated` lane) last
+//! (its
 //! spans ride no other rule's anchors and no established rule sees its
 //! masks), each rule a whole pass over the
 //! current text before the next begins. The order is a contract because
 //! the rules interact: a DETAIL deletion can eat the `@` a userinfo mask
-//! anchors on, and the userinfo password class claims text a param value
+//! anchors on, `auth_headers` must run before `jwt_tokens` so
+//! `Authorization: Bearer <jwt>` keeps its frame, and the userinfo password
+//! class claims text a param value
 //! would otherwise mask separately — rule interaction is why order is
 //! pinned, the same discipline `replace_many`'s order-freedom argument
 //! inverts.
@@ -196,7 +233,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use memchr::{memchr, memchr_iter, memmem, memrchr};
+use memchr::{memchr, memchr_iter, memchr2_iter, memmem, memrchr};
+
+use crate::pii_impl::{ends_with_re_ci, starts_with_re_ci};
 
 /// Chars Rust's std classifies as alphanumeric but CPython's `re` `\w`
 /// (`L* ∪ N* ∪ _`) does not: the Other_Alphabetic codepoints that are
@@ -535,7 +574,7 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
 /// (name parsing and validation happen under the GIL); the core only
 /// consults membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuleSet(u8);
+pub struct RuleSet(u16);
 
 impl RuleSet {
     /// The empty selection: `rules=[]`, the identity.
@@ -547,23 +586,50 @@ impl RuleSet {
     /// Mask password-family query parameters (`[?&]`-anchored, the five
     /// shared credential names).
     pub const URI_QUERY_CREDS: Self = Self(4);
+    /// Mask password-family conninfo keywords (libpq lookbehind-anchored;
+    /// see the module docs — the two conninfo names select the two anchor
+    /// grammars of ONE pass).
+    pub const LIBPQ_CONNINFO_CREDS: Self = Self(8);
+    /// Mask secret-token material (the `secret_impl` high-precision
+    /// grammars: AWS access keys, Slack tokens, Stripe keys, prefixed
+    /// GitHub tokens and PATs, PEM private-key blocks and the
+    /// major-service vendor grammars), each span spliced to `***`.
+    pub const SECRET_TOKENS: Self = Self(16);
     /// Mask the EXTENDED credential-key set under the same `[?&]` anchor
     /// (the shared five plus the ops-standard query-parameter names; see
     /// the module docs for the set's sources and the new-name-not-
     /// parameter decision).
     pub const URI_QUERY_CREDS_EXTENDED: Self = Self(32);
-    /// Mask password-family conninfo keywords (libpq lookbehind-anchored;
-    /// see the module docs — the two conninfo names select the two anchor
-    /// grammars of ONE pass).
-    pub const LIBPQ_CONNINFO_CREDS: Self = Self(8);
-    /// Mask secret-token material (the `secret_impl` grammars: AWS
-    /// access keys, Slack tokens, Stripe keys, GitHub tokens, PEM
-    /// private-key blocks), each span spliced to `***`.
-    pub const SECRET_TOKENS: Self = Self(16);
-    /// `rules=None`: the full chain, in canonical order (the extended
-    /// query rule included: its anchor grammar is a strict widening of
-    /// `uri_query_creds`, so the full chain masks the union).
-    pub const ALL: Self = Self(63);
+    /// Mask `Authorization:` credentials (raw, JSON/repr quoted, or
+    /// escaped) and standalone `Bearer` credentials.
+    pub const AUTH_HEADERS: Self = Self(64);
+    /// Mask RFC 6749 OAuth token parameters (`access_token`,
+    /// `refresh_token`, `id_token` and their camelCase spellings).
+    pub const OAUTH_TOKENS: Self = Self(128);
+    /// Mask bare JWS compact tokens (two `eyJ`-led base64url segments
+    /// plus a signature segment, dot-separated).
+    pub const JWT_TOKENS: Self = Self(256);
+    /// Mask presigned-URL signature parameters (`X-Amz-Signature`,
+    /// `X-Amz-Security-Token`, `X-Goog-Signature`, `signature`, `sig`).
+    pub const PRESIGNED_URL_SIGS: Self = Self(512);
+    /// Mask a PEM BEGIN header whose matching END never arrives (opt-in:
+    /// through end of text, the fail-closed direction).
+    pub const PEM_KEY_TRUNCATED: Self = Self(1024);
+    /// `rules=None` / `LOG_RULES_DEFAULT`: the ten high-precision rules.
+    pub const DEFAULT: Self = Self(
+        Self::PG_DETAIL_LINES.0
+            | Self::URI_USERINFO.0
+            | Self::URI_QUERY_CREDS.0
+            | Self::LIBPQ_CONNINFO_CREDS.0
+            | Self::SECRET_TOKENS.0
+            | Self::URI_QUERY_CREDS_EXTENDED.0
+            | Self::AUTH_HEADERS.0
+            | Self::OAUTH_TOKENS.0
+            | Self::JWT_TOKENS.0
+            | Self::PRESIGNED_URL_SIGS.0,
+    );
+    /// `LOG_RULES_ALL`: the default plus the opt-in truncated-PEM lane.
+    pub const ALL: Self = Self(Self::DEFAULT.0 | Self::PEM_KEY_TRUNCATED.0);
 
     fn pg_detail_lines(self) -> bool {
         self.0 & Self::PG_DETAIL_LINES.0 != 0
@@ -588,7 +654,61 @@ impl RuleSet {
     fn secret_tokens(self) -> bool {
         self.0 & Self::SECRET_TOKENS.0 != 0
     }
+
+    fn auth_headers(self) -> bool {
+        self.0 & Self::AUTH_HEADERS.0 != 0
+    }
+
+    fn oauth_tokens(self) -> bool {
+        self.0 & Self::OAUTH_TOKENS.0 != 0
+    }
+
+    fn jwt_tokens(self) -> bool {
+        self.0 & Self::JWT_TOKENS.0 != 0
+    }
+
+    fn presigned_url_sigs(self) -> bool {
+        self.0 & Self::PRESIGNED_URL_SIGS.0 != 0
+    }
+
+    fn pem_key_truncated(self) -> bool {
+        self.0 & Self::PEM_KEY_TRUNCATED.0 != 0
+    }
 }
+
+/// The `LOG_RULES_DEFAULT` tuple: the ten high-precision rules, in
+/// canonical pass order (the extended query key set rides in the single
+/// conninfo pass after the protocol rules). The `rules=` error message
+/// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
+/// lane, so the accepted set a caller sees is the same order the docs use.
+pub const LOG_RULES_DEFAULT_NAMES: [&str; 10] = [
+    "pg_detail_lines",
+    "uri_userinfo",
+    "auth_headers",
+    "oauth_tokens",
+    "jwt_tokens",
+    "presigned_url_sigs",
+    "uri_query_creds",
+    "uri_query_creds_extended",
+    "libpq_conninfo_creds",
+    "secret_tokens",
+];
+
+/// The `LOG_RULES_ALL` tuple: the default plus the opt-in truncated-PEM
+/// lane.
+pub const LOG_RULES_ALL_NAMES: [&str; 11] = [
+    "pg_detail_lines",
+    "uri_userinfo",
+    "auth_headers",
+    "oauth_tokens",
+    "jwt_tokens",
+    "presigned_url_sigs",
+    "uri_query_creds",
+    "uri_query_creds_extended",
+    "libpq_conninfo_creds",
+    "secret_tokens",
+    "pem_key_truncated",
+];
 
 impl std::ops::BitOrAssign for RuleSet {
     fn bitor_assign(&mut self, rhs: Self) {
@@ -628,7 +748,7 @@ fn word_demoted(cp: u32) -> bool {
 /// Rust's `is_whitespace` implements, plus the four file-separator
 /// controls `U+001C..U+001F` that CPython accepts and the property does
 /// not (the empirically-verified whole of the disagreement).
-fn is_python_space(c: char) -> bool {
+pub(crate) fn is_python_space(c: char) -> bool {
     matches!(c, '\u{1c}'..='\u{1f}') || c.is_whitespace()
 }
 
@@ -659,12 +779,9 @@ fn is_scheme_byte(b: u8) -> bool {
 /// prefix is consumed only when the walk lands on `DETAIL:` — a header
 /// line such as `  | ExceptionGroup: ...` does not start with `DETAIL:`
 /// and is not touched.
-fn drop_detail_lines(text: &str) -> Cow<'_, str> {
+fn drop_detail_lines_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
-    // End of the last emitted region: deletions are the line contents, so
-    // a deletion advances the cursor to the line's newline, which stays.
-    let mut cursor = 0usize;
+    let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut line_start = 0usize;
     loop {
         let line_end = memchr(b'\n', &bytes[line_start..]).map_or(bytes.len(), |i| line_start + i);
@@ -683,22 +800,18 @@ fn drop_detail_lines(text: &str) -> Cow<'_, str> {
             prefix += 1;
         }
         if text[prefix..line_end].starts_with("DETAIL:") {
-            out.get_or_insert_with(|| String::with_capacity(text.len()))
-                .push_str(&text[cursor..line_start]);
-            cursor = line_end;
+            edits.push((line_start, line_end));
         }
         if line_end == bytes.len() {
             break;
         }
         line_start = line_end + 1;
     }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[cursor..]);
-            Cow::Owned(o)
-        }
-        None => Cow::Borrowed(text),
-    }
+    edits
+}
+
+fn drop_detail_lines(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &drop_detail_lines_edits(text), "")
 }
 
 /// The first index of `[line_start, line_end]`'s trailing Python-whitespace
@@ -719,8 +832,9 @@ fn trailing_ws_start(text: &str, line_start: usize, line_end: usize) -> usize {
 }
 
 /// Drop the `repr()`-flattened DETAIL runs: from a literal `\n` (or
-/// `\r\n`) separator, through optional spaces/tabs and the literal
-/// `DETAIL:`, up to — not including — the first position where the chain's
+/// `\r\n`) separator, through the ExceptionGroup gutter run and the
+/// literal `DETAIL:`, up to — not including — the first position where the
+/// chain's
 /// lookahead succeeds: another escaped separator, or the repr tail (a
 /// quote, then the run of `)`/`]` closers `repr()` ends with — `')` plain,
 /// `')])` inside an ExceptionGroup's list — with only whitespace to the
@@ -730,8 +844,10 @@ fn trailing_ws_start(text: &str, line_start: usize, line_end: usize) -> usize {
 /// does not match one), so a run with no delimiter at all scrubs through
 /// end of line: a delimiter miss must delete more text, never less of the
 /// secret (the consumer chain's own stated policy). Byte-identical to
-/// `re.compile(r"(?:\\r)?\\n[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
-/// re.MULTILINE).sub("", text)`.
+/// `re.compile(r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
+/// re.MULTILINE).sub("", text)` — the gutter run is `drop_detail_lines`'s
+/// own prefix, so one grouped-exception rendering scrubs identically in
+/// both spellings.
 ///
 /// The lazy run stops at the FIRST lookahead hit; it cannot cross the
 /// line's real newline. `$` in MULTILINE matches before a real newline
@@ -771,9 +887,9 @@ fn trailing_ws_start(text: &str, line_start: usize, line_end: usize) -> usize {
 /// the end — tile the text disjointly, so every byte of line state is
 /// scanned O(1) times total: the chain's own linearity class, pinned by
 /// the parity suite's needle-chain lane and its timing cell.
-fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
+fn drop_detail_escaped_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
+    let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     // The line state every needle's terminator scan consults, carried
     // across the needle run instead of recomputed per needle: the
@@ -797,7 +913,15 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
             continue;
         }
         let mut i = nl + 2;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        // The ExceptionGroup gutter run between the escaped separator and
+        // the literal `DETAIL:`, the escaped twin of `drop_detail_lines`'s
+        // `(?:[ \t]*[|+][ \t]*)*[ \t]*` prefix: `traceback`'s grouped
+        // exceptions indent every sub-exception line with repeated `| `
+        // markers (and `+` on the group's own header/separator lines), so
+        // a repr-flattened DETAIL run inside an `ExceptionGroup` reads
+        // `...\\n    +   | DETAIL: row-848` and a plain `[ \t]*` skip never
+        // reached the literal.
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'|' | b'+') {
             i += 1;
         }
         if !text[i..].starts_with("DETAIL:") {
@@ -870,17 +994,14 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
         // the walk above cannot fall out empty (q advances by whole chars
         // and lands exactly on line_end); the `else` is kept loud anyway.
         let Some(q) = terminator else { continue };
-        out.get_or_insert_with(|| String::with_capacity(text.len()))
-            .push_str(&text[cursor..start]);
+        edits.push((start, q));
         cursor = q;
     }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[cursor..]);
-            Cow::Owned(o)
-        }
-        None => Cow::Borrowed(text),
-    }
+    edits
+}
+
+fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &drop_detail_escaped_edits(text), "")
 }
 
 /// Mask the password of `scheme://user:password@host` shapes: the scheme
@@ -908,9 +1029,9 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
 /// while matches still advance `cursor` past the `@`. Skips are exact, not
 /// approximate: a skipped anchor's `@`-before-terminator set is a subset
 /// of the already-proven empty set, so parity with the chain is untouched.
-fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
+fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
+    let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     let mut fail_end = 0usize;
     for anchor in memmem::find_iter(text.as_bytes(), b"://") {
@@ -948,7 +1069,9 @@ fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
                 break;
             }
         }
-        let Some(p) = p else { continue };
+        if p.is_none() {
+            continue;
+        }
         // Username: up to the first `:` (the separator the mask needs),
         // `/`, `@`, or whitespace; empty is a real shape. `username_end`
         // is the failure position the skip-ahead charges when no colon is
@@ -996,21 +1119,396 @@ fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
             fail_end = fail_end.max(end);
             continue;
         }
-        let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        out.push_str(&text[cursor..p]);
-        // Group 1 (scheme://user) verbatim, then the `:` the chain's
-        // template re-emits, the mask, and the `@`.
-        out.push_str(&text[p..colon]);
-        out.push_str(":***@");
+        // The password only: the `:` and `@` framing stay, the chain's
+        // template re-emitting them around the mask.
+        edits.push((colon + 1, end));
         cursor = end + 1;
     }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[cursor..]);
-            Cow::Owned(o)
-        }
-        None => Cow::Borrowed(text),
+    edits
+}
+
+fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_uri_userinfo_edits(text), "***")
+}
+
+// --- the protocol rules ---------------------------------------------------
+//
+// Four grammars cover the credential shapes that ride structured protocol
+// text rather than a `name=value` pair: HTTP `Authorization` headers, OAuth
+// token parameters, bare JWS tokens, and presigned-URL signatures. Each is
+// one left-to-right scan, and each preserves the non-secret frame (header
+// name, scheme, key, delimiter) verbatim while replacing only the value with
+// `***`, so a masked log line still says which credential to rotate.
+
+/// The `[A-Za-z0-9_]` left-anchor class the protocol rules spell: a
+/// candidate may not start in the middle of an identifier.
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `[ \t]*` forward: the horizontal whitespace these grammars allow
+/// (never a newline, so no arm crosses a line).
+fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
     }
+    i
+}
+
+/// An optional quote frame `(?:\\?["'])?` after a key or separator: the
+/// index past it. The JSON/repr spellings put the key or value in quotes,
+/// and an escaped repr puts a literal backslash in front of them.
+fn skip_quote_frame(bytes: &[u8], i: usize) -> usize {
+    match bytes.get(i) {
+        Some(b'"' | b'\'') => i + 1,
+        Some(b'\\') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')) => i + 2,
+        _ => i,
+    }
+}
+
+/// The quote frame backwards, bounded by `floor` (the scan cursor): the
+/// index of the key's last byte.
+fn skip_quote_frame_back(bytes: &[u8], at: usize, floor: usize) -> usize {
+    let mut i = at;
+    if i > floor && matches!(bytes[i - 1], b'"' | b'\'') {
+        i -= 1;
+        if i > floor && bytes[i - 1] == b'\\' {
+            i -= 1;
+        }
+    }
+    i
+}
+
+/// The `Authorization` value class: everything up to whitespace or the
+/// structural punctuation that ends a header value.
+fn is_auth_value_byte(c: char) -> bool {
+    !(is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\'))
+}
+
+/// The OAuth token value class: as [`is_auth_value_byte`], plus `&` (the
+/// query-string separator that would otherwise be swallowed as token
+/// material).
+fn is_oauth_value_byte(c: char) -> bool {
+    is_auth_value_byte(c) && c != '&'
+}
+
+/// The span of a non-empty value run at `i`, or `None` when the class does
+/// not accept the first char (an empty value is not a mask).
+fn value_end(text: &str, i: usize, accepts: fn(char) -> bool) -> Option<(usize, usize)> {
+    let start = i;
+    let mut end = i;
+    while let Some(c) = text[end..].chars().next() {
+        if !accepts(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    (end > start).then_some((start, end))
+}
+
+/// The three schemes an `Authorization` header may carry. `Basic`/`Token`
+/// mask ONLY behind the header name: standalone, either would fire on
+/// ordinary prose ("token revocation"); standalone `Bearer` is the shape
+/// callers actually emit.
+const AUTH_SCHEMES: [&[u8]; 3] = [b"Bearer", b"Token", b"Basic"];
+
+/// The header's value span at `pos`, or `None`. The frame is
+/// `Authorization` (case-insensitive) + optional quote + `[ \t]*` + `:` +
+/// `[ \t]*` + optional quote + scheme + `[ \t]+` + value, so the raw,
+/// JSON (`"Authorization": "Bearer x"`), repr
+/// (`'Authorization': 'Bearer x'`) and escaped (`\"Authorization\": \"…\"`)
+/// spellings all mask to the same preserved frame.
+fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+    const HEAD: &[u8] = b"Authorization";
+    let bytes = text.as_bytes();
+    let head_end = starts_with_re_ci(text, pos, HEAD)?;
+    if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let mut i = skip_quote_frame(bytes, head_end);
+    i = skip_hspace(bytes, i);
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_quote_frame(bytes, skip_hspace(bytes, i + 1));
+    let i = AUTH_SCHEMES
+        .iter()
+        .find_map(|scheme| starts_with_re_ci(text, i, scheme))?;
+    if !matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        return None;
+    }
+    value_end(text, skip_hspace(bytes, i), is_auth_value_byte)
+}
+
+/// A standalone `Bearer <value>` credential's value span at `pos`.
+fn bearer_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+    const HEAD: &[u8] = b"Bearer";
+    let bytes = text.as_bytes();
+    let i = starts_with_re_ci(text, pos, HEAD)?;
+    if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
+        return None;
+    }
+    if !matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        return None;
+    }
+    value_end(text, skip_hspace(bytes, i), is_auth_value_byte)
+}
+
+/// Mask `Authorization` header credentials and standalone `Bearer`
+/// credentials. One pass; only the value is replaced, so
+/// `Authorization: Bearer <jwt>` becomes `Authorization: Bearer ***`
+/// (which is also why this rule must run BEFORE `jwt_tokens`).
+fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some((start, end)) = auth_header_value(text, pos).or_else(|| bearer_value(text, pos))
+        else {
+            pos += 1;
+            continue;
+        };
+        edits.push((start, end));
+        pos = end;
+    }
+    edits
+}
+
+fn mask_auth_headers(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_auth_headers_edits(text), "***")
+}
+
+/// The RFC 6749 token parameter names, longest first: the spec's
+/// `access_token`/`refresh_token`/`id_token` plus the camelCase spellings
+/// that JSON APIs (and JSON-shaped log lines) use.
+const OAUTH_KEY_NAMES: [&str; 6] = [
+    "refresh_token",
+    "refreshToken",
+    "access_token",
+    "accessToken",
+    "id_token",
+    "idToken",
+];
+
+/// Mask RFC 6749 token parameters: the six documented key spellings,
+/// case-insensitively, behind a `=` (query or bare) or `:` (bare, JSON,
+/// repr, or escaped) delimiter. The key and delimiter are preserved; the
+/// value becomes `***`.
+fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for delim in memchr2_iter(b'=', b':', bytes) {
+        if delim < cursor {
+            continue;
+        }
+        let mut name_end = skip_hspace_back(bytes, delim, cursor);
+        name_end = skip_quote_frame_back(bytes, name_end, cursor);
+        name_end = skip_hspace_back(bytes, name_end, cursor);
+        let Some(name_start) = OAUTH_KEY_NAMES.iter().find_map(|name| {
+            let start = ends_with_re_ci(text, name_end, name.as_bytes())?;
+            (start >= cursor).then_some(start)
+        }) else {
+            continue;
+        };
+        if name_start > 0 && is_ascii_word_byte(bytes[name_start - 1]) {
+            continue;
+        }
+        let i = skip_quote_frame(bytes, skip_hspace(bytes, delim + 1));
+        let Some((value_start, end)) = value_end(text, i, is_oauth_value_byte) else {
+            continue;
+        };
+        edits.push((value_start, end));
+        cursor = end;
+    }
+    edits
+}
+
+fn mask_oauth_tokens(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_oauth_tokens_edits(text), "***")
+}
+
+/// `[ \t]*` backwards: the index of the last non-horizontal-whitespace
+/// byte at or before `at`, bounded by `floor`.
+fn skip_hspace_back(bytes: &[u8], at: usize, floor: usize) -> usize {
+    let mut i = at;
+    while i > floor && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
+/// The base64url alphabet a JWS segment is spelled in.
+fn is_jwt_seg_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Wordness of a JWS segment byte (`[A-Za-z0-9_]`; the only non-word class
+/// byte is `-`, which is what the trailing-boundary rule turns on).
+fn is_jwt_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Whether `\b` holds at `end` inside the third JWS segment.
+fn jwt_end_boundary(text: &str, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let prev = is_jwt_word(bytes[end - 1]);
+    if end == bytes.len() {
+        return prev;
+    }
+    prev != text[end..].chars().next().is_some_and(is_python_word)
+}
+
+/// The JWS match at `start` (which is known to hold `eyJ`): `Ok(end)` on a
+/// match, `Err(resume)` with the first position a later candidate can
+/// still start at. A failed candidate's run walk is charged once because
+/// `resume` is its end, which keeps a `eyJ`-flood linear.
+fn jwt_match_at(text: &str, start: usize) -> Result<usize, usize> {
+    let bytes = text.as_bytes();
+    let mut i = start + 3;
+    let seg1 = i;
+    while i < bytes.len() && is_jwt_seg_byte(bytes[i]) {
+        i += 1;
+    }
+    if i - seg1 < 10 || bytes.get(i) != Some(&b'.') {
+        return Err(i);
+    }
+    let dot1 = i;
+    let seg2 = dot1 + 1;
+    if !bytes[seg2..].starts_with(b"eyJ") {
+        return Err(dot1);
+    }
+    let mut j = seg2 + 3;
+    let seg2_start = j;
+    while j < bytes.len() && is_jwt_seg_byte(bytes[j]) {
+        j += 1;
+    }
+    if j - seg2_start < 10 || bytes.get(j) != Some(&b'.') {
+        return Err(j);
+    }
+    let seg3 = j + 1;
+    let mut k = seg3;
+    while k < bytes.len() && is_jwt_seg_byte(bytes[k]) {
+        k += 1;
+    }
+    if k - seg3 < 10 {
+        return Err(k);
+    }
+    // The third segment is greedy, then the trailing `\b` backtracks: the
+    // longest end that holds is the run end (when the following char is a
+    // non-word), else the last word-class flip inside the run (a `-`
+    // boundary). Both are O(1) after the one forward walk.
+    if jwt_end_boundary(text, k) {
+        return Ok(k);
+    }
+    let mut flip = None;
+    for e in seg3 + 1..k {
+        if is_jwt_word(bytes[e - 1]) != is_jwt_word(bytes[e]) {
+            flip = Some(e);
+        }
+    }
+    match flip {
+        Some(e) if e >= seg3 + 10 => Ok(e),
+        _ => Err(k),
+    }
+}
+
+/// Mask bare JWS compact tokens (`\beyJ…\.eyJ…\.…\b`). The strict segment
+/// grammar is what keeps three-label hostnames (`a.eyJb.c.example`) from
+/// matching: the first two segments start with the base64url spelling of
+/// `{"`; the signature segment uses the same alphabet without that head.
+fn mask_jwt_tokens_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut skip_until = 0usize;
+    for start in memmem::find_iter(bytes, b"eyJ") {
+        if start < cursor || start < skip_until {
+            continue;
+        }
+        if start > 0
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_python_word)
+        {
+            continue;
+        }
+        match jwt_match_at(text, start) {
+            Ok(end) => {
+                edits.push((start, end));
+                cursor = end;
+            }
+            Err(resume) => skip_until = skip_until.max(resume),
+        }
+    }
+    edits
+}
+
+fn mask_jwt_tokens(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_jwt_tokens_edits(text), "***")
+}
+
+/// The presigned-URL signature parameter names, longest first (the shared
+/// `signature`/`sig` spelling is a suffix of the vendor-prefixed ones).
+/// Selection takes the longest name whose own left anchor holds: a glued
+/// vendor prefix can still carry a valid signature suffix after its `-`.
+const PRESIGNED_SIG_NAMES: [&str; 5] = [
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-amz-signature",
+    "signature",
+    "sig",
+];
+
+/// The presigned-signature value class: base64/base62 plus the `%` a
+/// percent-encoded signature carries and the `-`/`_` URL-safe alphabet.
+/// Standard base64's `+`, `/` and `=` are deliberately outside it: a
+/// query-string signature is percent-encoded (`%2B`, `%2F`, `%3D`), and a
+/// raw `=` would swallow a following parameter. An unencoded `+`/`/` tail
+/// therefore survives this rule alone (the `sig` parameter of the default
+/// chain is re-masked whole by the extended conninfo pass); the cited
+/// vendor formats (AWS SigV4, Google) are lowercase hex and have no such
+/// tail.
+fn is_signature_value_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'-')
+}
+
+/// Mask presigned-URL signature parameters (`X-Amz-Signature`,
+/// `X-Amz-Security-Token`, `X-Goog-Signature`, `signature`, `sig`),
+/// case-insensitively, behind a `=` at an anchor (`?`, `&`, `;`, start of
+/// text, or any non-identifier char).
+fn mask_presigned_url_sigs_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for eq in memchr_iter(b'=', bytes) {
+        if eq < cursor {
+            continue;
+        }
+        let Some(_) = PRESIGNED_SIG_NAMES.iter().find_map(|name| {
+            let start = ends_with_re_ci(text, eq, name.as_bytes())?;
+            (start >= cursor && (start == 0 || !is_ascii_word_byte(bytes[start - 1])))
+                .then_some(start)
+        }) else {
+            continue;
+        };
+        let start = eq + 1;
+        let mut end = start;
+        while end < bytes.len() && is_signature_value_byte(bytes[end]) {
+            end += 1;
+        }
+        if end == start {
+            continue;
+        }
+        edits.push((start, end));
+        cursor = end;
+    }
+    edits
+}
+
+fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_presigned_url_sigs_edits(text), "***")
 }
 
 /// The password-family parameter names, lowercased. Matching is
@@ -1089,15 +1587,15 @@ enum QueryNames {
     Extended,
 }
 
-/// The longest name in `names` that ends exactly at the `=` at `eq`
+/// The longest name in `names` that ends exactly at `name_end`
 /// (case-insensitively, the IGNORECASE grammar) and starts at or after
 /// `cursor` (a name may not reach back into a consumed value). `names`
 /// is longest-first, so the first hit IS the longest match.
-fn match_name(names: &[&str], bytes: &[u8], eq: usize, cursor: usize) -> Option<usize> {
+fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> Option<usize> {
     for name in names {
-        if eq >= name.len() {
-            let start = eq - name.len();
-            if start >= cursor && bytes[start..eq].eq_ignore_ascii_case(name.as_bytes()) {
+        if name_end >= name.len() {
+            let start = name_end - name.len();
+            if start >= cursor && bytes[start..name_end].eq_ignore_ascii_case(name.as_bytes()) {
                 return Some(start);
             }
         }
@@ -1107,9 +1605,8 @@ fn match_name(names: &[&str], bytes: &[u8], eq: usize, cursor: usize) -> Option<
 
 /// Mask the values of the password-family connection parameters, the
 /// `#107` re-sync of the 0.7.0 `uri_query_creds` rule: one pass over the
-/// anchor grammars the live chain's single combined regex
-/// (`((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)=)('(?:[^'\\]|\\.)*'|[^\s&]+)`,
-/// IGNORECASE) scans with — `query` selects the URI query `[?&]` anchor
+/// live chain's combined, case-insensitive anchor grammar — `query` selects
+/// the URI query `[?&]` anchor
 /// (the `uri_query_creds` rule, the SHARED five names; the
 /// `uri_query_creds_extended` rule, the EXTENDED key set), `lookbehind`
 /// the libpq keyword anchor (the `libpq_conninfo_creds` rule); the
@@ -1119,22 +1616,25 @@ fn match_name(names: &[&str], bytes: &[u8], eq: usize, cursor: usize) -> Option<
 ///
 /// Name and delimiter are kept verbatim — the masked form still names
 /// which setting carried the credential — and the value is replaced with
-/// `***`. The value is either a libpq single-quoted string, which may
-/// carry spaces and honors the `\'` and `\\` escapes (so the quote run
-/// must be consumed whole or the tail of the secret rides along after
-/// the `***`), or an unquoted token running to whitespace or `&` —
+/// `***`. `[ \t]*` may surround the `=` (PostgreSQL's own conninfo
+/// grammar tolerates `password = 'x'`; horizontal whitespace only, so an
+/// arm never crosses a line). The value is a libpq single-quoted string
+/// (`\'`/`\\` escapes and SQL's `''` doubling), a double-quoted string
+/// (same escapes with `"`/`""`), or an unquoted token running to
+/// whitespace or `&` —
 /// deliberately NOT stopping at `@` (`#107`'s tail-leak fix: a password
 /// may legally contain an unencoded `@`, and the 0.7.0 class stopped
 /// there, leaving the tail riding after the `***`). An empty value is
-/// not a mask (`+`/the quoted alternatives all need at least one char).
+/// not a mask (the unquoted alternative needs at least one char; quoted
+/// values may be empty).
 ///
-/// The quoted walk is greedy without backtracking, which is exact for
-/// this grammar: inside the quotes every `\` pairs with the following
-/// char (`\'`, `\\`; a `\` whose follower is a real newline cannot pair —
-/// `.` in the chain's `\\.` does not match a newline — and the
-/// alternative fails, falling back to the unquoted token, which stops at
-/// that same newline), a `'` closes, and no decomposition other than the
-/// greedy one exists (a `\` can never start a shorter unit).
+/// The quoted walk mirrors the grammar's `'(?:[^'\\]|\\.|'')*'` parse
+/// exactly, including its backtracking: the grammar's ONLY choice point is
+/// the doubled quote (take it as an escape, or stop and close), so a run of
+/// quotes is consumed pairwise and, when the text then ends with no closing
+/// quote, the last pair taken is revoked — its first quote closes the value.
+/// Greedy-with-backtracking is therefore a single forward walk with one
+/// saved position, never a rescan.
 ///
 /// Anchoring is `=`-driven, not delimiter-driven: every match contains
 /// exactly one `name=`, so the scan iterates `=` positions (memchr) and
@@ -1160,21 +1660,27 @@ fn match_name(names: &[&str], bytes: &[u8], eq: usize, cursor: usize) -> Option<
 /// non-word anchor position for a FOLLOWING name, never a straddling
 /// one). Linear in the input, the contract every pass here owes the
 /// scrub API: each `=` costs O(longest name) plus its own value walk.
-fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'_, str> {
+fn mask_conninfo_creds_edits(
+    text: &str,
+    query: QueryNames,
+    lookbehind: bool,
+) -> Vec<(usize, usize)> {
     debug_assert!(query != QueryNames::None || lookbehind);
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
+    let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     for eq in memchr_iter(b'=', bytes) {
         if eq < cursor {
             continue; // inside a previous value (values may hold =)
         }
-        // (a) The parameter name ending at the `=`, longest first (the
+        // (a) The parameter name ending before the `=`, longest first (the
         // `eq >= name.len()` guard: the text can open with `pwd=` before
         // any longer name could fit), per anchor: the query anchor's
         // list (the extended set when the extended rule selected it, a
         // superset of the shared five), then the lookbehind's (always
-        // the shared five — libpq has no ops-param extension).
+        // the shared five — libpq has no ops-param extension). `[ \t]*`
+        // before the `=` is skipped first (libpq's `password = 'x'`).
+        let name_end = skip_hspace_back(bytes, eq, cursor);
         let mut name_start = None;
         if query != QueryNames::None {
             let names: &[&str] = if query == QueryNames::Extended {
@@ -1182,7 +1688,7 @@ fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'
             } else {
                 &PARAM_NAMES
             };
-            name_start = match_name(names, bytes, eq, cursor);
+            name_start = match_name(names, bytes, name_end, cursor);
             if let Some(start) = name_start {
                 let anchored = start > 0 && matches!(&bytes[start - 1], b'?' | b'&');
                 if !anchored {
@@ -1191,7 +1697,7 @@ fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'
             }
         }
         if name_start.is_none() && lookbehind {
-            name_start = match_name(&PARAM_NAMES, bytes, eq, cursor);
+            name_start = match_name(&PARAM_NAMES, bytes, name_end, cursor);
             if let Some(start) = name_start {
                 let anchored = if start == 0 {
                     true // no preceding char: the lookbehind succeeds
@@ -1210,88 +1716,142 @@ fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'
                 }
             }
         }
-        let Some(name_start) = name_start else {
+        let Some(_) = name_start else {
             continue;
         };
-        // (c) The value: a libpq single-quoted run (escapes honored) or
-        // an unquoted token to whitespace/`&`.
-        let mut end = eq + 1;
-        let quoted_end = if bytes.get(end) == Some(&b'\'') {
-            let mut i = end + 1;
-            loop {
-                match bytes.get(i) {
-                    Some(b'\'') => break Some(i + 1),
-                    Some(b'\\') if i + 1 < bytes.len() && bytes[i + 1] != b'\n' => i += 2,
-                    // Unpairable escape (`\` at end or before a real
-                    // newline, the chain's `\\.` needing a non-newline
-                    // follower) or the closing quote never comes (end of
-                    // text): the quoted leg fails and the unquoted-token
-                    // leg takes the same start.
-                    Some(b'\\') | None => break None,
-                    Some(_) => i += 1,
-                }
-            }
-        } else {
-            None
+        // (c) The value, after the `[ \t]*` that may follow the `=`:
+        // a single- or double-quoted run (escapes honored), or an
+        // unquoted token to whitespace/`&`.
+        let value_start = skip_hspace(bytes, eq + 1);
+        let mut end = value_start;
+        let quoted_end = match bytes.get(value_start) {
+            Some(b'\'' | b'"') => quoted_value_end(bytes, value_start),
+            _ => None,
         };
         match quoted_end {
             Some(vend) => end = vend,
             None => {
                 // Unquoted token (also the quoted leg's fallback): one or
                 // more chars that are neither Python-whitespace nor `&`.
-                end = eq + 1;
                 while let Some(c) = text[end..].chars().next() {
                     if is_python_space(c) || c == '&' {
                         break;
                     }
                     end += c.len_utf8();
                 }
-                if end == eq + 1 {
+                if end == value_start {
                     continue; // empty value: not a mask
                 }
             }
         }
-        let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        out.push_str(&text[cursor..name_start]);
-        out.push_str(&text[name_start..=eq]);
-        out.push_str("***");
+        edits.push((value_start, end));
         cursor = end;
     }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[cursor..]);
-            Cow::Owned(o)
+    edits
+}
+
+fn mask_conninfo_creds(text: &str, query: QueryNames, lookbehind: bool) -> Cow<'_, str> {
+    splice_edits(
+        text,
+        &mask_conninfo_creds_edits(text, query, lookbehind),
+        "***",
+    )
+}
+
+/// The end of a quoted value opening at `open` (the quote byte), or
+/// `None` when no closing quote can be parsed. Mirrors the grammar's
+/// `'(?:[^'\\]|\\.|'')*'` parse (and its `"` twin) exactly: the doubled
+/// quote is the grammar's only choice point, so quotes are consumed in
+/// pairs and, when the value runs out without a closing quote, the last
+/// pair taken is revoked and its first quote closes the value.
+fn quoted_value_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let quote = bytes[open];
+    let mut i = open + 1;
+    let mut last_pair = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            // An unpairable escape (`\` before a real newline, `\.`'s own
+            // refusal) ends the alternative; fall through to the revoke.
+            if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                i += 2;
+                continue;
+            }
+            break;
         }
-        None => Cow::Borrowed(text),
+        if bytes[i] == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                last_pair = Some(i);
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    last_pair.map(|pair| pair + 1)
+}
+
+/// Splice one pass's sorted, non-overlapping byte spans, replacing each
+/// with `replacement`: the single splice every rule pass performs, so each
+/// pass's scanner only has to report the spans it redacts.
+fn splice_edits<'a>(text: &'a str, edits: &[(usize, usize)], replacement: &str) -> Cow<'a, str> {
+    if edits.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for &(start, end) in edits {
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Cow::Owned(out)
+}
+
+/// Run one pass over the chain's current text, keeping the owned result.
+fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, str>) {
+    let src: &str = owned.as_deref().unwrap_or(text);
+    if let Cow::Owned(out) = pass(src) {
+        *owned = Some(out);
     }
 }
 
-/// The full chain, in canonical order: the DETAIL rule's two passes, then
-/// the userinfo mask, then the conninfo credential pass (both anchor
-/// grammars under their two names — one pass, the combined leftmost-first
-/// scan the live chain's single regex performs), then the secret-token
-/// mask (the `secret_impl` grammars, spans spliced to `***`, LAST so the
-/// established chain's contract is untouched), each pass over the
-/// current text, no pass rescanning another's output. A pass that fires
+/// The full chain, in canonical order (caller selection order is
+/// irrelevant): the DETAIL rule's two passes, the userinfo mask, then the
+/// protocol rules (`auth_headers` before `jwt_tokens`, so an
+/// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
+/// whole; `oauth_tokens` before the conninfo/signature passes, whose
+/// anchors it would otherwise compete with), the signature rule, the
+/// combined conninfo pass, and LAST the unified secret-token pass (the
+/// `secret_impl` high-precision grammars plus, when selected, the fused
+/// truncated-PEM lane — one scan over the union). Each pass runs over the
+/// current text and no pass rescans another's output. A pass that fires
 /// moves the chain onto its owned output; a pass that does not fire
 /// returns the borrow, and the chain stays where it was. The result is
 /// borrowed — the identity lane — exactly when no rule fired.
 pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    type Pass = fn(&str) -> Cow<'_, str>;
-    let passes: [Option<Pass>; 3] = [
-        rules.pg_detail_lines().then_some(drop_detail_lines as Pass),
-        rules.pg_detail_lines().then_some(drop_detail_escaped),
-        rules.uri_userinfo().then_some(mask_uri_userinfo),
-    ];
     let mut owned: Option<String> = None;
-    for pass in passes.into_iter().flatten() {
-        let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = pass(src) {
-            owned = Some(out);
-        }
+    if rules.pg_detail_lines() {
+        run_pass(&mut owned, text, drop_detail_lines);
+        run_pass(&mut owned, text, drop_detail_escaped);
+    }
+    if rules.uri_userinfo() {
+        run_pass(&mut owned, text, mask_uri_userinfo);
+    }
+    if rules.auth_headers() {
+        run_pass(&mut owned, text, mask_auth_headers);
+    }
+    if rules.oauth_tokens() {
+        run_pass(&mut owned, text, mask_oauth_tokens);
+    }
+    if rules.jwt_tokens() {
+        run_pass(&mut owned, text, mask_jwt_tokens);
+    }
+    if rules.presigned_url_sigs() {
+        run_pass(&mut owned, text, mask_presigned_url_sigs);
     }
     if rules.uri_query_creds() || rules.uri_query_creds_extended() || rules.libpq_conninfo_creds() {
-        let src: &str = owned.as_deref().unwrap_or(text);
         let query = if rules.uri_query_creds_extended() {
             QueryNames::Extended
         } else if rules.uri_query_creds() {
@@ -1299,18 +1859,129 @@ pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
         } else {
             QueryNames::None
         };
-        let out = mask_conninfo_creds(src, query, rules.libpq_conninfo_creds());
-        if let Cow::Owned(out) = out {
+        let src: &str = owned.as_deref().unwrap_or(text);
+        if let Cow::Owned(out) = mask_conninfo_creds(src, query, rules.libpq_conninfo_creds()) {
             owned = Some(out);
         }
     }
-    if rules.secret_tokens() {
+    if rules.secret_tokens() || rules.pem_key_truncated() {
+        // ONE scan over the union, so a `secret_tokens` + `pem_key_truncated`
+        // selection cannot re-walk the text twice.
+        let mut secret_rules = crate::secret_impl::SecretRules::EMPTY;
+        if rules.secret_tokens() {
+            secret_rules |= crate::secret_impl::SECRET_RULES_DEFAULT;
+        }
+        if rules.pem_key_truncated() {
+            secret_rules |= crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED;
+        }
         let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = crate::secret_impl::mask_secret_tokens(src) {
+        if let Cow::Owned(out) = crate::secret_impl::mask_secret_tokens(src, secret_rules) {
             owned = Some(out);
         }
     }
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// One log rule by identity: the per-rule view of [`RuleSet`]. The chain
+/// folds a selection of these into one ordered pass sequence, and a
+/// `CompiledRedactor` `builtin` rule names one of them to get the byte
+/// spans it would redact. [`ALL`](Self::ALL) is index-aligned with
+/// [`LOG_RULES_ALL_NAMES`], so a name parse and the error message's
+/// accepted set cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogRule {
+    PgDetailLines,
+    UriUserinfo,
+    AuthHeaders,
+    OauthTokens,
+    JwtTokens,
+    PresignedUrlSigs,
+    UriQueryCreds,
+    UriQueryCredsExtended,
+    LibpqConninfoCreds,
+    SecretTokens,
+    PemKeyTruncated,
+}
+
+impl LogRule {
+    /// Every rule, in canonical pass order: the index-aligned twin of
+    /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
+    /// published tuple.
+    pub const ALL: [LogRule; 11] = [
+        LogRule::PgDetailLines,
+        LogRule::UriUserinfo,
+        LogRule::AuthHeaders,
+        LogRule::OauthTokens,
+        LogRule::JwtTokens,
+        LogRule::PresignedUrlSigs,
+        LogRule::UriQueryCreds,
+        LogRule::UriQueryCredsExtended,
+        LogRule::LibpqConninfoCreds,
+        LogRule::SecretTokens,
+        LogRule::PemKeyTruncated,
+    ];
+
+    /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        LOG_RULES_ALL_NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map(|index| Self::ALL[index])
+    }
+
+    /// The input byte spans this rule alone redacts, ordered by start.
+    /// `pg_detail_lines` reports both of its segmenters' deletions against
+    /// the input (the chain applies them sequentially, so the second
+    /// round's report can name bytes the first round already deleted; a
+    /// caller resolving overlaps unions them). Every other rule reports
+    /// the one pass's replacements.
+    pub fn spans(self, text: &str) -> Vec<(usize, usize)> {
+        match self {
+            Self::PgDetailLines => {
+                let plain = drop_detail_lines_edits(text);
+                let escaped = drop_detail_escaped_edits(text);
+                // Both scanners emit start-ordered spans. Merge those
+                // streams directly instead of comparison-sorting their
+                // concatenation on dense detail-line input.
+                let mut spans = Vec::with_capacity(plain.len() + escaped.len());
+                let (mut left, mut right) = (0usize, 0usize);
+                while left < plain.len() && right < escaped.len() {
+                    if plain[left] <= escaped[right] {
+                        spans.push(plain[left]);
+                        left += 1;
+                    } else {
+                        spans.push(escaped[right]);
+                        right += 1;
+                    }
+                }
+                spans.extend_from_slice(&plain[left..]);
+                spans.extend_from_slice(&escaped[right..]);
+                spans
+            }
+            Self::UriUserinfo => mask_uri_userinfo_edits(text),
+            Self::AuthHeaders => mask_auth_headers_edits(text),
+            Self::OauthTokens => mask_oauth_tokens_edits(text),
+            Self::JwtTokens => mask_jwt_tokens_edits(text),
+            Self::PresignedUrlSigs => mask_presigned_url_sigs_edits(text),
+            Self::UriQueryCreds => mask_conninfo_creds_edits(text, QueryNames::Shared, false),
+            Self::UriQueryCredsExtended => {
+                mask_conninfo_creds_edits(text, QueryNames::Extended, false)
+            }
+            Self::LibpqConninfoCreds => mask_conninfo_creds_edits(text, QueryNames::None, true),
+            Self::SecretTokens => secret_spans(text, crate::secret_impl::SECRET_RULES_DEFAULT),
+            Self::PemKeyTruncated => {
+                secret_spans(text, crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED)
+            }
+        }
+    }
+}
+
+/// [`crate::secret_impl::scan_secrets`]'s spans as plain byte ranges.
+fn secret_spans(text: &str, rules: crate::secret_impl::SecretRules) -> Vec<(usize, usize)> {
+    crate::secret_impl::scan_secrets(text, rules)
+        .into_iter()
+        .map(|span| (span.start, span.end))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1344,6 +2015,53 @@ mod tests {
             scrub("https://x/?auth_token=at55", RuleSet::ALL),
             "https://x/?auth_token=at55"
         );
+    }
+
+    #[test]
+    fn every_log_rule_reports_the_spans_the_chain_splices() {
+        assert_eq!(LogRule::ALL.len(), LOG_RULES_ALL_NAMES.len());
+        for (index, name) in LOG_RULES_ALL_NAMES.iter().enumerate() {
+            assert_eq!(
+                LogRule::from_name(name),
+                Some(LogRule::ALL[index]),
+                "{name}"
+            );
+        }
+        assert_eq!(LogRule::from_name("not_a_rule"), None);
+        // One text every rule fires somewhere in.
+        let text = "postgres://u:pw@h/db\nDETAIL: row\n\
+                    Authorization: Bearer abcdef123456 access_token=abc\n\
+                    eyJabcdefghij.eyJabcdefghij.abcdefghij\n\
+                    ?X-Amz-Signature=abcdef&password=p1\n\
+                    host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
+                    -----BEGIN PRIVATE KEY-----\nabc";
+        let singles = [
+            RuleSet::PG_DETAIL_LINES,
+            RuleSet::URI_USERINFO,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::OAUTH_TOKENS,
+            RuleSet::JWT_TOKENS,
+            RuleSet::PRESIGNED_URL_SIGS,
+            RuleSet::URI_QUERY_CREDS,
+            RuleSet::URI_QUERY_CREDS_EXTENDED,
+            RuleSet::LIBPQ_CONNINFO_CREDS,
+            RuleSet::SECRET_TOKENS,
+            RuleSet::PEM_KEY_TRUNCATED,
+        ];
+        assert_eq!(singles.len(), LogRule::ALL.len());
+        for (index, rule) in singles.iter().enumerate() {
+            let fired = scrub_log_text(text, *rule) != text;
+            let spans = LogRule::ALL[index].spans(text);
+            assert!(fired, "{rule:?} should fire on the fixture");
+            assert!(
+                fired == !spans.is_empty(),
+                "{rule:?}: spans disagree with the chain"
+            );
+            assert!(
+                spans.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+                "{rule:?}: ordered"
+            );
+        }
     }
 
     #[test]
@@ -1518,6 +2236,34 @@ mod tests {
     }
 
     #[test]
+    fn the_escaped_pass_absorbs_the_exception_group_gutters() {
+        // The repr()-flattened twin of the gutter rule: a grouped
+        // exception's DETAIL run sits behind the same `| `/`+ ` layers,
+        // so the escaped pass must skip them too or the whole run (and
+        // the secret it quotes) survives.
+        assert_eq!(
+            scrub("E('a\\n| | DETAIL: row-848')", RuleSet::ALL),
+            "E('a')"
+        );
+        assert_eq!(scrub("E('a\\n+ DETAIL: v')", RuleSet::ALL), "E('a')");
+        assert_eq!(
+            scrub(
+                "E('a\\n    +   | DETAIL: Key (k)=(v) exists.')",
+                RuleSet::ALL
+            ),
+            "E('a')"
+        );
+        // The CRLF spelling consumes the `\r` with the separator, the
+        // gutter run after it.
+        assert_eq!(scrub("E('a\\r\\n  | DETAIL: v')", RuleSet::ALL), "E('a')");
+        // A gutter run with no `DETAIL:` behind it is prose, untouched.
+        assert_eq!(
+            scrub("E('a\\n  | not-a-detail')", RuleSet::ALL),
+            "E('a\\n  | not-a-detail')"
+        );
+    }
+
+    #[test]
     fn userinfo_pinned_edges() {
         assert_eq!(
             scrub("postgresql://worker:hunter2@db/prod", RuleSet::ALL),
@@ -1602,7 +2348,7 @@ mod tests {
             scrub("?password=a\x1cb", RuleSet::ALL),
             "?password=***\x1cb"
         );
-        // The libpq conninfo keyword anchor (the fourth named rule's
+        // The libpq conninfo keyword anchor (the named rule's
         // grammar): no `?`/`&` needed, a non-`[A-Za-z0-9_]` char (or text
         // start) before the name, single-quoted values carrying spaces,
         // `cpwd=` not mistaken for `pwd=` (a longer-word tail is not an
@@ -1944,7 +2690,7 @@ mod tests {
 
     #[test]
     fn a_param_mask_can_unblock_a_userinfo_match_on_pass_two() {
-        // The one non-idempotence class, cross-rule (CI fuzz-found,
+        // A cross-rule non-idempotence class (CI fuzz-found,
         // crash-a2d92f3d): pass 1's param value eats the `/` capping the
         // userinfo user run, so pass 2's user class spans the `***` and
         // the `&` and the userinfo rule fires; pass 3 re-matches the
@@ -1960,5 +2706,203 @@ mod tests {
     #[test]
     fn empty_input_is_identity() {
         assert!(matches!(scrub_log_text("", RuleSet::ALL), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_rule_presets_select_the_documented_sets() {
+        // The default is exactly the ten high-precision bits; ALL adds the
+        // opt-in truncated-PEM lane and nothing else.
+        let default_bits = RuleSet::PG_DETAIL_LINES.0
+            | RuleSet::URI_USERINFO.0
+            | RuleSet::AUTH_HEADERS.0
+            | RuleSet::OAUTH_TOKENS.0
+            | RuleSet::JWT_TOKENS.0
+            | RuleSet::PRESIGNED_URL_SIGS.0
+            | RuleSet::URI_QUERY_CREDS.0
+            | RuleSet::URI_QUERY_CREDS_EXTENDED.0
+            | RuleSet::LIBPQ_CONNINFO_CREDS.0
+            | RuleSet::SECRET_TOKENS.0;
+        assert_eq!(RuleSet::DEFAULT.0, default_bits);
+        assert_eq!(RuleSet::ALL.0, default_bits | RuleSet::PEM_KEY_TRUNCATED.0);
+        assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 10);
+        assert_eq!(LOG_RULES_ALL_NAMES.len(), 11);
+        assert_eq!(LOG_RULES_ALL_NAMES[..10], LOG_RULES_DEFAULT_NAMES);
+        assert_eq!(
+            LOG_RULES_ALL_NAMES[10], "pem_key_truncated",
+            "the opt-in lane is appended last"
+        );
+    }
+
+    #[test]
+    fn auth_headers_preserve_the_frame_and_mask_the_value() {
+        for (text, want) in [
+            ("Authorization: Bearer abc.def", "Authorization: Bearer ***"),
+            ("Authorization: Token abc", "Authorization: Token ***"),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: Basic ***",
+            ),
+            ("aUTHORIZATION: bEaReR abc", "aUTHORIZATION: bEaReR ***"),
+            ("sent bearer abc ok", "sent bearer *** ok"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
+        }
+        // The quoted and escaped frames keep their own punctuation.
+        for (text, want) in [
+            (
+                "\"Authorization\": \"Bearer abc\"",
+                "\"Authorization\": \"Bearer ***\"",
+            ),
+            (
+                "'Authorization': 'Bearer abc'",
+                "'Authorization': 'Bearer ***'",
+            ),
+            (
+                "\\\"Authorization\\\": \\\"Bearer abc\\\"",
+                "\\\"Authorization\\\": \\\"Bearer ***\\\"",
+            ),
+        ] {
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
+        }
+        // Standalone `Basic`/`Token` are prose, not credentials, and the
+        // separator may not cross a newline.
+        for text in [
+            "Basic information follows",
+            "Token rotation is due",
+            "Authorization: Bearer\nabc",
+            "Bearer",
+        ] {
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn oauth_token_parameters_mask_under_every_key_and_delimiter() {
+        for key in [
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "accessToken",
+            "refreshToken",
+            "idToken",
+        ] {
+            for (text, want) in [
+                (format!("?{key}=tok1&x=1"), format!("?{key}=***&x=1")),
+                (format!("&{key}=tok1"), format!("&{key}=***")),
+                (format!("{key}=tok1"), format!("{key}=***")),
+                (format!("{key}: tok1"), format!("{key}: ***")),
+                (
+                    format!("\"{key}\": \"tok1\""),
+                    format!("\"{key}\": \"***\""),
+                ),
+            ] {
+                assert_eq!(scrub(&text, RuleSet::OAUTH_TOKENS), want, "{text:?}");
+            }
+        }
+        // Case-insensitive keys, a mid-word prefix is not an anchor, and
+        // an empty value is not a mask.
+        assert_eq!(
+            scrub("?ACCESS_TOKEN=t1", RuleSet::OAUTH_TOKENS),
+            "?ACCESS_TOKEN=***"
+        );
+        for text in ["?xaccess_token=v", "?access_token=", "access_token"] {
+            assert_eq!(scrub(text, RuleSet::OAUTH_TOKENS), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn jwt_tokens_mask_the_compact_shape_only() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+        assert_eq!(
+            scrub(&format!("token {jwt} end"), RuleSet::JWT_TOKENS),
+            "token *** end"
+        );
+        // Three-label hostnames and short/two-segment shapes never match.
+        for text in [
+            "a.eyJhbGciOiJIUzI1NiJ9.c.example",
+            "eyJa.b.c",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        ] {
+            assert_eq!(scrub(text, RuleSet::JWT_TOKENS), text, "{text:?}");
+        }
+        // A word char glued to the head kills the leading `\b`.
+        assert_eq!(
+            scrub(&format!("x{jwt}"), RuleSet::JWT_TOKENS),
+            format!("x{jwt}")
+        );
+        // A dash-led tail ends the match before the dash's boundary, and a
+        // long near-miss flood terminates (no rescan of the walked run).
+        let flood = format!("eyJ{}", "a".repeat(50_000));
+        assert_eq!(scrub(&flood, RuleSet::JWT_TOKENS), flood);
+    }
+
+    #[test]
+    fn presigned_signature_parameters_mask_their_values() {
+        for name in [
+            "X-Amz-Signature",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "signature",
+            "sig",
+        ] {
+            for (text, want) in [
+                (format!("?{name}=abc123&x=1"), format!("?{name}=***&x=1")),
+                (format!("&{name}=abc123"), format!("&{name}=***")),
+                (format!("{name}=abc123"), format!("{name}=***")),
+            ] {
+                assert_eq!(scrub(&text, RuleSet::PRESIGNED_URL_SIGS), want, "{text:?}");
+            }
+        }
+        assert_eq!(
+            scrub("?sig=a%2Bb_c-d", RuleSet::PRESIGNED_URL_SIGS),
+            "?sig=***"
+        );
+        // A suffix name is not an anchor target and a plain key/value is
+        // not a signature.
+        for text in ["?signaturex=abc", "?xsig=abc", "ok=1&user=abc"] {
+            assert_eq!(scrub(text, RuleSet::PRESIGNED_URL_SIGS), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_conninfo_pass_accepts_spaces_and_every_quote_leg() {
+        // `[ \t]*` around the `=`, and the libpq quoted, SQL-doubled,
+        // double-quoted and unquoted value legs.
+        for (text, want) in [
+            ("host=db pwd = 'my''pass'", "host=db pwd = ***"),
+            ("password = \"secret\"", "password = ***"),
+            ("password = spaced", "password = ***"),
+            ("host=db pwd='a\\'b'", "host=db pwd=***"),
+            ("password =  'a b'", "password =  ***"),
+            ("host=db pwd = ''", "host=db pwd = ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::LIBPQ_CONNINFO_CREDS), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_log_secret_pass_uses_the_high_precision_set_and_the_opt_in_lane() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let ghp = concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij");
+        // The default secret lane masks the prefixed token and leaves the
+        // bare-40-hex SHA alone.
+        assert_eq!(
+            scrub(&format!("{sha} {ghp}"), RuleSet::SECRET_TOKENS),
+            format!("{sha} ***")
+        );
+        // The truncated-PEM lane redacts an unterminated block through EOF,
+        // and joins the secret lane in one scan.
+        let open = "key -----BEGIN RSA PRIVATE KEY-----\nMIIB";
+        assert_eq!(
+            scrub(open, RuleSet::SECRET_TOKENS),
+            open,
+            "the lane is opt-in"
+        );
+        assert_eq!(
+            scrub(open, RuleSet::PEM_KEY_TRUNCATED | RuleSet::SECRET_TOKENS),
+            "key ***"
+        );
+        // The opt-in bare-hex lane is not part of the log chain's set.
+        assert_eq!(scrub(sha, RuleSet::ALL), sha);
     }
 }

@@ -12,9 +12,9 @@
 //! measurement (correctness across real encodings is `tests/test_encoding.py`'s
 //! job, not this bench's).
 //!
-//! Run locally with `cargo bench --no-default-features --bench encoding`.
+//! Run locally with `cargo bench --no-default-features --features full --bench encoding`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no encoding-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

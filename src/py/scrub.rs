@@ -11,13 +11,12 @@ use crate::scrub_impl::{self, RuleSet};
 /// closed-set-of-strings convention as `errors=`/`boundary=` (the
 /// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
 /// accepted set; the names dedupe and apply in canonical order
-/// (`pg_detail_lines` → `uri_userinfo` → the conninfo pass, whose
-/// `uri_query_creds`/`libpq_conninfo_creds` names select the two anchor
-/// grammars of one pass — the chain's own order), so caller order is
-/// irrelevant by construction.
+/// (`pg_detail_lines` → `uri_userinfo` → `auth_headers` → `oauth_tokens` →
+/// `jwt_tokens` → `presigned_url_sigs` → the combined conninfo pass → the
+/// unified secret pass), so caller order is irrelevant by construction.
 fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
     let Some(names) = rules else {
-        return Ok(RuleSet::ALL);
+        return Ok(RuleSet::DEFAULT);
     };
     let mut set = RuleSet::EMPTY;
     for name in &names {
@@ -28,11 +27,19 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
             "uri_query_creds_extended" => set |= RuleSet::URI_QUERY_CREDS_EXTENDED,
             "libpq_conninfo_creds" => set |= RuleSet::LIBPQ_CONNINFO_CREDS,
             "secret_tokens" => set |= RuleSet::SECRET_TOKENS,
+            "auth_headers" => set |= RuleSet::AUTH_HEADERS,
+            "oauth_tokens" => set |= RuleSet::OAUTH_TOKENS,
+            "jwt_tokens" => set |= RuleSet::JWT_TOKENS,
+            "presigned_url_sigs" => set |= RuleSet::PRESIGNED_URL_SIGS,
+            "pem_key_truncated" => set |= RuleSet::PEM_KEY_TRUNCATED,
             other => {
+                let accepted = crate::scrub_impl::LOG_RULES_ALL_NAMES
+                    .iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(PyValueError::new_err(format!(
-                    "rules must be one of ('pg_detail_lines', 'uri_userinfo', \
-                     'uri_query_creds', 'uri_query_creds_extended', \
-                     'libpq_conninfo_creds', 'secret_tokens'), not {other:?}"
+                    "rules must be one of ({accepted}), not {other:?}"
                 )));
             }
         }
@@ -44,23 +51,26 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// linear scans + splice under one `py.detach` — drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
-/// userinfo passwords, mask credential parameters in both spellings
-/// (URI query string and libpq keyword/value conninfo,
-/// case-insensitively), and mask secret-token material (the
-/// `secret_impl` grammars) — byte-identical to the consumer's compiled
-/// regexes (pinned by `tests/test_scrub_log_text_parity.py`). The
-/// conninfo pass answers to three names: `uri_query_creds` selects the
-/// `[?&]` anchor over the five shared credential names,
-/// `uri_query_creds_extended` the SAME anchor over the extended
-/// ops-standard key set (`sig`, `api_key`, `sas_token`, ...; the
-/// shared five included — a superset lane), `libpq_conninfo_creds` the
-/// libpq keyword lookbehind over the shared five; any combination runs
-/// the pass ONCE.
+/// userinfo passwords, mask `Authorization`/`Bearer` credentials, OAuth
+/// token parameters, bare JWTs and presigned-URL signatures, mask
+/// credential parameters in both spellings (URI query string and libpq
+/// keyword/value conninfo, case-insensitively, `[ \t]*` allowed around
+/// the `=`, quoted and unquoted values), and mask secret-token material
+/// (the `secret_impl` high-precision grammars) — byte-identical to the
+/// consumer's compiled regexes (pinned by
+/// `tests/test_scrub_log_text_parity.py`). The conninfo pass answers to
+/// three names: `uri_query_creds` selects the `[?&]` anchor over the five
+/// shared credential names, `uri_query_creds_extended` the SAME anchor
+/// over the extended ops-standard key set (`sig`, `api_key`, `sas_token`,
+/// ...; the shared five included — a superset lane),
+/// `libpq_conninfo_creds` the libpq keyword lookbehind over the shared
+/// five; any combination runs the pass ONCE.
 ///
-/// `rules=None` (the default) runs the full chain in canonical order
-/// (the extended rule included); `rules=[]` is the identity; duplicates
-/// dedupe and caller order is irrelevant (rule interaction is why order
-/// is a contract, not a choice).
+/// `rules=None` (the default) runs `LOG_RULES_DEFAULT`, the ten
+/// high-precision rules in canonical order; `LOG_RULES_ALL` adds the
+/// opt-in `pem_key_truncated` lane; `rules=[]` is the identity;
+/// duplicates dedupe and caller order is irrelevant (rule interaction is
+/// why order is a contract, not a choice).
 ///
 /// Identity-return contract: `tors.scrub_log_text(s, rules) is s` exactly
 /// when no rule fires — including the `***` fixed points, where a rule

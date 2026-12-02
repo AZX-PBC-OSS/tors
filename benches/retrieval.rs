@@ -10,9 +10,9 @@
 //! enabled, so the marginal cost of `strip_accents`/`stemmer`/`lemma_dict`
 //! is visible on its own line rather than folded into one number.
 //!
-//! Run locally with `cargo bench --no-default-features --bench retrieval`.
+//! Run locally with `cargo bench --no-default-features --features full --bench retrieval`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no retrieval-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

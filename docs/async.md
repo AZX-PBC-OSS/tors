@@ -42,7 +42,10 @@ fuzzy-matching, near-duplicate, and JSON-repair families
 quadratic and linear native passes whose documented measurements reach
 seconds and minutes on large inputs, exactly the calls that starve a loop
 un-wrapped), both truncate spellings,
-`strip_controls`/`scrub_log_text`/`scrub_pii`/`scrub_pii_report`, and the
+`strip_controls`/`scrub_log_text`/`scrub_pii`/`scrub_pii_report`, the
+evasion-folding pair `strip_invisible`/`fold_with_offsets` (one detached
+pass that can allocate the whole folded output, plus the O(text) offset
+vector beside it), and the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band
 at whole-file sizes is the list shape's own; see performance.md). Thread dispatch costs on the order of
 tens of microseconds: noise next to a millisecond-or-slower native pass over a
@@ -98,3 +101,14 @@ sampling/formatting, microseconds at real token/key sizes — not the
 detached-transform input class this module exists for. A thread hop would
 cost more than the call at every realistic size; call them directly from a
 coroutine.
+
+The fold family's other two members stay sync for the mirror-image reason:
+`has_visible_ink` normally answers on the first visible scalar and allocates
+nothing, and `unfold_spans` is O(spans) index arithmetic over a span list the
+caller already built — neither normally carries a whole-text pass for the hop
+to hide. One GIL caveat for `unfold_spans`: it is the second deliberate
+exception to the API reference's opening contract — no native pass to
+release, so the whole walk plus the per-span output construction runs under
+the GIL. Keep inline span lists modest; hop to a thread
+(`await asyncio.to_thread(...)` or one of the section's twins above) when a
+large span list must not block the loop.

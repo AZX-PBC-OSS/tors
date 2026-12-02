@@ -103,7 +103,7 @@ fn escape_ends_before_at(chars: &[char], i: usize) -> bool {
         return true;
     }
     let mut digits = 0usize;
-    while digits < i && matches!(chars[i - 1 - digits], '0'..='7') {
+    while digits < i && digits <= 3 && matches!(chars[i - 1 - digits], '0'..='7') {
         digits += 1;
     }
     if (1..=3).contains(&digits)
@@ -148,28 +148,141 @@ const FAM_GCP_OAUTH: usize = 10;
 const FAM_PEM: usize = 11;
 const FAM_AZURE: usize = 12;
 const FAM_GITLAB: usize = 13;
+const FAM_AIRTABLE: usize = 14;
+const FAM_SENDGRID: usize = 15;
+const FAM_WEBHOOK_SECRET: usize = 16;
+const FAM_HUGGINGFACE: usize = 17;
+const FAM_GROQ: usize = 18;
+const FAM_NPM: usize = 19;
+const FAM_PYPI: usize = 20;
+const FAM_SLACK: usize = 21;
+const FAM_STRIPE: usize = 22;
 
 #[derive(Clone, Copy)]
 enum TailClass {
     Key,
     Aws,
     Azure,
+    Alnum,
+    Hex,
+    Whsec,
 }
 
 fn tail_run_end(chars: &[char], at: usize, class: TailClass) -> usize {
+    tail_run_until(chars, at, |c| match class {
+        TailClass::Key => is_key_tail_char(c),
+        TailClass::Aws => c.is_ascii_digit() || matches!(c, 'A'..='Z'),
+        TailClass::Azure => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='),
+        TailClass::Whsec => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'),
+        TailClass::Alnum => c.is_ascii_alphanumeric(),
+        TailClass::Hex => c.is_ascii_hexdigit(),
+    })
+}
+
+/// A maximal run of `keep` chars at `at`, cut at a PEM BEGIN head
+/// (`PEM_BEGIN_HEAD`): no non-PEM tail may consume one, or the block's
+/// header never anchors and its body is emitted verbatim.
+fn tail_run_until(chars: &[char], at: usize, keep: impl Fn(char) -> bool) -> usize {
     let mut end = at;
-    while end < chars.len()
-        && match class {
-            TailClass::Key => is_key_tail_char(chars[end]),
-            TailClass::Aws => chars[end].is_ascii_digit() || matches!(chars[end], 'A'..='Z'),
-            TailClass::Azure => {
-                chars[end].is_ascii_alphanumeric() || matches!(chars[end], '+' | '/' | '=')
-            }
+    while end < chars.len() && keep(chars[end]) {
+        if chars[end] == '-' && pem_begin_head_at(chars, end) {
+            break;
         }
-    {
         end += 1;
     }
     end
+}
+
+/// The SEGMENTED rows, checked before the run table: `(head, exact
+/// first-run width, delimiter, minimum second run, first class, second
+/// class, family)`.
+const KEY_SPLITS: &[(&str, usize, char, usize, TailClass, TailClass, usize)] = &[
+    (
+        "cn-",
+        12,
+        '.',
+        43,
+        TailClass::Key,
+        TailClass::Key,
+        FAM_MINTED,
+    ),
+    (
+        "pat",
+        14,
+        '.',
+        64,
+        TailClass::Alnum,
+        TailClass::Hex,
+        FAM_AIRTABLE,
+    ),
+    (
+        "SG.",
+        22,
+        '.',
+        43,
+        TailClass::Key,
+        TailClass::Key,
+        FAM_SENDGRID,
+    ),
+];
+
+fn split_end(
+    chars: &[char],
+    start: usize,
+    row: &(&str, usize, char, usize, TailClass, TailClass, usize),
+) -> Option<usize> {
+    let (head, width, delim, min_second, first_class, second_class, _) = *row;
+    if !starts_with_at(chars, start, head) {
+        return None;
+    }
+    let at = start + head.chars().count();
+    let first_end = tail_run_end(chars, at, first_class);
+    if first_end - at != width || chars.get(first_end) != Some(&delim) {
+        return None;
+    }
+    let second_end = tail_run_end(chars, first_end + 1, second_class);
+    (second_end - (first_end + 1) >= min_second).then_some(second_end)
+}
+
+fn slack_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
+    if start + 5 > chars.len() || chars[start + 4] != '-' {
+        return None;
+    }
+    let head: String = chars[start..start + 4]
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if head.chars().count() != 4
+        || !head.starts_with("xox")
+        || !matches!(&head[3..], "a" | "b" | "p" | "r" | "s" | "o" | "\u{017f}")
+    {
+        return None;
+    }
+    let mut i = start + 5;
+    let mut sections = 0usize;
+    loop {
+        let digit_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start {
+            break;
+        }
+        if i >= chars.len() || chars[i] != '-' {
+            i = digit_start;
+            break;
+        }
+        i += 1;
+        sections += 1;
+    }
+    if sections == 0 {
+        return None;
+    }
+    let final_start = i;
+    while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    (i > final_start).then_some(i)
 }
 
 const KEY_FAMILIES: &[(&str, usize, usize, TailClass)] = &[
@@ -212,12 +325,24 @@ const KEY_FAMILIES: &[(&str, usize, usize, TailClass)] = &[
     ("xai-", 20, FAM_XAI, TailClass::Key),
     ("fw-", 20, FAM_FIREWORKS, TailClass::Key),
     ("fw_", 20, FAM_FIREWORKS, TailClass::Key),
+    ("whsec_", 24, FAM_WEBHOOK_SECRET, TailClass::Whsec),
+    ("whsk_", 24, FAM_WEBHOOK_SECRET, TailClass::Azure),
     ("ak-", 20, FAM_MODAL, TailClass::Key),
     ("wk-", 20, FAM_MODAL, TailClass::Key),
     ("wd-", 43, FAM_MINTED, TailClass::Key),
-    ("cn-", 20, FAM_MINTED, TailClass::Key),
-    ("sk-", 20, FAM_OPENAI, TailClass::Key),
     ("w-", 43, FAM_MINTED, TailClass::Key),
+    ("cn-", 20, FAM_MINTED, TailClass::Key),
+    ("sk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("sk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("sk-", 20, FAM_OPENAI, TailClass::Key),
+    ("pypi-AgE", 50, FAM_PYPI, TailClass::Key),
+    ("pk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("pk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("rk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("rk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("npm_", 36, FAM_NPM, TailClass::Alnum),
+    ("hf_", 20, FAM_HUGGINGFACE, TailClass::Alnum),
+    ("gsk_", 20, FAM_GROQ, TailClass::Alnum),
 ];
 
 fn starts_with_at(chars: &[char], at: usize, prefix: &str) -> bool {
@@ -238,9 +363,7 @@ fn jwt_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start + MARKER.len();
     for seg in 0..3 {
         let run_start = i;
-        while i < chars.len() && is_key_tail_char(chars[i]) {
-            i += 1;
-        }
+        i = tail_run_until(chars, i, is_key_tail_char);
         if i == run_start {
             return None;
         }
@@ -259,6 +382,11 @@ fn jwt_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
 fn pem_label_at(chars: &[char], mut i: usize) -> Option<((usize, usize), usize)> {
     const CLOSE: &str = " PRIVATE KEY-----";
     const BLOCK_CLOSE: &str = " PRIVATE KEY BLOCK-----";
+    // RFC 7468 section 4's PKCS#8 label: zero algorithm words.
+    if starts_with_at(chars, i, "PRIVATE KEY-----") {
+        return Some(((i, i), i + "PRIVATE KEY-----".len()));
+    }
+    // The PGP-shaped `PRIVATE KEY BLOCK` close still needs a word.
     let wstart = i;
     loop {
         let mut j = i;
@@ -309,27 +437,14 @@ struct KeyHit {
     selected: bool,
 }
 
-/// The PEM BEGIN head after a dash run (the carve's twin): a head
-/// opening after a dash of its own, or after a PEM word run (the
-/// shared-close spelling), is a clean boundary.
-fn pem_head_after_dash_run_at(chars: &[char], i: usize) -> bool {
-    if !starts_with_at(chars, i, "-----BEGIN ") {
-        return false;
-    }
-    if chars[i - 1] == '-' {
-        return true;
-    }
-    if !chars[i - 1].is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut w = i - 1;
-    while w > 0 && chars[w - 1].is_ascii_alphanumeric() {
-        w -= 1;
-    }
-    true
+/// The PEM BEGIN head (the carve's twin): any `-----BEGIN ` literal is a
+/// clean boundary past the word-glue rule — a previous block's close
+/// armor, a shared close and a vendor token's tail are one class.
+fn pem_begin_head_at(chars: &[char], i: usize) -> bool {
+    starts_with_at(chars, i, "-----BEGIN ")
 }
 
-fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
+fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
     let chars: Vec<char> = s.chars().collect();
     let mut found = Vec::new();
     let mut i = 0;
@@ -338,22 +453,33 @@ fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
             && is_key_tail_char(chars[i - 1])
             && !escape_ends_before_at(&chars, i)
             && !ansi_csi_ends_before_at(&chars, i)
-            && !pem_head_after_dash_run_at(&chars, i)
+            && !pem_begin_head_at(&chars, i)
         {
             i += 1;
             continue;
         }
         let mut hit = None;
-        for &(prefix, min_tail, fam, class) in KEY_FAMILIES {
-            if !starts_with_at(&chars, i, prefix) {
-                continue;
-            }
-            let tail_start = i + prefix.chars().count();
-            let tail_end = tail_run_end(&chars, tail_start, class);
-            if tail_end - tail_start >= min_tail {
-                hit = Some((tail_end, prefix.chars().count(), fam));
+        for row in KEY_SPLITS {
+            if let Some(end) = split_end(&chars, i, row) {
+                hit = Some((end, row.0.chars().count(), row.6));
                 break;
             }
+        }
+        if hit.is_none() {
+            for &(prefix, min_tail, fam, class) in KEY_FAMILIES {
+                if !starts_with_at(&chars, i, prefix) {
+                    continue;
+                }
+                let tail_start = i + prefix.chars().count();
+                let tail_end = tail_run_end(&chars, tail_start, class);
+                if tail_end - tail_start >= min_tail {
+                    hit = Some((tail_end, prefix.chars().count(), fam));
+                    break;
+                }
+            }
+        }
+        if hit.is_none() {
+            hit = slack_match_at_chars(&chars, i).map(|end| (end, "xoxb".len(), FAM_SLACK));
         }
         if hit.is_none() {
             hit = pem_match_at_chars(&chars, i).map(|end| (end, "PEM".len(), FAM_PEM));
@@ -368,7 +494,7 @@ fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
                     end,
                     plen,
                     fam,
-                    selected: mask & (1u16 << fam) != 0,
+                    selected: mask & (1u32 << fam) != 0,
                 });
                 i = end;
             }
@@ -429,11 +555,10 @@ enum Piece {
     Pct(bool),
     /// `\uXXXX` with hex digits (recognized), or `\u00zq` (not).
     Uxx(bool),
-    /// `\xHH` — the literal hex-escape spelling the impl does NOT
-    /// recognize (the tracked grammar hole; the twin agrees with the
-    /// impl's leak rather than wishing otherwise).
+    /// `\xHH` — the literal hex-escape spelling, recognized when its
+    /// pinned backslash run is odd.
     Xhh,
-    /// `\NNN` octal — also unrecognized.
+    /// `\NNN` octal — recognized under the same maximal-munch rule.
     Octal,
     /// A backslash run of length 0..=6 (parity is the boundary rule's
     /// whole question: odd = one escape, even = escaped backslashes).
@@ -525,7 +650,7 @@ fuzz_target!(|input: Input| {
     // mask decides redact vs verbatim, never detection, so the single-
     // family lane exercises the selected=false substitute arm).
     let bit = |name: &str| {
-        1u16 << KeyFamily::ALL
+        1u32 << KeyFamily::ALL
             .iter()
             .position(|f| f.name() == name)
             .expect("the oracle names families off KeyFamily::ALL")
@@ -536,28 +661,25 @@ fuzz_target!(|input: Input| {
             phone: false,
             keys: true,
             key_families: mask,
+            structured: tors::pii_impl::StructuredRules::NONE,
         };
-        for keys_salt in [
-            "",
-            tors::pii_impl::DEFAULT_SALT,
-            tors::pii_impl::KEYS_DEFAULT_SALT,
-        ] {
-            let out = scrub_pii(&s, rules, "", keys_salt);
+        for salt in ["", tors::pii_impl::DEFAULT_SALT, "site"] {
+            let out = scrub_pii(&s, rules, salt);
             let chars: Vec<char> = s.chars().collect();
-            let expected = substitute_keys(&chars, &key_matches_of(&s, mask), keys_salt);
+            let expected = substitute_keys(&chars, &key_matches_of(&s, mask), salt);
             assert_eq!(
                 out.as_ref(),
                 &expected,
                 "the keys-only pass diverged from the escape-grammar twin at salt \
-                 {keys_salt:?} mask {mask:#06x}"
+                 {salt:?} mask {mask:#06x}"
             );
 
             // The report twin's text is byte-identical to the scrub's.
-            let rep = scrub_pii_report(&s, rules, "", keys_salt);
+            let rep = scrub_pii_report(&s, rules, salt);
             assert_eq!(
                 rep.text,
                 out.as_ref(),
-                "scrub_pii_report text diverged from scrub_pii at salt {keys_salt:?}"
+                "scrub_pii_report text diverged from scrub_pii at salt {salt:?}"
             );
 
             // Keys-only is strictly idempotent: a second pass is a
@@ -565,7 +687,7 @@ fuzz_target!(|input: Input| {
             // tail is digest hex; no family re-matches inside it).
             assert!(
                 matches!(
-                    scrub_pii(out.as_ref(), rules, "", keys_salt),
+                    scrub_pii(out.as_ref(), rules, salt),
                     std::borrow::Cow::Borrowed(_)
                 ),
                 "keys-only is not idempotent on {s:?}"

@@ -1,0 +1,5258 @@
+//! The declarative, zero-regex, strictly linear redaction engine behind
+//! `tors.CompiledRedactor` and `tors.CompiledKeyMatcher`: application-specific
+//! redaction patterns compiled once from a closed rule vocabulary, scanned in
+//! one detached pass per rule, and replayed as fail-closed spans.
+//!
+//! # Why a vocabulary instead of regexes
+//!
+//! The consumers this replaces (TaskQ, Warden, Cennan, WFA) each hand-roll
+//! a chain of Python `re` substitutions. Every one of those chains is a
+//! GIL hold and a backtracking surface, and their overlap/allowlist
+//! handling differs per site — the direction of failure nobody can audit.
+//! A closed vocabulary of five rule kinds (`builtin`, `prefix`, `segment`,
+//! `context`, `kv`), each compiled to an explicit finite-state walker,
+//! makes the scan provably O(n) and makes the pipeline's precedence rules
+//! the engine's, not each caller's.
+//!
+//! - `builtin` invokes one built-in rule atomically (`log:<rule>`,
+//!   `secret:<rule>`, `pii:<rule>`): the same scanner the free function
+//!   runs, asked for the byte spans it would redact rather than for the
+//!   rewritten text.
+//! - `prefix` is one aho-corasick automaton over the rule's prefixes plus
+//!   a charset-bounded tail walk (the `sk-…`, `SG.…`, `pat…` shape).
+//! - `segment` is a bounded sequence of literal/run/delimited/repeat
+//!   segments walked from an explicit start position, with boundaries
+//!   checked at both ends (the `/seg/seg` path and `123 Main Street`
+//!   shapes).
+//! - `context` is one aho-corasick automaton over trigger phrases plus a
+//!   horizontal-only separator budget and a value-segment walk (the
+//!   `mrn 12345678`, `DOB: 02/29/2024` shape).
+//! - `kv` is one `memchr2(b'=', b':')` pass that reads the key backwards
+//!   from each delimiter and the value forwards (the `password=…`
+//!   shape, with `exact`/`segment`/`substring` key matching, four
+//!   anchors, optional spaces around the delimiter and five quote modes).
+//!
+//! Every pass visits each byte a bounded number of times: the
+//! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
+//! delimiters (plus one bounded backward key comparison each), and every
+//! maximal charset run — a prefix tail, a segment run, a delimited part —
+//! goes through one per-scan run memo, so a run is walked forward once for
+//! the whole scan rather than once per candidate start.
+//! A rule scan is therefore O(n) and a stage O(n · rules).
+//!
+//! No host callback, no regex engine, no new dependency: `aho-corasick`
+//! and `memchr` are already direct dependencies of the redaction family,
+//! and the nine validators are closed pure-Rust predicates (`luhn`,
+//! `iban_mod97`, `ipv4`, `us_ssn` reuse `pii_impl`'s, the one place those
+//! checksums live).
+//!
+//! # The pipeline
+//!
+//! Rules carry a `stage` (`0..=3`) and the stages run in order, each one
+//! scanning the previous stage's output. Inside one stage the order is
+//! fixed:
+//!
+//! 1. generate candidates (per rule, ascending rule index);
+//! 2. drop empty spans;
+//! 3. apply `allow_exact` / `allow_prefixes` to the candidate's full text;
+//! 4. apply the rule's validator to the captured sub-span when the rule
+//!    defines one, the full span otherwise;
+//! 5. resolve overlaps;
+//! 6. splice once.
+//!
+//! Steps 3 and 4 are filters BEFORE resolution, which is the security
+//! property this engine exists for: an allowlisted or checksum-invalid
+//! higher-priority candidate can never swallow a valid lower-priority
+//! secret that overlaps it — it is simply not a candidate by the time
+//! overlaps are resolved.
+//!
+//! # Fail-closed overlap resolution
+//!
+//! And overlapping survivors of one stage are grouped into a cluster whose
+//! union `[min(start)..max(end)]` is redacted whole, so no fragment of a
+//! partially-overlapping second secret is left in clear. The cluster's
+//! metadata (rule, label, replacement, and the `counts` entry) comes from
+//! its **winning** candidate, ranked by
+//! `(priority desc, original span length desc, original start asc, rule
+//! index asc)`. A `token` replacement digests the whole union slice, and
+//! a `mask_capture` replacement whose union grew past the winning
+//! candidate's own bounds masks the union whole rather than trusting a
+//! capture frame that no longer describes it.
+//!
+//! `scrub_folded` runs that pipeline per stage: fold the stage input, detect
+//! over the folded text, map candidates back to the stage input's offsets,
+//! and only then filter, resolve and splice — so an evasion fold can reveal a
+//! secret but can never rewrite unrelated output. (A pure-ASCII input folds
+//! to itself, and the plain staged pipeline runs: there is nothing to unfold.)
+//!
+//! # Caps
+//!
+//! Compile time refuses a spec that reaches past the engine's budgets
+//! (256 rules, 64 KiB of total spec bytes, 16 segments per rule, 32
+//! separator bytes, 128 allowlist entries, and every named literal
+//! non-empty); runtime refuses to answer past `max_spans` with an error
+//! instead of silently truncating a report.
+
+use std::borrow::Cow;
+use std::fmt;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use memchr::{memchr2_iter, memmem};
+
+use crate::fold_impl;
+use crate::pii_impl::{self, PiiRules};
+use crate::scrub_impl::{LogRule, is_python_space};
+use crate::secret_impl::SecretRules;
+
+/// The `Replace.token` domain-separation salt `salt=None` resolves to: a
+/// distinct tag from every other tors surface's digest, so a compiled
+/// redactor's tokens can never be cross-referenced against `scrub_pii`'s.
+pub const REDACTOR_DEFAULT_SALT: &str = "tors/compiled_redactor/v1";
+
+/// The most rules one compiled redactor may carry.
+pub const MAX_RULES: usize = 256;
+/// The most literal/spec bytes one compiled redactor may carry (all
+/// prefixes, phrases, keys, separators, allowlist entries, literals, and
+/// replacement text, summed).
+pub const MAX_SPEC_BYTES: usize = 64 * 1024;
+/// The most segments one `segment`/`context` rule may carry.
+pub const MAX_SEGMENTS: usize = 16;
+/// The most separator bytes one `context` rule's `sep_chars` may carry.
+pub const MAX_SEP_BYTES: usize = 32;
+/// The most entries one `allow_prefixes`/`allow_exact` list may carry.
+pub const MAX_ALLOWLIST: usize = 128;
+/// The most items one `Repeat` segment may ask for.
+pub const MAX_REPEAT: usize = 16;
+
+/// A spec or runtime refusal. Both land as `ValueError` on the Python
+/// boundary; the message names the offending rule/field so a caller can
+/// find the config line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactorError(String);
+
+impl RedactorError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// The message the Python boundary raises.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RedactorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RedactorError {}
+
+type Result<T> = std::result::Result<T, RedactorError>;
+
+// --- charsets and boundaries ---------------------------------------------
+
+/// An ASCII byte class a run or part consumes. The named sets are the
+/// documented vocabulary; `Custom` is a caller's explicit char set (ASCII
+/// only, so a multi-byte scalar can never be split by a run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Charset {
+    Alnum,
+    Alpha,
+    Digits,
+    Hex,
+    UpperAlnum,
+    Token,
+    TokenDot,
+    Base64,
+    PathSeg,
+    NonWsDelim,
+    Custom(String),
+}
+
+impl Charset {
+    /// The named sets, in documentation order.
+    pub const NAMES: [&'static str; 10] = [
+        "alnum",
+        "alpha",
+        "digits",
+        "hex",
+        "upper_alnum",
+        "token",
+        "token_dot",
+        "base64",
+        "path_seg",
+        "non_ws_delim",
+    ];
+
+    /// The set one of [`Self::NAMES`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "alnum" => Self::Alnum,
+            "alpha" => Self::Alpha,
+            "digits" => Self::Digits,
+            "hex" => Self::Hex,
+            "upper_alnum" => Self::UpperAlnum,
+            "token" => Self::Token,
+            "token_dot" => Self::TokenDot,
+            "base64" => Self::Base64,
+            "path_seg" => Self::PathSeg,
+            "non_ws_delim" => Self::NonWsDelim,
+            _ => return None,
+        })
+    }
+
+    /// A caller's explicit char set: non-empty, ASCII only (a non-ASCII
+    /// byte class could split a scalar, which no rule may do).
+    pub fn from_chars(chars: &str) -> Option<Self> {
+        if chars.is_empty() || !chars.is_ascii() {
+            return None;
+        }
+        Some(Self::Custom(chars.to_owned()))
+    }
+
+    /// Is `b` in the class's byte-level membership test? `non_ws_delim`
+    /// accepts non-ASCII bytes here; its actual run walker decodes complete
+    /// scalars so Unicode whitespace still terminates the run.
+    pub fn contains(&self, b: u8) -> bool {
+        match self {
+            Self::Alnum => b.is_ascii_alphanumeric(),
+            Self::Alpha => b.is_ascii_alphabetic(),
+            Self::Digits => b.is_ascii_digit(),
+            Self::Hex => b.is_ascii_hexdigit(),
+            Self::UpperAlnum => b.is_ascii_digit() || b.is_ascii_uppercase(),
+            Self::Token => b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'),
+            Self::TokenDot => b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'),
+            Self::Base64 => b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='),
+            Self::PathSeg => b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'),
+            Self::NonWsDelim => {
+                !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                    && !matches!(b, b',' | b';' | b'"' | b'\'' | b'\\')
+            }
+            Self::Custom(chars) => chars.as_bytes().contains(&b),
+        }
+    }
+
+    /// Bytes retained by this charset in the compiled spec.
+    fn spec_bytes(&self) -> usize {
+        match self {
+            Self::Custom(chars) => chars.len(),
+            _ => 0,
+        }
+    }
+
+    /// Is the scalar in the class? A non-ASCII scalar is outside every
+    /// ASCII named set. `non_ws_delim` is the one Unicode-aware class: its
+    /// name means Python `\\s` whitespace, including its four file-separator
+    /// controls beyond Rust's Unicode `White_Space` property.
+    fn contains_char(&self, c: char) -> bool {
+        if matches!(self, Self::NonWsDelim) {
+            return !is_python_space(c) && !matches!(c, ',' | ';' | '"' | '\'' | '\\');
+        }
+        let mut buf = [0u8; 4];
+        c.encode_utf8(&mut buf)
+            .as_bytes()
+            .iter()
+            .all(|&b| self.contains(b))
+    }
+}
+
+/// A rule's left/right anchor. The boundary holds when the adjacent scalar
+/// is NOT in the set (`none` always holds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    None,
+    Word,
+    Token,
+    Exclude(Charset),
+}
+
+impl Boundary {
+    /// The named boundaries, in documentation order.
+    pub const NAMES: [&'static str; 3] = ["none", "word", "token"];
+
+    /// A named boundary, or `None` for anything else.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::None,
+            "word" => Self::Word,
+            "token" => Self::Token,
+            _ => return None,
+        })
+    }
+
+    /// Is `c` a member of the boundary's class?
+    fn excludes(&self, c: char) -> bool {
+        match self {
+            Self::None => false,
+            // `word` and `token` are the ASCII classes the boundaries
+            // spell; a non-ASCII scalar is outside both (Python's `\b`
+            // reads a Unicode letter as a word char, but a redaction
+            // anchor is ASCII by contract and the difference only ever
+            // widens a match, never narrows one).
+            Self::Word => c == '_' || c.is_ascii_alphanumeric(),
+            Self::Token => c == '_' || c == '-' || c.is_ascii_alphanumeric(),
+            Self::Exclude(charset) => charset.contains_char(c),
+        }
+    }
+
+    fn spec_bytes(&self) -> usize {
+        match self {
+            Self::Exclude(charset) => charset.spec_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn holds_before(&self, text: &str, start: usize) -> bool {
+        match self {
+            Self::None => true,
+            _ => start == 0 || !self.excludes(prev_char(text, start)),
+        }
+    }
+
+    fn holds_after(&self, text: &str, end: usize) -> bool {
+        match self {
+            Self::None => true,
+            _ => match next_char(text, end) {
+                None => true,
+                Some(c) => !self.excludes(c),
+            },
+        }
+    }
+}
+
+fn prev_char(text: &str, pos: usize) -> char {
+    text[..pos].chars().next_back().unwrap_or('\0')
+}
+
+fn next_char(text: &str, pos: usize) -> Option<char> {
+    text[pos..].chars().next()
+}
+
+// --- segments ------------------------------------------------------------
+
+/// One segment of a `segment`/`context` rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Seg {
+    Literal {
+        value: String,
+        case_insensitive: bool,
+        capture: bool,
+    },
+    /// A charset run. `maximal` consumes the whole run (up to `max`), so a
+    /// following segment must match right after it; `maximal = false`
+    /// consumes exactly `min` (a fixed-width field). Both are one forward
+    /// walk with no backtracking.
+    Run {
+        charset: Charset,
+        min: usize,
+        max: Option<usize>,
+        maximal: bool,
+        capture: bool,
+    },
+    /// `part (delim part)*`: a delimiter-separated run. The delimiter only
+    /// belongs to the match when another part follows it, so a trailing
+    /// delimiter is consumed only under `trailing_delim`.
+    Delimited {
+        delim: u8,
+        charset: Charset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+        capture: bool,
+    },
+    /// `item (sep? item)*` bounded to `min..=max` iterations. `sep = None`
+    /// concatenates the items (a repetition of fixed-width fields); a
+    /// zero-width item never repeats, so the walk always advances.
+    Repeat {
+        item: Box<Seg>,
+        min: usize,
+        max: usize,
+        sep: Option<String>,
+        capture: bool,
+    },
+}
+
+impl Seg {
+    fn capture(&self) -> bool {
+        match self {
+            Self::Literal { capture, .. }
+            | Self::Run { capture, .. }
+            | Self::Delimited { capture, .. }
+            | Self::Repeat { capture, .. } => *capture,
+        }
+    }
+
+    /// Whether this segment or any nested Repeat item asks to capture.
+    /// Repeat matching produces one span for the whole repetition, so an
+    /// item-level capture has no unambiguous meaning and must not be ignored.
+    fn has_capture(&self) -> bool {
+        self.capture()
+            || match self {
+                Self::Repeat { item, .. } => item.has_capture(),
+                _ => false,
+            }
+    }
+
+    /// Reject an empty literal (it would match at every position).
+    fn validate(&self, remaining: &mut usize) -> Result<()> {
+        // Repeat items are segments of this rule too. Charge every nesting
+        // level before recursing so a config cannot bypass the segment budget
+        // (or exhaust the native stack) through a chain of Repeat items.
+        if *remaining == 0 {
+            return Err(RedactorError::new(format!(
+                "segments must hold at most {MAX_SEGMENTS} entries, including nested repeat items"
+            )));
+        }
+        *remaining -= 1;
+        match self {
+            Self::Literal { value, .. } => {
+                if value.is_empty() {
+                    return Err(RedactorError::new("segment literal must be non-empty"));
+                }
+            }
+            Self::Run { min, max, .. } => {
+                if max.is_some_and(|max| max < *min) {
+                    return Err(RedactorError::new("run max must be >= min"));
+                }
+            }
+            Self::Delimited {
+                min_parts,
+                max_parts,
+                min_part_len,
+                max_part_len,
+                ..
+            } => {
+                if *min_parts == 0 {
+                    return Err(RedactorError::new("delimited min_parts must be >= 1"));
+                }
+                if *min_part_len == 0 {
+                    return Err(RedactorError::new("delimited min_part_len must be >= 1"));
+                }
+                if max_parts.is_some_and(|max| max < *min_parts) {
+                    return Err(RedactorError::new(
+                        "delimited max_parts must be >= min_parts",
+                    ));
+                }
+                if let Some(max) = *max_part_len
+                    && max < *min_part_len
+                {
+                    return Err(RedactorError::new(
+                        "delimited max_part_len must be >= min_part_len",
+                    ));
+                }
+            }
+            Self::Repeat { item, min, max, .. } => {
+                if *max == 0 || *max > MAX_REPEAT {
+                    return Err(RedactorError::new(format!(
+                        "repeat max must be in 1..={MAX_REPEAT}"
+                    )));
+                }
+                if min > max {
+                    return Err(RedactorError::new("repeat min must be <= max"));
+                }
+                item.validate(remaining)?;
+                if item.has_capture() {
+                    return Err(RedactorError::new(
+                        "repeat items must not set capture; capture the repeat itself",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The spec bytes this segment carries, for the total budget.
+    fn spec_bytes(&self) -> usize {
+        match self {
+            Self::Literal { value, .. } => value.len(),
+            Self::Run { charset, .. } | Self::Delimited { charset, .. } => charset.spec_bytes(),
+            Self::Repeat { item, sep, .. } => {
+                item.spec_bytes() + sep.as_ref().map_or(0, String::len)
+            }
+        }
+    }
+
+    /// Match this segment at `pos`, ignoring capture flags (a Repeat's
+    /// items never capture; the Repeat's own flag captures its span).
+    fn match_end(&self, bytes: &[u8], pos: usize, memo: &mut RunMemo<'_>) -> Option<usize> {
+        match self {
+            Self::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => {
+                let end = pos.checked_add(value.len())?;
+                let slice = bytes.get(pos..end)?;
+                if *case_insensitive {
+                    slice.eq_ignore_ascii_case(value.as_bytes()).then_some(end)
+                } else {
+                    (slice == value.as_bytes()).then_some(end)
+                }
+            }
+            Self::Run {
+                charset,
+                min,
+                max,
+                maximal,
+                ..
+            } => {
+                // A maximal run consumes the whole class run (capped by
+                // `max`); a bounded one consumes exactly `min`, leaving the
+                // caller's next segment to decide the rest. Both are
+                // deterministic — no backtracking — and the memo resolves a
+                // run's end in O(1) after its first walk.
+                let available = memo.end(charset, bytes, pos) - pos;
+                if available < *min {
+                    return None;
+                }
+                let mut end = if *maximal {
+                    let count = match max {
+                        Some(limit) => available.min(*limit),
+                        None => available,
+                    };
+                    pos + count
+                } else {
+                    pos + *min
+                };
+                if !memo.text.is_char_boundary(end) {
+                    if !*maximal {
+                        return None;
+                    }
+                    end = floor_char_boundary(memo.text, end);
+                }
+                if end - pos < *min { None } else { Some(end) }
+            }
+            Self::Delimited {
+                delim,
+                charset,
+                min_parts,
+                max_parts,
+                min_part_len,
+                max_part_len,
+                trailing_delim,
+                ..
+            } => {
+                let mut at = pos;
+                let mut parts = 0usize;
+                loop {
+                    let len = part_len_at(bytes, at, charset, *max_part_len, memo);
+                    if len < *min_part_len {
+                        break;
+                    }
+                    parts += 1;
+                    at += len;
+                    if bytes.get(at) != Some(delim) {
+                        break;
+                    }
+                    if max_parts.is_some_and(|limit| parts >= limit) {
+                        if *trailing_delim {
+                            at += 1;
+                        }
+                        break;
+                    }
+                    // The delimiter only belongs to the match when another
+                    // part follows it; otherwise it is the optional
+                    // trailing one (`/seg/seg/`).
+                    if part_len_at(bytes, at + 1, charset, *max_part_len, memo) >= *min_part_len {
+                        at += 1;
+                    } else {
+                        if *trailing_delim {
+                            at += 1;
+                        }
+                        break;
+                    }
+                }
+                if parts < *min_parts { None } else { Some(at) }
+            }
+            Self::Repeat {
+                item,
+                min,
+                max,
+                sep,
+                ..
+            } => {
+                let sep = sep.as_deref().map(str::as_bytes);
+                let mut at = pos;
+                let mut count = 0usize;
+                while count < *max {
+                    let mut next_at = at;
+                    if count > 0
+                        && let Some(sep) = sep
+                    {
+                        let sep_end = at.checked_add(sep.len())?;
+                        if bytes.get(at..sep_end) != Some(sep) {
+                            break;
+                        }
+                        next_at = sep_end;
+                    }
+                    let Some(item_end) = item.match_end(bytes, next_at, memo) else {
+                        break;
+                    };
+                    if item_end == next_at {
+                        // A zero-width item can never make progress.
+                        break;
+                    }
+                    at = item_end;
+                    count += 1;
+                }
+                if count < *min { None } else { Some(at) }
+            }
+        }
+    }
+
+    /// Match this segment at `pos` and report its own capture span when it
+    /// carries one.
+    fn match_at(
+        &self,
+        bytes: &[u8],
+        pos: usize,
+        memo: &mut RunMemo<'_>,
+    ) -> Option<(usize, Option<(usize, usize)>)> {
+        let end = self.match_end(bytes, pos, memo)?;
+        let cap = self.capture().then_some((pos, end));
+        Some((end, cap))
+    }
+}
+
+/// The per-scan memo of maximal charset runs: one lazily-filled entry per
+/// distinct run charset in the rule, each holding the bounds of the last
+/// run the scan resolved. A run is then walked forward once for the whole
+/// scan instead of once per candidate start, which is
+/// what keeps a segment rule's unbounded run linear under a flood of
+/// near-miss starts (`a` repeated, then a long run that never satisfies
+/// the next segment).
+struct RunMemo<'a> {
+    runs: Vec<(Charset, Option<(usize, usize)>)>,
+    /// The scan's text. The one Unicode-aware class (`non_ws_delim`) decodes
+    /// scalars, so it needs a `&str`; re-deriving one from the byte slice at
+    /// every run walk would re-validate the WHOLE buffer per candidate — an
+    /// O(text) cost at every candidate start, the quadratic shape this memo
+    /// exists to remove.
+    text: &'a str,
+}
+
+impl<'a> RunMemo<'a> {
+    fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
+        Self {
+            runs: charsets
+                .into_iter()
+                .map(|charset| (charset, None))
+                .collect(),
+            text,
+        }
+    }
+
+    /// The end of the charset run starting at `pos` (memoized when a
+    /// later position lies inside that run), or `pos` outside the class.
+    fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
+        let pos = pos.min(bytes.len());
+        let Some(slot) = self.runs.iter().position(|(known, _)| known == charset) else {
+            return run_end(self.text, bytes, pos, charset);
+        };
+        if let Some((start, end)) = self.runs[slot].1
+            && start <= pos
+            && pos < end
+        {
+            return end;
+        }
+        let end = run_end(self.text, bytes, pos, charset);
+        self.runs[slot].1 = Some((pos, end));
+        end
+    }
+}
+
+/// The end of the charset run starting at `pos`.
+fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
+    if matches!(charset, Charset::NonWsDelim) {
+        // `pos` is a char boundary by construction (every advance is a whole
+        // scalar), so walking the scan's own text is the run walk.
+        let mut end = pos;
+        while let Some(c) = text[end..].chars().next() {
+            if is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\') {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        return end;
+    }
+    let mut end = pos;
+    while end < bytes.len() && charset.contains(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// Back a byte-capped run end off to a whole-scalar boundary. UTF-8's
+/// continuation bytes make this at most three steps; ASCII charsets never move.
+fn floor_char_boundary(text: &str, mut pos: usize) -> usize {
+    while !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// The length of the part run at `pos`: charset bytes, capped at
+/// `max_part_len`, never splitting a Unicode scalar.
+fn part_len_at(
+    bytes: &[u8],
+    pos: usize,
+    charset: &Charset,
+    max_part_len: Option<usize>,
+    memo: &mut RunMemo<'_>,
+) -> usize {
+    let available = memo.end(charset, bytes, pos) - pos;
+    let len = match max_part_len {
+        Some(limit) => available.min(limit),
+        None => available,
+    };
+    floor_char_boundary(memo.text, pos + len) - pos
+}
+
+/// Match a segment sequence at `pos`: the concatenation, with the single
+/// capturing segment's span reported (at most one is legal; compile
+/// enforces that).
+fn match_segments(
+    segments: &[Seg],
+    bytes: &[u8],
+    pos: usize,
+    memo: &mut RunMemo<'_>,
+) -> Option<(usize, Option<(usize, usize)>)> {
+    let mut at = pos;
+    let mut cap = None;
+    for segment in segments {
+        let (end, segment_cap) = segment.match_at(bytes, at, memo)?;
+        if segment_cap.is_some() {
+            cap = segment_cap;
+        }
+        at = end;
+    }
+    Some((at, cap))
+}
+
+// --- validators -----------------------------------------------------------
+
+/// A closed, pure-Rust validator. `luhn`, `iban_mod97`, `ipv4` and
+/// `us_ssn` reuse `pii_impl`'s checks (one implementation of each
+/// checksum in the crate); the rest are local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validator {
+    Luhn,
+    IbanMod97,
+    Ipv4,
+    UsSsn,
+    UsAbaRouting,
+    UsNpiLuhn,
+    HasDigit,
+    GeoCoordinates,
+    CalendarDate,
+}
+
+impl Validator {
+    /// The validator names, in documentation order.
+    pub const NAMES: [&'static str; 9] = [
+        "luhn",
+        "iban_mod97",
+        "ipv4",
+        "us_ssn",
+        "us_aba_routing",
+        "us_npi_luhn",
+        "has_digit",
+        "geo_coordinates",
+        "calendar_date",
+    ];
+
+    /// The validator one of [`Self::NAMES`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "luhn" => Self::Luhn,
+            "iban_mod97" => Self::IbanMod97,
+            "ipv4" => Self::Ipv4,
+            "us_ssn" => Self::UsSsn,
+            "us_aba_routing" => Self::UsAbaRouting,
+            "us_npi_luhn" => Self::UsNpiLuhn,
+            "has_digit" => Self::HasDigit,
+            "geo_coordinates" => Self::GeoCoordinates,
+            "calendar_date" => Self::CalendarDate,
+            _ => return None,
+        })
+    }
+
+    /// Can this validator answer every suffix of `capture` in one linear
+    /// pass (so a nested capture family costs one pass, not one per start)?
+    /// `has_digit` can (a reverse scan). `geo_coordinates` can only when the
+    /// capture carries no comma — the comma is what makes each suffix a
+    /// distinct decimal pair — and compile refuses the combination that
+    /// would leave a comma-bearing family unbounded (see
+    /// `compile_rule`). Every other validator is decided inside a
+    /// bounded window, so it needs no pass at all.
+    fn sweeps(self, capture: &str) -> bool {
+        match self {
+            Self::HasDigit => true,
+            Self::GeoCoordinates => !capture.contains(','),
+            _ => false,
+        }
+    }
+
+    /// Does `candidate` pass?
+    pub fn validate(self, candidate: &str) -> bool {
+        match self {
+            Self::Luhn => pii_impl::luhn(candidate),
+            Self::IbanMod97 => pii_impl::iban_mod97(candidate),
+            Self::Ipv4 => pii_impl::ipv4(candidate),
+            Self::UsSsn => pii_impl::us_ssn(candidate),
+            Self::UsAbaRouting => aba_routing(candidate),
+            Self::UsNpiLuhn => npi_luhn(candidate),
+            Self::HasDigit => candidate.bytes().any(|b| b.is_ascii_digit()),
+            Self::GeoCoordinates => geo_coordinates(candidate),
+            Self::CalendarDate => calendar_date(candidate),
+        }
+    }
+}
+
+impl Validator {
+    /// The spec field a nestable rule must bound for this validator to stay
+    /// linear, or `None` when the rule shape already keeps it linear.
+    ///
+    /// Only `geo_coordinates` can fail this: its verdict is a scan of a
+    /// comma-separated decimal pair, which is not composable across a
+    /// capture's suffixes, so a *nestable* capture (a prefix tail, a context
+    /// value, a segment rule's last captured segment or whole match) that may
+    /// be both unbounded and comma-bearing can present Theta(n) overlapping
+    /// captures of length Theta(n). A bounded capture costs a configured
+    /// constant per candidate, and a comma-free one is answered by a single
+    /// suffix pass. A `kv` capture that carries a comma is always quoted
+    /// (the unquoted class stops at `,`), so `geo_coordinates` rejects its
+    /// opening quote in O(1). Nested unquoted captures are comma-free and
+    /// cost one suffix pass.
+    fn capture_needs_a_bound(self, kind: &RuleKind) -> Option<&'static str> {
+        if self != Self::GeoCoordinates {
+            return None;
+        }
+        match kind {
+            RuleKind::Prefix {
+                tail_charset,
+                max_tail,
+                ..
+            } if max_tail.is_none() && tail_charset.contains(b',') => Some(
+                "geo_coordinates needs a bounded or comma-free capture: the tail charset can \
+                 contain ',', so set max_tail",
+            ),
+            RuleKind::Context { value_segments, .. } => {
+                // A context rule's capture is always the whole value. A
+                // marked segment does not narrow validator targeting.
+                (segments_can_contain_comma(value_segments) && segments_unbounded(value_segments))
+                    .then_some(
+                        "geo_coordinates needs a bounded or comma-free capture: the value can \
+                     contain ',' and has an unbounded run; give every run a max",
+                    )
+            }
+            RuleKind::Segment { segments, .. } => {
+                // A segment rule's capture is its last capture-marked
+                // segment, or the whole match when none is marked
+                // (`match_segments`). Those candidates used to be disjoint,
+                // which is what allowed an unbounded capture here; a
+                // rejected candidate now resumes one scalar in instead of
+                // spending its span (so it cannot hide an overlapping
+                // candidate), and distinct starts can share one capture end
+                // — Theta(n) overlapping comma-bearing captures of length
+                // Theta(n), each needing its own decimal-pair scan. Bound it
+                // exactly as the two shapes above.
+                let capture = segments
+                    .iter()
+                    .rev()
+                    .find(|segment| segment.capture())
+                    .map_or(segments.as_slice(), std::slice::from_ref);
+                (segments_can_contain_comma(capture) && segments_unbounded(capture)).then_some(
+                    "geo_coordinates needs a bounded or comma-free capture: the last captured \
+                 segment can contain ',' and has an unbounded run; give every run a max",
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Can any byte of this segment sequence be a `,`? A comma is what makes
+/// the geo validator's answer depend on a capture's full suffix.
+fn segments_can_contain_comma(segments: &[Seg]) -> bool {
+    segments.iter().any(|segment| match segment {
+        Seg::Literal { value, .. } => value.contains(','),
+        Seg::Run { charset, .. } => charset.contains(b','),
+        Seg::Delimited { delim, charset, .. } => *delim == b',' || charset.contains(b','),
+        Seg::Repeat { item, sep, .. } => {
+            sep.as_deref().is_some_and(|sep| sep.contains(','))
+                || segments_can_contain_comma(std::slice::from_ref(item))
+        }
+    })
+}
+
+/// Does this segment sequence admit a capture longer than the configured
+/// bounds? An uncapped run or delimited part (or a repeat of one) can span
+/// the text, and any such segment lets many different starts share one
+/// capture end — which is what makes a per-capture scan quadratic.
+fn segments_unbounded(segments: &[Seg]) -> bool {
+    segments.iter().any(|segment| match segment {
+        Seg::Run {
+            max: None,
+            maximal: true,
+            ..
+        } => true,
+        Seg::Delimited {
+            max_parts,
+            max_part_len,
+            ..
+        } => max_parts.is_none() || max_part_len.is_none(),
+        Seg::Repeat { item, .. } => segments_unbounded(std::slice::from_ref(item)),
+        _ => false,
+    })
+}
+
+/// The ABA routing-number checksum: nine digits, weighted 3-7-1 repeating.
+fn aba_routing(candidate: &str) -> bool {
+    // Nine digits exactly: the length gate comes first so a long candidate
+    // is refused without a walk (this validator is one of the ones a
+    // near-miss flood can point at).
+    if candidate.len() != 9 || candidate.bytes().any(|b| !b.is_ascii_digit()) {
+        return false;
+    }
+    const WEIGHTS: [u32; 9] = [3, 7, 1, 3, 7, 1, 3, 7, 1];
+    let sum: u32 = candidate
+        .bytes()
+        .zip(WEIGHTS)
+        .map(|(b, w)| u32::from(b - b'0') * w)
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// The NPI checksum: ten digits, validated as the Luhn checksum of the
+/// health-industry prefix `80840` followed by the identifier.
+fn npi_luhn(candidate: &str) -> bool {
+    if candidate.len() != 10 || candidate.bytes().any(|b| !b.is_ascii_digit()) {
+        return false;
+    }
+    let mut prefixed = String::with_capacity(15);
+    prefixed.push_str("80840");
+    prefixed.push_str(candidate);
+    pii_impl::luhn(&prefixed)
+}
+
+/// A decimal number the geo validator accepts: an optional `-`, then
+/// digits, then an optional fractional part. Nothing else (no exponent, no
+/// `+`, no surrounding space — the validator trims the parts itself).
+fn parse_decimal(text: &str) -> Option<f64> {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    if body.is_empty() {
+        return None;
+    }
+    let mut seen_dot = false;
+    for b in body.bytes() {
+        match b {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot => seen_dot = true,
+            _ => return None,
+        }
+    }
+    text.parse::<f64>().ok()
+}
+
+/// `lat, lon` with `lat` in `[-90, 90]` and `lon` in `[-180, 180]`.
+fn geo_coordinates(candidate: &str) -> bool {
+    let Some((lat, lon)) = candidate.split_once(',') else {
+        return false;
+    };
+    let (Some(lat), Some(lon)) = (parse_decimal(lat.trim()), parse_decimal(lon.trim())) else {
+        return false;
+    };
+    (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
+/// A D/M/Y or M/D/Y date, leap-year aware: `"02/29/2024"` is valid,
+/// `"02/29/2023"` is not. Either reading may satisfy the calendar (a
+/// value like `13/01/2024` only reads as D/M/Y). Years are Gregorian, so a
+/// century year is a leap year exactly when divisible by 400.
+fn calendar_date(candidate: &str) -> bool {
+    // Three fields of at most four digits and two separators: no valid
+    // date is longer than 14 bytes, so refuse a longer candidate before
+    // the split below allocates one part per separator.
+    if candidate.len() > 14 {
+        return false;
+    }
+    let parts: Vec<&str> = candidate.split(['/', '-']).map(str::trim).collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let mut nums = [0u32; 3];
+    for (slot, part) in nums.iter_mut().zip(&parts) {
+        if part.is_empty() || part.len() > 4 || part.bytes().any(|b| !b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(value) = part.parse::<u32>() else {
+            return false;
+        };
+        *slot = value;
+    }
+    let [a, b, year] = nums;
+    valid_ymd(year, b, a) || valid_ymd(year, a, b)
+}
+
+fn valid_ymd(year: u32, month: u32, day: u32) -> bool {
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    day <= days
+}
+
+/// Per-scan validator memory. Two shapes make a naive per-candidate
+/// validator quadratic on an adversarial input, and one entry answers each:
+///
+/// - a family of candidates whose captures are **nested with one shared
+///   end** (every `sk-` marker in `"sk-"*N` sees the same tail run, so each
+///   candidate would re-walk that tail). [`SuffixVerdicts`] answers every
+///   suffix of the run from one reverse pass, so the family costs one pass
+///   over its longest capture.
+/// - a repeated **identical** capture (overlapping trigger phrases that
+///   collapse onto the same value), answered by the one-entry `last` memo —
+///   for a validator a pass cannot answer (a comma-bearing geo value) that
+///   memo is what keeps the shape O(1).
+///
+/// A validator whose verdict is decided by a bounded window never needs
+/// this: it costs a constant per candidate.
+#[derive(Default)]
+struct ValidatorScan {
+    suffixes: Option<SuffixVerdicts>,
+    /// The last validation of one scan: `(rule, start, end, verdict)`.
+    last: Option<(usize, usize, usize, bool)>,
+}
+
+struct SuffixVerdicts {
+    rule: usize,
+    validator: Validator,
+    /// The shared capture end; `verdicts[i]` answers
+    /// `validator.validate(&text[lo + i..end])`.
+    end: usize,
+    lo: usize,
+    verdicts: Vec<bool>,
+}
+
+impl ValidatorScan {
+    /// `validator.validate(capture)`, reusing one reverse pass when the
+    /// capture is a suffix of a family already swept.
+    fn validate(
+        &mut self,
+        rule: usize,
+        validator: Validator,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if let Some((last_rule, last_start, last_end, verdict)) = self.last
+            && last_rule == rule
+            && last_start == start
+            && last_end == end
+        {
+            // The same capture again (overlapping triggers collapsing onto
+            // one value): nothing to recompute, whatever the validator.
+            return verdict;
+        }
+        // A verdict from the family already swept is O(1) and needs no
+        // inspection of the capture (asking `sweeps` here would scan every
+        // hidden copy of a shared tail, which is the quadratic shape this
+        // cache exists to remove).
+        if let Some(cached) = &self.suffixes
+            && cached.rule == rule
+            && cached.validator == validator
+            && cached.end == end
+            && cached.lo <= start
+            && start < end
+        {
+            return cached.verdicts[start - cached.lo];
+        }
+        let capture = &text[start..end];
+        let verdict = if start >= end || !validator.sweeps(capture) {
+            // A bounded validator, an empty capture, or a capture a pass
+            // cannot answer (a comma-bearing geo value): answer this
+            // capture alone. Only a nestable family could make per-capture
+            // work quadratic, and compile refuses the unbounded version of
+            // that combination.
+            validator.validate(capture)
+        } else {
+            self.sweep(rule, validator, capture, start, end)
+        };
+        self.last = Some((rule, start, end, verdict));
+        verdict
+    }
+
+    /// One reverse pass over `capture` answers every suffix of it.
+    fn sweep(
+        &mut self,
+        rule: usize,
+        validator: Validator,
+        capture: &str,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        // A new family (or a start left of the cache): one reverse pass
+        // over the whole capture answers every suffix in it. The buffer is
+        // reused across families, so a `max_tail`-bounded flood rebuilds
+        // into the same allocation instead of one per candidate.
+        let mut verdicts = self
+            .suffixes
+            .take()
+            .map(|cached| cached.verdicts)
+            .unwrap_or_default();
+        verdicts.clear();
+        verdicts.resize(end - start, false);
+        fill_suffix_verdicts(validator, capture.as_bytes(), &mut verdicts);
+        let verdict = verdicts[0];
+        self.suffixes = Some(SuffixVerdicts {
+            rule,
+            validator,
+            end,
+            lo: start,
+            verdicts,
+        });
+        verdict
+    }
+}
+
+/// Fill `verdicts[i]` with `validator.validate(&run[i..])` for every
+/// suffix of one nested capture family. Only validators for which
+/// [`Validator::sweeps`] answered `true` get here.
+fn fill_suffix_verdicts(validator: Validator, run: &[u8], verdicts: &mut [bool]) {
+    // `geo_coordinates` needs a comma between its two parts, and this pass
+    // is only asked for a capture that carries none: no suffix of it can be
+    // a coordinate pair, so the `false` defaults stand. `has_digit` is the
+    // one whose family answer is a reverse scan; a future validator that
+    // opts into a sweep adds its own arm here.
+    if let Validator::HasDigit = validator {
+        let mut seen = false;
+        for (slot, byte) in verdicts.iter_mut().zip(run.iter()).rev() {
+            seen |= byte.is_ascii_digit();
+            *slot = seen;
+        }
+    }
+}
+
+// --- replacements ---------------------------------------------------------
+
+/// How a resolved span becomes output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Replace {
+    /// The literal string, replacing the whole match.
+    Literal(String),
+    /// A template over `{label}` and `{rule}` only.
+    Template(String),
+    /// `<prefix>~<12 hex of sha256(salt || matched)>`, or `~<digest>` when
+    /// `prefix` is `None`.
+    Token(Option<String>),
+    /// Delete the match.
+    Drop,
+    /// Preserve the match's non-secret frame and replace only the captured
+    /// value sub-span with `mask` (falling back to the whole union when a
+    /// fail-closed merge grew past the winning rule's bounds).
+    MaskCapture(String),
+}
+
+impl Replace {
+    /// Reject a template placeholder that is not `{label}`/`{rule}`.
+    fn validate(&self) -> Result<()> {
+        if let Self::Template(template) = self {
+            let mut rest = template.as_str();
+            while let Some(open) = rest.find('{') {
+                if rest[..open].contains('}') {
+                    return Err(RedactorError::new(format!(
+                        "template has an unmatched '}}': {template:?}"
+                    )));
+                }
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('}') else {
+                    return Err(RedactorError::new(format!(
+                        "template has an unclosed '{{': {template:?}"
+                    )));
+                };
+                let name = &after[..close];
+                if name != "label" && name != "rule" {
+                    return Err(RedactorError::new(format!(
+                        "unknown template placeholder {{{name}}}: only {{label}} and {{rule}} are allowed"
+                    )));
+                }
+                rest = &after[close + 1..];
+            }
+            if rest.contains('}') {
+                return Err(RedactorError::new(format!(
+                    "template has an unmatched '}}': {template:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn spec_bytes(&self) -> usize {
+        match self {
+            Self::Literal(value) => value.len(),
+            Self::Template(template) => template.len(),
+            Self::Token(Some(prefix)) => prefix.len(),
+            Self::Token(None) | Self::Drop => 0,
+            Self::MaskCapture(mask) => mask.len(),
+        }
+    }
+}
+
+// --- rule specs -----------------------------------------------------------
+
+/// One built-in rule, by namespace: the atomic unit a `builtin` rule names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinRule {
+    Log(LogRule),
+    Secret(SecretRules),
+    Pii(PiiRules),
+}
+
+impl BuiltinRule {
+    /// Parse `"log:<rule>"`, `"secret:<rule>"` or `"pii:<rule>"`.
+    pub fn parse(spec: &str) -> Option<Self> {
+        let (namespace, name) = spec.split_once(':')?;
+        match namespace {
+            "log" => LogRule::from_name(name).map(Self::Log),
+            "secret" => SecretRules::from_name(name).map(Self::Secret),
+            "pii" => pii_impl::rules_from_name(name).map(Self::Pii),
+            _ => None,
+        }
+    }
+
+    /// The spans this rule alone redacts, in input byte coordinates.
+    fn spans(self, text: &str, salt: &str) -> Vec<(usize, usize)> {
+        match self {
+            Self::Log(rule) => rule.spans(text),
+            Self::Secret(rules) => crate::secret_impl::scan_secrets(text, rules)
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect(),
+            // The report's spans are exactly the redactions this selection
+            // performs, in input coordinates; the text it also produces is
+            // discarded here.
+            Self::Pii(rules) => pii_impl::scrub_pii_report(text, rules, salt)
+                .spans
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect(),
+        }
+    }
+}
+
+/// How a `kv` rule's configured key relates to the text before the
+/// delimiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMatch {
+    /// The key occupies the whole token before the delimiter.
+    Exact,
+    /// The key ends at a `separators` boundary of a longer key path.
+    Segment,
+    /// The key ends the text before the delimiter, wherever it starts.
+    Substring,
+}
+
+impl KeyMatch {
+    pub const NAMES: [&'static str; 3] = ["exact", "segment", "substring"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "exact" => Self::Exact,
+            "segment" => Self::Segment,
+            "substring" => Self::Substring,
+            _ => return None,
+        })
+    }
+}
+
+/// Where a `kv` key may start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// `?`, `&`, `;`, `,`, `{`, `[`, a quote, or start of text.
+    Query,
+    /// Whitespace, `&`, `;`, or start of text.
+    Conninfo,
+    /// A quoted key (`"key":`, `'key':`, `\"key\":`).
+    Json,
+    /// Line start or whitespace.
+    Header,
+}
+
+impl Anchor {
+    pub const NAMES: [&'static str; 4] = ["query", "conninfo", "json", "header"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "query" => Self::Query,
+            "conninfo" => Self::Conninfo,
+            "json" => Self::Json,
+            "header" => Self::Header,
+            _ => return None,
+        })
+    }
+
+    fn holds(self, bytes: &[u8], key_start: usize, key_end: usize) -> bool {
+        match self {
+            Self::Query => {
+                key_start == 0
+                    || matches!(
+                        bytes[key_start - 1],
+                        b'?' | b'&' | b';' | b',' | b'{' | b'[' | b'"' | b'\'' | b'\\'
+                    )
+            }
+            Self::Conninfo => {
+                key_start == 0
+                    || matches!(bytes[key_start - 1], b'&' | b';')
+                    || bytes[key_start - 1].is_ascii_whitespace()
+            }
+            Self::Json => {
+                let quoted_before =
+                    key_start > 0 && matches!(bytes[key_start - 1], b'"' | b'\'' | b'\\');
+                let quoted_after = matches!(bytes.get(key_end), Some(b'"' | b'\'' | b'\\'));
+                quoted_before && quoted_after
+            }
+            Self::Header => {
+                key_start == 0
+                    || matches!(bytes[key_start - 1], b'\n' | b'\r')
+                    || bytes[key_start - 1].is_ascii_whitespace()
+            }
+        }
+    }
+}
+
+/// How a `kv` rule's value is quoted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteMode {
+    /// `'…'`, `\` escapes.
+    Single,
+    /// `"…"`, `\` escapes.
+    Double,
+    /// `"…"` or the repr-escaped `\"…\"`.
+    JsonEscaped,
+    /// libpq `'…'` with `''` doubling and `\` escapes.
+    LibpqSingle,
+    /// A run to whitespace/`&`/`;`/`,`/a quote.
+    Unquoted,
+}
+
+impl QuoteMode {
+    pub const NAMES: [&'static str; 5] = [
+        "single",
+        "double",
+        "json_escaped",
+        "libpq_single",
+        "unquoted",
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "single" => Self::Single,
+            "double" => Self::Double,
+            "json_escaped" => Self::JsonEscaped,
+            "libpq_single" => Self::LibpqSingle,
+            "unquoted" => Self::Unquoted,
+            _ => return None,
+        })
+    }
+
+    /// The value's end at `start`, quotes included, or `None`.
+    fn value_end(self, bytes: &[u8], start: usize) -> Option<usize> {
+        match self {
+            Self::Single => quoted_end(bytes, start, b'\'', b'\\'),
+            Self::Double => quoted_end(bytes, start, b'"', b'\\'),
+            Self::JsonEscaped => {
+                if bytes.get(start) == Some(&b'\\') {
+                    json_escaped_end(bytes, start)
+                } else {
+                    quoted_end(bytes, start, b'"', b'\\')
+                }
+            }
+            Self::LibpqSingle => {
+                if bytes.get(start) != Some(&b'\'') {
+                    return None;
+                }
+                let mut i = start + 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                        b'\'' => return Some(i + 1),
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            Self::Unquoted => {
+                let mut i = start;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'&' | b';' | b',' | b'"' | b'\''
+                    )
+                {
+                    i += 1;
+                }
+                (i > start).then_some(i)
+            }
+        }
+    }
+}
+
+/// The memo of the last `unquoted` value run. An unquoted value ends where
+/// the non-value class begins, so every start inside one run answers the
+/// same end — which is what a rejected candidate asks for when the scan
+/// resumes inside the value it declined.
+#[derive(Default)]
+struct UnquotedRuns(Option<(usize, usize)>);
+
+impl UnquotedRuns {
+    fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        if let Some((run_start, run_end)) = self.0
+            && run_start <= start
+            && start < run_end
+        {
+            return Some(run_end);
+        }
+        let end = QuoteMode::Unquoted.value_end(bytes, start)?;
+        self.0 = Some((start, end));
+        Some(end)
+    }
+}
+
+/// The end of a JSON string encoded inside another JSON string. The outer
+/// `\\\"` opens the inner quote. Decoding one outer escape at a time tracks
+/// the inner escape state, so an escaped inner quote stays content and only
+/// the inner closing quote terminates the value.
+fn json_escaped_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2) != Some(b"\\\"") {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut inner_escaped = false;
+    while i < bytes.len() {
+        let (decoded, next) = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            (bytes[i + 1], i + 2)
+        } else {
+            (bytes[i], i + 1)
+        };
+        if inner_escaped {
+            inner_escaped = false;
+        } else if decoded == b'\\' {
+            inner_escaped = true;
+        } else if decoded == b'"' {
+            return Some(next);
+        }
+        i = next;
+    }
+    None
+}
+
+/// A quoted run opening at `start`: the index just past its closing `quote`,
+/// with `escape`-prefixed bytes skipped.
+fn quoted_end(bytes: &[u8], start: usize, quote: u8, escape: u8) -> Option<usize> {
+    if bytes.get(start) != Some(&quote) {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b == escape => i += 2,
+            b if b == quote => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Where a `context` rule's match ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactTarget {
+    /// Redact the value segments after the trigger and separator.
+    Value,
+    /// Redact trigger, separator and value.
+    Full,
+}
+
+impl RedactTarget {
+    pub const NAMES: [&'static str; 2] = ["value", "full"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "value" => Self::Value,
+            "full" => Self::Full,
+            _ => return None,
+        })
+    }
+}
+
+/// The compiled form of one rule kind.
+enum RuleKind {
+    Builtin(BuiltinRule),
+    Prefix {
+        prefixes: AhoCorasick,
+        min_tail: usize,
+        max_tail: Option<usize>,
+        maximal: bool,
+        tail_charset: Charset,
+        run_slots: Vec<Charset>,
+        left: Boundary,
+        right: Boundary,
+        escape_carveouts: bool,
+    },
+    Segment {
+        segments: Vec<Seg>,
+        run_slots: Vec<Charset>,
+        left: Boundary,
+        right: Boundary,
+    },
+    Context {
+        phrases: AhoCorasick,
+        sep_chars: Vec<char>,
+        max_sep_bytes: usize,
+        value_segments: Vec<Seg>,
+        run_slots: Vec<Charset>,
+        left: Boundary,
+        right: Boundary,
+    },
+    /// A `key = value` shape: the key is read backwards from each
+    /// `=`/`:` delimiter, the value forwards. `key_match` scopes how much
+    /// text before the delimiter counts as the key; `anchors` names the
+    /// positions a key may start at (an empty list accepts any).
+    Kv {
+        keys: Vec<String>,
+        key_match: KeyMatch,
+        separators: String,
+        anchors: Vec<Anchor>,
+        allow_spaces: bool,
+        quote_modes: Vec<QuoteMode>,
+        case_insensitive: bool,
+    },
+}
+
+/// One rule, before compilation: the shape the Python mapping and the Rust
+/// tests both build. `kind` carries the per-kind fields; the rest is the
+/// shared policy every kind accepts.
+pub struct RuleSpec {
+    pub name: String,
+    pub label: Option<String>,
+    pub priority: i16,
+    pub stage: u8,
+    pub validator: Option<Validator>,
+    pub allow_prefixes: Vec<String>,
+    pub allow_exact: Vec<String>,
+    /// The rule's replacement. `None` means the `"***"` literal; the Python
+    /// constructor folds its `default_replace` into every spec before
+    /// compiling, so this fallback only applies to direct Rust callers.
+    pub replace: Option<Replace>,
+    pub kind: RuleSpecKind,
+}
+
+/// The per-kind fields of a [`RuleSpec`], uncompiled.
+pub enum RuleSpecKind {
+    /// One built-in rule, invoked atomically.
+    Builtin { builtin: BuiltinRule },
+    /// A marker set plus a charset-bounded tail. `escape_carveouts` admits a
+    /// marker past a failed left boundary when an escape sequence ends right
+    /// before it (`%2Fsk-…`, a `\uXXXX` escape, an ANSI CSI span), because
+    /// that glue is formatting, not the marker's own token.
+    Prefix {
+        prefixes: Vec<String>,
+        min_tail: usize,
+        max_tail: Option<usize>,
+        maximal: bool,
+        tail_charset: Charset,
+        case_insensitive: bool,
+        left: Boundary,
+        right: Boundary,
+        escape_carveouts: bool,
+    },
+    /// A bounded segment sequence, walked from each candidate start.
+    Segment {
+        segments: Vec<Seg>,
+        case_insensitive: bool,
+        left: Boundary,
+        right: Boundary,
+    },
+    /// A trigger phrase, a horizontal separator run, and a value. The
+    /// separator may be zero to `max_sep_bytes` bytes long but at least one
+    /// separator byte is required (otherwise the "context" is a prefix).
+    Context {
+        phrases: Vec<String>,
+        value_segments: Vec<Seg>,
+        sep_chars: String,
+        max_sep_bytes: usize,
+        case_insensitive: bool,
+        left: Boundary,
+        right: Boundary,
+        target: RedactTarget,
+    },
+    /// A `key = value` shape: the key is read backwards from each
+    /// `=`/`:` delimiter, the value forwards. `key_match` scopes how much
+    /// text before the delimiter counts as the key; `anchors` names the
+    /// positions a key may start at (an empty list accepts any).
+    Kv {
+        keys: Vec<String>,
+        key_match: KeyMatch,
+        separators: String,
+        anchors: Vec<Anchor>,
+        allow_spaces: bool,
+        quote_modes: Vec<QuoteMode>,
+        case_insensitive: bool,
+        preserve_key: bool,
+    },
+}
+
+// --- the compiled redactor -------------------------------------------------
+
+struct CompiledRule {
+    name: String,
+    label: String,
+    priority: i16,
+    stage: u8,
+    validator: Option<Validator>,
+    allow_prefixes: Vec<String>,
+    allow_exact: Vec<String>,
+    replace: Replace,
+    /// Whether `replace` targets the capture span for literal/template/token
+    /// (`kv`'s `preserve_key`).
+    replace_capture: bool,
+    kind: RuleKind,
+}
+
+impl CompiledRule {
+    fn allows(&self, matched: &str) -> bool {
+        self.allow_exact.iter().any(|allowed| allowed == matched)
+            || self
+                .allow_prefixes
+                .iter()
+                .any(|allowed| matched.starts_with(allowed.as_str()))
+    }
+}
+
+/// One candidate span, in the current stage text's byte coordinates.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    start: usize,
+    /// Exclusive end.
+    end: usize,
+    /// The rule's capture sub-span, when it defines one.
+    cap: Option<(usize, usize)>,
+    /// The rule index.
+    rule: usize,
+}
+
+/// O(1) candidate-boundary mapping after one linear table construction.
+/// The tables are built lazily by the folded lane, only when a candidate exists.
+struct FoldedMapper {
+    boundaries: Vec<(usize, usize)>,
+}
+
+impl FoldedMapper {
+    fn new(original: &str, folded: &fold_impl::Folded<'_>) -> Self {
+        let folded_text = folded.text.as_ref();
+        let origins = folded.origins.as_deref();
+        let mut original_offsets: Vec<usize> =
+            original.char_indices().map(|(index, _)| index).collect();
+        original_offsets.push(original.len());
+        let original_chars = original_offsets.len() - 1;
+        let map_start = |index: usize| {
+            let original = origins
+                .and_then(|origins| origins.get(index))
+                .copied()
+                .unwrap_or(index)
+                .min(original_chars);
+            original_offsets[original]
+        };
+        let map_end = |index: usize| {
+            if index == 0 {
+                return 0;
+            }
+            let original = origins
+                .and_then(|origins| origins.get(index - 1))
+                .copied()
+                .map_or(index, |origin| origin + 1)
+                .min(original_chars);
+            original_offsets[original]
+        };
+        let mut boundaries = vec![(0, 0); folded_text.len() + 1];
+        for (index, (byte, _)) in folded_text.char_indices().enumerate() {
+            boundaries[byte] = (map_start(index), map_end(index));
+        }
+        boundaries[folded_text.len()] = (map_start(folded.chars), map_end(folded.chars));
+        Self { boundaries }
+    }
+
+    fn map(&self, candidate: &Candidate) -> Candidate {
+        let cap = candidate.cap.map(|(start, end)| {
+            if start == end {
+                // An empty capture has no final character of its own. Map
+                // both sides through the preceding character so deletion
+                // folds cannot invert it.
+                let offset = self.boundaries[start].1;
+                (offset, offset)
+            } else {
+                (self.boundaries[start].0, self.boundaries[end].1)
+            }
+        });
+        Candidate {
+            start: self.boundaries[candidate.start].0,
+            end: self.boundaries[candidate.end].1,
+            cap,
+            rule: candidate.rule,
+        }
+    }
+}
+
+/// One resolved span mapped back to the input text's byte coordinates, with
+/// the index of the rule that owns its metadata.
+#[derive(Clone, Copy, Debug)]
+struct InputSpan {
+    start: usize,
+    end: usize,
+    rule: usize,
+}
+
+/// A resolved (disjoint) span plus the candidate that owns its metadata.
+#[derive(Clone, Copy, Debug)]
+struct Resolved {
+    start: usize,
+    end: usize,
+    winner: Candidate,
+}
+
+/// One reported span, in codepoint indices of the input text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanInfo {
+    pub start: usize,
+    pub end: usize,
+    pub rule: String,
+    pub label: String,
+}
+
+/// `scrub_report`'s answer: the scrubbed text, the per-rule counts in
+/// first-fire order, and the redaction spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub text: String,
+    pub counts: Vec<(String, usize)>,
+    pub spans: Vec<SpanInfo>,
+}
+
+/// A redaction spec compiled once: immutable, `Send + Sync`, and safe to
+/// share across threads.
+pub struct CompiledRedactor {
+    rules: Vec<CompiledRule>,
+    salt: String,
+    max_spans: Option<usize>,
+}
+
+impl CompiledRedactor {
+    /// Compile `specs`. `salt` follows the `Replace.token` contract
+    /// (`None` = [`REDACTOR_DEFAULT_SALT`], `""` = unsalted).
+    pub fn compile(
+        specs: Vec<RuleSpec>,
+        salt: Option<String>,
+        max_spans: Option<usize>,
+    ) -> Result<Self> {
+        if specs.len() > MAX_RULES {
+            return Err(RedactorError::new(format!(
+                "too many rules: {} (maximum {MAX_RULES})",
+                specs.len()
+            )));
+        }
+        let mut rules = Vec::with_capacity(specs.len());
+        let mut spec_bytes = 0usize;
+        for (index, spec) in specs.into_iter().enumerate() {
+            let (rule, bytes) = compile_rule(spec, index)?;
+            spec_bytes += bytes;
+            if spec_bytes > MAX_SPEC_BYTES {
+                return Err(RedactorError::new(format!(
+                    "rule specs exceed the {MAX_SPEC_BYTES}-byte budget"
+                )));
+            }
+            rules.push(rule);
+        }
+        Ok(Self {
+            rules,
+            salt: salt.unwrap_or_else(|| REDACTOR_DEFAULT_SALT.to_owned()),
+            max_spans,
+        })
+    }
+
+    /// The rule count.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Is this redactor rule-free? A rule-free redactor is the identity.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Redact `text`. `Cow::Borrowed` exactly when the output is the input
+    /// (no rule fired, or a replacement reproduced the matched text).
+    pub fn scrub<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
+        if self.is_empty() {
+            return Ok(Cow::Borrowed(text));
+        }
+        let mut current: Cow<'a, str> = Cow::Borrowed(text);
+        let mut fired = 0usize;
+        for stage in 0..=3u8 {
+            let candidates = self.candidates(stage, &current);
+            if candidates.is_empty() {
+                continue;
+            }
+            let resolved = resolve(candidates, &self.rules);
+            fired += resolved.len();
+            self.check_spans(fired)?;
+            let mut out = String::with_capacity(current.len());
+            let mut cursor = 0usize;
+            for span in &resolved {
+                out.push_str(&current[cursor..span.start]);
+                self.render(span, &current, &mut out);
+                cursor = span.end;
+            }
+            out.push_str(&current[cursor..]);
+            current = Cow::Owned(out);
+        }
+        match current {
+            Cow::Owned(out) if out == text => Ok(Cow::Borrowed(text)),
+            other => Ok(other),
+        }
+    }
+
+    /// Does at least one rule fire? Stops at the first surviving candidate,
+    /// so a hit costs one rule's scan of one stage. This is the fire
+    /// predicate, not a text-difference predicate: a replacement that
+    /// happens to reproduce the matched text still answers `true` while
+    /// [`Self::scrub`] returns the input unchanged.
+    pub fn contains(&self, text: &str) -> bool {
+        let mut scan = ValidatorScan::default();
+        for stage in 0..=3u8 {
+            // `Stop` ends a rule's walk at its first surviving candidate, so
+            // an empty return is the only "nothing here" answer and a
+            // non-empty one is the answer to the whole predicate.
+            let mut keep = |candidate: &Candidate| match self.filter(candidate, text, &mut scan) {
+                Verdict::Keep => Verdict::Stop,
+                verdict => verdict,
+            };
+            for (index, rule) in self.rules.iter().enumerate() {
+                if rule.stage != stage {
+                    continue;
+                }
+                if !rule_candidates(rule, index, text, &self.salt, &mut keep).is_empty() {
+                    return true;
+                }
+            }
+            // No surviving candidate means no splice: a later stage scans
+            // the same bytes.
+        }
+        false
+    }
+
+    /// The candidate spans. With `resolve_overlaps`, the staged pipeline is
+    /// replayed (each stage splices before the next scans) and each stage's
+    /// resolved spans are mapped back to the input. They are disjoint within
+    /// one stage; spans from different stages can overlap when a later rule
+    /// matches an earlier replacement. Without it, every rule's surviving
+    /// candidates are reported against the input text, unresolved.
+    pub fn find_spans(&self, text: &str, resolve_overlaps: bool) -> Result<Vec<SpanInfo>> {
+        if !resolve_overlaps {
+            let mut scan = ValidatorScan::default();
+            let mut spans: Vec<InputSpan> = Vec::new();
+            for (index, rule) in self.rules.iter().enumerate() {
+                let mut covered = 0usize;
+                let mut keep = |candidate: &Candidate| {
+                    let verdict = self.filter_uncontained(candidate, text, &mut scan, &mut covered);
+                    if verdict == Verdict::Keep {
+                        spans.push(InputSpan {
+                            start: candidate.start,
+                            end: candidate.end,
+                            rule: index,
+                        });
+                    }
+                    verdict
+                };
+                let _ = rule_candidates(rule, index, text, &self.salt, &mut keep);
+                self.check_spans(spans.len())?;
+            }
+            self.check_list(&spans)?;
+            let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
+            let order = order_by_key(&starts);
+            let spans: Vec<SpanInfo> = order
+                .into_iter()
+                .map(|index| &spans[index])
+                .map(|span| SpanInfo {
+                    start: span.start,
+                    end: span.end,
+                    rule: self.rules[span.rule].name.clone(),
+                    label: self.rules[span.rule].label.clone(),
+                })
+                .collect();
+            return Ok(to_codepoint_spans(text, spans));
+        }
+        // `pipeline` reports each stage's spans in start order and stages
+        // run in order, so one extra pass puts the whole report in order
+        // without a comparison sort (a later stage's spans can start before
+        // an earlier stage's because a replacement changed the text).
+        let (_, mut collected) = self.pipeline(text)?;
+        let starts: Vec<usize> = collected.iter().map(|span| span.start).collect();
+        let order = order_by_key(&starts);
+        collected = order.into_iter().map(|index| collected[index]).collect();
+        let spans: Vec<SpanInfo> = collected
+            .iter()
+            .map(|span| SpanInfo {
+                start: span.start,
+                end: span.end,
+                rule: self.rules[span.rule].name.clone(),
+                label: self.rules[span.rule].label.clone(),
+            })
+            .collect();
+        Ok(to_codepoint_spans(text, spans))
+    }
+
+    /// Redact `text` and account for every redaction. The text and the
+    /// spans come from ONE staged pass, so `report.text == scrub(text)` is
+    /// true by construction.
+    pub fn scrub_report(&self, text: &str) -> Result<Report> {
+        let (scrubbed, collected) = self.pipeline(text)?;
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        let mut spans = Vec::with_capacity(collected.len());
+        for span in collected {
+            let name = &self.rules[span.rule].name;
+            match counts.iter_mut().find(|(known, _)| known == name) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((name.clone(), 1)),
+            }
+            spans.push(SpanInfo {
+                start: span.start,
+                end: span.end,
+                rule: name.clone(),
+                label: self.rules[span.rule].label.clone(),
+            });
+        }
+        if !spans.windows(2).all(|pair| pair[0].start <= pair[1].start) {
+            // `pipeline` reports spans stage by stage, so only a stage
+            // boundary can break the order; one linear pass restores it.
+            let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
+            let order = order_by_key(&starts);
+            spans = order
+                .into_iter()
+                .map(|index| spans[index].clone())
+                .collect();
+        }
+        Ok(Report {
+            text: scrubbed,
+            counts,
+            spans: to_codepoint_spans(text, spans),
+        })
+    }
+
+    /// Run the staged pipeline once, returning the stitched text and every
+    /// resolved span mapped back to INPUT byte coordinates (with its rule
+    /// index).
+    fn pipeline(&self, text: &str) -> Result<(String, Vec<InputSpan>)> {
+        let mut map = OriginMap::identity(text.len());
+        let mut collected: Vec<InputSpan> = Vec::new();
+        let mut current: Cow<'_, str> = Cow::Borrowed(text);
+        for stage in 0..=3u8 {
+            let candidates = self.candidates(stage, &current);
+            if candidates.is_empty() {
+                continue;
+            }
+            let resolved = resolve(candidates, &self.rules);
+            let mut next = String::with_capacity(current.len());
+            let mut cursor = 0usize;
+            let mut lens = Vec::with_capacity(resolved.len());
+            for span in &resolved {
+                next.push_str(&current[cursor..span.start]);
+                let replacement_start = next.len();
+                self.render(span, &current, &mut next);
+                lens.push(next.len() - replacement_start);
+                cursor = span.end;
+                // The budget is counted as this stage's spans are rendered,
+                // not after the whole report has been materialized.
+                self.check_spans(collected.len() + lens.len())?;
+            }
+            next.push_str(&current[cursor..]);
+            let (mapped, next_map) = map.splice(&resolved, &lens);
+            collected.extend(mapped);
+            map = next_map;
+            current = Cow::Owned(next);
+        }
+        self.check_list(&collected)?;
+        Ok((current.into_owned(), collected))
+    }
+
+    /// Run each stage as fold → detect → unfold → filter → resolve → splice.
+    /// Later stages see the previous stage's output exactly as they do in
+    /// [`Self::scrub`]; an unrelated non-ASCII scalar therefore cannot turn
+    /// off stage ordering. Every splice targets the stage's input text, so an
+    /// evasion fold can reveal a secret but can never rewrite other bytes.
+    pub fn scrub_folded<'a>(
+        &self,
+        text: &'a str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+    ) -> Result<Cow<'a, str>> {
+        let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
+            .map_err(|err| RedactorError::new(err.to_string()))?;
+        if folded.text.as_ref() == text {
+            return self.scrub(text);
+        }
+        let mut fired = 0usize;
+        let first = self.folded_stage(text, 0, folded, &mut fired)?;
+        let mut current = first.map_or(Cow::Borrowed(text), Cow::Owned);
+        for stage in 1..=3u8 {
+            let next = {
+                let folded = fold_impl::fold_with_offsets(
+                    current.as_ref(),
+                    mode,
+                    fold_fullstop,
+                    max_chars,
+                    true,
+                )
+                .map_err(|err| RedactorError::new(err.to_string()))?;
+                self.folded_stage(current.as_ref(), stage, folded, &mut fired)?
+            };
+            if let Some(next) = next {
+                current = Cow::Owned(next);
+            }
+        }
+        match current {
+            Cow::Owned(out) if out == text => Ok(Cow::Borrowed(text)),
+            other => Ok(other),
+        }
+    }
+
+    /// One folded stage. `None` means no surviving candidate, so the caller
+    /// can retain its current borrow; `Some` is the single stage splice.
+    fn folded_stage(
+        &self,
+        text: &str,
+        stage: u8,
+        folded: fold_impl::Folded<'_>,
+        fired: &mut usize,
+    ) -> Result<Option<String>> {
+        let folded_text = folded.text.as_ref();
+        // Validators read the ORIGINAL capture. Build the offset tables on
+        // the first candidate, then map and filter during enumeration so a
+        // rejected segment cannot spend a span that hides a valid overlap.
+        let mut mapper = None;
+        let mut scan = ValidatorScan::default();
+        let mut surviving = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.stage != stage {
+                continue;
+            }
+            let mut covered = 0usize;
+            let mut keep = |candidate: &Candidate| {
+                let mapped = mapper
+                    .get_or_insert_with(|| FoldedMapper::new(text, &folded))
+                    .map(candidate);
+                let verdict = self.filter_uncontained(&mapped, text, &mut scan, &mut covered);
+                if verdict == Verdict::Keep {
+                    surviving.push(mapped);
+                }
+                verdict
+            };
+            let _ = rule_candidates(rule, index, folded_text, &self.salt, &mut keep);
+        }
+        if surviving.is_empty() {
+            return Ok(None);
+        }
+        let resolved = resolve(surviving, &self.rules);
+        *fired += resolved.len();
+        self.check_spans(*fired)?;
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for span in &resolved {
+            out.push_str(&text[cursor..span.start]);
+            self.render(span, text, &mut out);
+            cursor = span.end;
+        }
+        out.push_str(&text[cursor..]);
+        Ok(Some(out))
+    }
+
+    /// The surviving candidates of one stage, filters applied.
+    fn candidates(&self, stage: u8, text: &str) -> Vec<Candidate> {
+        let mut scan = ValidatorScan::default();
+        let mut out = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.stage != stage {
+                continue;
+            }
+            let mut covered = 0usize;
+            let mut keep = |candidate: &Candidate| {
+                self.filter_uncontained(candidate, text, &mut scan, &mut covered)
+            };
+            out.extend(rule_candidates(rule, index, text, &self.salt, &mut keep));
+        }
+        out
+    }
+
+    /// Filter one candidate, suppressing only a match wholly contained by an
+    /// earlier survivor of the same rule. A partial overlap still reaches
+    /// resolution: consuming the earlier match would expose the later tail.
+    fn filter_uncontained(
+        &self,
+        candidate: &Candidate,
+        text: &str,
+        scan: &mut ValidatorScan,
+        covered: &mut usize,
+    ) -> Verdict {
+        let verdict = self.filter(candidate, text, scan);
+        if verdict == Verdict::Keep {
+            if candidate.end <= *covered {
+                return Verdict::Drop;
+            }
+            *covered = candidate.end;
+        }
+        verdict
+    }
+
+    /// The allowlist and validator filters — applied BEFORE overlap
+    /// resolution, so an excluded candidate cannot suppress another rule's
+    /// secret. An allowlisted segment or kv match is a deliberately exempt
+    /// region and consumes its span; a validator rejection does not.
+    fn filter(&self, candidate: &Candidate, text: &str, scan: &mut ValidatorScan) -> Verdict {
+        if candidate.end <= candidate.start {
+            return Verdict::Drop;
+        }
+        let rule = &self.rules[candidate.rule];
+        if rule.allows(&text[candidate.start..candidate.end]) {
+            return Verdict::Skip;
+        }
+        let Some(validator) = rule.validator else {
+            return Verdict::Keep;
+        };
+        let (start, end) = candidate.cap.unwrap_or((candidate.start, candidate.end));
+        if scan.validate(candidate.rule, validator, text, start, end) {
+            Verdict::Keep
+        } else {
+            Verdict::Drop
+        }
+    }
+
+    fn check_spans(&self, count: usize) -> Result<()> {
+        match self.max_spans {
+            Some(max) if count > max => Err(RedactorError::new(format!(
+                "max_spans exceeded: more than {max} redactions"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_list(&self, spans: &[InputSpan]) -> Result<()> {
+        self.check_spans(spans.len())
+    }
+
+    /// Append one resolved span's replacement for the current stage text.
+    fn render(&self, span: &Resolved, text: &str, out: &mut String) {
+        render_span(&self.rules, &self.salt, span, text, out);
+    }
+}
+
+fn render_span(rules: &[CompiledRule], salt: &str, span: &Resolved, text: &str, out: &mut String) {
+    let winner = span.winner;
+    let rule = &rules[winner.rule];
+    let expanded = span.start != winner.start || span.end != winner.end;
+    if let Replace::MaskCapture(mask) = &rule.replace {
+        match winner.cap {
+            Some(cap) if !expanded => {
+                out.push_str(&text[span.start..cap.0]);
+                out.push_str(mask);
+                out.push_str(&text[cap.1..span.end]);
+            }
+            // A fail-closed merge grew past the winning rule's own bounds,
+            // so the capture frame no longer describes the union: mask it.
+            _ => out.push_str(mask),
+        }
+        return;
+    }
+    // The slice the replacement targets: the capture for a frame-preserving
+    // rule (`context` redact_target="value", `kv` preserve_key), the whole
+    // resolved span otherwise — including the fail-closed union a merge
+    // produced. KV's Drop deliberately removes the whole pair; a context
+    // Drop still honours its independent value/full target.
+    let targets_capture = rule.replace_capture
+        && !expanded
+        && match rule.replace {
+            Replace::Drop => matches!(rule.kind, RuleKind::Context { .. }),
+            Replace::MaskCapture(_) => false,
+            _ => true,
+        };
+    let (window_start, window_end) = match winner.cap {
+        Some(cap) if targets_capture => cap,
+        _ => (span.start, span.end),
+    };
+    let value = match &rule.replace {
+        Replace::Literal(value) => value.clone(),
+        Replace::Template(template) => render_template(template, &rule.label, &rule.name),
+        Replace::Token(prefix) => {
+            let digest = pii_impl::token_digest(salt, &text[window_start..window_end]);
+            format!("{}~{digest}", prefix.as_deref().unwrap_or(""))
+        }
+        Replace::Drop => String::new(),
+        Replace::MaskCapture(_) => unreachable!("handled above"),
+    };
+    out.push_str(&text[span.start..window_start]);
+    out.push_str(&value);
+    out.push_str(&text[window_end..span.end]);
+}
+
+/// Render placeholders recognized in the template itself. Metadata is copied
+/// verbatim: a label such as `{rule}` is data, not another substitution pass.
+fn render_template(template: &str, label: &str, rule: &str) -> String {
+    let mut out = String::with_capacity(template.len() + label.len() + rule.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            // Compilation rejects this shape; retaining it verbatim keeps
+            // this renderer total even for a future direct caller.
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        match &after[..close] {
+            "label" => out.push_str(label),
+            "rule" => out.push_str(rule),
+            // Compilation rejects unknown placeholders. Copy an unknown one
+            // rather than silently deleting metadata if this helper changes.
+            _ => {
+                out.push_str(&rest[open..]);
+                return out;
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The radix width of [`order_by_key`]: eleven bits per pass, so a 64-bit
+/// key is ordered in six stable counting passes.
+const ORDER_RADIX_BITS: usize = 11;
+const ORDER_RADIX: usize = 1 << ORDER_RADIX_BITS;
+
+/// The ascending order of `keys`, in linear time: a stable LSD radix sort
+/// over eleven-bit digits. Every key the engine orders is a position in a
+/// text whose length bounds it, and a dense report has as many keys as
+/// bytes, so the comparison sort this replaces would be the only
+/// superlinear step left in a scan.
+fn order_by_key(keys: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    let mut buffer = vec![0usize; keys.len()];
+    let mut counts = [0usize; ORDER_RADIX];
+    let mut shift = 0;
+    while shift < usize::BITS as usize {
+        counts.fill(0);
+        for &index in &order {
+            counts[(keys[index] >> shift) & (ORDER_RADIX - 1)] += 1;
+        }
+        let mut position = 0;
+        for count in &mut counts {
+            let next = position + *count;
+            *count = position;
+            position = next;
+        }
+        for &index in &order {
+            let digit = (keys[index] >> shift) & (ORDER_RADIX - 1);
+            buffer[counts[digit]] = index;
+            counts[digit] += 1;
+        }
+        std::mem::swap(&mut order, &mut buffer);
+        shift += ORDER_RADIX_BITS;
+    }
+    order
+}
+
+/// Group overlapping candidates within one stage into fail-closed unions.
+fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
+    // Start order only: the cluster below merges every equal-start and
+    // overlapping candidate, and `beats` is a total order, so the winner
+    // does not depend on the order inside a start.
+    let starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
+    let order = order_by_key(&starts);
+    let mut out: Vec<Resolved> = Vec::new();
+    let mut cluster: Option<(usize, usize, Candidate)> = None;
+    for index in order {
+        let candidate = candidates[index];
+        match &mut cluster {
+            Some((start, end, winner)) if candidate.start < *end => {
+                *end = (*end).max(candidate.end);
+                *start = (*start).min(candidate.start);
+                if beats(&candidate, winner, rules) {
+                    *winner = candidate;
+                }
+            }
+            _ => {
+                if let Some((start, end, winner)) = cluster.take() {
+                    out.push(Resolved { start, end, winner });
+                }
+                cluster = Some((candidate.start, candidate.end, candidate));
+            }
+        }
+    }
+    if let Some((start, end, winner)) = cluster {
+        out.push(Resolved { start, end, winner });
+    }
+    out
+}
+
+/// The winning candidate's ranking: priority desc, original span length
+/// desc, original start asc, rule index asc.
+fn beats(candidate: &Candidate, current: &Candidate, rules: &[CompiledRule]) -> bool {
+    let a = &rules[candidate.rule];
+    let b = &rules[current.rule];
+    let rank_a = (
+        a.priority,
+        candidate.end - candidate.start,
+        std::cmp::Reverse(candidate.start),
+        std::cmp::Reverse(candidate.rule),
+    );
+    let rank_b = (
+        b.priority,
+        current.end - current.start,
+        std::cmp::Reverse(current.start),
+        std::cmp::Reverse(current.rule),
+    );
+    rank_a > rank_b
+}
+
+/// What the enumeration does with one candidate, as the caller's verdict.
+///
+/// `Keep` and `Drop` are ordinary filters; `Skip` exempts a whole segment
+/// region without emitting it; `Stop` is `contains`'s early exit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// Emit it. Contained matches are suppressed by the caller; a partial
+    /// overlap must still reach fail-closed resolution.
+    Keep,
+    /// Drop it but keep walking: a rejected validator verdict is not a
+    /// licence to spend the span.
+    Drop,
+    /// Do not emit it, but spend the span of a segment/kv match: the operator
+    /// declared this region exempt, including anything nested inside it.
+    Skip,
+    /// Emit it and end the walk; nothing later can change the answer.
+    Stop,
+}
+
+/// One rule's candidate enumeration for `text`.
+///
+/// `keep` is the caller's verdict on a candidate: the enumeration emits
+/// only what the caller keeps. For `segment` and `kv`, only an EXEMPT match
+/// consumes its span: any other match can have a partial overlap that extends
+/// beyond it, and spending the span here would hide the tail the fail-closed
+/// union exists to redact (`docs/api.md`, the rule mapping). Every caller
+/// passes the same predicate its own post-pass would apply; the folded lane
+/// maps each candidate back to the original text first so its verdict has the
+/// same meaning.
+fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
+    rule: &CompiledRule,
+    index: usize,
+    text: &str,
+    salt: &str,
+    keep: &mut F,
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    match &rule.kind {
+        RuleKind::Builtin(builtin) => {
+            for (start, end) in builtin.spans(text, salt) {
+                let candidate = Candidate {
+                    start,
+                    end,
+                    cap: None,
+                    rule: index,
+                };
+                match keep(&candidate) {
+                    Verdict::Keep => out.push(candidate),
+                    Verdict::Drop | Verdict::Skip => {}
+                    Verdict::Stop => {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        RuleKind::Prefix {
+            prefixes,
+            min_tail,
+            max_tail,
+            maximal,
+            tail_charset,
+            run_slots,
+            left,
+            right,
+            escape_carveouts,
+        } => {
+            let bytes = text.as_bytes();
+            let mut memo = RunMemo::new(run_slots.clone(), text);
+            for hit in prefixes.find_overlapping_iter(text) {
+                let start = hit.start();
+                let tail_start = hit.end();
+                // A failed left boundary rejects the candidate UNLESS the
+                // glue before it is a complete escape sequence (`%2F`,
+                // `\u0022`, a CSI span): then the marker starts fresh
+                // behind formatting rather than inside a longer token.
+                let escape_glue = *escape_carveouts
+                    && start > 0
+                    && (pii_impl::escape_ends_before(bytes, start)
+                        || pii_impl::ansi_csi_ends_before(bytes, start));
+                if !left.holds_before(text, start) && !escape_glue {
+                    continue;
+                }
+                // The tail is one charset run from `tail_start`; the memo
+                // resolves its end in O(1) after the run's first walk, so a
+                // flood of repeated prefixes sharing one long tail stays
+                // linear.
+                let available = memo.end(tail_charset, bytes, tail_start) - tail_start;
+                let count = match max_tail {
+                    Some(limit) => available.min(*limit),
+                    None => available,
+                };
+                if count < *min_tail {
+                    continue;
+                }
+                let mut end = tail_start + count;
+                if !*maximal {
+                    end = tail_start + *min_tail;
+                }
+                if !text.is_char_boundary(end) {
+                    if !*maximal {
+                        continue;
+                    }
+                    end = floor_char_boundary(text, end);
+                    if end - tail_start < *min_tail {
+                        continue;
+                    }
+                }
+                if !right.holds_after(text, end) {
+                    continue;
+                }
+                let candidate = Candidate {
+                    start,
+                    end,
+                    cap: Some((tail_start, end)),
+                    rule: index,
+                };
+                match keep(&candidate) {
+                    Verdict::Keep => out.push(candidate),
+                    Verdict::Drop | Verdict::Skip => {}
+                    Verdict::Stop => {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        RuleKind::Segment {
+            segments,
+            run_slots,
+            left,
+            right,
+        } => {
+            let bytes = text.as_bytes();
+            let mut memo = RunMemo::new(run_slots.clone(), text);
+            let mut pos = 0usize;
+            while pos < text.len() {
+                if left.holds_before(text, pos)
+                    && let Some((end, cap)) = match_segments(segments, bytes, pos, &mut memo)
+                    && end > pos
+                    && right.holds_after(text, end)
+                {
+                    let candidate = Candidate {
+                        start: pos,
+                        end,
+                        cap,
+                        rule: index,
+                    };
+                    // A contained survivor is redundant and the caller
+                    // suppresses it, but a later match can extend beyond this
+                    // one (`aba` in `ababa`). Resume one scalar in so that
+                    // partial overlap reaches the fail-closed union instead
+                    // of leaving its tail behind. An exempt region alone
+                    // spends its span. One attempt per position plus the run
+                    // memo keep that linear.
+                    match keep(&candidate) {
+                        Verdict::Keep => out.push(candidate),
+                        Verdict::Drop => {}
+                        Verdict::Skip => {
+                            pos = end;
+                            continue;
+                        }
+                        Verdict::Stop => {
+                            out.push(candidate);
+                            break;
+                        }
+                    }
+                }
+                pos += next_char(text, pos).map_or(1, char::len_utf8);
+            }
+        }
+        RuleKind::Context {
+            phrases,
+            sep_chars,
+            max_sep_bytes,
+            value_segments,
+            run_slots,
+            left,
+            right,
+        } => {
+            let bytes = text.as_bytes();
+            let mut memo = RunMemo::new(run_slots.clone(), text);
+            for hit in phrases.find_overlapping_iter(text) {
+                let phrase_start = hit.start();
+                let phrase_end = hit.end();
+                if !left.holds_before(text, phrase_start) {
+                    continue;
+                }
+                // The horizontal separator: at most `max_sep_bytes`, never
+                // crossing a line (compile refuses `\n`/`\r` in the set).
+                let mut value_start = phrase_end;
+                let mut sep_bytes = 0usize;
+                while sep_bytes < *max_sep_bytes {
+                    match next_char(text, value_start) {
+                        Some(c)
+                            if sep_chars.contains(&c)
+                                && sep_bytes + c.len_utf8() <= *max_sep_bytes =>
+                        {
+                            sep_bytes += c.len_utf8();
+                            value_start += c.len_utf8();
+                        }
+                        _ => break,
+                    }
+                }
+                // The separator is what makes a trigger a context: zero
+                // separator bytes is `mrnabc`, an identifier, not a field.
+                if sep_bytes == 0 {
+                    continue;
+                }
+                let Some((value_end, _)) =
+                    match_segments(value_segments, bytes, value_start, &mut memo)
+                else {
+                    continue;
+                };
+                if !right.holds_after(text, value_end) {
+                    continue;
+                }
+                // The match is always the full phrase..value frame (so a
+                // report names what the rule matched and `mask_capture`
+                // can preserve the frame); `redact_target` decides whether
+                // a literal/template/token replacement replaces only the
+                // value (`replace_capture`) or the whole frame.
+                let candidate = Candidate {
+                    start: phrase_start,
+                    end: value_end,
+                    cap: Some((value_start, value_end)),
+                    rule: index,
+                };
+                match keep(&candidate) {
+                    Verdict::Keep => out.push(candidate),
+                    Verdict::Drop | Verdict::Skip => {}
+                    Verdict::Stop => {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        RuleKind::Kv {
+            keys,
+            key_match,
+            separators,
+            anchors,
+            allow_spaces,
+            quote_modes,
+            case_insensitive,
+        } => {
+            kv_candidates(
+                index,
+                text,
+                keys,
+                *key_match,
+                separators,
+                anchors,
+                *allow_spaces,
+                quote_modes,
+                *case_insensitive,
+                &mut out,
+                keep,
+            );
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_candidates(
+    index: usize,
+    text: &str,
+    keys: &[String],
+    key_match: KeyMatch,
+    separators: &str,
+    anchors: &[Anchor],
+    allow_spaces: bool,
+    quote_modes: &[QuoteMode],
+    case_insensitive: bool,
+    out: &mut Vec<Candidate>,
+    keep: &mut impl FnMut(&Candidate) -> Verdict,
+) {
+    let bytes = text.as_bytes();
+    let mut consumed = 0usize;
+    // A rejected candidate does not spend its value, so the delimiters
+    // inside it are enumerated too and each asks for the end of the run it
+    // starts in. Nested `unquoted` candidates share one run end (the class
+    // excludes whitespace and separators but neither `=` nor `:`); quoted
+    // walks are disjoint. The memo keeps a delimiter-dense rejection linear:
+    // a walk is only performed at a start at or past the memoized run's end,
+    // so the walks are disjoint.
+    let mut unquoted = UnquotedRuns::default();
+    for delim in memchr2_iter(b'=', b':', bytes) {
+        if delim < consumed {
+            continue;
+        }
+        let mut key_end = delim;
+        if allow_spaces {
+            while key_end > consumed && matches!(bytes[key_end - 1], b' ' | b'\t') {
+                key_end -= 1;
+            }
+        }
+        // A quoted key's closing quote is framing, not part of the key.
+        // `Anchor::Json` checks it at `key_end`, after this adjustment.
+        if key_end > consumed && matches!(bytes[key_end - 1], b'"' | b'\'') {
+            key_end -= 1;
+            if key_end > consumed && bytes[key_end - 1] == b'\\' {
+                key_end -= 1;
+            }
+        }
+        let mut found = None;
+        for key in keys {
+            let Some(key_start) = key_end.checked_sub(key.len()) else {
+                continue;
+            };
+            if key_start < consumed {
+                continue;
+            }
+            let slice = &bytes[key_start..key_end];
+            let matches = if case_insensitive {
+                slice.eq_ignore_ascii_case(key.as_bytes())
+            } else {
+                slice == key.as_bytes()
+            };
+            if !matches {
+                continue;
+            }
+            let boundary = match key_match {
+                KeyMatch::Substring => true,
+                KeyMatch::Exact => key_start == 0 || !is_key_continue(bytes[key_start - 1]),
+                KeyMatch::Segment => {
+                    key_start == 0
+                        || !is_key_continue(bytes[key_start - 1])
+                        || separators.as_bytes().contains(&bytes[key_start - 1])
+                }
+            };
+            if boundary {
+                found = Some(key_start);
+                break;
+            }
+        }
+        let Some(key_start) = found else { continue };
+        if !anchors.is_empty()
+            && !anchors
+                .iter()
+                .any(|anchor| anchor.holds(bytes, key_start, key_end))
+        {
+            continue;
+        }
+        let mut value_start = delim + 1;
+        if allow_spaces {
+            while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
+                value_start += 1;
+            }
+        }
+        // Overlapping quote grammars must not make caller order a secrecy
+        // decision: ordinary `single` closes on the first half of a libpq
+        // doubled quote, while `libpq_single` consumes the whole value.
+        let Some(value_end) = quote_modes
+            .iter()
+            .filter_map(|mode| match mode {
+                QuoteMode::Unquoted => unquoted.end(bytes, value_start),
+                mode => mode.value_end(bytes, value_start),
+            })
+            .max()
+        else {
+            continue;
+        };
+        let candidate = Candidate {
+            start: key_start,
+            end: value_end,
+            cap: Some((value_start, value_end)),
+            rule: index,
+        };
+        // An allowlisted pair is the operator declaring the region safe and
+        // spends its value. Every other verdict leaves later delimiters
+        // visible: a nested pair can extend beyond this one when this
+        // unquoted value ends at its opening quote, so consuming a survivor
+        // would expose that quoted tail. The caller suppresses contained
+        // survivors; resolution unions the partial overlaps.
+        match keep(&candidate) {
+            Verdict::Keep => out.push(candidate),
+            Verdict::Drop => {}
+            Verdict::Skip => consumed = value_end,
+            Verdict::Stop => {
+                out.push(candidate);
+                return;
+            }
+        }
+    }
+}
+
+/// The key-continuation class for `kv` boundaries: a key char or a
+/// separator that is also a word-ish connector.
+fn is_key_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+// --- compilation -----------------------------------------------------------
+
+/// Compile one rule, returning it and its spec-byte weight.
+fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
+    let RuleSpec {
+        name,
+        label,
+        priority,
+        stage,
+        validator,
+        allow_prefixes,
+        allow_exact,
+        replace,
+        kind,
+    } = spec;
+    let context = |field: &str| format!("rule {index} ({name}): {field}");
+    if name.is_empty() {
+        return Err(RedactorError::new(context("name must be non-empty")));
+    }
+    if stage > 3 {
+        return Err(RedactorError::new(context("stage must be in 0..=3")));
+    }
+    let label = label.unwrap_or_else(|| name.clone());
+    let mut spec_bytes = name.len() + label.len();
+    spec_bytes += check_allowlist(&allow_prefixes, "allow_prefixes", &name)?;
+    spec_bytes += check_allowlist(&allow_exact, "allow_exact", &name)?;
+    let replace = replace.unwrap_or(Replace::Literal("***".to_owned()));
+    replace
+        .validate()
+        .map_err(|err| RedactorError::new(context(err.message())))?;
+    spec_bytes += replace.spec_bytes();
+
+    let (kind, has_capture, replace_capture) = compile_kind(kind, &name, &mut spec_bytes)?;
+    if matches!(replace, Replace::MaskCapture(_)) && !has_capture {
+        return Err(RedactorError::new(context(
+            "mask_capture requires a rule that defines a capture (prefix/context/kv, or a segment marked capture)",
+        )));
+    }
+    if validator.is_some() && matches!(kind, RuleKind::Builtin(_)) {
+        return Err(RedactorError::new(context(
+            "validator is not allowed on a builtin rule",
+        )));
+    }
+    if let Some(validator) = validator
+        && let Some(refusal) = validator.capture_needs_a_bound(&kind)
+    {
+        return Err(RedactorError::new(context(refusal)));
+    }
+    Ok((
+        CompiledRule {
+            name,
+            label,
+            priority,
+            stage,
+            validator,
+            allow_prefixes,
+            allow_exact,
+            replace,
+            replace_capture,
+            kind,
+        },
+        spec_bytes,
+    ))
+}
+
+fn check_allowlist(entries: &[String], field: &str, name: &str) -> Result<usize> {
+    if entries.len() > MAX_ALLOWLIST {
+        return Err(RedactorError::new(format!(
+            "rule {name}: {field} has {} entries (maximum {MAX_ALLOWLIST})",
+            entries.len()
+        )));
+    }
+    let mut bytes = 0usize;
+    for entry in entries {
+        if entry.is_empty() {
+            return Err(RedactorError::new(format!(
+                "rule {name}: {field} entries must be non-empty"
+            )));
+        }
+        bytes += entry.len();
+    }
+    Ok(bytes)
+}
+
+fn compile_kind(
+    kind: RuleSpecKind,
+    name: &str,
+    spec_bytes: &mut usize,
+) -> Result<(RuleKind, bool, bool)> {
+    let context = |field: &str| format!("rule {name}: {field}");
+    match kind {
+        RuleSpecKind::Builtin { builtin } => Ok((RuleKind::Builtin(builtin), false, false)),
+        RuleSpecKind::Prefix {
+            prefixes,
+            min_tail,
+            max_tail,
+            maximal,
+            tail_charset,
+            case_insensitive,
+            left,
+            right,
+            escape_carveouts,
+        } => {
+            if prefixes.is_empty() {
+                return Err(RedactorError::new(context("prefixes must be non-empty")));
+            }
+            for prefix in &prefixes {
+                if prefix.is_empty() {
+                    return Err(RedactorError::new(context(
+                        "prefix entries must be non-empty",
+                    )));
+                }
+                *spec_bytes += prefix.len();
+            }
+            if min_tail == 0 {
+                return Err(RedactorError::new(context("min_tail must be >= 1")));
+            }
+            if max_tail.is_some_and(|max| max < min_tail) {
+                return Err(RedactorError::new(context("max_tail must be >= min_tail")));
+            }
+            *spec_bytes += tail_charset.spec_bytes() + left.spec_bytes() + right.spec_bytes();
+            let automaton = build_automaton(&prefixes, case_insensitive)
+                .map_err(|err| RedactorError::new(context(&err)))?;
+            Ok((
+                RuleKind::Prefix {
+                    prefixes: automaton,
+                    min_tail,
+                    max_tail,
+                    maximal,
+                    run_slots: vec![tail_charset.clone()],
+                    tail_charset,
+                    left,
+                    right,
+                    escape_carveouts,
+                },
+                true,
+                false,
+            ))
+        }
+        RuleSpecKind::Segment {
+            segments,
+            case_insensitive,
+            left,
+            right,
+        } => {
+            check_segments(&segments, name, spec_bytes)?;
+            *spec_bytes += left.spec_bytes() + right.spec_bytes();
+            let mut captures = 0usize;
+            for segment in &segments {
+                if segment.capture() {
+                    captures += 1;
+                }
+            }
+            if captures > 1 {
+                return Err(RedactorError::new(context(
+                    "at most one segment may set capture",
+                )));
+            }
+            let segments = apply_case(segments, case_insensitive);
+            let run_slots = run_charsets(&segments);
+            Ok((
+                RuleKind::Segment {
+                    segments,
+                    run_slots,
+                    left,
+                    right,
+                },
+                captures == 1,
+                false,
+            ))
+        }
+        RuleSpecKind::Context {
+            phrases,
+            value_segments,
+            sep_chars,
+            max_sep_bytes,
+            case_insensitive,
+            left,
+            right,
+            target,
+        } => {
+            if phrases.is_empty() {
+                return Err(RedactorError::new(context("phrases must be non-empty")));
+            }
+            for phrase in &phrases {
+                if phrase.is_empty() {
+                    return Err(RedactorError::new(context(
+                        "phrase entries must be non-empty",
+                    )));
+                }
+                *spec_bytes += phrase.len();
+            }
+            if max_sep_bytes == 0 || max_sep_bytes > MAX_SEP_BYTES {
+                return Err(RedactorError::new(format!(
+                    "rule {name}: max_sep_bytes must be in 1..={MAX_SEP_BYTES}"
+                )));
+            }
+            if sep_chars.len() > MAX_SEP_BYTES {
+                return Err(RedactorError::new(format!(
+                    "rule {name}: sep_chars is longer than {MAX_SEP_BYTES} bytes"
+                )));
+            }
+            let sep: Vec<char> = sep_chars.chars().collect();
+            if sep.iter().any(|&c| c == '\n' || c == '\r') {
+                return Err(RedactorError::new(context(
+                    "sep_chars must not contain a newline or carriage return",
+                )));
+            }
+            *spec_bytes += sep_chars.len() + left.spec_bytes() + right.spec_bytes();
+            check_segments(&value_segments, name, spec_bytes)?;
+            if value_segments
+                .iter()
+                .filter(|segment| segment.capture())
+                .count()
+                > 1
+            {
+                return Err(RedactorError::new(context(
+                    "at most one segment may set capture",
+                )));
+            }
+            let automaton = build_automaton(&phrases, case_insensitive)
+                .map_err(|err| RedactorError::new(context(&err)))?;
+            let replace_capture = target == RedactTarget::Value;
+            let value_segments = apply_case(value_segments, case_insensitive);
+            let run_slots = run_charsets(&value_segments);
+            Ok((
+                RuleKind::Context {
+                    phrases: automaton,
+                    sep_chars: sep,
+                    max_sep_bytes,
+                    value_segments,
+                    run_slots,
+                    left,
+                    right,
+                },
+                true,
+                replace_capture,
+            ))
+        }
+        RuleSpecKind::Kv {
+            keys,
+            key_match,
+            separators,
+            anchors,
+            allow_spaces,
+            quote_modes,
+            case_insensitive,
+            preserve_key,
+        } => {
+            if keys.is_empty() {
+                return Err(RedactorError::new(context("keys must be non-empty")));
+            }
+            for key in &keys {
+                if key.is_empty() {
+                    return Err(RedactorError::new(context("key entries must be non-empty")));
+                }
+                *spec_bytes += key.len();
+            }
+            if quote_modes.is_empty() {
+                return Err(RedactorError::new(context("quote_modes must be non-empty")));
+            }
+            if key_match == KeyMatch::Segment && separators.is_empty() {
+                return Err(RedactorError::new(context(
+                    "separators must be non-empty for segment key matching",
+                )));
+            }
+            if !separators.is_ascii() {
+                return Err(RedactorError::new(context("separators must be ASCII")));
+            }
+            if separators.len() > MAX_SEP_BYTES {
+                return Err(RedactorError::new(context(&format!(
+                    "separators is longer than {MAX_SEP_BYTES} bytes"
+                ))));
+            }
+            *spec_bytes += separators.len();
+            // Longest key first, so a suffix key can never pre-empt the
+            // longer key it is a suffix of at the same delimiter.
+            let mut keys = keys;
+            keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+            Ok((
+                RuleKind::Kv {
+                    keys,
+                    key_match,
+                    separators,
+                    anchors,
+                    allow_spaces,
+                    quote_modes,
+                    case_insensitive,
+                },
+                true,
+                preserve_key,
+            ))
+        }
+    }
+}
+
+/// The distinct charsets a segment sequence resolves runs for, in first-use
+/// order: every `Run`/`Delimited` charset (`RunMemo`'s slots).
+fn run_charsets(segments: &[Seg]) -> Vec<Charset> {
+    fn collect(seg: &Seg, out: &mut Vec<Charset>) {
+        match seg {
+            Seg::Run { charset, .. } => {
+                if !out.contains(charset) {
+                    out.push(charset.clone());
+                }
+            }
+            Seg::Delimited { charset, .. } => {
+                if !out.contains(charset) {
+                    out.push(charset.clone());
+                }
+            }
+            Seg::Repeat { item, .. } => collect(item, out),
+            Seg::Literal { .. } => {}
+        }
+    }
+    let mut out = Vec::new();
+    for segment in segments {
+        collect(segment, &mut out);
+    }
+    out
+}
+
+fn check_segments(segments: &[Seg], name: &str, spec_bytes: &mut usize) -> Result<()> {
+    if segments.is_empty() || segments.len() > MAX_SEGMENTS {
+        return Err(RedactorError::new(format!(
+            "rule {name}: segments must hold 1..={MAX_SEGMENTS} entries"
+        )));
+    }
+    let mut remaining = MAX_SEGMENTS;
+    for segment in segments {
+        segment
+            .validate(&mut remaining)
+            .map_err(|err| RedactorError::new(format!("rule {name}: {}", err.message())))?;
+        *spec_bytes += segment.spec_bytes();
+    }
+    Ok(())
+}
+
+/// Fold a rule-level `case_insensitive` into its literal segments (a
+/// segment's own flag is additive).
+fn apply_case(segments: Vec<Seg>, case_insensitive: bool) -> Vec<Seg> {
+    if !case_insensitive {
+        return segments;
+    }
+    segments
+        .into_iter()
+        .map(|segment| match segment {
+            Seg::Literal {
+                value,
+                case_insensitive: _,
+                capture,
+            } => Seg::Literal {
+                value,
+                case_insensitive: true,
+                capture,
+            },
+            Seg::Repeat {
+                item,
+                min,
+                max,
+                sep,
+                capture,
+            } => Seg::Repeat {
+                item: Box::new(apply_case(vec![*item], true).remove(0)),
+                min,
+                max,
+                sep,
+                capture,
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn build_automaton(
+    patterns: &[String],
+    case_insensitive: bool,
+) -> std::result::Result<AhoCorasick, String> {
+    AhoCorasickBuilder::new()
+        // Overlapping iteration must see every configured alternative: a
+        // leftmost-longest hit can fail its tail while a shorter one fires.
+        .match_kind(MatchKind::Standard)
+        .ascii_case_insensitive(case_insensitive)
+        .build(patterns)
+        .map_err(|err| format!("could not build the pattern automaton: {err}"))
+}
+
+// --- offset mapping --------------------------------------------------------
+
+/// The original position of `pos` in a stitched text: verbatim stretches
+/// map affinely, replaced stretches collapse to their source span.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    cur_start: usize,
+    cur_end: usize,
+    orig_start: usize,
+    orig_end: usize,
+    verbatim: bool,
+}
+
+struct OriginMap {
+    pieces: Vec<Piece>,
+    len: usize,
+}
+
+impl OriginMap {
+    fn identity(len: usize) -> Self {
+        Self {
+            pieces: vec![Piece {
+                cur_start: 0,
+                cur_end: len,
+                orig_start: 0,
+                orig_end: len,
+                verbatim: true,
+            }],
+            len,
+        }
+    }
+
+    /// Splice this stage's `spans` (current coordinates, start ordered and
+    /// disjoint) into three pieces per span, and report them in input
+    /// coordinates. Every position asked of the map is non-decreasing, so
+    /// both sweeps below advance their piece cursor forward only: the
+    /// staged report stays linear, where a per-position binary search
+    /// would make it O(spans log pieces).
+    fn splice(&self, spans: &[Resolved], lengths: &[usize]) -> (Vec<InputSpan>, Self) {
+        let mut pieces = Vec::with_capacity(self.pieces.len() + spans.len() + 1);
+        let mut mapped = Vec::with_capacity(spans.len());
+        let mut new_len = 0usize;
+        let mut map_cursor = 0usize;
+        let mut copy_cursor = 0usize;
+        let mut cursor = 0usize;
+        for (span, &length) in spans.iter().zip(lengths) {
+            let start = self.map_pos(&mut map_cursor, span.start);
+            let end = self.map_end_pos(&mut map_cursor, span.end);
+            mapped.push(InputSpan {
+                start,
+                end,
+                rule: span.winner.rule,
+            });
+            self.copy(
+                &mut copy_cursor,
+                cursor,
+                span.start,
+                &mut pieces,
+                &mut new_len,
+            );
+            pieces.push(Piece {
+                cur_start: new_len,
+                cur_end: new_len + length,
+                orig_start: start,
+                orig_end: end,
+                verbatim: false,
+            });
+            new_len += length;
+            cursor = span.end;
+        }
+        self.copy(
+            &mut copy_cursor,
+            cursor,
+            self.len,
+            &mut pieces,
+            &mut new_len,
+        );
+        (
+            mapped,
+            Self {
+                pieces,
+                len: new_len,
+            },
+        )
+    }
+
+    /// The original position of a span start, advancing `cursor` (a piece
+    /// index) forward. Callers ask in non-decreasing order. At a zero-length
+    /// replacement, a start belongs to the text after the replacement.
+    fn map_pos(&self, cursor: &mut usize, pos: usize) -> usize {
+        self.map_boundary(cursor, pos, false)
+    }
+
+    /// The original position of a span end. Unlike a start, an end exactly
+    /// before a zero-length replacement must stay before the dropped source
+    /// bytes rather than expanding the reported span through them.
+    fn map_end_pos(&self, cursor: &mut usize, pos: usize) -> usize {
+        self.map_boundary(cursor, pos, true)
+    }
+
+    fn map_boundary(&self, cursor: &mut usize, pos: usize, is_end: bool) -> usize {
+        if pos >= self.len {
+            if is_end {
+                // Trailing drops have no current-text width. An end at the
+                // current EOF belongs before those drops, not after them.
+                let mut index = self.pieces.len().saturating_sub(1);
+                while index > 0 && self.pieces[index].cur_start == self.pieces[index].cur_end {
+                    index -= 1;
+                }
+                return self.pieces[index].orig_end;
+            }
+            return self.pieces.last().map_or(pos, |piece| piece.orig_end);
+        }
+        while *cursor + 1 < self.pieces.len() {
+            let piece = &self.pieces[*cursor];
+            // An END belongs to the piece that ends at this boundary. For a
+            // verbatim piece that is naturally before any following drop;
+            // for a replacement it retains the replacement's whole source
+            // interval. A START instead belongs to the piece after every
+            // replacement/drop ending here.
+            if piece.cur_end < pos || (!is_end && piece.cur_end == pos) {
+                *cursor += 1;
+            } else {
+                break;
+            }
+        }
+        let piece = &self.pieces[*cursor];
+        if piece.verbatim {
+            piece.orig_start + (pos - piece.cur_start)
+        } else if !is_end || pos <= piece.cur_start {
+            // A later span that STARTS inside this replacement still
+            // derives from the replacement's whole source span. Mapping
+            // that start to orig_end would collapse a span contained in
+            // the replacement to zero width.
+            piece.orig_start
+        } else {
+            piece.orig_end
+        }
+    }
+
+    /// Append the map of the current-text range `[from, to)` as pieces,
+    /// advancing `cursor` forward (callers pass non-decreasing ranges).
+    /// Zero-width pieces at either boundary are retained: a later span END at
+    /// that boundary must still stop before the source bytes they replaced.
+    fn copy(
+        &self,
+        cursor: &mut usize,
+        from: usize,
+        to: usize,
+        out: &mut Vec<Piece>,
+        new_len: &mut usize,
+    ) {
+        while *cursor < self.pieces.len() {
+            let piece = &self.pieces[*cursor];
+            if piece.cur_end < from || (piece.cur_end == from && piece.cur_start < piece.cur_end) {
+                *cursor += 1;
+            } else {
+                break;
+            }
+        }
+        while *cursor < self.pieces.len() {
+            let piece = &self.pieces[*cursor];
+            if piece.cur_start > to
+                || (piece.cur_start == to && piece.cur_start < piece.cur_end)
+                || (from == to && piece.cur_start < piece.cur_end)
+            {
+                break;
+            }
+            let start = piece.cur_start.max(from);
+            let end = piece.cur_end.min(to);
+            let (orig_start, orig_end) = if piece.verbatim {
+                (
+                    piece.orig_start + (start - piece.cur_start),
+                    piece.orig_start + (end - piece.cur_start),
+                )
+            } else {
+                (piece.orig_start, piece.orig_end)
+            };
+            out.push(Piece {
+                cur_start: *new_len,
+                cur_end: *new_len + (end - start),
+                orig_start,
+                orig_end,
+                verbatim: piece.verbatim,
+            });
+            *new_len += end - start;
+            if end < piece.cur_end {
+                // The range ends inside this piece: a later range resumes
+                // here, so leave the cursor on it.
+                break;
+            }
+            *cursor += 1;
+        }
+    }
+}
+
+/// Byte offsets to codepoint offsets, in one pass over the text (the
+/// offsets may arrive unsorted and duplicated).
+fn byte_offsets_to_chars(text: &str, offsets: Vec<usize>) -> Vec<usize> {
+    let order = order_by_key(&offsets);
+    let mut out = vec![0usize; offsets.len()];
+    let mut byte = 0usize;
+    let mut chars = 0usize;
+    for index in order {
+        let target = offsets[index].min(text.len());
+        chars += text[byte..target].chars().count();
+        byte = target;
+        out[index] = chars;
+    }
+    out
+}
+
+/// Render every span's byte bounds as codepoint bounds.
+fn to_codepoint_spans(text: &str, mut spans: Vec<SpanInfo>) -> Vec<SpanInfo> {
+    let mut offsets = Vec::with_capacity(spans.len() * 2);
+    for span in &spans {
+        offsets.push(span.start);
+        offsets.push(span.end);
+    }
+    let chars = byte_offsets_to_chars(text, offsets);
+    for (index, span) in spans.iter_mut().enumerate() {
+        span.start = chars[index * 2];
+        span.end = chars[index * 2 + 1];
+    }
+    spans
+}
+
+// --- the key matcher -------------------------------------------------------
+
+/// A compiled sensitive-key matcher: the WFA/Cennan shape, where the
+/// question is "is this metadata key sensitive?" over dotted paths.
+pub struct CompiledKeyMatcher {
+    keys: Vec<String>,
+    exact_keys: Vec<String>,
+    mode: KeyMode,
+    separators: Vec<u8>,
+    case_insensitive: bool,
+}
+
+/// [`CompiledKeyMatcher`]'s match modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMode {
+    Exact,
+    Segment,
+    Substring,
+}
+
+impl KeyMode {
+    pub const NAMES: [&'static str; 3] = ["exact", "segment", "substring"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "exact" => Self::Exact,
+            "segment" => Self::Segment,
+            "substring" => Self::Substring,
+            _ => return None,
+        })
+    }
+}
+
+impl CompiledKeyMatcher {
+    /// Compile the matcher. At least one of `keys`/`exact_keys` must be
+    /// non-empty, no entry may be empty, and `segment` mode needs non-empty
+    /// ASCII separators.
+    pub fn compile(
+        keys: Vec<String>,
+        exact_keys: Vec<String>,
+        mode: KeyMode,
+        separators: String,
+        case_insensitive: bool,
+    ) -> Result<Self> {
+        if keys.is_empty() && exact_keys.is_empty() {
+            return Err(RedactorError::new(
+                "keys and exact_keys cannot both be empty",
+            ));
+        }
+        for key in keys.iter().chain(exact_keys.iter()) {
+            if key.is_empty() {
+                return Err(RedactorError::new("key entries must be non-empty"));
+            }
+        }
+        if mode == KeyMode::Segment && separators.is_empty() {
+            return Err(RedactorError::new(
+                "separators must be non-empty for segment matching",
+            ));
+        }
+        if !separators.is_ascii() {
+            return Err(RedactorError::new("separators must be ASCII"));
+        }
+        Ok(Self {
+            keys,
+            exact_keys,
+            mode,
+            separators: separators.into_bytes(),
+            case_insensitive,
+        })
+    }
+
+    /// The matched pattern in its original registration spelling, or
+    /// `None`. `exact_keys` are checked first (earliest registration index
+    /// wins); then `keys` at the earliest start, longest pattern, earliest
+    /// index.
+    pub fn matching_key(&self, key: &str) -> Option<&str> {
+        let haystack = key.as_bytes();
+        let folded = |pattern: &str| -> Vec<u8> {
+            if self.case_insensitive {
+                pattern.to_ascii_lowercase().into_bytes()
+            } else {
+                pattern.as_bytes().to_vec()
+            }
+        };
+        let text: Vec<u8> = if self.case_insensitive {
+            haystack.to_ascii_lowercase()
+        } else {
+            haystack.to_vec()
+        };
+        for pattern in &self.exact_keys {
+            if text == folded(pattern) {
+                return Some(pattern.as_str());
+            }
+        }
+        let mut best: Option<(usize, std::cmp::Reverse<usize>, usize)> = None;
+        for (index, pattern) in self.keys.iter().enumerate() {
+            let needle = folded(pattern);
+            if needle.len() > text.len() {
+                continue;
+            }
+            let mut start = 0usize;
+            while start + needle.len() <= text.len() {
+                let Some(found) = memmem::find(&text[start..], &needle) else {
+                    break;
+                };
+                let at = start + found;
+                if self.holds(&text, at, needle.len()) {
+                    let rank = (at, std::cmp::Reverse(needle.len()), index);
+                    if best.is_none_or(|current| rank < current) {
+                        best = Some(rank);
+                    }
+                    break;
+                }
+                start = at + 1;
+            }
+        }
+        best.map(|(_, _, index)| self.keys[index].as_str())
+    }
+
+    /// Is `key` sensitive? Exactly `matching_key(key).is_some()`.
+    pub fn is_sensitive(&self, key: &str) -> bool {
+        self.matching_key(key).is_some()
+    }
+
+    fn holds(&self, text: &[u8], start: usize, len: usize) -> bool {
+        match self.mode {
+            KeyMode::Substring => true,
+            KeyMode::Exact => start == 0 && len == text.len(),
+            KeyMode::Segment => {
+                let end = start + len;
+                let left = start == 0 || self.separators.contains(&text[start - 1]);
+                let right = end == text.len() || self.separators.contains(&text[end]);
+                left && right
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(name: &str, kind: RuleSpecKind) -> RuleSpec {
+        RuleSpec {
+            name: name.to_owned(),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: Vec::new(),
+            allow_exact: Vec::new(),
+            replace: None,
+            kind,
+        }
+    }
+
+    fn compile(specs: Vec<RuleSpec>) -> CompiledRedactor {
+        CompiledRedactor::compile(specs, None, None).expect("specs compile")
+    }
+
+    fn scrub(redactor: &CompiledRedactor, text: &str) -> String {
+        redactor.scrub(text).expect("scan runs").into_owned()
+    }
+
+    fn prefix(name: &str, prefixes: &[&str], min_tail: usize) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Prefix {
+                prefixes: prefixes.iter().map(|p| (*p).to_owned()).collect(),
+                min_tail,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Token,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        )
+    }
+
+    fn literal_segments(literals: &[&str]) -> RuleSpecKind {
+        RuleSpecKind::Segment {
+            segments: literals
+                .iter()
+                .map(|value| Seg::Literal {
+                    value: (*value).to_owned(),
+                    case_insensitive: false,
+                    capture: false,
+                })
+                .collect(),
+            case_insensitive: false,
+            left: Boundary::None,
+            right: Boundary::None,
+        }
+    }
+
+    fn context(name: &str, phrases: &[&str], value: Vec<Seg>) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Context {
+                phrases: phrases.iter().map(|p| (*p).to_owned()).collect(),
+                value_segments: value,
+                sep_chars: " \t:#-.".to_owned(),
+                max_sep_bytes: 8,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        )
+    }
+
+    fn run(charset: Charset, min: usize, max: Option<usize>) -> Seg {
+        Seg::Run {
+            charset,
+            min,
+            max,
+            maximal: true,
+            capture: false,
+        }
+    }
+
+    fn custom(chars: &str) -> Charset {
+        Charset::from_chars(chars).expect("ascii charset")
+    }
+
+    fn kv_rule(name: &str, keys: &[&str]) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Kv {
+                keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: vec![Anchor::Query, Anchor::Conninfo],
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        )
+    }
+
+    // --- builtin + staged pipeline -----------------------------------------
+
+    #[test]
+    fn warden_fs_path_is_staged_after_uri_userinfo() {
+        let redactor = compile(vec![
+            rule(
+                "uri_userinfo",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Log(LogRule::UriUserinfo),
+                },
+            ),
+            RuleSpec {
+                stage: 1,
+                allow_prefixes: vec!["/v1/".to_owned(), "/admin/".to_owned(), "/api/".to_owned()],
+                replace: Some(Replace::Literal("[removed]".to_owned())),
+                ..rule(
+                    "fs_path",
+                    RuleSpecKind::Segment {
+                        segments: vec![
+                            Seg::Literal {
+                                value: "/".to_owned(),
+                                case_insensitive: false,
+                                capture: false,
+                            },
+                            Seg::Delimited {
+                                delim: b'/',
+                                charset: Charset::PathSeg,
+                                min_parts: 1,
+                                max_parts: None,
+                                min_part_len: 1,
+                                max_part_len: None,
+                                trailing_delim: false,
+                                capture: false,
+                            },
+                        ],
+                        case_insensitive: false,
+                        left: Boundary::Exclude(custom(":/")),
+                        right: Boundary::None,
+                    },
+                )
+            },
+        ]);
+        assert_eq!(
+            scrub(&redactor, "https://user:pass@host/var/app/file.py"),
+            "https://user:***@host[removed]"
+        );
+        assert_eq!(
+            scrub(&redactor, "https://user:pass@host/v1/file.py"),
+            "https://user:***@host/v1/file.py"
+        );
+    }
+
+    #[test]
+    fn taskq_hold_tokens_and_bare_auth_schemes() {
+        let hold = rule(
+            "hold_token",
+            RuleSpecKind::Prefix {
+                prefixes: [
+                    "sk-", "sk_", "sk.", "pk-", "pk_", "pk.", "rk-", "rk_", "rk.",
+                ]
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
+                min_tail: 7,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::TokenDot,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        let mut bearer = context(
+            "bare_auth",
+            &["bearer", "basic", "token"],
+            vec![run(Charset::NonWsDelim, 16, None)],
+        );
+        bearer.validator = Some(Validator::HasDigit);
+        bearer.label = Some("auth".to_owned());
+        let redactor = compile(vec![hold, bearer]);
+        assert_eq!(scrub(&redactor, "account=sk-12345678"), "account=***");
+        assert_eq!(scrub(&redactor, "ask-12345678"), "ask-12345678");
+        assert_eq!(scrub(&redactor, "approve"), "approve");
+        assert_eq!(scrub(&redactor, "Bearer tok1234567890abcdef"), "Bearer ***");
+        assert_eq!(
+            scrub(&redactor, "token revocation-algorithm"),
+            "token revocation-algorithm"
+        );
+    }
+
+    #[test]
+    fn warden_compliance_detectors() {
+        let mrn = context(
+            "mrn",
+            &["mrn", "medical record no"],
+            vec![run(
+                custom("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"),
+                6,
+                Some(10),
+            )],
+        );
+        let mut npi = context("npi", &["npi"], vec![run(Charset::Digits, 10, Some(10))]);
+        npi.validator = Some(Validator::UsNpiLuhn);
+        let mut routing = context(
+            "bank_routing",
+            &["routing number"],
+            vec![run(Charset::Digits, 9, Some(9))],
+        );
+        routing.validator = Some(Validator::UsAbaRouting);
+        let passport = context(
+            "passport",
+            &["passport", "passport no"],
+            vec![run(Charset::UpperAlnum, 6, Some(9))],
+        );
+        let license = context(
+            "driver_license",
+            &["driver's license", "drivers license"],
+            vec![run(Charset::UpperAlnum, 6, Some(10))],
+        );
+        let mut dob = context(
+            "date_of_birth",
+            &["dob", "date of birth"],
+            vec![run(custom("0123456789/-"), 8, Some(10))],
+        );
+        dob.validator = Some(Validator::CalendarDate);
+        let diagnosis = rule(
+            "diagnosis_code",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    run(custom("ABCDEFGHIJKLMNOPQRSTVWXYZ"), 1, Some(1)),
+                    run(Charset::Digits, 2, Some(2)),
+                    Seg::Literal {
+                        value: ".".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    run(Charset::UpperAlnum, 1, Some(4)),
+                ],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        let mut coordinates = rule(
+            "coordinates",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    // Bounded: a `geo_coordinates` capture may not be both
+                    // unbounded and comma-bearing (compile refuses the
+                    // quadratic shape), and a coordinate pair's text is
+                    // short. The assertions below are unchanged.
+                    run(custom("-0123456789."), 1, Some(24)),
+                    Seg::Literal {
+                        value: ", ".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    run(custom("-0123456789."), 1, Some(24)),
+                ],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        coordinates.validator = Some(Validator::GeoCoordinates);
+
+        let redactor = compile(vec![
+            mrn,
+            npi,
+            routing,
+            passport,
+            license,
+            dob,
+            diagnosis,
+            coordinates,
+        ]);
+        assert_eq!(scrub(&redactor, "mrn 12345678"), "mrn ***");
+        assert_eq!(
+            scrub(&redactor, "medical record no: AB-12345"),
+            "medical record no: ***"
+        );
+        assert_eq!(scrub(&redactor, "mrn 123"), "mrn 123");
+        assert_eq!(scrub(&redactor, "npi: 1234567893"), "npi: ***");
+        assert_eq!(scrub(&redactor, "npi: 1234567890"), "npi: 1234567890");
+        assert_eq!(
+            scrub(&redactor, "routing number: 021000021"),
+            "routing number: ***"
+        );
+        assert_eq!(
+            scrub(&redactor, "routing number: 021000022"),
+            "routing number: 021000022"
+        );
+        assert_eq!(
+            scrub(&redactor, "passport no: AB1234567"),
+            "passport no: ***"
+        );
+        assert_eq!(
+            scrub(&redactor, "driver's license # D12345678"),
+            "driver's license # ***"
+        );
+        assert_eq!(scrub(&redactor, "DOB: 02/29/2024"), "DOB: ***");
+        assert_eq!(scrub(&redactor, "DOB: 02/29/2023"), "DOB: 02/29/2023");
+        assert_eq!(scrub(&redactor, "J45.909"), "***");
+        assert_eq!(scrub(&redactor, "U07.1"), "U07.1");
+        assert_eq!(scrub(&redactor, "37.7749, -122.4194"), "***");
+        assert_eq!(scrub(&redactor, "95.1234, 10.1234"), "95.1234, 10.1234");
+    }
+
+    #[test]
+    fn warden_supplemental_query_and_spaced_libpq_kv() {
+        let query = rule(
+            "query_creds",
+            RuleSpecKind::Kv {
+                keys: ["api-key", "password", "client_secret", "sharedaccesskey"]
+                    .iter()
+                    .map(|k| (*k).to_owned())
+                    .collect(),
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: vec![Anchor::Query],
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        );
+        let conninfo = rule(
+            "conninfo_creds",
+            RuleSpecKind::Kv {
+                keys: ["pwd", "password"]
+                    .iter()
+                    .map(|k| (*k).to_owned())
+                    .collect(),
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: vec![Anchor::Conninfo],
+                allow_spaces: true,
+                quote_modes: vec![QuoteMode::LibpqSingle, QuoteMode::Double],
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        );
+        let redactor = compile(vec![query, conninfo]);
+        assert_eq!(
+            scrub(
+                &redactor,
+                "?api-key=k1;password=p2&client_secret=s3&sharedaccesskey=a4&ok=1"
+            ),
+            "?api-key=***;password=***&client_secret=***&sharedaccesskey=***&ok=1"
+        );
+        assert_eq!(
+            scrub(&redactor, "host=db pwd = 'my''pass' password = \"secret\""),
+            "host=db pwd = *** password = ***"
+        );
+    }
+
+    #[test]
+    fn wfa_builtin_secret_rules_catch_vendor_material() {
+        let redactor = compile(vec![
+            rule(
+                "pem",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Secret(SecretRules::PEM_KEY_TRUNCATED),
+                },
+            ),
+            rule(
+                "airtable",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Secret(SecretRules::AIRTABLE_TOKEN),
+                },
+            ),
+            rule(
+                "sendgrid",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Secret(SecretRules::SENDGRID_KEY),
+                },
+            ),
+            rule(
+                "webhook",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Secret(SecretRules::WEBHOOK_SECRET),
+                },
+            ),
+        ]);
+        let airtable = format!("pat{}.{}", "A".repeat(14), "0123456789abcdef".repeat(4));
+        let sendgrid = format!("SG.{}.{}", "B".repeat(22), "C".repeat(43));
+        let webhook = format!("whsec_{}", "D".repeat(32));
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIabc\n";
+        let text = format!("{airtable} {sendgrid} {webhook} {pem}");
+        let out = scrub(&redactor, &text);
+        assert_eq!(out, "*** *** *** ***");
+    }
+
+    // --- replacements -------------------------------------------------------
+
+    #[test]
+    fn token_digests_are_pinned_for_every_salt_spelling() {
+        let rule_for = |name: &str| {
+            rule(
+                name,
+                RuleSpecKind::Prefix {
+                    prefixes: vec!["secret".to_owned()],
+                    min_tail: 6,
+                    max_tail: None,
+                    maximal: true,
+                    tail_charset: Charset::Token,
+                    case_insensitive: false,
+                    left: Boundary::Token,
+                    right: Boundary::None,
+                    escape_carveouts: false,
+                },
+            )
+        };
+        let with = |salt: Option<&str>| {
+            let mut spec = rule_for("token");
+            spec.replace = Some(Replace::Token(Some("tok".to_owned())));
+            CompiledRedactor::compile(vec![spec], salt.map(str::to_owned), None).expect("compiles")
+        };
+        assert_eq!(scrub(&with(None), "secret1234567890"), "tok~a53aa2d1d971");
+        assert_eq!(
+            scrub(&with(Some("")), "secret1234567890"),
+            "tok~23f4d99f562b"
+        );
+        assert_eq!(
+            scrub(&with(Some("custom")), "secret1234567890"),
+            "tok~571dab0e0062"
+        );
+        let mut bare = rule_for("token");
+        bare.replace = Some(Replace::Token(None));
+        let bare = CompiledRedactor::compile(vec![bare], None, None).expect("compiles");
+        assert_eq!(scrub(&bare, "secret1234567890"), "~a53aa2d1d971");
+    }
+
+    #[test]
+    fn template_replaces_label_and_rule() {
+        let mut spec = prefix("sk", &["sk-"], 4);
+        spec.label = Some("api key".to_owned());
+        spec.replace = Some(Replace::Template("[{label}/{rule}]".to_owned()));
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "sk-abc12345"), "[api key/sk]");
+    }
+
+    #[test]
+    fn mask_capture_preserves_the_frame_on_every_kind() {
+        // prefix: the tail is captured.
+        let mut prefix_rule = prefix("sk", &["sk-"], 4);
+        prefix_rule.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let redactor = compile(vec![prefix_rule]);
+        assert_eq!(scrub(&redactor, "sk-abc12345"), "sk-***");
+
+        // context: the value is captured, the phrase survives.
+        let mut bearer = context("bearer", &["bearer"], vec![run(Charset::Token, 6, None)]);
+        bearer.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let redactor = compile(vec![bearer]);
+        assert_eq!(scrub(&redactor, "Bearer secret1234567890"), "Bearer ***");
+
+        // kv: the value is captured, key and delimiter survive.
+        let mut password = kv_rule("password", &["password"]);
+        password.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let redactor = compile(vec![password]);
+        assert_eq!(scrub(&redactor, "?password=hunter2"), "?password=***");
+
+        // segment: the marked segment is captured.
+        let mut marked = rule(
+            "card",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "card:".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: Charset::Digits,
+                        min: 4,
+                        max: Some(4),
+                        maximal: false,
+                        capture: true,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        marked.replace = Some(Replace::MaskCapture("#".to_owned()));
+        let redactor = compile(vec![marked]);
+        // The capture sub-span is replaced by the mask once; the frame is
+        // preserved verbatim.
+        assert_eq!(scrub(&redactor, "card:1234"), "card:#");
+    }
+
+    #[test]
+    fn a_validator_checks_the_captured_sub_span() {
+        // The frame ("id:XXXX") is not a Luhn number; the captured value is.
+        let mut spec = rule(
+            "card",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "id:".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: Charset::Digits,
+                        min: 16,
+                        max: Some(16),
+                        maximal: false,
+                        capture: true,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        spec.validator = Some(Validator::Luhn);
+        spec.replace = Some(Replace::Literal("***".to_owned()));
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "id:4111111111111111"), "***");
+        assert_eq!(
+            scrub(&redactor, "id:4111111111111112"),
+            "id:4111111111111112"
+        );
+    }
+
+    #[test]
+    fn escape_carveouts_admit_a_marker_behind_an_escape() {
+        let mut plain = prefix("sk", &["sk-"], 4);
+        plain.kind = match plain.kind {
+            RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left,
+                right,
+                ..
+            } => RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left,
+                right,
+                escape_carveouts: false,
+            },
+            other => other,
+        };
+        assert_eq!(
+            scrub(&compile(vec![plain]), "x%2Fsk-abc12345"),
+            "x%2Fsk-abc12345"
+        );
+        let mut carved = prefix("sk", &["sk-"], 4);
+        carved.kind = match carved.kind {
+            RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left,
+                right,
+                ..
+            } => RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left,
+                right,
+                escape_carveouts: true,
+            },
+            other => other,
+        };
+        assert_eq!(scrub(&compile(vec![carved]), "x%2Fsk-abc12345"), "x%2F***");
+    }
+
+    #[test]
+    fn a_capped_maximal_run_still_stops_at_its_cap() {
+        let rule = rule(
+            "run",
+            RuleSpecKind::Segment {
+                segments: vec![Seg::Run {
+                    charset: Charset::Digits,
+                    min: 1,
+                    max: Some(2),
+                    maximal: true,
+                    capture: false,
+                }],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        let redactor = compile(vec![rule]);
+        // The memo resolves the whole digit run (5 bytes) once; the cap
+        // still bounds each match to two digits. Those capped matches
+        // partially overlap, so fail-closed resolution emits their one union
+        // rather than spending the first match and hiding the later tails.
+        assert_eq!(scrub(&redactor, "12345"), "***");
+    }
+
+    #[test]
+    fn a_long_interior_run_stays_a_non_match() {
+        // The shape a per-start re-walk would make quadratic: every `a`
+        // start reaches the same long run and fails the same literal. The
+        // wall-clock bound is pinned by tests/test_redactor.py's flood cell
+        // (this module must stay off the wall clock: wasm builds have no
+        // ambient source for it).
+        let rule = rule(
+            "field",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "a".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: Charset::Token,
+                        min: 1,
+                        max: None,
+                        maximal: true,
+                        capture: false,
+                    },
+                    Seg::Literal {
+                        value: "x".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        let redactor = compile(vec![rule]);
+        let text = format!("{}{}", "a".repeat(200_000), "b".repeat(200_000));
+        assert_eq!(redactor.scrub(&text).expect("runs"), text);
+    }
+
+    #[test]
+    fn repeat_without_a_separator_concatenates_fixed_width_items() {
+        let rule = rule(
+            "groups",
+            RuleSpecKind::Segment {
+                segments: vec![Seg::Repeat {
+                    item: Box::new(Seg::Run {
+                        charset: Charset::Digits,
+                        min: 2,
+                        max: Some(2),
+                        maximal: false,
+                        capture: false,
+                    }),
+                    min: 3,
+                    max: 3,
+                    sep: None,
+                    capture: false,
+                }],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        let redactor = compile(vec![rule]);
+        assert_eq!(scrub(&redactor, "123456"), "***");
+        assert_eq!(scrub(&redactor, "12345"), "12345");
+    }
+
+    #[test]
+    fn kv_drop_replaces_the_whole_pair_not_just_the_value() {
+        // `preserve_key` is a literal/template/token rule: a Drop removes
+        // the pair, never leaving `password=` behind.
+        let mut spec = kv_rule("password", &["password"]);
+        spec.replace = Some(Replace::Drop);
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "?password=hunter2&x=1"), "?&x=1");
+    }
+
+    // --- the security ordering ---------------------------------------------
+
+    #[test]
+    fn an_allowlisted_high_priority_candidate_cannot_hide_a_secret() {
+        let mut high = prefix("outer", &["aa-"], 4);
+        high.priority = 10;
+        high.allow_prefixes = vec!["aa-AAAA".to_owned()];
+        high.replace = Some(Replace::Literal("[outer]".to_owned()));
+        let mut low = prefix("inner", &["secret"], 5);
+        low.priority = 0;
+        low.kind = match low.kind {
+            RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                right,
+                escape_carveouts,
+                ..
+            } => RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left: Boundary::Word,
+                right,
+                escape_carveouts,
+            },
+            other => other,
+        };
+        let redactor = compile(vec![high, low]);
+        assert_eq!(scrub(&redactor, "aa-AAAA-secret12345"), "aa-AAAA-***");
+    }
+
+    #[test]
+    fn a_validator_rejected_high_priority_candidate_cannot_hide_a_secret() {
+        let mut high = prefix("outer", &["abcdefgh-"], 4);
+        high.priority = 10;
+        high.validator = Some(Validator::Luhn);
+        high.replace = Some(Replace::Literal("[outer]".to_owned()));
+        let mut low = prefix("inner", &["secret"], 3);
+        low.priority = 0;
+        low.kind = match low.kind {
+            RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                right,
+                escape_carveouts,
+                ..
+            } => RuleSpecKind::Prefix {
+                prefixes,
+                min_tail,
+                max_tail,
+                maximal,
+                tail_charset,
+                case_insensitive,
+                left: Boundary::Word,
+                right,
+                escape_carveouts,
+            },
+            other => other,
+        };
+        let redactor = compile(vec![high, low]);
+        assert_eq!(scrub(&redactor, "abcdefgh-secret123"), "abcdefgh-***");
+    }
+
+    #[test]
+    fn a_rejected_high_priority_candidate_neither_merges_nor_suppresses() {
+        let mut outer = rule("outer", literal_segments(&["abcd1fghij"]));
+        outer.priority = 10;
+        outer.validator = Some(Validator::Luhn);
+        outer.replace = Some(Replace::Literal("<A>".to_owned()));
+        // The outer candidate fails its own validator, so it is not a
+        // candidate at resolution time: the inner span fires alone and the
+        // union never includes the rejected bytes.
+        let inner = rule("inner", literal_segments(&["fghijklmno"]));
+        let rejected = compile(vec![outer, inner]);
+        assert_eq!(scrub(&rejected, "abcd1fghijklmno!"), "abcd1***!");
+        // The same pair with a validator that passes merges into [0..15).
+        let mut outer = rule("outer", literal_segments(&["abcd1fghij"]));
+        outer.priority = 10;
+        outer.validator = Some(Validator::HasDigit);
+        outer.replace = Some(Replace::Literal("<A>".to_owned()));
+        let accepted = compile(vec![
+            outer,
+            rule("inner", literal_segments(&["fghijklmno"])),
+        ]);
+        assert_eq!(scrub(&accepted, "abcd1fghijklmno!"), "<A>!");
+    }
+
+    #[test]
+    fn a_segment_rejected_by_its_validator_does_not_spend_its_span() {
+        // The same-rule face of the rule-mapping contract: a segment match
+        // the validator refuses is not the number, so an overlapping match
+        // starting inside it must still be enumerated. Consuming the
+        // rejected span here would leave the input unchanged — the silent
+        // under-redaction this test pins against.
+        let mut card = rule(
+            "card",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Run {
+                        charset: Charset::Digits,
+                        min: 1,
+                        max: None,
+                        maximal: true,
+                        capture: true,
+                    },
+                    Seg::Literal {
+                        value: "x".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        card.validator = Some(Validator::Luhn);
+        let redactor = compile(vec![card]);
+        // The 16-digit match is Luhn-invalid; the 15-digit match one byte
+        // in passes, so a span survives and the output is not the input.
+        assert!(!Validator::Luhn.validate("1378282246310005"));
+        assert!(Validator::Luhn.validate("378282246310005"));
+        let spans = redactor
+            .find_spans("1378282246310005x", false)
+            .expect("scan runs");
+        let geometry: Vec<(usize, usize)> =
+            spans.iter().map(|span| (span.start, span.end)).collect();
+        assert_eq!(geometry, vec![(1, 17)]);
+        assert_ne!(scrub(&redactor, "1378282246310005x"), "1378282246310005x");
+        // Valid suffix matches wholly contained in the first survivor are
+        // redundant, so the unresolved report still contains one span rather
+        // than the whole suffix family.
+        let spans = redactor
+            .find_spans("378282246310005x", false)
+            .expect("scan runs");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, 0);
+    }
+
+    #[test]
+    fn an_allowlisted_segment_region_exempts_what_is_nested_in_it() {
+        // The allowlist is a REGION declaration, not a per-candidate
+        // verdict: `/v1/...` is an API path the operator exempted, so a
+        // shorter match inside that path is not re-examined (the Warden
+        // staged-path rule's contract). The validator lane above is the
+        // opposite case and resumes.
+        let mut exempt = rule(
+            "fs_path",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "/".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Delimited {
+                        delim: b'/',
+                        charset: Charset::PathSeg,
+                        min_parts: 1,
+                        max_parts: None,
+                        min_part_len: 1,
+                        max_part_len: None,
+                        trailing_delim: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::Exclude(custom(":/")),
+                right: Boundary::None,
+            },
+        );
+        exempt.allow_prefixes = vec!["/v1/".to_owned()];
+        let redactor = compile(vec![exempt]);
+        assert_eq!(scrub(&redactor, "host/v1/file.py"), "host/v1/file.py");
+        assert_eq!(scrub(&redactor, "host/var/file.py"), "host***");
+        // The folded lane applies the exemption to the ORIGINAL text and
+        // still spends the region instead of redacting a nested path.
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "host/v1/ｆile.py",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "host/v1/ｆile.py"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "host/var/ｆile.py",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "host***"
+        );
+    }
+
+    fn luhn_kv_card(quote_modes: Vec<QuoteMode>, allow_prefixes: Vec<String>) -> RuleSpec {
+        let mut card = rule(
+            "card",
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Substring,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes,
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        );
+        card.validator = Some(Validator::Luhn);
+        card.allow_prefixes = allow_prefixes;
+        card
+    }
+
+    #[test]
+    fn a_kv_match_rejected_by_its_validator_does_not_spend_its_value() {
+        // The `kv` face of the rule-mapping contract. An unquoted value
+        // runs past `:`/`=`, so a rejected pair CONTAINS the delimiters of
+        // the pairs nested inside it; spending its value would leave the
+        // valid card number in the output, unreported.
+        let redactor = compile(vec![luhn_kv_card(vec![QuoteMode::Unquoted], Vec::new())]);
+        let text = "password=x:password=378282246310005";
+        assert!(!Validator::Luhn.validate("x:password=378282246310005"));
+        assert!(Validator::Luhn.validate("378282246310005"));
+        let spans = redactor.find_spans(text, false).expect("scan runs");
+        let geometry: Vec<(usize, usize)> =
+            spans.iter().map(|span| (span.start, span.end)).collect();
+        assert_eq!(geometry, vec![(11, 35)]);
+        assert_eq!(scrub(&redactor, text), "password=x:password=***");
+        assert!(redactor.contains(text));
+
+        // A quoted rejected value nests the same way: the unquoted pair
+        // inside it is a candidate of the same rule and survives.
+        let quoted = compile(vec![luhn_kv_card(
+            vec![QuoteMode::Single, QuoteMode::Unquoted],
+            Vec::new(),
+        )]);
+        let text = "password='1=password=378282246310005'";
+        assert_eq!(scrub(&quoted, text), "password='1=password=***'");
+    }
+
+    #[test]
+    fn an_allowlisted_kv_pair_still_spends_its_value() {
+        // The other side of the same decision: an exempt pair is the
+        // operator declaring the region safe, so what is nested in it is
+        // not re-examined — the `fs_path` lane's contract, in the `kv` arm.
+        let redactor = compile(vec![luhn_kv_card(
+            vec![QuoteMode::Unquoted],
+            vec!["password=x:".to_owned()],
+        )]);
+        let text = "password=x:password=378282246310005";
+        assert_eq!(scrub(&redactor, text), text);
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_kv_match_rejected_by_its_validator_does_not_spend_its_value() {
+        let redactor = compile(vec![luhn_kv_card(vec![QuoteMode::Unquoted], Vec::new())]);
+        // The nested delimiter is a fullwidth `=` that only NFKC folds to
+        // one, so the direct scan cannot see the nested pair at all.
+        let text = "password=x:password＝378282246310005";
+        assert_eq!(scrub(&redactor, text), text);
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcInvisible, true, None)
+                .expect("folded scan runs"),
+            "password=x:password＝***"
+        );
+    }
+
+    #[test]
+    fn partial_overlaps_merge_into_a_fail_closed_union() {
+        let mut outer = rule("outer", literal_segments(&["abcdefghij"]));
+        outer.priority = 10;
+        outer.replace = Some(Replace::Literal("<A>".to_owned()));
+        let mut inner = rule("inner", literal_segments(&["fghijklmno"]));
+        inner.priority = 0;
+        inner.replace = Some(Replace::Literal("<B>".to_owned()));
+        let redactor = compile(vec![outer, inner]);
+        assert_eq!(scrub(&redactor, "abcdefghijklmno!"), "<A>!");
+        let report = redactor.scrub_report("abcdefghijklmno!").expect("runs");
+        assert_eq!(report.counts, vec![("outer".to_owned(), 1)]);
+        assert_eq!(report.spans.len(), 1);
+        assert_eq!((report.spans[0].start, report.spans[0].end), (0, 15));
+    }
+
+    #[test]
+    fn an_expanded_mask_capture_masks_the_whole_union() {
+        let mut outer = rule(
+            "outer",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "abcdef".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: Charset::Alpha,
+                        min: 4,
+                        max: Some(4),
+                        maximal: false,
+                        capture: true,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        outer.priority = 10;
+        outer.replace = Some(Replace::MaskCapture("<mask>".to_owned()));
+        let mut inner = rule("inner", literal_segments(&["ghijklmno"]));
+        inner.priority = 0;
+        let redactor = compile(vec![outer, inner]);
+        // fallback: the union grew past `outer`'s own bounds
+        assert_eq!(scrub(&redactor, "abcdefghijklmno!"), "<mask>!");
+        // unexpanded: the capture frame survives
+        assert_eq!(scrub(&redactor, "abcdefghij!"), "abcdef<mask>!");
+    }
+
+    #[test]
+    fn a_token_digests_the_merged_union_slice() {
+        let mut outer = rule("outer", literal_segments(&["abcdefghij"]));
+        outer.priority = 10;
+        outer.replace = Some(Replace::Token(None));
+        let inner = rule("inner", literal_segments(&["fghijklmno"]));
+        let redactor = compile(vec![outer, inner]);
+        let digest = pii_impl::token_digest(REDACTOR_DEFAULT_SALT, "abcdefghijklmno");
+        assert_eq!(scrub(&redactor, "abcdefghijklmno!"), format!("~{digest}!"));
+    }
+
+    // --- identity, reports, caps -------------------------------------------
+
+    #[test]
+    fn scrub_is_the_identity_object_when_nothing_fires() {
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        let text = "nothing sensitive here";
+        let out = redactor.scrub(text).expect("runs");
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn contains_stops_at_the_first_firing_rule() {
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        assert!(redactor.contains("sk-abc12345"));
+        assert!(!redactor.contains("nothing here"));
+    }
+
+    #[test]
+    fn find_spans_reports_codepoint_bounds_and_both_resolution_modes() {
+        let redactor = compile(vec![
+            rule("outer", literal_segments(&["abcdefghij"])),
+            rule("inner", literal_segments(&["fghijklmno"])),
+        ]);
+        let resolved = redactor.find_spans("abcdefghijklmno", true).expect("runs");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].start, resolved[0].end), (0, 15));
+        let raw = redactor.find_spans("abcdefghijklmno", false).expect("runs");
+        assert_eq!(raw.len(), 2);
+        // Codepoints, not bytes: "é" is one codepoint and two bytes.
+        let accented = compile(vec![rule("acute", literal_segments(&["é"]))]);
+        let spans = accented.find_spans("é!", true).expect("runs");
+        assert_eq!((spans[0].start, spans[0].end), (0, 1));
+    }
+
+    #[test]
+    fn max_spans_refuses_instead_of_truncating() {
+        let spec = prefix("sk", &["sk-"], 4);
+        let redactor = CompiledRedactor::compile(vec![spec], None, Some(1)).expect("compiles");
+        let two = "sk-abc12345 and sk-def67890";
+        let err = redactor.scrub(two).expect_err("second span refused");
+        assert!(err.message().contains("max_spans"), "{}", err.message());
+        assert_eq!(scrub(&redactor, "sk-abc12345"), "***");
+    }
+
+    // --- folded detection ---------------------------------------------------
+
+    #[test]
+    fn scrub_folded_detects_through_invisibles_and_splices_the_original() {
+        // Cennan's two PAT skeleton shapes: `w-`/`wa-` + 32, and
+        // `cn-` + 12 + `.` + 43.
+        let mut short = prefix("cennan_pat", &["wa-", "w-"], 32);
+        if let RuleSpecKind::Prefix { tail_charset, .. } = &mut short.kind {
+            *tail_charset = Charset::TokenDot;
+        }
+        let mut minted = prefix("cennan_minted", &["cn-"], 56);
+        if let RuleSpecKind::Prefix { tail_charset, .. } = &mut minted.kind {
+            *tail_charset = Charset::TokenDot;
+        }
+        let redactor = compile(vec![short, minted]);
+        let text = format!("w-\u{200b}{}", "a".repeat(32));
+        let folded = redactor
+            .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert_eq!(folded, "***");
+        let text = format!("cn-123456\u{2014}789012.{}", "b".repeat(43));
+        let folded = redactor
+            .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert_eq!(folded, "***");
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn scrub_folded_unfolds_nfkc_candidates_onto_the_original() {
+        // Fullwidth `ｓｋ－` is `sk-` only after NFKC; the ORIGINAL fullwidth
+        // span is what gets redacted.
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        let text = "ｓｋ\u{ff0d}abc12345";
+        let folded = redactor
+            .scrub_folded(
+                text,
+                fold_impl::Mode::NfkcInvisible,
+                true,
+                Some(text.chars().count() * 18),
+            )
+            .expect("runs");
+        assert_eq!(folded, "***");
+        // An NFKC mapping that turns a non-secret into a secret still gets
+        // the original span, and a plain function call is untouched.
+        assert_eq!(
+            redactor
+                .scrub_folded("nothing here", fold_impl::Mode::NfkcInvisible, true, None)
+                .expect("runs"),
+            "nothing here"
+        );
+    }
+
+    // --- the key matcher ----------------------------------------------------
+
+    fn matcher(
+        keys: &[&str],
+        exact: &[&str],
+        mode: KeyMode,
+        separators: &str,
+    ) -> CompiledKeyMatcher {
+        CompiledKeyMatcher::compile(
+            keys.iter().map(|k| (*k).to_owned()).collect(),
+            exact.iter().map(|k| (*k).to_owned()).collect(),
+            mode,
+            separators.to_owned(),
+            true,
+        )
+        .expect("compiles")
+    }
+
+    #[test]
+    fn key_matcher_matches_the_wfa_contract() {
+        let keys = [
+            "authorization",
+            "cookie",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "credential",
+            "credentials",
+            "session",
+            "api.key",
+            "api-key",
+            "api_key",
+            "apikey",
+            "email",
+        ];
+        let compiled = matcher(&keys, &[], KeyMode::Segment, "._-");
+        assert!(compiled.is_sensitive("http.request.header.authorization"));
+        assert!(compiled.is_sensitive("gen_ai.session.id"));
+        assert!(compiled.is_sensitive("user.email"));
+        assert!(!compiled.is_sensitive("tokenizer.version"));
+        assert_eq!(
+            compiled.matching_key("http.request.header.authorization"),
+            Some("authorization")
+        );
+        assert_eq!(compiled.matching_key("x.api-key.v1"), Some("api-key"));
+        assert_eq!(compiled.matching_key("a.api_key"), Some("api_key"));
+        assert_eq!(compiled.matching_key("nope"), None);
+    }
+
+    #[test]
+    fn key_matcher_exact_keys_win_and_tie_breaking_is_deterministic() {
+        let compiled = matcher(&["token"], &["authorization"], KeyMode::Substring, "");
+        assert_eq!(
+            compiled.matching_key("authorization"),
+            Some("authorization")
+        );
+        // earliest start wins, then the longest pattern, then the earliest index
+        let compiled = matcher(&["key", "api_key"], &[], KeyMode::Substring, "");
+        assert_eq!(compiled.matching_key("api_key"), Some("api_key"));
+        let compiled = matcher(&["abc", "abcd"], &[], KeyMode::Substring, "");
+        assert_eq!(compiled.matching_key("zabcd"), Some("abcd"));
+    }
+
+    #[test]
+    fn key_matcher_validates_its_arguments() {
+        assert!(
+            CompiledKeyMatcher::compile(vec![], vec![], KeyMode::Segment, ".".into(), true)
+                .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec![String::new()],
+                vec![],
+                KeyMode::Exact,
+                String::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec!["a".to_owned()],
+                vec![],
+                KeyMode::Segment,
+                String::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec!["a".to_owned()],
+                vec![],
+                KeyMode::Segment,
+                "é".to_owned(),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn key_matcher_case_sensitivity_follows_the_flag() {
+        let insensitive = matcher(&["token"], &[], KeyMode::Exact, "");
+        assert!(insensitive.is_sensitive("TOKEN"));
+        let sensitive = CompiledKeyMatcher::compile(
+            vec!["token".to_owned()],
+            vec![],
+            KeyMode::Exact,
+            String::new(),
+            false,
+        )
+        .expect("compiles");
+        assert!(sensitive.is_sensitive("token"));
+        assert!(!sensitive.is_sensitive("TOKEN"));
+    }
+
+    // --- fail-closed specs --------------------------------------------------
+
+    fn refuses(specs: Vec<RuleSpec>) -> String {
+        CompiledRedactor::compile(specs, None, None)
+            .err()
+            .expect("spec must be refused")
+            .message()
+            .to_owned()
+    }
+
+    #[test]
+    fn invalid_specs_fail_closed() {
+        let mut masked_builtin = rule(
+            "builtin",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Log(LogRule::UriUserinfo),
+            },
+        );
+        masked_builtin.replace = Some(Replace::MaskCapture("***".to_owned()));
+        assert!(refuses(vec![masked_builtin]).contains("mask_capture"));
+
+        let mut validated_builtin = rule(
+            "builtin",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Log(LogRule::JwtTokens),
+            },
+        );
+        validated_builtin.validator = Some(Validator::HasDigit);
+        assert!(refuses(vec![validated_builtin]).contains("validator"));
+
+        let two_captures = rule(
+            "two",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "a".to_owned(),
+                        case_insensitive: false,
+                        capture: true,
+                    },
+                    Seg::Literal {
+                        value: "b".to_owned(),
+                        case_insensitive: false,
+                        capture: true,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        assert!(refuses(vec![two_captures]).contains("capture"));
+
+        let mut newline_sep = context("ctx", &["x"], vec![run(Charset::Token, 1, None)]);
+        if let RuleSpecKind::Context { sep_chars, .. } = &mut newline_sep.kind {
+            *sep_chars = " \n".to_owned();
+        }
+        assert!(refuses(vec![newline_sep]).contains("sep_chars"));
+
+        let mut bad_template = prefix("sk", &["sk-"], 4);
+        bad_template.replace = Some(Replace::Template("{nope}".to_owned()));
+        assert!(refuses(vec![bad_template]).contains("placeholder"));
+
+        let empty_prefix = rule(
+            "empty",
+            RuleSpecKind::Prefix {
+                prefixes: vec![String::new()],
+                min_tail: 1,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Token,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        assert!(refuses(vec![empty_prefix]).contains("non-empty"));
+
+        let mut too_many = Vec::new();
+        for index in 0..=MAX_RULES {
+            too_many.push(prefix(&format!("r{index}"), &["sk-"], 4));
+        }
+        assert!(refuses(too_many).contains("too many rules"));
+
+        let mut unbounded = Vec::new();
+        for index in 0..40 {
+            let mut spec = prefix(&format!("r{index}"), &["sk-"], 4);
+            spec.replace = Some(Replace::Literal("x".repeat(2048)));
+            unbounded.push(spec);
+        }
+        assert!(refuses(unbounded).contains("budget"));
+
+        let mut nested = Seg::Literal {
+            value: "a".to_owned(),
+            case_insensitive: false,
+            capture: false,
+        };
+        for _ in 0..MAX_SEGMENTS {
+            nested = Seg::Repeat {
+                item: Box::new(nested),
+                min: 1,
+                max: 1,
+                sep: None,
+                capture: false,
+            };
+        }
+        let nested = rule(
+            "nested",
+            RuleSpecKind::Segment {
+                segments: vec![nested],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        assert!(refuses(vec![nested]).contains("including nested repeat items"));
+    }
+
+    #[test]
+    fn validators_are_the_closed_set_and_compute_their_checksums() {
+        assert_eq!(Validator::NAMES.len(), 9);
+        for name in Validator::NAMES {
+            assert!(Validator::from_name(name).is_some(), "{name}");
+        }
+        assert!(Validator::from_name("regex").is_none());
+        assert!(Validator::UsAbaRouting.validate("021000021"));
+        assert!(!Validator::UsAbaRouting.validate("021000022"));
+        assert!(Validator::UsNpiLuhn.validate("1234567893"));
+        assert!(!Validator::UsNpiLuhn.validate("1234567890"));
+        assert!(Validator::GeoCoordinates.validate("37.7749, -122.4194"));
+        assert!(!Validator::GeoCoordinates.validate("95.1234, 10.1234"));
+        assert!(Validator::CalendarDate.validate("02/29/2024"));
+        assert!(!Validator::CalendarDate.validate("02/29/2023"));
+        assert!(Validator::CalendarDate.validate("13/01/2024"));
+        assert!(Validator::HasDigit.validate("abc1"));
+        assert!(!Validator::HasDigit.validate("abc"));
+        assert!(Validator::Luhn.validate("4111-1111-1111-1111"));
+    }
+
+    #[test]
+    fn the_suffix_sweep_agrees_with_direct_validation_on_every_suffix() {
+        // The sweep is what keeps a nested capture family linear, so it has
+        // to answer exactly what `validate` would for every suffix of every
+        // run — not just the ones a test happens to pick.
+        let runs = [
+            "",
+            "a",
+            "1",
+            "sk-sk-sk-1",
+            "4111111111111111",
+            "4111-1111-1111-1111",
+            "37.7749, -122.4194",
+            "0,0",
+            "abc,def",
+            "12/31/2024",
+            "021000021",
+            "\u{FFFD}12",
+        ];
+        for validator in [Validator::HasDigit, Validator::GeoCoordinates] {
+            for run in runs {
+                if validator == Validator::GeoCoordinates && run.contains(',') {
+                    // A comma-bearing capture is answered one candidate at
+                    // a time — the pass cannot answer its suffixes — and
+                    // compile refuses the unbounded nestable combination,
+                    // so a comma-bearing family never reaches the sweep.
+                    assert!(!validator.sweeps(run), "{run:?}");
+                    continue;
+                }
+                assert!(validator.sweeps(run), "{run:?}");
+                let mut verdicts = vec![false; run.len()];
+                fill_suffix_verdicts(validator, run.as_bytes(), &mut verdicts);
+                // Suffix starts are scalar boundaries; a byte inside a
+                // multi-byte scalar is not a capture start at all.
+                let mut start = 0;
+                while start < run.len() {
+                    assert_eq!(
+                        verdicts[start],
+                        validator.validate(&run[start..]),
+                        "{validator:?} suffix {start} of {run:?}"
+                    );
+                    start += run[start..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bounded_validators_refuse_a_long_candidate_without_walking_it() {
+        // Both checks are reachable as a rule's validator over an
+        // unbounded tail, so each has to answer a long candidate in O(1)
+        // rather than scanning it first.
+        let long_digits = "0".repeat(200_000);
+        assert!(!Validator::UsAbaRouting.validate(&long_digits));
+        assert!(!Validator::UsAbaRouting.validate(&format!("{long_digits}1")));
+        assert!(!Validator::CalendarDate.validate(&long_digits));
+        let long_date = format!("12/31/202{}", "4".repeat(100_000));
+        assert!(!Validator::CalendarDate.validate(&long_date));
+        // The checks still pass their own shapes.
+        assert!(Validator::UsAbaRouting.validate("021000021"));
+        assert!(Validator::CalendarDate.validate("12/31/2024"));
+    }
+
+    #[test]
+    fn a_geo_validator_refuses_a_capture_it_cannot_sweep() {
+        // The geo verdict scans a comma-separated pair, so it is not
+        // composable across one capture's suffixes: a nestable capture that
+        // may be both unbounded and comma-bearing is refused, and every
+        // shape that stays linear is accepted.
+        let comma = Charset::from_chars("0123456789,").expect("custom charset");
+        let comma_prefix = |max_tail: Option<usize>| {
+            let mut spec = prefix("geo", &["a-"], 1);
+            spec.validator = Some(Validator::GeoCoordinates);
+            if let RuleSpecKind::Prefix {
+                tail_charset,
+                max_tail: bound,
+                ..
+            } = &mut spec.kind
+            {
+                *tail_charset = comma.clone();
+                *bound = max_tail;
+            }
+            spec
+        };
+        assert!(refuses(vec![comma_prefix(None)]).contains("set max_tail"));
+        // A bounded tail is a constant per candidate.
+        compile(vec![comma_prefix(Some(24))]);
+
+        // A comma-free (named) charset is answered by one suffix pass.
+        let mut named = prefix("geo", &["a-"], 1);
+        named.validator = Some(Validator::GeoCoordinates);
+        compile(vec![named]);
+
+        // A context value that may be long and carry a comma is refused;
+        // bounding the runs keeps it.
+        let comma_value = |max: Option<usize>| {
+            let mut ctx = context(
+                "geo",
+                &["geo"],
+                vec![Seg::Run {
+                    charset: comma.clone(),
+                    min: 1,
+                    max,
+                    maximal: true,
+                    capture: false,
+                }],
+            );
+            ctx.validator = Some(Validator::GeoCoordinates);
+            ctx
+        };
+        assert!(refuses(vec![comma_value(None)]).contains("give every run a max"));
+        compile(vec![comma_value(Some(24))]);
+        // A marked segment does not narrow a context rule's capture: the
+        // validator still sees the whole value, so bounding only that
+        // segment leaves the same unbounded comma-bearing capture.
+        let mut captured = comma_value(None);
+        if let RuleSpecKind::Context { value_segments, .. } = &mut captured.kind {
+            if let Seg::Run { capture, max, .. } = &mut value_segments[0] {
+                *capture = true;
+                *max = Some(24);
+            }
+            value_segments.push(Seg::Run {
+                charset: comma.clone(),
+                min: 1,
+                max: None,
+                maximal: true,
+                capture: false,
+            });
+        }
+        assert!(refuses(vec![captured]).contains("give every run a max"));
+
+        // A segment rule's capture is the last capture-marked segment (or
+        // the whole match), and its candidates are no longer disjoint: a
+        // validator-rejected match resumes one scalar in so it cannot hide
+        // an overlapping match. That makes an unbounded comma-bearing
+        // capture quadratic, so it is refused exactly like the two shapes
+        // above; bounding the runs keeps the shape accepted.
+        let comma_segment = |max: Option<usize>| {
+            let mut segment = rule(
+                "geo",
+                RuleSpecKind::Segment {
+                    segments: vec![
+                        Seg::Run {
+                            charset: Charset::Digits,
+                            min: 1,
+                            max,
+                            maximal: true,
+                            capture: false,
+                        },
+                        Seg::Literal {
+                            value: ", ".to_owned(),
+                            case_insensitive: false,
+                            capture: false,
+                        },
+                        Seg::Run {
+                            charset: Charset::Digits,
+                            min: 1,
+                            max,
+                            maximal: true,
+                            capture: false,
+                        },
+                    ],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            );
+            segment.validator = Some(Validator::GeoCoordinates);
+            segment
+        };
+        assert!(refuses(vec![comma_segment(None)]).contains("give every run a max"));
+        // The same rule with a bounded run is a constant per candidate.
+        compile(vec![comma_segment(Some(24))]);
+        // A capture-marked segment bounds what the validator reads: only the
+        // marked run needs the bound, and an unbounded comma-free sibling is
+        // still answered by one suffix pass.
+        let mut marked = comma_segment(None);
+        if let RuleSpecKind::Segment { segments, .. } = &mut marked.kind {
+            segments[0] = Seg::Run {
+                charset: Charset::Digits,
+                min: 1,
+                max: Some(24),
+                maximal: true,
+                capture: true,
+            };
+        }
+        compile(vec![marked]);
+    }
+
+    #[test]
+    fn the_linear_order_is_ascending_and_stable() {
+        // Every ordering the engine does now goes through this radix pass:
+        // it must be a stable ascending order, duplicates included.
+        let keys = [7usize, 0, 7, 4, 0, 7, 1 << 20, 3, usize::MAX, 4];
+        let order = order_by_key(&keys);
+        let ordered: Vec<usize> = order.iter().map(|&index| keys[index]).collect();
+        assert!(ordered.windows(2).all(|pair| pair[0] <= pair[1]));
+        // Stability: equal keys keep their input order.
+        let mut seen = std::collections::HashMap::new();
+        let mut previous = 0usize;
+        for &index in &order {
+            let key = keys[index];
+            if key == previous && seen.contains_key(&key) {
+                assert!(index > *seen.get(&key).unwrap());
+            }
+            seen.insert(key, index);
+            previous = key;
+        }
+        assert_eq!(order_by_key(&[]), Vec::<usize>::new());
+        assert_eq!(order_by_key(&[5]), vec![0]);
+    }
+
+    #[test]
+    fn staged_reporting_maps_spans_back_through_drops_and_growth() {
+        // `OriginMap::splice` now walks its pieces with a forward cursor,
+        // so a zero-length replacement (a drop) and a growing replacement
+        // are the two shapes that have to keep the mapping exact.
+        let mut dropped = prefix("marker", &["REDACT"], 1);
+        dropped.replace = Some(Replace::Drop);
+        dropped.kind = literal_segments(&["REDACT"]);
+        let late = rule(
+            "tail",
+            RuleSpecKind::Segment {
+                segments: vec![Seg::Literal {
+                    value: "zz".to_owned(),
+                    case_insensitive: false,
+                    capture: false,
+                }],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        let mut late = late;
+        late.stage = 1;
+        let redactor = compile(vec![dropped, late]);
+        let text = "x REDACT y zz";
+        assert_eq!(scrub(&redactor, text), "x  y ***");
+        let (_, spans) = redactor.pipeline(text).expect("scan runs");
+        // The stage-1 span is reported in INPUT coordinates (after the
+        // stage-0 drop shifted it left).
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.start, span.end, span.rule))
+                .collect::<Vec<_>>(),
+            vec![(2, 8, 0), (11, 13, 1)]
+        );
+    }
+
+    #[test]
+    fn the_cursor_splice_matches_a_per_position_reference() {
+        // `OriginMap::splice` replaced a per-position binary search with a
+        // forward cursor. This walks several splices (a drop, growth,
+        // shrinkage, and a no-op) and compares every position the cursor
+        // version can answer with the reference mapping it replaced.
+        fn reference(pieces: &[Piece], len: usize, pos: usize) -> usize {
+            if pos >= len {
+                return pieces.last().map_or(pos, |piece| piece.orig_end);
+            }
+            let index = pieces.partition_point(|piece| piece.cur_end <= pos);
+            let piece = &pieces[index];
+            if piece.verbatim {
+                piece.orig_start + (pos - piece.cur_start)
+            } else {
+                // This reference answers map_pos: a start anywhere in a
+                // replacement belongs to that replacement's source start.
+                // map_end_pos deliberately differs inside the piece.
+                piece.orig_start
+            }
+        }
+        fn check(map: &OriginMap, len: usize) {
+            // The pieces tile the current text exactly.
+            let mut at = 0usize;
+            for piece in &map.pieces {
+                assert_eq!(piece.cur_start, at);
+                assert!(piece.cur_end >= piece.cur_start);
+                at = piece.cur_end;
+            }
+            assert_eq!(at, len);
+            assert_eq!(map.len, len);
+            let mut cursor = 0usize;
+            for pos in 0..=len {
+                assert_eq!(
+                    map.map_pos(&mut cursor, pos),
+                    reference(&map.pieces, len, pos),
+                    "pos {pos}"
+                );
+            }
+        }
+        let text = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let map = OriginMap::identity(text.len());
+        check(&map, text.len());
+
+        // [2, 5) drops (zero-length replacement), [10, 12) grows to 9.
+        let spans = vec![
+            Resolved {
+                start: 2,
+                end: 5,
+                winner: Candidate {
+                    start: 2,
+                    end: 5,
+                    cap: None,
+                    rule: 0,
+                },
+            },
+            Resolved {
+                start: 10,
+                end: 12,
+                winner: Candidate {
+                    start: 10,
+                    end: 12,
+                    cap: None,
+                    rule: 1,
+                },
+            },
+        ];
+        let (mapped, next) = map.splice(&spans, &[0, 9]);
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|span| (span.start, span.end))
+                .collect::<Vec<_>>(),
+            vec![(2, 5), (10, 12)]
+        );
+        check(&next, map.len - 3 - 2 + 9);
+        // [0, 1) shrinks to 1 byte (unchanged length), [4, 6) drops.
+        let spans = vec![
+            Resolved {
+                start: 0,
+                end: 1,
+                winner: Candidate {
+                    start: 0,
+                    end: 1,
+                    cap: None,
+                    rule: 0,
+                },
+            },
+            Resolved {
+                start: 4,
+                end: 6,
+                winner: Candidate {
+                    start: 4,
+                    end: 6,
+                    cap: None,
+                    rule: 0,
+                },
+            },
+        ];
+        let len = next.len;
+        let (mapped, after) = next.splice(&spans, &[1, 0]);
+        assert_eq!(mapped[0].start, 0);
+        assert_eq!(mapped[1].start, reference(&next.pieces, len, 4));
+        check(&after, len - 2);
+    }
+
+    #[test]
+    fn a_nested_validator_family_reports_every_surviving_start() {
+        // Every `sk-` in the run shares the tail, so the family is the
+        // sweep's shape: the leftmost candidate is the winner and the union
+        // starts at the first marker, even when only an inner tail has the
+        // digit the validator asks for.
+        let mut spec = prefix("sk", &["sk-"], 1);
+        spec.validator = Some(Validator::HasDigit);
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "sk-sk-sk-1"), "***");
+        // Without a digit anywhere, no candidate survives.
+        assert_eq!(scrub(&redactor, "sk-sk-sk-"), "sk-sk-sk-");
+        // A valid inner tail is enough: the union still starts leftmost.
+        assert_eq!(scrub(&redactor, "sk-sk-9"), "***");
+    }
+}

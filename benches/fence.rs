@@ -15,9 +15,9 @@
 //! narrower job — the longest-common-leading-whitespace reduction — has
 //! nothing to do with fence scanning).
 //!
-//! Run locally with `cargo bench --no-default-features --bench fence`. CI
-//! only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! fence`. CI only compiles it (`cargo bench --no-run`, equally with
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no fence-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

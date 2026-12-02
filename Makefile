@@ -132,29 +132,43 @@ dev:
 # The ci.yml lint job, verbatim: fmt gate (root workspace AND the fuzz
 # crate (not a workspace member, so root cargo fmt never sees it); without
 # this line the fuzz targets rot silently, truncate_ellipsis.rs had
-# already drifted), clippy in BOTH feature configs plus the documents
-# config (pyo3's cfg flags differ between them, and the documents surface
-# is cfg-gated code the other configs never compile; the same reason the
-# two-config pass exists), and ruff over the Python side (tests/, tools/,
+# already drifted), clippy in every feature configuration the crate ships
+# (pyo3's cfg flags differ between them, and each feature-gated surface is
+# code the other configs never compile: `full,python` is the base wheel's
+# Rust surface with the binding layer, `full,documents` the payload's, and
+# `redaction,utf16` the lean WASM-safe graph), plus the lean graph's crate
+# and clock invariants, and ruff over the Python side (tests/, tools/,
 # python/; config in pyproject.toml, the dev-group ruff runs it).
 lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
 	cargo clippy --locked --all-targets -- -D warnings
-	cargo clippy --locked --all-targets --no-default-features -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
+	# The lean WASM-safe graph (Cargo.toml's `redaction,utf16`): the pure-Rust
+	# redaction + UTF-16 cores must compile and lint with none of the crates
+	# that make a build host- or Python-bound. `-e normal` scopes the proof to
+	# the shipped library graph (dev-only edges excluded), and the grep keeps
+	# the lean modules off the wall clock (wasm has no ambient source for it) —
+	# the file list is exactly what the lean graph compiles, so it moves with
+	# lib.rs's gating.
+	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
+	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
+	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
 	# to private items, bare URLs) fail the build like any other lint.
-	# --no-default-features: the same libpython reason as every cargo gate;
-	# --no-deps: only this crate's doc comments are the PR's business.
+	# --no-default-features --features full: the published pure-Rust library
+	# surface without libpython; --no-deps keeps the cost to this crate's doc
+	# comments.
 	# Coverage boundary: the documents-feature modules (documents_impl,
 	# pdf_impl, gfm_strip_impl) compile only under --features documents, so
 	# their doc links are NOT gated here. Widening this needs those three
 	# swept first.
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --locked
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 	# The docs gate: the site builds strict (a broken nav entry or bad
 	# link fails the PR instead of red main's deploy after merge; the
 	# deploy itself stays the docs workflow's, main-push-only).
@@ -164,15 +178,18 @@ lint: check-version
 	# config is verified against, so the gate is deterministic.
 	uvx pyright@1.1.414
 
-# Rust unit tests (extension-module off: it doesn't link libpython) in BOTH
-# feature configs; the documents lane is the engine surface's crate-side
-# tests (routing table, separator pin, classify semantics), and the pytest
-# suite. Depends on `dev` so pytest always imports the extension built from
-# the current tree, never a stale wheel. NOTE: unlike ci.yml's matrix legs
-# (which deselect the timing lane and run it in ONE dedicated 3.12 step), this
-# target runs EVERYTHING, the timing measurement cells included, because a
-# local `make test` is the full pre-PR gate; the lane split exists to stop CI
-# paying the slow, load-sensitive cells five times, not to thin the local run.
+# Rust unit tests (extension-module off: it doesn't link libpython) in both
+# shipped feature configurations — `full,python` is the base wheel's Rust
+# surface, `full,documents` the engine surface's (routing table, separator
+# pin, classify semantics) — plus the lean WASM-safe `redaction,utf16` graph
+# unit tests, which are the ones a wasm consumer's build actually carries —
+# and the pytest suite. Depends on `dev` so pytest always imports the
+# extension built from the current tree, never a stale wheel. NOTE: unlike
+# ci.yml's matrix legs (which deselect the timing lane and run it in ONE
+# dedicated 3.12 step), this target runs EVERYTHING, the timing measurement
+# cells included, because a local `make test` is the full pre-PR gate; the
+# lane split exists to stop CI paying the slow, load-sensitive cells five
+# times, not to thin the local run.
 #
 # Runner: cargo-nextest when it is on PATH (the same guard idiom as the
 # sccache block above), plain `cargo test` otherwise — a contributor without
@@ -188,13 +205,16 @@ CARGO_TEST := cargo test
 endif
 
 test: dev
-	$(CARGO_TEST) --locked --no-default-features
-	$(CARGO_TEST) --locked --no-default-features --features documents
+	$(CARGO_TEST) --locked --no-default-features --features full,python
+	$(CARGO_TEST) --locked --no-default-features --features full,documents
+	$(CARGO_TEST) --locked --lib --no-default-features --features redaction,utf16
 	uv run --no-sync pytest -q
 
-# Run the criterion suite (CI only compiles it, with --no-run): both benches.
+# Run the criterion suite (CI only compiles it, with --no-run).
+# `full` is required: every bench target declares it, since the benches drive
+# modules the lean graphs leave out.
 bench:
-	cargo bench --locked --no-default-features
+	cargo bench --locked --no-default-features --features full
 
 # Fix formatting (`lint` checks it).
 fmt:
@@ -290,7 +310,14 @@ gen-html-table:
 # build/run verification is how truncate_ellipsis-class rot happens.
 # near_dup is safe to run (pure-Rust corpus ops, no documents surface
 # behind it); none of the nine routes through pdf_oxide.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text
+#
+# fold and redactor joined with the evasion-folding core and the compiled
+# redaction engine: fold pins the offset map (non-decreasing, in-bounds, one
+# entry per folded character) and the exact max_chars budget, redactor pins
+# the compiled spec's span/report/identity contract plus checked max_spans
+# over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
+# with no documents surface behind them.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor
 
 fuzz-quick:
 	@for t in $(FUZZ_TARGETS); do \

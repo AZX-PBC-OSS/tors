@@ -9,41 +9,71 @@ extension is pinned against them exactly (
 
     _PG_DETAIL_RE = re.compile(r"^(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*$", re.MULTILINE)
     _PG_DETAIL_ESCAPED_RE = re.compile(
-        r"(?:\\\\r)?\\\\n[ \\t]*DETAIL:.*?(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
+        r"(?:\\\\r)?\\\\n(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*?"
+        r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
     _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s@]+)@")
+    _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)=)"
-        r"('(?:[^'\\\\]|\\\\.)*'|[^\\s&]+)",
+        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
+        r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
+        re.IGNORECASE,
+    )
+    _AUTH_HEADER_RE = re.compile(
+        r"((?<![A-Za-z0-9_])(?:(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
+        r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+|Bearer[ \\t]+))"
+        r"([^\\s,;\\"'\\\\]+)",
+        re.IGNORECASE,
+    )
+    _OAUTH_TOKEN_RE = re.compile(
+        r"((?<![A-Za-z0-9_])(?:refresh_token|refreshToken|access_token|accessToken"
+        r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*(?:\\\\?[\\"'])?)"
+        r"([^\\s,;&\\"'\\\\]+)",
+        re.IGNORECASE,
+    )
+    _JWT_RE = re.compile(
+        r"\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"
+    )
+    _PRESIGNED_SIG_RE = re.compile(
+        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"|signature|sig)=)([0-9A-Za-z_%\\-]+)",
         re.IGNORECASE,
     )
 
 (the ``\\``-doubling is this docstring's; ``tests/reference.py`` carries the
 machine-checked single-escaped spellings, and ``TestQuotedPin`` below fails
 if they ever differ from what this header means). The chain order is
-``_scrub_text``'s own with the redaction flag on: DETAIL lines (real
+the canonical pass order ``tors.scrub_log_text`` applies regardless of the
+caller's rule order: DETAIL lines (real
 newlines, ExceptionGroup gutters included), then DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then the userinfo mask, then
+the protocol rules — ``auth_headers`` (header and scheme preserved, value
+masked), ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
 the credential-parameter mask (URI-query and libpq keyword anchors,
-IGNORECASE) — each a whole pass over the current text, which is
-exactly the canonical order ``tors.scrub_log_text`` applies per rule
-selection. The fifth rule, ``secret_tokens``, is not one of the consumer's
-four compiled regexes: it is the secret-token redaction grammars
-(``src/secret_impl.rs``'s cited vendor shapes — AWS access keys, Slack
-tokens, Stripe keys, GitHub tokens, PEM private-key blocks), appended LAST
-so the established chain's contract is untouched, each span spliced to
-``***``; the oracle side is the hand-rolled pure-Python transcription in
-``tests/reference.py`` (``_secret_tokens_mask``), and the grammar's own
-vectors live in ``tests/test_secret_grammars.py``. The conninfo pass is ONE
-pass under THREE names
+IGNORECASE, ``[ \\t]*`` around the ``=``, single-quoted
+(``\\'``/``''``) / double-quoted / unquoted values), each a whole pass over
+the current text. ``auth_headers`` runs BEFORE ``jwt_tokens`` so
+``Authorization: Bearer eyJ...`` keeps its frame and masks whole; the
+conninfo pass is ONE pass under THREE names
 (``uri_query_creds`` selects the ``[?&]`` anchor grammar over the five
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
 the extended ops-standard key set (``sig``, ``api_key``, ``sas_token``,
 ...; the shared five included — the superset lane), ``libpq_conninfo_creds``
 the libpq keyword lookbehind over the shared five; any combination —
 ``rules=None`` included — runs the combined pattern, never sequential
-substitutions).
+substitutions). The last rule, ``secret_tokens``, is not one of the
+consumer's compiled regexes: it is the secret-token redaction grammars
+(``src/secret_impl.rs``'s cited vendor shapes — AWS access keys, Slack
+tokens, Stripe keys, GitHub's prefixed tokens and PATs, PEM private-key
+blocks, Airtable, SendGrid, Standard Webhooks/Stripe, Hugging Face, Groq,
+npm, PyPI — the high-precision ``SECRET_RULES_DEFAULT`` set, so bare
+git SHAs never match), appended LAST so the established chain's contract is
+untouched, each span spliced to ``***``; ``pem_key_truncated`` is the
+opt-in lane that joins that one unified scan. The oracle side is the
+hand-rolled pure-Python transcription in
+``tests/reference.py`` (``_secret_tokens_mask``), and the grammar's own
+vectors live in ``tests/test_secret_grammars.py``.
 A change to any
 pattern or to the order is a deliberate grammar change: it lands here and
 in ``tests/reference.py`` together, visibly, never as a silent tors
@@ -86,10 +116,14 @@ from hypothesis import strategies as st
 
 import tors
 from reference import (
+    _AUTH_HEADER_RE,
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
+    _JWT_RE,
+    _OAUTH_TOKEN_RE,
     _PG_DETAIL_ESCAPED_RE,
     _PG_DETAIL_RE,
+    _PRESIGNED_SIG_RE,
     _URI_CRED_RE,
     _URI_PARAM_CRED_RE,
     _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
@@ -105,15 +139,36 @@ from reference import (
 # name list is quoted separately (the reference spells it as a tuple the
 # pattern is built from; the assembled patterns must equal these strings
 # exactly).
+_QUOTED_CRED_EQ = r"[ \t]*=[ \t]*"
+_QUOTED_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
+
 QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_RE": r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$",
     "_PG_DETAIL_ESCAPED_RE": (
-        r"(?:\\r)?\\n[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
+        r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@",
     "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)=)"
-        r"('(?:[^'\\]|\\.)*'|[^\s&]+)"
+        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
+        + _QUOTED_CRED_EQ
+        + r")("
+        + _QUOTED_CRED_VALUE
+        + r")"
+    ),
+    "_AUTH_HEADER_RE": (
+        r"((?<![A-Za-z0-9_])(?:(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
+        r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+|Bearer[ \t]+))"
+        r"([^\s,;\"'\\]+)"
+    ),
+    "_OAUTH_TOKEN_RE": (
+        r"((?<![A-Za-z0-9_])(?:refresh_token|refreshToken|access_token|accessToken"
+        r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*(?:\\?[\"'])?)"
+        r"([^\s,;&\"'\\]+)"
+    ),
+    "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    "_PRESIGNED_SIG_RE": (
+        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"|signature|sig)=)([0-9A-Za-z_%\-]+)"
     ),
 }
 QUOTED_CRED_PARAM_NAMES: tuple[str, ...] = (
@@ -151,12 +206,19 @@ QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
 _QUOTED_EXTENDED_NAMES = "|".join(QUOTED_CRED_PARAM_NAMES_EXTENDED)
 QUOTED_EXTENDED_PATTERNS: dict[str, str] = {
     "_URI_QUERY_ANCHOR_CRED_EXTENDED_RE": (
-        rf"([?&](?:{_QUOTED_EXTENDED_NAMES})=)('(?:[^'\\]|\\.)*'|[^\s&]+)"
+        rf"([?&](?:{_QUOTED_EXTENDED_NAMES})"
+        + _QUOTED_CRED_EQ
+        + r")("
+        + _QUOTED_CRED_VALUE
+        + r")"
     ),
     "_URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE": (
         rf"((?:[?&](?:{_QUOTED_EXTENDED_NAMES})"
         r"|(?<![A-Za-z0-9_])(?:password|passphrase|passwd|pwd|sslpassword))"
-        r"=)('(?:[^'\\]|\\.)*'|[^\s&]+)"
+        + _QUOTED_CRED_EQ
+        + r")("
+        + _QUOTED_CRED_VALUE
+        + r")"
     ),
 }
 _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -164,6 +226,10 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
     "_URI_CRED_RE": _URI_CRED_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
+    "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
+    "_OAUTH_TOKEN_RE": _OAUTH_TOKEN_RE,
+    "_JWT_RE": _JWT_RE,
+    "_PRESIGNED_SIG_RE": _PRESIGNED_SIG_RE,
 } | {
     "_URI_QUERY_ANCHOR_CRED_EXTENDED_RE": _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
     "_URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE": _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
@@ -172,12 +238,17 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
 # The rule lanes every corpus case runs under: the full chain, each rule
 # alone, and the interaction pairs (pg+userinfo, the pair whose interaction
 # is the canonical-order contract — a DETAIL deletion can eat the `@` the
-# userinfo mask anchors on; and the two conninfo names together, the pair
-# that must run as ONE combined pass).
+# userinfo mask anchors on; the two conninfo names together, the pair
+# that must run as ONE combined pass; and auth+jwt, the pair whose order
+# keeps `Authorization: Bearer ***` whole).
 RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("full", None),
     ("pg_detail_lines", ["pg_detail_lines"]),
     ("uri_userinfo", ["uri_userinfo"]),
+    ("auth_headers", ["auth_headers"]),
+    ("oauth_tokens", ["oauth_tokens"]),
+    ("jwt_tokens", ["jwt_tokens"]),
+    ("presigned_url_sigs", ["presigned_url_sigs"]),
     ("uri_query_creds", ["uri_query_creds"]),
     ("uri_query_creds_extended", ["uri_query_creds_extended"]),
     ("libpq_conninfo_creds", ["libpq_conninfo_creds"]),
@@ -189,7 +260,10 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
         "libpq_conninfo_creds",
     ]),
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
+    ("auth+jwt", ["auth_headers", "jwt_tokens"]),
     ("secret_tokens", ["secret_tokens"]),
+    ("pem_key_truncated", ["pem_key_truncated"]),
+    ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
 ]
 
 
@@ -218,19 +292,23 @@ class TestQuotedPin:
         assert lengths == sorted(lengths, reverse=True)
 
     def test_the_canonical_rule_order_is_pinned(self) -> None:
-        # The chain order _scrub_text applies with the flag on: DETAIL's two
-        # segmenters, userinfo, then the conninfo pass (its anchor grammars
-        # and key sets under the three names), then the secret-token mask
-        # (the secret_impl grammars, LAST so the established chain's
-        # contract is untouched). reference.py must carry the same tuple
-        # tors spells.
+        # The chain order reference and tors both apply, independent of the
+        # caller's rule order: DETAIL's two segmenters, userinfo, the four
+        # protocol rules, the conninfo pass (its anchor grammars and key
+        # sets under the three names), the unified secret pass, and the
+        # opt-in truncated-PEM lane that joins it.
         assert SCRUB_RULES == (
             "pg_detail_lines",
             "uri_userinfo",
+            "auth_headers",
+            "oauth_tokens",
+            "jwt_tokens",
+            "presigned_url_sigs",
             "uri_query_creds",
             "uri_query_creds_extended",
             "libpq_conninfo_creds",
             "secret_tokens",
+            "pem_key_truncated",
         )
 
 
@@ -554,13 +632,13 @@ _CORPUS: list[str] = [
     "\n",
     "\\n",
     "\\nDETAIL:",
-    # secret_tokens (the fifth rule): every grammar firing, its near
+    # secret_tokens: every grammar firing, its near
     # misses, and its interaction with the established chain. All tokens
     # SYNTHESIZED (the documented-shape spellings; see
     # tests/test_secret_grammars.py for the per-grammar citations).
     _AWS_ID,  # exact 16-tail AWS shape
     f"key={_AWS_ID} ok",  # punctuation boundary fires
-    _AWS_ID + "X",  # tail extended: near miss, no match
+    _AWS_ID + "X",  # tail extended: one maximal match
     "X" + _AWS_ID,  # glued head: mid-token, no match
     _ASIA_ID,  # the temporary-credential prefix
     "xox" "b-123456789012-1234567890123-abcdefghijklmnop",
@@ -570,7 +648,7 @@ _CORPUS: list[str] = [
     _STRIPE_TEST + "9extra",  # maximal tail rides along
     "sk_live_abc",  # 23 tail chars: no match
     _GH_TOKEN,
-    _GH_TOKEN + "x",  # 37 base62: no match
+    _GH_TOKEN + "x",  # 37 base62: one maximal match
     _GH_TOKEN + "_suffix",  # _ ends the tail
     "0123456789abcdef0123456789abcdef01234567",  # legacy 40-hex class
     "commit 0123456789abcdef0123456789abcdef01234567 ok",
@@ -584,6 +662,54 @@ _CORPUS: list[str] = [
     f"host=h password={_AWS_ID}",  # conninfo masks the value first
     "AKIA~3aa8d1d0bb1a",  # a token is a fixed point: never re-fires
     "xoxb~3aa8d1d0bb1a and ghp_~3aa8d1d0bb1a",
+    # The protocol rules: Authorization headers in every frame, OAuth
+    # token parameters, bare JWTs, presigned-URL signatures, and the
+    # upgraded conninfo spacing/quote legs — plus their near misses and
+    # the cross-rule order shapes (auth before jwt, oauth before the
+    # query/signature passes).
+    "Authorization: Bearer abc.def-123",
+    "Authorization: Token abc",
+    "Authorization: Basic dXNlcjpwYXNz",
+    "aUTHORIZATION: bEaReR abc",
+    '\"Authorization\": \"Bearer abc\"',
+    "'Authorization': 'Bearer abc'",
+    '\\\"Authorization\\\": \\\"Bearer abc\\\"',
+    "sent bearer abc123 ok",
+    "Basic information follows",
+    "Token revocation is next",
+    "Authorization: Bearer\nabc",
+    "Authorization: Bearer",
+    "README Authorization: Bearer abc",
+    "?access_token=a1&x=1",
+    "&refresh_token=b2",
+    "accessToken=c3",
+    "refreshToken: c3",
+    '\"id_token\": \"d4\"',
+    "'idToken': 'd4'",
+    "?ACCESS_TOKEN=x1",
+    "?xaccess_token=v",
+    "?access_token=&x=1",
+    "?access_token=a1&next=2",
+    "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK",
+    "a.eyJhbGciOiJIUzI1NiJ9.c.example",
+    "eyJa.b.c",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.-",
+    "?X-Amz-Signature=abc123&x=1",
+    "&X-Amz-Security-Token=a%2Bb",
+    "X-Goog-Signature=s1",
+    "signature=s1",
+    "sig=a%2Bb_c-d",
+    "?signaturex=abc",
+    "?xsig=abc",
+    "ok=1&user=abc",
+    "host=db pwd = 'my''pass' password = \"secret\"",
+    "password = spaced",
+    "password =  'a b'",
+    "host=db pwd='a\\'b'",
+    "host=db pwd = ''",
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmN",
+    "https://u:pw@h/p?access_token=a1&X-Amz-Signature=s1&password=p1",
 ]
 
 # --- generated grids: the combinatorial neighborhoods of each crux -------------------
@@ -785,6 +911,14 @@ _CORPUS_CASES: list[str] = (
 
 
 class TestCorpusDifferential:
+    def test_digit_led_slack_final_section_matches_the_secret_oracle(self) -> None:
+        # The final alnum class consumes digits too: a digit run not
+        # followed by a dash rewinds into that final run rather than
+        # refusing the whole token.
+        text = "xoxb-1-23"
+        assert tors.scrub_log_text(text, ["secret_tokens"]) == "***"
+        assert reference_scrub_log_text(text, ["secret_tokens"]) == "***"
+
     @pytest.mark.parametrize(("lane", "rules"), RULE_LANES, ids=[lane for lane, _ in RULE_LANES])
     @pytest.mark.parametrize(
         "text", _CORPUS_CASES, ids=[f"case-{i}" for i in range(len(_CORPUS_CASES))]
@@ -828,7 +962,7 @@ _DETAIL_PIECES = st.lists(
             "?api_key=v",
             "?sig=v",
             "E('",
-            # secret-token pieces (the fifth rule's shapes and its glue
+            # secret-token pieces (the unified secret pass's shapes and its glue
             # class): a firing token, its near-miss extensions, a token's
             # own output spelling (a fixed point), and the boundary chars
             # the grammar's glue class refuses.
@@ -937,6 +1071,34 @@ class TestExhaustiveSweep:
         assert got == want
 
 
+# The conninfo value grammar's quoted legs are the one place the scanner
+# reproduces a regex's GREEDY-WITH-BACKTRACKING parse by hand (the doubled
+# quote is the grammar's only choice point). These cells pin that state
+# machine directly: every quote-run parity around a value, every escape
+# position, and the unquoted fallback, under both anchors.
+_QUOTE_SWEEP_TEXTS: list[str] = [
+    f"{anchor}password={open_run}a{close_run}"
+    for anchor in ("", "?", "host=db ")
+    for open_run in ("'" * n for n in range(0, 5))
+    for close_run in ("'" * n for n in range(0, 5))
+] + [
+    f"{anchor}password={prefix}{body}{suffix}"
+    for anchor in ("", "?")
+    for prefix in ("'", '"', "''", "\\'", '\\"')
+    for body in ("a", "a'b", 'a"b', "a\\'b", "a b", "a\\", "a'", 'a"')
+    for suffix in ("'", '"', "''", "\\'", "", "&x=1", " x")
+]
+
+
+@pytest.mark.sweep
+class TestQuotedValueSweep:
+    @pytest.mark.parametrize("text", _QUOTE_SWEEP_TEXTS)
+    def test_quoted_value_parity(self, text: str) -> None:
+        got = tors.scrub_log_text(text)
+        want = reference_scrub_log_text(text)
+        assert got == want, text
+
+
 # --- the timing-lane wall cell: the needle-chain linearity contract ---------------------
 
 
@@ -1006,5 +1168,54 @@ def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
     assert t_large < 3.0 * max(t_small, 0.05), (
         f"userinfo fail-chain scaling regressed: 106KB {t_small:.2f}ms vs "
         f"212KB {t_large:.2f}ms (ratio {t_large / max(t_small, 1e-9):.2f}x, "
+        "linear must stay <3x)"
+    )
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize(
+    ("rule", "unit"),
+    [
+        ("auth_headers", "Authorization"),
+        ("auth_headers", "Bearer "),
+        ("oauth_tokens", "access_token:"),
+        ("oauth_tokens", "?access_token="),
+        ("jwt_tokens", "eyJ"),
+        ("presigned_url_sigs", ";sig="),
+        ("pem_key_truncated", "-----BEGIN RSA PRIVATE KEY-----\n"),
+    ],
+    ids=[
+        "authorization-flood",
+        "bearer-flood",
+        "oauth-colon-flood",
+        "oauth-eq-flood",
+        "jwt-head-flood",
+        "signature-flood",
+        "unterminated-pem-flood",
+    ],
+)
+def test_protocol_scanners_scale_linearly_on_near_miss_floods(
+    rule: str, unit: str
+) -> None:
+    """The new scanners' linearity contract as a wall band: a repeated
+    near-miss head that never completes (`Authorization` with no colon,
+    `Bearer` with no value, a bare `eyJ` run, a `;sig=` with an empty
+    value, an unterminated PEM header) must cost one pass, not a rescan
+    per candidate. Each lane scrubs 200KB of the unit under its own rule
+    inside 60ms — a ~100x sanity margin over the measured linear band, so
+    only a complexity regression can reach it (the ticket's Review Focus
+    #1 shape: repeated `Authorization`, `Bearer`, `eyJ`, `=`, `:`, `;`,
+    unterminated PEM). Timing-lane: the 3.12 leg runs it, per-PR legs
+    deselect it."""
+    text = unit * (200_000 // len(unit))
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, [rule])) < 60.0, rule
+    # Scaling band: doubling 100KB -> 200KB must stay under 3x (a
+    # quadratic pass would be ~4x).
+    small = text[: len(text) // 2]
+    t_small = _min_wall_ms(lambda: tors.scrub_log_text(small, [rule]))
+    t_large = _min_wall_ms(lambda: tors.scrub_log_text(text, [rule]))
+    assert t_large < 3.0 * max(t_small, 0.05), (
+        f"{rule} scaling regressed on {unit!r}: {t_small:.2f}ms vs "
+        f"{t_large:.2f}ms (ratio {t_large / max(t_small, 1e-9):.2f}x, "
         "linear must stay <3x)"
     )

@@ -34,8 +34,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The extraction cores (src/pdf_impl.rs, src/documents_impl.rs,
-# src/gfm_strip_impl.rs); the engines come in through this feature.
-tors-core = { path = "..", features = ["documents"] }
+# src/gfm_strip_impl.rs); the engines come in through the `documents` feature.
+# `full` keeps this wheel's tors-core on the same Rust surface as the base
+# wheel's (only the document engines differ), so a payload-only test can never
+# pass against a library shape the base wheel does not ship.
+tors-core = { path = "..", features = ["full", "documents"] }
 pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
 
 # This independent manifest owns the payload wheel's release profile; the

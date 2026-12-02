@@ -24,8 +24,10 @@ annotations (parameters and return) are pinned structurally (every parameter
 annotated, every def return-annotated) because the stub is their only home.
 Constants have no signature at all, so their pin is structural the same way:
 present in the stub, annotated exactly ``str`` (lexical data, a live
-``str``) or ``tuple[str, ...]`` (a closed name tuple like KEY_FAMILIES,
-a live tuple of ``str``) — their content is contract (byte-exact, in
+``str``) or a name-tuple type (``tuple[str, ...]`` for KEY_FAMILIES,
+``tuple[SecretRuleName, ...]`` for the secret presets,
+``tuple[PiiRuleName, ...]`` for the ``scrub_pii`` presets) — their content
+is contract (byte-exact, in
 tests/test_first_invalid_charset.py and tests/test_scrub_pii.py), not
 this guard's job, and the stub deliberately does not re-spell it. The
 default comparison resolves the stub's literal expressions against the
@@ -221,6 +223,42 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
     )
 
 
+def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
+    """The exported tuples are valid inputs only while their element alias
+    names every rule the runtime accepts; the preset alias is the same
+    closed-set contract for the two string spellings."""
+    aliases: dict[str, tuple[str, ...]] = {}
+    for node in ast.parse(_PYI.read_text(encoding="utf-8")).body:
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
+            continue
+        if not isinstance(node.value.value, ast.Name) or node.value.value.id != "Literal":
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id in {
+                "SecretRuleName",
+                "SecretRulePreset",
+                "LogRuleName",
+                "PiiRuleName",
+            }:
+                values = ast.literal_eval(node.value.slice)
+                assert isinstance(values, tuple)
+                aliases[target.id] = values
+
+    assert aliases.keys() == {
+        "SecretRuleName",
+        "SecretRulePreset",
+        "LogRuleName",
+        "PiiRuleName",
+    }
+    assert len(aliases["SecretRuleName"]) == len(set(aliases["SecretRuleName"]))
+    assert set(aliases["SecretRuleName"]) == set(tors.SECRET_RULES_ALL)
+    assert set(aliases["SecretRulePreset"]) == {"default", "all"}
+    assert len(aliases["LogRuleName"]) == len(set(aliases["LogRuleName"]))
+    assert set(aliases["LogRuleName"]) == set(tors.LOG_RULES_ALL)
+    assert len(aliases["PiiRuleName"]) == len(set(aliases["PiiRuleName"]))
+    assert set(aliases["PiiRuleName"]) == set(tors.PII_RULES_ALL)
+
+
 def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
     """The partition pin: a stub name is a ``def`` (function or class) or
     an annotated constant, never both. A name spelled both ways is the
@@ -242,9 +280,9 @@ def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
 
 
 def _constant_shape(annotation: ast.expr, name: str) -> str:
-    """The stub's constant type spelling: ``str`` (lexical data) or
-    ``tuple[str, ...]`` (a closed name tuple like KEY_FAMILIES) — anything
-    else fails loudly; teach the guard the shape first, the same doctrine
+    """The stub's constant type spelling: ``str`` (lexical data) or the
+    closed name-tuple shapes used by KEY_FAMILIES and the rule presets —
+    anything else fails loudly; teach the guard the shape first, the same doctrine
     as the non-literal-default refusal."""
     if isinstance(annotation, ast.Name) and annotation.id == "str":
         return "str"
@@ -255,14 +293,14 @@ def _constant_shape(annotation: ast.expr, name: str) -> str:
         and isinstance(annotation.slice, ast.Tuple)
         and len(annotation.slice.elts) == 2
         and isinstance(annotation.slice.elts[0], ast.Name)
-        and annotation.slice.elts[0].id == "str"
+        and annotation.slice.elts[0].id in {"str", "SecretRuleName", "LogRuleName", "PiiRuleName"}
         and isinstance(annotation.slice.elts[1], ast.Constant)
         and annotation.slice.elts[1].value is Ellipsis
     ):
-        return "tuple[str, ...]"
+        return f"tuple[{annotation.slice.elts[0].id}, ...]"
     raise AssertionError(
-        f"{name}: the stub's constant annotation must be exactly str or "
-        f"tuple[str, ...] (got {ast.unparse(annotation)}); teach the guard "
+        f"{name}: the stub's constant annotation must be str or an accepted "
+        f"name-tuple type (got {ast.unparse(annotation)}); teach the guard "
         "the shape before publishing other constant types"
     )
 
@@ -292,8 +330,8 @@ def test_every_stub_signature_matches_the_live_function() -> None:
     fully annotated (every parameter, plus the return). A drift on any axis
     fails naming the function and the axis. Published constants have no
     signature: their pin is presence (the name-set test) plus the
-    shape-matched live value (``str`` lexical data, ``tuple[str, ...]``
-    name tuples) — a future constant of another type must teach this
+    shape-matched live value (``str`` lexical data, the declared name-tuple
+    types) — a future constant of another type must teach this
     guard its shape first, the same doctrine as the non-literal-default
     refusal."""
     stubs = _stub_defs()
@@ -438,6 +476,43 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
         raise AssertionError(
             "the mistyped tuple constant did not fail the pin: the guard is decoration"
         )
+
+
+def test_folded_text_stub_attributes_are_read_only() -> None:
+    tree = ast.parse(_PYI.read_text(encoding="utf-8"))
+    folded = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "FoldedText"
+    )
+    for name in ("original", "text", "origins"):
+        attributes = [
+            node
+            for node in folded.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        ]
+        assert len(attributes) == 1, (
+            f"FoldedText.{name} must have one property and no setter/deleter"
+        )
+        assert any(
+            isinstance(decorator, ast.Name) and decorator.id == "property"
+            for decorator in attributes[0].decorator_list
+        ), f"FoldedText.{name} must be a read-only property"
+
+
+def test_folded_text_stub_constructor_cannot_return() -> None:
+    tree = ast.parse(_PYI.read_text(encoding="utf-8"))
+    folded = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "FoldedText"
+    )
+    init = next(
+        node
+        for node in folded.body
+        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    )
+    assert isinstance(init.returns, ast.Name) and init.returns.id == "NoReturn"
 
 
 def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:

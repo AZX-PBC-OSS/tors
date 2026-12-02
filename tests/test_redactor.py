@@ -1,0 +1,2802 @@
+"""``tors.CompiledRedactor`` and ``tors.CompiledKeyMatcher``: the declarative,
+zero-regex redaction engine and the sensitive-key matcher.
+
+Two things are pinned here, and both matter:
+
+* **Behaviour of each declared surface** — every rule kind, every validator,
+  every replacement mode, every staging slot, every scan method, and every
+  safety budget, asserted by observable output (never by internals).
+* **Parity with the four consumer oracles** this engine exists to replace
+  (TaskQ, Warden, Cennan, WFA), transcribed from their Python ``re`` chains
+  into the engine's vocabulary with no ``re`` anywhere: each golden is the
+  consumer's own documented input/output shape, so the test proves the
+  engine can express what the hand-rolled pipelines express.
+
+The fail-closed properties get their own cells: an allowlisted or
+validator-rejected high-priority candidate can never suppress a secret it
+overlaps, a partial overlap merges into a union that leaves no fragment in
+clear, and a token replacement digests the whole union.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+from typing import Literal, get_type_hints
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import tors
+
+DEFAULT_SALT = "tors/compiled_redactor/v1"
+ESCAPED_JSON = json.dumps(json.dumps({"password": "secret"}))[1:-1]
+# The medical-record-number value class: alnum plus the dash.
+MRN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"
+
+
+def digest(salt: str, matched: str) -> str:
+    """The engine's token digest: 12 lowercase hex of sha256(salt + match)."""
+    return hashlib.sha256((salt + matched).encode()).hexdigest()[:12]
+
+
+# --- the direct mapping schema: kinds --------------------------------------
+
+
+def test_prefix_rule_matches_a_marker_plus_a_bounded_tail() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-", "pk-"], "min_tail": 4}]
+    )
+    assert redactor.scrub("account=sk-abc12345 end") == "account=*** end"
+    assert redactor.scrub("ask-abc12345") == "ask-abc12345"
+    assert redactor.scrub("sk-abc") == "sk-abc"
+    # A maximal tail consumes the whole class run; max_tail bounds it.
+    bounded = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "sk",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "max_tail": 6,
+                "right_boundary": "none",
+            }
+        ]
+    )
+    assert bounded.scrub("sk-abcdefghij") == "***ghij"
+
+
+def test_prefix_rule_tries_a_shorter_prefix_when_the_longest_cannot_match() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "token",
+                "prefixes": ["x", "x1"],
+                "min_tail": 3,
+                "tail_charset": "digits",
+                "left_boundary": "none",
+            }
+        ]
+    )
+
+    # Leftmost-longest selects `x1`, whose two-digit tail is too short. The
+    # configured `x` + `123` candidate is valid and must not disappear.
+    assert redactor.scrub("x123") == "***"
+
+
+def test_segment_rule_matches_a_bounded_sequence() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "path",
+                "segments": [
+                    {"kind": "literal", "value": "/"},
+                    {"kind": "delimited", "delim": "/", "charset": "path_seg"},
+                ],
+                "left_boundary": {"exclude": {"chars": ":/"}},
+                "right_boundary": "none",
+            }
+        ]
+    )
+    assert redactor.scrub("file /var/app/x.py here") == "file *** here"
+    assert redactor.scrub("https://host/v1/x") == "https://host***"
+
+
+def test_context_rule_matches_a_trigger_a_separator_and_a_value() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "mrn",
+                "phrases": ["mrn", "medical record no"],
+                "value_segments": [
+                    {"kind": "run", "charset": {"chars": "0123456789AB-"}, "min": 6, "max": 10}
+                ],
+            }
+        ]
+    )
+    assert redactor.scrub("mrn 12345678") == "mrn ***"
+    assert redactor.scrub("medical record no: AB-12345") == "medical record no: ***"
+    assert redactor.scrub("mrn 123") == "mrn 123"
+    # The separator is required: an identifier that merely starts with the
+    # trigger is not a context.
+    assert redactor.scrub("mrn12345678") == "mrn12345678"
+
+
+def test_context_separator_budget_is_enforced_in_bytes_not_steps() -> None:
+    rule = {
+        "kind": "context",
+        "name": "field",
+        "phrases": ["id"],
+        "sep_chars": "é",
+        "value_segments": [{"kind": "run", "charset": "digits", "min": 3}],
+    }
+
+    # `é` is two UTF-8 bytes: it fits a two-byte budget, not a one-byte one.
+    assert tors.CompiledRedactor([{**rule, "max_sep_bytes": 1}]).scrub("idé123") == "idé123"
+    assert tors.CompiledRedactor([{**rule, "max_sep_bytes": 2}]).scrub("idé123") == "idé***"
+
+
+def test_kv_rule_matches_key_value_with_anchors_quotes_and_spaces() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "creds",
+                "keys": ["password", "api-key"],
+                "anchors": ["query", "conninfo"],
+            }
+        ]
+    )
+    assert redactor.scrub("?password=hunter2&ok=1") == "?password=***&ok=1"
+    assert redactor.scrub("api-key=abc;password=def") == "api-key=***;password=***"
+    assert redactor.scrub("nopassword=abc") == "nopassword=abc"
+    spaced = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "creds",
+                "keys": ["pwd"],
+                "anchors": ["conninfo"],
+                "allow_spaces": True,
+                "quote_modes": ["libpq_single", "double"],
+            }
+        ]
+    )
+    assert spaced.scrub("host=db pwd = 'my''pass'") == "host=db pwd = ***"
+    assert spaced.scrub('pwd = "secret"') == "pwd = ***"
+    # preserve_key=False replaces the whole `key=value` span.
+    whole = tors.CompiledRedactor(
+        [{"kind": "kv", "name": "creds", "keys": ["token"], "preserve_key": False}]
+    )
+    assert whole.scrub("?token=abc&x=1") == "?***&x=1"
+
+
+def test_kv_combined_quote_modes_cannot_leave_a_doubled_quote_tail() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "anchors": ["conninfo"],
+                "quote_modes": ["single", "libpq_single"],
+            }
+        ]
+    )
+
+    assert redactor.scrub("password='my''secret'") == "password=***"
+
+
+@pytest.mark.parametrize(
+    ("text", "quote_modes", "expected"),
+    [
+        ('{"password":"secret"}', ["double"], '{"password":***}'),
+        ('{"password" : "secret"}', ["double"], '{"password" : ***}'),
+        ("{'password':'secret'}", ["single"], "{'password':***}"),
+        (
+            ESCAPED_JSON,
+            ["json_escaped"],
+            ESCAPED_JSON.replace('\\"secret\\"', "***"),
+        ),
+    ],
+    ids=["json", "json-with-spaces", "single-quoted", "escaped-json"],
+)
+def test_kv_json_anchor_reads_quoted_keys_and_values(
+    text: str, quote_modes: list[str], expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "anchors": ["json"],
+                "allow_spaces": True,
+                "quote_modes": quote_modes,
+            }
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+
+
+@pytest.mark.parametrize("value", ['a"b', "a\\b", 'a\\"b'], ids=["quote", "backslash", "both"])
+def test_kv_escaped_json_value_does_not_close_on_an_inner_escaped_quote(value: str) -> None:
+    payload = json.dumps({"password": value})
+    text = json.dumps(payload)[1:-1]
+    encoded_value = json.dumps(json.dumps(value))[1:-1]
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "anchors": ["json"],
+                "allow_spaces": True,
+                "quote_modes": ["json_escaped"],
+            }
+        ]
+    )
+
+    assert redactor.scrub(text) == text.replace(encoded_value, "***")
+
+
+@given(st.text(alphabet=st.sampled_from(["\\", '"', "a", "\n", "é"]), max_size=24))
+@settings(max_examples=300, deadline=None, derandomize=True)
+def test_kv_escaped_json_value_escape_parity_matches_json(value: str) -> None:
+    payload = json.dumps({"password": value})
+    text = json.dumps(payload)[1:-1]
+    encoded_value = json.dumps(json.dumps(value))[1:-1]
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "anchors": ["json"],
+                "allow_spaces": True,
+                "quote_modes": ["json_escaped"],
+            }
+        ]
+    )
+
+    assert redactor.scrub(text) == text.replace(encoded_value, "***")
+
+
+def test_builtin_rule_invokes_each_namespace_atomically() -> None:
+    log = tors.CompiledRedactor([{"kind": "builtin", "name": "u", "builtin": "log:uri_userinfo"}])
+    assert log.scrub("postgres://u:pw@h/db") == "postgres://u:***@h/db"
+    secret = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "sg", "builtin": "secret:sendgrid_key"}]
+    )
+    key = "SG." + "B" * 22 + "." + "C" * 43
+    assert secret.scrub(f"key={key}") == "key=***"
+    pii = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "email", "builtin": "pii:contact_email"}]
+    )
+    assert pii.scrub("mail a@b.com now") == "mail *** now"
+    # Every documented namespace rule name is accepted.
+    for name in tors.LOG_RULES_ALL:
+        tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": f"log:{name}"}])
+    for name in tors.SECRET_RULES_ALL:
+        tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": f"secret:{name}"}])
+    for name in tors.PII_RULES_ALL:
+        tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": f"pii:{name}"}])
+    with pytest.raises(ValueError, match="builtin"):
+        tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": "log:nope"}])
+    with pytest.raises(ValueError, match="builtin"):
+        tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": "nope:x"}])
+
+
+# --- the builders ----------------------------------------------------------
+
+
+@given(
+    st.lists(
+        st.one_of(
+            st.just("DETAIL:"),
+            st.just("DETAIL"),
+            st.just("\\n"),
+            st.just("\\r"),
+            st.just("\n"),
+            st.just("\r\n"),
+            st.sampled_from([" ", "|", "+", "'", '"', ")", "]", "x", "secret"]),
+        ),
+        max_size=16,
+    ).map("".join)
+)
+@settings(max_examples=500, deadline=None, derandomize=True)
+def test_builtin_pg_detail_lines_matches_the_sequential_builtin_chain(text: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "builtin",
+                "name": "detail",
+                "builtin": "log:pg_detail_lines",
+                "replace": tors.Replace.drop(),
+            }
+        ]
+    )
+
+    assert redactor.scrub(text) == tors.scrub_log_text(text, rules=["pg_detail_lines"])
+
+
+def test_direct_builder_closed_value_annotations_match_the_public_contract() -> None:
+    assert get_type_hints(tors.Rule.context)["redact_target"] == Literal["value", "full"]
+    assert get_type_hints(tors.Rule.kv)["key_match"] == Literal["exact", "segment", "substring"]
+    parameters = inspect.signature(tors.Rule.kv).parameters
+    assert parameters["anchors"].default == ("query", "conninfo")
+    assert parameters["quote_modes"].default == ("single", "double", "unquoted")
+
+
+def test_builders_produce_the_direct_mapping_schema() -> None:
+    assert tors.Rule.prefix("sk", ["sk-"], min_tail=4) == {
+        "kind": "prefix",
+        "name": "sk",
+        "prefixes": ["sk-"],
+        "min_tail": 4,
+        "max_tail": None,
+        "maximal": True,
+        "tail_charset": "token",
+        "case_insensitive": False,
+        "left_boundary": "token",
+        "right_boundary": "none",
+        "escape_carveouts": False,
+        "validator": None,
+        "allow_prefixes": [],
+        "allow_exact": [],
+        "label": None,
+        "priority": 0,
+        "stage": 0,
+        "replace": None,
+    }
+    assert tors.Seg.digits(4, 8) == {
+        "kind": "run",
+        "charset": "digits",
+        "min": 4,
+        "max": 8,
+        "maximal": False,
+        "capture": False,
+    }
+    assert tors.Replace.mask_capture() == {"mode": "mask_capture", "mask": "***"}
+    assert tors.Replace.token() == {"mode": "token", "prefix": None}
+
+
+@pytest.mark.parametrize(
+    "built, direct",
+    [
+        (
+            tors.Rule.prefix("p", ["sk-"], min_tail=4),
+            {"kind": "prefix", "name": "p", "prefixes": ["sk-"], "min_tail": 4},
+        ),
+        (
+            tors.Rule.segment("s", [tors.Seg.literal("abc")]),
+            {
+                "kind": "segment",
+                "name": "s",
+                "segments": [tors.Seg.literal("abc")],
+            },
+        ),
+        (
+            tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)], validator="calendar_date"),
+            {
+                "kind": "context",
+                "name": "c",
+                "phrases": ["dob"],
+                "value_segments": [tors.Seg.digits(8)],
+                "validator": "calendar_date",
+            },
+        ),
+        (
+            tors.Rule.kv("k", ["password"], replace=tors.Replace.literal("[x]")),
+            {
+                "kind": "kv",
+                "name": "k",
+                "keys": ["password"],
+                "replace": tors.Replace.literal("[x]"),
+            },
+        ),
+        (
+            tors.Rule.builtin("b", "log:jwt_tokens", stage=2),
+            {"kind": "builtin", "name": "b", "builtin": "log:jwt_tokens", "stage": 2},
+        ),
+    ],
+)
+def test_builder_and_direct_spec_are_interchangeable(
+    built: dict[str, object], direct: dict[str, object]
+) -> None:
+    text = "sk-abc12345 dob 02/29/2024 ?password=x"
+    assert tors.CompiledRedactor([built]).scrub(text) == tors.CompiledRedactor([direct]).scrub(
+        text
+    )
+    assert tors.CompiledRedactor([built]).find_spans(text) == tors.CompiledRedactor(
+        [direct]
+    ).find_spans(text)
+
+
+@pytest.mark.parametrize(
+    ("build", "param"),
+    [
+        (lambda value: tors.Rule.prefix("p", value), "prefixes"),
+        (lambda value: tors.Rule.segment("s", value), "segments"),
+        (lambda value: tors.Rule.context("c", value, [tors.Seg.digits(4)]), "phrases"),
+        (lambda value: tors.Rule.context("c", ["dob"], value), "value_segments"),
+        (lambda value: tors.Rule.kv("k", value), "keys"),
+        (lambda value: tors.Rule.kv("k", ["password"], anchors=value), "anchors"),
+        (
+            lambda value: tors.Rule.kv("k", ["password"], quote_modes=value),
+            "quote_modes",
+        ),
+        (lambda value: tors.Rule.prefix("p", ["sk-"], allow_prefixes=value), "allow_prefixes"),
+        (lambda value: tors.Rule.prefix("p", ["sk-"], allow_exact=value), "allow_exact"),
+    ],
+    ids=lambda cell: cell if isinstance(cell, str) else "",
+)
+def test_a_bare_str_sequence_argument_is_refused_by_the_builder(
+    build: object, param: str
+) -> None:
+    """``str`` satisfies ``Sequence[str]``, so ``list("Bearer")`` is a rule
+    whose phrases are single letters — a rule that scans different text than
+    the caller wrote. The engine refuses that value in the direct mapping
+    schema, and the builders must refuse it identically or the two spellings
+    stop being interchangeable.
+
+    Red→green: before the guard the builder emitted ``['B', 'e', 'a', ...]``
+    and ``CompiledRedactor([that])`` compiled happily, redacting every ``e``
+    followed by digits.
+    """
+    with pytest.raises(TypeError, match=rf"{param} must be a sequence"):
+        build("Bearer")  # type: ignore[operator]
+
+
+# --- replacements ----------------------------------------------------------
+
+
+def test_literal_template_and_drop_replacements() -> None:
+    literal = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    assert literal.scrub("sk-abc12345") == "***"
+    templated = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "sk",
+                "label": "api key",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "replace": {"mode": "template", "template": "<{label}|{rule}>"},
+            }
+        ]
+    )
+    assert templated.scrub("sk-abc12345") == "<api key|sk>"
+    dropped = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "sk",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "replace": {"mode": "drop"},
+            }
+        ]
+    )
+    assert dropped.scrub("a sk-abc12345 b") == "a  b"
+    with pytest.raises(ValueError, match="placeholder"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "prefix",
+                    "name": "sk",
+                    "prefixes": ["sk-"],
+                    "min_tail": 4,
+                    "replace": {"mode": "template", "template": "{nope}"},
+                }
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    ("salt", "expected"),
+    [
+        (None, digest(DEFAULT_SALT, "secret1234567890")),
+        ("", digest("", "secret1234567890")),
+        ("custom", digest("custom", "secret1234567890")),
+    ],
+)
+def test_token_replacement_pins_every_salt_spelling(salt: str | None, expected: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "token",
+                "prefixes": ["secret"],
+                "min_tail": 6,
+                "replace": {"mode": "token", "prefix": "tok"},
+            }
+        ],
+        salt=salt,
+    )
+    # Pinned golden digests: sha256(salt || match)'s first 12 hex chars.
+    assert redactor.scrub("secret1234567890") == f"tok~{expected}"
+    assert expected == {
+        None: "a53aa2d1d971",
+        "": "23f4d99f562b",
+        "custom": "571dab0e0062",
+    }[salt]
+
+
+def test_template_rejects_an_unmatched_closing_brace_before_a_placeholder() -> None:
+    with pytest.raises(ValueError, match="unmatched"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "prefix",
+                    "name": "sk",
+                    "prefixes": ["sk-"],
+                    "min_tail": 4,
+                    "replace": {"mode": "template", "template": "}{rule}"},
+                }
+            ]
+        )
+
+
+def test_template_substitutes_metadata_verbatim() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "actual-rule",
+                "label": "{rule}",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "replace": {"mode": "template", "template": "<{label}|{rule}>"},
+            }
+        ]
+    )
+
+    # Placeholder recognition belongs to the template, not to the metadata
+    # inserted into it. A label that literally says `{rule}` stays literal.
+    assert redactor.scrub("sk-abc12345") == "<{rule}|actual-rule>"
+
+
+def test_context_drop_honours_the_value_redaction_target() -> None:
+    value = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "auth",
+                "phrases": ["bearer"],
+                "value_segments": [{"kind": "run", "charset": "token", "min": 6}],
+                "redact_target": "value",
+                "replace": tors.Replace.drop(),
+            }
+        ]
+    )
+    full = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "auth",
+                "phrases": ["bearer"],
+                "value_segments": [{"kind": "run", "charset": "token", "min": 6}],
+                "redact_target": "full",
+                "replace": tors.Replace.drop(),
+            }
+        ]
+    )
+
+    assert value.scrub("Bearer secret123") == "Bearer "
+    assert full.scrub("Bearer secret123") == ""
+
+
+def test_context_empty_capture_after_a_cached_suffix_does_not_panic() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "digits",
+                "phrases": ["a", "b1"],
+                "value_segments": [tors.Seg.run("non_ws_delim", min=0)],
+                "sep_chars": " :",
+                "max_sep_bytes": 1,
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "validator": "has_digit",
+            }
+        ]
+    )
+
+    # The `a` candidate caches suffixes for `:b1:`. The overlapping `b1`
+    # candidate then has an empty capture at the same end; it is invalid,
+    # not an index past the cached verdicts.
+    assert redactor.scrub("a :b1:") == "a ***"
+
+
+def test_context_mask_capture_covers_the_whole_value_not_a_marked_subsegment() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "field",
+                "phrases": ["id"],
+                "sep_chars": ":",
+                "value_segments": [
+                    {"kind": "literal", "value": "abc", "capture": True},
+                    {"kind": "literal", "value": "def"},
+                ],
+                "replace": tors.Replace.mask_capture(),
+            }
+        ]
+    )
+
+    assert redactor.scrub("id:abcdef") == "id:***"
+
+
+def test_mask_capture_preserves_the_frame_and_validates_the_capture() -> None:
+    prefix = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "sk",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "replace": tors.Replace.mask_capture(),
+            }
+        ]
+    )
+    assert prefix.scrub("sk-abc12345") == "sk-***"
+    context = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "bearer",
+                "phrases": ["bearer"],
+                "value_segments": [{"kind": "run", "charset": "token", "min": 6}],
+                "replace": tors.Replace.mask_capture("###"),
+            }
+        ]
+    )
+    assert context.scrub("Bearer secret1234567890") == "Bearer ###"
+    kv = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "replace": tors.Replace.mask_capture(),
+            }
+        ]
+    )
+    assert kv.scrub("?password=hunter2") == "?password=***"
+    captured = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "card",
+                "segments": [
+                    {"kind": "literal", "value": "card:"},
+                    {"kind": "run", "charset": "digits", "min": 16, "max": 16, "maximal": False,
+                     "capture": True},
+                ],
+                "validator": "luhn",
+                "replace": tors.Replace.mask_capture(),
+            }
+        ]
+    )
+    assert captured.scrub("card:4111111111111111") == "card:***"
+    # The validator checks the CAPTURE: the frame is not a Luhn number, so a
+    # rule validating the full span would never fire.
+    assert captured.scrub("card:4111111111111112") == "card:4111111111111112"
+
+
+# --- validators ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("validator", "value_segments", "good", "bad"),
+    [
+        ("luhn", [{"kind": "run", "charset": "digits", "min": 16, "max": 16, "maximal": False}],
+         "4111111111111111", "4111111111111112"),
+        ("iban_mod97", [{"kind": "run", "charset": "alnum", "min": 15, "max": 34}],
+         "GB82WEST12345698765432", "GB82WEST12345698765433"),
+        ("ipv4", [{"kind": "run", "charset": {"chars": "0123456789."}, "min": 7, "max": 15}],
+         "192.168.0.1", "256.0.0.1"),
+        ("us_ssn", [{"kind": "run", "charset": {"chars": "0123456789-"}, "min": 11, "max": 11}],
+         "123-45-6789", "666-45-6789"),
+        ("us_aba_routing", [{"kind": "run", "charset": "digits", "min": 9, "max": 9}],
+         "021000021", "021000022"),
+        ("us_npi_luhn", [{"kind": "run", "charset": "digits", "min": 10, "max": 10}],
+         "1234567893", "1234567890"),
+        ("has_digit", [{"kind": "run", "charset": "non_ws_delim", "min": 4}], "ab1d", "abxd"),
+        ("geo_coordinates",
+         [{"kind": "run", "charset": {"chars": "-0123456789, ."}, "min": 5, "max": 24}],
+         "37.7749, -122.4194", "95.1234, 10.1234"),
+        ("calendar_date",
+         [{"kind": "run", "charset": {"chars": "0123456789/-"}, "min": 8, "max": 10}],
+         "02/29/2024", "02/29/2023"),
+    ],
+)
+def test_every_validator_gates_its_rule(
+    validator: str,
+    value_segments: list[dict[str, object]],
+    good: str,
+    bad: str,
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "field",
+                "phrases": ["id"],
+                "sep_chars": " \t:",
+                "value_segments": value_segments,
+                "validator": validator,
+                "right_boundary": "none",
+            }
+        ]
+    )
+    assert redactor.scrub(f"id: {good}") == "id: ***"
+    assert redactor.scrub(f"id: {bad}") == f"id: {bad}"
+
+
+def test_unknown_validator_is_refused() -> None:
+    with pytest.raises(ValueError, match="validator"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "prefix",
+                    "name": "x",
+                    "prefixes": ["a"],
+                    "min_tail": 1,
+                    "validator": "regex",
+                }
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    ("charset", "member", "outsider"),
+    [
+        ("alnum", "1", "-"),
+        ("alpha", "a", "1"),
+        ("digits", "7", "a"),
+        ("hex", "f", "g"),
+        ("upper_alnum", "A", "a"),
+        ("token", "_", "."),
+        ("token_dot", ".", "/"),
+        ("base64", "+", "!"),
+        ("path_seg", "-", "/"),
+        ("non_ws_delim", "!", " "),
+    ],
+)
+def test_each_named_charset_spec(charset: str, member: str, outsider: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "two",
+                "segments": [
+                    {"kind": "run", "charset": charset, "min": 2, "max": 2, "maximal": False}
+                ],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            }
+        ]
+    )
+    assert redactor.scrub(member * 2) == "***"
+    assert redactor.scrub(member + outsider) == member + outsider
+
+
+# --- staging ---------------------------------------------------------------
+
+
+def test_four_stages_run_in_order_and_each_sees_the_previous_output() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "first",
+                "prefixes": ["aaa"],
+                "min_tail": 1,
+                "tail_charset": {"chars": "xyz"},
+                "left_boundary": "none",
+                "replace": tors.Replace.literal("<one>"),
+                "stage": 0,
+            },
+            {
+                "kind": "segment",
+                "name": "second",
+                "segments": [{"kind": "literal", "value": "<one>"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<two>"),
+                "stage": 1,
+            },
+            {
+                "kind": "segment",
+                "name": "third",
+                "segments": [{"kind": "literal", "value": "<two>"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<three>"),
+                "stage": 2,
+            },
+            {
+                "kind": "segment",
+                "name": "fourth",
+                "segments": [{"kind": "literal", "value": "<three>"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<four>"),
+                "stage": 3,
+            },
+        ]
+    )
+    # Each stage's literal is the next stage's prefix, so the chain only
+    # reaches "<four>" if every stage scanned the previous output.
+    assert redactor.scrub("aaaxyz") == "<four>"
+
+
+def test_stage_outside_the_range_is_refused() -> None:
+    with pytest.raises(ValueError, match="stage"):
+        tors.CompiledRedactor(
+            [{"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1, "stage": 4}]
+        )
+
+
+# --- the scan methods ------------------------------------------------------
+
+
+def test_scrub_returns_the_identical_object_when_nothing_fires() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    text = "nothing sensitive"
+    assert redactor.scrub(text) is text
+    assert redactor.scrub("sk-abc12345") == "***"
+
+
+def test_scrub_returns_the_identical_object_when_a_replacement_reproduces_the_input() -> None:
+    text = "sk-abcd"
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=text)]
+    )
+
+    assert redactor.contains(text) is True
+    assert redactor.find_spans(text)
+    assert redactor.scrub(text) is text
+
+
+def test_contains_answers_the_fire_predicate() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    assert redactor.contains("x sk-abc12345 y") is True
+    assert redactor.contains("x y") is False
+
+
+def test_find_spans_reports_codepoints_and_both_resolution_modes() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "abc",
+                "segments": [{"kind": "literal", "value": "abcdefghij"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+            {
+                "kind": "segment",
+                "name": "bcd",
+                "segments": [{"kind": "literal", "value": "fghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    assert redactor.find_spans("abcdefghijklmno") == [
+        {"start": 0, "end": 15, "rule": "abc", "label": "abc"}
+    ]
+    raw = redactor.find_spans("abcdefghijklmno", resolve_overlaps=False)
+    assert [(span["start"], span["end"], span["rule"]) for span in raw] == [
+        (0, 10, "abc"),
+        (5, 15, "bcd"),
+    ]
+    # Codepoint indices, not bytes.
+    accented = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "acute",
+                "segments": [{"kind": "literal", "value": "é"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            }
+        ]
+    )
+    assert accented.find_spans("é!") == [{"start": 0, "end": 1, "rule": "acute", "label": "acute"}]
+
+
+def test_kv_preserve_key_applies_to_every_replacement_but_drop() -> None:
+    text = "?password=hunter2&x=1"
+    # literal / template / token keep the key and delimiter...
+    for replace in (
+        {"mode": "literal", "value": "***"},
+        {"mode": "template", "template": "<{rule}>"},
+        {"mode": "token", "prefix": "pw"},
+    ):
+        redactor = tors.CompiledRedactor(
+            [{"kind": "kv", "name": "password", "keys": ["password"], "replace": replace}]
+        )
+        assert redactor.scrub(text).startswith("?password=")
+    # ...and a drop removes the pair whole.
+    dropped = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "replace": {"mode": "drop"},
+            }
+        ]
+    )
+    assert dropped.scrub(text) == "?&x=1"
+
+
+def test_escape_carveouts_admit_a_marker_behind_an_escape() -> None:
+    text = "x%2Fsk-abc12345"
+    plain = {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
+    assert tors.CompiledRedactor([plain]).scrub(text) == text
+    carved = {**plain, "escape_carveouts": True}
+    assert tors.CompiledRedactor([carved]).scrub(text) == "x%2F***"
+
+
+def test_scrub_report_agrees_with_scrub_and_counts_only_winners() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "outer",
+                "priority": 10,
+                "segments": [{"kind": "literal", "value": "abcdefghij"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<A>"),
+            },
+            {
+                "kind": "segment",
+                "name": "inner",
+                "segments": [{"kind": "literal", "value": "fghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    report = redactor.scrub_report("abcdefghijklmno!")
+    assert report["text"] == redactor.scrub("abcdefghijklmno!")
+    assert report["text"] == "<A>!"
+    assert report["counts"] == {"outer": 1}
+    assert report["spans"] == [{"start": 0, "end": 15, "rule": "outer", "label": "outer"}]
+
+
+def test_span_reports_are_ordered_by_input_start_across_rules_and_stages() -> None:
+    late = {
+        "kind": "segment",
+        "name": "late",
+        "segments": [{"kind": "literal", "value": "zz"}],
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "stage": 0,
+    }
+    early = {
+        "kind": "segment",
+        "name": "early",
+        "segments": [{"kind": "literal", "value": "aa"}],
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "stage": 1,
+    }
+    redactor = tors.CompiledRedactor([late, early])
+
+    expected = [
+        {"start": 0, "end": 2, "rule": "early", "label": "early"},
+        {"start": 4, "end": 6, "rule": "late", "label": "late"},
+    ]
+    assert redactor.find_spans("aa  zz") == expected
+    assert redactor.scrub_report("aa  zz")["spans"] == expected
+
+    raw = tors.CompiledRedactor([late, {**early, "stage": 0}]).find_spans(
+        "aa  zz", resolve_overlaps=False
+    )
+    assert raw == expected
+
+
+def test_a_rejected_segment_match_does_not_hide_a_valid_overlap() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "card",
+                "segments": [
+                    {"kind": "run", "charset": "digits", "min": 1, "capture": True},
+                    {"kind": "literal", "value": "x"},
+                ],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "validator": "luhn",
+            }
+        ]
+    )
+    text = "1378282246310005x"
+    # The 16-digit outer capture is Luhn-invalid, while the overlapping
+    # 15-digit capture at byte 1 is valid. Filtering the outer candidate must
+    # not spend its whole span and suppress the valid inner candidate.
+    assert tors.scrub_pii(text[:-1], rules=["credit_card"]) == text[:-1]
+    assert tors.scrub_pii(text[1:-1], rules=["credit_card"]).startswith("cc~")
+
+    assert redactor.scrub(text) == "1***"
+
+
+def test_a_rejected_kv_match_does_not_hide_a_valid_nested_match() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "card",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                quote_modes=["unquoted"],
+                validator="luhn",
+            )
+        ]
+    )
+    text = "password=x:password=378282246310005"
+
+    # The outer value is not a card. The nested pair's value is Luhn-valid
+    # and must not be spent merely because it sits inside that outer value.
+    assert redactor.scrub(text) == "password=x:password=***"
+    assert redactor.contains(text)
+    assert redactor.find_spans(text) == [
+        {"start": 11, "end": 35, "rule": "card", "label": "card"}
+    ]
+
+
+def test_folded_rejected_segment_match_does_not_hide_a_valid_overlap() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "card",
+                [
+                    tors.Seg.run("digits", min=1, capture=True),
+                    tors.Seg.literal("x"),
+                ],
+                left_boundary="none",
+                right_boundary="none",
+                validator="luhn",
+            )
+        ]
+    )
+    # NFKC folds only the terminator; both candidate captures remain ASCII
+    # digits, so the direct scan is a control for the checksum verdicts.
+    assert redactor.scrub("1378282246310005x") == "1***"
+
+    assert redactor.scrub_folded("1378282246310005ｘ") == "1***"
+
+
+def test_scrub_report_spans_are_input_coordinates_across_stages() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {"kind": "builtin", "name": "userinfo", "builtin": "log:uri_userinfo", "stage": 0},
+            {
+                "kind": "segment",
+                "name": "fs_path",
+                "stage": 1,
+                "segments": [
+                    {"kind": "literal", "value": "/"},
+                    {"kind": "delimited", "delim": "/", "charset": "path_seg"},
+                ],
+                "left_boundary": {"exclude": {"chars": ":/"}},
+                "right_boundary": "none",
+            },
+        ]
+    )
+    text = "https://user:pass@host/var/app/file.py"
+    assert redactor.scrub(text) == "https://user:***@host***"
+    spans = redactor.scrub_report(text)["spans"]
+    assert [(span["rule"], span["start"], span["end"]) for span in spans] == [
+        ("userinfo", 13, 17),
+        ("fs_path", 22, 38),
+    ]
+
+
+@pytest.mark.parametrize("text", ["abSECRETzz", "abSECRET"], ids=["interior", "at-eof"])
+def test_report_span_ending_before_an_earlier_drop_excludes_the_dropped_bytes(text: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "drop_secret",
+                "segments": [{"kind": "literal", "value": "SECRET"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.drop(),
+                "stage": 0,
+            },
+            {
+                "kind": "segment",
+                "name": "prefix",
+                "segments": [{"kind": "literal", "value": "ab"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<x>"),
+                "stage": 1,
+            },
+        ]
+    )
+
+    expected = [
+        {"start": 0, "end": 2, "rule": "prefix", "label": "prefix"},
+        {"start": 2, "end": 8, "rule": "drop_secret", "label": "drop_secret"},
+    ]
+    assert redactor.scrub_report(text)["spans"] == expected
+    assert redactor.find_spans(text) == expected
+
+
+def test_a_later_span_inside_an_earlier_replacement_keeps_its_source_span() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "outer",
+                [tors.Seg.literal("abc")],
+                left_boundary="none",
+                right_boundary="none",
+                replace="XYZ",
+                stage=0,
+            ),
+            tors.Rule.segment(
+                "inner",
+                [tors.Seg.literal("Y")],
+                left_boundary="none",
+                right_boundary="none",
+                stage=1,
+            ),
+        ]
+    )
+
+    assert redactor.scrub("abc") == "X***Z"
+    expected = [
+        {"start": 0, "end": 3, "rule": "outer", "label": "outer"},
+        {"start": 0, "end": 3, "rule": "inner", "label": "inner"},
+    ]
+    assert redactor.find_spans("abc") == expected
+    assert redactor.scrub_report("abc")["spans"] == expected
+
+
+def test_a_later_span_ending_before_a_drop_does_not_absorb_it() -> None:
+    def literal(name: str, value: str, replacement: str, stage: int) -> dict[str, object]:
+        return {
+            "kind": "segment",
+            "name": name,
+            "segments": [{"kind": "literal", "value": value}],
+            "left_boundary": "none",
+            "right_boundary": "none",
+            "replace": replacement,
+            "stage": stage,
+        }
+
+    redactor = tors.CompiledRedactor(
+        [
+            literal("drop_a", "a", "", 0),
+            literal("replace_y", "y", "Y", 1),
+            literal("replace_x", "x", "X", 2),
+        ]
+    )
+    expected = [
+        {"start": 0, "end": 1, "rule": "replace_x", "label": "replace_x"},
+        {"start": 1, "end": 2, "rule": "drop_a", "label": "drop_a"},
+        {"start": 2, "end": 3, "rule": "replace_y", "label": "replace_y"},
+    ]
+
+    assert redactor.scrub("xay") == "XY"
+    assert redactor.find_spans("xay") == expected
+    assert redactor.scrub_report("xay")["spans"] == expected
+
+    # Adjacent replacements leave an EMPTY copied range between them. The
+    # dropped `a`'s zero-width provenance must survive that range too.
+    adjacent = tors.CompiledRedactor(
+        [
+            literal("drop_a", "a", "", 0),
+            literal("keep_x", "x", "x", 1),
+            literal("replace_y", "y", "Y", 1),
+            literal("replace_x", "x", "X", 2),
+        ]
+    )
+    adjacent_expected = [
+        {"start": 0, "end": 1, "rule": "keep_x", "label": "keep_x"},
+        {"start": 0, "end": 1, "rule": "replace_x", "label": "replace_x"},
+        *expected[1:],
+    ]
+    assert adjacent.scrub("xay") == "XY"
+    assert adjacent.find_spans("xay") == adjacent_expected
+    assert adjacent.scrub_report("xay")["spans"] == adjacent_expected
+
+
+def test_nested_replacement_provenance_never_reports_an_empty_span() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "grow",
+                [tors.Seg.literal("a")],
+                left_boundary="none",
+                right_boundary="none",
+                replace="aba",
+                stage=0,
+            ),
+            tors.Rule.segment(
+                "drop_a",
+                [tors.Seg.literal("a")],
+                left_boundary="none",
+                right_boundary="none",
+                replace=tors.Replace.drop(),
+                stage=1,
+            ),
+            tors.Rule.segment(
+                "drop_b",
+                [tors.Seg.literal("b")],
+                left_boundary="none",
+                right_boundary="none",
+                replace=tors.Replace.drop(),
+                stage=2,
+            ),
+        ]
+    )
+
+    report = redactor.scrub_report("aa")
+    assert report["text"] == ""
+    assert report["spans"] == [
+        {"start": 0, "end": 1, "rule": "grow", "label": "grow"},
+        {"start": 0, "end": 1, "rule": "drop_a", "label": "drop_a"},
+        {"start": 0, "end": 1, "rule": "drop_a", "label": "drop_a"},
+        {"start": 0, "end": 1, "rule": "drop_b", "label": "drop_b"},
+        {"start": 1, "end": 2, "rule": "grow", "label": "grow"},
+        {"start": 1, "end": 2, "rule": "drop_a", "label": "drop_a"},
+        {"start": 1, "end": 2, "rule": "drop_a", "label": "drop_a"},
+        {"start": 1, "end": 2, "rule": "drop_b", "label": "drop_b"},
+    ]
+    assert all(span["start"] < span["end"] for span in report["spans"])
+
+
+def test_scrub_folded_default_mode_folds_nfkc_onto_the_original() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    # Fullwidth `ｓｋ－` becomes `sk-` only after NFKC; the original span is
+    # what gets redacted.
+    assert redactor.scrub_folded("ｓｋ－abc12345") == "***"
+    assert redactor.scrub_folded("nothing here") == "nothing here"
+
+
+def test_scrub_folded_detects_through_invisibles_and_splices_the_original() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "cennan_pat",
+                "prefixes": ["w-", "wa-"],
+                "tail_charset": "token_dot",
+                "min_tail": 32,
+            },
+            {
+                "kind": "prefix",
+                "name": "cennan_minted",
+                "prefixes": ["cn-"],
+                "tail_charset": "token_dot",
+                "min_tail": 56,
+            },
+        ]
+    )
+    pat = "w-\u200b" + "a" * 32
+    assert redactor.scrub_folded(pat, mode="ascii_printable") == "***"
+    minted = "cn-123456\u2014789012." + "b" * 43
+    assert redactor.scrub_folded(minted, mode="ascii_printable") == "***"
+    # Nothing to fold (pure ASCII identity path) reuses the plain pipeline.
+    assert redactor.scrub_folded("plain text", mode="ascii_printable") == "plain text"
+    # A non-identity fold with no candidate also returns the original object.
+    harmless = "nothing \u200bhere"
+    assert redactor.scrub_folded(harmless, mode="ascii_printable") is harmless
+    with pytest.raises(ValueError, match="mode"):
+        redactor.scrub_folded("x", mode="nope")
+    with pytest.raises(ValueError, match="fold_fullstop"):
+        redactor.scrub_folded("x", mode="ascii_printable", fold_fullstop=True)
+
+
+# --- fail-closed invariants ------------------------------------------------
+
+
+def test_an_allowlisted_high_priority_candidate_cannot_hide_a_secret() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "outer",
+                "priority": 10,
+                "prefixes": ["aa-"],
+                "min_tail": 4,
+                "allow_prefixes": ["aa-AAAA"],
+                "replace": tors.Replace.literal("[outer]"),
+            },
+            {
+                "kind": "prefix",
+                "name": "inner",
+                "prefixes": ["secret"],
+                "min_tail": 5,
+                "left_boundary": "word",
+            },
+        ]
+    )
+    assert redactor.scrub("aa-AAAA-secret12345") == "aa-AAAA-***"
+
+
+def test_a_validator_rejected_high_priority_candidate_cannot_hide_a_secret() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "prefix",
+                "name": "outer",
+                "priority": 10,
+                "prefixes": ["abcdefgh-"],
+                "min_tail": 4,
+                "validator": "luhn",
+                "replace": tors.Replace.literal("[outer]"),
+            },
+            {
+                "kind": "prefix",
+                "name": "inner",
+                "prefixes": ["secret"],
+                "min_tail": 3,
+                "left_boundary": "word",
+            },
+        ]
+    )
+    assert redactor.scrub("abcdefgh-secret123") == "abcdefgh-***"
+
+
+def test_partial_overlap_merges_into_a_fail_closed_union() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "outer",
+                "priority": 10,
+                "segments": [{"kind": "literal", "value": "abcdefghij"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<A>"),
+            },
+            {
+                "kind": "segment",
+                "name": "inner",
+                "segments": [{"kind": "literal", "value": "fghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("<B>"),
+            },
+        ]
+    )
+    # The union [0..15) is redacted whole, with the higher-priority rule's
+    # metadata and a single count entry.
+    assert redactor.scrub("abcdefghijklmno!") == "<A>!"
+    assert redactor.scrub_report("abcdefghijklmno!")["counts"] == {"outer": 1}
+
+
+def test_same_rule_segment_partial_overlap_does_not_leave_a_tail() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "marker",
+                [tors.Seg.literal("aba")],
+                left_boundary="none",
+                right_boundary="none",
+            )
+        ]
+    )
+
+    # The matches at [0, 3) and [2, 5) are both survivors. Spending the
+    # first match during enumeration hides the second and exposes its tail.
+    assert redactor.scrub("ababa") == "***"
+    assert redactor.find_spans("ababa") == [
+        {"start": 0, "end": 5, "rule": "marker", "label": "marker"}
+    ]
+    # The folded lane shares the enumeration and maps the union back to the
+    # original fullwidth scalar rather than leaving its tail folded away.
+    assert redactor.scrub_folded("abａba") == "***"
+
+
+def test_same_rule_kv_partial_overlap_does_not_leave_a_quoted_tail() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "creds",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                quote_modes=["unquoted", "double"],
+            )
+        ]
+    )
+    text = 'password=x:password="secret"'
+
+    # The outer unquoted value ends at the inner value's opening quote. The
+    # nested double-quoted pair starts inside that match but ends after it;
+    # consuming the outer pair would leave the quoted secret in the output.
+    assert redactor.scrub(text) == "***"
+    assert redactor.find_spans(text) == [
+        {"start": 0, "end": len(text), "rule": "creds", "label": "creds"}
+    ]
+    assert redactor.scrub_folded('password=x:password＝"secret"') == "***"
+
+
+def test_token_replacement_digests_the_whole_merged_union() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "outer",
+                "priority": 10,
+                "segments": [{"kind": "literal", "value": "abcdefghij"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.token(),
+            },
+            {
+                "kind": "segment",
+                "name": "inner",
+                "segments": [{"kind": "literal", "value": "fghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    assert redactor.scrub("abcdefghijklmno!") == f"~{digest(DEFAULT_SALT, 'abcdefghijklmno')}!"
+
+
+@pytest.mark.parametrize("replace", [tors.Replace.literal("<redacted>"), tors.Replace.token()])
+def test_an_expanded_capture_union_never_preserves_the_other_secrets_tail(
+    replace: dict[str, object],
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "priority": 10,
+                "replace": replace,
+            },
+            {
+                "kind": "segment",
+                "name": "overlapping_secret",
+                "segments": [{"kind": "literal", "value": "cdef&next"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+
+    # The KV candidate owns `password=abcdef`; the second secret overlaps at
+    # `c` and extends through `&next`. Preserving only the KV capture would
+    # leak `&next`, so an expanded union must be replaced as a whole.
+    expected = (
+        f"~{digest(DEFAULT_SALT, 'password=abcdef&next')}"
+        if replace["mode"] == "token"
+        else "<redacted>"
+    )
+    assert redactor.scrub("password=abcdef&next") == expected
+
+
+def test_an_expanded_mask_capture_falls_back_to_the_whole_union() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "outer",
+                "priority": 10,
+                "segments": [
+                    {"kind": "literal", "value": "abcdef"},
+                    {"kind": "run", "charset": "alpha", "min": 4, "max": 4, "maximal": False,
+                     "capture": True},
+                ],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.mask_capture("<mask>"),
+            },
+            {
+                "kind": "segment",
+                "name": "inner",
+                "segments": [{"kind": "literal", "value": "ghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    # Unexpanded: the captured tail is masked, the frame survives.
+    assert redactor.scrub("abcdefghij!") == "abcdef<mask>!"
+    # Expanded: the union [0..15) grows past `outer`'s own bounds, so the
+    # whole union is masked — never the frame of a span it no longer owns.
+    assert redactor.scrub("abcdefghijklmno!") == "<mask>!"
+
+
+def test_scrub_folded_preserves_stage_semantics_when_the_fold_is_not_identity() -> None:
+    rules = [
+        {
+            "kind": "prefix",
+            "name": "first",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "replace": tors.Replace.literal("<one>"),
+            "stage": 0,
+        },
+        {
+            "kind": "segment",
+            "name": "second",
+            "segments": [{"kind": "literal", "value": "<one>"}],
+            "left_boundary": "none",
+            "right_boundary": "none",
+            "replace": tors.Replace.literal("<two>"),
+            "stage": 1,
+        },
+    ]
+    redactor = tors.CompiledRedactor(rules)
+
+    assert redactor.scrub_folded("sk-abc12345") == "<two>"
+    # An unrelated non-ASCII scalar makes the fold non-identity; it must not
+    # disable the second stage for the same secret.
+    assert redactor.scrub_folded("sk-abc12345 é", mode="ascii_printable") == "<two> é"
+
+
+def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "empty-value",
+                "segments": [
+                    {"kind": "literal", "value": "id:"},
+                    {"kind": "run", "charset": "non_ws_delim", "min": 1},
+                    {"kind": "run", "charset": "digits", "min": 0, "capture": True},
+                ],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.mask_capture(),
+            }
+        ]
+    )
+    text = "id:\ufdfa\u200b"
+
+    # U+FDFA expands to 18 folded scalars and the trailing zero-width space
+    # is dropped. The empty capture must map to ONE original boundary, not
+    # clamp its start past its end and drop original bytes.
+    assert redactor.scrub_folded(text) == "id:\ufdfa***\u200b"
+
+
+def test_max_spans_raises_instead_of_truncating() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}],
+        max_spans=1,
+    )
+    assert redactor.scrub("sk-abc12345") == "***"
+    two = "sk-abc12345 and sk-def67890"
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.scrub(two)
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.scrub_report(two)
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.find_spans(two)
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.find_spans(two, resolve_overlaps=False)
+    folded_two = "sk-ab\u200bc12345 and sk-de\u200bf67890"
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.scrub_folded(folded_two, mode="ascii_printable")
+
+
+# --- fail-closed specs -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        # mask_capture on a rule with no capture
+        {"kind": "builtin", "name": "x", "builtin": "log:jwt_tokens",
+         "replace": {"mode": "mask_capture"}},
+        {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": "a"}],
+         "replace": {"mode": "mask_capture"}},
+        # validator on a builtin rule
+        {"kind": "builtin", "name": "x", "builtin": "log:jwt_tokens", "validator": "has_digit"},
+        # two capturing segments
+        {"kind": "segment", "name": "x",
+         "segments": [{"kind": "literal", "value": "a", "capture": True},
+                      {"kind": "literal", "value": "b", "capture": True}]},
+        {"kind": "context", "name": "x", "phrases": ["id"],
+         "value_segments": [{"kind": "literal", "value": "a", "capture": True},
+                            {"kind": "literal", "value": "b", "capture": True}]},
+        # a newline in the context separator
+        {"kind": "context", "name": "x", "phrases": ["a"],
+         "value_segments": [{"kind": "run", "charset": "token", "min": 1}],
+         "sep_chars": " \n"},
+        # an unknown template placeholder
+        {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
+         "replace": {"mode": "template", "template": "{nope}"}},
+        # empty literals / names / keys / prefixes
+        {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": ""}]},
+        {"kind": "prefix", "name": "", "prefixes": ["a"], "min_tail": 1},
+        {"kind": "prefix", "name": "x", "prefixes": [""], "min_tail": 1},
+        {"kind": "kv", "name": "x", "keys": [""]},
+        {"kind": "context", "name": "x", "phrases": [""],
+         "value_segments": [{"kind": "run", "charset": "token", "min": 1}]},
+        # self-contradictory segment bounds
+        {"kind": "segment", "name": "x", "segments": [
+            {"kind": "delimited", "delim": "/", "charset": "alnum",
+             "min_parts": 3, "max_parts": 2}]},
+        {"kind": "segment", "name": "x", "segments": [
+            {"kind": "delimited", "delim": "/", "charset": "alnum",
+             "min_part_len": 4, "max_part_len": 2}]},
+        {"kind": "segment", "name": "x", "segments": [
+            {"kind": "run", "charset": "digits", "min": 4, "max": 2}]},
+        # a kv key match that needs separators without any
+        {"kind": "kv", "name": "x", "keys": ["a"], "key_match": "segment", "separators": ""},
+        # separators that are not ASCII
+        {"kind": "kv", "name": "x", "keys": ["a"], "key_match": "segment", "separators": "é"},
+        {"kind": "kv", "name": "x", "keys": ["a"], "separators": "." * 33},
+        # an unknown charset / boundary / segment kind / replace mode
+        {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
+         "tail_charset": "nope"},
+        {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
+         "left_boundary": "nope"},
+        {"kind": "segment", "name": "x", "segments": [{"kind": "nope"}]},
+        {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
+         "replace": {"mode": "nope"}},
+        # an unknown field (a typo would otherwise be a silently missing rule)
+        {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
+         "allow_prefix": ["safe"]},
+        # neither a prefix nor a tail
+        {"kind": "prefix", "name": "x", "prefixes": [], "min_tail": 1},
+    ],
+)
+def test_invalid_specs_fail_closed(rule: dict[str, object]) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        tors.CompiledRedactor([rule])
+
+
+@pytest.mark.parametrize("outer_capture", [False, True], ids=["inner-only", "inner-and-outer"])
+def test_nested_capture_flags_fail_closed(outer_capture: bool) -> None:
+    rule = {
+        "kind": "segment",
+        "name": "nested",
+        "segments": [
+            {
+                "kind": "repeat",
+                "item": {"kind": "literal", "value": "a", "capture": True},
+                "min": 1,
+                "max": 1,
+                "capture": outer_capture,
+            }
+        ],
+        "replace": tors.Replace.mask_capture(),
+    }
+
+    # A Repeat has one capture span for the whole repetition. An item-level
+    # flag is ambiguous and must not be silently ignored (or collapse into
+    # the outer capture when both are set).
+    with pytest.raises(ValueError, match="capture"):
+        tors.CompiledRedactor([rule])
+
+
+def test_non_mapping_rules_and_non_sequence_arguments_are_refused() -> None:
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor(["not a mapping"])  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor([{"kind": "prefix", "name": "x", "prefixes": "sk-", "min_tail": 1}])
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor(
+            [{"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": "1"}]
+        )
+
+
+def test_compile_budgets_are_enforced() -> None:
+    def prefix(index: int, **extra: object) -> dict[str, object]:
+        rule: dict[str, object] = {
+            "kind": "prefix",
+            "name": f"r{index}",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+        }
+        rule.update(extra)
+        return rule
+
+    with pytest.raises(ValueError, match="at most 256"):
+        tors.CompiledRedactor([prefix(index) for index in range(257)])
+    with pytest.raises(ValueError, match="budget"):
+        tors.CompiledRedactor(
+            [prefix(index, replace={"mode": "literal", "value": "x" * 2048}) for index in range(40)]
+        )
+    with pytest.raises(ValueError, match="segments"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "segment",
+                    "name": "x",
+                    "segments": [{"kind": "literal", "value": "a"}] * 17,
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="max_sep_bytes"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "context",
+                    "name": "x",
+                    "phrases": ["a"],
+                    "value_segments": [{"kind": "run", "charset": "token", "min": 1}],
+                    "max_sep_bytes": 33,
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="allow"):
+        tors.CompiledRedactor([prefix(0, allow_prefixes=[f"/p{i}" for i in range(129)])])
+    with pytest.raises(ValueError, match="budget"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "segment",
+                    "name": "custom",
+                    "segments": [
+                        {"kind": "run", "charset": {"chars": "a" * 65_536}, "min": 1}
+                    ],
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="repeat"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "segment",
+                    "name": "x",
+                    "segments": [
+                        {
+                            "kind": "repeat",
+                            "item": {"kind": "run", "charset": "alpha", "min": 1},
+                            "min": 1,
+                            "max": 17,
+                        }
+                    ],
+                }
+            ]
+        )
+
+
+def test_nested_repeat_items_share_the_rules_segment_budget() -> None:
+    """A Repeat item is still a segment of the same rule. Counting only the
+    top-level vector would let a config nest unbounded recursive matchers past
+    the 16-segment compile budget (and eventually past the native stack)."""
+
+    def nested(depth: int) -> dict[str, object]:
+        segment = tors.Seg.literal("a")
+        for _ in range(depth):
+            segment = tors.Seg.repeat(segment, min=1, max=1)
+        return tors.Rule.segment("nested", [segment])
+
+    # One literal plus fifteen Repeat items exactly fills the budget.
+    assert tors.CompiledRedactor([nested(15)]).scrub("a") == "***"
+    with pytest.raises(ValueError, match="segments"):
+        tors.CompiledRedactor([nested(16)])
+
+
+def test_a_lying_len_sequence_is_walked_safely() -> None:
+    class Lying(list[str]):
+        def __len__(self) -> int:  # noqa: D105 - the lie is the point
+            return 2**62
+
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": Lying(["sk-"]), "min_tail": 4}]
+    )
+    assert redactor.scrub("sk-abc12345") == "***"
+    built = tors.Rule.prefix("sk", Lying(["sk-"]), min_tail=4)
+    assert built["prefixes"] == ["sk-"]
+    assert tors.CompiledRedactor([built]).scrub("sk-abc12345") == "***"
+    matcher = tors.CompiledKeyMatcher(Lying(["token"]))
+    assert matcher.is_sensitive("x.token.y")
+
+
+def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
+    # A finite 100,001-item input proves the bound without relying on a
+    # non-terminating Sequence to make the old path hang.
+    with pytest.raises(ValueError, match="prefixes sequence yielded too many items"):
+        tors.Rule.prefix("p", ["sk-"] * 100_001)
+
+
+# --- the key matcher -------------------------------------------------------
+
+WFA_KEYS = [
+    "authorization",
+    "cookie",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "credential",
+    "credentials",
+    "session",
+    "api.key",
+    "api-key",
+    "api_key",
+    "apikey",
+    "email",
+]
+
+
+def test_key_matcher_matches_the_wfa_segment_contract() -> None:
+    matcher = tors.CompiledKeyMatcher(WFA_KEYS, match_mode="segment", separators="._-")
+    assert matcher.is_sensitive("http.request.header.authorization") is True
+    assert matcher.is_sensitive("gen_ai.session.id") is True
+    assert matcher.is_sensitive("user.email") is True
+    assert matcher.is_sensitive("tokenizer.version") is False
+    # Multi-segment entries match across separators; the whole entry, not a
+    # segment of it.
+    assert matcher.is_sensitive("x.api-key.v1") is True
+    assert matcher.is_sensitive("x.api_key") is True
+    assert matcher.is_sensitive("x.api.key.v1") is True
+    assert matcher.is_sensitive("x.api") is False
+    # `.matching_key` returns the configured spelling, not a slice of input.
+    assert matcher.matching_key("http.request.header.authorization") == "authorization"
+    assert matcher.matching_key("x.api-key.v1") == "api-key"
+    assert matcher.matching_key("x.api.key.v1") == "api.key"
+    assert matcher.matching_key("x.api_key") == "api_key"
+    assert matcher.matching_key("nope") is None
+
+
+def test_key_matcher_exact_and_substring_modes() -> None:
+    exact = tors.CompiledKeyMatcher(["token"], match_mode="exact")
+    assert exact.is_sensitive("token") is True
+    assert exact.is_sensitive("x.token") is False
+    substring = tors.CompiledKeyMatcher(["token"], match_mode="substring")
+    assert substring.is_sensitive("tokenizer") is True
+    assert substring.matching_key("my-token-here") == "token"
+
+
+def test_key_matcher_exact_keys_precede_and_tie_break_deterministically() -> None:
+    matcher = tors.CompiledKeyMatcher(
+        ["token"], match_mode="substring", exact_keys=["authorization"]
+    )
+    assert matcher.matching_key("authorization") == "authorization"
+    # earliest start, then longest pattern, then earliest registration index.
+    assert tors.CompiledKeyMatcher(["key", "api_key"], match_mode="substring").matching_key(
+        "api_key"
+    ) == "api_key"
+    assert tors.CompiledKeyMatcher(["abc", "abcd"], match_mode="substring").matching_key(
+        "zabcd"
+    ) == "abcd"
+    assert tors.CompiledKeyMatcher(["aa", "bb"], match_mode="substring").matching_key(
+        "aabb"
+    ) == "aa"
+    assert tors.CompiledKeyMatcher(["ab", "abc"], match_mode="substring").matching_key(
+        "abc"
+    ) == "abc"
+
+
+def test_key_matcher_honours_case_sensitivity_and_custom_separators() -> None:
+    insensitive = tors.CompiledKeyMatcher(["token"], match_mode="exact")
+    assert insensitive.is_sensitive("TOKEN") is True
+    sensitive = tors.CompiledKeyMatcher(["token"], match_mode="exact", case_insensitive=False)
+    assert sensitive.is_sensitive("TOKEN") is False
+    custom = tors.CompiledKeyMatcher(["secret"], match_mode="segment", separators="/")
+    assert custom.is_sensitive("config/secret") is True
+    assert custom.is_sensitive("config.secret") is False
+
+
+def test_key_matcher_refuses_invalid_arguments() -> None:
+    with pytest.raises(ValueError, match="match_mode"):
+        tors.CompiledKeyMatcher(["a"], match_mode="nope")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="separators"):
+        tors.CompiledKeyMatcher(["a"], match_mode="segment", separators="")
+    with pytest.raises(ValueError, match="ASCII"):
+        tors.CompiledKeyMatcher(["a"], match_mode="segment", separators="é")
+    with pytest.raises(ValueError, match="non-empty"):
+        tors.CompiledKeyMatcher([""])
+    with pytest.raises(TypeError):
+        tors.CompiledKeyMatcher("token")  # type: ignore[arg-type]
+
+
+def test_key_matcher_requires_one_of_keys_or_exact_keys() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        tors.CompiledKeyMatcher([], exact_keys=[])
+    with pytest.raises(ValueError, match="non-empty"):
+        tors.CompiledKeyMatcher([], exact_keys=[""])
+
+
+# --- the consumer golden oracles -------------------------------------------
+
+
+def taskq_redactor() -> tors.CompiledRedactor:
+    """TaskQ: `_HOLD_TOKEN_RE` plus the bare auth scheme with `has_digit`."""
+    return tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "hold_token",
+                ["sk-", "sk_", "sk.", "pk-", "pk_", "pk.", "rk-", "rk_", "rk."],
+                min_tail=7,
+                tail_charset="token_dot",
+            ),
+            tors.Rule.context(
+                "bare_auth",
+                ["bearer", "basic", "token"],
+                [tors.Seg.run("non_ws_delim", min=16)],
+                sep_chars=" \t",
+                max_sep_bytes=4,
+                validator="has_digit",
+            ),
+        ]
+    )
+
+
+def warden_redactor() -> tors.CompiledRedactor:
+    """Warden: `_FS_PATH_RE` with its prefix allowlist, staged after
+    `log:uri_userinfo`, plus the supplemental query/libpq KV and the nine
+    compliance detectors."""
+    return tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
+            tors.Rule.segment(
+                "fs_path",
+                [tors.Seg.literal("/"), tors.Seg.delimited("/", "path_seg")],
+                left_boundary={"exclude": {"chars": ":/0123456789"}},
+                right_boundary="none",
+                allow_prefixes=["/v1/", "/admin/", "/api/"],
+                replace="[removed]",
+                stage=1,
+            ),
+            tors.Rule.kv("query_creds", ["api-key", "password", "client_secret", "sharedaccesskey"],
+                         anchors=["query"]),
+            tors.Rule.kv(
+                "conninfo_creds",
+                ["pwd", "password"],
+                anchors=["conninfo"],
+                allow_spaces=True,
+                quote_modes=["libpq_single", "double"],
+            ),
+            tors.Rule.context(
+                "mrn",
+                ["mrn", "medical record no"],
+                [tors.Seg.run({"chars": MRN_CHARS}, min=6, max=10)],
+            ),
+            tors.Rule.context(
+                "npi",
+                ["npi"],
+                [tors.Seg.digits(10, 10)],
+                validator="us_npi_luhn",
+            ),
+            tors.Rule.context(
+                "bank_routing",
+                ["routing number"],
+                [tors.Seg.digits(9, 9)],
+                validator="us_aba_routing",
+            ),
+            tors.Rule.context(
+                "passport",
+                ["passport", "passport no"],
+                [tors.Seg.run("upper_alnum", min=6, max=9)],
+            ),
+            tors.Rule.context(
+                "driver_license",
+                ["driver's license", "drivers license"],
+                [tors.Seg.run("upper_alnum", min=6, max=10)],
+            ),
+            tors.Rule.context(
+                "date_of_birth",
+                ["dob", "date of birth"],
+                [tors.Seg.run({"chars": "0123456789/-"}, min=8, max=10)],
+                validator="calendar_date",
+            ),
+            tors.Rule.segment(
+                "diagnosis_code",
+                [
+                    tors.Seg.run({"chars": "ABCDEFGHIJKLMNOPQRSTVWXYZ"}, min=1, max=1),
+                    tors.Seg.run("digits", min=2, max=2, maximal=False),
+                    tors.Seg.literal("."),
+                    tors.Seg.run("upper_alnum", min=1, max=4),
+                ],
+            ),
+            tors.Rule.segment(
+                "street_address",
+                [
+                    tors.Seg.run("digits", min=1, max=6),
+                    tors.Seg.literal(" "),
+                    tors.Seg.repeat(
+                        tors.Seg.run({"chars": "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                              "abcdefghijklmnopqrstuvwxyz."}, min=1),
+                        min=1,
+                        max=4,
+                        sep=" ",
+                    ),
+                ],
+            ),
+            tors.Rule.segment(
+                "coordinates",
+                [
+                    # Bounded: a `geo_coordinates` capture may not be both
+                    # unbounded and comma-bearing (the quadratic shape
+                    # compile refuses); coordinate text is short.
+                    tors.Seg.run({"chars": "-0123456789."}, min=1, max=24),
+                    tors.Seg.literal(", "),
+                    tors.Seg.run({"chars": "-0123456789."}, min=1, max=24),
+                ],
+                left_boundary="word",
+                right_boundary="word",
+                validator="geo_coordinates",
+            ),
+        ]
+    )
+
+
+def test_taskq_golden() -> None:
+    redactor = taskq_redactor()
+    assert redactor.scrub("account=sk-12345678") == "account=***"
+    assert redactor.scrub("ask-12345678") == "ask-12345678"
+    assert redactor.scrub("approve") == "approve"
+    assert redactor.scrub("Bearer tok1234567890abcdef") == "Bearer ***"
+    assert redactor.scrub("token revocation-algorithm") == "token revocation-algorithm"
+
+
+@pytest.mark.parametrize(
+    "whitespace",
+    ["\u00a0", "\u2028", "\u001c", "\u001d", "\u001e", "\u001f"],
+    ids=[
+        "nbsp",
+        "line-separator",
+        "file-separator",
+        "group-separator",
+        "record-separator",
+        "unit-separator",
+    ],
+)
+def test_taskq_non_ws_delim_stops_at_unicode_whitespace(whitespace: str) -> None:
+    redactor = taskq_redactor()
+    text = f"Bearer tok1234567890abcdef{whitespace}public"
+
+    # Python's consumer `\\s` class includes Unicode whitespace. It is not
+    # part of the credential and the public suffix must survive verbatim.
+    assert redactor.scrub(text) == f"Bearer ***{whitespace}public"
+
+
+def test_taskq_non_ws_delim_retains_unicode_non_whitespace() -> None:
+    redactor = taskq_redactor()
+
+    assert redactor.scrub("Bearer tok1234567890abcdefé") == "Bearer ***"
+
+
+@pytest.mark.parametrize(
+    ("kind", "text"),
+    [("prefix", "sk-é"), ("run", "é"), ("delimited", "é")],
+    ids=["prefix", "run", "delimited"],
+)
+def test_non_ws_delim_byte_caps_never_split_a_utf8_codepoint(kind: str, text: str) -> None:
+    """A maximal byte cap backs off rather than slicing through a scalar."""
+
+    def capped(limit: int) -> tors.CompiledRedactor:
+        if kind == "prefix":
+            rule = tors.Rule.prefix(
+                "p", ["sk-"], min_tail=1, max_tail=limit, tail_charset="non_ws_delim"
+            )
+        else:
+            segment = (
+                tors.Seg.run("non_ws_delim", min=1, max=limit)
+                if kind == "run"
+                else tors.Seg.delimited(
+                    ",", "non_ws_delim", min_parts=1, max_part_len=limit
+                )
+            )
+            rule = tors.Rule.segment(
+                "s", [segment], left_boundary="none", right_boundary="none"
+            )
+        return tors.CompiledRedactor([rule])
+
+    # One byte ends inside U+00E9: no candidate is safe at that cap. Two bytes
+    # hold the whole scalar, so the same rule matches at the next boundary.
+    assert capped(1).scrub(text) == text
+    assert capped(1).find_spans(text) == []
+    assert capped(2).scrub(text) == "***"
+
+    # A cap after an ASCII byte but inside the following scalar keeps the
+    # whole ASCII prefix of the run, rather than rejecting or splitting it.
+    backoff_text = "sk-aé" if kind == "prefix" else "aé"
+    first = capped(2).find_spans(backoff_text)[0]
+    assert first["end"] == len(backoff_text) - 1
+
+
+def test_non_ws_delim_fixed_width_never_splits_a_utf8_codepoint() -> None:
+    # A fixed-width run cannot back off to a different width.
+    exact = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "exact",
+                [tors.Seg.run("non_ws_delim", min=1, maximal=False)],
+                left_boundary="none",
+                right_boundary="none",
+            )
+        ]
+    )
+    assert exact.scrub("é") == "é"
+    assert exact.find_spans("é") == []
+
+    exact_prefix = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "p",
+                ["sk-"],
+                min_tail=1,
+                maximal=False,
+                tail_charset="non_ws_delim",
+            )
+        ]
+    )
+    assert exact_prefix.scrub("sk-é") == "sk-é"
+    assert exact_prefix.find_spans("sk-é") == []
+
+
+def test_warden_golden() -> None:
+    redactor = warden_redactor()
+    # The FS path rule preserves its allowlisted prefixes...
+    assert redactor.scrub("/var/app/secret.py and /v1/chat/completions") == (
+        "[removed] and /v1/chat/completions"
+    )
+    # ...and is staged behind the userinfo mask.
+    assert redactor.scrub("https://user:pass@host/var/app/file.py") == (
+        "https://user:***@host[removed]"
+    )
+    assert redactor.scrub("https://user:pass@host/v1/file.py") == (
+        "https://user:***@host/v1/file.py"
+    )
+    # Supplemental `;` query KV and spaced libpq KV.
+    assert redactor.scrub(
+        "?api-key=k1;password=p2&client_secret=s3&sharedaccesskey=a4&ok=1"
+    ) == "?api-key=***;password=***&client_secret=***&sharedaccesskey=***&ok=1"
+    assert redactor.scrub('host=db pwd = \'my\'\'pass\' password = "secret"') == (
+        "host=db pwd = *** password = ***"
+    )
+    # The compliance detectors.
+    assert redactor.scrub("mrn 12345678") == "mrn ***"
+    assert redactor.scrub("medical record no: AB-12345") == "medical record no: ***"
+    assert redactor.scrub("mrn 123") == "mrn 123"
+    assert redactor.scrub("npi: 1234567893") == "npi: ***"
+    assert redactor.scrub("npi: 1234567890") == "npi: 1234567890"
+    assert redactor.scrub("routing number: 021000021") == "routing number: ***"
+    assert redactor.scrub("routing number: 021000022") == "routing number: 021000022"
+    assert redactor.scrub("passport no: AB1234567") == "passport no: ***"
+    assert redactor.scrub("driver's license # D12345678") == "driver's license # ***"
+    assert redactor.scrub("DOB: 02/29/2024") == "DOB: ***"
+    assert redactor.scrub("DOB: 02/29/2023") == "DOB: 02/29/2023"
+    assert redactor.scrub("J45.909") == "***"
+    assert redactor.scrub("U07.1") == "U07.1"
+    assert redactor.scrub("123 Main Street") == "***"
+    assert redactor.scrub("450 Oak Ave.") == "***"
+    assert redactor.scrub("no number here") == "no number here"
+    assert redactor.scrub("37.7749, -122.4194") == "***"
+    assert redactor.scrub("95.1234, 10.1234") == "95.1234, 10.1234"
+
+
+def test_cennan_golden() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"),
+            tors.Rule.prefix("cennan_minted", ["cn-"], min_tail=56, tail_charset="token_dot"),
+        ]
+    )
+    matcher = tors.CompiledKeyMatcher(
+        ["authorization", "api_key", "session"], match_mode="segment", separators="._-"
+    )
+    assert matcher.is_sensitive("http.request.header.authorization") is True
+    assert matcher.is_sensitive("tokenizer.version") is False
+    # The skeletons carry zero-width / non-ASCII separators, so detection
+    # runs on the ascii_printable fold and the ORIGINAL span is spliced.
+    assert redactor.scrub_folded("w-\u200b" + "a" * 32, mode="ascii_printable") == "***"
+    assert (
+        redactor.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
+        == "***"
+    )
+
+
+def test_wfa_golden() -> None:
+    matcher = tors.CompiledKeyMatcher(WFA_KEYS, match_mode="segment", separators="._-")
+    assert matcher.is_sensitive("http.request.header.authorization") is True
+    assert matcher.is_sensitive("gen_ai.session.id") is True
+    assert matcher.is_sensitive("user.email") is True
+    assert matcher.is_sensitive("tokenizer.version") is False
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("pem", "secret:pem_key_truncated"),
+            tors.Rule.builtin("airtable", "secret:airtable_token"),
+            tors.Rule.builtin("sendgrid", "secret:sendgrid_key"),
+            tors.Rule.builtin("webhook", "secret:webhook_secret"),
+        ]
+    )
+    airtable = "pat" + "A" * 14 + "." + "0123456789abcdef" * 4
+    sendgrid = "SG." + "B" * 22 + "." + "C" * 43
+    webhook = "whsec_" + "D" * 32
+    truncated_pem = "-----BEGIN PRIVATE KEY-----\nMIIabc\n"
+    assert redactor.scrub(f"{airtable} {sendgrid} {webhook} {truncated_pem}") == (
+        "*** *** *** ***"
+    )
+
+
+# --- adversarial shape -----------------------------------------------------
+
+
+def test_near_miss_floods_stay_bounded() -> None:
+    """A quarter-megabyte of adversarial near-misses must finish fast.
+
+    A quadratic scan over this input would need ~10^10 operations (seconds
+    to minutes); the engine's per-rule passes are linear, so a generous
+    ceiling still discriminates the two shapes without pinning a machine.
+    """
+    import time
+
+    redactor = warden_redactor()
+    flood = (
+        ("pat" * 40_000)
+        + ("=" * 40_000)
+        + ("::" * 20_000)
+        + ("mrn " + "." * 32) * 2_000
+        + ("a//b" * 20_000)
+    )
+    started = time.perf_counter()
+    out = redactor.scrub(flood)
+    elapsed = time.perf_counter() - started
+    assert out == flood  # every near-miss is a non-match
+    assert elapsed < 10.0, f"near-miss flood took {elapsed:.2f}s"
+
+    # The same discipline for a segment rule whose interior run is
+    # unbounded: every `a` start reaches the same long run, so a
+    # per-start re-walk would be quadratic.
+    field = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "field",
+                [tors.Seg.literal("a"), tors.Seg.run("token", min=1), tors.Seg.literal("x")],
+                left_boundary="none",
+                right_boundary="none",
+            )
+        ]
+    )
+    segment_flood = "a" * 200_000 + "b" * 200_000
+    started = time.perf_counter()
+    assert field.scrub(segment_flood) == segment_flood
+    segment_elapsed = time.perf_counter() - started
+    assert segment_elapsed < 5.0, f"segment run flood took {segment_elapsed:.2f}s"
+
+    # The rejection-resume lane: a segment match its validator refuses
+    # resumes one scalar in (so it cannot hide an overlapping match), which
+    # must stay one bounded attempt per position — a per-start re-walk of
+    # the run would be quadratic.
+    card = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "card",
+                [tors.Seg.run("digits", min=1), tors.Seg.literal("x")],
+                left_boundary="none",
+                right_boundary="none",
+                validator="luhn",
+            )
+        ]
+    )
+    rejected = "1" * 200_000 + "x"
+    started = time.perf_counter()
+    assert card.scrub(rejected) == rejected
+    resume_elapsed = time.perf_counter() - started
+    assert resume_elapsed < 5.0, (
+        f"validator-rejected segment flood took {resume_elapsed:.2f}s"
+    )
+    folded_rejected = "1" * 200_000 + "ｘ"
+    started = time.perf_counter()
+    assert card.scrub_folded(folded_rejected) == folded_rejected
+    folded_elapsed = time.perf_counter() - started
+    assert folded_elapsed < 5.0, (
+        f"folded validator-rejected segment flood took {folded_elapsed:.2f}s"
+    )
+
+    # A repeated-prefix flood: every `pat` shares one long tail, so a
+    # per-candidate tail walk would be quadratic.
+    pats = tors.CompiledRedactor(
+        [tors.Rule.prefix("pat", ["pat"], min_tail=2, tail_charset="token")]
+    )
+    started = time.perf_counter()
+    assert pats.scrub("pat" * 25_000).startswith("***")
+    pat_elapsed = time.perf_counter() - started
+    assert pat_elapsed < 5.0, f"repeated-prefix flood took {pat_elapsed:.2f}s"
+
+    # A repeated-KV-delimiter flood whose values open an unterminated quote.
+    kv_rule = tors.CompiledRedactor([tors.Rule.kv("kv", ["password"])])
+    started = time.perf_counter()
+    kv_rule.scrub("password='x " * 20_000)
+    kv_elapsed = time.perf_counter() - started
+    assert kv_elapsed < 5.0, f"kv delimiter flood took {kv_elapsed:.2f}s"
+
+    # The rejection-resume lane in the `kv` arm: a value its validator
+    # refuses is not spent, so every delimiter inside it is examined and
+    # asks for the end of the run it starts in. The run memo answers those
+    # in O(1); a per-delimiter re-walk of the same run is quadratic (a 4x
+    # input would cost 16x time instead of 4x).
+    card_kv = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "card",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                quote_modes=["unquoted"],
+                validator="luhn",
+            )
+        ]
+    )
+    kv_rejected = "password=x:" * 20_000
+    kv_rejected_large = "password=x:" * 80_000
+    assert card_kv.scrub(kv_rejected_large) == kv_rejected_large
+    small_kv_resume = _fastest(lambda: card_kv.scrub(kv_rejected))
+    large_kv_resume = _fastest(lambda: card_kv.scrub(kv_rejected_large))
+    _assert_linear_ish(small_kv_resume, large_kv_resume, 4, "rejected kv flood")
+    assert large_kv_resume < 5.0, (
+        f"validator-rejected kv flood took {large_kv_resume:.2f}s"
+    )
+    assert card_kv.scrub_folded(kv_rejected_large) == kv_rejected_large
+    small_folded_kv = _fastest(lambda: card_kv.scrub_folded(kv_rejected))
+    large_folded_kv = _fastest(lambda: card_kv.scrub_folded(kv_rejected_large))
+    _assert_linear_ish(small_folded_kv, large_folded_kv, 4, "folded rejected kv flood")
+    assert large_folded_kv < 5.0, (
+        f"folded validator-rejected kv flood took {large_folded_kv:.2f}s"
+    )
+
+
+def _fastest(call, runs: int = 3) -> float:
+    """The best of a few runs: the floor of the noise, not its peak."""
+    import time
+
+    best = float("inf")
+    for _ in range(runs):
+        started = time.perf_counter()
+        call()
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def _assert_linear_ish(small: float, large: float, factor: int, label: str) -> None:
+    """`factor` times the input must not cost much more than `factor` times
+    the work. A quadratic shape would pay `factor` squared; the ceiling
+    leaves room for cache and allocator noise while still discriminating."""
+    assert small > 0.0, f"{label}: no measurable baseline"
+    ratio = large / small
+    assert ratio < factor * 1.6, f"{label}: {factor}x input cost {ratio:.1f}x time"
+
+
+def test_validator_and_report_shapes_scale_linearly() -> None:
+    """The adversarial shapes a per-candidate walk or a comparison sort
+    would make superlinear: a nested capture family revalidated per start,
+    and a dense report whose spans are all ordered and re-mapped.
+
+    Operation counts, not wall clock, decide the contract; these cells are
+    the canary that the shapes stay linear (a quadratic 160k-marker flood
+    is ~10^10 operations, so the ceiling discriminates by orders of
+    magnitude, not by machine).
+    """
+    digit = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk", ["sk-"], min_tail=1, left_boundary="none", validator="has_digit"
+            )
+        ]
+    )
+    # Every marker sees the same tail run; the last byte holds the digit.
+    small_digit = _fastest(lambda: digit.scrub("sk-" * 20_000 + "1"))
+    large_digit = _fastest(lambda: digit.scrub("sk-" * 160_000 + "1"))
+    assert digit.scrub("sk-" * 160_000 + "1") == "***"
+    _assert_linear_ish(small_digit, large_digit, 8, "nested has_digit family")
+    assert large_digit < 5.0, f"nested has_digit family took {large_digit:.2f}s"
+
+    # The same family where no candidate can ever pass: the sweep must
+    # answer the whole run once, not once per start.
+    small_fail = _fastest(lambda: digit.scrub("sk-" * 20_000))
+    large_fail = _fastest(lambda: digit.scrub("sk-" * 160_000))
+    assert digit.scrub("sk-" * 160_000) == "sk-" * 160_000
+    _assert_linear_ish(small_fail, large_fail, 8, "all-fail has_digit family")
+
+    # A validator whose only cheap answer is "there is no comma here".
+    geo = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-"],
+                min_tail=1,
+                left_boundary="none",
+                validator="geo_coordinates",
+            )
+        ]
+    )
+    small_geo = _fastest(lambda: geo.scrub("sk-" * 20_000))
+    large_geo = _fastest(lambda: geo.scrub("sk-" * 160_000))
+    assert geo.scrub("sk-" * 160_000) == "sk-" * 160_000
+    _assert_linear_ish(small_geo, large_geo, 8, "no-comma geo family")
+
+    # A self-bounded checksum over the same nested family.
+    luhn = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk", ["sk-"], min_tail=1, left_boundary="none", validator="luhn"
+            )
+        ]
+    )
+    small_luhn = _fastest(lambda: luhn.scrub("sk-" * 20_000))
+    large_luhn = _fastest(lambda: luhn.scrub("sk-" * 160_000))
+    _assert_linear_ish(small_luhn, large_luhn, 8, "nested luhn family")
+
+    # The `kv` arm enumerates the candidates nested in a rejected value, so
+    # its captures are no longer disjoint: a quoted capture shares its end
+    # with the comma-free unquoted family inside it. One suffix pass answers
+    # that family; without it every nested start would re-walk the tail.
+    geo_kv = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "geo",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                quote_modes=["single", "unquoted"],
+                validator="geo_coordinates",
+            )
+        ]
+    )
+    kv_geo_text = "password='" + "1=" * 160_000 + "'"
+    assert geo_kv.scrub(kv_geo_text) == kv_geo_text
+    small_kv_geo = _fastest(lambda: geo_kv.scrub("password='" + "1=" * 20_000 + "'"))
+    large_kv_geo = _fastest(lambda: geo_kv.scrub(kv_geo_text))
+    _assert_linear_ish(small_kv_geo, large_kv_geo, 8, "nested kv geo family")
+
+    # A dense report: one span per two bytes, so the report is as long as
+    # the input and every ordering/mapping step sees Theta(n) spans.
+    dense = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "ab",
+                [tors.Seg.literal("ab")],
+                left_boundary="none",
+                right_boundary="none",
+            )
+        ]
+    )
+    dense_text = "ab" * 80_000
+    small_scrub = _fastest(lambda: dense.scrub(dense_text))
+    large_scrub = _fastest(lambda: dense.scrub("ab" * 320_000))
+    assert dense.scrub(dense_text) == "***" * 80_000
+    _assert_linear_ish(small_scrub, large_scrub, 4, "dense scrub")
+
+    small_report = _fastest(lambda: dense.scrub_report(dense_text))
+    large_report = _fastest(lambda: dense.scrub_report("ab" * 320_000))
+    report = dense.scrub_report("ab" * 320_000)
+    assert len(report["spans"]) == 320_000
+    assert report["spans"][-1] == {
+        "start": 639_998,
+        "end": 640_000,
+        "rule": "ab",
+        "label": "ab",
+    }
+    _assert_linear_ish(small_report, large_report, 4, "dense report")
+
+    small_spans = _fastest(lambda: dense.find_spans(dense_text, resolve_overlaps=False))
+    large_spans = _fastest(
+        lambda: dense.find_spans("ab" * 320_000, resolve_overlaps=False)
+    )
+    assert len(dense.find_spans("ab" * 320_000, resolve_overlaps=False)) == 320_000
+    _assert_linear_ish(small_spans, large_spans, 4, "dense unresolved spans")
+
+
+def test_geo_validator_refuses_a_capture_it_cannot_scan_linearly() -> None:
+    """`geo_coordinates` reads a comma-separated decimal pair, which cannot
+    be derived from a shared tail: a nestable capture that may be both
+    unbounded and comma-bearing is refused, and every shape that stays
+    linear compiles."""
+    comma = {"chars": "0123456789,"}
+    with pytest.raises(ValueError, match="set max_tail"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "x",
+                    ["a-"],
+                    min_tail=1,
+                    tail_charset=comma,
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "x",
+                ["a-"],
+                min_tail=1,
+                max_tail=24,
+                tail_charset=comma,
+                validator="geo_coordinates",
+            )
+        ]
+    )
+    # A comma-free charset needs no bound: one suffix pass answers it.
+    tors.CompiledRedactor(
+        [tors.Rule.prefix("x", ["a-"], min_tail=1, validator="geo_coordinates")]
+    )
+    with pytest.raises(ValueError, match="give every run a max"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "x",
+                    ["geo"],
+                    [tors.Seg.run(comma, min=1), tors.Seg.literal(","),
+                     tors.Seg.run("digits", min=1)],
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    tors.CompiledRedactor(
+        [
+            tors.Rule.context(
+                "x",
+                ["geo"],
+                [tors.Seg.run({"chars": "0123456789, ."}, min=5, max=24)],
+                validator="geo_coordinates",
+            )
+        ]
+    )
+    # Bounding only the number of parts does not bound a delimited
+    # capture: one part can still consume the whole comma-bearing run.
+    with pytest.raises(ValueError, match="give every run a max"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "x",
+                    ["geo"],
+                    [
+                        tors.Seg.delimited(
+                            ",",
+                            comma,
+                            min_parts=1,
+                            max_parts=1,
+                            max_part_len=None,
+                            capture=True,
+                        )
+                    ],
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    # A Repeat's separator is part of its capture too. An unbounded item
+    # plus a comma separator is the same nested-validation hazard even
+    # when the item's own charset is comma-free.
+    with pytest.raises(ValueError, match="give every run a max"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "x",
+                    ["geo"],
+                    [
+                        tors.Seg.repeat(
+                            tors.Seg.run("digits", min=1),
+                            min=1,
+                            max=2,
+                            sep=",",
+                            capture=True,
+                        )
+                    ],
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    # Context validation always sees the whole value, not just a marked
+    # segment. A bounded marker cannot make an adjacent unbounded
+    # comma-bearing run cheap to validate.
+    with pytest.raises(ValueError, match="give every run a max"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "x",
+                    ["geo"],
+                    [
+                        tors.Seg.run(comma, min=1, max=4, capture=True),
+                        tors.Seg.run(comma, min=1),
+                    ],
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    # A segment rule's capture is its last capture-marked segment (or the
+    # whole match), and a validator-rejected match no longer consumes its
+    # span, so distinct starts can share one capture end: an unbounded
+    # comma-bearing capture is the same quadratic shape and is refused.
+    with pytest.raises(ValueError, match="give every run a max"):
+        tors.CompiledRedactor(
+            [
+                tors.Rule.segment(
+                    "x",
+                    [
+                        tors.Seg.run({"chars": "0123456789"}, min=1),
+                        tors.Seg.literal(", "),
+                        tors.Seg.run("digits", min=1),
+                    ],
+                    left_boundary="none",
+                    right_boundary="none",
+                    validator="geo_coordinates",
+                )
+            ]
+        )
+    # Bounding the runs restores the linear shape.
+    tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "x",
+                [
+                    tors.Seg.run({"chars": "0123456789"}, min=1, max=24),
+                    tors.Seg.literal(", "),
+                    tors.Seg.run("digits", min=1, max=24),
+                ],
+                left_boundary="none",
+                right_boundary="none",
+                validator="geo_coordinates",
+            )
+        ]
+    )
+
+
+def test_max_spans_counts_redactions_not_candidates() -> None:
+    """`max_spans` bounds redactions, and overlapping candidates resolve
+    into one: refusing on the candidate count would refuse a valid input.
+    """
+    two = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)], max_spans=1
+    )
+    with pytest.raises(ValueError, match="max_spans"):
+        two.scrub("sk-abc12345 and sk-def67890")
+
+    # Three candidates that overlap into one union still fit the budget.
+    nested = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=1, left_boundary="none")],
+        max_spans=1,
+    )
+    assert nested.scrub("sk-sk-sk-1") == "***"
+    assert len(nested.scrub_report("sk-sk-sk-1")["spans"]) == 1
+
+
+@given(
+    text=st.text(alphabet=st.sampled_from(["a", "b", "x", "y", "é"]), max_size=10),
+    rules=st.lists(
+        st.tuples(
+            st.sampled_from(["a", "b", "ab", "aba", "x", "Y", "é", "aé", "éa"]),
+            st.sampled_from(["", "X", "Y", "aba", "*", "é", "éx"]),
+        ),
+        min_size=1,
+        max_size=4,
+    ),
+)
+@settings(max_examples=500, deadline=None, derandomize=True)
+def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
+    text: str, rules: list[tuple[str, str]]
+) -> None:
+    """Overlapping literal stages agree with a simple character-provenance model.
+
+    Each current character carries the original interval it came from. The
+    oracle enumerates every overlapping literal occurrence, unions them, and
+    gives every replacement character the union's whole provenance. This is
+    deliberately independent of OriginMap's piece/cursor machinery.
+    """
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                f"r{stage}",
+                [tors.Seg.literal(literal)],
+                left_boundary="none",
+                right_boundary="none",
+                replace=replacement,
+                stage=stage,
+            )
+            for stage, (literal, replacement) in enumerate(rules)
+        ]
+    )
+    current = text
+    provenance = [(index, index + 1) for index in range(len(text))]
+    collected: list[tuple[int, int, str]] = []
+    for stage, (literal, replacement) in enumerate(rules):
+        candidates = []
+        at = 0
+        while (found := current.find(literal, at)) != -1:
+            candidates.append((found, found + len(literal)))
+            at = found + 1
+        resolved: list[tuple[int, int]] = []
+        for start, end in candidates:
+            if resolved and start < resolved[-1][1]:
+                resolved[-1] = (resolved[-1][0], max(end, resolved[-1][1]))
+            else:
+                resolved.append((start, end))
+        if not resolved:
+            continue
+        output_parts = []
+        next_provenance = []
+        cursor = 0
+        for start, end in resolved:
+            original_start = provenance[start][0]
+            original_end = provenance[end - 1][1]
+            collected.append((original_start, original_end, f"r{stage}"))
+            output_parts.append(current[cursor:start])
+            output_parts.append(replacement)
+            next_provenance.extend(provenance[cursor:start])
+            next_provenance.extend([(original_start, original_end)] * len(replacement))
+            cursor = end
+        output_parts.append(current[cursor:])
+        next_provenance.extend(provenance[cursor:])
+        current = "".join(output_parts)
+        provenance = next_provenance
+
+    expected_spans = [
+        {"start": start, "end": end, "rule": rule, "label": rule}
+        for start, end, rule in sorted(collected, key=lambda span: span[0])
+    ]
+    expected_counts: dict[str, int] = {}
+    for _, _, rule in collected:
+        expected_counts[rule] = expected_counts.get(rule, 0) + 1
+
+    assert redactor.scrub(text) == current
+    report = redactor.scrub_report(text)
+    assert report["text"] == current
+    assert report["spans"] == expected_spans
+    assert report["counts"] == expected_counts
+    assert redactor.find_spans(text) == expected_spans
+
+
+@given(
+    text=st.lists(
+        st.sampled_from(["sk-", "ｓｋ－", "x", " ", "\u200b", "\u00ad", "\u3002", "é"]),
+        max_size=30,
+    ).map("".join),
+    mode=st.sampled_from(
+        ["minimal", "default_ignorable", "renderless", "ascii_printable", "nfkc_invisible"]
+    ),
+)
+@settings(max_examples=500, deadline=None, derandomize=True)
+def test_folded_spans_match_the_public_unfold_oracle(text: str, mode: str) -> None:
+    """The folded scanner's private byte map agrees with unfold_spans.
+
+    Candidate detection runs directly on the public fold; the public unfold
+    API then supplies an independent original-coordinate oracle. Dropping one
+    literal rule makes the expected splice unambiguous.
+    """
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "marker",
+                [tors.Seg.literal("sk-")],
+                left_boundary="none",
+                right_boundary="none",
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    folded = tors.fold_with_offsets(text, mode=mode)
+    folded_spans = redactor.find_spans(folded.text)
+    original_spans = tors.unfold_spans(folded, folded_spans)
+    expected_parts = []
+    cursor = 0
+    for span in original_spans:
+        start, end = span["start"], span["end"]
+        expected_parts.append(text[cursor:start])
+        cursor = end
+    expected_parts.append(text[cursor:])
+
+    assert redactor.scrub_folded(text, mode=mode) == "".join(expected_parts)

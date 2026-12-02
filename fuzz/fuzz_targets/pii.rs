@@ -9,13 +9,13 @@
 //!   runs, backtracked split/final-digit — spelled nothing like the
 //!   byte scanners the transform drives) with its own Nd table, then
 //!   computes the expected output by running the transform's own
-//!   pipeline order: the keys pass over the input (its own salt —
-//!   `salt=None` resolves per rule, so the defaults lane digests keys
-//!   with `KEYS_DEFAULT_SALT` and contacts with `DEFAULT_SALT`), then
-//!   the email pass over the keys result, then the phone grammar over
-//!   the email pass's result, token breakers and all. The transform's
+//!   pipeline order: the keys pass over the input, then the email pass
+//!   over the keys result, then the phone grammar over the email pass's
+//!   result, token breakers and all. Every pass reads the same salt —
+//!   the binding's one unified default tag at `salt=None`, or the
+//!   lane's explicit string. The transform's
 //!   output must be byte-identical at every salt lane, for the
-//!   all-rules pipeline and for each single-rule pipeline. This
+//!   default-rules pipeline and for each single-rule pipeline. This
 //!   subsumes every accounting corner the earlier survivor-counting
 //!   shape could not express: an email pass eating a phone-shaped
 //!   local part whole (`440..1.0III0@…` consuming `…440..1`), an email
@@ -49,13 +49,24 @@
 //! the same hand-synced-to-root pin discipline the normalize target's
 //! oracle uses) so the token construction is a transcription too, not
 //! a call into the code under test.
+//!
+//! The opt-in structured rules (`credit_card`, `us_ssn`, `iban`,
+//! `ipv4`) get an ORACLE-FREE lane: their validators are the grammar
+//! (no independent transcription would add signal), so the lane pins the
+//! properties a checksum-validated redaction must hold — the report text
+//! equals the scrub text, the pass is a fixed point after one run, and
+//! every emitted span is a valid candidate of its own rule (re-validated
+//! here through the public validators).
 
 #![no_main]
 
 use std::borrow::Cow;
 
 use libfuzzer_sys::fuzz_target;
-use tors::pii_impl::{KEY_FAMILY_MASK_ALL, KeyFamily, PiiRules, scrub_pii, scrub_pii_report};
+use tors::pii_impl::{
+    KEY_FAMILY_MASK_ALL, KeyFamily, PiiRules, SpanKind, StructuredRule, StructuredRules,
+    iban_mod97, ipv4, luhn, scrub_pii, scrub_pii_report, us_ssn,
+};
 
 /// Independent Nd table for the oracle side of this harness: an
 /// own transcription of Unicode 16.0.0 Nd ranges, deliberately NOT
@@ -242,6 +253,25 @@ fn is_key_tail_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
+/// Whether `i` opens the PEM BEGIN head — the one position no non-PEM
+/// tail may consume through (`PEM_BEGIN_HEAD`): swallowing the head
+/// leaves the block unanchored and its body verbatim.
+fn pem_begin_head_at(chars: &[char], i: usize) -> bool {
+    starts_with_at(chars, i, "-----BEGIN ")
+}
+
+/// A maximal run of `keep` chars at `at`, cut at a PEM BEGIN head.
+fn tail_run_until(chars: &[char], at: usize, keep: impl Fn(char) -> bool) -> usize {
+    let mut end = at;
+    while end < chars.len() && keep(chars[end]) {
+        if chars[end] == '-' && pem_begin_head_at(chars, end) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 /// The run of backslashes ending just before `at` (never crossing the
 /// string start) — the char-space twin of the scanner's
 /// `backslash_run_before`, the odd-backslash discipline's counter.
@@ -302,7 +332,7 @@ fn escape_ends_before_at(chars: &[char], i: usize) -> bool {
         return true;
     }
     let mut digits = 0usize;
-    while digits < i && matches!(chars[i - 1 - digits], '0'..='7') {
+    while digits < i && digits <= 3 && matches!(chars[i - 1 - digits], '0'..='7') {
         digits += 1;
     }
     if (1..=3).contains(&digits)
@@ -336,9 +366,11 @@ fn ansi_csi_ends_before_at(chars: &[char], i: usize) -> bool {
 /// The family indices into `KeyFamily::ALL` — the spec's name order
 /// (`openai`, `anthropic`, `google`, `fireworks`, `modal`, `github`,
 /// `minted`, `jwt`, `aws`, `xai`, `gcp_oauth`, `pem`, `azure`,
-/// `gitlab`), the same hand-synced pin discipline as the Nd table
+/// `gitlab`, then the appended `airtable`, `sendgrid`,
+/// `webhook_secret`, `huggingface`, `groq`, `npm`, `pypi`, `slack`,
+/// `stripe`), the same hand-synced pin discipline as the Nd table
 /// above; bit `i` of the selection mask is family `ALL[i]`
-/// (`KEY_FAMILY_MASK_ALL` is all fourteen).
+/// (`KEY_FAMILY_MASK_ALL` is all twenty-three).
 const FAM_OPENAI: usize = 0;
 const FAM_ANTHROPIC: usize = 1;
 const FAM_GOOGLE: usize = 2;
@@ -353,18 +385,33 @@ const FAM_GCP_OAUTH: usize = 10;
 const FAM_PEM: usize = 11;
 const FAM_AZURE: usize = 12;
 const FAM_GITLAB: usize = 13;
+const FAM_AIRTABLE: usize = 14;
+const FAM_SENDGRID: usize = 15;
+const FAM_WEBHOOK_SECRET: usize = 16;
+const FAM_HUGGINGFACE: usize = 17;
+const FAM_GROQ: usize = 18;
+const FAM_NPM: usize = 19;
+const FAM_PYPI: usize = 20;
+const FAM_SLACK: usize = 21;
+const FAM_STRIPE: usize = 22;
 
 /// The per-family tail alphabet: most families share the key charset,
 /// AWS access-key IDs are uppercase-plus-digits only, Azure storage
-/// secrets run the base64-plus-`=` alphabet. The span families (JWT,
-/// PEM) carry no tail run and never appear in this table — a new
-/// tail-run family is one row below plus one arm in `tail_run_end`,
-/// nothing else moves.
+/// secrets and the Standard Webhooks `whsec_`/`whsk_` tails run the
+/// base64-plus-`=` alphabet (`whsec_` adds the `_`/`-` characters
+/// Stripe's non-base64 secrets carry), and the plain alphanumeric
+/// vendor tails exclude the separator so identifier-shaped prose never
+/// matches. The span families (JWT, PEM) carry no tail run and never
+/// appear in this table — a new tail-run family is one row below plus
+/// one arm in `tail_run_end`, nothing else moves.
 #[derive(Clone, Copy)]
 enum TailClass {
     Key,
     Aws,
     Azure,
+    Alnum,
+    Hex,
+    Whsec,
 }
 
 /// The AWS tail alphabet `[0-9A-Z]`: lowercase ends the run (an `AKIA`
@@ -383,17 +430,14 @@ fn is_azure_tail_char(c: char) -> bool {
 /// The maximal tail run for one alphabet class from `at` — the
 /// char-space twin of the scanner's byte run.
 fn tail_run_end(chars: &[char], at: usize, class: TailClass) -> usize {
-    let mut end = at;
-    while end < chars.len()
-        && match class {
-            TailClass::Key => is_key_tail_char(chars[end]),
-            TailClass::Aws => is_aws_tail_char(chars[end]),
-            TailClass::Azure => is_azure_tail_char(chars[end]),
-        }
-    {
-        end += 1;
-    }
-    end
+    tail_run_until(chars, at, |c| match class {
+        TailClass::Key => is_key_tail_char(c),
+        TailClass::Aws => is_aws_tail_char(c),
+        TailClass::Azure => is_azure_tail_char(c),
+        TailClass::Whsec => is_azure_tail_char(c) || matches!(c, '_' | '-'),
+        TailClass::Alnum => c.is_ascii_alphanumeric(),
+        TailClass::Hex => c.is_ascii_hexdigit(),
+    })
 }
 
 /// The family table, the scanner's own order: (literal prefix, minimum
@@ -446,13 +490,125 @@ const KEY_FAMILIES: &[(&str, usize, usize, TailClass)] = &[
     ("xai-", 20, FAM_XAI, TailClass::Key),
     ("fw-", 20, FAM_FIREWORKS, TailClass::Key),
     ("fw_", 20, FAM_FIREWORKS, TailClass::Key),
+    ("whsec_", 24, FAM_WEBHOOK_SECRET, TailClass::Whsec),
+    ("whsk_", 24, FAM_WEBHOOK_SECRET, TailClass::Azure),
     ("ak-", 20, FAM_MODAL, TailClass::Key),
     ("wk-", 20, FAM_MODAL, TailClass::Key),
     ("wd-", 43, FAM_MINTED, TailClass::Key),
-    ("cn-", 20, FAM_MINTED, TailClass::Key),
-    ("sk-", 20, FAM_OPENAI, TailClass::Key),
     ("w-", 43, FAM_MINTED, TailClass::Key),
+    ("cn-", 20, FAM_MINTED, TailClass::Key),
+    ("sk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("sk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("sk-", 20, FAM_OPENAI, TailClass::Key),
+    ("pypi-AgE", 50, FAM_PYPI, TailClass::Key),
+    ("pk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("pk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("rk_live_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("rk_test_", 24, FAM_STRIPE, TailClass::Alnum),
+    ("npm_", 36, FAM_NPM, TailClass::Alnum),
+    ("hf_", 20, FAM_HUGGINGFACE, TailClass::Alnum),
+    ("gsk_", 20, FAM_GROQ, TailClass::Alnum),
 ];
+
+/// The SEGMENTED rows, checked before the run table at every position:
+/// `(head, exact first-run width, delimiter, minimum second run, first
+/// class, second class, family)`. The Cennan PAT (`cn-` + 12 + `.` +
+/// 43+) precedes the legacy `cn-` 20+ run in the scanner's own order;
+/// the Airtable ID and the SendGrid key are the other two.
+const KEY_SPLITS: &[(&str, usize, char, usize, TailClass, TailClass, usize)] = &[
+    (
+        "cn-",
+        12,
+        '.',
+        43,
+        TailClass::Key,
+        TailClass::Key,
+        FAM_MINTED,
+    ),
+    (
+        "pat",
+        14,
+        '.',
+        64,
+        TailClass::Alnum,
+        TailClass::Hex,
+        FAM_AIRTABLE,
+    ),
+    (
+        "SG.",
+        22,
+        '.',
+        43,
+        TailClass::Key,
+        TailClass::Key,
+        FAM_SENDGRID,
+    ),
+];
+
+/// The segmented rows at one position: the exact-width first run, one
+/// delimiter byte, then the second run's minimum.
+fn split_end(
+    chars: &[char],
+    start: usize,
+    row: &(&str, usize, char, usize, TailClass, TailClass, usize),
+) -> Option<usize> {
+    let (head, width, delim, min_second, first_class, second_class, _) = *row;
+    if !starts_with_at(chars, start, head) {
+        return None;
+    }
+    let at = start + head.chars().count();
+    let first_end = tail_run_end(chars, at, first_class);
+    if first_end - at != width || chars.get(first_end) != Some(&delim) {
+        return None;
+    }
+    let second_end = tail_run_end(chars, first_end + 1, second_class);
+    (second_end - (first_end + 1) >= min_second).then_some(second_end)
+}
+
+/// The Slack family at one position, char-space: case-insensitive
+/// `xox[abprso]-`, one-or-more (digit-run + `-`) sections, then a
+/// maximal alphanumeric final run (a digit run not followed by a dash
+/// opens that final run).
+fn slack_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
+    if start + 5 > chars.len() || chars[start + 4] != '-' {
+        return None;
+    }
+    let head: String = chars[start..start + 4]
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if head.chars().count() != 4
+        || !head.starts_with("xox")
+        || !matches!(&head[3..], "a" | "b" | "p" | "r" | "s" | "o" | "\u{017f}")
+    {
+        return None;
+    }
+    let mut i = start + 5;
+    let mut sections = 0usize;
+    loop {
+        let digit_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start {
+            break;
+        }
+        if i >= chars.len() || chars[i] != '-' {
+            i = digit_start;
+            break;
+        }
+        i += 1;
+        sections += 1;
+    }
+    if sections == 0 {
+        return None;
+    }
+    let final_start = i;
+    while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    (i > final_start).then_some(i)
+}
 
 /// The JWT family at one position, char-space: the `Bearer eyJ` marker,
 /// then three maximal `[A-Za-z0-9_-]+` segments single-dot separated
@@ -467,9 +623,7 @@ fn jwt_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start + MARKER.len();
     for seg in 0..3 {
         let run_start = i;
-        while i < chars.len() && is_key_tail_char(chars[i]) {
-            i += 1;
-        }
+        i = tail_run_until(chars, i, is_key_tail_char);
         if i == run_start {
             return None; // an empty segment: the grammar's `+` is one-or-more
         }
@@ -488,12 +642,19 @@ fn jwt_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
 /// ` PRIVATE KEY-----`, the greedy terminator-first transcription — at
 /// each word end the closes are tried (BLOCK first) before the single
 /// space into the next word, so `RSA PRIVATE KEY-----` closes with
-/// words `RSA` while bare `PRIVATE KEY-----` (words would have to be
-/// empty) and double-spaced labels fail. Returns the words' span (for
+/// words `RSA`; the zero-word PKCS#8 `PRIVATE KEY-----` close and
+/// double-spaced labels are handled separately (accepted and refused,
+/// respectively). Returns the words' span (for
 /// the BEGIN/END equality check) and the index past the closing dashes.
 fn pem_label_at(chars: &[char], mut i: usize) -> Option<((usize, usize), usize)> {
     const CLOSE: &str = " PRIVATE KEY-----";
     const BLOCK_CLOSE: &str = " PRIVATE KEY BLOCK-----";
+    // RFC 7468 section 4's PKCS#8 label carries ZERO algorithm words, so
+    // the close's head has no separating space.
+    if starts_with_at(chars, i, "PRIVATE KEY-----") {
+        return Some(((i, i), i + "PRIVATE KEY-----".len()));
+    }
+    // The PGP-shaped `PRIVATE KEY BLOCK` close still needs a word.
     let wstart = i;
     loop {
         let mut j = i;
@@ -565,47 +726,21 @@ struct KeyHit {
     selected: bool,
 }
 
-/// Whether `i` opens the PEM BEGIN marker head (`-----BEGIN `) directly
-/// after a dash run or a shared close — the char-space twin of the
-/// scanner's `pem_head_after_dash_run`: a preceding block's
-/// `-----END …-----` close is a dash run of key-tail chars, and the
-/// next block's head glued to it is armor-glued, not word-glued, so it
-/// is a clean boundary (`END CERTIFICATE----------BEGIN …` must scan).
-/// Two armor spellings carve, both pinned: a DASH directly before the
-/// head (the close's run beyond the head's own five), and the SHARED
-/// CLOSE — the head's dash run entirely the previous close's, a PEM
-/// word byte directly before it (`…CERTIFICATE-----BEGIN …`): the
-/// lookback walks the marker's own word class backward from that byte
-/// (BEGIN heads never overlap, each ends in a space, so the walk never
-/// crosses a previous head), and the carve only opens the boundary —
-/// the PEM match downstream still requires both markers with the same
-/// words, so only a self-validating block can redact.
-fn pem_head_after_dash_run_at(chars: &[char], i: usize) -> bool {
-    if !starts_with_at(chars, i, "-----BEGIN ") {
-        return false;
-    }
-    if chars[i - 1] == '-' {
-        return true;
-    }
-    // Shared close: any word byte directly before the head carves —
-    // the block grammar downstream self-validates the match.
-    chars[i - 1].is_ascii_alphanumeric()
-}
-
 /// The key match set at one lane mask: every position whose grammar
 /// HOLDS, in the scanner's leftmost walk. Transcribes the scanner
 /// exactly — the prefix-boundary rule first (a prefix glued to a
 /// preceding key-charset char is mid-token and never fires, before any
-/// family; a PEM BEGIN head after a dash run is the carved-out clean
-/// boundary, the twin of `pem_head_after_dash_run`), then the family
-/// table longest-first with fall-through, then
-/// the span families (their `-`/`B` heads share no byte with any table
-/// prefix, so trying them after the table IS longest-first). The FIRST
+/// family; a PEM BEGIN head is the carved-out clean boundary, the twin
+/// of `pem_begin_head_at`), then the segmented
+/// rows, then the family table longest-first with fall-through, then
+/// the Slack and span families (their heads share no byte with any
+/// table row, so trying them after it IS longest-first). The FIRST
 /// holding grammar wins its span even when its family is unselected —
 /// there is no fall-through past a hold on mask grounds; the mask only
 /// decides redact versus spent-whole-verbatim, recorded per hit. The
-/// tail run is maximal; a non-matching position advances one char.
-fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
+/// tail run is maximal but CUT at a PEM head (`tail_run_until`); a
+/// non-matching position advances one char.
+fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
     let chars: Vec<char> = s.chars().collect();
     let mut found = Vec::new();
     let mut i = 0;
@@ -614,25 +749,36 @@ fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
             && is_key_tail_char(chars[i - 1])
             && !escape_ends_before_at(&chars, i)
             && !ansi_csi_ends_before_at(&chars, i)
-            && !pem_head_after_dash_run_at(&chars, i)
+            && !pem_begin_head_at(&chars, i)
         {
             i += 1; // a mid-token prefix: the boundary rule (an escape
-            // sequence's tail char is formatting, not a word; a PEM head
-            // after a dash run is armor, not one either)
+            // sequence's tail char is formatting, not a word; PEM armor
+            // is not one either)
             continue;
         }
         let mut hit = None;
-        for &(prefix, min_tail, fam, class) in KEY_FAMILIES {
-            if !starts_with_at(&chars, i, prefix) {
-                continue;
-            }
-            let tail_start = i + prefix.chars().count();
-            let tail_end = tail_run_end(&chars, tail_start, class);
-            if tail_end - tail_start >= min_tail {
-                hit = Some((tail_end, prefix.chars().count(), fam));
+        for row in KEY_SPLITS {
+            if let Some(end) = split_end(&chars, i, row) {
+                hit = Some((end, row.0.chars().count(), row.6));
                 break;
             }
-            // A too-short tail falls through to the shorter prefixes.
+        }
+        if hit.is_none() {
+            for &(prefix, min_tail, fam, class) in KEY_FAMILIES {
+                if !starts_with_at(&chars, i, prefix) {
+                    continue;
+                }
+                let tail_start = i + prefix.chars().count();
+                let tail_end = tail_run_end(&chars, tail_start, class);
+                if tail_end - tail_start >= min_tail {
+                    hit = Some((tail_end, prefix.chars().count(), fam));
+                    break;
+                }
+                // A too-short tail falls through to the shorter prefixes.
+            }
+        }
+        if hit.is_none() {
+            hit = slack_match_at_chars(&chars, i).map(|end| (end, "xoxb".len(), FAM_SLACK));
         }
         if hit.is_none() {
             hit = pem_match_at_chars(&chars, i).map(|end| (end, "PEM".len(), FAM_PEM));
@@ -647,7 +793,7 @@ fn key_matches_of(s: &str, mask: u16) -> Vec<KeyHit> {
                     end,
                     plen,
                     fam,
-                    selected: mask & (1u16 << fam) != 0,
+                    selected: mask & (1u32 << fam) != 0,
                 });
                 i = end;
             }
@@ -1032,40 +1178,41 @@ fn substitute_keys(chars: &[char], hits: &[KeyHit], salt: &str) -> String {
     out
 }
 
-/// The expected all-rules output at one lane mask: the keys pass over
-/// the input (the keys rule's own salt, the lane's family mask —
-/// unselected spans flow through preserved verbatim), then the email
-/// pass over the keys result, then the phone grammar over the email
-/// pass's result — the transform's own pipeline order, token breakers
-/// and all (each pass's match set is computed on the intermediate
-/// exactly as the transform does).
-fn expected_both(s: &str, contact_salt: &str, keys_salt: &str, mask: u16) -> String {
+/// The expected default-rules output at one lane mask and salt: the
+/// keys pass over the input (the lane's family mask — unselected spans
+/// flow through preserved verbatim), then the email pass over the keys
+/// result, then the phone grammar over the email pass's result — the
+/// transform's own pipeline order, token breakers and all (each pass's
+/// match set is computed on the intermediate exactly as the transform
+/// does). Every pass reads the SAME salt, the binding's one unified
+/// tag.
+fn expected_both(s: &str, salt: &str, mask: u32) -> String {
     let chars: Vec<char> = s.chars().collect();
     let keys = key_matches_of(s, mask);
-    let after_keys = substitute_keys(&chars, &keys, keys_salt);
+    let after_keys = substitute_keys(&chars, &keys, salt);
     let after_keys_chars: Vec<char> = after_keys.chars().collect();
     let emails = matches_of(&after_keys, email_match_at);
-    let mid = substitute(&after_keys_chars, &emails, |m| email_token(contact_salt, m));
+    let mid = substitute(&after_keys_chars, &emails, |m| email_token(salt, m));
     let mid_chars: Vec<char> = mid.chars().collect();
     let phones = phone_matches_of(&mid);
-    substitute(&mid_chars, &phones, |m| phone_token(contact_salt, m))
+    substitute(&mid_chars, &phones, |m| phone_token(salt, m))
 }
 
 /// The expected phone-only output: the phone grammar over the raw
-/// input, no other pass (the contact salt is the only one it reads).
-fn expected_phone_only(s: &str, contact_salt: &str) -> String {
+/// input, no other pass.
+fn expected_phone_only(s: &str, salt: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let phones = phone_matches_of(s);
-    substitute(&chars, &phones, |m| phone_token(contact_salt, m))
+    substitute(&chars, &phones, |m| phone_token(salt, m))
 }
 
-/// The expected keys-only output at one lane mask: the key grammar
-/// over the raw input, no other pass (the keys salt is the only one it
-/// reads) — selected spans tokenized, unselected spans verbatim.
-fn expected_keys_only(s: &str, keys_salt: &str, mask: u16) -> String {
+/// The expected keys-only output at one lane mask and salt: the key
+/// grammar over the raw input, no other pass — selected spans tokenized,
+/// unselected spans verbatim.
+fn expected_keys_only(s: &str, salt: &str, mask: u32) -> String {
     let chars: Vec<char> = s.chars().collect();
     let keys = key_matches_of(s, mask);
-    substitute_keys(&chars, &keys, keys_salt)
+    substitute_keys(&chars, &keys, salt)
 }
 
 fuzz_target!(|s: &str| {
@@ -1075,7 +1222,7 @@ fuzz_target!(|s: &str| {
     // single-family aws. Lanes are multiplicative, so each lane computes
     // each output once and reuses it across its asserts.
     let bit = |name: &str| {
-        1u16 << KeyFamily::ALL
+        1u32 << KeyFamily::ALL
             .iter()
             .position(|f| f.name() == name)
             .expect("the oracle names families off KeyFamily::ALL")
@@ -1087,23 +1234,22 @@ fuzz_target!(|s: &str| {
     ];
     for mask in masks {
         // The salt lanes: unsalted ("" for every rule — the source-parity
-        // spelling), an explicit string (one salt for EVERY rule — the
-        // binding's explicit-salt semantic), and the per-rule defaults
-        // (salt=None's resolution: contacts DEFAULT_SALT, keys
-        // KEYS_DEFAULT_SALT — the lane that pins the split).
-        for (contact_salt, keys_salt) in [
-            ("", ""),
-            (tors::pii_impl::DEFAULT_SALT, tors::pii_impl::DEFAULT_SALT),
-            (
-                tors::pii_impl::DEFAULT_SALT,
-                tors::pii_impl::KEYS_DEFAULT_SALT,
-            ),
-        ] {
+        // spelling), the unified default tag (salt=None's resolution,
+        // the same constant for EVERY rule), and an explicit caller
+        // secret (one salt for every rule — the binding's explicit-salt
+        // semantic, distinct from the default so the lane is a real
+        // override).
+        for salt in ["", tors::pii_impl::DEFAULT_SALT, "site"] {
             let rules = PiiRules {
                 email: true,
                 phone: true,
                 keys: true,
                 key_families: mask,
+                // The structured rules are opt-in and have their own
+                // invariant lane below; the shape-rule oracle here is
+                // unchanged by them (the lane's output is byte-identical
+                // to the pre-ticket pipeline).
+                structured: tors::pii_impl::StructuredRules::NONE,
             };
             // The full-output differential: the transcription's own pipeline
             // (keys pass at the lane mask, email pass over its result, phone
@@ -1117,39 +1263,36 @@ fuzz_target!(|s: &str| {
             // flowing verbatim into the contact passes) are all exact output,
             // not counted absence. A disagreement here is either a transform
             // bug or an oracle drift — the panic names the input either way.
-            let out = scrub_pii(s, rules, contact_salt, keys_salt);
+            let out = scrub_pii(s, rules, salt);
             assert_eq!(
                 out.as_ref(),
-                &expected_both(s, contact_salt, keys_salt, mask),
-                "the all-rules pipeline diverged from the oracle at salts \
-                 {contact_salt:?}/{keys_salt:?} mask {mask:#06x}"
+                &expected_both(s, salt, mask),
+                "the default-rules pipeline diverged from the oracle at salt \
+                 {salt:?} mask {mask:#06x}"
             );
 
             // The report-vs-scrub consistency: the report's text is the
             // scrub's text for the same args, in every lane (pure Rust, no
             // marshalling — the report path cannot drift from the text path).
-            let rep = scrub_pii_report(s, rules, contact_salt, keys_salt);
+            let rep = scrub_pii_report(s, rules, salt);
             assert_eq!(
                 rep.text,
                 out.as_ref(),
-                "scrub_pii_report text diverged from scrub_pii at salts \
-                 {contact_salt:?}/{keys_salt:?} mask {mask:#06x}"
+                "scrub_pii_report text diverged from scrub_pii at salt \
+                 {salt:?} mask {mask:#06x}"
             );
 
             // Convergence, structurally: the second pass over the
             // differential output is a fixed point (a third pass is the
             // identity).
-            let twice = scrub_pii(out.as_ref(), rules, contact_salt, keys_salt);
+            let twice = scrub_pii(out.as_ref(), rules, salt);
             assert!(
-                matches!(
-                    scrub_pii(twice.as_ref(), rules, contact_salt, keys_salt),
-                    Cow::Borrowed(_)
-                ),
+                matches!(scrub_pii(twice.as_ref(), rules, salt), Cow::Borrowed(_)),
                 "the converged output is not a fixed point on {s:?}"
             );
 
             // Keys-only: the key grammar over the raw input at the lane mask
-            // (the keys salt), and the pass is strictly idempotent — a key
+            // (the lane's one salt), and the pass is strictly idempotent — a key
             // token is a fixed point by construction (the prefix ends
             // `-`/`_`/`=`/`.` or is `AIza`/`AKIA`/`ASIA`/`PEM`/`Bearer`,
             // the next byte is `~`, and no family prefix is spellable
@@ -1162,27 +1305,25 @@ fuzz_target!(|s: &str| {
                 phone: false,
                 keys: true,
                 key_families: mask,
+                structured: tors::pii_impl::StructuredRules::NONE,
             };
-            let konce = scrub_pii(s, keys_only, contact_salt, keys_salt);
+            let konce = scrub_pii(s, keys_only, salt);
             assert_eq!(
                 konce.as_ref(),
-                &expected_keys_only(s, keys_salt, mask),
+                &expected_keys_only(s, salt, mask),
                 "the keys-only pipeline diverged from the oracle at salt \
-                 {keys_salt:?} mask {mask:#06x}"
+                 {salt:?} mask {mask:#06x}"
             );
             assert!(
-                matches!(
-                    scrub_pii(konce.as_ref(), keys_only, contact_salt, keys_salt),
-                    Cow::Borrowed(_)
-                ),
+                matches!(scrub_pii(konce.as_ref(), keys_only, salt), Cow::Borrowed(_)),
                 "keys-only is not idempotent on {s:?}"
             );
-            let krep = scrub_pii_report(s, keys_only, contact_salt, keys_salt);
+            let krep = scrub_pii_report(s, keys_only, salt);
             assert_eq!(
                 krep.text,
                 konce.as_ref(),
                 "scrub_pii_report text diverged from keys-only scrub_pii at salt \
-                 {keys_salt:?} mask {mask:#06x}"
+                 {salt:?} mask {mask:#06x}"
             );
 
             // Phone-only: the phone grammar over the raw input, and the
@@ -1195,21 +1336,67 @@ fuzz_target!(|s: &str| {
                     phone: true,
                     keys: false,
                     key_families: mask,
+                    structured: tors::pii_impl::StructuredRules::NONE,
                 };
-                let once = scrub_pii(s, phone_only, contact_salt, contact_salt);
+                let once = scrub_pii(s, phone_only, salt);
                 assert_eq!(
                     once.as_ref(),
-                    &expected_phone_only(s, contact_salt),
-                    "the phone-only pipeline diverged from the oracle at salt {contact_salt:?}"
+                    &expected_phone_only(s, salt),
+                    "the phone-only pipeline diverged from the oracle at salt {salt:?}"
                 );
                 assert!(
-                    matches!(
-                        scrub_pii(once.as_ref(), phone_only, contact_salt, contact_salt),
-                        Cow::Borrowed(_)
-                    ),
+                    matches!(scrub_pii(once.as_ref(), phone_only, salt), Cow::Borrowed(_)),
                     "phone-only is not idempotent on {s:?}"
                 );
             }
         }
+    }
+
+    // The structured lane: every structured rule at once, with the
+    // shape rules off, so a span can only come from one of the four
+    // validators. No oracle transcribes a checksum; what is asserted is
+    // that whatever fires is a valid candidate, that the accounting is
+    // the text, and that the pass converges in one run.
+    let structured_only = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::ALL,
+    };
+    for salt in ["", tors::pii_impl::DEFAULT_SALT] {
+        let out = scrub_pii(s, structured_only, salt);
+        let rep = scrub_pii_report(s, structured_only, salt);
+        assert_eq!(
+            rep.text,
+            out.as_ref(),
+            "structured report text diverged from the scrub at salt {salt:?}"
+        );
+        for span in &rep.spans {
+            let SpanKind::Structured(rule) = span.kind else {
+                panic!("a shape-rule span in the structured-only lane on {s:?}");
+            };
+            let matched = &s[span.start..span.end];
+            let valid = match rule {
+                StructuredRule::CreditCard => {
+                    let digits = matched.bytes().filter(|b| b.is_ascii_digit()).count();
+                    (13..=19).contains(&digits) && luhn(matched)
+                }
+                StructuredRule::UsSsn => us_ssn(matched),
+                StructuredRule::Iban => iban_mod97(matched),
+                StructuredRule::Ipv4 => ipv4(matched),
+            };
+            assert!(
+                valid,
+                "{rule:?} emitted an invalid span {matched:?} on {s:?}"
+            );
+        }
+        assert!(
+            matches!(
+                scrub_pii(out.as_ref(), structured_only, salt),
+                Cow::Borrowed(_)
+            ),
+            "structured-only is not idempotent on {s:?}"
+        );
     }
 });

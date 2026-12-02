@@ -16,9 +16,9 @@
 //! numbers and the Python-side wall/GIL cell numbers cross-reference on
 //! the same bytes.
 //!
-//! Run locally with `cargo bench --no-default-features --bench pii`.
+//! Run locally with `cargo bench --no-default-features --features full --bench pii`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -55,7 +55,6 @@ fn bench_scrub_pii(c: &mut Criterion) {
                         black_box(text),
                         PiiRules::BOTH,
                         tors::pii_impl::DEFAULT_SALT,
-                        tors::pii_impl::KEYS_DEFAULT_SALT,
                     )
                 })
             },
@@ -106,7 +105,6 @@ fn bench_scrub_pii(c: &mut Criterion) {
                         black_box(text),
                         PiiRules::BOTH,
                         tors::pii_impl::DEFAULT_SALT,
-                        tors::pii_impl::KEYS_DEFAULT_SALT,
                     )
                 })
             },
@@ -114,8 +112,8 @@ fn bench_scrub_pii(c: &mut Criterion) {
     }
     // Mismatched-END flood at scaling block counts: N RSA BEGINs each
     // followed by N EC ENDs no BEGIN can terminate at. All BEGINs share
-    // words, so every END lands in one bucket and each BEGIN
-    // binary-searches past the flood — the series must scale ~linearly
+    // words, so every END lands in one bucket and the shared cursor
+    // advances past it amortized once — the series must scale ~linearly
     // in N (a 4x-per-doubling series is the END index failing).
     for blocks in [500usize, 1000, 2000, 4000, 8000] {
         let begins = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7b\n".repeat(blocks);
@@ -131,7 +129,6 @@ fn bench_scrub_pii(c: &mut Criterion) {
                         black_box(text),
                         PiiRules::BOTH,
                         tors::pii_impl::DEFAULT_SALT,
-                        tors::pii_impl::KEYS_DEFAULT_SALT,
                     )
                 })
             },
@@ -162,7 +159,6 @@ fn bench_scrub_pii(c: &mut Criterion) {
                         black_box(text),
                         PiiRules::BOTH,
                         tors::pii_impl::DEFAULT_SALT,
-                        tors::pii_impl::KEYS_DEFAULT_SALT,
                     )
                 })
             },
@@ -187,7 +183,6 @@ fn bench_scrub_pii(c: &mut Criterion) {
                         black_box(text),
                         PiiRules::BOTH,
                         tors::pii_impl::DEFAULT_SALT,
-                        tors::pii_impl::KEYS_DEFAULT_SALT,
                     )
                 })
             },

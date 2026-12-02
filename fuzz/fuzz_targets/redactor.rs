@@ -1,0 +1,568 @@
+//! `CompiledRedactor` never panics, and every compiled spec satisfies the
+//! engine's public output contract on arbitrary text.
+//!
+//! The spec is generated from the fuzzer's bytes into the real `RuleSpec`
+//! vocabulary (all five kinds, the validator set, the replacement modes, both
+//! boundary shapes, the key/quotation modes), so the compiler's validation
+//! surface is exercised too: a refusal must be a `RedactorError` carrying a
+//! message, never a panic.
+//!
+//! For every spec that compiles, on each text:
+//!
+//! * `find_spans` reports **in-bounds, codepoint-aligned, start-ordered,
+//!   non-empty** spans of the input. Spans are non-overlapping within one
+//!   stage; cross-stage reports can share input coordinates when a later rule
+//!   matches an earlier replacement. The codepoint assertion is
+//!   the one that matters: the spans are codepoint indices, so each is
+//!   converted through the text's char offsets and sliced — a wrong unit or an
+//!   off-by-one panics on a multi-byte boundary here rather than silently
+//!   corrupting a consumer's splice downstream.
+//! * `scrub` respects the **single-splice** contract: for a one-rule `Drop`
+//!   spec the output is exactly the input with the reported spans deleted, and
+//!   the identity contract holds throughout — `Cow::Borrowed` exactly when the
+//!   output equals the input.
+//! * `contains` is the fire predicate (`!spans.is_empty()`), `scrub_report`'s
+//!   text is `scrub`'s text with the same spans and per-rule counts, and
+//!   `len()` is the compiled rule count.
+//! * `CompiledKeyMatcher.is_sensitive` is exactly `matching_key(...).is_some()`,
+//!   and a returned key is one of the configured spellings.
+//!
+//! Two fixed cells run each iteration as well: the checked `max_spans` budget
+//! (the exact count succeeds, one below it errors — never a silent truncation)
+//! and the **non-retriggering idempotence** lane. The idempotence lane is
+//! deliberately scoped: a built-in log rule replacing with `***` and a literal
+//! placeholder that cannot contain its own marker are fixed points, while an
+//! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
+//! whose output legitimately matches again (the reference Python `re.sub`
+//! behaves the same way), so a global assertion would be a false invariant.
+
+#![no_main]
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use arbitrary::Arbitrary;
+use libfuzzer_sys::fuzz_target;
+use tors::redactor_impl::{
+    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
+    KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+};
+
+// --- spec generation -------------------------------------------------------
+
+/// A non-empty ASCII charset, the only kind `Charset::Custom` accepts.
+fn ascii_set(raw: &str) -> Charset {
+    let cleaned: String = raw.chars().filter(|c| c.is_ascii_graphic()).collect();
+    Charset::from_chars(&cleaned).unwrap_or(Charset::TokenDot)
+}
+
+fn named_charset(raw: &str, pick: u8) -> Charset {
+    if pick % 3 == 0 {
+        ascii_set(raw)
+    } else {
+        let name = Charset::NAMES[pick as usize % Charset::NAMES.len()];
+        Charset::from_name(name).unwrap_or(Charset::Token)
+    }
+}
+
+fn boundary(raw: &str, pick: u8) -> Boundary {
+    match pick % 4 {
+        0 => Boundary::None,
+        1 => Boundary::Word,
+        2 => Boundary::Token,
+        _ => Boundary::Exclude(ascii_set(raw)),
+    }
+}
+
+/// A non-empty seed string: every literal, marker, phrase, and key must be
+/// non-empty, and a fuzzer's empty `String` is the common case.
+fn seed<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.is_empty() { fallback } else { text }
+}
+
+/// One rule with the shared policy fields at their defaults; every arm in
+/// `build` starts here and replaces the kind.
+fn rule(name: &str, kind: RuleSpecKind) -> RuleSpec {
+    RuleSpec {
+        name: name.to_owned(),
+        label: None,
+        priority: 0,
+        stage: 0,
+        validator: None,
+        allow_prefixes: Vec::new(),
+        allow_exact: Vec::new(),
+        replace: None,
+        kind,
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct RuleCase {
+    kind: u8,
+    /// Seeds a literal, marker, phrase, or key.
+    text: String,
+    /// Seeds a custom charset / allowlist / mask.
+    chars: String,
+    /// The `min`-side count for tails, runs, and separator budgets.
+    count: u8,
+    /// The `max`-side count; `None` means unbounded.
+    bound: Option<u8>,
+    flag_a: bool,
+    flag_b: bool,
+    priority: i8,
+    stage: u8,
+    validator: u8,
+    replace: u8,
+}
+
+fn build(case: &RuleCase, index: usize) -> RuleSpec {
+    let name = format!("r{index}");
+    let mut spec = match case.kind % 5 {
+        0 => {
+            let builtin = [
+                "log:uri_userinfo",
+                "log:secret_tokens",
+                "log:jwt_tokens",
+                "secret:stripe_key",
+                "secret:pem_key",
+                "pii:contact_email",
+                "pii:credit_card",
+            ][case.count as usize % 7];
+            rule(
+                &name,
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(builtin).expect("a known built-in rule"),
+                },
+            )
+        }
+        1 => rule(
+            &name,
+            RuleSpecKind::Prefix {
+                prefixes: vec![
+                    seed(&case.text, "sk-").to_owned(),
+                    format!("{}x", seed(&case.chars, "pk-")),
+                ],
+                min_tail: 1 + usize::from(case.count % 8),
+                max_tail: case.bound.map(|b| 1 + usize::from(b % 8)),
+                maximal: case.flag_a,
+                tail_charset: named_charset(&case.chars, case.count),
+                case_insensitive: case.flag_b,
+                left: boundary(&case.chars, case.kind),
+                right: boundary(&case.chars, case.count),
+                escape_carveouts: case.flag_a && case.flag_b,
+            },
+        ),
+        2 => rule(
+            &name,
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: seed(&case.text, "abc").to_owned(),
+                        case_insensitive: case.flag_a,
+                        capture: false,
+                    },
+                    Seg::Run {
+                        charset: named_charset(&case.chars, case.count),
+                        min: 1 + usize::from(case.count % 4),
+                        max: case.bound.map(|b| 1 + usize::from(b % 4)),
+                        maximal: case.flag_a,
+                        capture: case.flag_b,
+                    },
+                ],
+                case_insensitive: case.flag_b,
+                left: boundary(&case.chars, case.kind),
+                right: boundary(&case.chars, case.count),
+            },
+        ),
+        3 => rule(
+            &name,
+            RuleSpecKind::Context {
+                phrases: vec![
+                    seed(&case.text, "dob").to_owned(),
+                    format!("{} tag", seed(&case.chars, "npi")),
+                ],
+                value_segments: vec![Seg::Run {
+                    charset: named_charset(&case.chars, case.count),
+                    min: 1 + usize::from(case.count % 6),
+                    max: case.bound.map(|b| 1 + usize::from(b % 6)),
+                    maximal: case.flag_a,
+                    capture: false,
+                }],
+                // The field refuses a newline or carriage return by design, so the
+                // separator alphabet is fixed and safe.
+                sep_chars: " \t:#-.".to_owned(),
+                max_sep_bytes: 1 + usize::from(case.count % 32),
+                case_insensitive: case.flag_b,
+                left: boundary(&case.chars, case.kind),
+                right: boundary(&case.chars, case.count),
+                target: if case.flag_a {
+                    RedactTarget::Full
+                } else {
+                    RedactTarget::Value
+                },
+            },
+        ),
+        _ => rule(
+            &name,
+            RuleSpecKind::Kv {
+                keys: vec![seed(&case.text, "password").to_owned()],
+                key_match: match case.count % 3 {
+                    0 => KeyMatch::Exact,
+                    1 => KeyMatch::Segment,
+                    _ => KeyMatch::Substring,
+                },
+                separators: "._-".to_owned(),
+                anchors: match case.count % 5 {
+                    0 => vec![Anchor::Query],
+                    1 => vec![Anchor::Conninfo],
+                    2 => vec![Anchor::Json],
+                    3 => vec![Anchor::Header],
+                    _ => vec![Anchor::Query, Anchor::Conninfo],
+                },
+                allow_spaces: case.flag_a,
+                quote_modes: match case.kind % 3 {
+                    0 => vec![QuoteMode::Single],
+                    1 => vec![QuoteMode::Double, QuoteMode::JsonEscaped],
+                    _ => vec![
+                        QuoteMode::LibpqSingle,
+                        QuoteMode::Double,
+                        QuoteMode::Unquoted,
+                    ],
+                },
+                case_insensitive: case.flag_b,
+                preserve_key: case.flag_a,
+            },
+        ),
+    };
+    spec.priority = i16::from(case.priority);
+    spec.stage = case.stage % 4;
+    spec.validator = if case.validator % 4 == 0 {
+        None
+    } else {
+        Some(
+            Validator::from_name(
+                Validator::NAMES[case.validator as usize % Validator::NAMES.len()],
+            )
+            .expect("a named validator"),
+        )
+    };
+    spec.replace = match case.replace % 7 {
+        0 => None,
+        1 => Some(Replace::Literal(format!("<{}>", seed(&case.chars, "x")))),
+        2 => Some(Replace::Template("{label}|{rule}".to_owned())),
+        3 => Some(Replace::Token(None)),
+        4 => Some(Replace::Token(Some("tok".to_owned()))),
+        5 => Some(Replace::Drop),
+        _ => Some(Replace::MaskCapture(seed(&case.chars, "***").to_owned())),
+    };
+    if case.replace % 11 == 5 {
+        spec.allow_exact = vec![seed(&case.chars, "allowed").to_owned()];
+    }
+    spec
+}
+
+// --- the contract checks ---------------------------------------------------
+
+/// The input text's char index -> byte offset table (one extra entry for the
+/// end), so a codepoint span can be sliced: a wrong unit panics here.
+fn byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// Assert the span report's invariants. `expect_disjoint` is true for a
+/// single-stage spec, where resolution guarantees it; a cross-stage report maps
+/// each stage's redactions back to input coordinates, so two stages can name
+/// the same input span (a later stage's match over an earlier stage's
+/// replacement occupies the span that replacement came from).
+fn check_spans(
+    text: &str,
+    spans: &[tors::redactor_impl::SpanInfo],
+    expect_disjoint: bool,
+) -> Vec<(usize, usize)> {
+    let offsets = byte_offsets(text);
+    let chars = offsets.len() - 1;
+    let mut bytes = Vec::with_capacity(spans.len());
+    let mut previous_start = 0usize;
+    let mut previous_end = 0usize;
+    for span in spans {
+        assert!(
+            span.start < span.end,
+            "an empty span was reported: {span:?} in {text:?}"
+        );
+        assert!(
+            span.end <= chars,
+            "span {span:?} is past the text's {chars} characters"
+        );
+        assert!(
+            span.start >= previous_start,
+            "spans are not start-ordered: {span:?} after start {previous_start} in \
+             {text:?} (all: {spans:?})"
+        );
+        assert!(
+            !expect_disjoint || span.start >= previous_end,
+            "spans are not disjoint: {span:?} after end {previous_end} in \
+             {text:?} (all: {spans:?})"
+        );
+        let range = (offsets[span.start], offsets[span.end]);
+        // The slice is the codepoint-alignment assertion: a span in the wrong
+        // unit (bytes, or an off-by-one) would panic on a multi-byte boundary.
+        let slice = &text[range.0..range.1];
+        assert!(!slice.is_empty(), "a span sliced to an empty input slice");
+        previous_start = span.start;
+        previous_end = span.end;
+        bytes.push(range);
+    }
+    bytes
+}
+
+fn check_one(text: &str, specs: Vec<RuleSpec>) {
+    let expected_rules = specs.len();
+    let single_stage = specs.iter().all(|spec| spec.stage == 0);
+    // The one shape whose output is a plain deletion of the reported spans: a
+    // single rule that drops its WHOLE match. `context` with
+    // `redact_target="value"` drops only its value sub-span (by design), and a
+    // frame-preserving literal/token/mask keeps the match's frame around the
+    // capture, so those are not whole-span splices.
+    let whole_span_drop = expected_rules == 1
+        && matches!(specs[0].replace, Some(Replace::Drop))
+        && match &specs[0].kind {
+            RuleSpecKind::Context { target, .. } => *target == RedactTarget::Full,
+            _ => true,
+        };
+    let redactor = match CompiledRedactor::compile(specs, None, None) {
+        Ok(redactor) => redactor,
+        Err(err) => {
+            // A refusal must carry a message; a compile that only panics is the
+            // failure this target exists to catch.
+            assert!(
+                !err.message().is_empty(),
+                "a compile refusal carried an empty message"
+            );
+            return;
+        }
+    };
+    assert_eq!(redactor.len(), expected_rules, "len() is the rule count");
+    assert_eq!(redactor.is_empty(), expected_rules == 0);
+
+    let spans = redactor.find_spans(text, true).expect("no budget set");
+    let span_bytes = check_spans(text, &spans, single_stage);
+
+    // `contains` is exactly the fire predicate.
+    assert_eq!(
+        redactor.contains(text),
+        !spans.is_empty(),
+        "contains() disagrees with find_spans() on {text:?}"
+    );
+
+    let out = redactor.scrub(text).expect("no budget set");
+    match &out {
+        // The documented identity contract: a borrowed return is exactly the
+        // text, and a text-identical output is borrowed.
+        Cow::Borrowed(s) => assert_eq!(*s, text, "a borrowed scrub returned different text"),
+        Cow::Owned(s) => assert_ne!(s.as_str(), text, "an owned scrub changed nothing"),
+    }
+    if out.as_ref() == text {
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "an unchanged scrub output must be the borrow"
+        );
+    }
+
+    // The report is the scrub plus the accounting, with the same spans.
+    let report = redactor.scrub_report(text).expect("no budget set");
+    assert_eq!(
+        report.text,
+        out.as_ref(),
+        "the report's text is not scrub's"
+    );
+    assert_eq!(
+        report.spans, spans,
+        "the report's spans are not find_spans'"
+    );
+    let mut counted: BTreeMap<&str, usize> = BTreeMap::new();
+    for span in &report.spans {
+        *counted.entry(span.rule.as_str()).or_default() += 1;
+    }
+    let reported: BTreeMap<&str, usize> = report
+        .counts
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(rule, count)| (rule.as_str(), *count))
+        .collect();
+    assert_eq!(
+        counted, reported,
+        "the per-rule counts are not the span counts"
+    );
+
+    // The single-splice contract, asserted where it is unambiguous: one rule
+    // that DELETES its span. The output must be the input with exactly the
+    // reported spans removed (nothing else rewritten).
+    if whole_span_drop {
+        let mut rebuilt = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for (start, end) in &span_bytes {
+            rebuilt.push_str(&text[cursor..*start]);
+            cursor = *end;
+        }
+        rebuilt.push_str(&text[cursor..]);
+        assert_eq!(
+            out.as_ref(),
+            rebuilt,
+            "a one-rule Drop spec did not single-splice its spans on {text:?}"
+        );
+    }
+}
+
+/// The checked `max_spans` budget: the exact redaction count succeeds and one
+/// below it raises, so the budget can never silently truncate.
+fn check_max_spans() {
+    let specs = || {
+        vec![rule(
+            "budget",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["sk-".to_owned()],
+                min_tail: 4,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::TokenDot,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        )]
+    };
+    let exact = CompiledRedactor::compile(specs(), None, Some(2)).expect("compiles");
+    assert!(
+        exact.scrub("sk-aaaa sk-bbbb").is_ok(),
+        "a 2-redaction input fits a budget of 2"
+    );
+    let tight = CompiledRedactor::compile(specs(), None, Some(1)).expect("compiles");
+    assert!(
+        tight.scrub("sk-aaaa sk-bbbb").is_err(),
+        "a 2-redaction input must not pass a budget of 1"
+    );
+    assert!(
+        tight.scrub("sk-aaaa").is_ok(),
+        "a 1-redaction input fits a budget of 1"
+    );
+}
+
+/// Non-retriggering configurations are fixed points: one built-in log rule
+/// masked to `***`, and one literal placeholder that cannot contain its own
+/// marker.
+fn check_idempotence() {
+    let userinfo = CompiledRedactor::compile(
+        vec![rule(
+            "userinfo",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:uri_userinfo").expect("a known log rule"),
+            },
+        )],
+        None,
+        None,
+    )
+    .expect("compiles");
+    let placeholder_spec = {
+        let mut spec = rule(
+            "sk",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["sk-".to_owned()],
+                min_tail: 4,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::TokenDot,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        spec.replace = Some(Replace::Literal("<redacted>".to_owned()));
+        spec
+    };
+    let placeholder =
+        CompiledRedactor::compile(vec![placeholder_spec], None, None).expect("compiles");
+    for (redactor, text) in [
+        (userinfo, "see https://user:pass@host/var/app/file.py now"),
+        (placeholder, "a sk-abc12345 b"),
+    ] {
+        let once = redactor.scrub(text).expect("no budget").into_owned();
+        assert_ne!(once, text, "the idempotence lane never fired on {text:?}");
+        let twice = redactor.scrub(&once).expect("no budget");
+        assert!(
+            matches!(twice, Cow::Borrowed(_)) && twice.as_ref() == once,
+            "a non-retriggering config was not idempotent: {once:?} -> {twice:?}"
+        );
+    }
+}
+
+/// `CompiledKeyMatcher`: the boolean spellings agree, and a matched key is one
+/// of the configured spellings.
+fn check_key_matcher() {
+    let keys = vec![
+        "authorization".to_owned(),
+        "session".to_owned(),
+        "api.key".to_owned(),
+    ];
+    let matcher = CompiledKeyMatcher::compile(
+        keys.clone(),
+        Vec::new(),
+        KeyMode::Segment,
+        "._-".to_owned(),
+        true,
+    )
+    .expect("the key set compiles");
+    for key in [
+        "http.request.header.authorization",
+        "gen_ai.session.id",
+        "x.api-key.v1",
+        "tokenizer.version",
+        "SESSION",
+        "",
+    ] {
+        let matched = matcher.matching_key(key);
+        assert_eq!(
+            matcher.is_sensitive(key),
+            matched.is_some(),
+            "is_sensitive and matching_key disagree on {key:?}"
+        );
+        if let Some(pattern) = matched {
+            assert!(
+                keys.iter().any(|configured| configured == pattern),
+                "matching_key returned {pattern:?}, which is not a configured spelling"
+            );
+        }
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct Case {
+    text: String,
+    first: RuleCase,
+    second: RuleCase,
+}
+
+fuzz_target!(|case: Case| {
+    // The plain text, plus one marker-shaped variant built from the spec's own
+    // seeds so the fire-dense lane is reached at a meaningful rate.
+    let augmented = format!(
+        "{} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a dob 42",
+        case.text,
+        seed(&case.first.text, "sk-"),
+        seed(&case.second.text, "password"),
+    );
+
+    // `RuleSpec` is consumed by compile, so each text gets freshly built specs.
+    for text in [case.text.as_str(), augmented.as_str()] {
+        check_one(text, vec![build(&case.first, 0)]);
+        check_one(text, vec![build(&case.second, 1)]);
+        check_one(text, vec![build(&case.first, 0), build(&case.second, 1)]);
+    }
+
+    check_max_spans();
+    check_idempotence();
+    check_key_matcher();
+});

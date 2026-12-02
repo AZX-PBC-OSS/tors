@@ -35,6 +35,16 @@ verifies.
 The full transitive closure is machine-checked by the gate; the dev tree
 (criterion and friends) is included in the check.
 
+Every base crate below is an optional dependency owned by a cargo feature
+(`Cargo.toml`'s `[features]`, `src/lib.rs`'s "Cargo features" section):
+`redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
+unicode-normalization, `python` owns pyo3, `documents` owns the four engines
+(plus memchr), and `full` owns the rest of the base set. That split is what
+makes `redaction,utf16` a WASM-safe pure-Rust graph. Only the engines' rows
+name their feature (the `*(optional, ...)*` marks); every normal-dependency
+row is optional today, and the mapping above names its owner. The `*(dev)*`
+rows remain non-optional within the host-only test/bench dependency table.
+
 | crate | version | license | role |
 |---|---|---|---|
 | pyo3 | 0.30.1 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
@@ -184,9 +194,9 @@ this branch's scope); rand has since moved to the 0.10 line for the family's
 `sys_rng` edge (rand_core 0.10's split moved the OS handle into rand as
 `SysRng`); the dev-dependency `uuid v4` feature unifies only into
 test/bench builds, never the published crate's zero-feature graph
-(`cargo tree -e normal --no-default-features` shows uuid with no children);
-and VM snapshot/restore replay is out of scope — the fork-safety contract
-covers `fork()` (fresh OS draw per call, no userspace state), not a
+(`cargo tree -e normal --no-default-features --features full` shows uuid with
+no children); and VM snapshot/restore replay is out of scope — the fork-safety
+contract covers `fork()` (fresh OS draw per call, no userspace state), not a
 hypervisor restoring pre-draw state.
 
 The four `documents` engines are the same story one feature later:

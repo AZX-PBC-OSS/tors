@@ -121,12 +121,27 @@ impl BudgetError {
 
 /// The codepoint→byte grid's offset width: `pack`'s grid (below) stores
 /// byte offsets as `u32`, so text beyond `u32::MAX` bytes would silently
-/// truncate them. The Python bindings refuse such text with a clear
-/// `ValueError` via [`grid_overflow`], factored out so the unit test
-/// below can pin the boundary with a synthetic value, no 4 GiB
-/// allocation.
+/// truncate them. The Python bindings and the shared packing core refuse such
+/// text through this predicate, factored out so the unit test below can pin
+/// the boundary with a synthetic value, no 4 GiB allocation.
 pub(crate) fn grid_overflow(text_bytes: u64) -> bool {
     text_bytes > u32::MAX as u64
+}
+
+/// Fail before segmentation or grid construction on every caller, including
+/// the public Python-free Rust surface. The bindings keep their earlier guard
+/// so they can reject before doing other argument work; this shared check is
+/// what protects direct Rust callers.
+fn validate_grid_size(text_bytes: u64) -> Result<(), BudgetError> {
+    if grid_overflow(text_bytes) {
+        return Err(BudgetError::invalid(format!(
+            "text is {text_bytes} bytes, beyond the {}-byte offset grid \
+             token-budget chunking resolves spans through; \
+             split the text and pack the pieces",
+            u32::MAX
+        )));
+    }
+    Ok(())
 }
 
 /// One packing segment: a UAX #29 sentence that fits the budget
@@ -159,6 +174,7 @@ fn pack(
     reject_zero_sentences: bool,
     mut measure: impl FnMut(usize, usize, &str) -> Result<u64, BudgetError>,
 ) -> Result<Vec<(usize, usize)>, BudgetError> {
+    validate_grid_size(text.len() as u64)?;
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -365,12 +381,24 @@ mod tests {
     }
 
     #[test]
-    fn grid_overflow_boundary_is_u32_max_bytes() {
-        // The synthetic-bound test for the bindings' text guard: the
+    fn grid_size_validation_accepts_limit_and_rejects_overflow() {
+        // The synthetic-bound test for the shared Rust/Python text guard: the
         // codepoint→byte grid's u32 offset width, pinned at the boundary
         // without allocating a 4 GiB string.
         assert!(!grid_overflow(u32::MAX as u64));
         assert!(grid_overflow(u32::MAX as u64 + 1));
+        assert!(validate_grid_size(u32::MAX as u64).is_ok());
+        let err = validate_grid_size(u32::MAX as u64 + 1).unwrap_err();
+        assert_eq!(
+            err,
+            BudgetError::Invalid(format!(
+                "text is {} bytes, beyond the {}-byte offset grid \
+                 token-budget chunking resolves spans through; \
+                 split the text and pack the pieces",
+                u32::MAX as u64 + 1,
+                u32::MAX
+            ))
+        );
     }
 
     #[test]

@@ -464,6 +464,294 @@ class TestScrubSecretsExamples:
         )
 
 
+class TestFoldExamples:
+    """docs/api.md's folding family, pinned literal by literal."""
+
+    def test_has_visible_ink_examples(self) -> None:
+        assert tors.has_visible_ink("") is False
+        assert tors.has_visible_ink("   \t\r\n") is False
+        assert tors.has_visible_ink("\u3164\u2800\u200b\u034f") is False
+        assert tors.has_visible_ink("\u00a0") is False
+        assert tors.has_visible_ink(" \u3164my agent\u200b ") is True
+        assert tors.has_visible_ink("日本語") is True
+
+    def test_strip_invisible_examples(self) -> None:
+        assert tors.strip_invisible("a\u200bb\u00adc") == "abc"
+        assert tors.strip_invisible("a\tb\nc") == "abc"
+        plain = "plain ascii"
+        assert tors.strip_invisible(plain) is plain
+
+    def test_fold_with_offsets_examples(self) -> None:
+        folded = tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。")
+        assert folded.original == "Ｆｕｌｌ\u200bwidth。"
+        assert folded.text == "Fullwidth."
+        assert folded.origins == [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
+        assert tors.fold_with_offsets("plain text", mode="ascii_printable").origins is None
+        assert (
+            tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
+            == "width"
+        )
+        with pytest.raises(ValueError, match=r"folded output exceeds max_chars \(1024\)"):
+            tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
+        with pytest.raises(ValueError, match="fold_fullstop=True requires mode='nfkc_invisible'"):
+            tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
+
+    def test_unfold_spans_example(self) -> None:
+        folded = tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。")
+        assert tors.unfold_spans(folded, [{"start": 0, "end": 4, "type": "word"}]) == [
+            {"start": 0, "end": 4, "type": "word"}
+        ]
+
+
+class TestCompiledRedactorExamples:
+    """docs/api.md's CompiledRedactor section, pinned literal by literal."""
+
+    @staticmethod
+    def _taskq() -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "hold_token", ["sk-", "pk-"], min_tail=7, tail_charset="token_dot"
+                ),
+                tors.Rule.context(
+                    "bare_auth",
+                    ["bearer", "basic", "token"],
+                    [tors.Seg.run("non_ws_delim", min=16)],
+                    sep_chars=" \t",
+                    max_sep_bytes=4,
+                    validator="has_digit",
+                ),
+            ]
+        )
+
+    def test_taskq_examples(self) -> None:
+        taskq = self._taskq()
+        assert taskq.scrub("account=sk-12345678") == "account=***"
+        assert taskq.scrub("ask-12345678") == "ask-12345678"
+        assert taskq.scrub("Bearer tok1234567890abcdef") == "Bearer ***"
+        assert taskq.scrub("token revocation-algorithm") == "token revocation-algorithm"
+        assert taskq.find_spans("account=sk-12345678 and Bearer tok1234567890abcdef") == [
+            {"start": 8, "end": 19, "rule": "hold_token", "label": "hold_token"},
+            {"start": 24, "end": 50, "rule": "bare_auth", "label": "bare_auth"},
+        ]
+        assert taskq.scrub_report("account=sk-12345678") == {
+            "text": "account=***",
+            "counts": {"hold_token": 1},
+            "spans": [{"start": 8, "end": 19, "rule": "hold_token", "label": "hold_token"}],
+        }
+        assert (len(taskq), taskq.contains("sk-12345678"), taskq.contains("nothing here")) == (
+            2,
+            True,
+            False,
+        )
+
+    def test_warden_staged_example(self) -> None:
+        warden = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
+                tors.Rule.segment(
+                    "fs_path",
+                    [tors.Seg.literal("/"), tors.Seg.delimited("/", "path_seg")],
+                    left_boundary={"exclude": {"chars": ":/0123456789"}},
+                    right_boundary="none",
+                    allow_prefixes=["/v1/", "/admin/", "/api/"],
+                    replace="[removed]",
+                    stage=1,
+                ),
+            ]
+        )
+        assert warden.scrub("https://user:pass@host/var/app/file.py") == (
+            "https://user:***@host[removed]"
+        )
+        assert warden.scrub("https://user:pass@host/v1/file.py") == (
+            "https://user:***@host/v1/file.py"
+        )
+
+    def test_token_salt_goldens(self) -> None:
+        def build(salt: str | None) -> str:
+            return tors.CompiledRedactor(
+                [
+                    tors.Rule.prefix(
+                        "token", ["secret"], min_tail=6, replace=tors.Replace.token("tok")
+                    )
+                ],
+                salt=salt,
+            ).scrub("secret1234567890")
+
+        assert build(None) == "tok~a53aa2d1d971"
+        assert build("") == "tok~23f4d99f562b"
+        assert build("custom") == "tok~571dab0e0062"
+
+    def test_budget_refusal_messages(self) -> None:
+        with pytest.raises(ValueError, match="rules must hold at most 256 entries"):
+            tors.CompiledRedactor(
+                [tors.Rule.prefix("p", ["sk-"], min_tail=4) for _ in range(300)]
+            )
+        with pytest.raises(ValueError, match="mask_capture requires a rule that defines"):
+            tors.CompiledRedactor(
+                [tors.Rule.builtin("b", "log:jwt_tokens", replace=tors.Replace.mask_capture())]
+            )
+        with pytest.raises(ValueError, match="sep_chars must not contain a newline"):
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.context(
+                        "c", ["dob"], [tors.Seg.digits(8)], sep_chars=" \n"
+                    )
+                ]
+            )
+        with pytest.raises(ValueError, match="max_spans exceeded: more than 1 redactions"):
+            tors.CompiledRedactor(
+                [tors.Rule.prefix("p", ["sk-"], min_tail=4)], max_spans=1
+            ).scrub("sk-aaaa sk-bbbb")
+
+    def test_cennan_folded_example(self) -> None:
+        cennan = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"
+                ),
+                tors.Rule.prefix(
+                    "cennan_minted", ["cn-"], min_tail=56, tail_charset="token_dot"
+                ),
+            ]
+        )
+        token = "w-\u200b" + "a" * 32
+        assert cennan.scrub(token) == token
+        assert cennan.scrub_folded(token, mode="ascii_printable") == "***"
+        assert (
+            cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
+            == "***"
+        )
+
+
+class TestCompiledKeyMatcherExamples:
+    """docs/api.md's CompiledKeyMatcher section, pinned literal by literal."""
+
+    def test_wfa_matcher_examples(self) -> None:
+        matcher = tors.CompiledKeyMatcher(
+            [
+                "authorization",
+                "cookie",
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "credential",
+                "credentials",
+                "session",
+                "api.key",
+                "api-key",
+                "api_key",
+                "apikey",
+                "email",
+            ]
+        )
+        assert matcher.is_sensitive("http.request.header.authorization") is True
+        assert matcher.matching_key("http.request.header.authorization") == "authorization"
+        assert matcher.is_sensitive("gen_ai.session.id") is True
+        assert matcher.is_sensitive("user.email") is True
+        assert matcher.is_sensitive("tokenizer.version") is False
+        assert matcher.matching_key("tokenizer.version") is None
+
+    def test_match_mode_examples(self) -> None:
+        assert (
+            tors.CompiledKeyMatcher(["token"], match_mode="exact").matching_key("x.token")
+            is None
+        )
+        assert (
+            tors.CompiledKeyMatcher(["token"], match_mode="substring").matching_key(
+                "x.tokenizer"
+            )
+            == "token"
+        )
+        with pytest.raises(ValueError, match="keys and exact_keys cannot both be empty"):
+            tors.CompiledKeyMatcher([])
+
+
+class TestRedactorBuilderExamples:
+    """docs/api.md's Rule/Seg/Replace section, pinned literal by literal."""
+
+    def test_prefix_builder_mapping_and_replacements(self) -> None:
+        assert tors.Rule.prefix("sk", ["sk-"], min_tail=4) == {
+            "kind": "prefix",
+            "name": "sk",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "max_tail": None,
+            "maximal": True,
+            "tail_charset": "token",
+            "case_insensitive": False,
+            "left_boundary": "token",
+            "right_boundary": "none",
+            "escape_carveouts": False,
+            "validator": None,
+            "allow_prefixes": [],
+            "allow_exact": [],
+            "label": None,
+            "priority": 0,
+            "stage": 0,
+            "replace": None,
+        }
+        assert (
+            tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=4)]).scrub(
+                "a sk-abc12345 b"
+            )
+            == "a *** b"
+        )
+        assert (
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.prefix(
+                        "sk", ["sk-"], min_tail=4, replace=tors.Replace.mask_capture()
+                    )
+                ]
+            ).scrub("a sk-abc12345 b")
+            == "a sk-*** b"
+        )
+        assert (
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.prefix(
+                        "sk",
+                        ["sk-"],
+                        min_tail=4,
+                        replace=tors.Replace.template("[{label}|{rule}]"),
+                    )
+                ]
+            ).scrub("sk-abc12345")
+            == "[sk|sk]"
+        )
+
+    def test_segment_capture_and_kv_preserve_key_examples(self) -> None:
+        assert (
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.segment(
+                        "ticket",
+                        [
+                            tors.Seg.literal("#"),
+                            tors.Seg.run("digits", min=1, max=4, capture=True),
+                        ],
+                        replace=tors.Replace.mask_capture("###"),
+                    )
+                ]
+            ).scrub("ticket #1234")
+            == "ticket ####"
+        )
+        assert (
+            tors.CompiledRedactor([tors.Rule.kv("password", ["password"])]).scrub(
+                "password=hunter2&ok=1"
+            )
+            == "password=***&ok=1"
+        )
+        assert (
+            tors.CompiledRedactor(
+                [tors.Rule.kv("password", ["password"], preserve_key=False)]
+            ).scrub("password=hunter2")
+            == "***"
+        )
+
+
 class TestTranscriptRecipeExamples:
     def test_section_1_thread_spliced_hierarchy(self) -> None:
         thread = (

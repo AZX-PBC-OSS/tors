@@ -23,8 +23,9 @@
 //! These guard tors against its own regressions; the cross-implementation
 //! claims are owned by the Python suite (tests/test_json_is_valid.py's
 //! differential battery) and the orjson-facing acceptance-set equality by
-//! the same file. Run locally with `cargo bench --no-default-features
-//! --bench json_valid`; CI only compiles it (`cargo bench --no-run`).
+//! the same file. Run locally with
+//! `cargo bench --no-default-features --features full --bench json_valid`; CI
+//! only compiles it (`cargo bench --no-run`, equally with both flags).
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;

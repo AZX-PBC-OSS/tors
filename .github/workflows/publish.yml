@@ -429,9 +429,15 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish
-        # --no-default-features: `extension-module` (the crate's default) doesn't link
-        # libpython, which breaks a plain `cargo publish` verification build the same way
-        # it breaks `cargo test`/`cargo build`; see Cargo.toml's own feature comment.
+        # `--no-default-features --features full`: the default set adds
+        # `extension-module`, which doesn't link libpython and breaks a plain
+        # `cargo publish` verification build the same way it breaks
+        # `cargo test`/`cargo build` (see Cargo.toml's own feature comment).
+        # `full` is what makes the verification build mean something: every
+        # module is feature-gated, so `--no-default-features` alone would
+        # compile an empty library and prove nothing about the crate the
+        # registry is about to receive. `documents` stays off, so the engines
+        # are not built here.
         #
         # Idempotent re-run gate (the 2026-09-26 double-dispatch's red X):
         # crates.io rejects an already-published version ("crate tors-core@X
@@ -466,4 +472,4 @@ jobs:
               ;;
           esac
           git diff --exit-code -- . ':!Cargo.lock'
-          cargo publish -p tors-core --no-default-features --allow-dirty
+          cargo publish -p tors-core --no-default-features --features full --allow-dirty
