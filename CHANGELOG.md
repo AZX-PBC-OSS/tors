@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.19.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.18.1...v0.19.0) (2026-12-02)
+
+
+### Features
+
+* **documents:** add HTML exclude_tags, html5ever html_title, and single-pass html_extract ([#253](https://github.com/AZX-PBC-OSS/tors/issues/253)) ([f12dc2e](https://github.com/AZX-PBC-OSS/tors/commit/f12dc2ef3d5b90c0199e3fe6db7954bafa7b49af))
+* **redaction:** add WASM-ready feature graph, vendor/protocol/PII redaction, folding, and CompiledRedactor ([#254](https://github.com/AZX-PBC-OSS/tors/issues/254)) ([a2198e3](https://github.com/AZX-PBC-OSS/tors/commit/a2198e3f82fdc5cb1a88c4becbf40eee2a44621a))
+
+
+### Miscellaneous Chores
+
+* **build:** harden Rust DX, release profile, supply-chain, and lint gates ([#252](https://github.com/AZX-PBC-OSS/tors/issues/252)) ([64b10f9](https://github.com/AZX-PBC-OSS/tors/commit/64b10f947c7fc72526ba864326db84e1ef933bcd))
+* **deps-rust:** bump jsonschema ([#238](https://github.com/AZX-PBC-OSS/tors/issues/238)) ([e8eb2cf](https://github.com/AZX-PBC-OSS/tors/commit/e8eb2cfaaa843bed45dbe8d7576112f2ec133963))
+* **deps:** refresh Rust and Python lockfiles and resync UCD 17 word-demote table ([#249](https://github.com/AZX-PBC-OSS/tors/issues/249)) ([1f294d0](https://github.com/AZX-PBC-OSS/tors/commit/1f294d08591b08935cf313505b1d65e22e259c0d))
+
 ## [0.18.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.18.0...v0.18.1) (2026-10-30)
 
 
