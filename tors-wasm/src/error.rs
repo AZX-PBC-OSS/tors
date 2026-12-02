@@ -16,17 +16,18 @@ use serde::Serialize;
 
 /// The closed set of failure codes.
 ///
-/// [`ErrorCode::InvalidSpec`] and [`ErrorCode::SpanLimitExceeded`] have no
-/// producer in the built-in scrub/fold surface: they are the shared vocabulary
-/// the compiled `Redactor` and `KeyMatcher` handles report through the same
-/// boundary, so a caller can depend on the whole set from one place.
+/// [`ErrorCode::InvalidSpec`] and [`ErrorCode::SpanLimitExceeded`] are the
+/// vocabulary the compiled `Redactor`/`KeyMatcher` handles add to the built-in
+/// scrub/fold surface. [`ErrorCode::InvalidRule`] is shared: both surfaces
+/// report unknown rule names, and the compiled schema also uses it for unknown
+/// named terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
     /// An argument is not the JSON document the function reads.
     InvalidJson,
     /// A rule-spec document is not a valid spec.
     InvalidSpec,
-    /// A rule name the function does not know.
+    /// A rule or other closed-vocabulary name the function does not know.
     InvalidRule,
     /// A strip/fold mode name the function does not know.
     InvalidMode,
@@ -78,6 +79,10 @@ impl CoreError {
         Self::new(ErrorCode::InvalidJson, message)
     }
 
+    pub fn invalid_spec(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidSpec, message)
+    }
+
     pub fn invalid_rule(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidRule, message)
     }
@@ -88,6 +93,10 @@ impl CoreError {
 
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidArgument, message)
+    }
+
+    pub fn span_limit_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::SpanLimitExceeded, message)
     }
 
     pub fn char_limit_exceeded(message: impl Into<String>) -> Self {

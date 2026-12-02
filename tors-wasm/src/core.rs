@@ -41,7 +41,7 @@ use crate::offsets;
 
 /// The names a closed-set argument message lists, the `boundary=` convention
 /// the pyo3 layer already uses: `('renderless', 'minimal')`.
-fn accepted(names: &[&str]) -> String {
+pub(crate) fn accepted(names: &[&str]) -> String {
     names
         .iter()
         .map(|name| format!("'{name}'"))
@@ -51,7 +51,10 @@ fn accepted(names: &[&str]) -> String {
 
 /// Parse a JSON argument, naming it in the failure so a caller knows which one
 /// to fix.
-fn parse_json<T: serde::de::DeserializeOwned>(argument: &str, json: &str) -> Result<T, CoreError> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
+    argument: &str,
+    json: &str,
+) -> Result<T, CoreError> {
     serde_json::from_str(json).map_err(|err| CoreError::invalid_json(format!("{argument}: {err}")))
 }
 
@@ -211,7 +214,7 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
 /// The closed set of fold modes this build accepts (the table-only set: the
 /// `nfkc_invisible` mode belongs to the `fold` feature and its UCD tables,
 /// which the lean WASM graph does not ship).
-fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
+pub(crate) fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
     let name = mode.unwrap_or("ascii_printable");
     Mode::from_name(name).ok_or_else(|| {
         CoreError::invalid_mode(format!(
@@ -681,7 +684,7 @@ fn spans_to_utf16_from_bytes(text: &str, spans: &mut [SpanWire]) {
 }
 
 /// Serialize an answer document.
-fn json_of<T: Serialize>(value: &T) -> Result<String, CoreError> {
+pub(crate) fn json_of<T: Serialize>(value: &T) -> Result<String, CoreError> {
     serde_json::to_string(value)
         .map_err(|err| CoreError::internal(format!("serializing the result failed: {err}")))
 }

@@ -124,26 +124,71 @@ pub const MAX_ALLOWLIST: usize = 128;
 /// The most items one `Repeat` segment may ask for.
 pub const MAX_REPEAT: usize = 16;
 
+/// Why a [`RedactorError`] was refused. The message alone does not say
+/// which kind it is, and a binding that string-matched its message would
+/// change behaviour silently the first time the wording changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactorErrorKind {
+    /// A spec, an argument, or a fold mode was refused.
+    Refused,
+    /// A scan produced more redactions than the compiled `max_spans` budget.
+    SpanLimitExceeded,
+    /// A valid `max_chars` was exceeded while folding.
+    CharLimitExceeded,
+}
+
 /// A spec or runtime refusal. Both land as `ValueError` on the Python
 /// boundary; the message names the offending rule/field so a caller can
 /// find the config line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedactorError(String);
+pub struct RedactorError {
+    kind: RedactorErrorKind,
+    message: String,
+}
 
 impl RedactorError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            kind: RedactorErrorKind::Refused,
+            message: message.into(),
+        }
+    }
+
+    fn span_limit_exceeded(max: usize) -> Self {
+        Self {
+            kind: RedactorErrorKind::SpanLimitExceeded,
+            message: format!("max_spans exceeded: more than {max} redactions"),
+        }
+    }
+
+    /// A folding refusal, classified so a binding can tell a caller's
+    /// exceeded `max_chars` cap from any other argument problem.
+    fn from_fold(error: fold_impl::FoldError) -> Self {
+        let kind = match error {
+            fold_impl::FoldError::MaxCharsExceeded { .. } => RedactorErrorKind::CharLimitExceeded,
+            fold_impl::FoldError::FullstopRequiresNfkc => RedactorErrorKind::Refused,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
     }
 
     /// The message the Python boundary raises.
     pub fn message(&self) -> &str {
-        &self.0
+        &self.message
+    }
+
+    /// Why the engine refused: the classification a binding turns into its
+    /// closed error code.
+    pub fn kind(&self) -> RedactorErrorKind {
+        self.kind
     }
 }
 
 impl fmt::Display for RedactorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -2013,7 +2058,7 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
     ) -> Result<Cow<'a, str>> {
         let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
-            .map_err(|err| RedactorError::new(err.to_string()))?;
+            .map_err(RedactorError::from_fold)?;
         if folded.text.as_ref() == text {
             return self.scrub(text);
         }
@@ -2029,7 +2074,7 @@ impl CompiledRedactor {
                     max_chars,
                     true,
                 )
-                .map_err(|err| RedactorError::new(err.to_string()))?;
+                .map_err(RedactorError::from_fold)?;
                 self.folded_stage(current.as_ref(), stage, folded, &mut fired)?
             };
             if let Some(next) = next {
@@ -2154,9 +2199,7 @@ impl CompiledRedactor {
 
     fn check_spans(&self, count: usize) -> Result<()> {
         match self.max_spans {
-            Some(max) if count > max => Err(RedactorError::new(format!(
-                "max_spans exceeded: more than {max} redactions"
-            ))),
+            Some(max) if count > max => Err(RedactorError::span_limit_exceeded(max)),
             _ => Ok(()),
         }
     }
