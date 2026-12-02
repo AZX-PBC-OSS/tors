@@ -32,6 +32,7 @@ import subprocess
 import sys
 from fractions import Fraction
 
+import peak_rss
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -445,7 +446,12 @@ class TestMemoryGuard:
             timeout=300,
         )
         assert child.returncode == 0, child.stderr
-        peak_kib = int(child.stdout.strip())
+        # The child prints PEAK|<kib>|<source>: the bound is judgeable only
+        # where the source is the child's own procfs VmHWM (tests/peak_rss.py);
+        # the behavioural asserts inside the child have already run.
+        kib, source = child.stdout.strip().split("|")[1:]
+        peak_rss.skip_unmeasurable_peak(source)
+        peak_kib = int(kib)
         # The input is ~10k x 128 Python ints plus lists (~60-80 MiB live
         # in the child). The peak must be a small multiple of that;
         # an n²-sized pair structure over 10k signatures (~20M pairs)
@@ -456,13 +462,7 @@ class TestMemoryGuard:
 _CHILD = """\\
 import sys
 
-def vmhwm_kib():
-    with open("/proc/self/status") as fh:
-        for line in fh:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1])
-    raise AssertionError("VmHWM not found")
-
+""" + peak_rss.CHILD_PEAK_KIB + """
 import random
 
 import tors
@@ -472,7 +472,8 @@ rng = random.Random(20260924)
 sigs = [[rng.getrandbits(64) for _ in range(128)] for _ in range(n)]
 out = tors.lsh_candidates(sigs, bands=32, rows=4)
 assert out == tors.lsh_candidates(sigs, bands=32, rows=4)
-print(vmhwm_kib())
+_kib, _src = _peak_kib()
+print(f"PEAK|{_kib}|{_src}")
 """
 
 

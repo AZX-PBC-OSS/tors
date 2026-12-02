@@ -769,7 +769,7 @@ conversion pair alone never surfaces.
   (a positive `int`, validated before anything is read).
 - `html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
   max_title_chars=None)` is the fused ingestion entry: the title and the
-  boilerplate-stripped GFM markdown from ONE read, returned as the immutable,
+  boilerplate-stripped GFM markdown from ONE read, returned as the frozen,
   structurally-equal `HtmlExtractResult` (`.title`, `.markdown`; a bounded
   `repr`). Its markdown is the conversion pair's forced-HTML output with
   the same `exclude_tags=` and its title is `html_title`'s (the

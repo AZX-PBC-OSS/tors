@@ -29,6 +29,7 @@ from itertools import product
 from math import nextafter
 from time import monotonic
 
+import peak_rss
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -541,7 +542,12 @@ class TestMemoryGuard:
             timeout=120,
         )
         assert child.returncode == 0, child.stderr
-        peak_kib = int(child.stdout.strip())
+        # The child prints PEAK|<kib>|<source>: the bound is judgeable only
+        # where the source is the child's own procfs VmHWM (tests/peak_rss.py);
+        # the behavioural asserts inside the child have already run.
+        kib, source = child.stdout.strip().split("|")[1:]
+        peak_rss.skip_unmeasurable_peak(source)
+        peak_kib = int(kib)
         # The corpus is ~0.7 MiB of text. The peak must be a small
         # multiple of the input (interpreter baseline + corpus + one
         # fingerprint per text), nowhere near the ~800 MB an n²-sized
@@ -552,13 +558,7 @@ class TestMemoryGuard:
 _CHILD = """\\
 import sys
 
-def vmhwm_kib():
-    with open("/proc/self/status") as fh:
-        for line in fh:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1])
-    raise AssertionError("VmHWM not found")
-
+""" + peak_rss.CHILD_PEAK_KIB + """
 import tors
 
 n = int(sys.argv[1])
@@ -569,7 +569,8 @@ corpus = [
 for method in ("simhash", "shingle", "minhash"):
     out = tors.dedup_near_dup(corpus, threshold=0.9, method=method)
     assert len(out["kept"]) + len(out["dropped"]) == n, method
-print(vmhwm_kib())
+_kib, _src = _peak_kib()
+print(f"PEAK|{_kib}|{_src}")
 """
 
 
@@ -1754,18 +1755,15 @@ class TestMemoryAndScale:
                 "-c",
                 (
                     "import sys\n"
-                    "def vmhwm():\n"
-                    "    for line in open('/proc/self/status'):\n"
-                    "        if line.startswith('VmHWM:'):\n"
-                    "            return int(line.split()[1])\n"
-                    "    raise SystemExit('no VmHWM')\n"
-                    "import tors\n"
+                    + peak_rss.CHILD_PEAK_KIB
+                    + "import tors\n"
                     "n = int(sys.argv[1])\n"
                     "corpus = [' '.join(f'tok{i}_{j}' for j in range(40)) for i in range(n)]\n"
                     "for method in ('simhash', 'shingle', 'minhash'):\n"
                     "    out = tors.dedup_near_dup(corpus, threshold=0.9, method=method)\n"
                     "    assert len(out['kept']) + len(out['dropped']) == n\n"
-                    "print(vmhwm())\n"
+                    "_kib, _src = _peak_kib()\n"
+                    "print(f'PEAK|{_kib}|{_src}')\n"
                 ),
                 "10000",
             ],
@@ -1777,7 +1775,9 @@ class TestMemoryAndScale:
         # ~0.7 MiB of corpus text: the peak must be interpreter baseline
         # plus O(input), nowhere near an n²-sized allocation (~1.5 GiB of
         # pair state at 10k would blow this by 10x).
-        assert int(child.stdout.strip()) < 200 * 1024, child.stdout
+        kib, source = child.stdout.strip().split("|")[1:]
+        peak_rss.skip_unmeasurable_peak(source)
+        assert int(kib) < 200 * 1024, child.stdout
 
     def test_ten_k_all_identical_one_exploding_group_oom_shape(self) -> None:
         # The other n=10k extreme (the all-distinct corpus is pinned
@@ -1791,18 +1791,15 @@ class TestMemoryAndScale:
                 "-c",
                 (
                     "import sys\n"
-                    "def vmhwm():\n"
-                    "    for line in open('/proc/self/status'):\n"
-                    "        if line.startswith('VmHWM:'):\n"
-                    "            return int(line.split()[1])\n"
-                    "    raise SystemExit('no VmHWM')\n"
-                    "import tors\n"
+                    + peak_rss.CHILD_PEAK_KIB
+                    + "import tors\n"
                     "n = int(sys.argv[1])\n"
                     "corpus = ['alpha beta gamma delta epsilon'] * n\n"
                     "for method in ('simhash', 'shingle', 'minhash'):\n"
                     "    out = tors.dedup_near_dup(corpus, threshold=0.9, method=method)\n"
                     "    assert out['groups'] == [list(range(n))], method\n"
-                    "print(vmhwm())\n"
+                    "_kib, _src = _peak_kib()\n"
+                    "print(f'PEAK|{_kib}|{_src}')\n"
                 ),
                 "10000",
             ],
@@ -1811,7 +1808,9 @@ class TestMemoryAndScale:
             timeout=300,
         )
         assert child.returncode == 0, child.stderr
-        assert int(child.stdout.strip()) < 200 * 1024, child.stdout
+        kib, source = child.stdout.strip().split("|")[1:]
+        peak_rss.skip_unmeasurable_peak(source)
+        assert int(kib) < 200 * 1024, child.stdout
 
     def test_documented_candidate_set_completes_well_under_the_budget(self) -> None:
         corpus = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(1_000)]

@@ -8361,8 +8361,9 @@ result.markdown
 
 The `html_extract` answer, the native pyclass exposed directly (no re-typing
 wrapper: both fields are already the surface's types); `==` is structural
-(the two fields), the object is immutable, and `repr` is bounded (a
-document-sized field is previewed, never serialized).
+(the two fields), the object is frozen (no interior mutability, no
+`#[setter]` can be added later without a contract change), and `repr` is
+bounded (a document-sized field is previewed, never serialized).
 
 - `title: str | None` — the title, normalized exactly as
   [`html_title`](#torsdocumentshtml_title) normalizes it (nested markup

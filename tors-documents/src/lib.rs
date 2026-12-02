@@ -5636,7 +5636,7 @@ pub fn html_title(
 /// already the surface's types); the getters are read-only, `==` is
 /// structural over the two fields, and `__repr__` previews the markdown
 /// rather than serializing a document-sized string.
-#[pyclass(module = "_tors_documents")]
+#[pyclass(frozen, module = "_tors_documents")]
 pub struct HtmlExtractResult {
     title: Option<String>,
     markdown: String,
