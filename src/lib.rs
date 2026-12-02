@@ -485,7 +485,8 @@ pub mod normalize_impl;
 pub mod phonetic_impl;
 pub mod pii_impl;
 // The documents surface is feature-gated (`documents`): its engines
-// (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs) are optional deps
+// (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs, html5ever) are
+// optional deps
 // so the base build and the base PyPI wheel stay lean, and its pyo3
 // wrappers live in the separate `tors-documents` crate (the
 // `tors[documents]` payload wheel): the extraction cores stay here,

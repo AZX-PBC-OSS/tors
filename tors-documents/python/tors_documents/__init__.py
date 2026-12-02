@@ -381,23 +381,22 @@ def html_title(
     max_bytes: int | None = None,
     max_chars: int | None = None,
 ) -> str | None:
-    """The document's own ``<title>`` text from a file or from bytes, by a
-    linear, zero-DOM scan (the full contract is the native function's
-    docstring). Exactly one of ``path`` (a regular file: FIFOs, devices,
+    """The document's own ``<title>`` text from a file or from bytes,
+    parsed by ``html5ever`` as a zero-DOM sink (the full contract is the
+    native function's docstring). Exactly one of ``path`` (a regular file: FIFOs, devices,
     and sockets are refused before the read) or ``data`` (the page's
     bytes). ``None`` is the ordinary answer for a document with no title,
     an empty one, or one holding only whitespace/controls.
 
-    Fake titles never win: comments, ``<!DOCTYPE …>``/``<?…?>`` bogus
-    comments, the raw-text elements (``<script>``/``<style>``/
-    ``<noscript>``/``<textarea>``/``<xmp>``/…), and the inert/foreign
-    subtrees (``<template>``/``<svg>``/``<math>``) are skipped whole, so the
-    first real ``<title>`` element supplies the text. Foreign content is
-    read as a parser reads it (a ``</template>`` inside it ends the
-    template, a breakout tag ends the foreign content), and a ``<title>``
-    token the tree builder drops (a ``select``'s insertion mode, or a
-    frameset document, which holds no title at all) is no title either.
-    Nested markup is
+    Fake titles never win in comments, bogus comments, raw-text elements,
+    or ``<template>`` fragments. An SVG/MathML-namespace ``<title>`` is
+    foreign, while a title under an HTML integration point is an HTML
+    element and can win. A frameset document holds no title. Two known
+    limitations: html5ever 0.40 implements no "in select" insertion mode,
+    so a ``<title>`` inside a ``<select>`` becomes the document's title
+    where a browser drops it; and tree construction is quadratic in nesting
+    depth (each start tag scans the open-element stack — the spec's own
+    shape, browsers included). Nested markup is
     stripped (``Q3 <b>Results</b>``
     reads as ``Q3 Results``), entities are decoded, C0 controls and DEL
     become spaces (a NUL can never reach PostgreSQL), whitespace collapses

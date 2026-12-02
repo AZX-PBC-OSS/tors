@@ -5572,29 +5572,41 @@ fn convert(
 /// document with no title, an empty one, or one holding only
 /// whitespace/controls: not an error.
 ///
-/// The scan is a linear, zero-DOM pass ([`documents_impl::html_title`]):
-/// comments, bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text
+/// The parse is a zero-DOM `html5ever` pass ([`documents_impl::html_title`]):
+/// the WHATWG HTML5 tree-construction algorithm, driven by a sink that
+/// captures the first HTML `<title>` element's text and nothing else.
+/// Comments, bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text
 /// elements (`<script>`, `<style>`, `<noscript>`, `<textarea>`,
-/// `<xmp>`/`<iframe>`/`<noembed>`/`<noframes>`/`<plaintext>`), and the
-/// inert/foreign subtrees (`<template>`, `<svg>`, `<math>`) are skipped
-/// whole, so a `<title>` spelling embedded in any of them never wins, and
-/// the first real `<title>` element does. Foreign content is tracked the
-/// way a parser reads it, so a template's end tag inside foreign content
-/// ends that template and a breakout tag ends the foreign content; nor
-/// does a `<title>` token win where tree construction drops it (a
-/// `select`'s insertion mode, or a frameset document, which can hold no
-/// title element at all). The
+/// `<xmp>`/`<iframe>`/`<noembed>`/`<noframes>`/`<plaintext>`), a `<template>`
+/// fragment, and an SVG/MathML-namespace `<title>` element never yield a
+/// document title, and the first real HTML-namespace `<title>` element in
+/// the document tree does. Foreign content is read the way a parser reads
+/// it, so a template's end tag inside foreign content ends that template
+/// and a breakout tag ends the foreign content; an HTML integration
+/// point's children are HTML again, so a `<title>` under `<foreignObject>`
+/// or `<mtext>` IS an HTML title; nor does a `<title>` token win where
+/// tree construction drops it (a frameset document can hold no title
+/// element at all). Two known limitations: html5ever 0.40 implements no "in
+/// select" insertion mode, so a `<title>` token inside a `<select>`
+/// becomes the document's title where a browser drops it; and tree
+/// construction is quadratic in nesting depth (each start tag scans the
+/// open-element stack — the spec's own shape, browsers included), measured
+/// at ~4× per doubling of depth past ~25k nested elements. The
 /// extracted text is markup-stripped
-/// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded, and sanitized
-/// for a database column: C0 controls and DEL become spaces (a NUL can
-/// never survive into PostgreSQL), Unicode whitespace collapses to single
+/// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded once, and sanitized
+/// for a database column: C0 controls and DEL become spaces (a NUL arrives
+/// as U+FFFD and is kept — no NUL
+/// ever survives into PostgreSQL), Unicode whitespace collapses to single
 /// spaces and trims, and `max_chars` truncates at that many codepoints
 /// (a positive int: `0` and negatives are refused, not silently empty).
 ///
 /// `max_bytes` is binding on every lane before a byte is read (path) or
 /// copied (data); with `None`, the `path=` read is bounded by the HTML
 /// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
-/// holds) is scanned as given. Apart from the input copy/decode, temporary
+/// holds) is scanned as given. Apart from the input copy/decode, the
+/// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
+/// for the decode policy above), and one small sink arena entry per node the
+/// parser creates before the early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///

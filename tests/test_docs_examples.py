@@ -15,6 +15,7 @@ commit.
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 import uuid as stdlib_uuid
@@ -1209,6 +1210,28 @@ class TestDocumentsHtmlExtractExamples:
         assert documents_count == api_count
         assert len(names) < len(self.NUMBER_WORDS), "extend NUMBER_WORDS for the new count"
         assert documents_count == self.NUMBER_WORDS[len(names)]
+
+    def test_public_title_docstring_records_the_parser_and_select_limitation(self) -> None:
+        import tors_documents
+
+        docstring = inspect.getdoc(tors_documents.html_title)
+        assert docstring is not None
+        assert "html5ever" in docstring
+        assert 'no "in select" insertion mode' in docstring
+
+    def test_readme_document_function_count_matches_the_live_surface(self) -> None:
+        import tors_documents
+
+        functions = [
+            name
+            for name in tors_documents.__all__
+            if inspect.isroutine(getattr(tors_documents, name))
+        ]
+        readme = Path("README.md").read_text(encoding="utf-8")
+        found = re.search(r"documents` extra adds (\w+) document-extraction", readme)
+        assert found is not None
+        assert len(functions) < len(self.NUMBER_WORDS)
+        assert found.group(1) == self.NUMBER_WORDS[len(functions)]
 
     def test_html_title_examples(self) -> None:
         import tors.documents

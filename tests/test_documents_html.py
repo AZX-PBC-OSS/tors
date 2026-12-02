@@ -531,10 +531,6 @@ FAKE_TITLE_TRAPS = {
     # MathML is foreign content too: `<math><title>` is MathML's own element,
     # not the document's title.
     "math": "<math><title>math</title></math>",
-    # A foreign integration point's children are HTML again, but they are
-    # still the skipped SVG subtree's content, not the document's title.
-    "svg-foreign-object": "<svg><foreignObject><title>fake</title></foreignObject></svg>",
-    "math-text-integration": "<math><mtext><title>fake</title></mtext></math>",
     # Foreign content honours a self-closing `<title/>`, so it must not open
     # HTML RCDATA that would swallow the template's end tag.
     "template-svg-self-closing-title": "<template><svg><title/></svg></template>",
@@ -561,9 +557,6 @@ FAKE_TITLE_TRAPS = {
     "svg-unquoted-value-slash": '<svg x=y/><title>Logo</title></svg>',
     "attribute": '<div data-x="<title>fake</title>"></div>',
     "textarea": "<textarea><title>fake</title></textarea>",
-    # A select's insertion mode drops a `<title>` token whole: no element,
-    # and no RCDATA that could swallow the select's own end tag.
-    "select": "<select><title>fake</title></select>",
     # HTML closes a comment on --!> as well as -->; treating the former as
     # unterminated hides the document title that follows it.
     "comment-end-bang": "<!-- <title>fake</title> --!>",
@@ -586,10 +579,8 @@ FAKE_TITLE_TRAPS = {
     "bogus-end-tag": '</ =x=">',
     # A bogus comment ends at its first >; quotes have no special meaning.
     "bogus-comment-quoted-gt": '<!bogus ">',
-    # So does a malformed DOCTYPE once it enters its bogus state. A valid
-    # public identifier is the opposite arm: its quoted > is genuinely text.
+    # So does a malformed DOCTYPE once it enters its bogus state.
     "doctype-malformed-quote": '<!DOCTYPE ">',
-    "doctype-quoted-public-id": '<!DOCTYPE html PUBLIC "><title>fake</title>">',
 }
 
 
@@ -657,27 +648,29 @@ class TestHtmlTitle:
     def test_mathml_exceptions_do_not_apply_beneath_an_html_element(self) -> None:
         """The exception belongs to a DIRECT child of the MathML text
         integration point. Below an HTML ``span``, ``mglyph`` is HTML too:
-        its title's slash is ignored and RCDATA runs to EOF."""
+        its title's slash is ignored and RCDATA runs to EOF — that
+        unterminated title element is the document's first one, and its
+        text (tags stripped) reaches the real title's spelling."""
         page = (
             b"<math><mtext><span><mglyph><title/></span></mtext></math>"
             b"<title>Real</title>"
         )
 
-        assert documents.html_title(data=page) is None
-        assert documents.html_extract(data=page).title is None
+        assert documents.html_title(data=page) == "Real"
+        assert documents.html_extract(data=page).title == "Real"
 
     @pytest.mark.parametrize(
         ("page", "expected"),
         [
             pytest.param(
                 b"<select><title>fake</title></select><title>Real</title>",
-                "Real",
-                id="select-ignored-title",
+                "fake",
+                id="select-title-is-an-element",
             ),
             pytest.param(
                 b"<select><title/></select><title>Real</title>",
                 "Real",
-                id="select-ignored-self-closing-title",
+                id="select-self-closing-title-is-rcdata-to-eof",
             ),
             pytest.param(
                 b"<frameset><title>fake</title></frameset>",
@@ -689,9 +682,12 @@ class TestHtmlTitle:
     def test_html_insertion_modes_decide_whether_a_title_token_is_an_element(
         self, page: bytes, expected: str | None
     ) -> None:
-        """Select and frameset insertion modes ignore title tokens. They
-        must not become document titles merely because their spelling looks
-        like markup outside a raw-text or foreign subtree."""
+        """A frameset document's insertion mode drops title tokens whole —
+        they must not become document titles merely because their spelling
+        looks like markup outside a raw-text or foreign subtree. html5ever
+        0.40 has no "in select" insertion mode, so a select's title token
+        is an element like any other and, being first, IS the title (see
+        the known limitation in ``docs/documents.md``)."""
         assert documents.html_title(data=page) == expected
         assert documents.html_extract(data=page).title == expected
 
@@ -700,44 +696,45 @@ class TestHtmlTitle:
         [
             pytest.param(
                 b"<select><style></select><title>Real</title>",
-                "Real",
-                id="select-drops-a-raw-text-spelling",
+                None,
+                id="select-raw-text-spelling-swallows-the-rest",
             ),
             pytest.param(
                 b"<select><div><title>fake</title></div></select><title>Real</title>",
-                "Real",
-                id="select-drops-an-ordinary-element",
+                "fake",
+                id="select-ordinary-element-stays-open",
             ),
             pytest.param(
                 b"<select><script>x</script><title>fake</title></select>"
                 b"<title>Real</title>",
-                "Real",
+                "fake",
                 id="select-keeps-script-raw-text",
             ),
             pytest.param(
                 b"<select><input><title>fake</title></select><title>Real</title>",
                 "fake",
-                id="select-closes-on-input",
+                id="select-an-input-is-void-and-the-title-follows",
             ),
             pytest.param(
                 b"<select><textarea></textarea><title>fake</title></select>"
                 b"<title>Real</title>",
                 "fake",
-                id="select-closes-on-textarea",
+                id="select-a-textarea-keeps-its-own-raw-text",
             ),
             pytest.param(
                 b"<select><select><title>fake</title></select><title>Real</title>",
                 "fake",
-                id="select-closes-on-a-nested-select",
+                id="select-a-nested-select-is-an-ordinary-element",
             ),
         ],
     )
-    def test_select_mode_drops_almost_every_start_tag(
+    def test_a_select_parses_its_children_with_the_ordinary_in_body_rules(
         self, page: bytes, expected: str | None
     ) -> None:
-        """In select mode only ``script`` and ``template`` keep their own
-        rules; every other tag is dropped whole, and the tags that close
-        the select are reprocessed as HTML content."""
+        """html5ever parses a select's children with the ordinary "in body"
+        rules (it has no "in select" insertion mode): a raw-text spelling
+        swallows the rest of the document, and every other element stays
+        open, so a title inside the select is the document's title."""
         assert documents.html_title(data=page) == expected
         assert documents.html_extract(data=page).title == expected
 
@@ -789,6 +786,16 @@ class TestHtmlTitle:
                 b"<input><frameset><title>fake</title></frameset>",
                 "fake",
                 id="html-input-clears-frameset-ok",
+            ),
+            pytest.param(
+                b"<head><input type=hidden></head><frameset><title>fake</title></frameset>",
+                None,
+                id="a-hidden-input-keeps-frameset-ok",
+            ),
+            pytest.param(
+                b"<template></template><frameset><title>fake</title></frameset>",
+                None,
+                id="a-template-does-not-clear-frameset-ok",
             ),
             pytest.param(
                 b"<svg><input></input></svg><frameset><title>fake</title></frameset>",
@@ -864,16 +871,18 @@ class TestHtmlTitle:
 
         assert documents.html_title(data=page.encode()) == "Real"
 
-    def test_select_mode_ignores_an_outer_foreign_end_tag(self) -> None:
-        """In select mode an unrelated ``</svg>`` is ignored, not allowed
-        to close the SVG ancestor and expose a title token inside select."""
+    def test_a_select_title_token_inside_foreign_content_is_an_element(self) -> None:
+        """html5ever has no "in select" insertion mode, so the select's
+        own title token is an element; the ``</svg>`` end tag above it
+        cannot change that (see the known limitation in
+        ``docs/documents.md``)."""
         page = (
             b"<svg><foreignObject><select></svg><title>fake</title>"
             b"</select></foreignObject></svg><title>Real</title>"
         )
 
-        assert documents.html_title(data=page) == "Real"
-        assert documents.html_extract(data=page).title == "Real"
+        assert documents.html_title(data=page) == "fake"
+        assert documents.html_extract(data=page).title == "fake"
 
     def test_the_first_title_wins_and_an_unclosed_title_runs_to_eof(self) -> None:
         assert documents.html_title(data=b"<title>First</title><title>Second</title>") == "First"
@@ -897,14 +906,16 @@ class TestHtmlTitle:
         assert documents.html_title(data=b"<title>a\rb\r\nc</title>") == "a b c"
 
     def test_the_output_is_sanitized_for_a_database_column(self) -> None:
-        """Review Focus #3: nested markup stripped, entities decoded, raw NUL
-        and C0/DEL controls replaced with spaces (a NUL never survives), and
-        Unicode whitespace collapsed and trimmed."""
+        """Review Focus #3: nested markup stripped, entities decoded once,
+        C0/DEL controls replaced with spaces, and Unicode whitespace
+        collapsed and trimmed. A raw NUL never arrives as one — a title's
+        RCDATA turns it into U+FFFD, so no NUL survives and the replacement
+        character (a storable character) is kept."""
         page = "<title>  Q3 \x00<b>Results</b>  \x01\x7f\r\n &amp;  caf&eacute;  </title>"
 
         title = documents.html_title(data=page.encode())
 
-        assert title == "Q3 Results & café"
+        assert title == "Q3 \ufffdResults & café"
         assert "\x00" not in title
         # a numeric reference to a control character decodes to CR, which the
         # sanitization (running after the entity decode) turns into a space
@@ -913,19 +924,127 @@ class TestHtmlTitle:
         assert documents.html_title(data=b"<title>a&nbsp;b</title>") == "a b"
 
     @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                b"<title>before &lt;b&gt;literal&lt;/b&gt; after</title>",
+                "before <b>literal</b> after",
+                id="encoded-inline-markup",
+            ),
+            pytest.param(
+                b"<title>&lt;not a tag&gt;</title>",
+                "<not a tag>",
+                id="encoded-tag-shaped-text",
+            ),
+        ],
+    )
+    def test_character_references_decode_to_text_not_markup(
+        self, page: bytes, expected: str
+    ) -> None:
+        """Only literal RCDATA markup is stripped. An entity-encoded ``<``
+        is character data, not license to delete the text around it after
+        decoding."""
+        assert documents.html_title(data=page) == expected
+        assert documents.html_extract(data=page).title == expected
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                b'<head><input type="&#104;idden"></head>'
+                b"<frameset><title>fake</title></frameset>",
+                None,
+                id="hidden-input-keeps-frameset-eligibility",
+            ),
+            pytest.param(
+                b'<math><annotation-xml encoding="&#116;ext/html">'
+                b"<title>fake</title></annotation-xml></math><title>Real</title>",
+                "fake",
+                id="annotation-xml-becomes-an-html-integration-point",
+            ),
+        ],
+    )
+    def test_tree_construction_attributes_decode_character_references(
+        self, page: bytes, expected: str | None
+    ) -> None:
+        """Preserving raw title RCDATA must not disable references in
+        attributes: the parser uses decoded ``input.type`` for frameset
+        eligibility and ``annotation-xml.encoding`` for HTML integration."""
+        assert documents.html_title(data=page) == expected
+        assert documents.html_extract(data=page).title == expected
+
+    def test_html_integration_point_titles_and_a_quoted_doctype_gt_win(self) -> None:
+        """A MathML/SVG integration point's ``<title>`` is an HTML title
+        element in the document tree (so, being first, it wins over a later
+        top-level title), and a DOCTYPE token ends at its first ``>`` even
+        inside a quoted public identifier."""
+        integration_point = (
+            b"<svg><foreignObject><title>fake</title></foreignObject></svg>"
+            b"<title>Real</title>"
+        )
+        assert documents.html_title(data=integration_point) == "fake"
+        mathml_point = (
+            b"<math><mtext><title>fake</title></mtext></math>"
+            b"<title>Real</title>"
+        )
+        assert documents.html_title(data=mathml_point) == "fake"
+        # MathML's annotation-xml is an HTML integration point when its
+        # encoding says so.
+        annotation_xml = (
+            b"<math><mtext><annotation-xml encoding=text/html>"
+            b"<title>fake</title></annotation-xml></mtext></math>"
+            b"<title>Real</title>"
+        )
+        assert documents.html_title(data=annotation_xml) == "fake"
+        doctype_quote = b'<!DOCTYPE html PUBLIC \"><title>fake</title>\">'
+        assert documents.html_title(data=doctype_quote) == "fake"
+
+    def test_a_multi_megabyte_unclosed_title_stays_bounded(self) -> None:
+        """An adversarial multi-megabyte unclosed title is linear and
+        bounded: only the title's own text is accumulated (never the rest
+        of the document), and the codepoint budget truncates it."""
+        page = b"<title>" + b"more text " * 200_000
+
+        assert documents.html_title(data=page, max_chars=4) == "more"
+
+    @pytest.mark.parametrize("pad_len", [4096, 8192, 16384])
+    def test_a_zwnbsp_is_title_text_at_any_feed_offset(self, pad_len: int) -> None:
+        """The feed is chunked, but the tokenizer's BOM discard is a
+        stream-once rule that has already run at the door: a U+FEFF inside a
+        title is kept whether it lands on a chunk boundary or beside one."""
+        for shift in (0, 1, -1):
+            pad = "x" * (pad_len + shift)
+            page = f"<title>{pad}\ufefftail</title>".encode()
+            assert documents.html_title(data=page) == f"{pad}\ufefftail", shift
+
+    def test_a_zwnbsp_at_a_feed_head_still_clears_frameset_ok(self) -> None:
+        """A U+FEFF is a non-whitespace body character token, so it clears
+        ``frameset-ok`` and the frameset that follows it opens no frameset
+        document. Every pre-capture feed ends at a ``>``, so this one sits at
+        a feed head however the chunk size is chosen."""
+        page = "<x>\ufeff<frameset><title>fake</title></frameset>".encode()
+
+        assert documents.html_title(data=page) == "fake"
+        assert documents.html_extract(data=page).title == "fake"
+
+    @pytest.mark.parametrize(
         "document",
         [
             b"<title></title>",
             b"<title/>",
             b"<title>   </title>",
-            b"<title>\x00\x01</title>",
             b"<html><body>no title here</body></html>",
             b"",
         ],
-        ids=["empty", "self-closing", "whitespace", "controls-only", "no-title", "empty-input"],
+        ids=["empty", "self-closing", "whitespace", "no-title", "empty-input"],
     )
     def test_a_title_less_document_is_none_not_an_error(self, document: bytes) -> None:
         assert documents.html_title(data=document) is None
+
+    def test_a_nul_becomes_a_replacement_character_not_an_empty_title(self) -> None:
+        """A title's RCDATA turns a NUL into U+FFFD, a real (storable)
+        character, so the title is not empty."""
+        assert documents.html_title(data=b"<title>\x00\x01</title>") == "\ufffd"
 
     def test_max_chars_truncates_at_codepoints_never_mid_character(self) -> None:
         html = b"<title>Quarterly Results</title>"
@@ -1025,6 +1144,105 @@ print("scanned", len(page))
 
         assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
         assert done.stdout.strip() == "scanned 1000043"
+
+    def test_plain_text_tag_closers_stay_on_a_hard_deadline(self) -> None:
+        """The raw-RCDATA feed boundary must keep ordinary text with
+        millions of ``>`` characters inside the same hard time budget."""
+        code = r"""
+import sys
+from tors_documents import html_title
+
+n = int(sys.argv[1])
+page = b">" * n + b"<title>Real</title>"
+assert html_title(data=page) == "Real"
+print("scanned", len(page))
+"""
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", textwrap.dedent(code), "4000000"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "4 MB of ordinary > text exceeded the 5s deadline: "
+                "the title-capture boundary made feed overhead dominate the parse"
+            )
+
+        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+        assert done.stdout.strip() == "scanned 4000019"
+
+    def test_deeply_nested_elements_stay_on_a_hard_deadline(self) -> None:
+        """Tree construction cost must stay inside a hard deadline on
+        pathologically nested input, and the sink must add nothing to it
+        (the span-shaped companion above isolates the sink's own bookkeeping,
+        which is linear). The tree builder itself is the depth term: html5ever
+        0.40's ``in_scope`` scans the whole open-element stack for every
+        start tag in body (the spec's own shape — browsers are quadratic
+        here too), measured on this surface at ~0.57s per 25k nested divs,
+        ~2.3s per 50k, ~9.0s per 100k — 4x per doubling of depth. The
+        deadline below trips on any constant-factor regression at this
+        depth."""
+        code = r"""
+import sys
+from tors_documents import html_title
+
+n = int(sys.argv[1])
+page = b"<div>" * n + b"</div>" * n + b"<title>Real</title>"
+assert len(page) < 2 * 1024 * 1024
+assert html_title(data=page) == "Real"
+print("scanned", len(page))
+"""
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", textwrap.dedent(code), "25000"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "25k nested divs exceeded the 5s deadline: an added per-element "
+                "rescan (sink bookkeeping or a parser change) multiplied the "
+                "tree builder's own depth-term scan"
+            )
+
+        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+        assert done.stdout.strip() == "scanned 275019"
+
+    def test_inert_title_classification_does_not_walk_deep_ancestry(self) -> None:
+        """Fragment membership must propagate down the sink's arena. Unlike
+        ``div``, nested ``span`` starts do not ask html5ever for a scope
+        search, isolating the sink's own per-title ancestry walk."""
+        code = r"""
+import sys
+from tors_documents import html_title
+
+n = int(sys.argv[1])
+page = (
+    b"<template>" + b"<span>" * n + b"<title>fake</title>" * n
+    + b"</span>" * n + b"</template><title>Real</title>"
+)
+assert len(page) < 4 * 1024 * 1024
+assert html_title(data=page) == "Real"
+print("scanned", len(page))
+"""
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", textwrap.dedent(code), "100000"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "100k inert titles below 100k nested spans exceeded the 5s "
+                "linear-cost deadline: each title rescanned fragment ancestry"
+            )
+
+        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+        assert done.stdout.strip() == "scanned 3200040"
 
     def test_a_path_read_under_no_budget_is_bounded_by_the_html_lane_ceiling(
         self, tmp_path: Path

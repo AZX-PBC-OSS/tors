@@ -8265,8 +8265,14 @@ def html_title(
 ) -> str | None: ...
 ```
 
-The document's own `<title>` text from a file or from bytes, by a linear,
-zero-DOM scan — no tree is built; apart from the input copy/decode,
+The document's own `<title>` text from a file or from bytes, parsed by
+`html5ever` (the WHATWG HTML5 tree-construction algorithm) as a zero-DOM
+sink — no tree survives the call, and the parser stops feeding at the
+chunk boundary after the title closes. Apart from the input copy/decode,
+the bounded feed chunk (an 8 KiB slice, at most 5× grown by the
+`&`-escape that holds the title's character references for the one decode
+below), and one small sink arena entry per node the parser creates before that
+early exit — for a document with no title, the whole document —
 temporary buffers are raw-title-sized, and `max_chars` bounds the returned
 string rather than those pre-truncation buffers. Exactly one of `path` (a
 regular file: FIFOs/devices/sockets are refused before the read) or `data=`.
@@ -8275,18 +8281,29 @@ regular file: FIFOs/devices/sockets are refused before the read) or `data=`.
 or one holding only whitespace/controls — never an error, never an empty
 string for a titleless document. A fake `<title>` never wins: titles inside
 comments, `<!DOCTYPE …>` bogus comments, `<script>`/`<style>`/`<noscript>`/
-`<textarea>`/`<xmp>` raw-text elements, and `<template>`/`<svg>`/`<math>`
-subtrees are skipped the way a browser's parser would read them (foreign
-content included: a `<title>` token a `select`/`frameset` insertion mode
-drops is no title either). What survives is normalized for a database
+`<textarea>`/`<xmp>` raw-text elements, and `<template>` subtrees are
+skipped the way a browser's parser would read them. Foreign content is read
+the same way: an SVG/MathML `<title>` is that element's own, never the
+document's — while a `<title>` inside an HTML integration point
+(`<foreignObject>`, `<mtext>`, a `text/html` `annotation-xml`) IS an HTML
+title in the document tree, and being first, it is the answer. A frameset
+document (a `frameset` start tag the parser accepts) holds no title at all.
+What survives is normalized for a database
 column: nested markup stripped, entities decoded, C0 controls and DEL
-become spaces (no NUL survives), whitespace collapsed; `max_chars=` then
+become spaces (no NUL survives — a NUL arrives as U+FFFD and is kept),
+whitespace collapsed; `max_chars=` then
 truncates at that many code points (a positive `int`, validated before
-anything is read).
+anything is read). Two known
+parser limitations: html5ever 0.40 implements no "in select" insertion
+mode, so a `<title>` token inside a `<select>` becomes the document's
+title where a browser drops it; and tree construction is quadratic in
+nesting depth (each start tag scans the open-element stack — the spec's
+own shape, browsers included), measured at ~4× per doubling of depth past
+~25k nested elements.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or
 copy (`data=`). Like every input budget on this surface it bounds the
-INPUT SIZE, not the engine's peak RSS: the scan itself is linear and
+INPUT SIZE, not the engine's peak RSS: the parse itself is early-exit and
 zero-DOM, but the ceiling is a byte cap on what is handed in, not on what
 an engine might inflate it to. Under `None`, a `path=` read is bounded by
 the HTML lane's 32 MiB default ceiling; `data=` scans the caller-held bytes

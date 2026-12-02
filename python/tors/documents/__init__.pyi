@@ -893,19 +893,22 @@ def html_title(
     max_bytes: int | None = None,
     max_chars: int | None = None,
 ) -> str | None:
-    """The document's own ``<title>`` text from a file or from bytes, by a
-    linear, zero-DOM scan. Exactly one of ``path=`` (a regular file) or
-    ``data=``; ``None`` = no title, an empty one, or one holding only
-    whitespace/controls. Fake titles in comments, ``<!DOCTYPE …>`` bogus
-    comments, ``<script>``/``<style>``/``<noscript>``/``<textarea>``/``<xmp>``/…, and
-    ``<template>``/``<svg>``/``<math>`` subtrees never win (foreign content
-    is read as a parser reads it, and a ``<title>`` token a ``select``/
-    ``frameset`` insertion mode drops is no title either); nested markup is stripped,
-    entities decoded, C0 controls and DEL become spaces (no NUL survives),
-    whitespace collapses, and ``max_chars`` truncates at that many
-    codepoints (positive). ``max_bytes`` binds before the read or copy; a
-    ``path=`` read under ``None`` is bounded by the HTML lane's 32 MiB
-    default ceiling. Runs GIL-free."""
+    """The document's own ``<title>`` text from a file or from bytes,
+    parsed by ``html5ever`` as a zero-DOM sink. Exactly one of ``path=``
+    (a regular file) or ``data=``; ``None`` = no title, an empty one, or
+    one holding only whitespace/controls. Fake titles in comments, bogus
+    comments, raw-text elements, and ``<template>`` fragments never win.
+    SVG/MathML-namespace titles are foreign; titles under HTML integration
+    points are HTML and can win. A frameset document holds no title. Two
+    known limitations: html5ever 0.40 implements no "in select" insertion
+    mode, so a title inside ``<select>`` becomes the document's title; and
+    tree construction is quadratic in nesting depth (each start tag scans
+    the open-element stack — the spec's own shape, browsers included).
+    Nested markup is stripped, entities decoded, C0 controls and DEL become
+    spaces (no NUL survives), whitespace collapses, and ``max_chars``
+    truncates at that many codepoints (positive). ``max_bytes`` binds before
+    the read or copy; a ``path=`` read under ``None`` is bounded by the HTML
+    lane's 32 MiB default ceiling. Runs GIL-free."""
 
 def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what
