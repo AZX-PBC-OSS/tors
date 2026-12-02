@@ -121,6 +121,22 @@ class PdfClassification:
         """Every page is image-only: nothing local can read this
         document; route it to an OCR stage."""
 
+class HtmlExtractResult:
+    """One ``html_extract`` answer: the document's own ``<title>`` text
+    (``None`` when it has none) and its boilerplate-stripped GFM markdown,
+    both from one read of one HTML document — the native pyclass exposed
+    directly (no re-typing wrapper: both fields are already the surface's
+    types); ``==`` is structural (the two fields)."""
+    @property
+    def title(self) -> str | None:
+        """The title, normalized as ``html_title`` normalizes it: nested
+        markup stripped, entities decoded, C0 controls and DEL as spaces,
+        whitespace collapsed."""
+    @property
+    def markdown(self) -> str:
+        """The GFM markdown with every ``exclude_tags=`` element (and its
+        nested descendants) dropped, and no YAML frontmatter."""
+
 class PageGeometry:
     """One ``page_geometry`` entry: a unit's declared render box, in
     points — the native pyclass exposed directly (no Python wrapper view:
@@ -822,8 +838,9 @@ def to_markdown(
     name a regular file (FIFOs/devices/sockets are refused before the
     read). ``password=`` unlocks an encrypted PDF (the PDF kinds only);
     an explicit ``max_bytes=`` is binding on every engine lane, checked
-    before a byte is read or copied, while ``None`` keeps the 32 MiB
-    default (enforced after the read, on the anydoc/oxide lanes only).
+    before a byte is read or copied, while ``None`` bounds the read in two
+    phases: the metered anydoc/oxide/HTML lanes refuse during the read at
+    the 32 MiB default, and the PDF lane reads under the 512 MiB backstop.
     ``exclude_tags=`` drops HTML elements and all of their descendants
     before anything renders (``HTML_BOILERPLATE_TAGS`` is the ready-made
     web-page set); a non-HTML format refuses a non-empty list.
@@ -850,6 +867,25 @@ def to_text(
     process (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
 
+def html_extract(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    exclude_tags: Sequence[str] | None = None,
+    max_bytes: int | None = None,
+    max_title_chars: int | None = None,
+) -> HtmlExtractResult:
+    """The document's own title and its boilerplate-stripped GFM markdown
+    from ONE read: ``.title`` is scanned from the raw HTML before
+    ``exclude_tags=`` applies (excluding ``head``/``title`` cannot erase
+    it), and ``.markdown`` carries no YAML frontmatter (a body that
+    legitimately opens with a ``---`` rule keeps it). ``exclude_tags=``
+    takes validated tag names; ``max_title_chars`` is a positive codepoint
+    budget for the title; ``max_bytes`` binds before the read or copy, and
+    under ``None`` the conversion lane's 32 MiB default ceiling applies on
+    both lanes (a ``path=`` read refuses pre-read; an over-ceiling ``data=``
+    call refuses before the scan, after its copy). Runs GIL-free."""
+
 def html_title(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -862,7 +898,9 @@ def html_title(
     ``data=``; ``None`` = no title, an empty one, or one holding only
     whitespace/controls. Fake titles in comments, ``<!DOCTYPE …>`` bogus
     comments, ``<script>``/``<style>``/``<noscript>``/``<textarea>``/``<xmp>``/…, and
-    ``<template>``/``<svg>`` subtrees never win; nested markup is stripped,
+    ``<template>``/``<svg>``/``<math>`` subtrees never win (foreign content
+    is read as a parser reads it, and a ``<title>`` token a ``select``/
+    ``frameset`` insertion mode drops is no title either); nested markup is stripped,
     entities decoded, C0 controls and DEL become spaces (no NUL survives),
     whitespace collapses, and ``max_chars`` truncates at that many
     codepoints (positive). ``max_bytes`` binds before the read or copy; a

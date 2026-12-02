@@ -17,7 +17,7 @@ docstrings; the fix numbers match the follow-up's numbering).
   to fail until the wave-2 pass repins it; this file carries the
   new-contract pins. Directories keep their pinned ``OSError``
   (``IsADirectoryError``), and ``max_bytes=None`` keeps the
-  default-ceiling doctrine exactly (post-read, anydoc/oxide lanes only).
+  default-ceiling doctrine exactly (two-phase reads; anydoc/oxide/HTML metered).
 - fix 2, the ``data=`` TypeError reprs the rejected value: a 1 MiB
   bytearray produced a ~4 MB exception message (document content
   disclosed into logged tracebacks) and a memoryview repr leaked a raw
@@ -62,6 +62,7 @@ from typing import Any
 import pytest
 from tors_documents import (
     document_structure,
+    html_extract,
     html_title,
     page_geometry,
     page_layout,
@@ -184,6 +185,7 @@ class TestNonRegularPathsAreTypedRefusals:
             to_markdown,
             to_text,
             html_title,
+            html_extract,
             page_geometry,
             page_layout,
             page_tables,
@@ -314,14 +316,11 @@ class TestAnExplicitBudgetBindsEveryLane:
         assert "budgeted" in text
 
     def test_no_budget_keeps_the_default_ceiling_doctrine_exactly(self, tmp_path: Path) -> None:
-        """max_bytes=None is the untouched default: the pdf/HTML lanes
-        still run no lane-specific policy (the 32 MiB default is the
-        core's post-read check, on the anydoc/oxide lanes only: the lane
-        is unknowable before the container sniff, which is exactly why
-        only the explicit budget can be pre-read), but they now read
-        under the 512 MiB MAX_INPUT_READ backstop rather than unbounded;
-        that ceiling sits far above any real document, so this small
-        fixture PDF still converts unmolested."""
+        """max_bytes=None keeps the default doctrine: the PDF lane has no
+        lane-specific 32 MiB policy and reads under the 512 MiB
+        MAX_INPUT_READ backstop, while HTML is metered at 32 MiB by the
+        two-phase read and the core's post-read check. This small fixture
+        PDF still converts unmolested."""
         path = tmp_path / "two.pdf"
         path.write_bytes(_PDF_BYTES)
         resolved, markdown = to_markdown(str(path))
@@ -443,6 +442,7 @@ class TestNulInPathIsAValueError:
             to_markdown,
             to_text,
             html_title,
+            html_extract,
             page_geometry,
             page_layout,
             page_tables,
@@ -485,6 +485,7 @@ class TestPathCoercionNamesTheArgument:
             to_markdown,
             to_text,
             html_title,
+            html_extract,
             page_geometry,
             page_layout,
             page_tables,

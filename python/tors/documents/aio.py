@@ -25,6 +25,9 @@ from tors_documents.aio import (
     document_structure as document_structure,
 )
 from tors_documents.aio import (
+    html_extract as html_extract,
+)
+from tors_documents.aio import (
     html_title as html_title,
 )
 from tors_documents.aio import (
@@ -69,6 +72,7 @@ from tors_documents.aio import (
 
 __all__ = [
     "document_structure",
+    "html_extract",
     "html_title",
     "page_geometry",
     "page_images",

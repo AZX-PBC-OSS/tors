@@ -74,10 +74,13 @@ with `ValueError` instead of silently converting the whole document.
 
 ```python
 to_markdown(path=None, data=None, format=None, backend="auto", pages=None,
-            password=None, max_bytes=None) -> tuple[Format, str]
+            password=None, max_bytes=None, exclude_tags=None) -> tuple[Format, str]
 to_text(path=None, data=None, format=None, backend="auto", pages=None,
-        password=None, max_bytes=None) -> tuple[Format, str]
+        password=None, max_bytes=None, exclude_tags=None) -> tuple[Format, str]
 sniff(data: bytes) -> Format | None
+html_title(path=None, *, data=None, max_bytes=None, max_chars=None) -> str | None
+html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
+             max_title_chars=None) -> HtmlExtractResult
 pdf_extract(path=None, data=None, password=None, backend="auto",
             max_bytes=None) -> tuple[list[str], str]
 pdf_page_count(path=None, data=None, password=None, backend="auto",
@@ -722,12 +725,84 @@ Per-format disclosures a consumer should read before relying on the fields:
   `looks_like_html` policy), served only through `format="html"` or an
   `.html`-family extension.
 
+## HTML ingestion
+
+Web pages are the one format whose ingestion is its own surface: a fetched
+page carries chrome the article does not need, and a `<title>` the
+conversion pair alone never surfaces.
+
+- `exclude_tags=` on `to_markdown`/`to_text` drops every element whose tag
+  name is listed, together with all of its nested descendants — the
+  boilerplate filter. Entries are single tag names (ASCII letters, digits,
+  or `-`, starting with a letter; lowercased, deduped); a bare `str` or a
+  non-`str` entry is a `TypeError`, a CSS-selector spelling or a sequence
+  past the 256-entry cap is a `ValueError`, `None` and an empty sequence
+  convert unchanged, and a non-empty list on any non-HTML format is a
+  `ValueError` — an argument that could only ever be ignored is an error,
+  never a silently-ignored one. Tag-name validation runs before any read;
+  the non-HTML refusal follows format resolution inside the detached pass,
+  before engine conversion.
+- `HTML_BOILERPLATE_TAGS` is the ready-made set: `("nav", "aside",
+  "footer", "script", "style", "noscript")` — the chrome plus the
+  inert/scripting blocks. One call turns a fetched page into its article
+  text:
+
+  ```python
+  fmt, markdown = tors.documents.to_markdown(
+      "page.html", exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS
+  )
+  ```
+
+- `html_title(path=None, *, data=None, max_bytes=None, max_chars=None)`
+  is the document's own `<title>` by a linear, zero-DOM scan: no tree is
+  built; apart from the input copy/decode, temporary buffers are
+  raw-title-sized, and `max_chars` bounds the returned string rather than
+  those pre-truncation buffers. `None` means no title
+  (none at all, an empty one, or one holding only whitespace/controls) —
+  never an error. Fake titles in comments, `<!DOCTYPE …>` bogus comments,
+  `<script>`/`<style>`/`<noscript>`/`<textarea>`/`<xmp>` raw text, and
+  `<template>`/`<svg>`/`<math>` subtrees never win (the scanner reads
+  foreign content the way a browser's parser does). What survives is
+  normalized for a database column: nested markup stripped, entities
+  decoded, C0 controls and DEL become spaces (no NUL survives),
+  whitespace collapsed; `max_chars=` truncates at that many code points
+  (a positive `int`, validated before anything is read).
+- `html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
+  max_title_chars=None)` is the fused ingestion entry: the title and the
+  boilerplate-stripped GFM markdown from ONE read, returned as the immutable,
+  structurally-equal `HtmlExtractResult` (`.title`, `.markdown`; a bounded
+  `repr`). Its markdown is the conversion pair's forced-HTML output with
+  the same `exclude_tags=` and its title is `html_title`'s (the
+  cross-function parity, pinned by the suite), and two ordering laws make
+  the composition safe: the title is scanned from the RAW HTML before
+  `exclude_tags=` applies (excluding `head`/`title` cannot erase it), and
+  `.markdown` emits no YAML frontmatter while a body that legitimately
+  opens with a `---` rule keeps it.
+- `max_bytes=` on every one of these bounds the INPUT SIZE, never the
+  engine's peak RSS: an explicit value binds before a byte is read or
+  copied. Under `None`, the conversion pair and `html_extract` apply the
+  HTML lane's 32 MiB default ceiling on both input spellings (a `path=`
+  read refuses pre-read; an over-ceiling `data=` call refuses after its
+  copy, before the scan or conversion). `html_title(path=...)` has the same
+  bounded read, while `html_title(data=...)` scans the caller-held bytes
+  without that default ceiling. What the ceiling never bounds is the
+  conversion's amplification — the HTML converter holds input and output
+  at once, ~23x input measured (a 48 MiB doctype HTML peaked at 1118 MiB)
+  — so budget the converting worker for the amplification and let
+  `max_bytes=` bound the upload.
+
+All three run GIL-free, and the async twins ride `tors.documents.aio`
+(`html_extract`, `html_title`, plus `exclude_tags=` on
+`to_markdown`/`to_text`): same signatures, same answers, off the event
+loop's turn.
+
 ## Async and the GIL
 
-`tors.documents.aio` gives the fourteen input-scaling functions (`to_markdown`,
-`to_text`, `pdf_extract`, `pdf_page_count`, `pdf_page_labels`, `pdf_security`,
-`pdf_classify`, `pdf_link_uris`, `page_geometry`, `page_layout`, `page_tables`,
-`page_images`, `page_text_chars`, `document_structure`)
+`tors.documents.aio` gives the sixteen input-scaling functions (`to_markdown`,
+`to_text`, `html_extract`, `html_title`, `pdf_extract`, `pdf_page_count`,
+`pdf_page_labels`, `pdf_security`, `pdf_classify`, `pdf_link_uris`,
+`page_geometry`, `page_layout`, `page_tables`, `page_images`,
+`page_text_chars`, `document_structure`)
 their `asyncio.to_thread` twins: same signatures, same discipline as
 [`tors.aio`](async.md) (an unconditional thread hop, never a size-based
 branch). `sniff` stays sync-only: its cost is a container parse, but it

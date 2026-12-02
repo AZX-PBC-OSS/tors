@@ -64,6 +64,7 @@ _WRAPPED = (
     "to_markdown",
     "to_text",
     "html_title",
+    "html_extract",
 )
 
 

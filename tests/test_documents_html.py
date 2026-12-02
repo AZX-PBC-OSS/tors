@@ -27,19 +27,39 @@ What this gate pins:
   same refusals) as the sync spellings.
 - the title scanner: the document's own ``<title>`` text from ``path=``
   and ``data=``; every embedded fake-title context skipped (comments,
-  script/style/noscript/textarea raw text, nested template/SVG, a start tag's
-  quoted attribute); NUL/C0/DEL sanitized to spaces, nested markup
+  script/style/noscript/textarea raw text, nested template/SVG/MathML, a
+  start tag's quoted attribute, and the foreign self-closing/breakout
+  contexts); NUL/C0/DEL sanitized to spaces, nested markup
   stripped, entities decoded, whitespace collapsed; empty/control-only
   and missing titles ``None``; ``max_chars`` codepoint truncation and its
   positive-int validation; ``max_bytes`` binding before the read and the
   copy; the shared source-spine refusals (``path``/``data`` exclusivity,
   strict ``bytes``, non-regular files).
+- the fused pass: ``html_extract`` answers exactly the pair its two
+  constituents answer separately (the scanner's title, the forced-HTML
+  conversion's markdown), takes the title from the RAW input before
+  ``exclude_tags`` runs (so excluding ``head``/``title`` cannot erase it),
+  emits no YAML frontmatter while keeping a body that legitimately opens
+  with a ``---`` rule, returns an immutable, structurally comparable
+  ``HtmlExtractResult`` with a bounded ``__repr__``, and surfaces the same
+  argument refusals (``max_title_chars``, ``exclude_tags``, ``max_bytes``)
+  sync and through the async twins.
+- the assembled system end to end: one realistic ingestion document
+  carrying every trap at once, driven through the base-wheel shim's real
+  entry points (``tors.documents`` / ``tors.documents.aio``) in all four
+  spellings (sync/async x path/data), with shim-identity re-export,
+  cross-function parity, and concurrent (thread + gathered-task)
+  byte-identity pinned.
 """
 
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import textwrap
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 
@@ -48,7 +68,7 @@ import pytest
 try:  # the payload wheel (tors[documents])
     import tors_documents
     from tors_documents import aio as payload_aio
-    from tors_documents import html_title, to_markdown, to_text
+    from tors_documents import html_extract, html_title, to_markdown, to_text
 
     import tors.documents as documents
     from tors.documents import aio as shim_aio
@@ -141,6 +161,15 @@ class TestTheExport:
         assert "html_title" in documents.__all__
         assert "html_title" in tors_documents.__all__
         assert documents.html_title is html_title
+
+    def test_html_extract_and_its_result_are_exported_on_both_modules(self) -> None:
+        for module in (documents, tors_documents):
+            assert "html_extract" in module.__all__
+            assert "HtmlExtractResult" in module.__all__
+        assert documents.html_extract is html_extract
+        assert documents.HtmlExtractResult is tors_documents.HtmlExtractResult
+        # the family-module gate the stubs suite applies to every pyclass
+        assert documents.HtmlExtractResult.__module__ == "_tors_documents"
 
 
 class TestExclusion:
@@ -499,14 +528,42 @@ FAKE_TITLE_TRAPS = {
     ),
     "svg": "<svg><title>Logo</title></svg>",
     "nested-svg": "<svg><svg><title>Logo</title></svg><title>Logo</title></svg>",
+    # MathML is foreign content too: `<math><title>` is MathML's own element,
+    # not the document's title.
+    "math": "<math><title>math</title></math>",
+    # A foreign integration point's children are HTML again, but they are
+    # still the skipped SVG subtree's content, not the document's title.
+    "svg-foreign-object": "<svg><foreignObject><title>fake</title></foreignObject></svg>",
+    "math-text-integration": "<math><mtext><title>fake</title></mtext></math>",
+    # Foreign content honours a self-closing `<title/>`, so it must not open
+    # HTML RCDATA that would swallow the template's end tag.
+    "template-svg-self-closing-title": "<template><svg><title/></svg></template>",
+    # A breakout tag (`br`, `p`, …) closes foreign content and is
+    # reprocessed as HTML, so the document title after it is real even
+    # though the SVG was never closed.
+    "svg-breakout-start-tag": "<svg><br>",
+    "svg-breakout-end-tag": "<svg></p>",
     # CDATA is text in foreign content: an SVG spelling inside it cannot
     # add depth and hide the document title that follows the real SVG.
     "svg-cdata": "<svg><![CDATA[><svg>]]></svg>",
+    # CDATA remains text when the SVG is nested inside a template too;
+    # its markup spellings cannot close the template or expose a title.
+    "template-svg-cdata": (
+        "<template><svg><![CDATA[></template><title>fake</title>]]></svg></template>"
+    ),
+    # Foreign content honours this self-closing spelling even though HTML
+    # template content ignores it; it must not add unclosed template depth.
+    "template-svg-self-closing-template": (
+        "<template><svg><template/><title>fake</title></svg></template>"
+    ),
     # With no whitespace before />, the slash is part of the unquoted value,
     # not a self-closing flag; the SVG title remains foreign content.
     "svg-unquoted-value-slash": '<svg x=y/><title>Logo</title></svg>',
     "attribute": '<div data-x="<title>fake</title>"></div>',
     "textarea": "<textarea><title>fake</title></textarea>",
+    # A select's insertion mode drops a `<title>` token whole: no element,
+    # and no RCDATA that could swallow the select's own end tag.
+    "select": "<select><title>fake</title></select>",
     # HTML closes a comment on --!> as well as -->; treating the former as
     # unterminated hides the document title that follows it.
     "comment-end-bang": "<!-- <title>fake</title> --!>",
@@ -560,6 +617,264 @@ class TestHtmlTitle:
     def test_plaintext_has_no_end_tag(self) -> None:
         assert documents.html_title(data=b"<plaintext></plaintext><title>fake</title>") is None
 
+    def test_a_template_end_tag_inside_foreign_content_breaks_out(self) -> None:
+        """A ``</template>`` in foreign content closes its HTML template
+        ancestor (the parser pops through the open SVG), so the document's
+        title is the HTML title that follows, ahead of the trailing one."""
+        page = (
+            "<template><svg><script></template><title>foreign-close</title>"
+            "</script></svg></template><title>Late</title>"
+        )
+
+        assert documents.html_title(data=page.encode()) == "foreign-close"
+
+    def test_html_rules_apply_under_a_foreign_integration_point(self) -> None:
+        """The control for the self-closing rule: inside ``foreignObject``
+        the content is HTML again, so ``<script/>`` is an open HTML script
+        whose text runs to EOF and leaves no title."""
+        page = (
+            "<template><svg><foreignObject><script/></foreignObject></svg>"
+            "</template><title>Real</title>"
+        )
+
+        assert documents.html_title(data=page.encode()) is None
+
+    @pytest.mark.parametrize("foreign_name", ["mglyph", "malignmark"])
+    def test_mathml_text_integration_exceptions_use_foreign_rules(
+        self, foreign_name: str
+    ) -> None:
+        """``mglyph``/``malignmark`` are the MathML text integration
+        point's foreign-content exceptions. Their self-closing title closes
+        instead of opening HTML RCDATA, so the later document title wins."""
+        page = (
+            f"<math><mtext><{foreign_name}><title/></mtext></math>"
+            "<title>Real</title>"
+        ).encode()
+
+        assert documents.html_title(data=page) == "Real"
+        assert documents.html_extract(data=page).title == "Real"
+
+    def test_mathml_exceptions_do_not_apply_beneath_an_html_element(self) -> None:
+        """The exception belongs to a DIRECT child of the MathML text
+        integration point. Below an HTML ``span``, ``mglyph`` is HTML too:
+        its title's slash is ignored and RCDATA runs to EOF."""
+        page = (
+            b"<math><mtext><span><mglyph><title/></span></mtext></math>"
+            b"<title>Real</title>"
+        )
+
+        assert documents.html_title(data=page) is None
+        assert documents.html_extract(data=page).title is None
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                b"<select><title>fake</title></select><title>Real</title>",
+                "Real",
+                id="select-ignored-title",
+            ),
+            pytest.param(
+                b"<select><title/></select><title>Real</title>",
+                "Real",
+                id="select-ignored-self-closing-title",
+            ),
+            pytest.param(
+                b"<frameset><title>fake</title></frameset>",
+                None,
+                id="frameset-ignored-title",
+            ),
+        ],
+    )
+    def test_html_insertion_modes_decide_whether_a_title_token_is_an_element(
+        self, page: bytes, expected: str | None
+    ) -> None:
+        """Select and frameset insertion modes ignore title tokens. They
+        must not become document titles merely because their spelling looks
+        like markup outside a raw-text or foreign subtree."""
+        assert documents.html_title(data=page) == expected
+        assert documents.html_extract(data=page).title == expected
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                b"<select><style></select><title>Real</title>",
+                "Real",
+                id="select-drops-a-raw-text-spelling",
+            ),
+            pytest.param(
+                b"<select><div><title>fake</title></div></select><title>Real</title>",
+                "Real",
+                id="select-drops-an-ordinary-element",
+            ),
+            pytest.param(
+                b"<select><script>x</script><title>fake</title></select>"
+                b"<title>Real</title>",
+                "Real",
+                id="select-keeps-script-raw-text",
+            ),
+            pytest.param(
+                b"<select><input><title>fake</title></select><title>Real</title>",
+                "fake",
+                id="select-closes-on-input",
+            ),
+            pytest.param(
+                b"<select><textarea></textarea><title>fake</title></select>"
+                b"<title>Real</title>",
+                "fake",
+                id="select-closes-on-textarea",
+            ),
+            pytest.param(
+                b"<select><select><title>fake</title></select><title>Real</title>",
+                "fake",
+                id="select-closes-on-a-nested-select",
+            ),
+        ],
+    )
+    def test_select_mode_drops_almost_every_start_tag(
+        self, page: bytes, expected: str | None
+    ) -> None:
+        """In select mode only ``script`` and ``template`` keep their own
+        rules; every other tag is dropped whole, and the tags that close
+        the select are reprocessed as HTML content."""
+        assert documents.html_title(data=page) == expected
+        assert documents.html_extract(data=page).title == expected
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                b"<frameset></frameset><title>Real</title>",
+                None,
+                id="frameset-is-a-frameset-document-past-its-end-tag",
+            ),
+            pytest.param(
+                b"<div><frameset><title>fake</title></frameset></div>"
+                b"<title>Real</title>",
+                None,
+                id="frameset-is-a-frameset-document-after-an-element",
+            ),
+            pytest.param(
+                b"<p>x</p><frameset><title>fake</title></frameset>",
+                "fake",
+                id="body-text-keeps-the-frameset-token-ignored",
+            ),
+            pytest.param(
+                b"<pre><frameset><title>fake</title></frameset>",
+                "fake",
+                id="pre-keeps-the-frameset-token-ignored",
+            ),
+            pytest.param(
+                b"<img src=x><frameset><title>fake</title></frameset>",
+                "fake",
+                id="an-image-keeps-the-frameset-token-ignored",
+            ),
+            pytest.param(
+                b"<area><frameset><title>fake</title></frameset>",
+                "fake",
+                id="a-void-element-keeps-the-frameset-token-ignored",
+            ),
+            pytest.param(
+                b"<image><frameset><title>fake</title></frameset>",
+                "fake",
+                id="the-image-alias-is-an-image",
+            ),
+            pytest.param(
+                b"<svg>x</svg><frameset><title>fake</title></frameset>",
+                "fake",
+                id="foreign-text-keeps-the-frameset-token-ignored",
+            ),
+            pytest.param(
+                b"<input><frameset><title>fake</title></frameset>",
+                "fake",
+                id="html-input-clears-frameset-ok",
+            ),
+            pytest.param(
+                b"<svg><input></input></svg><frameset><title>fake</title></frameset>",
+                None,
+                id="foreign-input-does-not-clear-frameset-ok",
+            ),
+        ],
+    )
+    def test_a_frameset_document_holds_no_title(
+        self, page: bytes, expected: str | None
+    ) -> None:
+        """A ``frameset`` the parser accepts makes a document that can
+        hold no title element at all; body content or ``pre``/``listing``
+        keeps the parser's ``frameset-ok`` flag false instead, so the
+        token is ignored and a title inside it is an ordinary element."""
+        assert documents.html_title(data=page) == expected
+        assert documents.html_extract(data=page).title == expected
+
+    def test_an_explicit_body_start_tag_prevents_a_later_frameset_document(self) -> None:
+        """The parser's "after head" rule for an explicit ``body`` start
+        tag clears ``frameset-ok``, so the later frameset token is ignored
+        and its HTML title remains real."""
+        page = (
+            b"<html><head></head><body><script>x</script></body></html>"
+            b"<frameset><title>Real</title></frameset>"
+        )
+
+        assert documents.html_title(data=page) == "Real"
+        assert documents.html_extract(data=page).title == "Real"
+
+    def test_raw_text_characters_do_not_clear_frameset_ok(self) -> None:
+        """A raw-text element's characters are inserted in the parser's
+        "text" mode, which leaves ``frameset-ok`` set: only its start tag
+        can block a frameset, and ``script`` is not in that class. The
+        implicit body the parser inserts here still allows the frameset."""
+        page = (
+            b"<html><head></head><script>x</script>"
+            b"<frameset><title>fake</title></frameset>"
+        )
+
+        assert documents.html_title(data=page) is None
+        assert documents.html_extract(data=page).title is None
+
+    def test_a_foreign_template_end_tag_does_not_close_the_html_template(self) -> None:
+        """A non-self-closing ``template`` in SVG is a foreign element;
+        its end tag closes that element, not the HTML template ancestor."""
+        page = (
+            "<template><svg><template></template><title>fake</title>"
+            "</svg></template><title>Real</title>"
+        )
+
+        assert documents.html_title(data=page.encode()) == "Real"
+
+    def test_a_foreign_title_end_tag_does_not_close_an_outer_svg_title(self) -> None:
+        """MathML has no SVG-style ``title`` integration point. Its
+        foreign title's end tag must not close an outer SVG title frame;
+        the following HTML-integration-point script therefore stays raw."""
+        page = (
+            "<svg><title><math><title></title></math><script/>"
+            "</title></svg><title>Real</title>"
+        )
+
+        assert documents.html_title(data=page.encode()) is None
+
+    def test_an_html_template_is_an_end_tag_barrier_inside_foreign_content(self) -> None:
+        """An HTML template opened under an SVG integration point is still
+        a special-element barrier: an outer ``</svg>`` cannot jump over it
+        and expose the template's fake title as document content."""
+        page = (
+            "<svg><foreignObject><template></svg><title>fake</title>"
+            "</template></foreignObject></svg><title>Real</title>"
+        )
+
+        assert documents.html_title(data=page.encode()) == "Real"
+
+    def test_select_mode_ignores_an_outer_foreign_end_tag(self) -> None:
+        """In select mode an unrelated ``</svg>`` is ignored, not allowed
+        to close the SVG ancestor and expose a title token inside select."""
+        page = (
+            b"<svg><foreignObject><select></svg><title>fake</title>"
+            b"</select></foreignObject></svg><title>Real</title>"
+        )
+
+        assert documents.html_title(data=page) == "Real"
+        assert documents.html_extract(data=page).title == "Real"
+
     def test_the_first_title_wins_and_an_unclosed_title_runs_to_eof(self) -> None:
         assert documents.html_title(data=b"<title>First</title><title>Second</title>") == "First"
         assert documents.html_title(data=b"<title>Open") == "Open"
@@ -569,6 +884,14 @@ class TestHtmlTitle:
 
     def test_implicit_head_and_case_insensitive_title_tags(self) -> None:
         assert documents.html_title(data=b"<TITLE>Real</TITLE>") == "Real"
+
+    def test_vertical_tab_is_not_an_html_tag_name_boundary(self) -> None:
+        """HTML whitespace excludes VT: it belongs to the tag name, so this
+        lookalike is not a title element and cannot hide the real title."""
+        page = b"<title\x0b>fake</title><title>Real</title>"
+
+        assert documents.html_title(data=page) == "Real"
+        assert documents.html_extract(data=page).title == "Real"
 
     def test_raw_cr_and_crlf_are_whitespace(self) -> None:
         assert documents.html_title(data=b"<title>a\rb\r\nc</title>") == "a b c"
@@ -675,6 +998,34 @@ class TestHtmlTitle:
         with pytest.raises(ValueError, match="path must name a regular file"):
             documents.html_title("/dev/null")
 
+    def test_escaped_script_tag_candidates_do_not_rescan_the_remaining_input(self) -> None:
+        """Every ``<x`` in escaped script data is a non-match, not license
+        to rescan the rest of the script for a tag-name boundary."""
+        code = r"""
+import sys
+from tors_documents import html_title
+
+n = int(sys.argv[1])
+page = b"<script><!--" + b"<x" * n + b"--></script><title>Real</title>"
+assert html_title(data=page) == "Real"
+print("scanned", len(page))
+"""
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", textwrap.dedent(code), "500000"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "a 1 MB escaped-script input exceeded the 5s linear-cost deadline: "
+                "each non-script tag candidate rescanned the remaining input"
+            )
+
+        assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+        assert done.stdout.strip() == "scanned 1000043"
+
     def test_a_path_read_under_no_budget_is_bounded_by_the_html_lane_ceiling(
         self, tmp_path: Path
     ) -> None:
@@ -706,3 +1057,372 @@ class TestHtmlTitleAsyncTwins:
     def test_the_async_spelling_surfaces_the_same_refusals(self) -> None:
         with pytest.raises(ValueError, match="max_chars"):
             asyncio.run(payload_aio.html_title(data=b"<title>Real</title>", max_chars=0))
+
+
+class TestHtmlExtract:
+    """Review Focus #5's gate: the fused pass is exactly its two
+    constituents (the raw-HTML title scan, the forced-HTML conversion with
+    ``exclude_tags``) answered from one read, with the ordering invariant
+    that makes the title survive an exclusion of the head it lives in."""
+
+    def test_one_read_answers_with_the_two_constituents_own_answers(
+        self, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(HTML_PAGE, encoding="utf-8")
+
+        result = documents.html_extract(page, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
+
+        assert isinstance(result, tors_documents.HtmlExtractResult)
+        # parity: the standalone scanner's title, the conversion pair's
+        # forced-HTML markdown
+        assert result.title == documents.html_title(page) == "Quarterly report"
+        assert result.markdown == to_markdown(
+            page, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
+        )[1]
+        assert "Pump overhaul" in result.markdown
+        for noise in BOILERPLATE_TEXT:
+            assert noise not in result.markdown, noise
+        # the data= spelling is the same call
+        assert (
+            documents.html_extract(
+                data=page.read_bytes(), exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )
+            == result
+        )
+
+    def test_the_title_is_the_context_aware_scan_the_standalone_lane_makes(self) -> None:
+        """``.title`` is the same scan ``html_title`` runs, so the foreign and
+        HTML context transitions answer identically through both lanes."""
+        for page in (
+            b"<math><title>math</title></math><title>Real</title>",
+            b"<template><svg><title/></svg></template><title>Real</title>",
+            b"<svg><br><title>Real</title>",
+        ):
+            assert (
+                documents.html_extract(data=page).title
+                == documents.html_title(data=page)
+                == "Real"
+            )
+
+    def test_the_title_survives_excluding_the_head_it_lives_in(self) -> None:
+        """The ordering invariant: ``.title`` is scanned from the RAW HTML
+        before ``exclude_tags`` runs. Excluding ``head`` and ``title`` drops
+        the whole head from ``.markdown``, so a title read after the
+        exclusion would be ``None``."""
+        excluded = (*documents.HTML_BOILERPLATE_TAGS, "head", "title")
+
+        result = documents.html_extract(data=HTML_PAGE.encode(), exclude_tags=excluded)
+
+        assert result.title == "Quarterly report"
+        assert "Quarterly report" not in result.markdown
+
+    def test_no_yaml_frontmatter_and_a_body_rule_is_kept(self) -> None:
+        """Zero YAML frontmatter is emitted for the page's ``<title>``
+        (``extract_metadata: false``), while a body whose first element
+        renders as a ``---`` rule keeps that rule: the leading ``---`` is
+        the body's own markdown, not frontmatter to strip."""
+        page = b"<html><head><title>T</title></head><body><hr><p>Body text</p></body></html>"
+
+        result = documents.html_extract(data=page)
+
+        assert result.title == "T"
+        assert result.markdown.startswith("---"), result.markdown
+        assert "title:" not in result.markdown
+        assert "Body text" in result.markdown
+
+    def test_the_result_is_frozen_structurally_equal_with_a_bounded_repr(self) -> None:
+        one = documents.html_extract(data=HTML_PAGE.encode())
+        two = documents.html_extract(data=HTML_PAGE.encode())
+
+        assert one == two
+        assert one != documents.html_extract(data=b"<html><body><p>other</p></body></html>")
+        assert one != object()
+        assert one.title == "Quarterly report"
+        for field in ("title", "markdown"):
+            with pytest.raises(AttributeError):
+                setattr(one, field, "x")
+        assert repr(one).startswith("HtmlExtractResult(title=")
+        assert "Quarterly report" in repr(one)
+        # a document-sized markdown is previewed, never serialized
+        large = documents.html_extract(
+            data=b"<html><body>" + b"<p>filler</p>" * 10_000 + b"</body></html>"
+        )
+        assert len(repr(large)) < 1_000, len(repr(large))
+
+    def test_equality_compares_each_field_independently(self) -> None:
+        left = documents.html_extract(data=b"<title>left</title><p>same</p>")
+        other_title = documents.html_extract(data=b"<title>right</title><p>same</p>")
+        other_markdown = documents.html_extract(data=b"<title>left</title><p>different</p>")
+
+        assert left.markdown == other_title.markdown
+        assert left != other_title
+        assert left.title == other_markdown.title
+        assert left != other_markdown
+
+    def test_repr_bounds_a_document_sized_title_too(self) -> None:
+        title = "T" * 100_000
+        result = documents.html_extract(
+            data=f"<html><head><title>{title}</title></head><body></body></html>".encode()
+        )
+
+        rendered = repr(result)
+
+        assert result.title == title
+        assert len(rendered) < 1_000, len(rendered)
+        assert "more bytes" in rendered
+
+    def test_max_title_chars_bounds_the_title_and_never_the_body(self) -> None:
+        result = documents.html_extract(data=HTML_PAGE.encode(), max_title_chars=9)
+
+        assert result.title == "Quarterly"
+        assert "Pump overhaul" in result.markdown
+
+    @pytest.mark.parametrize(
+        ("bad", "error"),
+        [
+            (0, ValueError),
+            (-1, ValueError),
+            (2**70, ValueError),
+            (True, TypeError),
+            (1.5, TypeError),
+            ("5", TypeError),
+        ],
+        ids=["zero", "negative", "too-large", "bool", "float", "str"],
+    )
+    def test_max_title_chars_must_be_a_positive_int(
+        self, bad: object, error: type[Exception]
+    ) -> None:
+        with pytest.raises(error, match="max_title_chars"):
+            documents.html_extract(data=HTML_PAGE.encode(), max_title_chars=bad)
+
+    def test_max_title_chars_is_validated_before_anything_is_read(
+        self, tmp_path: Path
+    ) -> None:
+        """The argument contract runs under the GIL, before the detached
+        pass: a bad budget on an absent path answers its own refusal."""
+        with pytest.raises(ValueError, match="max_title_chars"):
+            documents.html_extract(tmp_path / "absent.html", max_title_chars=0)
+
+    def test_max_bytes_binds_before_the_read_and_before_the_copy(
+        self, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_bytes(HTML_PAGE.encode())
+        budget = len(HTML_PAGE.encode())
+
+        assert documents.html_extract(page, max_bytes=budget).title == "Quarterly report"
+        for call in (
+            lambda: documents.html_extract(page, max_bytes=budget - 1),
+            lambda: documents.html_extract(data=HTML_PAGE.encode(), max_bytes=budget - 1),
+        ):
+            with pytest.raises(ValueError, match="max_bytes"):
+                call()
+
+    def test_a_data_call_over_the_default_ceiling_refuses_before_the_scan(self) -> None:
+        """The conversion lane's 32 MiB default ceiling applies to the fused
+        pass on both lanes: bytes ``html_title(data=...)`` would scan (no
+        conversion, so no lane ceiling) are refused here, after the copy but
+        before the title scan or the conversion."""
+        big = (
+            b"<html><head><title>Real</title></head><body>"
+            + b"<p>filler</p>" * 3_000_000
+            + b"</body></html>"
+        )
+        assert len(big) > 32 * 1024 * 1024
+
+        with pytest.raises(ValueError, match="ceiling"):
+            documents.html_extract(data=big)
+        assert documents.html_title(data=big) == "Real"
+
+    def test_the_argument_contract_is_the_shared_source_spine(
+        self, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(HTML_PAGE, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="either path or data"):
+            documents.html_extract(page, data=HTML_PAGE.encode())
+        with pytest.raises(TypeError, match="missing required argument"):
+            documents.html_extract()
+        for not_bytes in (bytearray(b"<title>x</title>"), "<title>x</title>", 5):
+            with pytest.raises(TypeError, match="data must be bytes"):
+                documents.html_extract(data=not_bytes)
+        with pytest.raises(ValueError, match="path must name a regular file"):
+            documents.html_extract("/dev/null")
+        # exclude_tags is the same validated sequence as the conversion pair
+        with pytest.raises(TypeError, match="exclude_tags"):
+            documents.html_extract(data=HTML_PAGE.encode(), exclude_tags="nav")
+        with pytest.raises(ValueError, match="exclude_tags"):
+            documents.html_extract(data=HTML_PAGE.encode(), exclude_tags=["nav a"])
+
+
+class TestHtmlExtractAsyncTwins:
+    @pytest.mark.parametrize("aio_module", [payload_aio, shim_aio], ids=["payload", "shim"])
+    def test_both_aio_modules_carry_html_extract(
+        self, aio_module: ModuleType, tmp_path: Path
+    ) -> None:
+        page = tmp_path / "report.html"
+        page.write_text(HTML_PAGE, encoding="utf-8")
+        excluded = documents.HTML_BOILERPLATE_TAGS
+        sync_result = documents.html_extract(page, exclude_tags=excluded)
+
+        async_result = asyncio.run(
+            aio_module.html_extract(page, exclude_tags=excluded)
+        )
+
+        assert isinstance(async_result, tors_documents.HtmlExtractResult)
+        assert async_result == sync_result
+        assert asyncio.run(
+            aio_module.html_extract(data=HTML_PAGE.encode(), max_title_chars=9)
+        ).title == "Quarterly"
+
+    def test_the_async_spelling_surfaces_the_same_refusals(self) -> None:
+        with pytest.raises(ValueError, match="max_title_chars"):
+            asyncio.run(
+                payload_aio.html_extract(data=HTML_PAGE.encode(), max_title_chars=0)
+            )
+        with pytest.raises(ValueError, match="exclude_tags"):
+            asyncio.run(
+                payload_aio.html_extract(data=HTML_PAGE.encode(), exclude_tags=["nav a"])
+            )
+
+
+# The assembled-ingestion document: one realistic page carrying every trap
+# the HTML surface defends against at once — boilerplate nav/footer/aside
+# chrome (the inline SVG logo rides the nav, the shape real pages have),
+# fake `<title>`s in every skipped context (comment, script, style, svg,
+# template) ahead of the real one, a raw C0 control in the title (the
+# sanitizer turns it into a collapsed space), a no-break space in the
+# body, and a body whose first element renders as a `---` rule (the
+# not-frontmatter trap).
+E2E_PAGE = """<!DOCTYPE html>
+<html><head><title>Quarterly&#9;report &amp; appendices \x01 caf&eacute;</title>
+<script>var trap = "<title>fake</title>";</script>
+<style>/* <title>fake</title> */</style>
+</head>
+<body>
+<!-- <title>fake</title> -->
+<nav><svg><title>Logo</title></svg><ul><li><a href="/">Home</a></li>\
+<li><a href="/q3">Q3</a></li></ul></nav>
+<aside><p>Related: <em>torque specs</em></p></aside>
+<main><hr><h1>Pump overhaul</h1><p>The bushing torque spec is 42&nbsp;Nm.</p></main>
+<footer><div><p>&copy; 2026 &mdash; legal boilerplate</p></div></footer>
+<template><title>fake</title></template>
+</body></html>
+"""
+
+E2E_TITLE = "Quarterly report & appendices café"
+E2E_MARKDOWN = "---\n\n# Pump overhaul\n\nThe bushing torque spec is 42 Nm.\n"
+
+
+class TestAssembledIngestionEndToEnd:
+    """The assembled system, proven through the base-wheel shim's real
+    production entry points (`tors.documents` / `tors.documents.aio` —
+    never the payload's own names, never a mock): one realistic page, all
+    sync and async spellings, path and data=, agreeing with each other and
+    with the cross-function parity law, under concurrent execution."""
+
+    @pytest.fixture
+    def page_path(self, tmp_path: Path) -> Path:
+        path = tmp_path / "quarterly.html"
+        path.write_text(E2E_PAGE, encoding="utf-8")
+        return path
+
+    def test_the_shim_reexports_the_payloads_very_own_names(self) -> None:
+        """Identity, not equality: the shim re-exports the payload's
+        objects, so a call through `tors.documents` IS a call through
+        `tors_documents` — one implementation, two spellings."""
+        assert documents.html_extract is tors_documents.html_extract
+        assert documents.html_title is tors_documents.html_title
+        assert documents.HTML_BOILERPLATE_TAGS is tors_documents.HTML_BOILERPLATE_TAGS
+        assert shim_aio.html_extract is payload_aio.html_extract
+        assert shim_aio.html_title is payload_aio.html_title
+
+    def test_every_spelling_answers_the_same_extract(self, page_path: Path) -> None:
+        """Sync and async, path and data=, the shim and the payload: all
+        four spellings of the fused pass answer one structurally-equal
+        result, with the boilerplate gone and the body's `---` kept."""
+        expected = documents.html_extract(
+            page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
+        )
+
+        from_data = documents.html_extract(
+            data=E2E_PAGE.encode(), exclude_tags=documents.HTML_BOILERPLATE_TAGS
+        )
+        through_aio = asyncio.run(
+            shim_aio.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
+        )
+        through_aio_data = asyncio.run(
+            shim_aio.html_extract(
+                data=E2E_PAGE.encode(), exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )
+        )
+
+        assert expected.title == E2E_TITLE
+        assert expected.markdown == E2E_MARKDOWN
+        assert expected.markdown.startswith("---")  # the body's own rule, kept
+        assert from_data == through_aio == through_aio_data == expected
+
+    def test_the_title_extraction_is_safe_on_this_document(self, page_path: Path) -> None:
+        """The standalone scanner and the fused pass agree on the title:
+        the real one, entity-decoded, control chars collapsed — every fake
+        `<title>` trap left in a skipped context loses."""
+        assert documents.html_title(page_path) == E2E_TITLE
+        assert documents.html_title(data=E2E_PAGE.encode()) == E2E_TITLE
+        assert asyncio.run(shim_aio.html_title(data=E2E_PAGE.encode())) == E2E_TITLE
+        assert asyncio.run(shim_aio.html_title(page_path)) == E2E_TITLE
+
+    def test_cross_function_parity_holds_through_the_shim(self, page_path: Path) -> None:
+        """html_extract is its two constituents from one read: the same
+        title html_title scans and the same markdown the conversion pair's
+        forced-HTML lane renders, exclusion included — both spellings."""
+        fused = documents.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
+
+        assert fused.title == documents.html_title(page_path)
+        assert fused.markdown == documents.to_markdown(
+            page_path, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
+        )[1]
+        aio_md = asyncio.run(
+            shim_aio.to_markdown(
+                data=E2E_PAGE.encode(), format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )
+        )
+        aio_fused = asyncio.run(
+            shim_aio.html_extract(
+                data=E2E_PAGE.encode(), exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )
+        )
+        assert aio_fused.markdown == aio_md[1]
+        assert isinstance(aio_md[0], tors_documents.Format)
+        assert aio_md[0] == tors_documents.Format.HTML
+
+    def test_concurrent_calls_stay_byte_identical(self, page_path: Path) -> None:
+        """The GIL-free pass under real concurrency: eight sync threads
+        through the shim and eight gathered async tasks through the shim's
+        aio module all answer the very same result — no torn reads, no
+        cross-call bleed between the concurrent native passes."""
+        expected = documents.html_extract(
+            page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
+        )
+
+        def sync_call() -> object:
+            return documents.html_extract(
+                page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )
+
+        async def gather_eight() -> list[object]:
+            return await asyncio.gather(
+                *(
+                    shim_aio.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
+                    for _ in range(8)
+                )
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            from_threads = list(pool.map(lambda _: sync_call(), range(8)))
+
+        from_tasks = asyncio.run(gather_eight())
+
+        assert from_threads == [expected] * 8
+        assert from_tasks == [expected] * 8

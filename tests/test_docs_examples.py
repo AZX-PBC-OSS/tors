@@ -15,8 +15,10 @@ commit.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid as stdlib_uuid
+from pathlib import Path
 
 import pytest
 
@@ -1121,6 +1123,119 @@ class TestDocumentsGeometryExamples:
         permissions = report.permissions
         assert permissions is not None and permissions.raw_p == -4
         assert repr(permissions).startswith("PdfPermissions(print_low_res=True")
+
+
+class TestDocumentsHtmlExtractExamples:
+    """docs/api.md's html_title / html_extract section examples, re-derived
+    against the built extension (the same pin every docs literal here
+    carries; the markdown literal the doc previews with `...` is pinned to
+    its full text, the preview being its prefix)."""
+
+    def test_html_ingestion_docs_preserve_the_input_contracts(self) -> None:
+        """The prose and signatures carry ordering and budget distinctions
+        that a successful MkDocs render cannot validate semantically."""
+        documents_source = Path("docs/documents.md").read_text(encoding="utf-8")
+        assert "html_title(path=None, *, data=None" in documents_source
+        assert "html_extract(path=None, *, data=None" in documents_source
+        documents = documents_source.split("## HTML ingestion", 1)[1].split("\n## ", 1)[0]
+        api = Path("docs/api.md").read_text(encoding="utf-8")
+        api_convert = api.split(
+            "## `tors.documents.to_markdown` / `tors.documents.to_text`", 1
+        )[1].split("\n## ", 1)[0]
+        api_title = api.split("## `tors.documents.html_title`", 1)[1].split("\n## ", 1)[0]
+        api_extract = api.split("## `tors.documents.html_extract`", 1)[1].split("\n## ", 1)[0]
+
+        assert "html_title(path=None, *, data=None" in documents
+        assert "html_extract(path=None, *, data=None" in documents
+        assert "    *,\n    data: bytes | None = None," in api_title
+        assert "    *,\n    data: bytes | None = None," in api_extract
+        assert "Tag-name validation runs before any read" in documents
+        assert "non-HTML refusal follows format resolution" in documents
+        assert "Tag-name validation runs before any read" in api_convert
+        assert "non-HTML refusal follows format resolution" in api_convert
+        assert "html_title(data=...)" in documents
+        assert "without that default ceiling" in documents
+        assert "temporary buffers are raw-title-sized" in " ".join(documents.split())
+        assert "temporary buffers are raw-title-sized" in " ".join(api_title.split())
+
+    # The docs spell function counts as words; this is the mapping both
+    # reference pages' sentences are checked against.
+    NUMBER_WORDS = (
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    )
+
+    def test_the_documented_aio_listing_is_the_live_async_surface(self) -> None:
+        """Both reference pages name the ``tors.documents.aio`` surface as a
+        spelled-out count plus a listing: a claim about the live module, so
+        a new async twin cannot leave either page's prose behind."""
+        import tors.documents.aio
+
+        documents_async = (
+            Path("docs/documents.md").read_text(encoding="utf-8").split("## Async and the GIL", 1)
+        )[1]
+        api_async = (
+            Path("docs/api.md").read_text(encoding="utf-8").split("## `tors.documents.aio`", 1)
+        )[1]
+        documents_count, documents_listing = re.search(
+            r"gives the (\w+) input-scaling functions \(([^)]*)\)", documents_async
+        ).groups()
+        api_count, api_listing = re.search(
+            r"spellings of the (\w+) path functions \(([^)]*)\)", api_async
+        ).groups()
+
+        names = re.findall(r"`([a-z_0-9]+)`", documents_listing)
+        assert set(names) == set(re.findall(r"`([a-z_0-9]+)`", api_listing))
+        assert set(names) == set(tors.documents.aio.__all__)
+        assert documents_count == api_count
+        assert len(names) < len(self.NUMBER_WORDS), "extend NUMBER_WORDS for the new count"
+        assert documents_count == self.NUMBER_WORDS[len(names)]
+
+    def test_html_title_examples(self) -> None:
+        import tors.documents
+
+        assert (
+            tors.documents.html_title("tests/engines_corpus/engines_page.html")
+            == "Page Title"
+        )
+        assert (
+            tors.documents.html_title(data=b"<html><body>no head at all</body></html>") is None
+        )
+
+    def test_html_extract_example(self) -> None:
+        import tors.documents
+
+        result = tors.documents.html_extract(
+            "tests/engines_corpus/engines_page.html",
+            exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS,
+        )
+        assert result.title == "Page Title"
+        assert result.markdown == (
+            "# Annual Engineering Report\n\n## Transformer Program\n\n"
+            "See the [field handbook](https://handbook.example.com/torque) for torque tables.\n\n"
+            "- first checkpoint\n- second checkpoint\n  * nested detail\n\n"
+            "| Unit  | Status  |\n| ----- | ------- |\n| T-101 | healthy |\n\n"
+            "> Mention the Q3 outage.\n\n```\nx = 1\n```\n"
+        )
 
 
 class TestIndexExamples:

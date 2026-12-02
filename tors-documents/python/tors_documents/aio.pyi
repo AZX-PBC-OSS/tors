@@ -28,6 +28,7 @@ from tors_documents import (
     Backend,
     DocumentStructure,
     Format,
+    HtmlExtractResult,
     PageCharsData,
     PageGeometry,
     PageImagesData,
@@ -57,6 +58,14 @@ async def to_text(
     max_bytes: int | None = ...,
     exclude_tags: Sequence[str] | None = ...,
 ) -> tuple[Format, str]: ...
+async def html_extract(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+    exclude_tags: Sequence[str] | None = ...,
+    max_bytes: int | None = ...,
+    max_title_chars: int | None = ...,
+) -> HtmlExtractResult: ...
 async def html_title(
     path: str | os.PathLike[str] | None = ...,
     *,

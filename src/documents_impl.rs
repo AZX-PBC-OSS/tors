@@ -93,10 +93,12 @@
 //! survives). Markup structure alone decides what a title is: comments,
 //! bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text elements
 //! (`<script>`, `<style>`, `<noscript>`) and the inert/foreign subtrees
-//! (`<template>`, `<svg>`) are skipped whole, so a `<title>` spelling
-//! inside any of them never wins, and the first real `<title>` element
-//! does. The extracted text is RCDATA's content, not a DOM: nested markup
-//! is stripped, entities are decoded through [`crate::html_impl::unescape`]
+//! (`<template>`, `<svg>`, `<math>`) are skipped whole, so a `<title>`
+//! spelling inside any of them never wins, and the first real `<title>`
+//! element does. Neither does one the tree builder's own rules drop: a
+//! `<title>` token in a `select` or `frameset` insertion mode opens no
+//! element, and a frameset document holds no title at all. The extracted text is RCDATA's content, not a DOM: nested
+//! markup is stripped, entities are decoded through [`crate::html_impl::unescape`]
 //! (the Python-parity implementation this crate already owns), controls
 //! become spaces, whitespace collapses, and the result truncates at a
 //! caller-supplied codepoint budget.
@@ -268,6 +270,15 @@ impl Kind {
 pub struct Converted {
     pub format: &'static str,
     pub output: String,
+}
+
+/// One fused HTML extraction: the document's own title (`None` when it has
+/// none) and its boilerplate-stripped GFM markdown, both taken from one
+/// read of one byte vector (see [`html_extract`]).
+#[derive(Debug)]
+pub struct HtmlExtracted {
+    pub title: Option<String>,
+    pub markdown: String,
 }
 
 /// Why a conversion could not run. The binding layer maps `Io` to `OSError`,
@@ -803,6 +814,33 @@ fn convert(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<(&'static str, Engine, String), DocumentError> {
+    let (kind, engine, resolved) = route(
+        &bytes,
+        name_hint,
+        format,
+        backend,
+        pages.as_deref(),
+        options,
+    )?;
+    let markdown = render(engine, bytes, kind, pages, options)?;
+    Ok((resolved, engine, markdown))
+}
+
+/// The routing preflight [`convert`] and [`html_extract`] share: resolve
+/// the kind, pick the engine, enforce the cross-argument contract
+/// (`pages=`, `password=`, `exclude_tags=`, in that order), then the
+/// metered-lane input ceiling. The bytes are borrowed: only `resolve` and
+/// `resolved_name` read them, and the caller still owns the one conversion.
+/// A fused pass therefore makes exactly the refusals its underlying
+/// conversion would, and comes back with the resolved name for free.
+fn route(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<&[usize]>,
+    options: &ConvertOptions,
+) -> Result<(Kind, Engine, &'static str), DocumentError> {
     // A zero ceiling is caller nonsense, not a policy: it would either
     // refuse every input ("0.0 vs 0.0") or, on empty input, silently mean
     // "no document may exceed nothing" while converting nothing at all.
@@ -812,7 +850,7 @@ fn convert(
     if options.max_bytes.is_some_and(|limit| limit == 0) {
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
-    let kind = resolve(&bytes, name_hint, format)?;
+    let kind = resolve(bytes, name_hint, format)?;
     let engine = engine_for(kind, backend)?;
     if pages.is_some() {
         if kind != Kind::Pdf {
@@ -853,7 +891,7 @@ fn convert(
         // boilerplate the caller asked to drop in the output.
         return Err(DocumentError::ExcludeTags(format!(
             "exclude_tags= applies to HTML documents only, not {:?}",
-            resolved_name(kind, &bytes)
+            resolved_name(kind, bytes)
         )));
     }
     // The input ceiling: the lanes that amplify their input into resident
@@ -884,18 +922,28 @@ fn convert(
             )));
         }
     }
-    // resolved before the engine match: the pdf lane moves the bytes
-    let resolved = resolved_name(kind, &bytes);
-    let markdown = match engine {
-        Engine::PdfOxide => pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password)
-            .map_err(pages_error)?,
-        Engine::OfficeOxide => office_markdown(bytes, kind)?,
-        Engine::Anydoc => {
-            anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())).map_err(anydoc_error)?
+    Ok((kind, engine, resolved_name(kind, bytes)))
+}
+
+/// Render the bytes on the routed engine: the one engine match in the
+/// crate, shared by [`convert`] and [`html_extract`].
+fn render(
+    engine: Engine,
+    bytes: Vec<u8>,
+    kind: Kind,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<String, DocumentError> {
+    match engine {
+        Engine::PdfOxide => {
+            pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password).map_err(pages_error)
         }
-        Engine::Html2Md => html_markdown(&bytes, options.exclude_tags.unwrap_or_default())?,
-    };
-    Ok((resolved, engine, markdown))
+        Engine::OfficeOxide => office_markdown(bytes, kind),
+        Engine::Anydoc => {
+            anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())).map_err(anydoc_error)
+        }
+        Engine::Html2Md => html_markdown(&bytes, options.exclude_tags.unwrap_or_default()),
+    }
 }
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
@@ -4599,6 +4647,37 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
     )
 }
 
+/// One fused HTML pass: the document's own title and its
+/// boilerplate-stripped GFM markdown from the same bytes.
+///
+/// The caller hands the bytes of an HTML document, no resolution step:
+/// the function is the HTML lane's forced-format contract, exactly
+/// `format="html"` on the conversion pair. The title is scanned from the
+/// RAW input before `exclude_tags` reaches the converter, so excluding
+/// `head`/`title` can never erase the very title the caller asked for.
+/// The markdown is the HTML lane's conversion under
+/// `ConvertOptions::exclude_tags` (validated names; `None` or empty is
+/// the identity) with no YAML frontmatter: the page's `<title>` is `.title`,
+/// not body content, and a body that legitimately opens with `---` keeps
+/// its own rule.
+///
+/// One read and one render: [`route`] enforces the lane's input ceiling and
+/// the exclusion contract before either output is built, [`html_title`]
+/// scans, and [`render`] converts, all on the one byte vector.
+/// `max_title_chars` bounds the title's codepoints (the binding validates
+/// it as a positive int; `Some(0)` degenerates to `None`).
+pub fn html_extract(
+    bytes: Vec<u8>,
+    max_title_chars: Option<usize>,
+    options: ConvertOptions<'_>,
+) -> Result<HtmlExtracted, DocumentError> {
+    let (kind, engine, _resolved) =
+        route(&bytes, None, Some("html"), Backend::Auto, None, &options)?;
+    let title = html_title(&bytes, max_title_chars);
+    let markdown = render(engine, bytes, kind, None, &options)?;
+    Ok(HtmlExtracted { title, markdown })
+}
+
 /// The first real HTML `<title>` element's text, or `None` when the
 /// document has no title (or only an empty/whitespace/control one).
 ///
@@ -4611,12 +4690,16 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
 /// elements, and the inert/foreign subtrees. A `<title>` spelling inside
 /// any of them is text, never an element, so the adversarial page
 /// (`<!-- <title>fake</title> -->`, `<script>`/`<style>` strings holding a
-/// fake title, `<noscript>`, nested `<template>`/`<svg>`) yields the
-/// document's own title instead of the embedded one.
+/// fake title, `<noscript>`, nested `<template>`/`<svg>`/`<math>`) yields
+/// the document's own title instead of the embedded one. Foreign content is
+/// read the way a parser reads it, so a template's end tag inside foreign
+/// content ends that template, a breakout tag ends the foreign content, and
+/// an HTML integration point's children are HTML again.
 ///
 /// The scan is single-pass and linear in the input: no DOM, no node
 /// allocation, and the only heap buffers are the extracted text, the
-/// unescaped form of an entity-bearing title, and the collapsed result.
+/// unescaped form of an entity-bearing title, the collapsed result, and the
+/// bounded stack of open parsing contexts.
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
     let html = html_text(bytes);
     let raw = title_text(&html)?;
@@ -4641,54 +4724,594 @@ const RAW_TEXT_ELEMENTS: [&[u8]; 9] = [
     b"plaintext",
 ];
 
-/// The inert/foreign subtrees: real markup, but content a document title
-/// never lives in (a `<template>`'s inert fragment, an SVG's own titles).
-/// They nest, so their skip counts depth.
-const INERT_ELEMENTS: [&[u8]; 2] = [b"template", b"svg"];
+/// The foreign roots: their content is SVG/MathML, not HTML, so HTML's
+/// raw-text and self-closing rules stop applying inside them. Their own
+/// end tags still close them, and a `<title>` inside one is that element's
+/// own title, never the document's.
+const FOREIGN_ROOTS: [&[u8]; 2] = [b"svg", b"math"];
+
+/// SVG's HTML integration points: their children are parsed as HTML again,
+/// so raw-text switching and HTML's ignore-the-slash rule apply under them.
+const SVG_INTEGRATION_POINTS: [&[u8]; 3] = [b"foreignobject", b"desc", b"title"];
+
+/// MathML's text integration points, the same idea for MathML content.
+const MATHML_INTEGRATION_POINTS: [&[u8]; 5] = [b"mi", b"mo", b"mn", b"ms", b"mtext"];
+
+/// The two MathML names that are *not* HTML content as a direct child of a
+/// MathML text integration point: `mglyph` and `malignmark` keep foreign
+/// rules there, the spec's one exception to its own integration points.
+const MATHML_TEXT_EXCEPTIONS: [&[u8]; 2] = [b"mglyph", b"malignmark"];
+
+/// The HTML start tags that open no element, so an element inside an
+/// integration point can only be ended by one whose name is not here.
+const VOID_ELEMENTS: [&[u8]; 18] = [
+    b"area",
+    b"base",
+    b"basefont",
+    b"bgsound",
+    b"br",
+    b"col",
+    b"embed",
+    b"frame",
+    b"hr",
+    b"img",
+    b"input",
+    b"keygen",
+    b"link",
+    b"meta",
+    b"param",
+    b"source",
+    b"track",
+    b"wbr",
+];
+
+/// The select-mode start tags that close the select and are then
+/// reprocessed as HTML content.
+const SELECT_CLOSING_ELEMENTS: [&[u8]; 3] = [b"input", b"keygen", b"textarea"];
+
+/// The start tags whose own insertion clears the parser's `frameset-ok`
+/// flag, besides a non-whitespace character token: after any of them a
+/// `frameset` start tag is a parse error the parser ignores whole, so the
+/// title inside it is an ordinary element. `body` is in the class because
+/// the parser's "after head" rule for an explicit `body` start tag clears
+/// the flag; the implicit body it inserts for other tokens leaves it set,
+/// which is what lets a `<head></head><frameset>` document be a frameset.
+/// `image` is the parser's `img` alias in HTML content, and the void tags
+/// (`area`, `keygen`, `wbr` with `br`/`embed`/`img`) clear it by their own
+/// insertion rule. (`input` is in the class for every type but `hidden`,
+/// which the scan cannot tell apart: it carries no attributes, the same
+/// limit `font` and `annotation-xml` have.)
+///
+/// `template` is the one spec member deliberately absent. Its "in head"
+/// rule clears the flag too, but a parser consults the flag only in "in
+/// body": its "after head" rule accepts a `frameset` start tag
+/// unconditionally. This scan applies the flag at every `frameset` token,
+/// so adding `template` would trade the shape it fixes (an empty template,
+/// then body content, then a frameset — the scan answers no title where a
+/// parser names one) for a worse one that fabricates a title out of a real
+/// frameset document (`<head><template></template></head><frameset>…`).
+/// Settling both needs head/body insertion-mode state the bounded tracker
+/// deliberately does not carry, and an html5lib parity sweep cannot find
+/// the gap: html5lib 1.1 omits the rule itself.
+const FRAMESET_BLOCKING_ELEMENTS: [&[u8]; 24] = [
+    b"applet",
+    b"area",
+    b"body",
+    b"br",
+    b"button",
+    b"dd",
+    b"dt",
+    b"embed",
+    b"hr",
+    b"iframe",
+    b"image",
+    b"img",
+    b"input",
+    b"keygen",
+    b"li",
+    b"listing",
+    b"marquee",
+    b"object",
+    b"pre",
+    b"select",
+    b"table",
+    b"textarea",
+    b"wbr",
+    b"xmp",
+];
+
+/// The HTML start tags that break out of foreign content: a parser closes
+/// the foreign elements and reprocesses the tag as HTML, so a document
+/// title can follow one without the foreign root's own end tag. (`font`
+/// breaks out only with a `color`/`face`/`size` attribute, which the scan
+/// does not inspect: for this scan it is one generic HTML tag among many.)
+const FOREIGN_BREAKOUT_START_TAGS: [&[u8]; 44] = [
+    b"b",
+    b"big",
+    b"blockquote",
+    b"body",
+    b"br",
+    b"center",
+    b"code",
+    b"dd",
+    b"div",
+    b"dl",
+    b"dt",
+    b"em",
+    b"embed",
+    b"h1",
+    b"h2",
+    b"h3",
+    b"h4",
+    b"h5",
+    b"h6",
+    b"head",
+    b"hr",
+    b"i",
+    b"img",
+    b"li",
+    b"listing",
+    b"menu",
+    b"meta",
+    b"nobr",
+    b"ol",
+    b"p",
+    b"pre",
+    b"ruby",
+    b"s",
+    b"small",
+    b"span",
+    b"strong",
+    b"strike",
+    b"sub",
+    b"sup",
+    b"table",
+    b"tt",
+    b"u",
+    b"ul",
+    b"var",
+];
+
+/// The end tags that break out of foreign content, `</br>` and `</p>`: a
+/// parser closes the foreign elements and reprocesses them as HTML.
+const FOREIGN_BREAKOUT_END_TAGS: [&[u8]; 2] = [b"br", b"p"];
+
+/// How the content inside an open element is parsed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// HTML content: raw text switches the tokenizer, and a self-closing
+    /// slash on an HTML element is ignored.
+    Html,
+    /// SVG/MathML content: CDATA sections exist, a self-closing slash
+    /// closes the element, and the breakout tags apply.
+    Foreign,
+}
+
+/// One open element whose content the scan is inside, and whose end tag can
+/// therefore end the skipped region: a skipped root (`template`, or a
+/// foreign `svg`/`math`), an HTML integration point inside a foreign one,
+/// or a foreign element whose name can otherwise close a same-named
+/// tracked ancestor instead of itself.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    /// The end tag name that closes this element.
+    name: &'a [u8],
+    /// How its children are parsed.
+    content: Content,
+}
+
+/// The deepest stack of parsing contexts the scan tracks. Documents nest a
+/// handful of templates and foreign roots; the cap keeps the stack, and the
+/// per-end-tag search through it, bounded on adversarial nesting.
+const MAX_FRAMES: usize = 64;
+
+/// The scan's context tracker: the open elements that change the parsing
+/// rules or end a skipped region, innermost last.
+///
+/// It builds no tree. Elements that neither change the rules nor end a
+/// region are not tracked, so an end tag matching none of them leaves the
+/// stack alone — which is a parser's own answer for an unmatched foreign
+/// end tag. A document nesting past [`MAX_FRAMES`] is a hostile shape, not
+/// a page: tracking stops, and the scan then refuses to name a title rather
+/// than take one from content it can no longer place.
+struct Contexts<'a> {
+    frames: Vec<Frame<'a>>,
+    /// Set when a frame could not be tracked: the stack no longer models
+    /// the document, so no title found from then on can be trusted.
+    overflowed: bool,
+    /// The parser's `frameset-ok` flag: no non-whitespace body text and no
+    /// `pre`/`listing` yet, so a `frameset` start tag still turns the
+    /// document into a frameset document, which can hold no title element
+    /// at all.
+    frameset_ok: bool,
+}
+
+impl<'a> Contexts<'a> {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            overflowed: false,
+            frameset_ok: true,
+        }
+    }
+
+    /// Whether a `frameset` start tag would still make this a frameset
+    /// document.
+    fn frameset_ok(&self) -> bool {
+        self.frameset_ok
+    }
+
+    /// Records body content that would keep a `frameset` start tag from
+    /// starting a frameset document.
+    fn clear_frameset_ok(&mut self) {
+        self.frameset_ok = false;
+    }
+
+    /// How the content at the scan's position is parsed.
+    fn content(&self) -> Content {
+        self.frames
+            .last()
+            .map_or(Content::Html, |frame| frame.content)
+    }
+
+    /// Whether the scan is at the document's top level: HTML content with
+    /// no `template`/`svg`/`math` open.
+    fn at_top_level(&self) -> bool {
+        self.frames.is_empty() && !self.overflowed
+    }
+
+    /// Whether the innermost open element is an HTML integration point of
+    /// the foreign root that holds it, so its children are HTML content.
+    fn at_integration_point(&self) -> bool {
+        self.frames.last().is_some_and(|frame| {
+            frame.content == Content::Html
+                && SVG_INTEGRATION_POINTS
+                    .iter()
+                    .chain(MATHML_INTEGRATION_POINTS.iter())
+                    .any(|point| frame.name.eq_ignore_ascii_case(point))
+        })
+    }
+
+    /// Whether the innermost open element is a MathML text integration
+    /// point, whose `mglyph`/`malignmark` children keep foreign rules.
+    fn at_mathml_text_integration_point(&self) -> bool {
+        self.frames.last().is_some_and(|frame| {
+            frame.content == Content::Html
+                && MATHML_INTEGRATION_POINTS
+                    .iter()
+                    .any(|point| frame.name.eq_ignore_ascii_case(point))
+        }) && self
+            .foreign_root()
+            .is_some_and(|root| root.eq_ignore_ascii_case(b"math"))
+    }
+
+    /// Whether tree construction is in "in select" mode: the innermost open
+    /// element is a select, so almost every start tag is dropped whole and
+    /// a `<title>` token never becomes an element.
+    fn select_mode(&self) -> bool {
+        self.frames.last().is_some_and(|frame| {
+            frame.content == Content::Html && frame.name.eq_ignore_ascii_case(b"select")
+        })
+    }
+
+    /// The nearest foreign root, past generic foreign frames such as a
+    /// foreign `template`. Integration points belong to that root's
+    /// namespace, not to the generic element immediately above them.
+    fn foreign_root(&self) -> Option<&'a [u8]> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|frame| {
+                frame.content == Content::Foreign
+                    && FOREIGN_ROOTS
+                        .iter()
+                        .any(|root| frame.name.eq_ignore_ascii_case(root))
+            })
+            .map(|frame| frame.name)
+    }
+
+    /// Pushes `name` with the context its children get.
+    fn push(&mut self, name: &'a [u8], content: Content) {
+        if self.frames.len() == MAX_FRAMES {
+            self.overflowed = true;
+            return;
+        }
+        self.frames.push(Frame { name, content });
+    }
+
+    /// Pops every foreign frame, leaving the HTML content a breakout lands
+    /// in.
+    fn pop_foreign(&mut self) {
+        while self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.content == Content::Foreign)
+        {
+            self.frames.pop();
+        }
+    }
+
+    /// Closes the innermost open frame named `name`, with everything nested
+    /// inside it. A name no frame carries closes nothing. In HTML content,
+    /// an ordinary end tag cannot jump over an open HTML template, a
+    /// special-element barrier. `</template>` is the deliberate exception.
+    /// Select mode ignores every end tag except `</select>` and that same
+    /// template escape; an outer foreign end tag is not an escape hatch.
+    fn close(&mut self, name: &[u8]) {
+        if self.select_mode()
+            && !name.eq_ignore_ascii_case(b"select")
+            && !name.eq_ignore_ascii_case(b"template")
+        {
+            return;
+        }
+        if let Some(position) = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.name.eq_ignore_ascii_case(name))
+        {
+            if self.content() == Content::Html
+                && !name.eq_ignore_ascii_case(b"template")
+                && self.frames[position + 1..].iter().any(|frame| {
+                    frame.content == Content::Html && frame.name.eq_ignore_ascii_case(b"template")
+                })
+            {
+                return;
+            }
+            self.frames.truncate(position);
+        }
+    }
+}
 
 /// The first real `<title>` element's raw inner text (RCDATA: markup
 /// syntax stays text inside it, so nested tags are not parsed here).
+///
+/// Context is what makes a `<title>` spelling an element: the scan tracks
+/// whether the content at hand is HTML or SVG/MathML, so raw-text
+/// switching, CDATA, self-closing tags, and foreign breakouts are read the
+/// way a parser reads them, including the MathML text integration point's
+/// `mglyph`/`malignmark` exception. It also tracks the two modes where tree
+/// construction drops the token instead of creating an element (a select's
+/// mode, and a frameset document, which holds no title at all). Only the
+/// document's top level can hold its title.
 fn title_text(html: &str) -> Option<&str> {
     let bytes = html.as_bytes();
+    let mut contexts = Contexts::new();
     let mut i = 0;
     while i < bytes.len() {
         let at = i + memchr(b'<', &bytes[i..])?;
+        let content = contexts.content();
+        // Text is what keeps a later `frameset` start tag from turning the
+        // document into a frameset document. Raw-text content never reaches
+        // here (the scan jumps over it whole): a raw-text element's
+        // characters are inserted in the parser's "text" insertion mode,
+        // which leaves `frameset-ok` alone, so such an element blocks a
+        // frameset only through its own start tag, and only when that tag is
+        // in the blocking class. Comment data and attribute values are not
+        // character tokens at all, so they cannot move the flag either.
+        if contexts.frameset_ok() && bytes[i..at].iter().any(|byte| !byte.is_ascii_whitespace()) {
+            contexts.clear_frameset_ok();
+        }
         match bytes.get(at + 1) {
             Some(b'!') => {
                 i = if bytes[at..].starts_with(b"<!--") {
                     skip_comment(bytes, at)?
+                } else if content == Content::Foreign && bytes[at..].starts_with(b"<![CDATA[") {
+                    skip_cdata(bytes, at)?
                 } else {
                     skip_declaration(bytes, at)?
                 };
             }
             Some(b'?') => i = skip_bogus_comment(bytes, at)?,
-            Some(b'/') => i = skip_end_tag(bytes, at)?,
+            Some(b'/') => i = skip_end_tag(bytes, at, &mut contexts)?,
             Some(_) => {
                 let name = tag_name(bytes, at + 1);
                 if !name.first().is_some_and(u8::is_ascii_alphabetic) {
                     // A bare `<` in text (`2 < 3`): not a tag at all.
                     i = at + 1;
+                    continue;
+                }
+                // Only HTML insertion updates this HTML parser flag. A
+                // foreign breakout is returned for reprocessing below and
+                // reaches this check on its next, HTML-content pass.
+                if content == Content::Html
+                    && FRAMESET_BLOCKING_ELEMENTS
+                        .iter()
+                        .any(|tag| name.eq_ignore_ascii_case(tag))
+                {
+                    contexts.clear_frameset_ok();
+                }
+                i = if content == Content::Foreign {
+                    skip_foreign_start_tag(bytes, at, name, &mut contexts)?
+                } else if contexts.select_mode() {
+                    skip_select_start_tag(bytes, at, name, &mut contexts)?
+                } else if name.eq_ignore_ascii_case(b"frameset") {
+                    if contexts.frameset_ok() {
+                        // A frameset document holds no title element, before
+                        // or after its frameset: there is nothing to name.
+                        return None;
+                    }
+                    // Not a frameset document after all: the token is a
+                    // parse error the parser ignores whole.
+                    skip_tag(bytes, at)?
                 } else if name.eq_ignore_ascii_case(b"title") {
-                    return title_element_text(html, at);
+                    if contexts.at_top_level() {
+                        return title_element_text(html, at);
+                    }
+                    // A `<title>` inside a skipped region is that region's
+                    // own RCDATA: its markup is text, and its end tag must
+                    // not be read as the end of the region.
+                    skip_raw_text(bytes, name, at)?
                 } else if RAW_TEXT_ELEMENTS
                     .iter()
                     .any(|raw| name.eq_ignore_ascii_case(raw))
                 {
-                    i = skip_raw_text(bytes, name, at)?;
-                } else if INERT_ELEMENTS
-                    .iter()
-                    .any(|inert| name.eq_ignore_ascii_case(inert))
-                {
-                    i = skip_inert_subtree(bytes, name, at)?;
+                    skip_raw_text(bytes, name, at)?
                 } else {
-                    i = skip_tag(bytes, at)?;
-                }
+                    skip_html_start_tag(bytes, at, name, &mut contexts)?
+                };
             }
             // A trailing `<` with nothing after it: no title follows.
             None => return None,
         }
     }
     None
+}
+
+/// Just past a start tag in "in select" mode, where tree construction drops
+/// almost everything: an option's text is data, a `<title>` token opens no
+/// element and no RCDATA, and the raw-text spellings (`style`, `textarea`,
+/// `plaintext`…) are ordinary text, not tokenizer switches. Only `script`
+/// keeps its raw text, `template` still opens its inert region, and the tags
+/// that close the select are reprocessed as HTML content.
+fn skip_select_start_tag<'a>(
+    bytes: &'a [u8],
+    lt: usize,
+    name: &'a [u8],
+    contexts: &mut Contexts<'a>,
+) -> Option<usize> {
+    if name.eq_ignore_ascii_case(b"select") {
+        // A select start tag inside one closes it and is itself dropped.
+        contexts.close(b"select");
+        return skip_tag(bytes, lt);
+    }
+    if SELECT_CLOSING_ELEMENTS
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+    {
+        // `<input>`, `<keygen>`, `<textarea>`: close the select and
+        // reprocess the token, which may then be a tokenizer switch.
+        contexts.close(b"select");
+        return Some(lt);
+    }
+    if name.eq_ignore_ascii_case(b"script") {
+        return skip_raw_text(bytes, name, lt);
+    }
+    if name.eq_ignore_ascii_case(b"template") {
+        return skip_html_start_tag(bytes, lt, name, contexts);
+    }
+    skip_tag(bytes, lt)
+}
+
+/// Just past an HTML-content start tag, tracking the frame it opens: a
+/// `template` (its content is inert, so no title inside it belongs to the
+/// document), a `select` (its mode drops title tokens whole), a foreign
+/// root, or a frame that only matters because it takes over the parsing
+/// rules from an integration point above it.
+fn skip_html_start_tag<'a>(
+    bytes: &'a [u8],
+    lt: usize,
+    name: &'a [u8],
+    contexts: &mut Contexts<'a>,
+) -> Option<usize> {
+    let (after, self_closing) = scan_tag(bytes, lt)?;
+    let opened = if name.eq_ignore_ascii_case(b"template") {
+        Some(Content::Html)
+    } else if FOREIGN_ROOTS
+        .iter()
+        .any(|root| name.eq_ignore_ascii_case(root))
+    {
+        (!self_closing).then_some(Content::Foreign)
+    } else if contexts.at_mathml_text_integration_point()
+        && MATHML_TEXT_EXCEPTIONS
+            .iter()
+            .any(|exception| name.eq_ignore_ascii_case(exception))
+    {
+        // `mglyph`/`malignmark` as a direct child of a MathML text
+        // integration point are that point's own foreign exception.
+        (!self_closing).then_some(Content::Foreign)
+    } else if name.eq_ignore_ascii_case(b"select") {
+        // A select opens HTML content whose insertion mode drops title
+        // tokens whole.
+        Some(Content::Html)
+    } else if contexts.at_integration_point()
+        && !VOID_ELEMENTS
+            .iter()
+            .any(|void| name.eq_ignore_ascii_case(void))
+    {
+        // An ordinary element opened inside an integration point takes
+        // over the adjusted current node, ending that point's HTML
+        // reading; tracking that one level keeps the exception above
+        // exact without tracking HTML nesting anywhere else.
+        Some(Content::Html)
+    } else {
+        None
+    };
+    if let Some(content) = opened {
+        contexts.push(name, content);
+    }
+    Some(after)
+}
+
+/// Just past a start tag in foreign content, tracking the frame it opens.
+///
+/// Foreign content honours the self-closing slash, so such a tag opens
+/// nothing. A breakout tag closes the foreign content instead and is
+/// returned for reprocessing as HTML. Two kinds of child change the parsing
+/// rules again: a nested foreign root, and an HTML integration point, whose
+/// children are HTML content.
+fn skip_foreign_start_tag<'a>(
+    bytes: &'a [u8],
+    lt: usize,
+    name: &'a [u8],
+    contexts: &mut Contexts<'a>,
+) -> Option<usize> {
+    let (after, self_closing) = scan_tag(bytes, lt)?;
+    if FOREIGN_BREAKOUT_START_TAGS
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+    {
+        contexts.pop_foreign();
+        return Some(lt);
+    }
+    if self_closing {
+        return Some(after);
+    }
+    let content = if FOREIGN_ROOTS
+        .iter()
+        .any(|foreign| name.eq_ignore_ascii_case(foreign))
+    {
+        Some(Content::Foreign)
+    } else if contexts
+        .foreign_root()
+        .is_some_and(|root| is_integration_point(root, name))
+    {
+        Some(Content::Html)
+    } else if name.eq_ignore_ascii_case(b"template")
+        || SVG_INTEGRATION_POINTS
+            .iter()
+            .chain(MATHML_INTEGRATION_POINTS.iter())
+            .any(|point| name.eq_ignore_ascii_case(point))
+    {
+        // These names are generic foreign elements when the current root
+        // does not make them integration points. Track them so their end
+        // tags close themselves, not a same-named HTML/template ancestor.
+        Some(Content::Foreign)
+    } else {
+        None
+    };
+    if let Some(content) = content {
+        contexts.push(name, content);
+    }
+    Some(after)
+}
+
+/// Whether `name` opens an HTML integration point under the foreign root
+/// `root`, so its children are parsed as HTML rather than foreign content.
+fn is_integration_point(root: &[u8], name: &[u8]) -> bool {
+    let points: &[&[u8]] = if root.eq_ignore_ascii_case(b"svg") {
+        &SVG_INTEGRATION_POINTS
+    } else {
+        &MATHML_INTEGRATION_POINTS
+    };
+    points.iter().any(|point| name.eq_ignore_ascii_case(point))
+}
+
+/// Just past a `<![CDATA[…]]>` section, `lt` being its `<`. CDATA exists
+/// only in foreign content, and its body is text through `]]>`, so markup
+/// spelled inside it cannot open or close a frame.
+fn skip_cdata(bytes: &[u8], lt: usize) -> Option<usize> {
+    let body = lt + 9;
+    memchr::memmem::find(bytes.get(body..)?, b"]]>").map(|offset| body + offset + 3)
 }
 
 /// The `<title>` element's inner text, `lt` being its start tag's `<`.
@@ -4810,15 +5433,31 @@ fn skip_tag(bytes: &[u8], lt: usize) -> Option<usize> {
     scan_tag(bytes, lt).map(|(after, _)| after)
 }
 
-/// Just past an end tag. A letter after `</` enters the tag tokenizer;
-/// anything else starts a bogus comment, where quotes have no special
-/// meaning and the first `>` closes it.
-fn skip_end_tag(bytes: &[u8], lt: usize) -> Option<usize> {
-    if bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
-        skip_tag(bytes, lt)
-    } else {
-        skip_bogus_comment(bytes, lt)
+/// Just past an end tag, closing the frames it ends. A letter after `</`
+/// enters the tag tokenizer; anything else starts a bogus comment, where
+/// quotes have no special meaning and the first `>` closes it.
+///
+/// In foreign content `</br>`/`</p>` break out first and are returned for
+/// reprocessing as HTML. Any other end tag closes the innermost frame with
+/// its name, frames below nested ones included: that is how a `</template>`
+/// inside foreign content closes its HTML template ancestor, and how a
+/// foreign end tag matching nothing is ignored.
+fn skip_end_tag<'a>(bytes: &'a [u8], lt: usize, contexts: &mut Contexts<'a>) -> Option<usize> {
+    if !bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic) {
+        return skip_bogus_comment(bytes, lt);
     }
+    let after = skip_tag(bytes, lt)?;
+    let name = tag_name(bytes, lt + 2);
+    if contexts.content() == Content::Foreign
+        && FOREIGN_BREAKOUT_END_TAGS
+            .iter()
+            .any(|tag| name.eq_ignore_ascii_case(tag))
+    {
+        contexts.pop_foreign();
+        return Some(lt);
+    }
+    contexts.close(name);
+    Some(after)
 }
 
 /// Just past a DOCTYPE. Quotes hide `>` only while the tokenizer is in a
@@ -4911,7 +5550,23 @@ fn skip_doctype(bytes: &[u8], lt: usize) -> Option<usize> {
 
 /// Whether an appropriate `</name` end tag starts at `at`.
 fn is_end_tag(bytes: &[u8], at: usize, name: &[u8]) -> bool {
-    bytes.get(at + 1) == Some(&b'/') && tag_name(bytes, at + 2).eq_ignore_ascii_case(name)
+    bytes.get(at + 1) == Some(&b'/') && is_tag(bytes, at + 2, name)
+}
+
+/// Whether the whole tag-name run at `at` is `name`, without walking an
+/// attacker's unterminated name to find out. Script state decisions ask this
+/// at every `<`; scanning to the next delimiter per candidate would make a
+/// run of non-matches quadratic.
+fn is_tag(bytes: &[u8], at: usize, name: &[u8]) -> bool {
+    let Some(end) = at.checked_add(name.len()) else {
+        return false;
+    };
+    bytes
+        .get(at..end)
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+        && bytes
+            .get(end)
+            .is_none_or(|byte| byte.is_ascii_whitespace() || *byte == b'/' || *byte == b'>')
 }
 
 /// The first `</name` at or past `from`, as the index of its `<`.
@@ -4955,10 +5610,7 @@ fn skip_script(bytes: &[u8], lt: usize) -> Option<usize> {
                 state = State::Data;
                 i += 3;
             }
-            State::Escaped
-                if rest.first() == Some(&b'<')
-                    && tag_name(bytes, i + 1).eq_ignore_ascii_case(b"script") =>
-            {
+            State::Escaped if rest.first() == Some(&b'<') && is_tag(bytes, i + 1, b"script") => {
                 state = State::DoubleEscaped;
                 i += 6;
             }
@@ -5030,74 +5682,6 @@ fn skip_comment(bytes: &[u8], lt: usize) -> Option<usize> {
             return Some(gt + 1);
         }
         from = gt + 1;
-    }
-    None
-}
-
-/// Past a whole inert/foreign subtree, `lt` being its start tag's `<`.
-/// Nested opens of the same name are counted (a `<template>` inside a
-/// template, an `<svg>` inside an SVG fragment) and comments are stepped
-/// over, so a tag spelling inside one cannot close the subtree early. The
-/// self-closing spelling closes an `<svg>` (foreign content honours it)
-/// and is ignored on a `<template>` (HTML content does not), exactly as a
-/// parser reads them; `None` = the document ends inside the subtree.
-fn skip_inert_subtree(bytes: &[u8], name: &[u8], lt: usize) -> Option<usize> {
-    let foreign = name.eq_ignore_ascii_case(b"svg");
-    let (mut i, self_closing) = scan_tag(bytes, lt)?;
-    if foreign && self_closing {
-        return Some(i);
-    }
-    let mut depth = 1usize;
-    while i < bytes.len() {
-        let at = i + memchr(b'<', &bytes[i..])?;
-        match bytes.get(at + 1) {
-            Some(b'!') => {
-                i = if bytes[at..].starts_with(b"<!--") {
-                    skip_comment(bytes, at)?
-                } else if foreign && bytes[at..].starts_with(b"<![CDATA[") {
-                    // CDATA exists only in foreign content. Its body is
-                    // text through `]]>`; markup spelled there cannot
-                    // change the surrounding SVG's depth.
-                    let body = at + 9;
-                    memchr::memmem::find(bytes.get(body..)?, b"]]>")
-                        .map(|offset| body + offset + 3)?
-                } else {
-                    skip_declaration(bytes, at)?
-                };
-            }
-            Some(b'?') => i = skip_bogus_comment(bytes, at)?,
-            Some(b'/') => {
-                let after = skip_end_tag(bytes, at)?;
-                if tag_name(bytes, at + 2).eq_ignore_ascii_case(name) {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(after);
-                    }
-                }
-                i = after;
-            }
-            Some(_) => {
-                let child = tag_name(bytes, at + 1);
-                if !foreign
-                    && (child.eq_ignore_ascii_case(b"title")
-                        || RAW_TEXT_ELEMENTS
-                            .iter()
-                            .any(|raw| child.eq_ignore_ascii_case(raw)))
-                {
-                    // HTML raw text inside a template cannot open or close
-                    // template elements. Foreign SVG content has different
-                    // tokenization and deliberately does not take this arm.
-                    i = skip_raw_text(bytes, child, at)?;
-                    continue;
-                }
-                let (after, self_closing) = scan_tag(bytes, at)?;
-                if child.eq_ignore_ascii_case(name) && !(foreign && self_closing) {
-                    depth += 1;
-                }
-                i = after;
-            }
-            None => return None,
-        }
     }
     None
 }
@@ -5701,6 +6285,13 @@ mod tests {
              <title>Real</title>",
             "<svg><svg><title>Logo</title></svg><title>Logo</title></svg><title>Real</title>",
             "<svg><![CDATA[><svg>]]></svg><title>Real</title>",
+            // CDATA is still text when the SVG sits inside a template:
+            // its `</template>` and `<title>` spellings cannot escape it.
+            "<template><svg><![CDATA[></template><title>fake</title>]]></svg></template>\
+             <title>Real</title>",
+            // A template nested in SVG is foreign too: its self-closing
+            // spelling closes there, unlike a template in HTML content.
+            "<template><svg><template/><title>fake</title></svg></template><title>Real</title>",
             // an empty self-closing `<svg/>` closes (foreign content
             // honours the spelling), so the real title after it is found
             "<svg/><title>Real</title>",
@@ -5772,6 +6363,310 @@ mod tests {
         // including one after a literal `</plaintext>` spelling.
         assert_eq!(title_of("<plaintext><title>fake</title>"), None);
         assert_eq!(title_of("<plaintext></plaintext><title>fake</title>"), None);
+    }
+
+    #[test]
+    fn html_title_follows_foreign_context_to_where_the_document_title_is() {
+        // MathML is foreign content: `<math><title>` is that element's own
+        // title, not the document's, so the HTML title after it wins.
+        assert_eq!(
+            title_of("<math><title>math</title></math><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // Foreign content honours a self-closing `<title/>`, so it opens no
+        // RCDATA: the SVG closes, the template closes, and the title after
+        // it is the document's.
+        assert_eq!(
+            title_of("<template><svg><title/></svg></template><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // A `</template>` in foreign content closes its HTML template
+        // ancestor (it pops through the open SVG), so the HTML title that
+        // follows the breakout is the document's, not the `Real` after it.
+        assert_eq!(
+            title_of(
+                "<template><svg><script></template><title>foreign-close</title>\
+                 </script></svg></template><title>Real</title>"
+            ),
+            Some("foreign-close".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_keeps_html_rules_under_a_foreign_integration_point() {
+        // `foreignObject` is an SVG HTML integration point: `<script/>`
+        // there is an open HTML script (the slash is ignored), so its text
+        // runs to EOF and no title is left. This is the control that keeps
+        // the foreign self-closing rule from applying too widely.
+        assert_eq!(
+            title_of(
+                "<template><svg><foreignObject><script/></foreignObject></svg></template>\
+                 <title>Real</title>"
+            ),
+            None
+        );
+        // The same spelling in SVG content proper closes the element, so
+        // the template's end tag is markup again.
+        assert_eq!(
+            title_of("<template><svg><script/></template><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // MathML's text integration points are HTML content too.
+        assert_eq!(
+            title_of("<math><mtext><title>fake</title></mtext></math><title>Real</title>"),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_reads_mglyph_and_malignmark_as_foreign_under_a_mathml_text_point() {
+        // `mglyph`/`malignmark` are the one exception to a MathML text
+        // integration point: as a direct child they are foreign elements,
+        // so a self-closing `<title/>` under one closes instead of opening
+        // HTML RCDATA, and the document title after it is reachable.
+        for name in ["mglyph", "malignmark"] {
+            let page = format!("<math><mtext><{name}><title/></mtext></math><title>Real</title>");
+            assert_eq!(
+                title_of(&page),
+                Some("Real".to_string()),
+                "exception: {name}"
+            );
+        }
+        // Any MathML text integration point carries the exception, and a
+        // non-self-closing exception's own `<title>` is a foreign element,
+        // not the document's.
+        assert_eq!(
+            title_of("<math><mi><mglyph><title/></mi></math><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of(
+                "<math><mtext><mglyph><title>fake</title></mglyph></mtext></math>\
+                 <title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+        // The control: the exception belongs to a DIRECT child. Under an
+        // HTML `span` the tag is an HTML element, so its title's slash is
+        // ignored and RCDATA runs to EOF.
+        assert_eq!(
+            title_of(
+                "<math><mtext><span><mglyph><title/></span></mtext></math>\
+                 <title>Real</title>"
+            ),
+            None
+        );
+        // ...and once the element that took over the adjusted current node
+        // is closed, the direct-child reading is back.
+        assert_eq!(
+            title_of(
+                "<math><mtext><span>x</span><mglyph><title/></mtext></math>\
+                 <title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<math><mtext><br><mglyph><title/></mtext></math><title>Real</title>"),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_drops_title_tokens_in_select_mode() {
+        // A select's insertion mode drops a `<title>` token whole: no
+        // element, no RCDATA, so the document title is the one after it.
+        assert_eq!(
+            title_of("<select><title>fake</title></select><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<select><title/></select><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<select><div><title>fake</title></div></select><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // The raw-text spellings are dropped too, so a `</select>` inside
+        // one is markup again and the title after the select is reachable.
+        for dropped in ["style", "noscript", "iframe", "xmp", "plaintext"] {
+            let page = format!("<select><{dropped}></select><title>Real</title>");
+            assert_eq!(
+                title_of(&page),
+                Some("Real".to_string()),
+                "dropped: {dropped}"
+            );
+        }
+        // `script` and `template` keep their own rules in select mode, and
+        // a title inside the template is its content, not the document's.
+        assert_eq!(
+            title_of("<select><script>x</script><title>fake</title></select><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of(
+                "<select><template><title>fake</title></template></select>\
+                 <title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+        // These tags close the select and are reprocessed, so the title
+        // that follows is an ordinary element again. A reprocessed
+        // `textarea` is raw text, so it is closed before the title.
+        for closer in ["input", "keygen", "textarea></textarea"] {
+            let page = format!("<select><{closer}><title>fake</title></select><title>Real</title>");
+            assert_eq!(
+                title_of(&page),
+                Some("fake".to_string()),
+                "closer: {closer}"
+            );
+        }
+        assert_eq!(
+            title_of("<select><select><title>fake</title></select><title>Real</title>"),
+            Some("fake".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_names_no_title_in_a_frameset_document() {
+        // A frameset start tag that the parser accepts makes this a
+        // frameset document, which can hold no title element at all --
+        // not inside the frameset and not after it.
+        assert_eq!(title_of("<frameset><title>fake</title></frameset>"), None);
+        assert_eq!(title_of("<frameset></frameset><title>Real</title>"), None);
+        assert_eq!(
+            title_of("<div><frameset><title>fake</title></frameset></div><title>Real</title>"),
+            None
+        );
+        // The control: body content keeps the parser's `frameset-ok` flag
+        // false, so the token is ignored whole and the title inside it is
+        // an ordinary HTML title element.
+        assert_eq!(
+            title_of("<p>x</p><frameset><title>fake</title></frameset>"),
+            Some("fake".to_string())
+        );
+        assert_eq!(
+            title_of("<pre><frameset><title>fake</title></frameset>"),
+            Some("fake".to_string())
+        );
+        // ...as does any start tag whose own insertion clears the flag,
+        // and text the scan reads anywhere -- foreign content and a
+        // select's own text included.
+        // Every member of the class is honoured by the scan, derived from the
+        // class itself so the test cannot drift from the rule it pins.
+        for blocking in FRAMESET_BLOCKING_ELEMENTS {
+            let blocking = std::str::from_utf8(blocking).expect("class members are ASCII");
+            let page = format!("<{blocking}></{blocking}><frameset><title>fake</title></frameset>");
+            assert_eq!(
+                title_of(&page),
+                Some("fake".to_string()),
+                "blocking: {blocking}"
+            );
+        }
+        assert_eq!(
+            title_of("<svg>x</svg><frameset><title>fake</title></frameset>"),
+            Some("fake".to_string())
+        );
+        // A foreign element is not HTML insertion and leaves the flag
+        // alone. A breakout start tag is different: it is reprocessed as
+        // HTML, so `img` clears the flag on that second pass.
+        assert_eq!(
+            title_of("<svg><input></input></svg><frameset><title>fake</title></frameset>"),
+            None
+        );
+        assert_eq!(
+            title_of("<svg><img><frameset><title>fake</title></frameset>"),
+            Some("fake".to_string())
+        );
+        // A raw-text element's characters are inserted in the parser's
+        // "text" mode, which leaves `frameset-ok` alone: `script` blocks
+        // nothing, and the frameset it precedes is still accepted.
+        assert_eq!(
+            title_of("<head></head><script>x</script><frameset><title>fake</title></frameset>"),
+            None
+        );
+    }
+
+    #[test]
+    fn html_title_leaves_foreign_content_on_a_breakout_tag() {
+        // `br`, `p`, and the rest of the breakout class close foreign
+        // content and are reprocessed as HTML, so a document title can
+        // follow one even with the foreign root still unclosed.
+        assert_eq!(
+            title_of("<svg><br><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<svg><p><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            title_of("<svg></p><title>Real</title>"),
+            Some("Real".to_string())
+        );
+        // An ordinary foreign child is not a breakout: its end tag keeps
+        // the scan in foreign content, so the foreign title stays skipped.
+        assert_eq!(
+            title_of("<svg><g><title>Logo</title></g><title>Logo</title>"),
+            None
+        );
+    }
+
+    #[test]
+    fn html_title_end_tags_respect_html_template_barriers_and_foreign_names() {
+        // An HTML template below the integration point is a barrier.
+        assert_eq!(
+            title_of(
+                "<svg><foreignObject><template></svg><title>fake</title>\
+                 </template></foreignObject></svg><title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+        // A foreign template's own end tag closes that element, not the
+        // HTML template ancestor with the same name.
+        assert_eq!(
+            title_of(
+                "<template><svg><template></template><title>fake</title>\
+                 </svg></template><title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+        // The same collision rule applies to integration-point names:
+        // MathML's title is foreign, and after its end tag the outer SVG
+        // title is still HTML content, where <script/> stays raw text.
+        assert_eq!(
+            title_of(
+                "<svg><title><math><title></title></math><script/>\
+                 </title></svg><title>Real</title>"
+            ),
+            None
+        );
+        // In select mode an unrelated outer end tag is ignored: it cannot
+        // close the SVG root and expose the select's title token.
+        assert_eq!(
+            title_of(
+                "<svg><foreignObject><select></svg><title>fake</title>\
+                 </select></foreignObject></svg><title>Real</title>"
+            ),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn html_title_tracks_contexts_up_to_its_bound_and_then_names_no_title() {
+        // The tracker models the document up to MAX_FRAMES open contexts.
+        let tracked = format!(
+            "{}<title>Real</title>",
+            "<template>".repeat(64) + &"</template>".repeat(64)
+        );
+        assert_eq!(title_of(&tracked), Some("Real".to_string()));
+        // Past the bound the tracker stops modelling the document, so it
+        // answers no title rather than read content it cannot place.
+        let untracked = format!(
+            "{}<title>fake</title>",
+            "<template>".repeat(65) + &"</template>".repeat(64)
+        );
+        assert_eq!(title_of(&untracked), None);
     }
 
     #[test]
@@ -5900,6 +6795,113 @@ mod tests {
         let mut bom = b"\xef\xbb\xbf".to_vec();
         bom.extend_from_slice(b"<title>Real</title>");
         assert_eq!(html_title(&bom, None), Some("Real".to_string()));
+    }
+
+    /// `exclude_tags` as the owned vector a `ConvertOptions` borrows.
+    fn owned_tags(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(|tag| (*tag).to_string()).collect()
+    }
+
+    #[test]
+    fn html_extract_fuses_the_title_and_the_exclusion_markdown() {
+        // The fused pass answers exactly the pair its two constituents would
+        // answer separately: the standalone scanner's title and the
+        // conversion pair's exclusion markdown, from one byte vector.
+        let excluded = owned_tags(&["nav", "aside", "footer", "script", "style", "noscript"]);
+        let extracted = html_extract(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&excluded),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            extracted.title,
+            html_title(BOILERPLATE_HTML.as_bytes(), None)
+        );
+        assert_eq!(extracted.title.as_deref(), Some("Quarterly report"));
+        assert_eq!(
+            extracted.markdown,
+            html_with_exclusions(&["nav", "aside", "footer", "script", "style", "noscript"]).output
+        );
+        assert!(extracted.markdown.contains("# Pump overhaul"));
+        assert!(!extracted.markdown.contains("legal boilerplate"));
+    }
+
+    #[test]
+    fn html_extract_takes_the_title_before_the_exclusions_run() {
+        // Review Focus #5: excluding `head`/`title` drops the whole head
+        // from the markdown, so a title read after the exclusion would come
+        // back None. The raw-HTML scan runs FIRST, so the title survives
+        // while its element is gone from the body.
+        let excluded = owned_tags(&["head", "title", "style"]);
+        let extracted = html_extract(
+            BOILERPLATE_HTML.as_bytes().to_vec(),
+            None,
+            ConvertOptions {
+                exclude_tags: Some(&excluded),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(extracted.title.as_deref(), Some("Quarterly report"));
+        assert!(
+            !extracted.markdown.contains("Quarterly report"),
+            "the excluded head leaked into the body: {:?}",
+            extracted.markdown
+        );
+    }
+
+    #[test]
+    fn html_extract_emits_no_frontmatter_and_keeps_a_body_horizontal_rule() {
+        // `extract_metadata: false` keeps the page's `<title>` out of the
+        // output (it is `.title`, not body content), so no YAML block opens;
+        // and a body that legitimately OPENS with a rule keeps it: the
+        // leading `---` is the `<hr>`'s own markdown, not frontmatter to
+        // strip.
+        let page = "<html><head><title>Quarterly report</title></head>\
+                    <body><hr><p>Body text</p></body></html>";
+        let extracted =
+            html_extract(page.as_bytes().to_vec(), None, ConvertOptions::default()).unwrap();
+
+        assert_eq!(extracted.title.as_deref(), Some("Quarterly report"));
+        assert!(
+            extracted.markdown.starts_with("---"),
+            "the body's own rule was lost: {:?}",
+            extracted.markdown
+        );
+        assert!(
+            !extracted.markdown.contains("title:"),
+            "YAML frontmatter leaked into the body: {:?}",
+            extracted.markdown
+        );
+        assert!(extracted.markdown.contains("Body text"));
+    }
+
+    #[test]
+    fn html_extract_bounds_the_title_and_enforces_the_lane_ceiling() {
+        let page = BOILERPLATE_HTML.as_bytes().to_vec();
+        let extracted = html_extract(page.clone(), Some(9), ConvertOptions::default()).unwrap();
+        assert_eq!(extracted.title.as_deref(), Some("Quarterly"));
+        assert!(extracted.markdown.contains("# Pump overhaul"));
+
+        // The HTML lane's input ceiling is the conversion pair's, enforced
+        // before either output is built.
+        let what = html_extract(
+            page,
+            None,
+            ConvertOptions {
+                max_bytes: Some(16),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(what.contains("ceiling"), "{what}");
     }
 
     #[test]

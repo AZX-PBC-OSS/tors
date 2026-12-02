@@ -40,6 +40,7 @@ from tors_documents._tors_documents import (
     DocxStructure,
     DocxTable,
     HtmlAnnotation,
+    HtmlExtractResult,
     HtmlGrid,
     HtmlGridCell,
     HtmlNode,
@@ -78,6 +79,7 @@ from tors_documents._tors_documents import PdfClassification as _NativePdfClassi
 # checkouts).
 from tors_documents._tors_documents import __version__ as __version__
 from tors_documents._tors_documents import document_structure as _native_document_structure
+from tors_documents._tors_documents import html_extract as _native_html_extract
 from tors_documents._tors_documents import html_title as _native_html_title
 from tors_documents._tors_documents import page_geometry as _native_page_geometry
 from tors_documents._tors_documents import page_images as _native_page_images
@@ -113,6 +115,7 @@ __all__ = [
     "DocxTable",
     "Format",
     "HtmlAnnotation",
+    "HtmlExtractResult",
     "HtmlGrid",
     "HtmlGridCell",
     "HtmlNode",
@@ -144,6 +147,7 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "document_structure",
+    "html_extract",
     "html_title",
     "page_geometry",
     "page_images",
@@ -336,6 +340,40 @@ def to_text(
     return Format(resolved), text
 
 
+def html_extract(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+    exclude_tags: Sequence[str] | None = None,
+    max_bytes: int | None = None,
+    max_title_chars: int | None = None,
+) -> HtmlExtractResult:
+    """The document's own title and its boilerplate-stripped GFM markdown
+    from ONE read and one native pass (the full contract is the native
+    function's docstring), for HTML ingestion: the caller that wants both
+    answers pays for one file read instead of two.
+
+    The bytes are an HTML document by contract (the HTML lane's
+    forced-format entry). ``exclude_tags=`` drops elements and all of their
+    descendants from the markdown (``HTML_BOILERPLATE_TAGS`` is the
+    ready-made web-page set) and never from the title: ``.title`` is
+    scanned from the raw HTML first, so excluding ``head``/``title`` cannot
+    erase it. ``.markdown`` carries no YAML frontmatter, and a body that
+    legitimately opens with a ``---`` rule keeps it. ``max_title_chars``
+    bounds the title's codepoints (a positive int); ``max_bytes`` binds
+    before any read or copy, and with ``None`` the conversion lane's 32 MiB
+    default ceiling applies on both lanes: a ``path=`` read is refused
+    pre-read, while a ``data=`` call copies first and refuses before the
+    scan or the conversion. Runs GIL-free."""
+    return _native_html_extract(
+        _coerce_path(path),
+        data=data,
+        exclude_tags=exclude_tags,
+        max_bytes=max_bytes,
+        max_title_chars=max_title_chars,
+    )
+
+
 def html_title(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -353,8 +391,14 @@ def html_title(
     Fake titles never win: comments, ``<!DOCTYPE …>``/``<?…?>`` bogus
     comments, the raw-text elements (``<script>``/``<style>``/
     ``<noscript>``/``<textarea>``/``<xmp>``/…), and the inert/foreign
-    subtrees (``<template>``/``<svg>``) are skipped whole, so the first
-    real ``<title>`` element supplies the text. Nested markup is stripped (``Q3 <b>Results</b>``
+    subtrees (``<template>``/``<svg>``/``<math>``) are skipped whole, so the
+    first real ``<title>`` element supplies the text. Foreign content is
+    read as a parser reads it (a ``</template>`` inside it ends the
+    template, a breakout tag ends the foreign content), and a ``<title>``
+    token the tree builder drops (a ``select``'s insertion mode, or a
+    frameset document, which holds no title at all) is no title either.
+    Nested markup is
+    stripped (``Q3 <b>Results</b>``
     reads as ``Q3 Results``), entities are decoded, C0 controls and DEL
     become spaces (a NUL can never reach PostgreSQL), whitespace collapses
     to single spaces, and ``max_chars`` truncates at that many codepoints
