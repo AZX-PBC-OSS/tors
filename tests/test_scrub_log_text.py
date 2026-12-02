@@ -1,6 +1,7 @@
 """Contract gate for ``tors.scrub_log_text``: named-rule, GIL-free log and
 exception-text scrubbing, pinned to the grammar definition it ships with
-(``tests/reference.py``; the four regexes are quoted there and differentially
+(``tests/reference.py``; the compiled regexes there are the definition and
+are differentially
 enforced by ``tests/test_scrub_log_text_parity.py``).
 
 What this gate pins, oracle-derived literal by literal:
@@ -24,38 +25,52 @@ What this gate pins, oracle-derived literal by literal:
   (empty username handled, password ends at the first ``@``, ``\\b`` word
   boundary before the scheme — including the Unicode cases where CPython's
   ``\\w`` and a naive Rust alphanumeric check disagree).
-- uri_query_creds / libpq_conninfo_creds: the password-family connection
-  parameters, ONE pass under two names (the two anchor grammars of the live
+- auth_headers / oauth_tokens / jwt_tokens / presigned_url_sigs: the
+  protocol credential shapes. Each preserves the non-secret frame (header
+  name, scheme, key, delimiter) and masks only the value; ``auth_headers``
+  runs before ``jwt_tokens`` so ``Authorization: Bearer eyJ...`` keeps its
+  frame.
+- uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds: the
+  password-family connection
+  parameters, ONE pass under three names (the anchor grammars and key sets
+  of the live
   chain's single combined regex): ``[?&]name=value`` and the libpq keyword
-  form ``name=value`` (a non-``[A-Za-z0-9_]`` char — or text start — before
-  the name). Names are the five credential parameters
+  form ``name[ \\t]*=[ \\t]*value`` (a non-``[A-Za-z0-9_]`` char — or text
+  start — before the name). Names are the five credential parameters
   (``password``/``passphrase``/``passwd``/``pwd``/``sslpassword``) matched
   CASE-INSENSITIVELY (0.7.0 matched exact lowercase and shipped every other
   casing's value verbatim); the value is a libpq single-quoted string
-  (spaces, ``\\'``/``\\\\`` escapes) or an unquoted token to whitespace/``&``
+  (spaces, ``\\'``/``\\\\`` escapes, SQL's ``''`` doubling), a
+  double-quoted string, or an unquoted token to whitespace/``&``
   — deliberately NOT stopping at ``@`` (0.7.0 did, leaving the tail of a
   password that legally carries one riding after the ``***``). Selecting
-  both names (``rules=None`` included) runs the combined pass once, never
-  two sequential substitutions.
+  any of the names (``rules=None`` included) runs the combined pass once,
+  never two sequential substitutions.
+- secret_tokens / pem_key_truncated: the high-precision secret grammars
+  (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
+  truncated-PEM lane, spliced to ``***`` in ONE unified scan.
 - canonical order: the rules apply pg_detail_lines -> uri_userinfo ->
-  the conninfo pass, each rule a whole pass before the next; the order is a
+  auth_headers -> oauth_tokens -> jwt_tokens -> presigned_url_sigs -> the
+  conninfo pass -> the unified secret pass, each rule a whole pass before
+  the next; the order is a
   contract (a DETAIL deletion can eat the ``@`` a userinfo mask would have
   needed — pinned), duplicates dedupe, caller order is irrelevant.
+  ``rules=None`` is ``LOG_RULES_DEFAULT`` (ten rules); ``LOG_RULES_ALL``
+  adds ``pem_key_truncated``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires — including the ``***`` fixed points, where a rule fires but the
   spliced output equals the input: those return a fresh object.
-- convergence, not strict idempotence: scrubbing the scrubbed output is a
-  fixed point BY the second pass. The one non-idempotence class is
-  cross-rule: a password-param replacement deletes a ``/`` that was
-  capping the userinfo user run, so the second pass finds one more
-  redaction (``x://u?pwd=a/b&:pw@h`` — pinned literally, with oracle
-  parity at both passes); the source chain behaves identically, and the
-  third pass is always the fixed point (pinned over hypothesis).
+- convergence, not strict idempotence: a password-param replacement can
+  delete a ``/`` that was capping the userinfo user run, so a later pass
+  finds one more redaction (``x://u?pwd=a/b&:pw@h`` — pinned literally,
+  with oracle parity at both passes). The source chain behaves
+  identically; no fixed pass count is promised.
 """
 
 from __future__ import annotations
 
 import collections.abc
+import itertools
 import re
 
 import pytest
@@ -63,7 +78,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reference import reference_scrub_log_text
-from tors import scrub_log_text
+from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
 
 # The extended credential-key set's names (the uri_query_creds_extended
 # rule), one spelling for the per-name vectors and the completeness lanes
@@ -91,6 +106,18 @@ PG = ["pg_detail_lines"]
 URI_USER = ["uri_userinfo"]
 URI_QUERY = ["uri_query_creds"]
 LIBPQ = ["libpq_conninfo_creds"]
+AUTH = ["auth_headers"]
+OAUTH = ["oauth_tokens"]
+JWT = ["jwt_tokens"]
+PRESIGNED = ["presigned_url_sigs"]
+
+# A JWT the shape the segment grammar states: three base64url segments,
+# each opened by the base64url spelling of `{"`.
+JWT_TOKEN = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    ".dozjgNryP4J3jVmNHc0FKW3YtV9"
+)
 
 
 class TestPgDetailLines:
@@ -324,7 +351,7 @@ class TestUriQueryCreds:
 
 
 class TestLibpqConninfoCreds:
-    """The fourth named rule (#107): the libpq keyword/value conninfo
+    """The libpq keyword/value conninfo
     anchor grammar of the shared conninfo pass."""
 
     def test_the_keyword_form_needs_neither_scheme_nor_query_delimiter(self) -> None:
@@ -537,6 +564,458 @@ class TestUriQueryCredsExtended:
             assert scrub_log_text(f"?{name}=s3cretVal99&x=1") == f"?{name}=***&x=1"
 
 
+class TestAuthHeaders:
+    def test_raw_header_preserves_the_prefix_and_masks_the_value(self) -> None:
+        assert scrub_log_text("Authorization: Bearer abc.def-123", AUTH) == (
+            "Authorization: Bearer ***"
+        )
+
+    def test_json_and_repr_frames_keep_their_quotes(self) -> None:
+        assert scrub_log_text('"Authorization": "Bearer abc"', AUTH) == (
+            '"Authorization": "Bearer ***"'
+        )
+        assert scrub_log_text("'Authorization': 'Bearer abc'", AUTH) == (
+            "'Authorization': 'Bearer ***'"
+        )
+
+    def test_escaped_frame_keeps_its_escapes(self) -> None:
+        assert scrub_log_text('\\"Authorization\\": \\"Bearer abc\\"', AUTH) == (
+            '\\"Authorization\\": \\"Bearer ***\\"'
+        )
+
+    def test_header_name_and_scheme_are_case_insensitive(self) -> None:
+        assert scrub_log_text("aUTHORIZATION: bEaReR abc", AUTH) == (
+            "aUTHORIZATION: bEaReR ***"
+        )
+
+    def test_token_and_basic_mask_behind_the_header(self) -> None:
+        assert scrub_log_text("Authorization: Token abc123", AUTH) == (
+            "Authorization: Token ***"
+        )
+        assert scrub_log_text("Authorization: Basic dXNlcjpwYXNz", AUTH) == (
+            "Authorization: Basic ***"
+        )
+
+    def test_standalone_bearer_masks_but_standalone_basic_and_token_do_not(self) -> None:
+        assert scrub_log_text("sent bearer abc123 ok", AUTH) == "sent bearer *** ok"
+        # Ordinary prose must survive: only `Bearer` is a standalone scheme.
+        for text in ["Basic information follows", "Token revocation is next"]:
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_the_separator_never_crosses_a_newline(self) -> None:
+        # Horizontal whitespace only: a tab is a separator, a newline is
+        # not (the value would belong to the next line's prose).
+        assert scrub_log_text("Authorization: Bearer\tabc", AUTH) == (
+            "Authorization: Bearer\t***"
+        )
+        assert scrub_log_text("Bearer\tabc", AUTH) == "Bearer\t***"
+        for text in ["Authorization: Bearer\nabc", "Bearer\nabc"]:
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_a_missing_value_or_header_colon_is_identity(self) -> None:
+        for text in ["Authorization: Bearer", "Bearer", "Bearer "]:
+            assert scrub_log_text(text, AUTH) is text, text
+        # A headerless `Authorization` is not a header; the standalone
+        # `Bearer` arm still masks its credential.
+        assert scrub_log_text("Authorization Bearer abc", AUTH) == (
+            "Authorization Bearer ***"
+        )
+
+    def test_identity_when_nothing_fires(self) -> None:
+        text = "no credentials here at all"
+        assert scrub_log_text(text, AUTH) is text
+
+    def test_the_masked_frame_is_a_fixed_point(self) -> None:
+        once = scrub_log_text("Authorization: Bearer abc", AUTH)
+        assert scrub_log_text(once, AUTH) == once
+
+
+class TestOauthTokens:
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "accessToken",
+            "refreshToken",
+            "idToken",
+        ],
+    )
+    def test_every_key_spelling_masks_under_every_delimiter(self, key: str) -> None:
+        for text, expected in [
+            (f"?{key}=tok123&x=1", f"?{key}=***&x=1"),
+            (f"&{key}=tok123", f"&{key}=***"),
+            (f"{key}=tok123", f"{key}=***"),
+            (f"{key}: tok123", f"{key}: ***"),
+            (f'"{key}": "tok123"', f'"{key}": "***"'),
+            (f"'{key}': 'tok123'", f"'{key}': '***'"),
+            (f'\\"{key}\\": \\"tok123\\"', f'\\"{key}\\": \\"***\\"'),
+        ]:
+            assert scrub_log_text(text, OAUTH) == expected, text
+
+    def test_keys_are_case_insensitive(self) -> None:
+        assert scrub_log_text("?ACCESS_TOKEN=x1", OAUTH) == "?ACCESS_TOKEN=***"
+
+    def test_the_value_stops_at_the_query_separator(self) -> None:
+        assert scrub_log_text("?access_token=a1&next=2", OAUTH) == (
+            "?access_token=***&next=2"
+        )
+
+    def test_a_word_char_before_the_key_is_not_an_anchor(self) -> None:
+        for text in ["?xaccess_token=v", "xaccess_token=v"]:
+            assert scrub_log_text(text, OAUTH) is text, text
+
+    def test_empty_value_is_identity(self) -> None:
+        text = "?access_token=&x=1"
+        assert scrub_log_text(text, OAUTH) is text
+
+    def test_the_masked_param_is_a_fixed_point(self) -> None:
+        once = scrub_log_text("?access_token=abc&x=1", OAUTH)
+        assert scrub_log_text(once, OAUTH) == once
+
+
+class TestJwtTokens:
+    def test_a_jws_token_masks_whole(self) -> None:
+        assert scrub_log_text(f"token {JWT_TOKEN} end", JWT) == "token *** end"
+
+    def test_a_three_label_hostname_never_matches(self) -> None:
+        for text in [
+            "a.eyJhbGciOiJIUzI1NiJ9.c.example",
+            "eyJhbGciOiJIUzI1NiJ9.example.com",
+            "service.eyJzdWIiOiIxMjM0NTY3ODkwIn0.cdn.example",
+        ]:
+            assert scrub_log_text(text, JWT) is text, text
+
+    def test_short_or_two_segment_shapes_are_identity(self) -> None:
+        for text in [
+            "eyJa.b.c",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+        ]:
+            assert scrub_log_text(text, JWT) is text, text
+
+    def test_a_word_char_glued_to_the_head_kills_the_boundary(self) -> None:
+        text = f"x{JWT_TOKEN}"
+        assert scrub_log_text(text, JWT) is text
+
+    def test_identity_when_nothing_fires(self) -> None:
+        text = "plain prose with no tokens"
+        assert scrub_log_text(text, JWT) is text
+
+
+class TestPresignedUrlSigs:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "X-Amz-Signature",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "signature",
+            "sig",
+        ],
+    )
+    def test_every_signature_name_masks_under_every_anchor(self, name: str) -> None:
+        for text, expected in [
+            (f"?{name}=abc123&x=1", f"?{name}=***&x=1"),
+            (f"&{name}=abc123", f"&{name}=***"),
+            (f"{name}=abc123", f"{name}=***"),
+        ]:
+            assert scrub_log_text(text, PRESIGNED) == expected, text
+
+    def test_the_url_safe_value_class_is_masked_whole(self) -> None:
+        assert scrub_log_text("?sig=a%2Bb_c-d", PRESIGNED) == "?sig=***"
+
+    def test_case_insensitive_names(self) -> None:
+        assert scrub_log_text("?x-amz-signature=abc", PRESIGNED) == (
+            "?x-amz-signature=***"
+        )
+
+    def test_a_suffix_name_is_not_an_anchor_target(self) -> None:
+        for text in ["?signaturex=abc", "?xsig=abc"]:
+            assert scrub_log_text(text, PRESIGNED) is text, text
+
+    def test_a_plain_key_value_is_not_a_signature(self) -> None:
+        text = "ok=1&user=abc"
+        assert scrub_log_text(text, PRESIGNED) is text
+
+    def test_the_value_class_is_the_url_grammar_not_raw_base64(self) -> None:
+        # The pinned class is `[0-9A-Za-z_%-]+`: percent-encoded signatures
+        # (the URL-correct spelling, and what the cited vendors emit) mask
+        # whole, while a raw base64 `+`/`/` tail stays visible under this
+        # rule alone. The default chain re-masks the `sig` parameter whole
+        # through the extended conninfo pass; the vendor-prefixed names are
+        # hex and have no such tail.
+        assert scrub_log_text("?sig=abc%2Bdef&x=1", PRESIGNED) == "?sig=***&x=1"
+        assert scrub_log_text("?sig=abc+def&x=1", PRESIGNED) == "?sig=***+def&x=1"
+        assert scrub_log_text("?sig=abc+def&x=1") == "?sig=***&x=1"
+        assert scrub_log_text("?X-Amz-Signature=abc%2Bdef", PRESIGNED) == (
+            "?X-Amz-Signature=***"
+        )
+        assert scrub_log_text("?X-Amz-Signature=abc+def", PRESIGNED) == (
+            "?X-Amz-Signature=***+def"
+        )
+
+
+class TestPemKeyTruncated:
+    BLOCK = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz\n-----END RSA PRIVATE KEY-----"
+
+    def test_a_complete_block_keeps_its_normal_span(self) -> None:
+        text = f"{self.BLOCK} tail"
+        assert scrub_log_text(text, ["pem_key_truncated"]) == "*** tail"
+
+    def test_an_unterminated_block_redacts_through_end_of_text(self) -> None:
+        text = "key -----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz"
+        assert scrub_log_text(text, ["pem_key_truncated"]) == "key ***"
+
+    def test_the_lane_is_opt_in(self) -> None:
+        text = "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
+        assert scrub_log_text(text) is text
+        assert scrub_log_text(text, ["secret_tokens"]) is text
+
+
+class TestDefaultRuleSet:
+    def test_rules_none_is_the_default_tuple(self) -> None:
+        text = "Authorization: Bearer abc ?access_token=t1&sig=s1"
+        assert scrub_log_text(text) == scrub_log_text(text, LOG_RULES_DEFAULT)
+
+    def test_the_default_tuple_is_the_ten_high_precision_rules(self) -> None:
+        assert LOG_RULES_DEFAULT == (
+            "pg_detail_lines",
+            "uri_userinfo",
+            "auth_headers",
+            "oauth_tokens",
+            "jwt_tokens",
+            "presigned_url_sigs",
+            "uri_query_creds",
+            "uri_query_creds_extended",
+            "libpq_conninfo_creds",
+            "secret_tokens",
+        )
+        assert LOG_RULES_ALL == LOG_RULES_DEFAULT + ("pem_key_truncated",)
+
+    def test_the_default_chain_runs_every_default_rule(self) -> None:
+        text = (
+            "Authorization: Bearer abc "
+            "?access_token=t1 "
+            f"{JWT_TOKEN} "
+            "?X-Amz-Signature=s1 "
+            "postgres://u:pw@h/db?password=p "
+            "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        )
+        assert scrub_log_text(text) == (
+            "Authorization: Bearer *** "
+            "?access_token=*** "
+            "*** "
+            "?X-Amz-Signature=*** "
+            "postgres://u:***@h/db?password=*** "
+            "***"
+        )
+
+    def test_pem_key_truncated_is_not_in_the_default_chain(self) -> None:
+        text = "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
+        assert scrub_log_text(text) is text
+        assert scrub_log_text(text, LOG_RULES_ALL) == "***"
+
+
+class TestProtocolComposition:
+    def test_authorization_bearer_jwt_keeps_its_frame(self) -> None:
+        # `auth_headers` runs before `jwt_tokens`, so the header and scheme
+        # survive and the value masks whole (rather than the JWT alone).
+        text = f"Authorization: Bearer {JWT_TOKEN}"
+        assert scrub_log_text(text) == "Authorization: Bearer ***"
+        assert scrub_log_text(text, ["jwt_tokens", "auth_headers"]) == (
+            "Authorization: Bearer ***"
+        )
+
+    def test_a_combined_url_masks_every_credential_shape(self) -> None:
+        text = (
+            "https://u:pw@h/p?access_token=a1&X-Amz-Signature=s1&password=p1"
+            "&sas_token=t1"
+        )
+        assert scrub_log_text(text) == (
+            "https://u:***@h/p?access_token=***&X-Amz-Signature=***&password=***"
+            "&sas_token=***"
+        )
+
+    def test_secret_tokens_and_pem_key_truncated_are_one_scan(self) -> None:
+        text = (
+            "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIB"
+        )
+        assert scrub_log_text(
+            text, ["pem_key_truncated", "secret_tokens"]
+        ) == scrub_log_text(text, ["secret_tokens", "pem_key_truncated"])
+        assert scrub_log_text(text, ["secret_tokens", "pem_key_truncated"]) == (
+            "*** ***"
+        )
+
+    def test_caller_order_is_irrelevant_for_the_protocol_rules(self) -> None:
+        text = "Authorization: Bearer abc ?access_token=t1 ?sig=s1"
+        canonical = scrub_log_text(
+            text, ["auth_headers", "oauth_tokens", "presigned_url_sigs"]
+        )
+        for rules in itertools.permutations(
+            ["auth_headers", "oauth_tokens", "presigned_url_sigs"]
+        ):
+            assert scrub_log_text(text, list(rules)) == canonical
+
+    def test_the_unified_secret_pass_is_a_fixed_point(self) -> None:
+        once = scrub_log_text(
+            "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            " -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            LOG_RULES_ALL,
+        )
+        assert scrub_log_text(once, LOG_RULES_ALL) == once
+
+
+class TestProtocolAdversarialDifferential:
+    """Structured attacks on the protocol scanners' exact span semantics.
+
+    Random text almost never spells these long anchors. These generated
+    neighborhoods put quote frames, whitespace, nested token heads, and
+    trailing boundaries next to one another and check the public extension
+    against the ticket's independent regex oracle.
+    """
+
+    def test_auth_header_quote_frames_and_value_boundaries(self) -> None:
+        key_frames = [
+            "Authorization",
+            "Authorization ",
+            "Authorization\t",
+            '"Authorization"',
+            "'Authorization'",
+            '\\"Authorization\\"',
+            "\\'Authorization\\'",
+            '"Authorization" ',
+            'Authorization"',
+        ]
+        for key, after_colon, value_quote, scheme, separator, value, tail in itertools.product(
+            key_frames,
+            ["", " ", "\t"],
+            ["", '"', "'", '\\"', "\\'"],
+            ["Bearer", "Token", "Basic", "bEaReR"],
+            [" ", "\t", "\n"],
+            ["abc123", "a,b", "a\\b", ""],
+            ["", '\\"', ",next", " tail"],
+        ):
+            text = f"{key}:{after_colon}{value_quote}{scheme}{separator}{value}{tail}"
+            assert scrub_log_text(text, AUTH) == reference_scrub_log_text(text, AUTH), text
+
+    def test_oauth_quote_frames_and_delimiter_boundaries(self) -> None:
+        for key, key_quote, before, delim, after, value_quote, value, tail in itertools.product(
+            ["access_token", "REFRESHTOKEN"],
+            ["{}", '"{}"', "'{}'", '\\"{}\\"'],
+            ["", " ", "\t"],
+            ["=", ":"],
+            ["", " ", "\t"],
+            ["", '"', "'", '\\"', "\\'"],
+            ["abc123", "a&b", "a\\b", ""],
+            ["", '\\"', "&next=2", " tail"],
+        ):
+            framed_key = key_quote.format(key)
+            text = f"{framed_key}{before}{delim}{after}{value_quote}{value}{tail}"
+            assert scrub_log_text(text, OAUTH) == reference_scrub_log_text(text, OAUTH), text
+
+    def test_jwt_failed_candidates_and_trailing_boundaries(self) -> None:
+        segment_tails = [
+            "a" * 9,
+            "a" * 10,
+            "eyJ" + "a" * 7,
+            "eyJ" + "a" * 8,
+            "aeyJ" + "a" * 7,
+        ]
+        third_segments = [
+            "a" * 9,
+            "a" * 10,
+            "a" * 10 + "-",
+            "a" * 10 + "-x",
+            "-" + "a" * 10,
+            "a" * 5 + "-" + "a" * 5,
+            "eyJ" + "a" * 7,
+        ]
+        for prefix, first, second, third, following in itertools.product(
+            ["", "x", "-", "é", "."],
+            segment_tails,
+            segment_tails,
+            third_segments,
+            ["", "x", "-", ".", "é", " ", "_"],
+        ):
+            text = f"{prefix}eyJ{first}.eyJ{second}.{third}{following}"
+            assert scrub_log_text(text, JWT) == reference_scrub_log_text(text, JWT), text
+
+    @given(
+        st.lists(
+            st.sampled_from(
+                [
+                    "eyJ",
+                    "a" * 9,
+                    "a" * 10,
+                    "a" * 11,
+                    "-",
+                    "_",
+                    ".",
+                    "x",
+                    "é",
+                    " ",
+                ]
+            ),
+            min_size=1,
+            max_size=24,
+        )
+    )
+    @settings(max_examples=2_000, deadline=None)
+    def test_jwt_nested_candidates_across_multiple_tokens(self, pieces: list[str]) -> None:
+        text = "".join(pieces)
+        assert scrub_log_text(text, JWT) == reference_scrub_log_text(text, JWT), text
+
+    def test_presigned_signature_anchors_and_raw_base64_tails(self) -> None:
+        for name, prefix, value, tail in itertools.product(
+            ["X-Amz-Signature", "X-Amz-Security-Token", "X-Goog-Signature", "signature", "sig"],
+            ["", "x", "-", "_", "é", "?", "&", ";"],
+            ["abc", "", "a+b", "a/b", "a=b", "a%2Bb", "é"],
+            ["", "&x=1", ";x=1", "+tail"],
+        ):
+            text = f"{prefix}{name}={value}{tail}"
+            assert scrub_log_text(text, PRESIGNED) == reference_scrub_log_text(text, PRESIGNED), (
+                text
+            )
+
+    @pytest.mark.parametrize(
+        ("text", "rules"),
+        [
+            ("Author\u0131zation: Token abc", AUTH),
+            ("Author\u0130zation: Token abc", AUTH),
+            ("Authorization: Bas\u0131c abc", AUTH),
+            ("Authorization: Bas\u0130c abc", AUTH),
+            ("Authorization: Ba\u017fic abc", AUTH),
+            ("acce\u017fs_token=abc", OAUTH),
+            ("acce\u017f\u017f_token=abc", OAUTH),
+            ("\u0131d_token=abc", OAUTH),
+            ("\u0130d_token=abc", OAUTH),
+            ("\u017fignature=abc", PRESIGNED),
+            ("s\u0131g=abc", PRESIGNED),
+            ("s\u0130g=abc", PRESIGNED),
+        ],
+    )
+    def test_protocol_names_match_the_oracles_unicode_case_folds(
+        self, text: str, rules: list[str]
+    ) -> None:
+        actual = scrub_log_text(text, rules)
+        expected = reference_scrub_log_text(text, rules)
+        assert actual == expected, (text, actual, expected)
+
+    def test_double_quoted_conninfo_runs_and_escapes(self) -> None:
+        for anchor, open_run, body, close_run in itertools.product(
+            ["password = ", "?password=", "host=db pwd\t=\t"],
+            ['"' * n for n in range(5)],
+            ["a", "a b", "a\\\"b", 'a""b'],
+            ['"' * n for n in range(5)],
+        ):
+            text = f"{anchor}{open_run}{body}{close_run}"
+            assert scrub_log_text(text) == reference_scrub_log_text(text), text
+
+
 class TestConninfoPassRedteam:
     """Adversarial lanes for the conninfo pass under its three names
     (the extended key set included): near-miss names, the value grammar's
@@ -593,7 +1072,7 @@ class TestConninfoPassRedteam:
         )
 
     def test_bit_32_composes_with_secret_tokens_after_it(self) -> None:
-        # ALL=63: the conninfo pass (bit 4/32 anchors) runs BEFORE
+        # The conninfo pass (bit 4/32 anchors) runs BEFORE
         # secret_tokens (bit 16), so a secret-token span inside a
         # conninfo value never gets its own mask (the whole value is
         # already `***`), and the conninfo `***` splice is never
@@ -711,9 +1190,10 @@ class TestRulesParameter:
             scrub_log_text("x", ["pg_detail_lines", "uri_creds"])
         assert str(excinfo.value) == (
             "rules must be one of ('pg_detail_lines', 'uri_userinfo', "
-            "'uri_query_creds', 'uri_query_creds_extended', "
-            "'libpq_conninfo_creds', 'secret_tokens'), "
-            "not \"uri_creds\""
+            "'auth_headers', 'oauth_tokens', 'jwt_tokens', "
+            "'presigned_url_sigs', 'uri_query_creds', "
+            "'uri_query_creds_extended', 'libpq_conninfo_creds', "
+            "'secret_tokens', 'pem_key_truncated'), not \"uri_creds\""
         )
 
     @pytest.mark.parametrize(
@@ -863,7 +1343,19 @@ class TestIdentityReturn:
         assert scrub_log_text(text) is text
 
     def test_each_rule_alone_returns_identity_when_it_does_not_fire(self) -> None:
-        for rules in (PG, URI_USER, URI_QUERY, LIBPQ):
+        for rules in (
+            PG,
+            URI_USER,
+            URI_QUERY,
+            ["uri_query_creds_extended"],
+            LIBPQ,
+            AUTH,
+            OAUTH,
+            JWT,
+            PRESIGNED,
+            ["secret_tokens"],
+            ["pem_key_truncated"],
+        ):
             text = "plain text\nmore of it"
             assert scrub_log_text(text, rules) is text, rules
 
@@ -988,10 +1480,10 @@ class TestHypothesisInvariants:
     @settings(max_examples=300)
     def test_never_raises_and_converges_by_the_second_pass(self, text: str) -> None:
         # Convergence, not strict idempotence: a param replacement can
-        # delete a `/` that was blocking a userinfo match, so the second
-        # pass may find one more redaction (the corner pinned literally
-        # below); the third pass is the fixed point. The source chain
-        # behaves identically — the parity harness pins both passes.
+        # delete a `/` that was blocking a userinfo match, so a later pass
+        # may find one more redaction (the corner pinned literally below).
+        # The source chain behaves identically — the parity harness pins
+        # both passes, and this corpus reaches its fixed point on the third.
         once = scrub_log_text(text)
         twice = scrub_log_text(once)
         assert scrub_log_text(twice) == twice
@@ -1031,7 +1523,7 @@ class TestHypothesisInvariants:
             assert scrub_log_text(f"?{name}={payload}&x=1") == f"?{name}=***&x=1", name
 
     def test_the_param_mask_can_unblock_a_userinfo_match_on_pass_two(self) -> None:
-        """The one documented non-idempotence class, pinned literally
+        """A documented cross-rule non-idempotence class, pinned literally
         with oracle parity at BOTH passes: pass 1's param value eats the
         `/` that was capping the userinfo user run (`u?pwd=a` stops at
         the `/`), so pass 2's user class spans the `***` and the `&`

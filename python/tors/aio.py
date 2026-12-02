@@ -32,9 +32,13 @@ both truncate spellings, ``strip_controls``, ``scrub_log_text``,
 ``word_bounds``/``sentence_bounds``, the search/replace family
 ``find_patterns``/``count_matches``/``replace_many``/
 ``replace_many_masked``, and the code-block family
-``extract_code_blocks``/``strip_code_fences``); each a single native pass
-whose cost scales with its input (``scrub_log_text``: four linear scans +
-splice under one ``py.detach``), e.g. ``finalize`` over a 12 MiB
+``extract_code_blocks``/``strip_code_fences``, and the evasion-folding
+pair ``strip_invisible``/``fold_with_offsets``: one detached pass over
+the whole text that can allocate an output string, and for
+``fold_with_offsets`` an O(text) offset vector beside it); each a single
+native pass whose cost scales with its input (``scrub_log_text``: the
+canonical multi-rule scan chain + splice under one ``py.detach``), e.g.
+``finalize`` over a 12 MiB
 document. Exception-size guidance: ``scrub_log_text``'s error-path inputs
 are KiB-scale (a single message/traceback scrubs in microseconds, well
 under the hop cost — prefer the sync spelling there); its ``aio`` twin is
@@ -83,6 +87,14 @@ in one ``asyncio.to_thread`` when the stream is co-scheduled or
 CPU-heavy. A whole-text async repair already exists as
 ``await tors.aio.repair_json(...)``.
 
+The fold family's two predicate/array siblings stay sync-only for the
+mirror-image reason: ``has_visible_ink`` normally answers on the first
+visible scalar and allocates nothing, and ``unfold_spans`` is O(spans)
+index arithmetic over a span list a detector already built, so neither
+normally carries a whole-text pass for the hop to hide.
+``strip_invisible`` and ``fold_with_offsets`` are the pair that can walk
+and allocate the whole text.
+
 The signatures are identical to the sync spellings (pinned by
 tests/test_aio.py against the live functions, and the stub ``aio.pyi``
 is checked against ``__init__.pyi`` by the same gate); keyword-only
@@ -111,11 +123,13 @@ __all__: list[str] = []
 # decode_utf8/finalize_utf8/decode_utf16, b64_encode_bytes/b64_decode,
 # both truncate spellings, strip_controls, scrub_log_text, scrub_pii (and
 # its report twin), word_bounds/sentence_bounds, the search/replace family
-# (find_patterns, count_matches, replace_many, replace_many_masked), and
-# the code-block family (extract_code_blocks, strip_code_fences): each a
+# (find_patterns, count_matches, replace_many, replace_many_masked), the
+# code-block family (extract_code_blocks, strip_code_fences), and the
+# evasion-folding pair (strip_invisible, fold_with_offsets; the second
+# can allocate an O(text) offset vector beside the folded text): each a
 # single native pass
-# whose cost scales with its input (scrub_log_text: four linear scans + splice under
-# one py.detach), the 12 MiB-document shape this module exists
+# whose cost scales with its input (scrub_log_text: the canonical multi-rule
+# scan chain + splice under one py.detach), the 12 MiB-document shape this module exists
 # for). Microsecond-scale calls over short strings (the normalization
 # forms, html_unescape, quote/unquote, the utf8/utf16 validity booleans and
 # json_is_valid (whose 1 MiB ceiling scans sub-millisecond, the
@@ -163,6 +177,7 @@ _WRAPPED = (
     "finalize",
     "finalize_utf8",
     "find_patterns",
+    "fold_with_offsets",
     "get_close_matches",
     "ground_sentences",
     "grounding_coverage",
@@ -197,6 +212,7 @@ _WRAPPED = (
     "similarity_ratio",
     "strip_code_fences",
     "strip_controls",
+    "strip_invisible",
     "tf_idf",
     "truncate_ellipsis",
     "truncate_to_bounds",

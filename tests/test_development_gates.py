@@ -264,7 +264,9 @@ def _dry_run_test_target(path: str) -> str:
 def test_make_test_falls_back_to_cargo_test_without_nextest(tmp_path: Path) -> None:
     output = _dry_run_test_target(str(tmp_path))
 
-    assert "cargo test --locked --no-default-features\n" in output
+    assert "cargo test --locked --no-default-features --features full,python\n" in output
+    assert "cargo test --locked --no-default-features --features full,documents\n" in output
+    assert "cargo test --locked --lib --no-default-features --features redaction,utf16\n" in output
     assert "cargo nextest" not in output
 
 
@@ -273,4 +275,9 @@ def test_make_test_prefers_nextest_when_it_is_on_path(tmp_path: Path) -> None:
 
     output = _dry_run_test_target(str(tmp_path))
 
-    assert "cargo nextest run --locked --no-default-features\n" in output
+    assert "cargo nextest run --locked --no-default-features --features full,python\n" in output
+    assert "cargo nextest run --locked --no-default-features --features full,documents\n" in output
+    assert (
+        "cargo nextest run --locked --lib --no-default-features --features redaction,utf16\n"
+        in output
+    )

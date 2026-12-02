@@ -4,7 +4,7 @@ use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::detached_transform;
-use crate::pii_impl::{self, KeyFamily, PiiRules, SpanKind};
+use crate::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use crate::py::_borrow::bounded_str_list;
 
 /// The `rules=`/`families=` extraction: the two list parameters are
@@ -33,13 +33,15 @@ fn bounded_str_vec(function: &str, param: &str, items: &Bound<'_, PyAny>) -> PyR
     Ok(out)
 }
 
-/// The `rules=` parameter's three accepted spellings, the same
+/// The `rules=` parameter's closed set, the same
 /// closed-set-of-strings convention as `errors=`/`boundary=` (anything
 /// else is a `ValueError` naming the accepted set, the
-/// `unicodedata.normalize` form-argument convention). `None` is every
-/// rule in the canonical order; duplicates dedupe and caller order is
-/// irrelevant, so the parse folds the names straight into the rule flags
-/// (the family mask is resolved separately: `parse_key_families`).
+/// `unicodedata.normalize` form-argument convention). `None` is
+/// `PII_RULES_DEFAULT` — the two contact rules plus the keys rule, and
+/// NO structured rule (those are opt-in); duplicates dedupe and caller
+/// order is irrelevant, so the parse folds the names straight into the
+/// rule flags (the family mask is resolved separately:
+/// `parse_key_families`).
 pub(crate) fn parse_pii_rules(rules: Option<Vec<String>>) -> PyResult<PiiRules> {
     let Some(names) = rules else {
         return Ok(PiiRules::BOTH);
@@ -49,15 +51,27 @@ pub(crate) fn parse_pii_rules(rules: Option<Vec<String>>) -> PyResult<PiiRules> 
         phone: false,
         keys: false,
         key_families: pii_impl::KEY_FAMILY_MASK_ALL,
+        structured: pii_impl::StructuredRules::NONE,
     };
     for name in &names {
         match name.as_str() {
             "contact_email" => parsed.email = true,
             "contact_phone" => parsed.phone = true,
             "api_keys" => parsed.keys = true,
+            "iban" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::Iban),
+            "credit_card" => {
+                parsed.structured = parsed.structured.with(pii_impl::StructuredRule::CreditCard);
+            }
+            "us_ssn" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::UsSsn),
+            "ipv4" => parsed.structured = parsed.structured.with(pii_impl::StructuredRule::Ipv4),
             _ => {
+                let accepted = pii_impl::PII_RULES_ALL_NAMES
+                    .iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(PyValueError::new_err(format!(
-                    "rules must be one of ('contact_email', 'contact_phone', 'api_keys'), not {name:?}"
+                    "rules must be one of ({accepted}), not {name:?}"
                 )));
             }
         }
@@ -65,8 +79,8 @@ pub(crate) fn parse_pii_rules(rules: Option<Vec<String>>) -> PyResult<PiiRules> 
     Ok(parsed)
 }
 
-/// The `families=` parameter's closed set: the fourteen
-/// `tors.KEY_FAMILIES` names, spelled from the single
+/// The `families=` parameter's closed set: the `tors.KEY_FAMILIES` names,
+/// spelled from the single
 /// `KEY_FAMILY_NAMES` source so the unknown-name error can never drift
 /// from the tuple. `None` is every family this version knows (the set
 /// grows on new families — callers needing stability list names
@@ -77,7 +91,7 @@ pub(crate) fn parse_pii_rules(rules: Option<Vec<String>>) -> PyResult<PiiRules> 
 /// the argument boundary even when `api_keys` is not in the active
 /// rules, where a VALID selection is then simply ignored (an irrelevant
 /// knob never errors late).
-pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u16> {
+pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u32> {
     let Some(names) = families else {
         return Ok(pii_impl::KEY_FAMILY_MASK_ALL);
     };
@@ -86,7 +100,7 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u16>
             "families selects no key families; use None for all or list names",
         ));
     }
-    let mut mask = 0u16;
+    let mut mask = 0u32;
     for name in &names {
         match KeyFamily::ALL.iter().find(|f| f.name() == name.as_str()) {
             Some(f) => mask |= f.bit(),
@@ -106,12 +120,15 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u16>
 }
 
 /// `tors.scrub_pii`: replace contact material (email addresses, phone
-/// numbers) and credential material (the evidence-backed
-/// api-key families) inside free text with correlation tokens —
+/// numbers), credential material (the evidence-backed
+/// api-key families) and — opt-in — checksum/structurally validated
+/// identifiers (payment cards, US SSNs, IBANs, IPv4 addresses) inside
+/// free text with correlation tokens —
 /// `@domain~digest` for an email, `prefix~digest` for a phone number (a
 /// `+`-led match keeps its dialling prefix, the first three code
 /// points; a domestic match keeps the digest alone (its head digits
-/// are the area code), `<family prefix>~digest` for a key, in one
+/// are the area code), `<family prefix>~digest` for a key, and
+/// `cc`/`ssn`/`iban`/`ipv4` + `~digest` for a structured match — in one
 /// GIL-released pass, the
 /// scrub an error excerpt or rejection message needs before it reaches
 /// telemetry, the one store a data purge cannot reach. The contact rules
@@ -121,25 +138,31 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u16>
 /// contract and its documented corners: the re-fire corner — re-scrub
 /// once to a fixed point — and the salt trade-off).
 ///
-/// `rules=None` applies every rule in the canonical order — the keys
-/// substitution FIRST (a key's tail can spell a dash-separated domestic
-/// phone run and a whole key an email local part, so the credential must
-/// be eaten before the contact passes scan), then email, then phone over
-/// its result (an email's local part may itself contain a `+`-led digit
-/// run); `[]` is the identity (the original object); each name restricts
-/// to that rule. `families=None` (the default) scrubs every key family
+/// `rules=None` applies `PII_RULES_DEFAULT` — the keys substitution FIRST
+/// (a key's tail can spell a dash-separated domestic phone run and a
+/// whole key an email local part, so the credential must be eaten before
+/// the contact passes scan), then email, then the ONE opt-in structured
+/// pass, then phone over its result (an email's local part may itself
+/// contain a `+`-led digit run); `[]` is the identity (the original
+/// object); each name restricts to that rule. The four structured rules
+/// are opt-in (`PII_RULES_STRUCTURED`, `PII_RULES_ALL`) and each
+/// validates before it fires; the structured pass runs BEFORE the phone
+/// pass, so the domestic group re-cut cannot rewrite a digit window
+/// inside a spaced candidate (a spaced IBAN is one `iban~` token, not
+/// two phone tokens) and a structured token's digest tail is a phone
+/// breaker afterwards. `families=None` (the default) scrubs every key family
 /// this version knows; a list selects exactly those families (the
 /// `tors.KEY_FAMILIES` names — unknown names and `[]` are `ValueError`s,
 /// and the selection is ignored when `api_keys` is not active).
-/// `salt=None` resolves PER RULE: the contact rules keep
-/// tors's documented default constant and the keys rule its own
-/// `"tors/scrub_keys/v1"` tag (a fixed, non-secret domain-separation
-/// tag per rule: a key digest can never alias a contact digest; a KNOWN
-/// salt still leaves candidate-list confirmation possible — the tokens
-/// are redaction, not pseudonymization crypto; deployments that care
-/// pass their own salt, and a consumer migrating from an unsalted
-/// scrubber passes `salt=""` to keep its token values byte-identical for
-/// every rule).
+/// `salt=None` resolves to ONE unified default tag,
+/// `"tors/scrub_pii/v1"`, for EVERY rule — contacts, keys and the
+/// structured rules share it (a fixed, non-secret, versioned
+/// domain-separation tag: a KNOWN salt still leaves candidate-list
+/// confirmation possible — the tokens are redaction, not
+/// pseudonymization crypto; deployments that care pass their own salt,
+/// and a consumer migrating from an unsalted scrubber passes `salt=""`
+/// to keep its token values byte-identical for every rule). An explicit
+/// `salt=` overrides that default uniformly.
 ///
 /// Identity-return contract: `tors.scrub_pii(s, ...) is s` exactly when
 /// no active rule matches. Lone surrogates are refused at the argument
@@ -151,7 +174,7 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u16>
 ///
 /// GIL model: `detached_transform`'s shape, the same as
 /// `strip_controls` — the text borrow and the rule/salt/family
-/// validation under the GIL, then the whole multi-rule pass (all three
+/// validation under the GIL, then the whole multi-rule pass (all four
 /// scans, every splice, every digest — the keys pass rides the same
 /// single detach, no new GIL class) under one `py.detach`, then either
 /// the identity return (zero allocation, zero marshalling) or the O(output)
@@ -177,34 +200,32 @@ pub fn scrub_pii(
     };
     let mut rules = parse_pii_rules(rules)?;
     rules.key_families = parse_key_families(families)?;
-    // salt=None resolves per rule — the contact tag and the keys tag —
-    // while an explicit string ("" included) salts every rule alike.
-    let (contact_salt, keys_salt) = match salt {
-        None => (pii_impl::DEFAULT_SALT, pii_impl::KEYS_DEFAULT_SALT),
-        Some(s) => (s, s),
-    };
-    detached_transform(py, text, |s| {
-        pii_impl::scrub_pii(s, rules, contact_salt, keys_salt)
-    })
+    // salt=None is the one unified default tag; an explicit string (""
+    // included) salts every rule alike.
+    let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
+    detached_transform(py, text, |s| pii_impl::scrub_pii(s, rules, salt))
 }
 
 /// `tors.scrub_pii_report`: the same scrub as `tors.scrub_pii` for the
 /// same arguments (`report["text"] == scrub_pii(...)`, byte-exact —
 /// asserted by the fuzz target over arbitrary input), plus the
-/// accounting: `redacted` (per-rule counts plus per-family counts —
+/// accounting: `redacted` (per-rule counts — including the structured
+/// rules under their own names — plus per-family counts —
 /// lowercase family names, absent types omitted), `skipped` (families
 /// NOT in the active selection that would have matched anyway —
 /// detection ran, redaction did not; the "we preserved a JWT, log it
 /// separately" signal; always `{}` when `families=None`), and `spans`
 /// (ordered by start, codepoint indices into the INPUT text, each
-/// `{"type": ..., "start": ..., "end": ...}` with `type` a rule name or
-/// `api_keys:<family>`). Empty input is the empty accounting:
+/// `{"type": ..., "start": ..., "end": ...}` with `type` a rule name
+/// (`contact_email`, `contact_phone`, `iban`, `credit_card`, `us_ssn`,
+/// `ipv4`) or `api_keys:<family>`). Empty input is the empty accounting:
 /// `{"text": "", "redacted": {}, "skipped": {}, "spans": []}`.
 ///
 /// Span coordinates are input coordinates: the keys pass runs on the
-/// input directly, and the email/phone passes' spans are mapped back
-/// through each substitution's offset map (see `src/pii_impl.rs`'
-/// `map_back`: a token's verbatim head maps to its source bytes, its
+/// input directly, and the email/structured/phone passes' spans are
+/// mapped back
+/// through each substitution's offset map (see `src/pii_impl.rs`'s
+/// `BackMap`: a token's verbatim head maps to its source bytes, its
 /// digest half collapses to the replaced span's end — so a match that
 /// began inside a prior token's digest is recorded from that token's
 /// input end, and a match that ran into a token's verbatim head
@@ -240,27 +261,32 @@ pub fn scrub_pii_report(
     };
     let mut rules = parse_pii_rules(rules)?;
     rules.key_families = parse_key_families(families)?;
-    let (contact_salt, keys_salt) = match salt {
-        None => (pii_impl::DEFAULT_SALT, pii_impl::KEYS_DEFAULT_SALT),
-        Some(s) => (s, s),
-    };
+    let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
     let s = text.to_str()?;
     // The whole recorded pipeline under one detach: the scrub, the
     // counts, and the spans with byte offsets rendered to codepoint
     // indices (one linear walk — spans are few, inputs can be MiBs).
-    let (out_text, email_count, phone_count, key_counts, skipped_counts, char_spans) =
-        py.detach(|| {
-            let rep = pii_impl::scrub_pii_report(s, rules, contact_salt, keys_salt);
-            let char_spans = render_char_spans(s, &rep.spans);
-            (
-                rep.text,
-                rep.email_count,
-                rep.phone_count,
-                rep.key_counts,
-                rep.skipped_counts,
-                char_spans,
-            )
-        });
+    let (
+        out_text,
+        email_count,
+        phone_count,
+        key_counts,
+        structured_counts,
+        skipped_counts,
+        char_spans,
+    ) = py.detach(|| {
+        let rep = pii_impl::scrub_pii_report(s, rules, salt);
+        let char_spans = render_char_spans(s, &rep.spans);
+        (
+            rep.text,
+            rep.email_count,
+            rep.phone_count,
+            rep.key_counts,
+            rep.structured_counts,
+            rep.skipped_counts,
+            char_spans,
+        )
+    });
     let redacted = PyDict::new(py);
     if email_count > 0 {
         redacted.set_item("contact_email", email_count)?;
@@ -274,6 +300,11 @@ pub fn scrub_pii_report(
     for (i, &c) in key_counts.iter().enumerate() {
         if c > 0 {
             redacted.set_item(KeyFamily::ALL[i].name(), c)?;
+        }
+    }
+    for (i, &c) in structured_counts.iter().enumerate() {
+        if c > 0 {
+            redacted.set_item(StructuredRule::ALL[i].name(), c)?;
         }
     }
     let skipped = PyDict::new(py);
@@ -312,6 +343,7 @@ fn render_char_spans(text: &str, spans: &[pii_impl::ReportSpan]) -> Vec<(String,
                 SpanKind::Email => "contact_email".to_string(),
                 SpanKind::Phone => "contact_phone".to_string(),
                 SpanKind::Key(f) => format!("api_keys:{}", f.name()),
+                SpanKind::Structured(r) => r.name().to_string(),
             };
             (s.start, s.end, kind)
         })

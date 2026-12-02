@@ -8,8 +8,10 @@ about and safe to call from anywhere: no handle to manage, no invalidation to
 think about, no stale cache.
 
 `CompiledLemmaDict` is one narrow exception; `CompiledPatterns` (a fixed
-pattern list compiled once) is the other. `tf_idf`, `bm25_rank`, and
-`apply_pipeline` accept an optional caller-supplied `lemma_dict`: a
+pattern list compiled once) and the redaction pair `CompiledRedactor` /
+`CompiledKeyMatcher` (a declarative rule spec compiled once) are the other
+two. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
+caller-supplied `lemma_dict`: a
 `word -> lemma` map. A raw `dict[str, str]` is re-materialized into a Rust
 `HashMap` on every call, and for a realistic multi-thousand-entry lemma table
 that cost is measured, not theoretical: roughly 1.4ms per call on a
@@ -18,9 +20,29 @@ which can make repeated small calls slower than the equivalent pure-Python
 loop. `CompiledLemmaDict` builds that `HashMap` once and hands back an
 immutable, cheaply cloned handle: the same `re.compile()` shape the stdlib
 already uses for a comparable problem. It exists for this one measured cost
-and does not reopen the case for a general pipeline object; beyond its
-sibling `CompiledPatterns`, nothing else in this library gets a persistent
-handle.
+and does not reopen the case for a general pipeline object; `CompiledPatterns`
+is its search-side twin (one automaton instead of one string list per call).
+Beyond these exceptions, nothing else in this library gets a persistent handle.
+
+The third exception is the one that needs arguing, because it is a rule
+*spec* surface rather than a pre-built list: `CompiledRedactor` compiles a
+caller's declarative rules (a marker plus a bounded tail, a bounded segment
+sequence, a trigger plus a value, `key = value`, and atomic built-in rules)
+once, and `CompiledKeyMatcher` compiles one key set against one matching
+mode. They exist for two costs a per-call surface cannot amortize. First,
+compilation is where every refusal lives — a budget overrun, a validator
+the scan cannot sweep linearly, a `mask_capture` on a rule that has no
+capture — so an invalid spec fails once, at build time, instead of on
+every call. Second, the compiled form is what makes the strict per-stage
+pipeline (candidates, allowlist/validator filter, overlap resolution, one
+splice) a fixed, O(n) operation: each stage knows its automaton and its run
+bounds up front. Neither handle stores per-call state; they are immutable,
+shareable across threads, and hold nothing from the text they have seen.
+What they do not do is reopen the pattern-language question: their
+vocabulary is the closed, declarative one the API reference documents (no
+regex syntax, no backreferences, no lookaround — see the next section), and
+a rule shape that cannot be expressed stays inexpressible rather than
+growing a syntax.
 
 The random-generation family is the doctrine's strongest case, not an
 exception: even its entropy source is stateless. The unseeded spelling draws
@@ -44,15 +66,22 @@ The cuts below are decisions, not oversights:
   same principle on the validation side — plain strings of permitted
   codepoints (data, not patterns: no ranges, escapes, or classes), and the
   Unicode-category classes (`\w`) that would need property tables stay out.
+  `CompiledRedactor`'s rules are the same cut on the extension axis: a
+  caller can declare *which* closed shapes to look for (a marker plus a
+  charset-bounded tail, a bounded segment sequence, a trigger phrase plus a
+  horizontal separator plus a value, a `key = value` shape, a built-in rule),
+  but not a pattern language — no quantifier syntax, alternation,
+  backreferences, or lookaround, and a validator is one of nine named
+  pure-Rust predicates rather than a callback. A shape the vocabulary cannot
+  express is a new rule kind with its own pinned contract, not a new syntax.
   The pinned `CHARSET_*` constants carry that principle one step further:
   the common alphabets (base62, unpadded base64url, hex lower/upper/mixed)
   published once as module constants — lexical data, not N wrapper
   functions around the single engine — and the bundled-lemma-data cut below
   is about per-language datasets, not about naming a 16-codepoint hex
   alphabet. The same cut is why `scrub_log_text`'s rules
-  are a closed set of *names* (`pg_detail_lines`, `uri_userinfo`,
-  `uri_query_creds`, `uri_query_creds_extended`, `libpq_conninfo_creds`),
-  not patterns: each rule is a
+  are the closed set of eleven *names* in the API reference, not patterns:
+  each rule is a
   call-site regex the
   scrub exists to implement, hand-rolled in Rust and pinned byte-identical
   to the quoted grammar — a caller-supplied pattern language
@@ -63,8 +92,11 @@ The cuts below are decisions, not oversights:
   `scrub_pii`) follows the same charter from the other direction: each is
   a hand-rolled scanner for one pinned grammar (a ported call-site
   contract), never a general pattern surface. `scrub_pii`'s rule set is
-  the closed three-name set — the ported contact pair (email addresses
-  and `+`-led phone numbers) plus the api_keys credential families —
+  the closed seven-name set — the ported contact pair (email addresses
+  and `+`-led phone numbers), the api_keys credential families, and the
+  four OPT-IN structured rules (`credit_card`, `us_ssn`, `iban`,
+  `ipv4`: checksum/structurally validated identifiers that cannot be
+  told from order numbers by shape) —
   where the contact pair is the adopted telemetry-safety module's own
   contract and the key families are their own evidence-backed closed set
   (five private consumers; a follow-up contract that landed as its own

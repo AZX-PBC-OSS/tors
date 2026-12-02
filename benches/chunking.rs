@@ -31,9 +31,9 @@
 //! own cells so the criterion numbers stay comparable with the
 //! `tools/bench_chunking.py` wall-time table.
 //!
-//! Run locally with `cargo bench --no-default-features --bench chunking`.
+//! Run locally with `cargo bench --no-default-features --features full --bench chunking`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no chunking-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within this bench's
@@ -342,7 +342,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
 /// (the realistic tokenizer-offsets shape), built once per size outside
 /// the measured loop. Budget 200 tokens: several sentences per chunk,
 /// the realistic context-window shape. Run locally with
-/// `cargo bench --no-default-features --bench chunking`.
+/// `cargo bench --no-default-features --features full --bench chunking`.
 fn bench_chunk_budget(c: &mut Criterion) {
     let mut group = c.benchmark_group("chunk_to_budget");
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024] {

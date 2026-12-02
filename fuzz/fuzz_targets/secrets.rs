@@ -3,24 +3,25 @@
 //! full-output differential, the strongest shape (the `pii` target's
 //! discipline over the secret-token grammars):
 //!
-//! * The oracle side of this harness transcribes the five grammars in
-//!   char space, per position, in the scanner's own order (the shared
-//!   boundary gate, then the prefix table, then the legacy hex class,
-//!   then PEM): the AWS 16-minimum tail consumed maximally (one long
-//!   key — the idempotence contract; a shorter run is the near-miss
-//!   refusal), the Slack section grammar
+//! * The oracle side of this harness transcribes the grammars in char
+//!   space, per position, in the scanner's own order (the shared
+//!   boundary gate, then the prefix table, then the opt-in legacy hex
+//!   class, then PEM): the AWS 16-minimum tail consumed maximally (one
+//!   long key — the idempotence contract; a shorter run is the
+//!   near-miss refusal), the Slack section grammar
 //!   transcribed from the CITED detect-secrets detector as a chunk
 //!   classification (`xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+` under
 //!   IGNORECASE: dash-terminated digit-run chunks are the `(?:\d+-)+`
 //!   repetitions, the first remaining chunk starts the maximal
 //!   `[a-z0-9]+` final run — the final class consumes digits, so a
 //!   digit-led final section matches), the Stripe six-prefix table
-//!   with the maximal 24+ tail, the GitHub modern 36-minimum tail
-//!   consumed maximally (the aws posture) and
-//!   the legacy exactly-40 hex run at a word boundary, and the PEM
+//!   with the maximal 24+ tail, the GitHub prefixed 36-minimum tail
+//!   consumed maximally (the aws posture), the fine-grained PAT and
+//!   every major-service vendor row, the opt-in
+//!   legacy exactly-40 hex run at a word boundary, and the PEM
 //!   span (the label words parse, the first verifying END wins). The
 //!   transform's output must be byte-identical to the oracle's splice
-//!   for the all-rules pipeline and for each single-rule pipeline.
+//!   for every rule lane exercised below.
 //!   This subsumes the accounting corners: span consumption, the
 //!   width minimums and their near-miss refusals (a short run is a
 //!   longer word's fragment; a longer run is ONE LONG key consumed
@@ -131,7 +132,7 @@ fn escape_ends_before_at(chars: &[char], i: usize) -> bool {
         return true;
     }
     let mut digits = 0usize;
-    while digits < i && matches!(chars[i - 1 - digits], '0'..='7') {
+    while digits < i && digits <= 3 && matches!(chars[i - 1 - digits], '0'..='7') {
         digits += 1;
     }
     if (1..=3).contains(&digits)
@@ -158,29 +159,14 @@ fn ansi_csi_ends_before_at(chars: &[char], i: usize) -> bool {
     j >= 2 && chars[j - 1] == '[' && chars[j - 2] == '\u{1b}'
 }
 
-/// Whether `i` opens the PEM BEGIN head after a dash run or a shared
-/// close — the char-space transcription of
-/// `pii_impl::pem_head_after_dash_run` (armor, not a word).
-fn pem_head_after_dash_run_at(chars: &[char], i: usize) -> bool {
-    let open: &str = "-----BEGIN ";
-    if !open
+/// Whether `i` opens the PEM BEGIN head — the char-space transcription
+/// of `pii_impl::pem_begin_head_at` (armor and glued key material are
+/// not a word, so any `-----BEGIN ` literal is a clean boundary).
+fn pem_begin_head_at(chars: &[char], i: usize) -> bool {
+    "-----BEGIN "
         .chars()
         .enumerate()
         .all(|(k, pc)| chars.get(i + k) == Some(&pc))
-    {
-        return false;
-    }
-    if chars[i - 1] == '-' {
-        return true;
-    }
-    if !chars[i - 1].is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut w = i - 1;
-    while w > 0 && chars[w - 1].is_ascii_alphanumeric() {
-        w -= 1;
-    }
-    true
 }
 
 // --- the five grammars at one position (char space) --------------------
@@ -192,19 +178,176 @@ fn starts_with_at(chars: &[char], at: usize, prefix: &str) -> bool {
         .all(|(k, pc)| chars.get(at + k) == Some(&pc))
 }
 
-fn aws_match_at(chars: &[char], pos: usize) -> Option<usize> {
-    for prefix in ["AKIA", "ASIA"] {
-        if !starts_with_at(chars, pos, prefix) {
-            continue;
-        }
-        let tail_start = pos + 4;
-        let mut end = tail_start;
-        while end < chars.len() && is_aws_tail(chars[end]) {
-            end += 1;
-        }
-        return (end - tail_start >= 16).then_some(end);
+/// The tail alphabet of a canonical vendor row.
+#[derive(Clone, Copy)]
+enum VClass {
+    Key,
+    Aws,
+    Alnum,
+    Hex,
+    Whsec,
+    Whsk,
+}
+
+fn is_vclass(c: char, class: VClass) -> bool {
+    match class {
+        VClass::Key => is_key_tail(c),
+        VClass::Aws => is_aws_tail(c),
+        VClass::Alnum => c.is_ascii_alphanumeric(),
+        VClass::Hex => is_hex(c),
+        VClass::Whsec => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'),
+        VClass::Whsk => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='),
     }
-    None
+}
+
+/// The tail shape of a canonical vendor row: one maximal run with a
+/// minimum width, or an exact-width run, one delimiter, then a second
+/// minimum-width run.
+#[derive(Clone, Copy)]
+enum VTail {
+    Run(usize, VClass),
+    Split(usize, char, usize, VClass, VClass),
+}
+
+/// One canonical grammar row: the literal head and the tail shape.
+#[derive(Clone, Copy)]
+struct VRow {
+    head: &'static str,
+    tail: VTail,
+}
+
+/// The secret surface's canonical rows (`pii_impl::KEY_GRAMMARS`
+/// filtered to the grammars this scanner carries). The keys-rule-only
+/// rows (`sk-`, `glpat-`, `AIza`, the AWS resource-ID siblings, the JWT
+/// marker) are not here: the first HOLDING grammar wins in both
+/// scanners, and no secret row shares a head with a keys-only row that
+/// could shadow it (the `sk-` chain's heads do not prefix the Stripe
+/// heads; the Slack/JWT/PEM markers are disjoint).
+const VENDOR_ROWS: &[VRow] = &[
+    VRow {
+        head: "github_pat_",
+        tail: VTail::Run(22, VClass::Key),
+    },
+    VRow {
+        head: "gsk_",
+        tail: VTail::Run(20, VClass::Alnum),
+    },
+    VRow {
+        head: "sk_live_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+    VRow {
+        head: "sk_test_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+    VRow {
+        head: "pypi-AgE",
+        tail: VTail::Run(50, VClass::Key),
+    },
+    VRow {
+        head: "pk_live_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+    VRow {
+        head: "pk_test_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+    VRow {
+        head: "pat",
+        tail: VTail::Split(14, '.', 64, VClass::Alnum, VClass::Hex),
+    },
+    VRow {
+        head: "AKIA",
+        tail: VTail::Run(16, VClass::Aws),
+    },
+    VRow {
+        head: "ASIA",
+        tail: VTail::Run(16, VClass::Aws),
+    },
+    VRow {
+        head: "whsec_",
+        tail: VTail::Run(24, VClass::Whsec),
+    },
+    VRow {
+        head: "whsk_",
+        tail: VTail::Run(24, VClass::Whsk),
+    },
+    VRow {
+        head: "npm_",
+        tail: VTail::Run(36, VClass::Alnum),
+    },
+    VRow {
+        head: "hf_",
+        tail: VTail::Run(20, VClass::Alnum),
+    },
+    VRow {
+        head: "SG.",
+        tail: VTail::Split(22, '.', 43, VClass::Key, VClass::Key),
+    },
+    VRow {
+        head: "rk_live_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+    VRow {
+        head: "rk_test_",
+        tail: VTail::Run(24, VClass::Alnum),
+    },
+];
+
+/// The end offset of one row's tail at `at`, or None.
+fn row_tail_end(chars: &[char], at: usize, tail: VTail) -> Option<usize> {
+    match tail {
+        VTail::Run(min, class) => {
+            let j = run_end(chars, at, class);
+            (j - at >= min).then_some(j)
+        }
+        VTail::Split(width, delim, min, first, second) => {
+            let j = run_end(chars, at, first);
+            if j - at != width || chars.get(j) != Some(&delim) {
+                return None;
+            }
+            let start = j + 1;
+            let k = run_end(chars, start, second);
+            (k - start >= min).then_some(k)
+        }
+    }
+}
+
+/// A maximal run of one class at `at`, cut at a PEM BEGIN head
+/// (`PEM_BEGIN_HEAD`): no non-PEM tail may consume one, or the block's
+/// header never anchors and its body is emitted verbatim.
+fn run_end(chars: &[char], at: usize, class: VClass) -> usize {
+    let mut j = at;
+    while j < chars.len() && is_vclass(chars[j], class) {
+        if chars[j] == '-' && pem_begin_head_at(chars, j) {
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// The secret-surface kind one canonical head reports, gated on the
+/// lane's selection: the twin of `secret_impl::secret_grammar_for`.
+fn secret_kind_for(head: &str, rules: SecretRules) -> Option<SecretKind> {
+    let (kind, selected) = match head {
+        "AKIA" | "ASIA" => (SecretKind::AwsAccessKey, rules.aws_access_key()),
+        "ghp_" | "gho_" | "ghu_" | "ghs_" | "ghr_" => {
+            (SecretKind::GitHubToken, rules.github_token())
+        }
+        "github_pat_" => (SecretKind::GitHubPat, rules.github_pat()),
+        "pat" => (SecretKind::AirtableToken, rules.airtable_token()),
+        "SG." => (SecretKind::SendGridKey, rules.sendgrid_key()),
+        "whsec_" | "whsk_" => (SecretKind::WebhookSecret, rules.webhook_secret()),
+        "hf_" => (SecretKind::HuggingFaceToken, rules.huggingface_token()),
+        "gsk_" => (SecretKind::GroqKey, rules.groq_key()),
+        "npm_" => (SecretKind::NpmToken, rules.npm_token()),
+        "pypi-AgE" => (SecretKind::PypiToken, rules.pypi_token()),
+        "sk_live_" | "rk_live_" | "pk_live_" => (SecretKind::StripeLive, rules.stripe_key()),
+        "sk_test_" | "rk_test_" | "pk_test_" => (SecretKind::StripeTest, rules.stripe_key()),
+        _ => return None,
+    };
+    selected.then_some(kind)
 }
 
 /// The Slack grammar at `pos`, transcribed from the CITED
@@ -228,7 +371,7 @@ fn slack_match_at(chars: &[char], pos: usize) -> Option<usize> {
         || chars.get(pos + 2).copied().map(fold) != Some('x')
         || !matches!(
             chars.get(pos + 3).copied().map(fold),
-            Some('a' | 'b' | 'p' | 'r' | 's' | 'o')
+            Some('a' | 'b' | 'p' | 'r' | 's' | 'o' | '\u{017f}')
         )
     {
         return None;
@@ -268,39 +411,6 @@ fn slack_match_at(chars: &[char], pos: usize) -> Option<usize> {
     final_run
 }
 
-fn stripe_match_at(chars: &[char], pos: usize) -> Option<(usize, SecretKind)> {
-    const S: [(&str, SecretKind); 2] = [
-        ("sk_live_", SecretKind::StripeLive),
-        ("sk_test_", SecretKind::StripeTest),
-    ];
-    const R: [(&str, SecretKind); 2] = [
-        ("rk_live_", SecretKind::StripeLive),
-        ("rk_test_", SecretKind::StripeTest),
-    ];
-    const P: [(&str, SecretKind); 2] = [
-        ("pk_live_", SecretKind::StripeLive),
-        ("pk_test_", SecretKind::StripeTest),
-    ];
-    let candidates = match chars[pos] {
-        's' => S,
-        'r' => R,
-        'p' => P,
-        _ => return None,
-    };
-    for (prefix, kind) in candidates {
-        if !starts_with_at(chars, pos, prefix) {
-            continue;
-        }
-        let tail_start = pos + 8;
-        let mut end = tail_start;
-        while end < chars.len() && chars[end].is_ascii_alphanumeric() {
-            end += 1;
-        }
-        return (end - tail_start >= 24).then_some((end, kind));
-    }
-    None
-}
-
 fn github_modern_match_at(chars: &[char], pos: usize) -> Option<usize> {
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
         if !starts_with_at(chars, pos, prefix) {
@@ -337,6 +447,11 @@ fn github_legacy_match_at(chars: &[char], pos: usize) -> Option<usize> {
 fn pem_label_at(chars: &[char], mut i: usize) -> Option<((usize, usize), usize)> {
     const CLOSE: &str = " PRIVATE KEY-----";
     const BLOCK_CLOSE: &str = " PRIVATE KEY BLOCK-----";
+    // RFC 7468 section 4's PKCS#8 label: zero algorithm words.
+    if starts_with_at(chars, i, "PRIVATE KEY-----") {
+        return Some(((i, i), i + "PRIVATE KEY-----".len()));
+    }
+    // The PGP-shaped `PRIVATE KEY BLOCK` close still needs a word.
     let wstart = i;
     loop {
         let mut j = i;
@@ -360,7 +475,12 @@ fn pem_label_at(chars: &[char], mut i: usize) -> Option<((usize, usize), usize)>
     }
 }
 
-fn pem_match_at(chars: &[char], start: usize) -> Option<usize> {
+/// The PEM span at `start`: `-----BEGIN `, the label grammar, any body
+/// chars, then the first `-----END ` whose label parses AND spells the
+/// same words. `truncate_through_eof` is the `pem_key_truncated` lane:
+/// when the BEGIN header parses and no matching END exists, the match
+/// runs through the end of the text.
+fn pem_match_at(chars: &[char], start: usize, truncate_through_eof: bool) -> Option<usize> {
     const BEGIN: &str = "-----BEGIN ";
     const MARKER: &str = "-----END ";
     if !starts_with_at(chars, start, BEGIN) {
@@ -376,7 +496,7 @@ fn pem_match_at(chars: &[char], start: usize) -> Option<usize> {
         }
         k += 1;
     }
-    None
+    truncate_through_eof.then_some(chars.len())
 }
 
 // --- the oracle's scan + splice (char space) ----------------------------
@@ -385,12 +505,17 @@ struct Hit {
     start: usize,
     end: usize,
     kind: SecretKind,
+    /// The token head: the match's own bytes, or the grammar's constant
+    /// label (`github` for the legacy 40-hex class, `PEM` for a block).
+    head: String,
 }
 
 fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
     let chars: Vec<char> = s.chars().collect();
     let mut found = Vec::new();
     let mut i = 0usize;
+    let truncate = rules.pem_key_truncated();
+    let pem_enabled = rules.pem_key() || truncate;
     while i < chars.len() {
         let c = chars[i];
         let clean = if i == 0 || !is_key_tail(chars[i - 1]) {
@@ -398,40 +523,74 @@ fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
         } else {
             escape_ends_before_at(&chars, i)
                 || ansi_csi_ends_before_at(&chars, i)
-                || pem_head_after_dash_run_at(&chars, i)
+                || pem_begin_head_at(&chars, i)
         };
-        let mut hit: Option<(usize, SecretKind)> = None;
+        // The first HOLDING ENABLED grammar wins the position. Disabled
+        // rows are skipped before their tail walk, matching production:
+        // a discarded walk could otherwise rescan the suffix at every
+        // later clean anchor. The later marker/legacy arms run only
+        // after the enabled table rows.
+        let mut hit: Option<(usize, SecretKind, &'static str)> = None;
         if clean {
-            if rules.aws_access_key() && c == 'A' {
-                hit = aws_match_at(&chars, i).map(|end| (end, SecretKind::AwsAccessKey));
+            for row in VENDOR_ROWS {
+                if !starts_with_at(&chars, i, row.head) {
+                    continue;
+                }
+                let Some(kind) = secret_kind_for(row.head, rules) else {
+                    continue;
+                };
+                if let Some(end) = row_tail_end(&chars, i + row.head.chars().count(), row.tail) {
+                    hit = Some((end, kind, row.head));
+                    break;
+                }
+            }
+            // The five `gh?_` heads keep this module's base62 tail class
+            // (the 0.18 rule's pinned divergence); they are not rows.
+            if hit.is_none() && c == 'g' && rules.github_token() {
+                hit =
+                    github_modern_match_at(&chars, i).map(|end| (end, SecretKind::GitHubToken, ""));
             }
             if hit.is_none() && rules.slack_token() && matches!(c, 'x' | 'X') {
-                hit = slack_match_at(&chars, i).map(|end| (end, SecretKind::SlackToken));
+                hit = slack_match_at(&chars, i).map(|end| (end, SecretKind::SlackToken, ""));
             }
-            if hit.is_none() && rules.stripe_key() && matches!(c, 's' | 'r' | 'p') {
-                hit = stripe_match_at(&chars, i);
-            }
-            if hit.is_none() && rules.github_token() && c == 'g' {
-                hit = github_modern_match_at(&chars, i).map(|end| (end, SecretKind::GitHubToken));
-            }
+            // The bare 40-hex class is tried ONLY when no prefixed or
+            // marker grammar matched at this position.
             if hit.is_none()
-                && rules.github_token()
+                && rules.github_legacy_token()
                 && is_hex(c)
                 && (i == 0 || !is_legacy_glue(chars[i - 1]))
             {
                 hit = github_legacy_match_at(&chars, i)
-                    .map(|end| (end, SecretKind::GitHubLegacyToken));
+                    .map(|end| (end, SecretKind::GitHubLegacyToken, "github"));
             }
-            if hit.is_none() && rules.pem_key() && c == '-' {
-                hit = pem_match_at(&chars, i).map(|end| (end, SecretKind::PemPrivateKey));
+            if hit.is_none() && pem_enabled && c == '-' {
+                hit = pem_match_at(&chars, i, truncate)
+                    .map(|end| (end, SecretKind::PemPrivateKey, "PEM"));
             }
         }
         match hit {
-            Some((end, kind)) => {
+            Some((end, kind, head)) => {
+                // A row's head is the match's own bytes (its literal
+                // length); the marker arms above pass their constant.
+                let head = if head.is_empty() {
+                    match kind {
+                        SecretKind::GitHubToken => chars[i..i + 4].iter().collect(),
+                        SecretKind::SlackToken => chars[i..i + 4].iter().collect(),
+                        _ => String::new(),
+                    }
+                } else if matches!(
+                    kind,
+                    SecretKind::GitHubLegacyToken | SecretKind::PemPrivateKey
+                ) {
+                    head.to_owned()
+                } else {
+                    chars[i..i + head.chars().count()].iter().collect()
+                };
                 found.push(Hit {
                     start: i,
                     end,
                     kind,
+                    head,
                 });
                 i = end;
             }
@@ -453,39 +612,31 @@ fn token_digest(salt: &str, matched: &str) -> String {
     const_hex::encode(&digest.as_slice()[..6])
 }
 
-fn head_of(s: &str, hit: &Hit) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    match hit.kind {
-        SecretKind::AwsAccessKey | SecretKind::SlackToken | SecretKind::GitHubToken => {
-            chars[hit.start..hit.start + 4].iter().collect()
-        }
-        SecretKind::StripeLive | SecretKind::StripeTest => {
-            chars[hit.start..hit.start + 8].iter().collect()
-        }
-        SecretKind::GitHubLegacyToken => "github".to_owned(),
-        SecretKind::PemPrivateKey => "PEM".to_owned(),
-    }
-}
-
-fn expected_secrets(s: &str, rules: SecretRules, salt: &str) -> (String, Vec<(usize, usize)>) {
+fn expected_secrets(
+    s: &str,
+    rules: SecretRules,
+    salt: &str,
+) -> (String, Vec<(usize, usize)>, [usize; SecretKind::ALL.len()]) {
     let chars: Vec<char> = s.chars().collect();
     let hits = scan_of(s, rules);
     let mut out = String::with_capacity(chars.len());
     let mut pos = 0usize;
     let mut spans = Vec::new();
+    let mut counts = [0usize; SecretKind::ALL.len()];
     for hit in &hits {
         if hit.start > pos {
             out.extend(chars[pos..hit.start].iter());
         }
         let matched: String = chars[hit.start..hit.end].iter().collect();
-        out.push_str(&head_of(s, hit));
+        out.push_str(&hit.head);
         out.push('~');
         out.push_str(&token_digest(salt, &matched));
         spans.push((hit.start, hit.end));
+        counts[hit.kind as usize] += 1;
         pos = hit.end;
     }
     out.extend(chars[pos..].iter());
-    (out, spans)
+    (out, spans, counts)
 }
 
 // --- the structured lane: per-grammar token skeletons --------------------
@@ -635,13 +786,24 @@ fn run_lanes(s: &str) {
     };
     let rules_lanes = [
         SecretRules::ALL,
+        SecretRules::DEFAULT,
         aws_slack,
         SecretRules::STRIPE_KEY,
         SecretRules::GITHUB_TOKEN,
+        SecretRules::GITHUB_PAT,
+        SecretRules::GITHUB_LEGACY_TOKEN,
         SecretRules::PEM_KEY,
+        SecretRules::PEM_KEY_TRUNCATED,
+        SecretRules::AIRTABLE_TOKEN,
+        SecretRules::SENDGRID_KEY,
+        SecretRules::WEBHOOK_SECRET,
+        SecretRules::HUGGINGFACE_TOKEN,
+        SecretRules::GROQ_KEY,
+        SecretRules::NPM_TOKEN,
+        SecretRules::PYPI_TOKEN,
     ];
     for rules in rules_lanes {
-        let (expected, _) = expected_secrets(s, rules, SECRETS_DEFAULT_SALT);
+        let (expected, spans, counts) = expected_secrets(s, rules, SECRETS_DEFAULT_SALT);
         let out = scrub_secrets(s, rules, SECRETS_DEFAULT_SALT);
         assert_eq!(
             out.as_ref(),
@@ -651,15 +813,40 @@ fn run_lanes(s: &str) {
         );
 
         // The report-vs-scrub consistency + the span round-trip: the
-        // report's text is the scrub's text, and every span re-derives
+        // report's text is the scrub's text, its per-kind counts are the
+        // oracle's, and every span re-derives
         // a non-empty shape from the INPUT (one pass, input coords;
         // char indices here — the oracle's units).
         let rep = scrub_secrets_report(s, rules, SECRETS_DEFAULT_SALT);
         assert_eq!(rep.text, out.as_ref());
+        assert_eq!(rep.kind_counts, counts, "kind counts for rules {rules:?}");
+        // The spans tile the input and are exactly the oracle's. The
+        // oracle scans char space, the report speaks byte offsets: map
+        // the oracle's spans through one prefix sum.
+        let mut byte_at = Vec::with_capacity(s.chars().count() + 1);
+        let mut acc = 0usize;
+        for c in s.chars() {
+            byte_at.push(acc);
+            acc += c.len_utf8();
+        }
+        byte_at.push(acc);
+        let byte_spans: Vec<(usize, usize)> = spans
+            .iter()
+            .map(|&(start, end)| (byte_at[start], byte_at[end]))
+            .collect();
+        assert_eq!(
+            rep.spans
+                .iter()
+                .map(|span| (span.start, span.end))
+                .collect::<Vec<_>>(),
+            byte_spans,
+            "the report's spans diverged from the oracle for rules {rules:?}"
+        );
         let mut cursor = 0usize;
         let mut rebuilt = String::new();
         for span in &rep.spans {
             assert!(span.start >= cursor);
+            assert!(span.start < span.end);
             rebuilt.push_str(&s[cursor..span.start]);
             rebuilt.push_str(&s[span.start..span.end]);
             cursor = span.end;

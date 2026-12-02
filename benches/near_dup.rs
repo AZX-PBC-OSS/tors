@@ -3,9 +3,9 @@
 //! (the `shingle_jaccard` cost ladder), and `dedup_near_dup`'s documented
 //! O(n²) pair sweep at n = 100 / 1k / 10k documents.
 //!
-//! Run locally with `cargo bench --no-default-features --bench near_dup`.
+//! Run locally with `cargo bench --no-default-features --features full --bench near_dup`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 //!
 //! The dedup sizes are the honest statement of the doctrine's
 //! small-candidate-set scope: the simhash sweep is 100/1k/10k documents

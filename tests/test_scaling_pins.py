@@ -33,6 +33,7 @@ microseconds.
 
 from __future__ import annotations
 
+import itertools
 import json
 from time import monotonic
 
@@ -148,6 +149,85 @@ class TestScrubPiiFloodScaling:
         small, large = (
             _min_wall_ms(lambda: tors.scrub_pii(shape(25_000))),
             _min_wall_ms(lambda: tors.scrub_pii(shape(100_000))),
+        )
+        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+
+# --- scrub_secrets: octal-escape near-miss -----------------------------------------
+#
+# The legacy-hex lane asks the shared escape gate about every digit. The
+# octal arm must not re-walk the whole preceding run at each position.
+
+
+class TestScrubSecretsEscapeScaling:
+    @pytest.mark.timing
+    def test_octal_near_miss_run_stays_linear(self) -> None:
+        def shape(n: int) -> str:
+            return "\\" + "1" * n
+
+        small, large = (
+            _min_wall_ms(lambda: tors.scrub_secrets(shape(10_000))),
+            _min_wall_ms(lambda: tors.scrub_secrets(shape(40_000))),
+        )
+        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+    @pytest.mark.parametrize("surface", ["secrets", "pii"])
+    @pytest.mark.parametrize(
+        "unit",
+        ["pat.", "SG.", "whsec_.", "github_pat_."],
+        ids=["pat", "SG", "whsec", "github_pat"],
+    )
+    def test_vendor_prefix_floods_stay_linear(self, surface: str, unit: str) -> None:
+        def shape(n: int) -> str:
+            # The dot forces every prefixed candidate to fail its tail;
+            # without it the underscore-bearing heads form one long match.
+            return unit * n
+
+        def scrub(text: str) -> str:
+            if surface == "secrets":
+                return tors.scrub_secrets(text, "all")
+            return tors.scrub_pii(text, ["api_keys"])
+
+        small, large = (
+            _min_wall_ms(lambda: scrub(shape(5_000))),
+            _min_wall_ms(lambda: scrub(shape(20_000))),
+        )
+        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+    @pytest.mark.parametrize(
+        ("unit", "rules"),
+        [("AccountKey=", "all"), ("whsec_+", ["aws_access_key"])],
+        ids=["keys-only-azure", "disabled-webhook"],
+    )
+    def test_unselected_table_grammars_do_not_rescan_the_suffix(
+        self, unit: str, rules: str | list[str]
+    ) -> None:
+        """A grammar the secret surface does not select must not walk at all.
+
+        These tails admit a later clean anchor (`=`/`+` is outside the shared
+        glue class), so matching-then-discarding each candidate rescans every
+        suffix instead of spending one disjoint run.
+        """
+
+        def shape(n: int) -> str:
+            return unit * n
+
+        small, large = (
+            _min_wall_ms(lambda: tors.scrub_secrets(shape(1_000), rules)),
+            _min_wall_ms(lambda: tors.scrub_secrets(shape(4_000), rules)),
+        )
+        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+    def test_truncated_pem_flood_stays_linear(self) -> None:
+        def shape(n: int) -> str:
+            return "-----BEGIN PRIVATE KEY-----\n" * n
+
+        def scrub(text: str) -> str:
+            return tors.scrub_secrets(text, ["pem_key", "pem_key_truncated"])
+
+        small, large = (
+            _min_wall_ms(lambda: scrub(shape(2_000))),
+            _min_wall_ms(lambda: scrub(shape(8_000))),
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
@@ -857,3 +937,214 @@ class TestChunkQualityScanScaling:
             f"({large / small:.2f}x, allowed 3.5x): the sentence/chunk "
             "scans grew superlinear"
         )
+
+
+# --- CompiledRedactor + fold: the 1/2/4/8 MiB adversarial sweeps --------------------
+#
+# The v0.19.0 redaction engine's whole contract is "strictly O(n) for every
+# compiled spec" (docs/design.md, docs/api.md), and `fold_with_offsets` is one
+# pass per mode (the NFKC mode is the per-scalar-work one, so it carries the
+# sweep). These cells sweep 1 -> 2 -> 4 -> 8 MiB of the shapes
+# that make a scanner go superlinear, checking the growth ratio at EVERY
+# doubling rather than at one endpoint (a mixed path that is quadratic in one
+# stretch and flat elsewhere can hide from a single two-point ratio).
+#
+# The shapes, one per defect class the engine's own docs name:
+#   - a `context` rule whose trigger fires every 35 bytes with the FULL 32-byte
+#     separator budget spent behind each one and then a value too short to
+#     match (the `max_sep_bytes` near-miss walk);
+#   - a `kv` rule over a pure `=`/`:` delimiter flood (the backward key read);
+#   - a `prefix` rule whose marker fires at every clean boundary with no tail
+#     (the failed-candidate class);
+#   - `secret:pem_key_truncated` over dense `BEGIN` markers with no `END`
+#     (the fused truncated-PEM lane, which must redact through EOF in one
+#     pass);
+#   - the consumer-shaped four-rule spec over the log corpus (the integration
+#     shape);
+#   - `fold_with_offsets(mode="nfkc_invisible")` over decorated text (the
+#     per-scalar NFKC rewrite plus the offset vector).
+#
+# The consumer cell is also the regression pin for the `non_ws_delim` run
+# walk: `RunMemo` re-derived its `&str` with `str::from_utf8(bytes)` per call,
+# re-validating the whole buffer at every candidate start. A bare context rule
+# measured 72.3ms -> 279.3ms -> 1104.9ms at 1/2/4 MiB, and this cell's red run
+# measured 89.2ms -> 345.0ms at 1/2 MiB (3.87x per doubling) with the old body
+# restored; both are ~2.0x now.
+#
+# The `max_chars` bomb is its own cell: the abort is constant work (the cap is
+# reached inside the expansion loop's first few scalars), so a growth ratio is
+# not the signal; the signal is that an 8 MiB U+FDFA bomb never materializes.
+
+_MIB = 1024 * 1024
+
+
+def _sized(unit: str, size_bytes: int) -> str:
+    return unit * max(1, size_bytes // len(unit))
+
+
+def _assert_linear_sweep(
+    build,
+    call,
+    *,
+    sizes: tuple[int, ...] = (1, 2, 4, 8),
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+) -> list[float]:
+    """Assert ``call`` stays linear across a 1/2/4/8 MiB size sweep.
+
+    Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
+    `str` allocation, so timing it would add a per-byte constant to both sides
+    of every ratio and dilute the growth signal the cell exists to carry (the
+    file's own convention, e.g. `_lsh_signatures`). The measured walls (ms) are
+    returned so a cell can record them."""
+    texts = [build(mib * _MIB) for mib in sizes]
+    walls = [_min_wall_ms(lambda text=text: call(text)) for text in texts]
+    for small, large in itertools.pairwise(walls):
+        _assert_linear_per_doubling(small, large, 2, gate)
+    return walls
+
+
+class TestCompiledRedactorScaling:
+    @pytest.mark.timing
+    def test_context_near_miss_separator_flood_stays_linear(self) -> None:
+        """A `context` trigger every 35 bytes, each followed by the FULL
+        32-byte separator budget (spaces, all in `sep_chars`) and then a value
+        too short to satisfy the segment: every candidate spends the whole
+        `max_sep_bytes` walk and then fails, and no rule ever fires (the scrub
+        is the identity). Measured 0.32 -> 0.64 -> 1.26 -> 2.49ms at
+        1/2/4/8 MiB (1.99x, 1.96x, 1.98x per doubling)."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "trigger",
+                    ["dob"],
+                    [tors.Seg.run("non_ws_delim", min=8)],
+                    sep_chars=" \t:#-.",
+                    max_sep_bytes=32,
+                )
+            ]
+        )
+        _assert_linear_sweep(
+            lambda size: _sized("dob" + " " * 32 + "x", size),
+            redactor.scrub,
+        )
+
+    @pytest.mark.timing
+    def test_kv_delimiter_flood_stays_linear(self) -> None:
+        """A pure `=`/`:` flood with no key: every delimiter is read backwards
+        at most a key's length. Measured 4.81 -> 9.40 -> 19.28 -> 40.48ms at
+        1/2/4/8 MiB (1.95x, 2.05x, 2.10x per doubling)."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.kv("creds", ["password", "api_key", "client_secret"], anchors=[])]
+        )
+        _assert_linear_sweep(
+            lambda size: _sized("=:", size),
+            redactor.scrub,
+        )
+
+    @pytest.mark.timing
+    def test_failed_prefix_candidate_flood_stays_linear(self) -> None:
+        """A marker at every clean boundary whose tail is always empty: every
+        candidate fails, none rescans the suffix. Measured 3.95 -> 8.01 ->
+        15.94 -> 31.91ms at 1/2/4/8 MiB (2.03x, 1.99x, 2.00x per doubling)."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "airtable_like", ["pat"], min_tail=32, tail_charset="hex"
+                )
+            ]
+        )
+        _assert_linear_sweep(
+            lambda size: _sized("pat.", size),
+            redactor.scrub,
+        )
+
+    @pytest.mark.timing
+    def test_truncated_pem_begin_flood_stays_linear(self) -> None:
+        """Dense `BEGIN` markers with no `END`: the fused truncated-PEM lane
+        redacts through EOF in one pass. Measured 2.24 -> 4.42 -> 9.03 ->
+        18.21ms at 1/2/4/8 MiB (1.98x, 2.04x, 2.02x per doubling)."""
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.builtin("pem", "secret:pem_key_truncated")]
+        )
+        _assert_linear_sweep(
+            lambda size: _sized("-----BEGIN PRIVATE KEY-----\n", size),
+            redactor.scrub,
+        )
+
+    @pytest.mark.timing
+    def test_the_consumer_spec_over_the_log_corpus_stays_linear(self) -> None:
+        """The integration shape: a staged built-in log rule, a prefix, a
+        `has_digit` context, and a query `kv` over the log corpus. This is also
+        the regression pin for the `non_ws_delim` run walk's per-candidate
+        re-validation bug: with the old body restored this cell measures
+        89.2ms -> 345.0ms at 1/2 MiB (3.87x per doubling, over the 3.0x gate);
+        fixed, it measures 2.85 -> 6.14 -> 12.20 -> 26.40ms (2.15x, 1.99x,
+        2.16x per doubling)."""
+        unit = (
+            "INFO deploy account=sk-12345678 accepted\n"
+            "INFO poll health ok latency=12ms\n"
+            "WARN creds ?api_key=kk1234&password=hunter2 in the query\n"
+            "INFO see https://user:pass@host/var/app/file.py for the detail\n"
+            "INFO auth Bearer tok1234567890abcdef accepted\n"
+        )
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("userinfo", "log:uri_userinfo", stage=0),
+                tors.Rule.prefix(
+                    "hold_token", ["sk-", "pk-"], min_tail=7, tail_charset="token_dot"
+                ),
+                tors.Rule.context(
+                    "bare_auth",
+                    ["bearer", "basic", "token"],
+                    [tors.Seg.run("non_ws_delim", min=16)],
+                    sep_chars=" \t",
+                    max_sep_bytes=4,
+                    validator="has_digit",
+                ),
+                tors.Rule.kv("query_creds", ["api-key", "password"], anchors=["query"]),
+            ]
+        )
+        _assert_linear_sweep(lambda size: _sized(unit, size), redactor.scrub)
+
+
+class TestFoldScaling:
+    @pytest.mark.timing
+    def test_nfkc_fold_with_offsets_stays_linear(self) -> None:
+        """`fold_with_offsets(mode="nfkc_invisible")` over prose with a
+        zero-width space and a soft hyphen spliced in every few words: the
+        non-identity lane (a fresh string plus the per-character offset
+        vector). Measured 13.37 -> 26.49 -> 53.11 -> 107.15ms at 1/2/4/8 MiB
+        (1.98x, 2.00x, 2.02x per doubling)."""
+        words = "the quarterly sample interval changed after the bushing torque spec moved "
+
+        def build(size_bytes: int) -> str:
+            unit = "".join(
+                f"{word}{chr(0x200B) if index % 2 else chr(0x00AD)} "
+                for index, word in enumerate(words.split(" "))
+            )
+            return _sized(unit, size_bytes)
+
+        _assert_linear_sweep(
+            build,
+            lambda text: tors.fold_with_offsets(text),
+        )
+
+    @pytest.mark.timing
+    def test_the_nfkc_expansion_bomb_aborts_immediately_at_max_chars(self) -> None:
+        """An 18x `U+FDFA` bomb must abort at `max_chars` instead of
+        materializing: the cap is checked inside the expansion loop, so the
+        work is constant in the input size. Asserted by both outcomes -- every
+        size raises `ValueError`, and the 8 MiB bomb completes inside a 100ms
+        budget (a materializing fold of 8 MiB/3 bytes x 18 is hundreds of MiB
+        of output, orders of magnitude past that)."""
+        for mib in (1, 2, 4, 8):
+            text = "\ufdfa" * (mib * _MIB // 3)
+            started = monotonic()
+            with pytest.raises(ValueError, match="max_chars"):
+                tors.fold_with_offsets(text, max_chars=1024)
+            wall_ms = (monotonic() - started) * 1e3
+            assert wall_ms < 100.0, (
+                f"the {mib} MiB NFKC bomb took {wall_ms:.1f}ms to abort at "
+                "max_chars=1024: the cap is not being enforced inside the "
+                "expansion loop"
+            )

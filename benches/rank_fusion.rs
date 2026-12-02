@@ -16,9 +16,9 @@
 //! same large scale: each is a linear sweep, and the interesting
 //! question is the constant, so one size per metric is enough.
 //!
-//! Run locally with `cargo bench --no-default-features --bench rank_fusion`.
+//! Run locally with `cargo bench --no-default-features --features full --bench rank_fusion`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // the shared module has no other consumer in this bench
 mod common;

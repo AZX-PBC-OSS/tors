@@ -1,0 +1,416 @@
+"""Ergonomic builders for :class:`tors.CompiledRedactor`'s direct mapping
+schema.
+
+The constructor takes plain mappings — the portable, JSON-shaped spec a
+config file or a database row can carry. These three namespaces are the
+typed convenience layer over that schema for code that builds rules
+inline: each builder returns exactly the mapping the constructor accepts,
+so a rule built with ``Rule.prefix(...)`` and the identical literal dict
+are interchangeable (the parity is pinned by ``tests/test_redactor.py``).
+
+They are pure data constructors: no rule validation happens here, and the
+engine compiles (and refuses) every spec at construction time, so a
+mistake surfaces with the same ``ValueError`` from either spelling.
+Sequence arguments are the one boundary the builders guard themselves:
+a bare ``str`` raises ``TypeError`` rather than becoming one-letter
+phrases, and copying uses the engine's bounded, length-independent walk.
+
+Example::
+
+    from tors import CompiledRedactor, Rule, Seg, Replace
+
+    redactor = CompiledRedactor([
+        Rule.prefix("hold_token", ["sk-", "pk-", "rk-"], min_tail=7,
+                    tail_charset="token_dot"),
+        Rule.prefix("sk", ["sk-"], min_tail=4,
+                    replace=Replace.mask_capture()),
+    ])
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, Literal
+
+# The native boundary's config-sequence backstop. Builders copy through the
+# same bound so an unbounded input cannot hang before compilation.
+_MAX_SEQUENCE_ITEMS = 100_000
+
+
+def _sequence(value: Sequence[Any], param: str) -> list[Any]:
+    """Copy a builder's sequence parameter, refusing a bare ``str``/``bytes``.
+
+    ``str`` satisfies ``Sequence[str]`` structurally, so ``list("Bearer")``
+    is ``['B', 'e', 'a', 'r', 'e', 'r']``: without the guard the builder
+    would emit a rule whose phrases — or prefixes, keys, anchors — are
+    single characters, which scans different text than the caller meant.
+    The engine refuses that exact value with a ``TypeError`` when it arrives
+    in the direct mapping schema, so the builders must refuse it too or the
+    two spellings stop being interchangeable.
+    """
+    if isinstance(value, (str, bytes)):
+        raise TypeError(
+            f"{param} must be a sequence of strings, not a bare "
+            f"{type(value).__name__}: wrap it in a list ({param}=[{value!r}])"
+        )
+    # ``list(value)`` trusts ``__len__`` as an allocation hint; a hostile or
+    # broken sequence can turn that into MemoryError before the engine's
+    # bounded walker sees it. Append through iteration under the same cap.
+    out = []
+    for item in value:
+        out.append(item)
+        if len(out) > _MAX_SEQUENCE_ITEMS:
+            raise ValueError(
+                f"CompiledRedactor() {param} sequence yielded too many items: "
+                "refusing an unbounded batch"
+            )
+    return out
+
+
+class Seg:
+    """Builders for one ``segment``/``context`` value segment."""
+
+    @staticmethod
+    def literal(
+        value: str,
+        *,
+        case_insensitive: bool = False,
+        capture: bool = False,
+    ) -> dict[str, Any]:
+        """A fixed string."""
+        return {
+            "kind": "literal",
+            "value": value,
+            "case_insensitive": case_insensitive,
+            "capture": capture,
+        }
+
+    @staticmethod
+    def run(
+        charset: str | dict[str, Any],
+        *,
+        min: int = 1,
+        max: int | None = None,
+        maximal: bool = True,
+        capture: bool = False,
+    ) -> dict[str, Any]:
+        """A run of characters from ``charset``.
+
+        ``maximal=True`` consumes the whole run (up to ``max``);
+        ``maximal=False`` consumes exactly ``min``, which is what makes a
+        fixed-width field deterministic.
+        """
+        return {
+            "kind": "run",
+            "charset": charset,
+            "min": min,
+            "max": max,
+            "maximal": maximal,
+            "capture": capture,
+        }
+
+    @staticmethod
+    def digits(min: int, max: int | None = None, *, capture: bool = False) -> dict[str, Any]:
+        """A decimal digit run: sugar for ``Seg.run("digits", ...)``.
+
+        Note the sugar's own rule: passing ``max`` makes the run FIXED-WIDTH
+        at ``min`` (``maximal=False``), so ``Seg.digits(6, 10)`` means
+        "exactly six digits", not "six to ten". For a maximal run capped at
+        ``max`` spell ``Seg.run("digits", min=6, max=10)``.
+        """
+        return Seg.run("digits", min=min, max=max, maximal=max is None, capture=capture)
+
+    @staticmethod
+    def delimited(
+        delim: str,
+        charset: str | dict[str, Any],
+        *,
+        min_parts: int = 1,
+        max_parts: int | None = None,
+        min_part_len: int = 1,
+        max_part_len: int | None = None,
+        trailing_delim: bool = False,
+        capture: bool = False,
+    ) -> dict[str, Any]:
+        """``part (delim part)*`` with an optional trailing delimiter."""
+        return {
+            "kind": "delimited",
+            "delim": delim,
+            "charset": charset,
+            "min_parts": min_parts,
+            "max_parts": max_parts,
+            "min_part_len": min_part_len,
+            "max_part_len": max_part_len,
+            "trailing_delim": trailing_delim,
+            "capture": capture,
+        }
+
+    @staticmethod
+    def repeat(
+        item: dict[str, Any],
+        *,
+        min: int,
+        max: int,
+        sep: str | None = None,
+        capture: bool = False,
+    ) -> dict[str, Any]:
+        """A bounded repetition of ``item`` separated by ``sep``."""
+        return {
+            "kind": "repeat",
+            "item": item,
+            "min": min,
+            "max": max,
+            "sep": sep,
+            "capture": capture,
+        }
+
+
+class Replace:
+    """Builders for one rule's ``replace`` descriptor."""
+
+    @staticmethod
+    def literal(value: str) -> dict[str, Any]:
+        """Replace the match with a fixed string."""
+        return {"mode": "literal", "value": value}
+
+    @staticmethod
+    def template(template: str) -> dict[str, Any]:
+        """Replace the match with a template over ``{label}`` and ``{rule}``."""
+        return {"mode": "template", "template": template}
+
+    @staticmethod
+    def token(prefix: str | None = None) -> dict[str, Any]:
+        """Replace the match with ``<prefix>~<sha256 prefix>``."""
+        return {"mode": "token", "prefix": prefix}
+
+    @staticmethod
+    def drop() -> dict[str, Any]:
+        """Delete the match."""
+        return {"mode": "drop"}
+
+    @staticmethod
+    def mask_capture(mask: str = "***") -> dict[str, Any]:
+        """Preserve the match's frame and replace only its captured value."""
+        return {"mode": "mask_capture", "mask": mask}
+
+
+class Rule:
+    """Builders for one rule mapping, one per rule kind."""
+
+    @staticmethod
+    def builtin(
+        name: str,
+        builtin: str,
+        *,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """One built-in rule atomically: ``log:<rule>``, ``secret:<rule>``
+        or ``pii:<rule>``."""
+        return {
+            "kind": "builtin",
+            "name": name,
+            "builtin": builtin,
+            **_common(label=label, priority=priority, stage=stage, replace=replace),
+        }
+
+    @staticmethod
+    def prefix(
+        name: str,
+        prefixes: Sequence[str],
+        *,
+        min_tail: int = 8,
+        max_tail: int | None = None,
+        maximal: bool = True,
+        tail_charset: str | dict[str, Any] = "token",
+        case_insensitive: bool = False,
+        left_boundary: str | dict[str, Any] = "token",
+        right_boundary: str | dict[str, Any] = "none",
+        escape_carveouts: bool = False,
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A marker/prefix plus a charset-bounded tail."""
+        return {
+            "kind": "prefix",
+            "name": name,
+            "prefixes": _sequence(prefixes, "prefixes"),
+            "min_tail": min_tail,
+            "max_tail": max_tail,
+            "maximal": maximal,
+            "tail_charset": tail_charset,
+            "case_insensitive": case_insensitive,
+            "left_boundary": left_boundary,
+            "right_boundary": right_boundary,
+            "escape_carveouts": escape_carveouts,
+            **_policy(
+                validator=validator,
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                label=label,
+                priority=priority,
+                stage=stage,
+                replace=replace,
+            ),
+        }
+
+    @staticmethod
+    def segment(
+        name: str,
+        segments: Sequence[dict[str, Any]],
+        *,
+        case_insensitive: bool = False,
+        left_boundary: str | dict[str, Any] = "word",
+        right_boundary: str | dict[str, Any] = "word",
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A bounded segment sequence."""
+        return {
+            "kind": "segment",
+            "name": name,
+            "segments": _sequence(segments, "segments"),
+            "case_insensitive": case_insensitive,
+            "left_boundary": left_boundary,
+            "right_boundary": right_boundary,
+            **_policy(
+                validator=validator,
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                label=label,
+                priority=priority,
+                stage=stage,
+                replace=replace,
+            ),
+        }
+
+    @staticmethod
+    def context(
+        name: str,
+        phrases: Sequence[str],
+        value_segments: Sequence[dict[str, Any]],
+        *,
+        sep_chars: str = " \t:#-.",
+        max_sep_bytes: int = 8,
+        case_insensitive: bool = True,
+        left_boundary: str | dict[str, Any] = "word",
+        right_boundary: str | dict[str, Any] = "word",
+        redact_target: Literal["value", "full"] = "value",
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A trigger phrase, a horizontal separator, and a value."""
+        return {
+            "kind": "context",
+            "name": name,
+            "phrases": _sequence(phrases, "phrases"),
+            "value_segments": _sequence(value_segments, "value_segments"),
+            "sep_chars": sep_chars,
+            "max_sep_bytes": max_sep_bytes,
+            "case_insensitive": case_insensitive,
+            "left_boundary": left_boundary,
+            "right_boundary": right_boundary,
+            "redact_target": redact_target,
+            **_policy(
+                validator=validator,
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                label=label,
+                priority=priority,
+                stage=stage,
+                replace=replace,
+            ),
+        }
+
+    @staticmethod
+    def kv(
+        name: str,
+        keys: Sequence[str],
+        *,
+        key_match: Literal["exact", "segment", "substring"] = "exact",
+        separators: str = "._-",
+        anchors: Sequence[str] = ("query", "conninfo"),
+        allow_spaces: bool = False,
+        quote_modes: Sequence[str] = ("single", "double", "unquoted"),
+        case_insensitive: bool = True,
+        preserve_key: bool = True,
+        validator: str | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A ``key = value`` shape over ``=`/``:`` delimiters."""
+        return {
+            "kind": "kv",
+            "name": name,
+            "keys": _sequence(keys, "keys"),
+            "key_match": key_match,
+            "separators": separators,
+            "anchors": _sequence(anchors, "anchors"),
+            "allow_spaces": allow_spaces,
+            "quote_modes": _sequence(quote_modes, "quote_modes"),
+            "case_insensitive": case_insensitive,
+            "preserve_key": preserve_key,
+            **_policy(
+                validator=validator,
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                label=label,
+                priority=priority,
+                stage=stage,
+                replace=replace,
+            ),
+        }
+
+
+def _common(
+    *,
+    label: str | None,
+    priority: int,
+    stage: int,
+    replace: str | dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "label": label,
+        "priority": priority,
+        "stage": stage,
+        "replace": replace,
+    }
+
+
+def _policy(
+    *,
+    validator: str | None,
+    allow_prefixes: Sequence[str],
+    allow_exact: Sequence[str],
+    label: str | None,
+    priority: int,
+    stage: int,
+    replace: str | dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "validator": validator,
+        "allow_prefixes": _sequence(allow_prefixes, "allow_prefixes"),
+        "allow_exact": _sequence(allow_exact, "allow_exact"),
+        **_common(label=label, priority=priority, stage=stage, replace=replace),
+    }

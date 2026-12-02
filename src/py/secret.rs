@@ -9,36 +9,84 @@ use crate::secret_impl::{self, SecretKind, SecretRules};
 
 /// The `rules=` parameter's accepted spellings, the same
 /// closed-set-of-strings convention as `scrub_log_text`'s (anything
-/// else is a `ValueError` naming the accepted set). `None` is every
-/// grammar; duplicates dedupe and caller order is irrelevant, so the
-/// parse folds the names straight into the rule bits.
-fn parse_secret_rules(rules: Option<Vec<String>>) -> PyResult<SecretRules> {
-    let Some(names) = rules else {
-        return Ok(SecretRules::ALL);
+/// else is a `ValueError` naming the accepted set). `None` and
+/// `"default"` both select the high-precision `SECRET_RULES_DEFAULT`;
+/// `"all"` adds the opt-in bare-40-hex and truncated-PEM lanes; a
+/// sequence selects exactly the rule names it lists. Duplicates dedupe
+/// and caller order is irrelevant, so the parse folds the names straight
+/// into the rule bits.
+fn parse_secret_rules(function: &str, rules: Option<&Bound<'_, PyAny>>) -> PyResult<SecretRules> {
+    let Some(any) = rules else {
+        return Ok(secret_impl::SECRET_RULES_DEFAULT);
     };
+    if let Ok(preset) = any.extract::<&str>() {
+        return match preset {
+            "default" => Ok(secret_impl::SECRET_RULES_DEFAULT),
+            "all" => Ok(secret_impl::SECRET_RULES_ALL),
+            other => Err(PyValueError::new_err(format!(
+                "{function}: rules must be 'default', 'all', a sequence of \
+                 rule names, or None, not {other:?}"
+            ))),
+        };
+    }
+    // The sequence param extracts through the bounded manual walk
+    // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
+    // lying `__len__` was the uncatchable capacity-overflow class (the
+    // same boundary every scrub here shares).
+    let mut names: Vec<String> = Vec::new();
+    bounded_str_list(function, "rules", any, |handle| {
+        names.push(handle.extract::<&str>()?.to_owned());
+        Ok(())
+    })?;
+    fold_secret_rules(function, &names)
+}
+
+/// Fold a sequence of rule names into the bit set, the unknown name a
+/// `ValueError` naming the accepted set (spelled from the canonical
+/// `SECRET_RULE_NAMES`, so the message can never drift from the rule
+/// set).
+fn fold_secret_rules(function: &str, names: &[String]) -> PyResult<SecretRules> {
     let mut set = SecretRules::EMPTY;
-    for name in &names {
-        match name.as_str() {
-            "aws_access_key" => set |= SecretRules::AWS_ACCESS_KEY,
-            "slack_token" => set |= SecretRules::SLACK_TOKEN,
-            "stripe_key" => set |= SecretRules::STRIPE_KEY,
-            "github_token" => set |= SecretRules::GITHUB_TOKEN,
-            "pem_key" => set |= SecretRules::PEM_KEY,
+    for name in names {
+        let bit = match name.as_str() {
+            "aws_access_key" => SecretRules::AWS_ACCESS_KEY,
+            "slack_token" => SecretRules::SLACK_TOKEN,
+            "stripe_key" => SecretRules::STRIPE_KEY,
+            "github_token" => SecretRules::GITHUB_TOKEN,
+            "pem_key" => SecretRules::PEM_KEY,
+            "github_pat" => SecretRules::GITHUB_PAT,
+            "github_legacy_token" => SecretRules::GITHUB_LEGACY_TOKEN,
+            "pem_key_truncated" => SecretRules::PEM_KEY_TRUNCATED,
+            "airtable_token" => SecretRules::AIRTABLE_TOKEN,
+            "sendgrid_key" => SecretRules::SENDGRID_KEY,
+            "webhook_secret" => SecretRules::WEBHOOK_SECRET,
+            "huggingface_token" => SecretRules::HUGGINGFACE_TOKEN,
+            "groq_key" => SecretRules::GROQ_KEY,
+            "npm_token" => SecretRules::NPM_TOKEN,
+            "pypi_token" => SecretRules::PYPI_TOKEN,
             other => {
+                let accepted = secret_impl::SECRET_RULE_NAMES
+                    .iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(PyValueError::new_err(format!(
-                    "rules must be one of ('aws_access_key', 'slack_token', \
-                     'stripe_key', 'github_token', 'pem_key'), not {other:?}"
+                    "{function}: rules must be one of ({accepted}), not {other:?}"
                 )));
             }
-        }
+        };
+        set |= bit;
     }
     Ok(set)
 }
 
 /// `tors.scrub_secrets`: replace secret-token material — AWS access
-/// keys, Slack tokens, Stripe keys, GitHub tokens, PEM private-key
-/// blocks — inside free text with correlation tokens, in one
-/// GIL-released pass. The token shape is the keys rule's own:
+/// keys, Slack tokens, Stripe keys, the prefixed GitHub tokens and
+/// fine-grained PATs, PEM private-key blocks, and the major-service
+/// vendor grammars (Airtable, SendGrid, Standard Webhooks/Stripe,
+/// Hugging Face, Groq, npm, PyPI) — inside free text with correlation
+/// tokens, in one GIL-released pass. The token shape is the keys rule's
+/// own:
 /// `<head>~<digest>` where the head is the match's non-secret prefix
 /// verbatim (`AKIA`, `xoxb`, `sk_live_`, `ghp_`) or a constant when the
 /// grammar has none (`github` for the legacy 40-hex class, `PEM` for
@@ -50,18 +98,24 @@ fn parse_secret_rules(rules: Option<Vec<String>>) -> PyResult<SecretRules> {
 /// confirmation possible — the tokens are redaction, not
 /// pseudonymization crypto.
 ///
-/// The five grammars are cited vendor shapes (AWS's access-key-ID
+/// The five core grammars are cited vendor shapes (AWS's access-key-ID
 /// example spelling, Slack's documented prefixes and section
 /// structure, Stripe's six live/test prefixes, GitHub's token-format
-/// post's five prefixes plus the pre-2021 40-hex class, RFC 7468 PEM
-/// framing), each a hand-rolled single-pass scanner with anchored
-/// boundaries; see `src/secret_impl.rs` for the full pins and the
+/// post's five prefixes, RFC 7468 PEM framing), each a hand-rolled
+/// single-pass scanner with anchored
+/// boundaries; the major-service grammars that share their canonical
+/// spelling with the keys rule (`pii_impl::KeyGrammar`) join them — see
+/// `src/secret_impl.rs` for the full pins and the
 /// per-grammar false-positive posture (prefix + length classes are
-/// intentionally recall-biased; the legacy 40-hex class matches every
-/// clean 40-char hex run, SHA-1s and git commit ids included).
+/// intentionally recall-biased; the opt-in legacy 40-hex class matches
+/// every clean 40-char hex run, SHA-1s and git commit ids included,
+/// which is why `"default"` excludes it).
 ///
-/// `rules=None` runs every grammar; `rules=[]` is the identity; each
-/// name selects that grammar. Identity-return contract:
+/// `rules=None` and `"default"` run the high-precision set (the
+/// prefixed/marker grammars, no bare 40-hex, no truncated PEM);
+/// `"all"` adds `github_legacy_token` and `pem_key_truncated`; a
+/// sequence selects exactly the names it lists; `rules=[]` is the
+/// identity. Identity-return contract:
 /// `tors.scrub_secrets(s, rules) is s` exactly when no grammar matched
 /// (tokens are fixed points, so scrubbing twice is the identity, a
 /// stronger contract than `scrub_pii`'s single re-fire corner).
@@ -82,18 +136,7 @@ pub fn scrub_secrets(
     // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
     // lying `__len__` was the uncatchable capacity-overflow class (the
     // same boundary every scrub here shares).
-    let rules = match rules {
-        None => None,
-        Some(any) => {
-            let mut out: Vec<String> = Vec::new();
-            bounded_str_list("scrub_secrets", "rules", &any, |handle| {
-                out.push(handle.extract::<&str>()?.to_owned());
-                Ok(())
-            })?;
-            Some(out)
-        }
-    };
-    let rules = parse_secret_rules(rules)?;
+    let rules = parse_secret_rules("scrub_secrets", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
     detached_transform(py, text, move |s| {
         secret_impl::scrub_secrets(s, rules, salt)
@@ -106,9 +149,12 @@ pub fn scrub_secrets(
 /// all three keys present every time: `redacted` (per-kind counts,
 /// lowercase names, absent kinds omitted: `aws_access_key`,
 /// `slack_token`, `stripe_live`, `stripe_test`, `github_token`,
-/// `github_legacy_token`, `pem_private_key` — the `stripe_key` and
-/// `github_token` rules report their environments/classes separately,
-/// so the report says WHICH Stripe credential to rotate) and `spans`
+/// `github_legacy_token`, `pem_private_key`, plus the appended
+/// `github_pat`, `airtable_token`, `sendgrid_key`, `webhook_secret`,
+/// `huggingface_token`, `groq_key`, `npm_token`, `pypi_token` — the
+/// `stripe_key` and `github_token` rules report their
+/// environments/classes separately, so the report says WHICH Stripe
+/// credential to rotate) and `spans`
 /// (ordered by start, codepoint indices into the INPUT text, each
 /// `{"type": ..., "start": ..., "end": ...}`). The scan is one pass, so
 /// the spans are input coordinates with no offset mapping. Empty input
@@ -128,18 +174,7 @@ pub fn scrub_secrets_report(
     // The same bounded extraction as `scrub_secrets` (same walk, same
     // cap, the same refusal bytes): the report spelling is the scrub
     // plus accounting, and its boundary must be the scrub's boundary.
-    let rules = match rules {
-        None => None,
-        Some(any) => {
-            let mut out: Vec<String> = Vec::new();
-            bounded_str_list("scrub_secrets_report", "rules", &any, |handle| {
-                out.push(handle.extract::<&str>()?.to_owned());
-                Ok(())
-            })?;
-            Some(out)
-        }
-    };
-    let rules = parse_secret_rules(rules)?;
+    let rules = parse_secret_rules("scrub_secrets_report", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
     let s = text.to_str()?;
     let (out_text, kind_counts, char_spans) = py.detach(|| {

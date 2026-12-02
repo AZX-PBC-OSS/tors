@@ -37,9 +37,8 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   the non-secret half that tells the operator WHICH credential to
   rotate); every digest is ``sha256(salt + match)`` truncated to 12 hex
   chars, so ``salt=""`` is the source chain's unsalted digest exactly —
-  and ``salt=None`` salts the contact rules with ``tors/scrub_pii/v1``
-  and the keys rule with its own ``tors/scrub_keys/v1`` tag, so a key
-  digest can never alias a contact digest.
+  and ``salt=None`` salts EVERY rule (contacts, keys and the structured
+  rules) with the one unified ``tors/scrub_pii/v1`` tag.
 - the api_keys rule's grammar: the evidence-backed closed family set —
   OpenAI ``sk-``/``sk-proj-``/``sk-svcacct-``, Anthropic ``sk-ant-``,
   Google ``AIza``, Fireworks ``fw-``/``fw_``, Modal ``ak-``/``wk-``,
@@ -47,7 +46,13 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   GitLab's documented token-prefix set (``glpat-``/``glagent-``/
   ``glsoat-``/``glrtr-``/``glcbt-``/``glptt-``/``glimt-``/``gloas-``/
   ``glft-``/``gldt-``/``glrt-``), the minted ``azxdev_``/``wd-``/``w-``/
-  ``cn-`` shapes, and marker-scoped ``Bearer`` JWTs (a bare ``eyJ`` never
+  ``cn-`` shapes (the Cennan segmented ``cn-<12>.<43+>`` pair included),
+  the major-service vendor grammars (Airtable ``pat<14>.<64+ hex>``,
+  SendGrid ``SG.<22>.<43+>``, Standard Webhooks/Stripe
+  ``whsec_``/``whsk_``, Hugging Face ``hf_``, Groq ``gsk_``, npm
+  ``npm_``, PyPI ``pypi-AgE``, Slack ``xox?`` sections, Stripe
+  ``sk/rk/pk_live|test_``), and marker-scoped ``Bearer`` JWTs (a bare
+  ``eyJ`` never
   matches: one consumer's API legitimately carries eyJ-shaped non-secret
   cursors) — each a literal prefix plus a minimal ``[A-Za-z0-9_-]`` tail
   consumed maximally, tried longest-prefix-first with fall-through, and
@@ -57,16 +62,28 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   octal, ``\\X``): logs carry keys inside JSON strings, .NET spellings,
   URL encodings, C byte-repr and octal spellings, and the escape's tail
   byte is formatting material, not a word.
-- the rules contract: ``None`` = every rule in the canonical order
+- the rules contract: ``None`` = ``PII_RULES_DEFAULT`` in the canonical
+  pipeline order
   (api_keys FIRST — a key's tail can spell a dash-separated domestic
   phone run and its local part an email, so the key pass must eat the
-  whole credential before the contact passes scan — then email, then
+  whole credential before the contact passes scan — then email, then the
+  opt-in STRUCTURED pass, then
   phone over its result); ``[]`` = the identity (the original object);
   duplicates deduped and order irrelevant; an unknown name is a
-  ``ValueError`` naming the accepted set.
+  ``ValueError`` naming the accepted set (``PII_RULES_ALL``).
+- the structured rules (opt-in via ``PII_RULES_STRUCTURED`` /
+  ``PII_RULES_ALL``): ``credit_card`` (ISO/IEC 7812 Luhn over 13-19
+  digits with optional single space/hyphen separators), ``us_ssn`` (the
+  SSA assignment rules over ``AAA-GG-SSSS``), ``iban`` (ISO 13616 country
+  length + incremental MOD-97) and ``ipv4`` (four decimal octets
+  0..=255) — each validated before it fires, each emitting its own
+  non-secret prefix (``cc~``, ``ssn~``, ``iban~``, ``ipv4~``), all
+  sharing the contact default salt, and the three exported presets
+  asserted verbatim.
 - the salt contract: ``None`` = tors's documented default constant (a
-  known, non-secret tag), ``""`` = unsalted (source parity), and the
-  digest is the only field a salt touches.
+  known, non-secret tag) for contacts, keys AND structured rules;
+  ``""`` = unsalted (source parity), and the digest is the only field a
+  salt touches.
 - identity: no rule firing returns the original object.
 - idempotence, pinned as it true is: the output is a fixed point
   UNLESS an email token is immediately followed by @-shaped text (two
@@ -75,7 +92,10 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   consumed) — a token's digest hex is local-part material, so a second
   pass fires once more on that boundary; scrubbing twice always
   converges (the second output is a fixed point), and phone-only is
-  strictly idempotent.
+  strictly idempotent. The structured rules are strictly idempotent on
+  their own; in the full pipeline the domestic group re-cut can expose
+  one further candidate on the second scrub (pinned in
+  ``src/pii_impl.rs``), and it converges there too.
 - the argument boundary: lone surrogates are refused with
   ``UnicodeEncodeError`` (the crate-wide str contract). The source chain
   diverges there — its classes never match a surrogate, so it returns
@@ -95,9 +115,17 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reference import SCRUB_PII_EMAILS as EMAILS
+from reference import SCRUB_PII_ORACLE_UCD
 from reference import SCRUB_PII_PHONES as PHONES
 from reference import SCRUB_PII_SEPARATORS as SEPARATORS
-from tors import KEY_FAMILIES, scrub_pii, scrub_pii_report
+from tors import (
+    KEY_FAMILIES,
+    PII_RULES_ALL,
+    PII_RULES_DEFAULT,
+    PII_RULES_STRUCTURED,
+    scrub_pii,
+    scrub_pii_report,
+)
 
 
 # The unsalted digest (salt=""), spelled directly against hashlib so the
@@ -107,10 +135,10 @@ def _hex12(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
 
 
-def _email_token(match: str) -> str:
+def _email_token(match: str, salt: str = "") -> str:
     local, sep, domain = match.rpartition("@")
     assert sep and local and domain  # a regex match is never degenerate
-    return f"@{domain}~{_hex12(match)}"
+    return f"@{domain}~{_hex12(salt + match)}"
 
 
 def _phone_token(match: str, salt: str = "") -> str:
@@ -228,6 +256,17 @@ _PREFIX_FAMILY = {
     "wd-": "minted",
     "w-": "minted",
     "cn-": "minted",
+    "pat": "airtable",
+    "SG.": "sendgrid",
+    "whsec_": "webhook_secret",
+    "whsk_": "webhook_secret",
+    "hf_": "huggingface",
+    "gsk_": "groq",
+    "npm_": "npm",
+    "pypi-AgE": "pypi",
+    "sk_live_": "stripe",
+    "rk_test_": "stripe",
+    "xoxb": "slack",
     "Bearer": "jwt",
     "AKIA": "aws",
     "ASIA": "aws",
@@ -298,7 +337,25 @@ _KEY_VECTORS: tuple[tuple[str, str], ...] = (
     ("ya29." + _key_tail(20), "ya29."),
     (_RSA_PEM, "PEM"),
     (_PGP_PEM, "PEM"),
+    (
+        "-----BEGIN PRIVATE KEY-----\n" + "\n".join(_PEM_BODY) + "\n-----END PRIVATE KEY-----",
+        "PEM",
+    ),
     ("AccountKey=" + _azure_tail(44), "AccountKey="),
+    # The Cennan segmented PAT beside the legacy run (one frozen pair).
+    ("cn-" + _key_tail(12) + "." + _key_tail(43), "cn-"),
+    # The major-service vendor grammars (one vector per row).
+    ("pat" + _key_tail(14) + "." + ("0123456789abcdef" * 4), "pat"),
+    ("SG." + _key_tail(22) + "." + _key_tail(43), "SG."),
+    ("whsec_" + _key_tail(24), "whsec_"),
+    ("whsk_" + _key_tail(24), "whsk_"),
+    ("hf_" + _key_tail(20), "hf_"),
+    ("gsk_" + _key_tail(20), "gsk_"),
+    ("npm_" + _key_tail(36), "npm_"),
+    ("pypi-AgE" + _key_tail(50), "pypi-AgE"),
+    ("sk_live_" + _key_tail(24), "sk_live_"),
+    ("rk_test_" + _key_tail(24), "rk_test_"),
+    ("xoxb" + "-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv", "xoxb"),
 )
 
 # The documented non-matches: one-under tails at every distinct minimum,
@@ -350,10 +407,6 @@ _KEY_NON_MATCHES: tuple[tuple[str, str], ...] = (
         "pem-mismatched-words",
         _pem_block("RSA").replace("-----END RSA PRIVATE KEY-----", "-----END EC PRIVATE KEY-----"),
     ),
-    (
-        "pem-empty-words",
-        "-----BEGIN PRIVATE KEY-----\n" + "\n".join(_PEM_BODY) + "\n-----END PRIVATE KEY-----",
-    ),
     ("pgp-public-key-block", _PGP_PUBLIC),
     (
         "pem-lowercase",
@@ -377,9 +430,27 @@ _KEY_NON_MATCHES: tuple[tuple[str, str], ...] = (
         "-----BEGIN RSA_EC PRIVATE KEY-----\nMIIE\n-----END RSA_EC PRIVATE KEY-----",
     ),
     # Split across the concatenation: the joined shape trips push
-    # protection (a synthetic vector, not a secret).
-    ("slack-xox-excluded", "xoxb-" + "123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv"),
-    ("stripe-test-excluded", "sk_test_51MZ" + "ABCDefghijklmnOP0123456789abcdefghiJ"),
+    # protection (a synthetic vector, not a secret). Slack `xox` and
+    # Stripe are key families now, so their shapes are positive vectors
+    # above; these are the one-under spellings of the new rows.
+    ("cn-segmented-eleven", "cn-" + _key_tail(11) + "." + _key_tail(43)),
+    ("cn-segmented-thirteen", "cn-" + _key_tail(13) + "." + _key_tail(43)),
+    ("cn-segmented-short-secret", "cn-" + _key_tail(12) + "." + _key_tail(42)),
+    ("airtable-one-under-id", "pat" + _key_tail(13) + "." + ("abcdef" * 11)),
+    ("airtable-short-secret", "pat" + _key_tail(14) + "." + ("abcdef" * 8)),
+    ("sendgrid-one-under-id", "SG." + _key_tail(21) + "." + _key_tail(43)),
+    ("sendgrid-short-secret", "SG." + _key_tail(22) + "." + _key_tail(42)),
+    ("whsec-one-under", "whsec_" + _key_tail(23)),
+    ("whsk-one-under", "whsk_" + _key_tail(23)),
+    ("hf-one-under", "hf_" + _key_tail(19)),
+    ("gsk-one-under", "gsk_" + _key_tail(19)),
+    ("npm-one-under", "npm_" + _key_tail(35)),
+    ("pypi-one-under", "pypi-AgE" + _key_tail(49)),
+    ("stripe-one-under", "sk_live_" + _key_tail(23)),
+    # Identifier-shaped prose the alnum-only tails decline.
+    ("hf-identifier", "hf_model_checkpoint_dir"),
+    ("gsk-identifier", "gsk_api_key_value"),
+    ("slack-no-section", "xoxb-abc"),
     ("bare-b64-secret-excluded", "MIIEpAIBAAKCAQEA7bqY4sLk2MnOpQrStUvWxYz0123456789ABCD"),
     ("azure-without-marker-excluded", _azure_tail(44)),
     ("azure-one-under", "AccountKey=" + _azure_tail(39)),
@@ -596,7 +667,7 @@ class TestPhoneZoo:
 
 
 class TestRulesContract:
-    def test_none_is_every_rule_in_the_canonical_order(self) -> None:
+    def test_none_is_the_default_rules_in_the_canonical_order(self) -> None:
         # keys FIRST (a key's tail can spell a domestic phone run, its
         # local part an email), then email, then phone over its result.
         text = "a@b.co +14155552671"
@@ -618,11 +689,14 @@ class TestRulesContract:
 
     def test_unknown_names_name_the_accepted_set(self) -> None:
         # The value's quoting is Rust's Debug rendering, the same spelling
-        # the errors=/byteorder= closed-set messages ship.
+        # the errors=/byteorder= closed-set messages ship; the accepted set
+        # is `PII_RULES_ALL`'s spelling, so the message can never drift
+        # from the names that actually parse.
         with pytest.raises(ValueError) as exc:
             scrub_pii("a@b.co", ["emails"])
         assert str(exc.value) == (
-            "rules must be one of ('contact_email', 'contact_phone', 'api_keys'), not \"emails\""
+            "rules must be one of ('api_keys', 'contact_email', 'iban', "
+            "'credit_card', 'us_ssn', 'ipv4', 'contact_phone'), not \"emails\""
         )
 
     def test_a_valid_name_plus_an_unknown_one_still_raises(self) -> None:
@@ -1073,13 +1147,13 @@ class TestApiKeyZoo:
     comments that a vendor auth failure "can quote the key" and keeps the
     full text in an admin-served ledger), and telemetry is the one store
     a purge cannot reach. The family set is the evidence-backed closed
-    set — Slack xox, Stripe, and AWS AKIA shapes are deliberately absent
-    (zero evidence) — each family a literal prefix plus a minimal
-    ``[A-Za-z0-9_-]`` tail, longest-prefix-first with fall-through, never
-    mid-token. The token keeps the family prefix verbatim (WHICH
-    credential to rotate) over the digest of the full match; ``salt=None``
-    salts key digests with tors's own ``tors/scrub_keys/v1`` tag so a key
-    digest can never alias a contact digest."""
+    set, including Slack, Stripe, AWS, and the major-service rows — each
+    family a literal prefix plus a minimal tail in its pinned alphabet,
+    longest-prefix-first with fall-through, never mid-token. The token
+    keeps the family prefix verbatim (WHICH credential to rotate) over the
+    digest of the full match; ``salt=None``
+    salts key digests with the same ``tors/scrub_pii/v1`` tag every other
+    rule uses — one unified default across the whole surface."""
 
     @pytest.mark.parametrize(("text", "prefix"), _KEY_VECTORS, ids=[v[1] for v in _KEY_VECTORS])
     def test_every_family_scrubs_with_its_verbatim_prefix(self, text: str, prefix: str) -> None:
@@ -1235,21 +1309,19 @@ class TestApiKeyZoo:
         jwt = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.c2ln.dozjgNryP4J3jVmNHc0FKW3YtV9"
         assert scrub_pii(jwt, ["api_keys"], salt="") == _key_token("Bearer", jwt)
 
-    def test_none_uses_the_keys_default_tag_not_the_contact_tag(self) -> None:
-        # salt=None resolves PER RULE: the contact rules keep
-        # "tors/scrub_pii/v1" and the keys rule salts with its own
-        # "tors/scrub_keys/v1" tag — a key digest can never alias a
-        # contact digest at the default settings.
+    def test_none_uses_the_unified_default_tag_for_every_rule(self) -> None:
+        # salt=None resolves to ONE tag for the whole surface:
+        # "tors/scrub_pii/v1", the same constant the contact and
+        # structured rules digest with.
         key = "sk-" + _key_tail(48)
-        assert scrub_pii(key) == f"sk-~{_hex12('tors/scrub_keys/v1' + key)}"
-        assert scrub_pii(key) != f"sk-~{_hex12('tors/scrub_pii/v1' + key)}"
+        assert scrub_pii(key) == f"sk-~{_hex12('tors/scrub_pii/v1' + key)}"
 
-    def test_the_default_salt_splits_per_rule(self) -> None:
+    def test_the_default_salt_is_shared_by_contacts_and_keys(self) -> None:
         key = "sk-" + _key_tail(48)
         text = "a@b.co " + key
         assert scrub_pii(text) == (
             f"@b.co~{_hex12('tors/scrub_pii/v1' + 'a@b.co')} "
-            f"sk-~{_hex12('tors/scrub_keys/v1' + key)}"
+            f"sk-~{_hex12('tors/scrub_pii/v1' + key)}"
         )
 
     def test_an_explicit_salt_applies_to_every_rule(self) -> None:
@@ -1274,7 +1346,7 @@ class TestApiKeyZoo:
             f"a@b.co +14155552671 {_key_token('sk-', _OPENAI)}"
         )
 
-    def test_none_composes_every_rule_keys_first(self) -> None:
+    def test_none_composes_the_default_rules_keys_first(self) -> None:
         key = "sk-" + _key_tail(48)
         text = "a@b.co +14155552671 " + key
         expected = f"@b.co~{_hex12('a@b.co')} +14~{_hex12('+14155552671')} {_key_token('sk-', key)}"
@@ -1643,21 +1715,22 @@ class TestPemGluedToAPrecedingEndMarker:
     `-----END …-----` close is a dash run of mid-token material, and a
     second block's `-----BEGIN ` head glued to that run never scanned —
     the cert-then-key bundle with the newline squeezed out is the
-    realistic shape, and the whole second key survived. A dash run
-    directly before the BEGIN head is now a CLEAN boundary (the head's
-    own dash run is armor, not a word's fragment, and the block grammar
-    self-validates: both markers, same words). The SHARED CLOSE — the
-    head's dash run entirely the previous close's, a word directly
-    before the head — is the carve's second armor spelling: the close's
-    five dashes double as the head's five, the lookback walks the
-    marker's own word class backward, and the block grammar
-    self-validates downstream, so every word-glued head over a complete
-    block redacts the block whole (the glue word stays verbatim). The
-    line the run logic draws, pinned exactly below: any run too short to
-    spell the head at all stays mid-token (no `-----BEGIN ` literal
-    exists to carve); the END half never anchors the walk (the END index
-    sweeps every dash boundary-rule-free); and a real key tail directly
-    before `-----BEGIN` keeps its own maximal-run match."""
+    realistic shape, and the whole second key survived. A `-----BEGIN `
+    literal is now a CLEAN boundary whatever precedes it — a dash run
+    (the close's armor), a SHARED CLOSE (the head's five dashes double
+    as the previous close's, a word directly before it), or a vendor
+    token's tail (a `_`, `+`, `/`, `=` or `.` there is key material, not
+    a word) — and the block grammar self-validates downstream (both
+    markers, the same words), so a glued complete block redacts whole
+    and the glue stays verbatim.
+
+    The line the run logic draws, pinned exactly below: any run too
+    short to spell the head at all stays mid-token (no `-----BEGIN `
+    literal exists to carve); the END half never anchors the walk (the
+    END index sweeps every dash boundary-rule-free); and no non-PEM tail
+    may consume a head — the tail run is cut there, so a real key tail
+    directly before `-----BEGIN` redacts as TWO spans and the block's
+    body never survives."""
 
     def _rsa_block(self, body: str = "MIIEowIBAAKCAQEA") -> str:
         return (
@@ -1730,6 +1803,18 @@ class TestPemGluedToAPrecedingEndMarker:
         )
         assert scrub_pii(glued, salt="") == "-----END" + _key_token(
             "PEM", glued[len("-----END") :]
+        )
+
+    def test_an_underscore_glued_head_redacts(self) -> None:
+        # `_` is a key-tail byte but NOT a PEM label word byte, so the
+        # word-glue carve used to refuse here and the block — body and
+        # all — went out verbatim. The carve no longer consults the glue
+        # byte's class: a `-----BEGIN ` literal is a boundary, and the
+        # block grammar self-validates downstream, so only a complete
+        # private-key block can redact. The glue stays verbatim.
+        block = self._rsa_block()
+        assert scrub_pii("note_" + block, salt="") == "note_" + _key_token(
+            "PEM", block
         )
 
     def test_a_prose_glued_block_redacts_whole(self) -> None:
@@ -1806,19 +1891,35 @@ class TestPemGluedToAPrecedingEndMarker:
         text = f"err:\\x0a{block}"
         assert scrub_pii(text, salt="") == f"err:\\x0a{_key_token('PEM', block)}"
 
-    def test_a_real_key_tail_before_the_begin_head_is_one_maximal_match(self) -> None:
-        # The negative: a real key tail directly before `-----BEGIN`.
-        # The tail charset includes `-`, so the key's maximal run
-        # swallows the glue (the close's five dashes and the block's
-        # own five) and the head word — the key redacts ITSELF (one
-        # match, over-redaction in the safe direction), and no PEM
-        # carve-out can resurrect a head the run already ate.
+    def test_a_jwt_segment_cannot_hide_an_adjacent_pem_body(self) -> None:
+        # JWT owns a separate segment walk from the vendor table. Its final
+        # base64url segment must obey the same PEM-head cut, or this valid
+        # glued pair spends the header as JWT material and leaks the body.
+        jwt = "Bearer eyJh.b.c"
+        block = self._rsa_block()
+        glued = jwt + block
+        assert scrub_pii(glued, ["api_keys"], salt="") == (
+            _key_token("Bearer", jwt) + _key_token("PEM", block)
+        )
+        rep = scrub_pii_report(glued, ["api_keys"], salt="")
+        assert rep["spans"] == [
+            {"type": "api_keys:jwt", "start": 0, "end": len(jwt)},
+            {"type": "api_keys:pem", "start": len(jwt), "end": len(glued)},
+        ]
+
+    def test_a_key_tail_before_the_begin_head_leaves_two_spans(self) -> None:
+        # A real key tail directly before `-----BEGIN`: the tail run is
+        # CUT at the head (a PEM header is the one position no non-PEM
+        # tail may consume through), so the key redacts itself — the
+        # close's five dashes are its own charset material — and the
+        # block redacts whole. The old outcome here was one match that
+        # swallowed the head and emitted the body verbatim: over-redacting
+        # the token is the safe direction, but losing the block is not.
         key = "sk-" + _key_tail(48)
-        glued = key + "-" * 5 + self._rsa_block()
-        match = key + "-" * 10 + "BEGIN"
+        block = self._rsa_block()
+        glued = key + "-----" + block
         assert scrub_pii(glued, salt="") == (
-            _key_token("sk-", match)
-            + " RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+            _key_token("sk-", key + "-----") + _key_token("PEM", block)
         )
 
 
@@ -1853,6 +1954,15 @@ class TestKeyFamiliesContract:
             "pem",
             "azure",
             "gitlab",
+            "airtable",
+            "sendgrid",
+            "webhook_secret",
+            "huggingface",
+            "groq",
+            "npm",
+            "pypi",
+            "slack",
+            "stripe",
         )
         assert isinstance(KEY_FAMILIES, tuple)
 
@@ -1907,7 +2017,7 @@ class TestKeyFamiliesContract:
         # The exact parse_errors_mode shape: the closed set as a tuple,
         # the offender in Rust's Debug quoting. The set is derived from
         # the tuple (not re-spelled) so only the tuple pin reddens when
-        # the 15th family lands.
+        # the next family lands.
         with pytest.raises(ValueError) as exc:
             scrub_pii("a@b.co", families=["ssn"])
         assert str(exc.value) == (
@@ -1917,7 +2027,9 @@ class TestKeyFamiliesContract:
         assert str(exc.value) == (
             "families must be one of ('openai', 'anthropic', 'google', "
             "'fireworks', 'modal', 'github', 'minted', 'jwt', 'aws', "
-            "'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab'), not \"ssn\""
+            "'xai', 'gcp_oauth', 'pem', 'azure', 'gitlab', 'airtable', "
+            "'sendgrid', 'webhook_secret', 'huggingface', 'groq', 'npm', "
+            "'pypi', 'slack', 'stripe'), not \"ssn\""
         )
 
     def test_a_valid_name_plus_an_unknown_one_still_raises(self) -> None:
@@ -2022,7 +2134,7 @@ class TestKeyFamiliesContract:
 
     @pytest.mark.parametrize("family", [f for f in KEY_FAMILIES])
     def test_every_single_family_selection_round(self, family: str) -> None:
-        # The mask-bit wiring, all thirteen: selecting exactly one
+        # The mask-bit wiring, every family: selecting exactly one
         # family scrubs every vector of that family and preserves every
         # other family's vectors whole (a bit swap between two families
         # reddens here, not as a parity mystery).
@@ -2061,7 +2173,6 @@ class TestKeyFamiliesContract:
 
 
 _REPORT_CONTACT_SALT = "tors/scrub_pii/v1"
-_REPORT_KEYS_SALT = "tors/scrub_keys/v1"
 
 
 def _family_token_prefix(family: str, matched: str) -> str:
@@ -2099,6 +2210,15 @@ def _family_token_prefix(family: str, matched: str) -> str:
         "gcp_oauth": ("ya29.",),
         "pem": (),
         "azure": ("AccountKey=",),
+        "airtable": ("pat",),
+        "sendgrid": ("SG.",),
+        "webhook_secret": ("whsec_", "whsk_"),
+        "huggingface": ("hf_",),
+        "groq": ("gsk_",),
+        "npm": ("npm_",),
+        "pypi": ("pypi-AgE",),
+        "slack": ("xoxb",),
+        "stripe": ("sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_"),
     }
     if family == "openai":
         for prefix in ("sk-svcacct-", "sk-proj-", "sk-"):
@@ -2126,26 +2246,42 @@ def _family_token_prefix(family: str, matched: str) -> str:
     raise AssertionError(f"no {family} head in {matched!r}")
 
 
-def _reconstruct(
-    text: str, spans: list[dict[str, object]], contact_salt: str, keys_salt: str
-) -> str:
+# The structured rules' report type → token prefix, the non-secret head
+# every structured token carries (`credit_card` → `cc`, and kin).
+_STRUCTURED_TOKEN_PREFIXES = {
+    "iban": "iban",
+    "credit_card": "cc",
+    "us_ssn": "ssn",
+    "ipv4": "ipv4",
+}
+
+
+def _structured_token(prefix: str, match: str, salt: str = "") -> str:
+    return f"{prefix}~{_hex12(salt + match)}"
+
+
+def _reconstruct(text: str, spans: list[dict[str, object]], salt: str) -> str:
     """Rebuild the scrubbed output from the input, the report's spans,
     and the digest construction — the strong invariant, pinned: the
     walk below must reproduce ``report["text"]`` byte-exactly. Spans are
-    consumed in start order; three shapes need more than a blind splice,
+    consumed in start order; these shapes need more than a blind splice,
     each the offset map's exact contract:
 
     - a ``contact_email`` span that starts exactly where the preceding
       ``api_keys`` span ended consumed that key token's digest hex as its
       local part (the keys-before-email corner): the digest is over
       ``hex12 + input[span]``, the hex re-derived from the key match.
-    - an ``api_keys`` span overlapped by a preceding email span (the
-      email's domain run flowed into the key token's verbatim head): the
-      key contributes its token's REMNANT — the head the email ate is
-      gone, only ``token[offset:]`` survives.
-    - a ``contact_phone`` span inside a preceding email span (the domain
-      spelled a number): the phone token replaces the affine substring
-      of the staged email token, not a frontier slice.
+    - an ``api_keys`` span overlapped by a preceding email or structured
+      span (the later match flowed into the key token's verbatim head):
+      the key contributes its token's REMNANT — the head the later pass
+      ate is gone, only ``token[offset:]`` survives.
+    - a ``contact_phone`` or structured span inside a preceding email
+      span (the domain spelled a number or address): the later token
+      replaces the affine substring of the staged email token, not a
+      frontier slice.
+    - any other structured span (``iban``/``credit_card``/``us_ssn``/
+      ``ipv4``): the token is its own prefix plus the digest of the input
+      span — nothing verbatim, so the splice is a plain substitution.
     """
     # The discipline first: spans live inside the input, ordered by
     # start — a map_back bug emitting out-of-range or unordered spans
@@ -2160,12 +2296,14 @@ def _reconstruct(
     # Pieces in emission order: passthrough slices and tokens (the
     # tokens mutable in place, so the affine-nesting corner's replace
     # lands in the final join). email_pieces tracks every staged email
-    # span for the remnant branch (a nested phone may come between the
-    # overlapping email and the key, so `prev` is not reliable there).
+    # span for the remnant branch (a nested later-pass span may come
+    # between the overlapping email and the key, so `prev` is not
+    # reliable there).
     # key_spans lets the email branch truncate a head it ate from a
     # LATER key token (the match ran past the span text's end).
     pieces: list[list[object]] = []
     email_pieces: list[tuple[int, int]] = []
+    structured_spans: list[tuple[int, int]] = []
     key_spans: list[tuple[int, int, str]] = [
         (s["start"], s["end"], s["type"])
         for s in spans
@@ -2218,10 +2356,10 @@ def _reconstruct(
             # token loses its eaten hex half (only its head survives).
             assert isinstance(prev["start"], int)
             key_match = text[prev["start"] : prev["end"]]
-            matched = _hex12(keys_salt + key_match) + core
+            matched = _hex12(salt + key_match) + core
             _local, sep, domain = matched.partition("@")
             assert sep, (span, matched)
-            token = f"@{domain}~{_hex12(contact_salt + matched)}"
+            token = f"@{domain}~{_hex12(salt + matched)}"
             assert pieces and pieces[-1][0] == "token"
             staged_token = pieces[-1][4]
             assert isinstance(staged_token, str)
@@ -2230,14 +2368,13 @@ def _reconstruct(
             matched = core
             _local, sep, domain = matched.partition("@")
             assert sep, (span, matched)
-            token = f"@{domain}~{_hex12(contact_salt + matched)}"
-        elif typ == "contact_phone" and start < frontier:
-            # The affine-nesting corner: the number lived inside the
-            # preceding email token's verbatim domain half — replace the
-            # corresponding substring of the staged token in place. The
-            # offset is in ORIGINAL token coordinates; the piece's shift
-            # carries the length change of earlier nested replaces (two
-            # numbers can share one domain).
+            token = f"@{domain}~{_hex12(salt + matched)}"
+        elif (typ == "contact_phone" or typ in _STRUCTURED_TOKEN_PREFIXES) and start < frontier:
+            # The affine-nesting corner: the number/address lived inside
+            # the preceding email token's verbatim domain half — replace
+            # the corresponding substring of the staged token in place.
+            # The offset is in ORIGINAL token coordinates; the piece's
+            # shift carries earlier nested replaces in the same domain.
             assert pieces and pieces[-1][0] == "token" and pieces[-1][1] == "contact_email"
             assert len(pieces[-1]) == 6
             _, _, sstart, send, stoken, shift = pieces[-1]
@@ -2247,7 +2384,10 @@ def _reconstruct(
             assert at < start
             off = start - at
             matched = text[start:end]
-            token = _phone_token(matched, contact_salt)
+            if typ == "contact_phone":
+                token = _phone_token(matched, salt)
+            else:
+                token = _structured_token(_STRUCTURED_TOKEN_PREFIXES[typ], matched, salt)
             assert stoken[off + shift : off + shift + (end - start)] == matched
             pieces[-1][4] = stoken[: off + shift] + token + stoken[off + shift + (end - start) :]
             pieces[-1][5] = shift + len(token) - (end - start)
@@ -2255,26 +2395,32 @@ def _reconstruct(
             continue
         elif typ == "contact_phone":
             matched = text[start:end]
-            token = _phone_token(matched, contact_salt)
+            token = _phone_token(matched, salt)
+        elif typ in _STRUCTURED_TOKEN_PREFIXES:
+            # The structured rules keep nothing verbatim: the token is
+            # `<prefix>~<digest of its own input span>`.
+            token = f"{_STRUCTURED_TOKEN_PREFIXES[typ]}~{_hex12(salt + text[start:end])}"
         else:
             assert typ.startswith("api_keys:")
             family = typ[len("api_keys:") :]
             matched = text[start:end]
             prefix = _family_token_prefix(family, matched)
-            token = f"{prefix}~{_hex12(keys_salt + matched)}"
+            token = f"{prefix}~{_hex12(salt + matched)}"
             if start < frontier:
-                # The email-ate-the-head corner is the ONLY overlap an
-                # api_keys span may arrive in — anything else is a span
-                # bug, fail loud. The overlapping email is found by
-                # coordinates, not by `prev` (a nested phone replace may
-                # sit between them); exactly one email span can overlap
-                # (email images are disjoint-or-touching).
+                # A later pass ate this key token's verbatim head. Find
+                # the overlap by coordinates, not by `prev` (a nested
+                # replacement may sit between them). Email is the stage-2
+                # overlap; a grouped IBAN can also eat an AWS head in
+                # stage 3. Anything else is a span bug, fail loud.
                 overlapped = [e for e in email_pieces if e[0] <= start < e[1]]
-                assert len(overlapped) == 1, (span, email_pieces)
-                email_end = overlapped[0][1]
-                # The email-ate-the-head corner: only the token's
-                # remnant survives past the email splice.
-                offset = email_end - start if email_end < end else len(prefix)
+                if len(overlapped) == 1:
+                    overlap_end = overlapped[0][1]
+                else:
+                    structured = [e for e in structured_spans if e[0] <= start < e[1]]
+                    assert len(structured) == 1, (span, email_pieces, structured_spans)
+                    overlap_end = structured[0][1]
+                # Only the token's remnant survives past the later splice.
+                offset = overlap_end - start if overlap_end < end else len(prefix)
                 token = token[offset:]
                 pieces.append(["token", typ, start, end, token, 0])
                 frontier = end
@@ -2283,6 +2429,8 @@ def _reconstruct(
         pieces.append(["token", typ, start, end, token, 0])
         if typ == "contact_email":
             email_pieces.append((start, end))
+        elif typ in _STRUCTURED_TOKEN_PREFIXES:
+            structured_spans.append((start, end))
         frontier = end
         prev = span
     pieces.append(["text", text[frontier:]])
@@ -2317,7 +2465,7 @@ class TestScrubPiiReport:
             {"type": "api_keys:openai", "start": key2_start, "end": key2_end},
             {"type": "api_keys:jwt", "start": jwt_start, "end": jwt_end},
         ]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_empty_input_is_the_empty_report(self) -> None:
         assert scrub_pii_report("") == {
@@ -2383,7 +2531,7 @@ class TestScrubPiiReport:
         span = rep["spans"][0]
         assert span["type"] == "api_keys:openai"
         assert text[span["start"] : span["end"]] == _OPENAI
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_codepoint_indices_cover_email_and_phone_spans(self) -> None:
         # The byte-to-codepoint walk is per-pass, not per-rule: an email
@@ -2397,7 +2545,7 @@ class TestScrubPiiReport:
             assert len(rep["spans"]) == 1
             span = rep["spans"][0]
             assert text[span["start"] : span["end"]] == match
-            assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+            assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_an_email_eating_a_key_head_with_a_number_in_its_domain(self) -> None:
         # The three-deep corner hypothesis found: the email's domain run
@@ -2413,7 +2561,7 @@ class TestScrubPiiReport:
             {"type": "contact_phone", "start": 5, "end": 16},
             {"type": "api_keys:openai", "start": 20, "end": len(text)},
         ]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_an_email_eating_a_whole_key_head_pins_the_truncation_corner(self) -> None:
         # The email's domain run flows into a key token's verbatim head
@@ -2427,7 +2575,7 @@ class TestScrubPiiReport:
             {"type": "api_keys:google", "start": 7, "end": len(text)},
         ]
         assert text[0:11] == "a@b.co.AIza"
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_two_numbers_in_one_domain_fire_the_shift_path(self) -> None:
         # Two domestic runs inside one email token's domain: the second
@@ -2442,7 +2590,7 @@ class TestScrubPiiReport:
         ]
         assert text[5:16] == "555.1234567"
         assert text[17:29] == "890-123-4567"
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_the_offset_map_survives_all_three_passes(self) -> None:
         # The later passes run on later stages: a phone number AFTER a
@@ -2463,7 +2611,7 @@ class TestScrubPiiReport:
             {"type": "contact_phone", "start": phone_start, "end": phone_end},
             {"type": "contact_email", "start": email_start, "end": len(text)},
         ]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_a_key_shaped_local_part_pins_the_hex_consumption_corner(self) -> None:
         # The keys-before-email corner: the keys pass eats the key-shaped
@@ -2480,7 +2628,7 @@ class TestScrubPiiReport:
             {"type": "api_keys:openai", "start": 0, "end": len(_OPENAI)},
             {"type": "contact_email", "start": len(_OPENAI), "end": len(text)},
         ]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_an_email_domain_that_spells_a_number_pins_the_affine_corner(self) -> None:
         # The phone pass re-tokens the domestic shape the email token's
@@ -2493,37 +2641,50 @@ class TestScrubPiiReport:
             {"type": "contact_phone", "start": 5, "end": 16},
         ]
         assert text[5:16] == "555.1234567"
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_report_text_matches_scrub_pii_for_every_rule_lane(self) -> None:
         # The consistency contract, per lane: the report's text is the
         # scrub's output for the same arguments (the fuzz target asserts
-        # the same in Rust, byte-exact, over arbitrary input).
+        # the same in Rust, byte-exact, over arbitrary input), and the
+        # spans reconstruct it.
         key = "sk-proj-415-555-2671" + _key_tail(20)
-        text = f"a@b.co +14155552671 {key} {_JWT}"
-        for rules in (None, ["api_keys"], ["contact_email"], ["contact_phone"], []):
+        text = (
+            f"a@b.co +14155552671 {key} {_JWT} "
+            "4111-1111-1111-1111 123-45-6789 192.168.0.1"
+        )
+        for rules in (
+            None,
+            ["api_keys"],
+            ["contact_email"],
+            ["contact_phone"],
+            [],
+            PII_RULES_STRUCTURED,
+            ["credit_card", "ipv4"],
+            PII_RULES_ALL,
+        ):
             for families in (None, ["jwt"], [f for f in KEY_FAMILIES if f != "jwt"]):
                 rep = scrub_pii_report(text, rules, salt="", families=families)
                 assert rep["text"] == scrub_pii(text, rules, salt="", families=families)
-                assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+                assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_salt_semantics_flow_through_the_report(self) -> None:
-        # An explicit salt salts every rule alike; None resolves per
-        # rule (the contact tag and the keys tag) — pinned through the
-        # report's tokens, with the reconstruction carrying each salt.
+        # An explicit salt salts every rule alike; None resolves to the
+        # one unified default tag — pinned through the report's tokens,
+        # with the reconstruction carrying the salt.
         text = f"a@b.co {_OPENAI}"
         site = scrub_pii_report(text, salt="site")
         assert site["text"] == (
             f"@b.co~{_hex12('site' + 'a@b.co')} {_key_token('sk-', _OPENAI, salt='site')}"
         )
-        assert _reconstruct(text, site["spans"], "site", "site") == site["text"]
+        assert _reconstruct(text, site["spans"], "site") == site["text"]
         defaulted = scrub_pii_report(text)
         assert defaulted["text"] == (
             f"@b.co~{_hex12(_REPORT_CONTACT_SALT + 'a@b.co')} "
-            f"sk-~{_hex12(_REPORT_KEYS_SALT + _OPENAI)}"
+            f"sk-~{_hex12(_REPORT_CONTACT_SALT + _OPENAI)}"
         )
         assert (
-            _reconstruct(text, defaulted["spans"], _REPORT_CONTACT_SALT, _REPORT_KEYS_SALT)
+            _reconstruct(text, defaulted["spans"], _REPORT_CONTACT_SALT)
             == defaulted["text"]
         )
 
@@ -2541,7 +2702,7 @@ class TestScrubPiiReport:
         assert phone_only["redacted"] == {"contact_phone": 1}
         assert phone_only["skipped"] == {}
         assert [s["type"] for s in phone_only["spans"]] == ["contact_phone"]
-        assert _reconstruct(text, phone_only["spans"], "", "") == phone_only["text"]
+        assert _reconstruct(text, phone_only["spans"], "") == phone_only["text"]
 
     def test_two_skips_of_one_family_count_together(self) -> None:
         anthropic = "sk-ant-api03-" + _key_tail(95)
@@ -2557,20 +2718,20 @@ class TestScrubPiiReport:
         # wrong spans is decoration.
         text = f"a@b.co {_OPENAI}"
         rep = scrub_pii_report(text, salt="")
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
         mutated = [dict(s) for s in rep["spans"]]
         mutated[0] = {**mutated[0], "start": mutated[0]["start"] + 1}
-        assert _reconstruct(text, mutated, "", "") != rep["text"]
+        assert _reconstruct(text, mutated, "") != rep["text"]
         mutated = [dict(s) for s in rep["spans"]]
         mutated[1] = {**mutated[1], "end": mutated[1]["end"] - 1}
-        assert _reconstruct(text, mutated, "", "") != rep["text"]
+        assert _reconstruct(text, mutated, "") != rep["text"]
         # Dropped spans and swapped types break it too (the oracle
         # checks presence and kind, not just coordinates).
-        assert _reconstruct(text, rep["spans"][:-1], "", "") != rep["text"]
+        assert _reconstruct(text, rep["spans"][:-1], "") != rep["text"]
         swapped = [dict(s) for s in rep["spans"]]
         swapped[1] = {**swapped[1], "type": "contact_email"}
         with pytest.raises(AssertionError):
-            _reconstruct(text, swapped, "", "")
+            _reconstruct(text, swapped, "")
 
     def test_reconstruction_holds_over_composed_excerpts(self) -> None:
         # The strong invariant over realistic compositions: keys (every
@@ -2584,7 +2745,7 @@ class TestScrubPiiReport:
         ]
         for text in texts:
             rep = scrub_pii_report(text, salt="")
-            assert _reconstruct(text, rep["spans"], "", "") == rep["text"], text
+            assert _reconstruct(text, rep["spans"], "") == rep["text"], text
             assert rep["text"] == scrub_pii(text, salt=""), text
 
     @given(
@@ -2625,7 +2786,7 @@ class TestScrubPiiReport:
         text = "".join(pieces)
         rep = scrub_pii_report(text, salt="")
         assert rep["text"] == scrub_pii(text, salt="")
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_report_spans_over_adversarial_pem_shapes(self) -> None:
         # The #92/#93 corner: multibyte body bytes, a skipped
@@ -2643,7 +2804,7 @@ class TestScrubPiiReport:
         assert rep["redacted"] == {"api_keys": 1, "pem": 1}
         assert rep["skipped"] == {}
         assert rep["spans"] == [{"type": "api_keys:pem", "start": 0, "end": len(text)}]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
         # Two CRLF-separated blocks: two spans in start order, the \r\n
         # between them surviving as input material.
         block = "-----BEGIN EC PRIVATE KEY-----\r\nMIIEpA\r\n-----END EC PRIVATE KEY-----"
@@ -2655,7 +2816,7 @@ class TestScrubPiiReport:
             {"type": "api_keys:pem", "start": 0, "end": len(block)},
             {"type": "api_keys:pem", "start": len(block) + 2, "end": len(text)},
         ]
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     @given(
         pieces=st.lists(
@@ -2693,11 +2854,11 @@ class TestScrubPiiReport:
         # The selection matrix, structured-random: unselected families
         # spend whole and count skipped (never re-scanned inside), and
         # the reconstruction still reproduces the report's text — with
-        # the per-rule salts the selection does not disturb.
+        # the lane's single salt the selection does not disturb.
         text = "".join(pieces)
         rep = scrub_pii_report(text, salt="", families=families)
         assert rep["text"] == scrub_pii(text, salt="", families=families)
-        assert _reconstruct(text, rep["spans"], "", "") == rep["text"]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
         if families is None:
             assert rep["skipped"] == {}
         selected = set(KEY_FAMILIES if families is None else families)
@@ -2716,10 +2877,29 @@ class TestNdExhaustive:
     ``+``-anchored matches); No/Nl numerics must never do so. Nd
     assignments are append-only across Unicode versions, so the Rust
     table (Unicode 16.0.0) covers every older interpreter's Nd set:
-    the assertion is one-directional (interpreter-Nd ⇒ tors-digit)."""
+    the assertion is one-directional (interpreter-Nd ⇒ tors-digit), so it
+    is stated only where that direction is true."""
 
     def test_every_interpreter_nd_digit_matches(self) -> None:
         import unicodedata
+
+        def _ucd(version: str) -> tuple[int, ...]:
+            return tuple(int(part) for part in version.split("."))
+
+        # Append-only assignment makes an older interpreter's Nd set a subset
+        # of the pinned table's, never the reverse: an interpreter newer than
+        # the pin calls digits "Nd" that the pin predates, and no grammar change
+        # can match them without re-syncing the tables. On UCD 17 that is the
+        # ten U+11DE0..U+11DE9 digits, the only Nd codepoints the pinned tables
+        # miss. That re-sync is a deliberate version bump — TestOracleUcd and
+        # test_word_demote_toolchain_pins are the tripwires that report it — not
+        # a regression here.
+        if _ucd(unicodedata.unidata_version) > _ucd(SCRUB_PII_ORACLE_UCD):
+            pytest.skip(
+                f"interpreter UCD {unicodedata.unidata_version} is newer than the "
+                f"pinned {SCRUB_PII_ORACLE_UCD}: its newer Nd digits are a table "
+                "re-sync, not a grammar regression"
+            )
 
         nds = [chr(i) for i in range(0x110000) if unicodedata.category(chr(i)) == "Nd"]
         assert len(nds) > 600  # sanity: the table is not empty/trivial
@@ -2876,3 +3056,574 @@ class TestBoundedSequenceExtraction:
             scrub_pii("x", LyingHuge())  # type: ignore[arg-type]
         assert isinstance(exc.value, Exception)
         assert "too many items" in str(exc.value)
+
+
+class TestPiiRulePresets:
+    """The three exported presets: ``PII_RULES_DEFAULT`` (what
+    ``rules=None`` selects), ``PII_RULES_STRUCTURED`` (the four opt-in
+    checksum/structurally validated rules alone) and ``PII_RULES_ALL``
+    (every rule, in canonical pipeline order) — asserted verbatim, because
+    the tuples are the published contract and a caller passes them back as
+    ``rules=``."""
+
+    def test_the_default_preset_is_the_published_tuple(self) -> None:
+        assert PII_RULES_DEFAULT == ("contact_email", "contact_phone", "api_keys")
+
+    def test_the_structured_preset_is_the_published_tuple(self) -> None:
+        assert PII_RULES_STRUCTURED == ("iban", "credit_card", "us_ssn", "ipv4")
+
+    def test_the_all_preset_is_the_published_tuple_in_pipeline_order(self) -> None:
+        assert PII_RULES_ALL == (
+            "api_keys",
+            "contact_email",
+            "iban",
+            "credit_card",
+            "us_ssn",
+            "ipv4",
+            "contact_phone",
+        )
+
+    def test_the_presets_are_the_names_the_parser_accepts(self) -> None:
+        # Every published name parses; the ALL tuple is the whole closed
+        # set, so a name outside it is refused (the accepted-set message
+        # names exactly this tuple).
+        for name in PII_RULES_ALL:
+            assert scrub_pii("no matches here", [name]) == "no matches here"
+        with pytest.raises(ValueError, match="must be one of"):
+            scrub_pii("x", ["phone"])
+
+    def test_none_is_the_default_preset_not_every_rule(self) -> None:
+        # The domain boundary: the structured rules are opt-in, so the
+        # default call leaves a card, an SSN and an address alone.
+        for text in (
+            "card 4111-1111-1111-1111",
+            "ssn 123-45-6789",
+            "ip 192.168.0.1",
+        ):
+            assert scrub_pii(text) == text
+        assert scrub_pii("card 4111-1111-1111-1111", PII_RULES_STRUCTURED) != (
+            "card 4111-1111-1111-1111"
+        )
+
+    def test_a_preset_round_trips_through_rules(self) -> None:
+        text = "a@b.co +14155552671 4111-1111-1111-1111"
+        # DEFAULT lists the contact rules BEFORE api_keys and still means
+        # `rules=None`: the pipeline order is the code's, not the tuple's.
+        assert scrub_pii(text, PII_RULES_DEFAULT, salt="") == scrub_pii(text, salt="")
+        assert scrub_pii(text, PII_RULES_ALL, salt="") == scrub_pii(
+            text, list(PII_RULES_ALL), salt=""
+        )
+        card = "4111-1111-1111-1111"
+        # Caller order is irrelevant inside the structured set too.
+        assert scrub_pii(card, PII_RULES_STRUCTURED, salt="") == scrub_pii(
+            card, ("ipv4", "us_ssn", "credit_card", "iban"), salt=""
+        )
+
+
+class TestStructuredPiiZoo:
+    """The four opt-in structured rules, each validating before it fires:
+    ``credit_card`` (ISO/IEC 7812 Luhn), ``us_ssn`` (SSA assignment rules),
+    ``iban`` (ISO 13616 country length + MOD-97) and ``ipv4`` (four
+    decimal octets). Every rule emits its own non-secret prefix — ``cc``,
+    ``ssn``, ``iban``, ``ipv4`` — so the operator can tell WHAT was
+    redacted, and every negative is the identity (never a partial
+    redaction)."""
+
+    @pytest.mark.parametrize(
+        ("rule", "prefix", "text"),
+        [
+            ("credit_card", "cc", "4111-1111-1111-1111"),
+            ("credit_card", "cc", "4111 1111 1111 1111"),
+            ("credit_card", "cc", "4111111111111111"),
+            ("credit_card", "cc", "4222222222222"),
+            ("credit_card", "cc", "378282246310005"),
+            ("credit_card", "cc", "4111111111111111110"),
+            ("us_ssn", "ssn", "123-45-6789"),
+            ("us_ssn", "ssn", "001-01-0001"),
+            ("iban", "iban", "DE89 3704 0044 0532 0130 00"),
+            ("iban", "iban", "DE89370400440532013000"),
+            ("iban", "iban", "GB29 NWBK 6016 1331 9268 19"),
+            ("ipv4", "ipv4", "192.168.0.1"),
+            ("ipv4", "ipv4", "10.0.0.1"),
+            ("ipv4", "ipv4", "255.255.255.255"),
+        ],
+    )
+    def test_each_rule_redacts_with_its_own_prefix(
+        self, rule: str, prefix: str, text: str
+    ) -> None:
+        assert scrub_pii(text, [rule], salt="") == _structured_token(prefix, text)
+        # ...and leaves the surrounding prose alone.
+        assert scrub_pii(f"see {text} here", [rule], salt="") == (
+            f"see {_structured_token(prefix, text)} here"
+        )
+
+    @pytest.mark.parametrize(
+        ("label", "rule", "text"),
+        [
+            ("luhn", "credit_card", "4111-1111-1111-1112"),
+            ("luhn", "credit_card", "4111111111111112"),
+            ("too-short", "credit_card", "411111111111"),
+            ("too-long", "credit_card", "41111111111111110000"),
+            ("ssn-area-000", "us_ssn", "000-12-3456"),
+            ("ssn-area-666", "us_ssn", "666-12-3456"),
+            ("ssn-area-900", "us_ssn", "900-12-3456"),
+            ("ssn-group-00", "us_ssn", "123-00-6789"),
+            ("ssn-serial-0000", "us_ssn", "123-45-0000"),
+            ("ssn-embedded", "us_ssn", "4123-45-6789"),
+            ("ssn-undashed", "us_ssn", "123456789"),
+            ("iban-country", "iban", "ZZ89 3704 0044 0532 0130 00"),
+            ("iban-length", "iban", "DE89 3704 0044 0532 0130"),
+            ("iban-mod97", "iban", "DE89 3704 0044 0532 0130 01"),
+            ("ipv4-range", "ipv4", "256.0.0.1"),
+            ("ipv4-embedded", "ipv4", "999.1.2.3.4"),
+            ("ipv4-octets", "ipv4", "1.2.3"),
+            ("ipv4-dot-start", "ipv4", ".1.2.3.4"),
+            ("ipv4-glued", "ipv4", "x256.0.0.1"),
+        ],
+    )
+    def test_the_documented_non_matches_are_the_identity(
+        self, label: str, rule: str, text: str
+    ) -> None:
+        assert scrub_pii(text, [rule], salt="") is text, label
+
+    def test_the_default_salt_is_the_unified_scrub_pii_tag(self) -> None:
+        # `salt=None` salts every structured rule with scrub_pii's own
+        # default tag — no second, structured-only constant.
+        for rule, prefix, text in (
+            ("credit_card", "cc", "4111-1111-1111-1111"),
+            ("us_ssn", "ssn", "123-45-6789"),
+            ("iban", "iban", "DE89 3704 0044 0532 0130 00"),
+            ("ipv4", "ipv4", "192.168.0.1"),
+        ):
+            assert scrub_pii(text, [rule]) == _structured_token(
+                prefix, text, "tors/scrub_pii/v1"
+            )
+            assert scrub_pii(text, [rule]) != _structured_token(prefix, text)
+
+    def test_an_explicit_salt_overrides_every_structured_rule(self) -> None:
+        card = "4111-1111-1111-1111"
+        ssn = "123-45-6789"
+        iban = "DE89 3704 0044 0532 0130 00"
+        addr = "192.168.0.1"
+        text = f"{card} {ssn} {iban} {addr}"
+        assert scrub_pii(text, PII_RULES_STRUCTURED, salt="site") == (
+            f"{_structured_token('cc', card, 'site')} "
+            f"{_structured_token('ssn', ssn, 'site')} "
+            f"{_structured_token('iban', iban, 'site')} "
+            f"{_structured_token('ipv4', addr, 'site')}"
+        )
+        assert scrub_pii(text, PII_RULES_STRUCTURED, salt="") == (
+            f"{_structured_token('cc', card)} {_structured_token('ssn', ssn)} "
+            f"{_structured_token('iban', iban)} {_structured_token('ipv4', addr)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("rule", "text"),
+        [
+            ("credit_card", "4111-1111-1111-1111"),
+            ("us_ssn", "123-45-6789"),
+            ("iban", "DE89 3704 0044 0532 0130 00"),
+            ("ipv4", "192.168.0.1"),
+        ],
+    )
+    def test_each_rule_is_strictly_idempotent(self, rule: str, text: str) -> None:
+        once = scrub_pii(text, [rule], salt="")
+        assert once != text
+        assert scrub_pii(once, [rule], salt="") is once
+
+    def test_a_quad_inside_a_longer_dotted_numeral_still_redacts(self) -> None:
+        # The documented safe-direction over-redaction: a complete quad at
+        # a clean start is an address even when another dotted part
+        # follows, so `.5` survives and the address does not.
+        assert scrub_pii("1.2.3.4.5", ["ipv4"], salt="") == (
+            f"{_structured_token('ipv4', '1.2.3.4')}.5"
+        )
+
+    def test_clustered_candidates_redact_independently(self) -> None:
+        text = "4111-1111-1111-1111,123-45-6789;192.168.0.1"
+        assert scrub_pii(text, PII_RULES_STRUCTURED, salt="") == (
+            f"{_structured_token('cc', '4111-1111-1111-1111')},"
+            f"{_structured_token('ssn', '123-45-6789')};"
+            f"{_structured_token('ipv4', '192.168.0.1')}"
+        )
+
+    def test_a_card_glued_to_a_following_number_keeps_the_card(self) -> None:
+        # The maximal digit run is 20 digits; the longest valid group end
+        # inside it is the card, so a card followed by a year still
+        # redacts instead of leaking whole.
+        card = "4111-1111-1111-1111"
+        assert scrub_pii(f"{card} 2025", ["credit_card"], salt="") == (
+            f"{_structured_token('cc', card)} 2025"
+        )
+
+
+class TestStructuredComposition:
+    """Multi-rule composition, the canonical `Addendum 5` §3 order:
+    `api_keys` → `contact_email` → the ONE structured pass (`iban` →
+    `credit_card` → `us_ssn` → `ipv4`) → `contact_phone`, caller order
+    irrelevant."""
+
+    def test_the_structured_preset_leaves_the_shape_rules_alone(self) -> None:
+        card = "4111-1111-1111-1111"
+        text = f"mail a@b.co or call +14155552671 about {_OPENAI} and {card}"
+        assert scrub_pii(text, PII_RULES_STRUCTURED, salt="") == (
+            f"mail a@b.co or call +14155552671 about {_OPENAI} and "
+            f"{_structured_token('cc', card)}"
+        )
+
+    def test_ipv4_scrubs_even_when_the_email_rule_cannot_match(self) -> None:
+        addr = "192.168.1.1"
+        token = _structured_token("ipv4", addr)
+        assert scrub_pii(f"user@{addr}", PII_RULES_ALL, salt="") == f"user@{token}"
+        assert scrub_pii(f"user@[{addr}]", PII_RULES_ALL, salt="") == f"user@[{token}]"
+
+    def test_a_card_and_an_ssn_are_not_phone_numbers(self) -> None:
+        # With the structured rules enabled both shapes emit their own
+        # token and NO phone token or phone count appears — the report is
+        # the proof that nothing phone-shaped fired. (For the record, a
+        # dash-separated card and a dashed SSN are not domestic phone
+        # shapes at all — that grammar wants ten or eleven digits — so
+        # the pass order's load-bearing case is the spaced IBAN; see
+        # `test_an_iban_is_one_token_not_two_phone_windows`.)
+        card = "4111-1111-1111-1111"
+        ssn = "123-45-6789"
+        text = f"{card} {ssn}"
+        expected = f"{_structured_token('cc', card)} {_structured_token('ssn', ssn)}"
+        assert scrub_pii(text, PII_RULES_ALL, salt="") == expected
+        assert (
+            scrub_pii(text, ["contact_phone", "credit_card", "us_ssn"], salt="") == expected
+        )
+        assert (
+            scrub_pii(text, ["us_ssn", "contact_phone", "credit_card"], salt="") == expected
+        )
+        assert "~" in expected and "phone" not in expected
+        # ...and the report names them for what they are: no phone span,
+        # no phone count, the structured rules' own types.
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert [s["type"] for s in rep["spans"]] == ["credit_card", "us_ssn"]
+        assert rep["redacted"] == {"credit_card": 1, "us_ssn": 1}
+
+    def test_an_iban_is_one_token_not_two_phone_windows(self) -> None:
+        # The pass order's load-bearing case, in both directions: the
+        # phone rule alone splits a spaced IBAN into two domestic tokens
+        # (its space-bridged group re-cut), while the full preset takes
+        # the whole IBAN first and leaves nothing phone-shaped behind.
+        iban = "DE89 3704 0044 0532 0130 00"
+        phone_only = scrub_pii(iban, ["contact_phone"], salt="")
+        assert phone_only != iban
+        assert "DE89" not in phone_only
+        assert scrub_pii(iban, PII_RULES_ALL, salt="") == _structured_token("iban", iban)
+
+    def test_api_keys_run_before_the_structured_pass(self) -> None:
+        # A key tail that spells a card is one credential: the keys pass
+        # eats it whole, so the structured pass never sees it.
+        key = "sk-4111-1111-1111-1111x"
+        assert scrub_pii(key, PII_RULES_ALL, salt="") == _key_token("sk-", key)
+        # Without the keys rule the card inside is what fires — the order
+        # is what makes the credential win.
+        card = "4111-1111-1111-1111"
+        assert scrub_pii(key, ["credit_card"], salt="") == (
+            f"sk-{_structured_token('cc', card)}x"
+        )
+
+    def test_all_composes_every_rule_in_one_pass(self) -> None:
+        card = "4111-1111-1111-1111"
+        ssn = "123-45-6789"
+        addr = "192.168.0.1"
+        key = "sk-proj-" + _key_tail(48)
+        text = f"a@b.co {key} {card} {ssn} {addr} +14155552671"
+        assert scrub_pii(text, PII_RULES_ALL, salt="") == (
+            f"{_email_token('a@b.co')} {_key_token('sk-proj-', key)} "
+            f"{_structured_token('cc', card)} {_structured_token('ssn', ssn)} "
+            f"{_structured_token('ipv4', addr)} {_phone_token('+14155552671')}"
+        )
+        # salt=None salts EVERY enabled rule with the one unified tag —
+        # contacts, keys and the structured rules alike.
+        unified = "tors/scrub_pii/v1"
+        assert scrub_pii(text, PII_RULES_ALL) == (
+            f"{_email_token('a@b.co', unified)} "
+            f"{_key_token('sk-proj-', key, salt=unified)} "
+            f"{_structured_token('cc', card, unified)} "
+            f"{_structured_token('ssn', ssn, unified)} "
+            f"{_structured_token('ipv4', addr, unified)} "
+            f"{_phone_token('+14155552671', unified)}"
+        )
+
+    def test_all_is_strictly_idempotent(self) -> None:
+        text = (
+            "a@b.co 4111-1111-1111-1111 123-45-6789 "
+            "DE89 3704 0044 0532 0130 00 192.168.0.1 +14155552671"
+        )
+        once = scrub_pii(text, PII_RULES_ALL, salt="")
+        assert scrub_pii(once, PII_RULES_ALL, salt="") is once
+
+    @given(
+        pieces=st.lists(
+            st.sampled_from(
+                [
+                    "a@b.co",
+                    "user@192.168.0.1.co",
+                    "4111-1111-1111-1111",
+                    "123-45-6789",
+                    "DE89 3704 0044 0532 0130 00",
+                    "192.168.0.1",
+                    "+14155552671",
+                    "415-555-2671",
+                    _OPENAI,
+                    "~0123456789ab",
+                    " ",
+                    ".",
+                    "-",
+                    "@",
+                    "~",
+                    "9",
+                ]
+            ),
+            max_size=12,
+        )
+    )
+    @settings(max_examples=300)
+    def test_all_outputs_converge_after_two_scrubs(self, pieces: list[str]) -> None:
+        # The full pipeline's documented fixed-point bound, attacked at the
+        # seams where each pass rewrites material a neighbouring pass scans.
+        text = "".join(pieces)
+        once = scrub_pii(text, PII_RULES_ALL, salt="")
+        twice = scrub_pii(once, PII_RULES_ALL, salt="")
+        assert scrub_pii(twice, PII_RULES_ALL, salt="") is twice
+
+
+class TestStructuredReport:
+    """The report's accounting for the structured rules: per-rule counts
+    under their own names, span `type`s named for the rule, spans in INPUT
+    codepoint coordinates (mapped back through the email/keys passes that
+    ran before them), and the reconstruction invariant."""
+
+    def test_counts_spans_and_reconstruction(self) -> None:
+        card = "4111-1111-1111-1111"
+        ssn = "123-45-6789"
+        addr = "192.168.0.1"
+        iban = "DE89 3704 0044 0532 0130 00"
+        text = f"card {card} ssn {ssn} ip {addr} iban {iban}"
+        rep = scrub_pii_report(text, PII_RULES_STRUCTURED, salt="")
+        assert rep["text"] == scrub_pii(text, PII_RULES_STRUCTURED, salt="")
+        assert rep["redacted"] == {
+            "credit_card": 1,
+            "us_ssn": 1,
+            "ipv4": 1,
+            "iban": 1,
+        }
+        assert rep["skipped"] == {}
+        assert [s["type"] for s in rep["spans"]] == [
+            "credit_card",
+            "us_ssn",
+            "ipv4",
+            "iban",
+        ]
+        for span in rep["spans"]:
+            assert text[span["start"] : span["end"]] == {
+                "credit_card": card,
+                "us_ssn": ssn,
+                "ipv4": addr,
+                "iban": iban,
+            }[span["type"]]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_a_span_maps_back_through_the_email_and_keys_passes(self) -> None:
+        # The structured pass runs third, so its spans need the two-hop
+        # map back through the email pass and then the keys pass; an
+        # offset bug shows up as a span that no longer slices the input.
+        key = "sk-proj-" + _key_tail(48)
+        card = "4111-1111-1111-1111"
+        text = f"a@b.co {key} {card}"
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        card_start = text.index(card)
+        structured = [s for s in rep["spans"] if s["type"] == "credit_card"]
+        assert structured == [
+            {"type": "credit_card", "start": card_start, "end": card_start + len(card)}
+        ]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_empty_rules_report_the_structured_shapes_untouched(self) -> None:
+        text = "4111-1111-1111-1111"
+        assert scrub_pii_report(text, [], salt="") == {
+            "text": text,
+            "redacted": {},
+            "skipped": {},
+            "spans": [],
+        }
+
+    def test_structured_spans_are_codepoint_indices_after_multibyte_text(self) -> None:
+        text = "caf\u00e9 \U0001f600 192.168.0.1"
+        rep = scrub_pii_report(text, ["ipv4"], salt="")
+        assert rep["spans"] == [
+            {
+                "type": "ipv4",
+                "start": len("caf\u00e9 \U0001f600 "),
+                "end": len(text),
+            }
+        ]
+        assert text[rep["spans"][0]["start"] : rep["spans"][0]["end"]] == "192.168.0.1"
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_a_structured_span_nested_in_an_email_domain_maps_to_the_input(self) -> None:
+        # Email keeps its domain verbatim, so the later structured pass can
+        # redact an address inside it. The report must map that nested span
+        # back to the original domain rather than to the staged token.
+        text = "user@192.168.0.1.co"
+        addr = "192.168.0.1"
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == f"@ipv4~{_hex12(addr)}.co~{_hex12(text)}"
+        assert rep["spans"] == [
+            {"type": "contact_email", "start": 0, "end": len(text)},
+            {
+                "type": "ipv4",
+                "start": text.index(addr),
+                "end": text.index(addr) + len(addr),
+            },
+        ]
+        assert rep["redacted"] == {"contact_email": 1, "ipv4": 1}
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_multiple_structured_spans_share_one_email_mapping(self) -> None:
+        # Two addresses in one retained domain reuse the same email edit.
+        # The report's stateful cursor must map both, and reconstruction
+        # must apply the second replacement after the first changed the
+        # staged token's length.
+        text = "user@192.168.0.1.a10.0.0.1.co"
+        addresses = ("192.168.0.1", "10.0.0.1")
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == (
+            f"@ipv4~{_hex12(addresses[0])}.aipv4~{_hex12(addresses[1])}"
+            f".co~{_hex12(text)}"
+        )
+        assert rep["spans"] == [
+            {"type": "contact_email", "start": 0, "end": len(text)},
+            *[
+                {
+                    "type": "ipv4",
+                    "start": text.index(addr),
+                    "end": text.index(addr) + len(addr),
+                }
+                for addr in addresses
+            ],
+        ]
+        assert rep["redacted"] == {"contact_email": 1, "ipv4": 2}
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_a_nested_structured_span_maps_through_key_and_email_edits(self) -> None:
+        # The key-shaped local part makes the email match begin in the key
+        # token's digest; the address then nests in that email's domain.
+        # This is the full keys -> email -> structured mapping chain.
+        text = f"{_OPENAI}@192.168.0.1.co"
+        addr = "192.168.0.1"
+        key_digest = _hex12(_OPENAI)
+        email_match = f"{key_digest}@192.168.0.1.co"
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == (
+            f"sk-~@ipv4~{_hex12(addr)}.co~{_hex12(email_match)}"
+        )
+        assert rep["spans"] == [
+            {"type": "api_keys:openai", "start": 0, "end": len(_OPENAI)},
+            {"type": "contact_email", "start": len(_OPENAI), "end": len(text)},
+            {
+                "type": "ipv4",
+                "start": text.index(addr),
+                "end": text.index(addr) + len(addr),
+            },
+        ]
+        assert rep["redacted"] == {
+            "contact_email": 1,
+            "api_keys": 1,
+            "openai": 1,
+            "ipv4": 1,
+        }
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_an_iban_span_can_overlap_a_key_head(self) -> None:
+        # The keys pass retains AKIA verbatim; the grouped IBAN then eats
+        # that head as its final four alphanumerics. Both input spans are
+        # real, and reconstruction must leave only the key token's digest
+        # remnant after the later IBAN substitution.
+        iban = "DE29 00000000000000 AKIA"
+        text = iban + "0123456789ABCDEF"
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == (
+            f"{_structured_token('iban', iban)}~{_hex12(text[len(iban) - 4 :])}"
+        )
+        assert rep["spans"] == [
+            {"type": "iban", "start": 0, "end": len(iban)},
+            {
+                "type": "api_keys:aws",
+                "start": len(iban) - 4,
+                "end": len(text),
+            },
+        ]
+        assert rep["redacted"] == {"api_keys": 1, "aws": 1, "iban": 1}
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    def test_a_phone_span_maps_through_structured_and_email_edits(self) -> None:
+        # A phone candidate after an address inside one retained email
+        # domain exercises both BackMap hops added for the fourth stage.
+        text = "user@192.168.0.1.555.1234567.co"
+        addr = "192.168.0.1"
+        # The phone grammar includes the leading structural dot in its
+        # match, just as it does for a leading dash in ordinary prose.
+        phone = ".555.1234567"
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == f"@ipv4~{_hex12(addr)}~{_hex12(phone)}.co~{_hex12(text)}"
+        assert rep["spans"] == [
+            {"type": "contact_email", "start": 0, "end": len(text)},
+            {
+                "type": "ipv4",
+                "start": text.index(addr),
+                "end": text.index(addr) + len(addr),
+            },
+            {
+                "type": "contact_phone",
+                "start": text.index(phone),
+                "end": text.index(phone) + len(phone),
+            },
+        ]
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    @given(
+        pieces=st.lists(
+            st.sampled_from(
+                [
+                    "a@b.co",
+                    "user@192.168.0.1.co",
+                    "user@192.168.0.1.a10.0.0.1.co",
+                    _OPENAI,
+                    "@192.168.0.1.co",
+                    "4111-1111-1111-1111",
+                    "123-45-6789",
+                    "DE89 3704 0044 0532 0130 00",
+                    "DE29 00000000000000 AKIA0123456789ABCDEF",
+                    "192.168.0.1",
+                    "+14155552671",
+                    "415-555-2671",
+                    "~0123456789ab",
+                    "café",
+                    "\U0001f600",
+                    " ",
+                    ".",
+                    "-",
+                    "@",
+                    "~",
+                    "9",
+                ]
+            ),
+            max_size=10,
+        )
+    )
+    @settings(max_examples=300)
+    def test_report_spans_reconstruct_across_structured_compositions(
+        self, pieces: list[str]
+    ) -> None:
+        # BackMap assumes every pass emits a monotone span stream and that
+        # nested edits compose affinely. Combine those stages rather than
+        # trusting one hand-picked layout per corner.
+        text = "".join(pieces)
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == scrub_pii(text, PII_RULES_ALL, salt="")
+        assert _reconstruct(text, rep["spans"], "") == rep["text"]

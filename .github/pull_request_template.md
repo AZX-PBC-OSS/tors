@@ -14,7 +14,7 @@ Describe how you tested these changes.
 ```bash
 uv sync --locked
 uv run --no-sync pytest -q
-cargo test --no-default-features
+cargo test --no-default-features --features full,python
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

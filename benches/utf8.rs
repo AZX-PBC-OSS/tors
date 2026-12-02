@@ -16,10 +16,11 @@
 //! has no boolean validity oracle to race), and the GIL-release claims by
 //! tests/test_gil_release.py.
 //!
-//! Run locally with `cargo bench --no-default-features --bench utf8` — the
-//! `--no-default-features` is required because `extension-module`
-//! deliberately does not link libpython, which a bench binary needs. CI only
-//! compiles it (`cargo bench --no-run`, equally with `--no-default-features`).
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! utf8` — `--no-default-features` because `extension-module` deliberately does
+//! not link libpython, which a bench binary needs, and `--features full` because
+//! every bench target declares that required feature. CI only compiles it
+//! (`cargo bench --no-run`, equally with both flags).
 //! Sample sizes are criterion's defaults.
 //!
 //! Results are recorded in the README (performance table) from a local run on

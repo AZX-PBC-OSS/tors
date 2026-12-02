@@ -29,9 +29,9 @@
 //! tests/test_bench_corpus_parity.py), hashed as its UTF-8 bytes — the
 //! same bytes the Python-side cells measure via `reference.corpus_utf8`.
 //!
-//! Run locally with `cargo bench --no-default-features --bench hashing`.
+//! Run locally with `cargo bench --no-default-features --features full --bench hashing`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no hashing-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

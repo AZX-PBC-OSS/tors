@@ -14,9 +14,9 @@
 //! `simhash64` runs directly over the prose corpus (it's a whole-text
 //! primitive, not chunk-shaped).
 //!
-//! Run locally with `cargo bench --no-default-features --bench integrity`.
+//! Run locally with `cargo bench --no-default-features --features full --bench integrity`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no integrity-bench cell
 // (normalize.rs/bytes.rs/text.rs bench them), so within THIS bench's

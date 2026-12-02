@@ -1,11 +1,19 @@
 //! Secret-token redaction grammars, the pure-Rust core of
 //! `tors.scrub_secrets` (and the `secret_tokens` rule of
-//! `tors.scrub_log_text`): the credential shapes operators hit in logs
-//! that `scrub_pii`'s evidence-backed keys rule deliberately does not
-//! carry, each a hand-rolled single-pass scanner over a pinned, cited
-//! vendor shape.
+//! `tors.scrub_log_text`): the credential shapes operators hit in logs,
+//! each a hand-rolled single-pass scanner over a pinned, cited vendor
+//! shape; the major-service rows are shared with `scrub_pii`.
 //!
-//! Five grammars, one rule name each:
+//! ## The grammars
+//!
+//! Two families of grammar live here. The core grammars keep their
+//! pinned shapes (the one behavioural change is `pem_key`'s RFC 7468 §4
+//! fix: the zero-word PKCS#8 `PRIVATE KEY` label is the private-key
+//! label, so that block now redacts instead of leaking), and the
+//! major-service vendor grammars
+//! share their canonical spelling with the keys rule's table
+//! (`pii_impl::KeyGrammar`, the one source both scanners consume — a
+//! grammar can never drift between `scrub_secrets` and `scrub_pii`):
 //!
 //! * `aws_access_key`: `AKIA`/`ASIA` + at least 16 chars of `[0-9A-Z]`,
 //!   the tail consumed MAXIMALLY (a key glued to further tail-class
@@ -28,16 +36,20 @@
 //!   exact-width spellings the same way. tors pins
 //!   the two live/temporary credential prefixes and the 16-char
 //!   minimum. AWS documents no checksum for access key IDs, so none is
-//!   validated and none is claimed.
+//!   validated and none is claimed. The keys rule's wider AWS
+//!   resource-ID prefix set (`AGPA`/`AIDA`/…) stays keys-rule-only: this
+//!   rule's 0.18 surface is the two credential prefixes.
 //! * `slack_token`: case-insensitive `xox[abprso]-` + one or more
-//!   digit-run/dash sections + a final alphanumeric run. Slack's docs
-//!   pin the prefixes they document today (`xoxb-` bot, `xoxp-` user)
-//!   and the dash-separated section structure whose final section is the
-//!   secret (32 chars now, 6/10 before August 2016); the full grammar is
-//!   detect-secrets' Slack detector,
+//!   digit-run/dash sections + a final alphanumeric run
+//!   (`pii_impl::slack_match_at`, the shared canonical matcher). Slack's
+//!   docs pin the prefixes they document today (`xoxb-` bot, `xoxp-`
+//!   user) and the dash-separated section structure whose final section
+//!   is the secret (32 chars now, 6/10 before August 2016); the full
+//!   grammar is detect-secrets' Slack detector,
 //!   `xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+` under IGNORECASE, pinned
-//!   verbatim including its case-insensitivity. The classes are ASCII
-//!   digits and letters only: Python's `\d` under the cited pattern
+//!   verbatim including its case-insensitivity (the head's Unicode simple
+//!   folds included). The digit and final-run classes are ASCII only:
+//!   Python's `\d` under the cited pattern
 //!   would also match Unicode digits (`xoxb-١٢٣-…`), which the scanner
 //!   refuses — the documented scanner/oracle divergence. Trufflehog's stricter
 //!   two-numeric-sections spelling (`xoxb\-[0-9]{10,13}\-[0-9]{10,13}…`)
@@ -45,7 +57,8 @@
 //!   redactor's misses are the dangerous direction). Slack's `xapp-`
 //!   app-level prefix is a different head and stays out.
 //! * `stripe_key`: `(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{24,}`, the
-//!   tail consumed maximally. Stripe's docs pin the six prefixes
+//!   tail consumed maximally (the shared table's six heads). Stripe's
+//!   docs pin the six prefixes
 //!   (`pk_live_`/`rk_live_`/`sk_live_` and the `_test_` spellings) and
 //!   do not pin a length; trufflehog's detector
 //!   (`[rs]k_live_[a-zA-Z0-9]{20,247}`) brackets the documented example
@@ -58,10 +71,11 @@
 //!   safe direction). Stripe's organization key prefix `sk_org_` (no
 //!   live/test half in Stripe's docs) stays a documented exclusion.
 //! * `github_token`: `(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}` — at
-//!   least 36, the tail consumed maximally (the aws posture) — plus the
-//!   pre-2021 legacy
-//!   class: a maximal hex run of exactly 40
-//!   chars at a word boundary. GitHub's token-format post pins the five
+//!   least 36, the tail consumed maximally (the aws posture). The
+//!   pre-2021 legacy class (a maximal hex run of exactly 40 chars at a
+//!   word boundary) is the SEPARATE opt-in `github_legacy_token` lane:
+//!   it is indistinguishable from a git SHA, so it never rides a
+//!   high-precision default. GitHub's token-format post pins the five
 //!   prefixes, the `_` separator, the base62 random portion, and the
 //!   old formats it replaced ("hex-encoded 40 character strings that
 //!   are indistinguishable from other encoded data like SHA hashes");
@@ -71,16 +85,58 @@
 //!   CRC32 base62-encoded in the last 6 chars) but does not publish its
 //!   exact construction, so tors validates no checksum and claims none:
 //!   the shape is recall-biased by design. The fine-grained
-//!   `github_pat_` shape is NOT here (this module's closed set is the
-//!   five grammars above; `scrub_pii`'s `api_keys` rule carries
-//!   `github_pat_` and the rest of its own evidence-backed set).
-//! * `pem_key`: the `-----BEGIN <words> PRIVATE KEY-----` …
-//!   `-----END <same words> PRIVATE KEY-----` block span (RFC 7468's
-//!   framing), the WHOLE block the redacted span. The marker parser and
-//!   END index are the keys rule's own (`pii_impl::pem_marker_end`,
+//!   `github_pat_` shape is a DIFFERENT rule here (`github_pat`).
+//! * `pem_key`: the `-----BEGIN [words] PRIVATE KEY-----` …
+//!   `-----END [same words] PRIVATE KEY-----` block span (RFC 7468's
+//!   framing; zero algorithm words is §4's PKCS#8 `PRIVATE KEY` label),
+//!   the WHOLE block the redacted span. The marker parser and END index
+//!   are the keys rule's own (`pii_impl::pem_marker_end`,
 //!   `pii_impl::pem_end_index`), reused, not reimplemented: both
 //!   markers required, the label's words equal, the PGP
 //!   ` PRIVATE KEY BLOCK-----` close accepted the same way.
+//!
+//! The major-service grammars added on top of the 0.18 set, one row each
+//! in the shared table (provenance, citations and recall-broadening
+//! disclosures live once, on `pii_impl::KeyGrammar`):
+//!
+//! * `github_pat` — `github_pat_[A-Za-z0-9_-]{22,}` (GitHub's
+//!   fine-grained PAT head; observed/consumer grammar, 22+ floor).
+//! * `github_legacy_token` — the bare 40-hex class alone (opt-in).
+//! * `airtable_token` — `pat[A-Za-z0-9]{14}\.[0-9a-fA-F]{64,}`.
+//! * `sendgrid_key` — `SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}`.
+//! * `webhook_secret` — `whsec_[A-Za-z0-9+/=_-]{24,}` and
+//!   `whsk_[A-Za-z0-9+/=]{24,}` (Standard Webhooks v1/v2a and Stripe).
+//! * `huggingface_token` — `hf_[A-Za-z0-9]{20,}`.
+//! * `groq_key` — `gsk_[A-Za-z0-9]{20,}`.
+//! * `npm_token` — `npm_[A-Za-z0-9]{36,}`.
+//! * `pypi_token` — `pypi-AgE[A-Za-z0-9_-]{50,}`.
+//! * `pem_key_truncated` — the fused superset lane of `pem_key`: a
+//!   complete block keeps its normal span, an unterminated
+//!   `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----` redacts through EOF.
+//!
+//! ## Rule selection and presets
+//!
+//! `rules=None` and `rules="default"` both select `SECRET_RULES_DEFAULT`,
+//! the high-precision lane: every prefixed/marker vendor grammar
+//! (`github_token` is the prefixed `gh[posur]_` heads only) plus
+//! complete `pem_key` blocks, excluding the bare 40-hex class and the
+//! truncated-PEM lane — no git-SHA false positives. `SECRET_RULES_ALL`
+//! is every grammar: the default set plus `github_legacy_token` and
+//! `pem_key_truncated`. An explicit sequence selects exactly its names,
+//! `[]` is the identity.
+//!
+//! ## Composition
+//!
+//! One left-to-right scan. At each clean boundary the enabled
+//! prefixed/marker grammars are tried in deterministic
+//! longest-prefix-first order over the shared table (`github_pat_`
+//! before any `gh[posur]_` head, so the fine-grained kind is reported),
+//! the first holding grammar winning the span. `github_legacy_token`
+//! (bare 40-hex) is tried only when no prefixed/marker grammar matched
+//! at that position. `pem_key` and `pem_key_truncated` are ONE fused
+//! PEM scan when both are selected (the truncated lane is a superset),
+//! both reporting `pem_private_key`.
+//!
 //!
 //! ## Boundary discipline
 //!
@@ -91,20 +147,20 @@
 //! prefix grammars fire when that char ends a complete escape sequence
 //! (`%XX`, `\uXXXX`, …) or an ANSI CSI sequence, whose tail byte is
 //! formatting material (the keys rule's own carve-outs, reused
-//! verbatim), or the position opens a PEM BEGIN head after a dash run
-//! (the same armor carve). The carve-outs do NOT start the legacy hex
+//! verbatim), or the position opens a PEM BEGIN head (the same armor
+//! carve: a head is never a word's fragment). The carve-outs do NOT
+//! start the legacy hex
 //! class's head fresh: that class adds its own word-boundary rule
 //! (before- and after-chars outside `[A-Za-z0-9_]`), and an escape or
 //! CSI tail byte can itself be a word char (`%4D`, a CSI final letter),
 //! so a hex run behind such a tail stays glued and refused even where
 //! a prefix grammar fires — pinned by
 //! `test_legacy_hex_after_a_json_escape_stays_glued`. The tail runs
-//! are maximal over their own alphabets, except where the vendor pins an
-//! exact width (AWS 16, GitHub 36, legacy hex 40): an exact-width
-//! candidate inside a LONGER run of its own alphabet is a near-miss and
-//! does not match (the run's interior cannot anchor again: every
-//! interior byte is class-glued to its predecessor). The legacy hex
-//! class adds the word-boundary form the prefix grammars cannot use:
+//! are maximal over their own alphabets. The prefixless legacy hex class
+//! is exact-width: a candidate inside a LONGER run of its own alphabet is
+//! a near-miss and does not match (the run's interior cannot anchor again:
+//! every interior byte is class-glued to its predecessor). It adds the
+//! word-boundary form the prefix grammars cannot use:
 //! its after-char must not be `[A-Za-z0-9_]`, because a prefixless
 //! class's match is extended by any word char on either side.
 //!
@@ -125,8 +181,9 @@
 //!
 //! `scrub_secrets` replaces each span with `<head>~<digest>`: the head
 //! is the match's own non-secret prefix verbatim (`AKIA`, `xoxb`,
-//! `sk_live_`, `ghp_`), or a constant when the grammar has none
-//! (`github` for the legacy hex class, `PEM` for the block span), and
+//! `sk_live_`, `ghp_`, `github_pat_`, `pat`, `whsec_`), or a constant when
+//! the grammar has none (`github` for the legacy hex class, `PEM` for the
+//! block span), and
 //! `<digest>` is the first 12 hex chars of `sha256(salt + match)` over
 //! the FULL match, the keys rule's own token construction
 //! (`pii_impl::token_digest`). The default salt is this module's own
@@ -143,8 +200,8 @@
 //!
 //! The span kinds (`SecretKind`) are finer than the rule selection
 //! (`SecretRules`): the `stripe_key` rule reports `stripe_live` and
-//! `stripe_test` separately, and the `github_token` rule reports the
-//! modern and legacy classes separately.
+//! `stripe_test` separately, and the GitHub lanes report the prefixed,
+//! fine-grained and legacy classes separately.
 //!
 //! False-positive posture, per grammar (prefix + length classes are
 //! intentionally recall-biased; the docs say so, docs/api.md carries the
@@ -160,28 +217,35 @@
 //!   `pk_` keys are not secrets and scrub anyway.
 //! * `github_token` (modern): FP on random 40-char base62 strings with
 //!   a `gh?_` head; the vendor checksum is unimplemented (construction
-//!   unpublished).
-//! * `github_token` (legacy): MAXIMAL recall bias: every clean 40-char
-//!   hex run matches, SHA-1 digests and git commit ids included; the
-//!   class exists because GitHub's own pre-2021 tokens were exactly that
-//!   shape and are indistinguishable from those hashes by design. A log
-//!   stream dense with bare SHA-1s selects this rule with its FP cost
-//!   knowingly.
-//! * `pem_key`: both markers with matching label words required, so the
-//!   FP rate is negligible.
+//!   unpublished). `github_pat` shares the posture over its 22+ floor.
+//! * `github_legacy_token`: MAXIMAL recall
+//!   bias: every clean 40-char hex run matches, SHA-1 digests and git
+//!   commit ids included; the class exists because GitHub's own pre-2021
+//!   tokens were exactly that shape and are indistinguishable from those
+//!   hashes by design. `SECRET_RULES_DEFAULT` therefore excludes it — a
+//!   log stream dense with bare SHA-1s selects it (`"all"` or the name)
+//!   with its FP cost knowingly.
+//! * `airtable_token`, `sendgrid_key`, `webhook_secret`,
+//!   `huggingface_token`, `groq_key`, `npm_token`, `pypi_token`: FP on
+//!   the vendor head plus the vendor tail class; the alnum-only tails of
+//!   `hf_`/`gsk_` deliberately reject identifier-shaped prose
+//!   (`hf_model_name`, `gsk_config_var`).
+//! * `pem_key` / `pem_key_truncated`: both markers with matching label
+//!   words required (the truncated lane relaxes only the missing END), so
+//!   the FP rate is negligible.
 
 use std::borrow::Cow;
 
 use crate::pii_impl::{
-    PemEndIndex, ansi_csi_ends_before, escape_ends_before, is_aws_tail_byte, is_key_tail_byte,
-    pem_head_after_dash_run, pem_match_at, token_digest,
+    PemEndIndex, ansi_csi_ends_before, escape_ends_before, grammar_match_at, grammars_for_anchor,
+    is_key_tail_byte, pem_begin_head_at, pem_match_at, slack_match_at, token_digest,
 };
 
 /// The secrets surface's own documented default digest salt: the same
-/// frozen-tag discipline as `pii_impl::DEFAULT_SALT` /
-/// `pii_impl::KEYS_DEFAULT_SALT`, and a THIRD tag so a secret digest
-/// never aliases a contact or api-key digest at the default settings.
-/// Changing it would silently change every deployment's token values.
+/// frozen-tag discipline as `pii_impl::DEFAULT_SALT`, and a tag of its
+/// own so a secret digest never aliases a `scrub_pii` token digest at
+/// the default settings. Changing it would silently change every
+/// deployment's token values.
 pub const SECRETS_DEFAULT_SALT: &str = "tors/scrub_secrets/v1";
 
 impl std::ops::BitOrAssign for SecretRules {
@@ -190,11 +254,19 @@ impl std::ops::BitOrAssign for SecretRules {
     }
 }
 
+impl std::ops::BitOr for SecretRules {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
 /// One redacted span's kind: finer than the rule selection. The
 /// `stripe_key` rule reports live and test separately (the report must
-/// say which), and the `github_token` rule reports the modern prefixed
-/// class and the legacy 40-hex class separately. The order is the
-/// canonical order (`ALL`, the counts array's order).
+/// say which), and the GitHub lanes report the prefixed, fine-grained
+/// and legacy classes separately. The order is the canonical order
+/// (`ALL`, the counts array's order); the 0.18 kinds keep their exact
+/// positions and the new kinds append after them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SecretKind {
     AwsAccessKey,
@@ -204,12 +276,24 @@ pub enum SecretKind {
     GitHubToken,
     GitHubLegacyToken,
     PemPrivateKey,
+    GitHubPat,
+    AirtableToken,
+    SendGridKey,
+    WebhookSecret,
+    HuggingFaceToken,
+    GroqKey,
+    NpmToken,
+    PypiToken,
 }
+
+/// The number of kinds this version knows: the per-kind count array's
+/// width (`ALL` order).
+pub const SECRET_KIND_COUNT: usize = SecretKind::ALL.len();
 
 impl SecretKind {
     /// Every kind in the canonical order: the counts array's order, the
     /// report's kind-name table's order, one order everywhere.
-    pub const ALL: [SecretKind; 7] = [
+    pub const ALL: [SecretKind; 15] = [
         SecretKind::AwsAccessKey,
         SecretKind::SlackToken,
         SecretKind::StripeLive,
@@ -217,6 +301,14 @@ impl SecretKind {
         SecretKind::GitHubToken,
         SecretKind::GitHubLegacyToken,
         SecretKind::PemPrivateKey,
+        SecretKind::GitHubPat,
+        SecretKind::AirtableToken,
+        SecretKind::SendGridKey,
+        SecretKind::WebhookSecret,
+        SecretKind::HuggingFaceToken,
+        SecretKind::GroqKey,
+        SecretKind::NpmToken,
+        SecretKind::PypiToken,
     ];
 
     /// The report's span/`redacted` name: lowercase, snake_case, the
@@ -230,6 +322,14 @@ impl SecretKind {
             SecretKind::GitHubToken => "github_token",
             SecretKind::GitHubLegacyToken => "github_legacy_token",
             SecretKind::PemPrivateKey => "pem_private_key",
+            SecretKind::GitHubPat => "github_pat",
+            SecretKind::AirtableToken => "airtable_token",
+            SecretKind::SendGridKey => "sendgrid_key",
+            SecretKind::WebhookSecret => "webhook_secret",
+            SecretKind::HuggingFaceToken => "huggingface_token",
+            SecretKind::GroqKey => "groq_key",
+            SecretKind::NpmToken => "npm_token",
+            SecretKind::PypiToken => "pypi_token",
         }
     }
 }
@@ -239,25 +339,68 @@ impl SecretKind {
 /// consults membership. The same shape as `scrub_impl::RuleSet`: a
 /// closed set of names, never a pattern parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecretRules(u8);
+pub struct SecretRules(u32);
 
 impl SecretRules {
     /// The empty selection: `rules=[]`, the identity.
     pub const EMPTY: Self = Self(0);
     /// `AKIA`/`ASIA` + at least 16 uppercase-alphanumeric chars, the
     /// tail consumed maximally.
-    pub const AWS_ACCESS_KEY: Self = Self(1);
+    pub const AWS_ACCESS_KEY: Self = Self(1u32 << 0);
     /// Case-insensitive `xox[abprso]-` + digit sections + alnum tail.
-    pub const SLACK_TOKEN: Self = Self(2);
+    pub const SLACK_TOKEN: Self = Self(1u32 << 1);
     /// The six `(?:sk|rk|pk)_(?:live|test)_` prefixes + 24+ alnum.
-    pub const STRIPE_KEY: Self = Self(4);
-    /// The five modern `gh?_` prefixes + at least 36 base62 (maximal
-    /// tail), and the legacy exactly-40 hex class.
-    pub const GITHUB_TOKEN: Self = Self(8);
-    /// The PEM private-key block span.
-    pub const PEM_KEY: Self = Self(16);
-    /// `rules=None`: every grammar.
-    pub const ALL: Self = Self(31);
+    pub const STRIPE_KEY: Self = Self(1u32 << 2);
+    /// The five `gh?_` prefixes + at least 36 base62 (maximal tail): the
+    /// prefixed lane only. The bare 40-hex class lives exclusively in
+    /// [`Self::GITHUB_LEGACY_TOKEN`].
+    pub const GITHUB_TOKEN: Self = Self(1u32 << 3);
+    /// The PEM private-key block span (both markers required).
+    pub const PEM_KEY: Self = Self(1u32 << 4);
+    /// The fine-grained `github_pat_` head alone.
+    pub const GITHUB_PAT: Self = Self(1u32 << 5);
+    /// The bare 40-hex class alone (opt-in: indistinguishable from a
+    /// git SHA).
+    pub const GITHUB_LEGACY_TOKEN: Self = Self(1u32 << 6);
+    /// The fused truncated-PEM lane: a superset of `pem_key`.
+    pub const PEM_KEY_TRUNCATED: Self = Self(1u32 << 7);
+    /// `pat` + 14 alnum + `.` + 64+ hex.
+    pub const AIRTABLE_TOKEN: Self = Self(1u32 << 8);
+    /// `SG.` + 22 + `.` + 43+.
+    pub const SENDGRID_KEY: Self = Self(1u32 << 9);
+    /// `whsec_`/`whsk_` + 24+.
+    pub const WEBHOOK_SECRET: Self = Self(1u32 << 10);
+    /// `hf_` + 20+ alnum.
+    pub const HUGGINGFACE_TOKEN: Self = Self(1u32 << 11);
+    /// `gsk_` + 20+ alnum.
+    pub const GROQ_KEY: Self = Self(1u32 << 12);
+    /// `npm_` + 36+ alnum.
+    pub const NPM_TOKEN: Self = Self(1u32 << 13);
+    /// `pypi-AgE` + 50+ base64url.
+    pub const PYPI_TOKEN: Self = Self(1u32 << 14);
+
+    /// The high-precision preset (`rules=None` and `"default"`): every
+    /// prefixed/marker vendor grammar plus the complete PEM block, with
+    /// no bare 40-hex (git SHAs) and no truncated-PEM lane.
+    pub const DEFAULT: Self = Self(
+        Self::AWS_ACCESS_KEY.0
+            | Self::SLACK_TOKEN.0
+            | Self::STRIPE_KEY.0
+            | Self::GITHUB_TOKEN.0
+            | Self::PEM_KEY.0
+            | Self::GITHUB_PAT.0
+            | Self::AIRTABLE_TOKEN.0
+            | Self::SENDGRID_KEY.0
+            | Self::WEBHOOK_SECRET.0
+            | Self::HUGGINGFACE_TOKEN.0
+            | Self::GROQ_KEY.0
+            | Self::NPM_TOKEN.0
+            | Self::PYPI_TOKEN.0,
+    );
+    /// Every grammar this version knows (`"all"`): the default plus the
+    /// bare 40-hex class and the truncated-PEM lane.
+    pub const ALL: Self =
+        Self(Self::DEFAULT.0 | Self::GITHUB_LEGACY_TOKEN.0 | Self::PEM_KEY_TRUNCATED.0);
 
     pub fn aws_access_key(self) -> bool {
         self.0 & Self::AWS_ACCESS_KEY.0 != 0
@@ -278,24 +421,137 @@ impl SecretRules {
     pub fn pem_key(self) -> bool {
         self.0 & Self::PEM_KEY.0 != 0
     }
+
+    pub fn github_pat(self) -> bool {
+        self.0 & Self::GITHUB_PAT.0 != 0
+    }
+
+    pub fn github_legacy_token(self) -> bool {
+        self.0 & Self::GITHUB_LEGACY_TOKEN.0 != 0
+    }
+
+    pub fn pem_key_truncated(self) -> bool {
+        self.0 & Self::PEM_KEY_TRUNCATED.0 != 0
+    }
+
+    pub fn airtable_token(self) -> bool {
+        self.0 & Self::AIRTABLE_TOKEN.0 != 0
+    }
+
+    pub fn sendgrid_key(self) -> bool {
+        self.0 & Self::SENDGRID_KEY.0 != 0
+    }
+
+    pub fn webhook_secret(self) -> bool {
+        self.0 & Self::WEBHOOK_SECRET.0 != 0
+    }
+
+    pub fn huggingface_token(self) -> bool {
+        self.0 & Self::HUGGINGFACE_TOKEN.0 != 0
+    }
+
+    pub fn groq_key(self) -> bool {
+        self.0 & Self::GROQ_KEY.0 != 0
+    }
+
+    pub fn npm_token(self) -> bool {
+        self.0 & Self::NPM_TOKEN.0 != 0
+    }
+
+    pub fn pypi_token(self) -> bool {
+        self.0 & Self::PYPI_TOKEN.0 != 0
+    }
+
+    /// The single rule one [`SECRET_RULE_NAMES`] name stands for.
+    pub fn from_name(name: &str) -> Option<Self> {
+        SECRET_RULE_NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map(|index| Self(1u32 << index))
+    }
 }
 
 /// The canonical rule-name tuple, in `SecretRules` bit order: the single
-/// source the binding's unknown-name error and the doc spell from.
-pub const SECRET_RULE_NAMES: [&str; 5] = [
+/// source the binding's `rules=` spelling and its unknown-name error
+/// both read.
+pub const SECRET_RULE_NAMES: [&str; 15] = [
     "aws_access_key",
     "slack_token",
     "stripe_key",
     "github_token",
     "pem_key",
+    "github_pat",
+    "github_legacy_token",
+    "pem_key_truncated",
+    "airtable_token",
+    "sendgrid_key",
+    "webhook_secret",
+    "huggingface_token",
+    "groq_key",
+    "npm_token",
+    "pypi_token",
 ];
 
-/// One scanned span: input byte coordinates and the kind that fired.
+/// The `rules="default"` preset's names, in canonical rule order — the
+/// exported `tors.SECRET_RULES_DEFAULT` tuple.
+pub const SECRET_RULES_DEFAULT_NAMES: [&str; 13] = [
+    "aws_access_key",
+    "slack_token",
+    "stripe_key",
+    "github_token",
+    "pem_key",
+    "github_pat",
+    "airtable_token",
+    "sendgrid_key",
+    "webhook_secret",
+    "huggingface_token",
+    "groq_key",
+    "npm_token",
+    "pypi_token",
+];
+
+/// The `rules="all"` preset's names, in canonical rule order — the
+/// exported `tors.SECRET_RULES_ALL` tuple.
+pub const SECRET_RULES_ALL_NAMES: [&str; 15] = SECRET_RULE_NAMES;
+
+/// `rules="default"`'s bit set (what `rules=None` means).
+///
+/// `None` and the two preset names resolve under the GIL in the binding;
+/// the core only ever sees the folded bit set.
+pub const SECRET_RULES_DEFAULT: SecretRules = SecretRules::DEFAULT;
+/// `rules="all"`'s bit set.
+pub const SECRET_RULES_ALL: SecretRules = SecretRules::ALL;
+
+/// One scanned span: input byte coordinates, the kind that fired, and
+/// the head its token keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecretSpan {
     pub start: usize,
     pub end: usize,
     pub kind: SecretKind,
+    pub head: SpanHead,
+}
+
+/// The token head a span keeps: the match's own non-secret prefix (the
+/// bytes that say WHICH credential to rotate), or one of the grammars'
+/// constant labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanHead {
+    /// The first `len` bytes of the matched span, verbatim.
+    Verbatim(usize),
+    /// A constant label (`github` for the prefixless legacy class, `PEM`
+    /// for the block span).
+    Constant(&'static str),
+}
+
+impl SpanHead {
+    /// Render the head for a span starting at `start`.
+    fn render(self, text: &str, start: usize) -> &str {
+        match self {
+            SpanHead::Verbatim(len) => &text[start..start + len],
+            SpanHead::Constant(label) => label,
+        }
+    }
 }
 
 /// The `scrub_secrets_report` accounting: the scrubbed text, the
@@ -305,7 +561,7 @@ pub struct SecretSpan {
 #[derive(Debug)]
 pub struct SecretReport {
     pub text: String,
-    pub kind_counts: [usize; 7],
+    pub kind_counts: [usize; SECRET_KIND_COUNT],
     pub spans: Vec<SecretSpan>,
 }
 
@@ -338,130 +594,41 @@ fn is_legacy_glue_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// The AWS grammar at `pos`: `AKIA`/`ASIA` + at least 16 chars of
-/// `[0-9A-Z]`, the tail consumed MAXIMALLY (a key glued to further
-/// tail-class material is one long key — the keys rule's own doctrine,
-/// and what keeps the pass strictly idempotent: a width-cut residue
-/// glued behind the token's own 12-hex digest composes the prefixless
-/// legacy class's 40-hex shape, a fuzz-proven break). A shorter run is
-/// not the shape (the near-miss refusal). The walk cost is one run per
-/// run start: the caller's boundary gate puts every anchor at a run
-/// start.
-fn aws_match_at(bytes: &[u8], pos: usize) -> Option<usize> {
-    const PREFIXES: [&[u8]; 2] = [b"AKIA", b"ASIA"];
-    for prefix in PREFIXES {
-        if !bytes[pos..].starts_with(prefix) {
-            continue;
+/// The secret-surface rule one canonical grammar head reports, gated on
+/// the lane's selection: `None` when the head is a keys-rule-only
+/// grammar or the rule selecting it is off. The two GitHub heads answer
+/// to their own bits — the five prefixed heads to `github_token`, the
+/// fine-grained `github_pat_` head to `github_pat` — so neither lane can
+/// be widened by the other.
+fn secret_grammar_for(head: &[u8], rules: SecretRules) -> Option<SecretKind> {
+    let (kind, selected) = match head {
+        b"AKIA" | b"ASIA" => (SecretKind::AwsAccessKey, rules.aws_access_key()),
+        b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_" => {
+            (SecretKind::GitHubToken, rules.github_token())
         }
-        let tail_start = pos + prefix.len();
-        let mut end = tail_start;
-        while end < bytes.len() && is_aws_tail_byte(bytes[end]) {
-            end += 1;
-        }
-        return (end - tail_start >= 16).then_some(end);
-    }
-    None
-}
-
-/// The Slack grammar at `pos`: case-insensitive `xox`, one of
-/// `[abprso]` (case-insensitive), `-`, then one-or-more
-/// (digit-run + `-`) sections, then a final alphanumeric run of at
-/// least one char (detect-secrets' `xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+`
-/// under IGNORECASE, pinned verbatim). The final run is maximal and its
-/// class consumes digits: a digit run NOT followed by a dash is where
-/// the final (secret) section starts, digit-led spellings included
-/// (`xoxb-1-23`, the modern bot-token layout's digit-led 32-char
-/// secret) — the run is rewound to the final class, not refused. A
-/// trailing digit run with NO dash-terminated section before it
-/// (`xoxb-123`) is still no match: the grammar needs one full
-/// digit-run+dash section first. Single-pass, no backtracking: the
-/// scanner never re-opens a consumed section (the pinned refusals
-/// `xoxb-1-2-3-`, `xoxb-1-2--3` — the greedy regex would backtrack a
-/// trailing dash run into the final class; the scanner's refusal is
-/// the pinned contract, tested in tests/test_secret_grammars.py).
-fn slack_match_at(bytes: &[u8], pos: usize) -> Option<usize> {
-    let fold = |b: u8| b.to_ascii_lowercase();
-    if bytes.get(pos + 4) != Some(&b'-')
-        || !matches!(fold(bytes[pos]), b'x')
-        || !matches!(fold(bytes.get(pos + 1).copied()?), b'o')
-        || !matches!(fold(bytes.get(pos + 2).copied()?), b'x')
-        || !matches!(
-            fold(bytes[pos + 3]),
-            b'a' | b'b' | b'p' | b'r' | b's' | b'o'
-        )
-    {
-        return None;
-    }
-    let mut i = pos + 5;
-    let mut sections = 0;
-    loop {
-        let digits_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == digits_start {
-            break;
-        }
-        if bytes.get(i) != Some(&b'-') {
-            // A digit run not followed by a dash is where the FINAL
-            // section starts: the cited grammar's final `[a-z0-9]+`
-            // class consumes digits, so the final (secret) section may
-            // open with a digit run (`xoxb-1-23`, the modern bot-token
-            // layout's digit-led 32-char secret). Rewind the run — the
-            // final-run class re-consumes it below — rather than
-            // refusing the token: refusing here leaked every token
-            // whose final section starts with a digit (RT-SLACK-1).
-            i = digits_start;
-            break;
-        }
-        i += 1;
-        sections += 1;
-    }
-    if sections == 0 {
-        return None;
-    }
-    let final_start = i;
-    while i < bytes.len() && is_b62_byte(bytes[i]) {
-        i += 1;
-    }
-    (i > final_start).then_some(i)
-}
-
-/// The Stripe grammar at `pos`: one of the six
-/// `(?:sk|rk|pk)_(?:live|test)_` prefixes + at least 24 chars of
-/// `[A-Za-z0-9]`, the tail maximal. Returns the match end and the
-/// environment the prefix spells (the report must say which).
-fn stripe_match_at(bytes: &[u8], pos: usize) -> Option<(usize, SecretKind)> {
-    const S: [(&[u8], SecretKind); 2] = [
-        (b"sk_live_", SecretKind::StripeLive),
-        (b"sk_test_", SecretKind::StripeTest),
-    ];
-    const R: [(&[u8], SecretKind); 2] = [
-        (b"rk_live_", SecretKind::StripeLive),
-        (b"rk_test_", SecretKind::StripeTest),
-    ];
-    const P: [(&[u8], SecretKind); 2] = [
-        (b"pk_live_", SecretKind::StripeLive),
-        (b"pk_test_", SecretKind::StripeTest),
-    ];
-    let candidates: [(&[u8], SecretKind); 2] = match bytes[pos] {
-        b's' => S,
-        b'r' => R,
-        b'p' => P,
+        b"github_pat_" => (SecretKind::GitHubPat, rules.github_pat()),
+        b"pat" => (SecretKind::AirtableToken, rules.airtable_token()),
+        b"SG." => (SecretKind::SendGridKey, rules.sendgrid_key()),
+        b"whsec_" | b"whsk_" => (SecretKind::WebhookSecret, rules.webhook_secret()),
+        b"hf_" => (SecretKind::HuggingFaceToken, rules.huggingface_token()),
+        b"gsk_" => (SecretKind::GroqKey, rules.groq_key()),
+        b"npm_" => (SecretKind::NpmToken, rules.npm_token()),
+        b"pypi-AgE" => (SecretKind::PypiToken, rules.pypi_token()),
+        b"sk_live_" | b"rk_live_" | b"pk_live_" => (SecretKind::StripeLive, rules.stripe_key()),
+        b"sk_test_" | b"rk_test_" | b"pk_test_" => (SecretKind::StripeTest, rules.stripe_key()),
         _ => return None,
     };
-    for (prefix, kind) in candidates {
-        if !bytes[pos..].starts_with(prefix) {
-            continue;
-        }
-        let tail_start = pos + prefix.len();
-        let mut end = tail_start;
-        while end < bytes.len() && is_b62_byte(bytes[end]) {
-            end += 1;
-        }
-        return (end - tail_start >= 24).then_some((end, kind));
-    }
-    None
+    selected.then_some(kind)
+}
+
+/// Whether `head` is one of the five `gh?_` heads: the secret surface
+/// keeps its own base62 tail class for them (the 0.18 rule's pinned
+/// divergence from the keys rule's wider shared charset), so the shared
+/// table's rows for those heads are skipped and
+/// [`github_modern_match_at`] owns them.
+#[inline]
+fn is_github_prefix_head(head: &[u8]) -> bool {
+    matches!(head, b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_")
 }
 
 /// The modern GitHub grammar at `pos`: one of the five documented
@@ -470,7 +637,11 @@ fn stripe_match_at(bytes: &[u8], pos: usize) -> Option<(usize, SecretKind)> {
 /// checksum tail, whose exact CRC32/base62 construction GitHub does not
 /// publish, so no checksum is validated here), the tail consumed
 /// MAXIMALLY (the aws grammar's doctrine — one long key, idempotent);
-/// a shorter run is a near-miss non-match.
+/// a shorter run is a near-miss non-match. Deliberately NOT the shared
+/// table's row: the table scans the wider key charset
+/// (`[A-Za-z0-9_-]`), while this 0.18 rule's pinned tail class is
+/// base62, so a `_suffix` glued to a token stays visible here and the
+/// two scanners cannot share one row without changing released output.
 fn github_modern_match_at(bytes: &[u8], pos: usize) -> Option<usize> {
     const PREFIXES: [&[u8]; 5] = [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"];
     for prefix in PREFIXES {
@@ -524,6 +695,13 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
     let bytes = text.as_bytes();
     let mut spans: Vec<SecretSpan> = Vec::new();
     let mut pem_ends: Option<PemEndIndex> = None;
+    // The two PEM selectors are ONE fused lane: the truncated spelling is
+    // a superset of the plain one, so whatever combination is selected
+    // runs a single scan and the flag only decides whether an
+    // unterminated BEGIN redacts through EOF.
+    let truncate = rules.pem_key_truncated();
+    let pem_enabled = rules.pem_key() || truncate;
+    let legacy_hex_enabled = rules.github_legacy_token();
     let mut pos = 0usize;
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -531,8 +709,8 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
         // a preceding key-charset char is MID-TOKEN and never fires,
         // unless that char ends a complete escape sequence or an ANSI
         // CSI sequence (the keys rule's carve-outs, reused), or the
-        // position opens a PEM BEGIN head after a dash run (armor, not
-        // a word). One table load plus, on a hex-class tail, one
+        // position opens a PEM BEGIN head (armor and glued key material
+        // are not a word). One table load plus, on a hex-class tail, one
         // backward walk, for every byte of prose: the cheap arm ahead
         // of the grammar tries.
         let clean = if pos == 0 || !is_key_tail_byte(bytes[pos - 1]) {
@@ -540,24 +718,47 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
         } else {
             escape_ends_before(bytes, pos)
                 || ansi_csi_ends_before(bytes, pos)
-                || pem_head_after_dash_run(bytes, pos)
+                || pem_begin_head_at(bytes, pos)
         };
-        let mut hit: Option<(usize, SecretKind)> = None;
+        let mut hit: Option<(usize, SecretKind, SpanHead)> = None;
         if clean {
-            if rules.aws_access_key() && b == b'A' {
-                hit = aws_match_at(bytes, pos).map(|end| (end, SecretKind::AwsAccessKey));
+            // The canonical head-plus-tail grammars, in the shared
+            // table's deterministic longest-prefix-first order: the
+            // first HOLDING ENABLED grammar wins the position (a
+            // too-short tail falls through to the shorter heads). An
+            // unselected or keys-rule-only grammar is skipped BEFORE its
+            // tail walk: some tail classes admit a later clean anchor,
+            // so matching and then discarding it would rescan the suffix
+            // at every marker instead of preserving the linear-pass
+            // invariant.
+            for grammar in grammars_for_anchor(b) {
+                if is_github_prefix_head(grammar.head) {
+                    continue;
+                }
+                let Some(kind) = secret_grammar_for(grammar.head, rules) else {
+                    continue;
+                };
+                if let Some(end) = grammar_match_at(bytes, pos, grammar) {
+                    hit = Some((end, kind, SpanHead::Verbatim(grammar.head.len())));
+                    break;
+                }
             }
-            if hit.is_none() && rules.slack_token() && matches!(b, b'x' | b'X') {
-                hit = slack_match_at(bytes, pos).map(|end| (end, SecretKind::SlackToken));
+            // The `gh?_` heads keep this module's own base62 tail class
+            // (see `github_modern_match_at`); they share no head with
+            // any table row, so this is still longest-prefix-first.
+            if hit.is_none() && b == b'g' && rules.github_token() {
+                hit = github_modern_match_at(bytes, pos)
+                    .map(|end| (end, SecretKind::GitHubToken, SpanHead::Verbatim(4)));
             }
-            if hit.is_none() && rules.stripe_key() && matches!(b, b's' | b'r' | b'p') {
-                hit = stripe_match_at(bytes, pos);
+            if hit.is_none() && matches!(b, b'x' | b'X') && rules.slack_token() {
+                hit = slack_match_at(text, pos).map(|(head_len, end)| {
+                    (end, SecretKind::SlackToken, SpanHead::Verbatim(head_len))
+                });
             }
-            if hit.is_none() && rules.github_token() && b == b'g' {
-                hit = github_modern_match_at(bytes, pos).map(|end| (end, SecretKind::GitHubToken));
-            }
+            // The bare 40-hex class is tried ONLY when no prefixed or
+            // marker grammar matched at this position.
             if hit.is_none()
-                && rules.github_token()
+                && legacy_hex_enabled
                 && is_hex_byte(b)
                 // The legacy class's own boundary: a hex run behind a
                 // word char is a fragment of a longer word. This check
@@ -569,15 +770,20 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                 // test_legacy_hex_after_a_json_escape_stays_glued).
                 && (pos == 0 || !is_legacy_glue_byte(bytes[pos - 1]))
             {
-                hit = github_legacy_match_at(bytes, pos)
-                    .map(|end| (end, SecretKind::GitHubLegacyToken));
+                hit = github_legacy_match_at(bytes, pos).map(|end| {
+                    (
+                        end,
+                        SecretKind::GitHubLegacyToken,
+                        SpanHead::Constant("github"),
+                    )
+                });
             }
-            if hit.is_none() && rules.pem_key() && b == b'-' {
-                hit = pem_match_at(bytes, pos, &mut pem_ends)
-                    .map(|end| (end, SecretKind::PemPrivateKey));
+            if hit.is_none() && pem_enabled && b == b'-' {
+                hit = pem_match_at(bytes, pos, &mut pem_ends, truncate)
+                    .map(|end| (end, SecretKind::PemPrivateKey, SpanHead::Constant("PEM")));
             }
         }
-        let Some((end, kind)) = hit else {
+        let Some((end, kind, head)) = hit else {
             pos += 1;
             continue;
         };
@@ -585,25 +791,19 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
             start: pos,
             end,
             kind,
+            head,
         });
         pos = end;
     }
     spans
 }
 
-/// The token head a span's replacement keeps verbatim: the match's own
-/// non-secret prefix (which credential to rotate), or the constant when
-/// the grammar has none (`github` for the prefixless legacy class,
-/// `PEM` for the block span, the keys rule's own PEM precedent).
+/// The token head a span's replacement keeps: the match's own non-secret
+/// prefix (which credential to rotate), or the grammar's constant label
+/// (`github` for the prefixless legacy class, `PEM` for the block span,
+/// the keys rule's own PEM precedent).
 fn span_head<'a>(text: &'a str, span: &SecretSpan) -> &'a str {
-    match span.kind {
-        SecretKind::AwsAccessKey | SecretKind::SlackToken | SecretKind::GitHubToken => {
-            &text[span.start..span.start + 4]
-        }
-        SecretKind::StripeLive | SecretKind::StripeTest => &text[span.start..span.start + 8],
-        SecretKind::GitHubLegacyToken => "github",
-        SecretKind::PemPrivateKey => "PEM",
-    }
+    span.head.render(text, span.start)
 }
 
 /// Scrub `text` of the selected secret-token grammars: each span
@@ -630,11 +830,13 @@ pub fn scrub_secrets<'a>(text: &'a str, rules: SecretRules, salt: &str) -> Cow<'
     Cow::Owned(out)
 }
 
-/// The log-scrub spelling: the same scan, each span spliced to `***`
-/// (the `scrub_log_text` family's own mask convention), one pass, no
-/// token digests. `Cow::Borrowed` exactly when no grammar matched.
-pub fn mask_secret_tokens(text: &str) -> Cow<'_, str> {
-    let spans = scan_secrets(text, SecretRules::ALL);
+/// The log-scrub spelling: the same scan over `rules`, each span spliced
+/// to `***` (the `scrub_log_text` family's own mask convention), one
+/// pass, no token digests. `Cow::Borrowed` exactly when no grammar
+/// matched. `scrub_log_text` passes `SECRET_RULES_DEFAULT` (high
+/// precision: no bare 40-hex) plus `pem_key_truncated` when selected.
+pub fn mask_secret_tokens(text: &str, rules: SecretRules) -> Cow<'_, str> {
+    let spans = scan_secrets(text, rules);
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
@@ -654,7 +856,7 @@ pub fn mask_secret_tokens(text: &str) -> Cow<'_, str> {
 /// the spans (input byte coordinates, ordered by start).
 pub fn scrub_secrets_report(text: &str, rules: SecretRules, salt: &str) -> SecretReport {
     let spans = scan_secrets(text, rules);
-    let mut kind_counts = [0usize; 7];
+    let mut kind_counts = [0usize; SECRET_KIND_COUNT];
     let scrubbed = if spans.is_empty() {
         None
     } else {
@@ -739,8 +941,8 @@ mod tests {
         // maximal tail consumes the residue into the span; the second
         // pass is the identity.
         let s = "k-\\E-\\U45EEXG ghp_ABCdeAMU45EEXG ghp_ABCdeAMaaaaaaaaaaaaaaaaaaaaaaaaa267aaaaaaaaaaaaaaaaaaaaaaaaa2671\u{65c}Xll";
-        let once = scrub(s, SecretRules(31));
-        assert_eq!(scrub(&once, SecretRules(31)), once);
+        let once = scrub(s, SecretRules::ALL);
+        assert_eq!(scrub(&once, SecretRules::ALL), once);
     }
 
     #[test]
@@ -751,7 +953,10 @@ mod tests {
             scrub_secrets(text, SecretRules::ALL, ""),
             Cow::Borrowed(_)
         ));
-        assert!(matches!(mask_secret_tokens(text), Cow::Borrowed(_)));
+        assert!(matches!(
+            mask_secret_tokens(text, SecretRules::DEFAULT),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -1021,19 +1226,19 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(token.len(), 40);
         assert_eq!(
-            scrub(token, SecretRules::GITHUB_TOKEN),
+            scrub(token, SecretRules::GITHUB_LEGACY_TOKEN),
             format!("github~{}", digest(token))
         );
         // Uppercase hex: the class is case-insensitive hex.
         let upper = "0123456789ABCDEF0123456789ABCDEF01234567";
         assert_eq!(
-            scrub(upper, SecretRules::GITHUB_TOKEN),
+            scrub(upper, SecretRules::GITHUB_LEGACY_TOKEN),
             format!("github~{}", digest(upper))
         );
         // Punctuation boundaries are clean.
         let text = format!("commit {token} ok");
         assert_eq!(
-            scrub(&text, SecretRules::GITHUB_TOKEN),
+            scrub(&text, SecretRules::GITHUB_LEGACY_TOKEN),
             format!("commit github~{} ok", digest(token))
         );
     }
@@ -1042,27 +1247,30 @@ mod tests {
     fn github_legacy_near_misses_are_anchored() {
         let token = "0123456789abcdef0123456789abcdef01234567";
         // 39 and 41: not the shape.
-        assert_eq!(scrub(&token[1..], SecretRules::GITHUB_TOKEN), token[1..]);
         assert_eq!(
-            scrub(&format!("{token}a"), SecretRules::GITHUB_TOKEN),
+            scrub(&token[1..], SecretRules::GITHUB_LEGACY_TOKEN),
+            token[1..]
+        );
+        assert_eq!(
+            scrub(&format!("{token}a"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("{token}a")
         );
         // Word-glued on either side: a fragment of a longer word.
         assert_eq!(
-            scrub(&format!("x{token}"), SecretRules::GITHUB_TOKEN),
+            scrub(&format!("x{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("x{token}")
         );
         assert_eq!(
-            scrub(&format!("{token}x"), SecretRules::GITHUB_TOKEN),
+            scrub(&format!("{token}x"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("{token}x")
         );
         assert_eq!(
-            scrub(&format!("_{token}"), SecretRules::GITHUB_TOKEN),
+            scrub(&format!("_{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("_{token}")
         );
         // A dash-glued head is mid-token by the shared glue class.
         assert_eq!(
-            scrub(&format!("-{token}"), SecretRules::GITHUB_TOKEN),
+            scrub(&format!("-{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("-{token}")
         );
     }
@@ -1074,18 +1282,20 @@ mod tests {
         let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz\n-----END RSA PRIVATE KEY-----\n";
         let expected_tail = format!("PEM~{}\n", digest(block.trim_end_matches('\n')));
         assert_eq!(scrub(block, SecretRules::PEM_KEY), expected_tail);
-        // EC and PKCS#8-with-words spellings both scrub; the bare
-        // PKCS#8 header (no algorithm words) is the keys rule's own
-        // documented exclusion and stays one here too: the label
-        // grammar REQUIRES words, so `-----BEGIN PRIVATE KEY-----`
-        // never matches, exactly as the keys rule pins it.
+        // EC and PKCS#8-with-words spellings both scrub; RFC 7468 §4's
+        // bare PKCS#8 label (`PRIVATE KEY`, no algorithm words) does
+        // too: the label grammar accepts zero words, so an
+        // `-----BEGIN PRIVATE KEY-----` block redacts whole.
         let ec = "-----BEGIN EC PRIVATE KEY-----\naaa\n-----END EC PRIVATE KEY-----";
         assert_eq!(
             scrub(ec, SecretRules::PEM_KEY),
             format!("PEM~{}", digest(ec))
         );
         let bare = "-----BEGIN PRIVATE KEY-----\naaa\n-----END PRIVATE KEY-----";
-        assert_eq!(scrub(bare, SecretRules::PEM_KEY), bare);
+        assert_eq!(
+            scrub(bare, SecretRules::PEM_KEY),
+            format!("PEM~{}", digest(bare))
+        );
         // Unterminated BEGIN: a documented non-match.
         let open = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz\n";
         assert_eq!(scrub(open, SecretRules::PEM_KEY), open);
@@ -1121,10 +1331,11 @@ mod tests {
         .join(" | ");
         let rep = scrub_secrets_report(&text, SecretRules::ALL, "");
         assert_eq!(
-            rep.kind_counts,
+            rep.kind_counts[..7],
             [1, 1, 1, 1, 1, 1, 1],
-            "one of each kind: {rep:?}"
+            "one of each legacy kind: {rep:?}"
         );
+        assert_eq!(rep.kind_counts[7..], [0; 8], "no new kinds: {rep:?}");
         assert!(rep.spans.windows(2).all(|w| w[0].end <= w[1].start));
         for span in &rep.spans {
             assert!(!&text[span.start..span.end].is_empty());
@@ -1180,11 +1391,11 @@ mod tests {
         let aws = format!("AKIA{}", aws_tail());
         let text = format!("upstream auth failed key={aws} retrying");
         assert_eq!(
-            mask_secret_tokens(&text),
+            mask_secret_tokens(&text, SecretRules::DEFAULT),
             "upstream auth failed key=*** retrying".to_string()
         );
         assert!(matches!(
-            mask_secret_tokens("no secrets here"),
+            mask_secret_tokens("no secrets here", SecretRules::DEFAULT),
             Cow::Borrowed(_)
         ));
     }
@@ -1200,5 +1411,343 @@ mod tests {
         let once = scrub(&text, SecretRules::ALL);
         let twice = scrub(&once, SecretRules::ALL);
         assert_eq!(once, twice);
+    }
+
+    // --- the major-service vendor grammars ------------------------------
+
+    /// A deterministic alphanumeric run (no separator, no digit block
+    /// long enough to look like anything else).
+    fn alnum(n: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        (0..n)
+            .map(|i| ALPHABET[i % ALPHABET.len()] as char)
+            .collect()
+    }
+
+    fn hex(n: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdef";
+        (0..n)
+            .map(|i| ALPHABET[i % ALPHABET.len()] as char)
+            .collect()
+    }
+
+    /// One synthesized vector per new vendor grammar: `(rule, token,
+    /// head)`.
+    fn vendor_vectors() -> Vec<(SecretRules, String, &'static str)> {
+        vec![
+            (
+                SecretRules::GITHUB_PAT,
+                format!("github_pat_{}", alnum(22)),
+                "github_pat_",
+            ),
+            (
+                SecretRules::AIRTABLE_TOKEN,
+                format!("pat{}.{}", alnum(14), hex(64)),
+                "pat",
+            ),
+            (
+                SecretRules::SENDGRID_KEY,
+                format!("SG.{}.{}", alnum(22), alnum(43)),
+                "SG.",
+            ),
+            (
+                SecretRules::WEBHOOK_SECRET,
+                format!("whsec_{}", alnum(24)),
+                "whsec_",
+            ),
+            (
+                SecretRules::WEBHOOK_SECRET,
+                format!("whsk_{}", alnum(24)),
+                "whsk_",
+            ),
+            (
+                SecretRules::HUGGINGFACE_TOKEN,
+                format!("hf_{}", alnum(20)),
+                "hf_",
+            ),
+            (SecretRules::GROQ_KEY, format!("gsk_{}", alnum(20)), "gsk_"),
+            (SecretRules::NPM_TOKEN, format!("npm_{}", alnum(36)), "npm_"),
+            (
+                SecretRules::PYPI_TOKEN,
+                format!("pypi-AgE{}", alnum(50)),
+                "pypi-AgE",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_vendor_grammar_scrubs_with_its_verbatim_head() {
+        for (rule, token, head) in vendor_vectors() {
+            assert_eq!(
+                scrub_secrets(&token, rule, "").as_ref(),
+                format!("{head}~{}", digest(&token)),
+                "{token}"
+            );
+            // The report names the kind and spars the input coordinates.
+            let rep = scrub_secrets_report(&token, rule, "");
+            assert_eq!(rep.spans.len(), 1, "{token}");
+            assert_eq!(rep.spans[0].start, 0, "{token}");
+            assert_eq!(rep.spans[0].end, token.len(), "{token}");
+            assert_eq!(rep.kind_counts.iter().sum::<usize>(), 1, "{token}");
+            // Tokens are fixed points.
+            let scrubbed = scrub_secrets(&token, rule, "").into_owned();
+            assert!(matches!(
+                scrub_secrets(&scrubbed, SecretRules::ALL, ""),
+                Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn vendor_near_misses_and_benign_prose_stay_identical() {
+        let one_under = [
+            format!("github_pat_{}", alnum(21)),
+            format!("pat{}.{}", alnum(13), hex(64)),
+            format!("pat{}.{}", alnum(14), hex(63)),
+            format!("SG.{}.{}", alnum(21), alnum(43)),
+            format!("SG.{}.{}", alnum(22), alnum(42)),
+            format!("whsec_{}", alnum(23)),
+            format!("whsk_{}", alnum(23)),
+            format!("hf_{}", alnum(19)),
+            format!("gsk_{}", alnum(19)),
+            format!("npm_{}", alnum(35)),
+            format!("pypi-AgE{}", alnum(49)),
+            // Benign prose the recall-broadened floors must not eat: the
+            // identifier shapes the alnum-only tails reject and an
+            // airtable-shaped id without the secret half.
+            "hf_model_checkpoint_dir".to_string(),
+            "gsk_config_var".to_string(),
+            format!("npm_{}", alnum(20)),
+            format!("pat{}.not-hex-at-all{}", alnum(14), alnum(52)),
+        ];
+        for text in one_under {
+            assert!(
+                matches!(scrub_secrets(&text, SecretRules::ALL, ""), Cow::Borrowed(_)),
+                "{text}"
+            );
+        }
+        // The same prose under the high-precision preset: no git-SHA
+        // false positive.
+        let sha = "commit 0123456789abcdef0123456789abcdef01234567";
+        assert!(matches!(
+            scrub_secrets(sha, SecretRules::DEFAULT, ""),
+            Cow::Borrowed(_)
+        ));
+        // ... while `"all"` (or explicit `github_legacy_token`) redacts it.
+        assert_eq!(
+            scrub_secrets(sha, SecretRules::ALL, "").as_ref(),
+            format!(
+                "commit github~{}",
+                digest("0123456789abcdef0123456789abcdef01234567")
+            )
+        );
+    }
+
+    #[test]
+    fn the_github_lanes_split_the_prefixes_from_the_legacy_hex_class() {
+        let pat = format!("github_pat_{}", alnum(22));
+        let ghp = format!("ghp_{}", alnum(36));
+        let legacy = "0123456789abcdef0123456789abcdef01234567";
+        // `github_pat` alone: the fine-grained head only.
+        assert_eq!(
+            scrub_secrets(&pat, SecretRules::GITHUB_PAT, "").as_ref(),
+            format!("github_pat_~{}", digest(&pat))
+        );
+        assert!(matches!(
+            scrub_secrets(&ghp, SecretRules::GITHUB_PAT, ""),
+            Cow::Borrowed(_)
+        ));
+        // `github_token` is the prefixed lane: the five `gh?_` heads,
+        // never the bare hex run and never the fine-grained head.
+        assert!(matches!(
+            scrub_secrets(&ghp, SecretRules::GITHUB_TOKEN, ""),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_secrets(&pat, SecretRules::GITHUB_TOKEN, ""),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            scrub_secrets(legacy, SecretRules::GITHUB_TOKEN, ""),
+            Cow::Borrowed(_)
+        ));
+        // `github_legacy_token` alone: the bare hex class only.
+        assert!(matches!(
+            scrub_secrets(&ghp, SecretRules::GITHUB_LEGACY_TOKEN, ""),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            scrub_secrets(legacy, SecretRules::GITHUB_LEGACY_TOKEN, "").as_ref(),
+            format!("github~{}", digest(legacy))
+        );
+        // The kinds the report names for each lane.
+        for (rules, token, kind) in [
+            (SecretRules::GITHUB_PAT, &pat, SecretKind::GitHubPat),
+            (SecretRules::GITHUB_TOKEN, &ghp, SecretKind::GitHubToken),
+        ] {
+            let rep = scrub_secrets_report(token, rules, "");
+            assert_eq!(rep.spans[0].kind, kind);
+        }
+    }
+
+    #[test]
+    fn the_presets_select_the_documented_sets() {
+        // Default: every prefixed/marker vendor lane plus pem_key;
+        // no bare 40-hex, no truncated PEM.
+        for rule in [
+            SecretRules::AWS_ACCESS_KEY,
+            SecretRules::SLACK_TOKEN,
+            SecretRules::STRIPE_KEY,
+            SecretRules::GITHUB_TOKEN,
+            SecretRules::GITHUB_PAT,
+            SecretRules::PEM_KEY,
+            SecretRules::AIRTABLE_TOKEN,
+            SecretRules::SENDGRID_KEY,
+            SecretRules::WEBHOOK_SECRET,
+            SecretRules::HUGGINGFACE_TOKEN,
+            SecretRules::GROQ_KEY,
+            SecretRules::NPM_TOKEN,
+            SecretRules::PYPI_TOKEN,
+        ] {
+            assert_eq!(SecretRules::DEFAULT.0 & rule.0, rule.0);
+        }
+        assert_eq!(
+            SecretRules::DEFAULT.0 & SecretRules::GITHUB_LEGACY_TOKEN.0,
+            0
+        );
+        assert_eq!(SecretRules::DEFAULT.0 & SecretRules::PEM_KEY_TRUNCATED.0, 0);
+        // All: default plus the legacy-hex and truncated-PEM lanes.
+        assert_eq!(
+            SecretRules::ALL.0 & SecretRules::DEFAULT.0,
+            SecretRules::DEFAULT.0
+        );
+        assert_ne!(SecretRules::ALL.0 & SecretRules::GITHUB_LEGACY_TOKEN.0, 0);
+        assert_ne!(SecretRules::ALL.0 & SecretRules::PEM_KEY_TRUNCATED.0, 0);
+        // The name tuples agree with the bit sets they spell.
+        assert_eq!(SECRET_RULES_ALL_NAMES, SECRET_RULE_NAMES);
+        assert_eq!(SECRET_RULES_DEFAULT_NAMES.len(), 13);
+        // Every preset name is a known rule name.
+        for names in [&SECRET_RULES_DEFAULT_NAMES[..], &SECRET_RULES_ALL_NAMES[..]] {
+            for name in names {
+                assert!(SECRET_RULE_NAMES.contains(name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn pem_key_truncated_redacts_through_eof_and_complete_blocks_keep_their_span() {
+        let complete = "-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY----- tail";
+        let expected = format!(
+            "PEM~{} tail",
+            digest("-----BEGIN RSA PRIVATE KEY-----\naaa\n-----END RSA PRIVATE KEY-----")
+        );
+        // The lane is a superset: a complete block keeps its normal span
+        // (the trailing ` tail` survives).
+        assert_eq!(
+            scrub_secrets(complete, SecretRules::PEM_KEY_TRUNCATED, "").as_ref(),
+            expected
+        );
+        // Untruncated `pem_key` refuses the unterminated block; the
+        // truncated lane redacts through EOF.
+        let open = "key=-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz";
+        assert!(matches!(
+            scrub_secrets(open, SecretRules::PEM_KEY, ""),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            scrub_secrets(open, SecretRules::PEM_KEY_TRUNCATED, "").as_ref(),
+            "key=PEM~xyz_digest_placeholder".replace(
+                "xyz_digest_placeholder",
+                &digest("-----BEGIN RSA PRIVATE KEY-----\nMIIB\nxyz")
+            )
+        );
+        // Selecting BOTH is one fused scan: same output as the truncated
+        // lane alone, for the complete and the unterminated shape.
+        let both = SecretRules::PEM_KEY | SecretRules::PEM_KEY_TRUNCATED;
+        for text in [complete, open] {
+            assert_eq!(
+                scrub_secrets(text, both, "").as_ref(),
+                scrub_secrets(text, SecretRules::PEM_KEY_TRUNCATED, "").as_ref()
+            );
+        }
+        // A truncated block followed by another complete block never
+        // leaves raw key bytes: the whole suffix redacts.
+        let dense = format!("{open}\n{complete}");
+        let out = scrub_secrets(&dense, both, "").into_owned();
+        assert!(!out.contains("MIIB"), "{out}");
+        assert!(!out.contains("BEGIN RSA"), "{out}");
+        // The kind both lanes report is the same one.
+        assert_eq!(
+            scrub_secrets_report(open, SecretRules::PEM_KEY_TRUNCATED, "").spans[0].kind,
+            SecretKind::PemPrivateKey
+        );
+    }
+
+    #[test]
+    fn the_shared_table_and_the_keys_rule_agree_on_a_grammar() {
+        // One source of truth: for every new vendor vector, the secret
+        // scanner's span is exactly the keys rule's span for the same
+        // family. A drift on either side fails here.
+        for (rule, token, _) in vendor_vectors() {
+            let family = match rule {
+                SecretRules::GITHUB_PAT => crate::pii_impl::KeyFamily::GitHub,
+                SecretRules::AIRTABLE_TOKEN => crate::pii_impl::KeyFamily::Airtable,
+                SecretRules::SENDGRID_KEY => crate::pii_impl::KeyFamily::SendGrid,
+                SecretRules::WEBHOOK_SECRET => crate::pii_impl::KeyFamily::WebhookSecret,
+                SecretRules::HUGGINGFACE_TOKEN => crate::pii_impl::KeyFamily::HuggingFace,
+                SecretRules::GROQ_KEY => crate::pii_impl::KeyFamily::Groq,
+                SecretRules::NPM_TOKEN => crate::pii_impl::KeyFamily::Npm,
+                SecretRules::PYPI_TOKEN => crate::pii_impl::KeyFamily::Pypi,
+                other => panic!("unmapped rule {other:?}"),
+            };
+            let secret = scan_secrets(&token, rule);
+            let pii = crate::pii_impl::scrub_pii_report(
+                &token,
+                crate::pii_impl::PiiRules {
+                    email: false,
+                    phone: false,
+                    keys: true,
+                    key_families: family.bit(),
+                    structured: crate::pii_impl::StructuredRules::NONE,
+                },
+                "",
+            );
+            assert_eq!(secret.len(), 1, "{token}");
+            assert_eq!(pii.spans.len(), 1, "{token}");
+            assert_eq!(secret[0].start, pii.spans[0].start, "{token}");
+            assert_eq!(secret[0].end, pii.spans[0].end, "{token}");
+        }
+    }
+
+    #[test]
+    fn overlapping_selectors_fold_into_one_scan() {
+        // `[github_pat, github_token, github_legacy_token]` is one
+        // left-to-right scan: each token redacts once, in input order,
+        // with the fine-grained head reporting its own kind.
+        let pat = format!("github_pat_{}", alnum(22));
+        let ghp = format!("ghp_{}", alnum(36));
+        let legacy = "0123456789abcdef0123456789abcdef01234567";
+        let text = format!("{pat} {ghp} {legacy}");
+        let rules =
+            SecretRules::GITHUB_PAT | SecretRules::GITHUB_TOKEN | SecretRules::GITHUB_LEGACY_TOKEN;
+        let rep = scrub_secrets_report(&text, rules, "");
+        assert_eq!(rep.spans.len(), 3);
+        assert_eq!(
+            rep.spans.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                SecretKind::GitHubPat,
+                SecretKind::GitHubToken,
+                SecretKind::GitHubLegacyToken
+            ]
+        );
+        assert_eq!(
+            rep.text,
+            format!(
+                "github_pat_~{} ghp_~{} github~{}",
+                digest(&pat),
+                digest(&ghp),
+                digest(legacy)
+            )
+        );
     }
 }

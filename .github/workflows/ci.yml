@@ -73,19 +73,53 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Cargo clippy (no default features)
-        # Second pass in the configuration `Cargo test` / `Compile benches` below actually
-        # build (--no-default-features): pyo3's cfg flags differ between the two configs,
-        # so each pass can surface lints in code the other never compiles.
-        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Cargo clippy (full Rust library + bindings)
+        # Second pass, in the configuration `Cargo test` builds below: the full
+        # Rust surface with the pyo3 binding layer, minus `extension-module`
+        # (which does not link libpython). pyo3's cfg flags differ between the
+        # two configs, so each pass can surface lints in code the other never
+        # compiles.
+        run: cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
 
-      - name: Cargo clippy (documents feature)
+      - name: Cargo clippy (full Rust library + documents feature)
         # Third pass, in the documents configuration the payload wheel builds
-        # (tors-core with the `documents` feature on): the cfg-gated engine
-        # surface (documents_impl/pdf_impl/gfm_strip_impl and its unit tests)
-        # is code the two configs above never compile; the same reason the
-        # no-default-features pass exists.
+        # (tors-core with `full` + `documents` on): the engine surface
+        # (documents_impl/pdf_impl/gfm_strip_impl and its unit tests) is code
+        # the configs above never compile.
+        run: cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
+
+      - name: Cargo clippy (documents feature alone)
+        # Fourth pass, the configuration the MSRV job and a Rust consumer of
+        # the engines alone build: `documents` without the base library. The
+        # cfg-gated engine code is the same, but dead-code and unused-dep
+        # lints differ once the base modules are gone.
         run: cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
+
+      - name: Cargo clippy (lean WASM-safe graph)
+        # Fifth pass, in the lean graph a pure-Rust/WASM consumer builds
+        # (`redaction` + `utf16` only): no pyo3, no OS RNG, no regex, no
+        # unicode-normalization engine, no document engines.
+        run: cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
+
+      - name: Lean graph stays WASM-clean
+        # The shipped library graph of `redaction,utf16` must contain none of
+        # the crates that bind a build to a host OS, a Python interpreter, or
+        # the document engines; `-e normal` scopes this to the library graph
+        # (dev-only edges excluded). The grep then keeps the lean modules off
+        # the wall clock, which wasm has no ambient source for: the file list
+        # is exactly the set of modules that graph compiles, so it moves with
+        # lib.rs's gating.
+        run: |
+          set -e
+          tree=$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none)
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) " <<<"$tree"; then
+            echo "::error::the lean redaction,utf16 library graph contains a forbidden crate"
+            exit 1
+          fi
+          if grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs; then
+            echo "::error::the lean redaction,utf16 modules must not use the wall clock"
+            exit 1
+          fi
 
       - name: Cargo clippy (documents payload)
         # The tors-documents payload crate's own bindings, through its own
@@ -132,19 +166,19 @@ jobs:
           manifest-path: fuzz/Cargo.toml
           command-arguments: licenses advisories bans sources
 
-      - name: Rustdoc (no default features)
+      - name: Rustdoc (full Rust library)
         # The rustdoc gate: rustdoc's own lints (broken intra-doc links,
         # links to private items, bare URLs) fail the PR like any other
-        # lint. --no-default-features: the same libpython reason as every
-        # cargo gate here; --no-deps keeps the cost to this crate's doc
-        # comments. `make lint` runs the same line locally.
+        # lint. --no-default-features --features full: the published pure-Rust
+        # library surface without libpython; --no-deps keeps the cost to this
+        # crate's doc comments. `make lint` runs the same line locally.
         #
         # Coverage boundary, named in the step for the same reason the
         # clippy steps name theirs: the documents-feature modules
         # (documents_impl, pdf_impl, gfm_strip_impl) compile only under
         # --features documents, so their doc links are NOT gated by this
         # step. Widening it needs those three swept first.
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --locked
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 
       - name: Install uv
         # For the ruff step below: ruff is a dev-group dependency (pyproject.toml),
@@ -211,7 +245,16 @@ jobs:
           workspaces: ". -> target\ntors-documents -> tors-documents/target"
 
       - name: Cargo check (base graph)
+        # Every module is feature-gated, so this is the empty library plus its
+        # manifest — it proves the graph has no always-on dependency left,
+        # nothing about the real surface publish.yml verifies with `full`.
         run: cargo check --locked --no-default-features
+
+      - name: Cargo check (full Rust library)
+        # The graph that actually carries the MSRV: `full` is every base
+        # dependency (`tors-core`'s published Rust surface), so a dependency
+        # bump that quietly raised the resolved tree's floor fails here.
+        run: cargo check --locked --no-default-features --features full
 
       - name: Cargo check (documents engine tree)
         run: cargo check --locked --no-default-features --features documents
@@ -333,23 +376,32 @@ jobs:
       - name: Sync dependencies and build the extension
         run: uv sync --locked --extra documents
 
-      - name: Cargo test
-        # extension-module doesn't link libpython, so plain `cargo test` needs it off.
-        run: cargo test --locked --no-default-features
+      - name: Cargo test (full Rust library + bindings)
+        # extension-module doesn't link libpython, so the binding layer is
+        # selected without it (`python`); this is the base wheel's Rust
+        # surface.
+        run: cargo test --locked --no-default-features --features full,python
 
       - name: Cargo test (documents feature)
         # The documents lane's crate-side tests (routing table, separator pins,
         # classify semantics) in the configuration the payload wheel builds:
         # the engine surface's unit tests are cfg-gated code the base config
         # above never compiles.
-        run: cargo test --locked --no-default-features --features documents
+        run: cargo test --locked --no-default-features --features full,documents
+
+      - name: Cargo test (lean WASM-safe graph)
+        # The unit tests a pure-Rust/WASM consumer actually carries: the
+        # redaction family and the UTF-16 cores, with every other module
+        # feature-gated out.
+        run: cargo test --locked --lib --no-default-features --features redaction,utf16
 
       - name: Compile benches
         # Compile-guard only: the bench docstring (benches/normalize.rs) and the design
         # spec both promise that CI compiles the criterion benches; `--no-run` keeps that
-        # promise without spending runner time executing them. `--no-default-features`:
-        # same libpython-linking reason as `Cargo test` above; a bench binary links the rlib.
-        run: cargo bench --no-run --locked --no-default-features
+        # promise without spending runner time executing them. `--features full`: every
+        # bench target declares `required-features = ["full"]`, and `--no-default-features`
+        # alone would now compile nothing at all.
+        run: cargo bench --no-run --locked --no-default-features --features full
 
       - name: Pytest (sweep lane)
         # The exhaustive structural parity battery the matrix legs above
@@ -416,7 +468,7 @@ jobs:
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor; do
             echo "=== $t ==="
             cargo +nightly fuzz run "$t" -- -max_total_time=15 -close_fd_mask=3
           done

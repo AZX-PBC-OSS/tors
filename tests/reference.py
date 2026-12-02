@@ -195,9 +195,11 @@ def contacts(target_bytes: int) -> str:
 # leak the pg_detail_lines rule exists for; HINT kept — it is structural), a DSN
 # carrying both a userinfo password and a password-family query parameter (both
 # mask rules fire on it), and a repr()-flattened twin whose DETAIL run rides
-# literal \n separators (the escaped segmenter's shape). Every rule fires once
-# per unit, so a scrub cell over this corpus measures the scan+splice, never the
-# identity fast path. Pure ASCII: the GIL cell's argument borrow is then the
+# literal \n separators (the escaped segmenter's shape). Those
+# DETAIL/userinfo/conninfo rules fire once per unit; the protocol and unified
+# secret no-fire lanes execute too, so a scrub cell measures the canonical
+# chain+splice rather than the whole-call identity fast path. Pure ASCII: the
+# GIL cell's argument borrow is then the
 # zero-copy class (the replace_many dense cell's shape); non-ASCII scrub shapes
 # are the differential battery's job (tests/test_scrub_log_text_parity.py), not
 # a corpus concern. benches/text.rs mirrors this constant (SCRUB_SENTENCE) and
@@ -218,7 +220,7 @@ _SCRUB_SENTENCE = (
 def scrub_corpus(target_bytes: int) -> str:
     """Rendered-exception text (real-newline DETAIL line, DSN with both
     credential shapes, repr()-flattened DETAIL run): the scrub_log_text
-    corpus, every rule firing once per unit."""
+    corpus, with the protocol and unified secret no-fire lanes included."""
     return _repeat_to(target_bytes, _SCRUB_SENTENCE * 4 + "\n")
 
 
@@ -712,14 +714,17 @@ def reference_first_invalid_offender(
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
 # to the compiled regexes below (the grammar's definition, quoted in
 # this file), and the canonical rule order (pg_detail_lines' two segmenters
-# first, then uri_userinfo, then the conninfo credential pass) is the
+# first, then uri_userinfo, the four protocol rules, the conninfo credential
+# pass, and the unified secret pass) is the
 # documented application order. The differential harness
 # (tests/test_scrub_log_text_parity.py) runs tors against this reference —
 # a change to any pattern or to the order is a deliberate grammar change
 # landed in both files together, never a silent tors behavior change.
 _PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
+# The escaped twin's gutter run is the same group: a grouped exception's
+# repr()-flattened DETAIL run reads `...\\n    +   | DETAIL: row-848`.
 _PG_DETAIL_ESCAPED_RE = re.compile(
-    r"(?:\\r)?\\n[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
+    r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
 _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@")
@@ -729,6 +734,71 @@ _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@")
 #: passphrase). Spelled once here too and interpolated into the three
 #: compiled patterns below, the same derivation the live module does.
 _CRED_PARAM_NAMES = ("password", "passphrase", "passwd", "pwd", "sslpassword")
+
+#: The credential value grammar, shared by every anchor of the conninfo
+#: pass: a single-quoted string (``\'``/``\\`` escapes and SQL's ``''``
+#: doubling), a double-quoted string (the same with ``"``), or an
+#: unquoted token to whitespace/``&``. ``[ \t]*`` may surround the ``=``
+#: (PostgreSQL's own conninfo grammar tolerates ``password = 'x'``).
+_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
+_CRED_EQ = r"[ \t]*=[ \t]*"
+
+#: The protocol rules' value classes: everything up to the structural
+#: punctuation that ends the value (whitespace, quotes, backslash; plus
+#: ``,``/``;`` for headers and ``&`` for OAuth parameters).
+_AUTH_VALUE = r"[^\s,;\"'\\]+"
+_OAUTH_VALUE = r"[^\s,;&\"'\\]+"
+
+#: The ``Authorization`` header frame: the name (case-insensitive) with an
+#: optional quote frame on either side (JSON/repr/escaped spellings), the
+#: colon, the scheme, horizontal whitespace only, then the value; or a
+#: standalone ``Bearer`` credential. ``Basic``/``Token`` mask only behind
+#: the header name (standalone they would fire on ordinary prose).
+_AUTH_HEADER_RE = re.compile(
+    r"((?<![A-Za-z0-9_])"
+    r"(?:(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
+    r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+"
+    r"|Bearer[ \t]+))"
+    r"(" + _AUTH_VALUE + r")",
+    re.IGNORECASE,
+)
+
+#: The RFC 6749 token parameter names (longest first), plus the camelCase
+#: spellings JSON APIs use.
+_OAUTH_KEY_NAMES = (
+    "refresh_token",
+    "refreshToken",
+    "access_token",
+    "accessToken",
+    "id_token",
+    "idToken",
+)
+_OAUTH_TOKEN_RE = re.compile(
+    r"((?<![A-Za-z0-9_])(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
+    r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*(?:\\?[\"'])?)"
+    r"(" + _OAUTH_VALUE + r")",
+    re.IGNORECASE,
+)
+
+#: A bare JWS compact token: three base64url segments, each opened by the
+#: base64url spelling of ``{"``, at word boundaries (so a three-label
+#: hostname never matches).
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+
+#: Presigned-URL signature parameters, longest name first (``signature``
+#: and ``sig`` are suffixes of the vendor-prefixed ones).
+_PRESIGNED_SIG_NAMES = (
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-amz-signature",
+    "signature",
+    "sig",
+)
+_PRESIGNED_SIG_RE = re.compile(
+    r"((?<![A-Za-z0-9_])(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
+    r"([0-9A-Za-z_%\-]+)",
+    re.IGNORECASE,
+)
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
 #: masks: the shared five plus the ops-standard query-parameter names
@@ -769,7 +839,11 @@ _CRED_PARAM_NAMES_EXTENDED = (
 _URI_PARAM_CRED_RE = re.compile(
     r"((?:[?&]|(?<![A-Za-z0-9_]))(?:"
     + "|".join(_CRED_PARAM_NAMES)
-    + r")=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
+    + r")"
+    + _CRED_EQ
+    + r")("
+    + _CRED_VALUE
+    + r")",
     re.IGNORECASE,
 )
 
@@ -783,18 +857,30 @@ _URI_PARAM_CRED_RE = re.compile(
 #: chain's semantics, and a split pass's ``***`` splice must not become a
 #: new anchor for the next.
 _URI_QUERY_ANCHOR_CRED_RE = re.compile(
-    r"([?&](?:" + "|".join(_CRED_PARAM_NAMES) + r")=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
+    r"([?&](?:" + "|".join(_CRED_PARAM_NAMES) + r")" + _CRED_EQ + r")(" + _CRED_VALUE + r")",
     re.IGNORECASE,
 )
 _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:" + "|".join(_CRED_PARAM_NAMES) + r")=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
+    r"((?<![A-Za-z0-9_])(?:"
+    + "|".join(_CRED_PARAM_NAMES)
+    + r")"
+    + _CRED_EQ
+    + r")("
+    + _CRED_VALUE
+    + r")",
     re.IGNORECASE,
 )
 
 #: The extended rule's own anchor split: the SAME ``[?&]`` URI-query
 #: anchor over the extended key set (the shared five included).
 _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
-    r"([?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
+    r"([?&](?:"
+    + "|".join(_CRED_PARAM_NAMES_EXTENDED)
+    + r")"
+    + _CRED_EQ
+    + r")("
+    + _CRED_VALUE
+    + r")",
     re.IGNORECASE,
 )
 
@@ -806,44 +892,71 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
 _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     r"((?:[?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
     r"|(?<![A-Za-z0-9_])(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
-    r"=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
+    + _CRED_EQ
+    + r")("
+    + _CRED_VALUE
+    + r")",
     re.IGNORECASE,
 )
 
-#: The accepted rule names, in canonical application order.
+#: The accepted rule names, in canonical application order (the
+#: accepted set the binding's `rules=` error names).
 SCRUB_RULES: tuple[str, ...] = (
     "pg_detail_lines",
     "uri_userinfo",
+    "auth_headers",
+    "oauth_tokens",
+    "jwt_tokens",
+    "presigned_url_sigs",
     "uri_query_creds",
     "uri_query_creds_extended",
     "libpq_conninfo_creds",
     "secret_tokens",
+    "pem_key_truncated",
 )
+
+#: The `LOG_RULES_DEFAULT` preset: every high-precision rule (no
+#: truncated-PEM lane). `rules=None` selects exactly this set.
+LOG_RULES_DEFAULT: tuple[str, ...] = tuple(
+    name for name in SCRUB_RULES if name != "pem_key_truncated"
+)
+
+#: The `LOG_RULES_ALL` preset: the default plus the opt-in truncated-PEM
+#: lane.
+LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 
 #: Each rule's passes, in order: the DETAIL rule is one name over two
 #: segmenters (real-newline lines, then repr()-flattened escaped runs); the
-#: two URI rules are one pass each; the two conninfo names share ONE pass
-#: (see the anchor split above), so neither appears in this table.
+#: protocol rules are one pass each; the three conninfo names share ONE pass
+#: (see the anchor split above), so none appears in this table, and the
+#: secret pass is one unified scan (see `_secret_tokens_mask`).
 _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
     "uri_userinfo": ((_URI_CRED_RE, r"\1:***@"),),
+    "auth_headers": ((_AUTH_HEADER_RE, r"\1***"),),
+    "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
+    "jwt_tokens": ((_JWT_RE, "***"),),
+    "presigned_url_sigs": ((_PRESIGNED_SIG_RE, r"\1***"),),
 }
 
 
 def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> str:
     """The scrub oracle: the grammar applied per rule selection. ``rules
-    is None`` runs the full chain in canonical order; a list/tuple selects a
-    sub-chain (deduped, canonical order — the same contract tors spells);
-    ``[]`` is the identity. The conninfo credential pass runs ONCE even when
-    several of its names are selected: the pattern each ``=`` position
-    answers to is the combined alternation of the SELECTED anchor/key-set
-    pairs — the query anchor matches the widest selected key set (the
-    extended set is a superset of the shared five), the lookbehind always
-    the shared five — the live chain's combined leftmost-first scan, never
-    sequential per-anchor substitutions."""
-    selected = frozenset(rules) if rules is not None else None
-    names = SCRUB_RULES if selected is None else [n for n in SCRUB_RULES if n in selected]
+    is None`` runs ``LOG_RULES_DEFAULT`` in canonical order; a list/tuple
+    selects a sub-chain (deduped, canonical order — the same contract tors
+    spells); ``[]`` is the identity. The conninfo credential pass runs ONCE
+    even when several of its names are selected: the pattern each ``=``
+    position answers to is the combined alternation of the SELECTED
+    anchor/key-set pairs — the query anchor matches the widest selected key
+    set (the extended set is a superset of the shared five), the lookbehind
+    always the shared five — the live chain's combined leftmost-first scan,
+    never sequential per-anchor substitutions. The secret pass is ONE scan
+    over the union of `secret_tokens` (the high-precision grammar set) and
+    `pem_key_truncated`."""
+    selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
+    names = [name for name in SCRUB_RULES if name in selected]
     ran_conninfo = False
+    ran_secrets = False
     for name in names:
         if name in (
             "uri_query_creds",
@@ -853,9 +966,9 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
             if ran_conninfo:
                 continue  # the three names share one pass; already ran
             ran_conninfo = True
-            query_shared = selected is None or "uri_query_creds" in selected
-            query_extended = selected is None or "uri_query_creds_extended" in selected
-            lookbehind = selected is None or "libpq_conninfo_creds" in selected
+            query_shared = "uri_query_creds" in selected
+            query_extended = "uri_query_creds_extended" in selected
+            lookbehind = "libpq_conninfo_creds" in selected
             if query_extended and lookbehind:
                 pattern = _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE
             elif query_extended:
@@ -868,8 +981,15 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
                 pattern = _LIBPQ_KEYWORD_ANCHOR_CRED_RE
             text = pattern.sub(r"\1***", text)
             continue
-        if name == "secret_tokens":
-            text = _secret_tokens_mask(text)
+        if name in ("secret_tokens", "pem_key_truncated"):
+            if ran_secrets:
+                continue  # one unified scan over the selected union
+            ran_secrets = True
+            text = _secret_tokens_mask(
+                text,
+                defaults="secret_tokens" in selected,
+                truncated="pem_key_truncated" in selected,
+            )
             continue
         for pattern, repl in _SCRUB_RULE_PASSES[name]:
             text = pattern.sub(repl, text)
@@ -878,7 +998,7 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
 
 # --- the secret_tokens rule's oracle ------------------------------------------------
 #
-# A hand-rolled pure-Python transcription of src/secret_impl.rs's six
+# A hand-rolled pure-Python transcription of src/secret_impl.rs's
 # secret-token grammars (the same oracle discipline as
 # reference_find_unescaped: an independent spelling, never a call into the
 # crate). The scanner walks CHAR space, not bytes: every class the grammars
@@ -887,10 +1007,202 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
 # continuation bytes sit outside every ASCII class on both sides, and every
 # ASCII byte is its own codepoint). The rule is one whole pass, applied
 # LAST in the chain (after the conninfo pass), each span spliced to `***`.
+#
+# The vendor rows are one table, the same shape the Rust scanners consume
+# from `pii_impl::KeyGrammar`: a head plus a tail spec (`run` = a maximal
+# class run with a minimum, `split` = an exact-width part, a delimiter,
+# then a maximal part with a minimum). The bespoke arms below the table are
+# the grammars that need their own shape (Slack's section grammar, the
+# `gh?_` base62 lanes, the opt-in bare 40-hex class, and the fused PEM
+# span).
 
-_SECRET_AWS_PREFIXES = ("AKIA", "ASIA")
+_SECRET_VENDOR_ROWS: tuple[tuple[str, tuple[object, ...]], ...] = (
+    ("github_pat_", ("run", "key", 22)),
+    ("AKIA", ("run", "aws", 16)),
+    ("ASIA", ("run", "aws", 16)),
+    ("pat", ("split", 14, ".", 64, "alnum", "hex")),
+    ("SG.", ("split", 22, ".", 43, "key", "key")),
+    ("whsec_", ("run", "whsec", 24)),
+    ("whsk_", ("run", "whsk", 24)),
+    ("hf_", ("run", "alnum", 20)),
+    ("gsk_", ("run", "alnum", 20)),
+    ("npm_", ("run", "alnum", 36)),
+    ("pypi-AgE", ("run", "key", 50)),
+    ("sk_live_", ("run", "alnum", 24)),
+    ("sk_test_", ("run", "alnum", 24)),
+    ("rk_live_", ("run", "alnum", 24)),
+    ("rk_test_", ("run", "alnum", 24)),
+    ("pk_live_", ("run", "alnum", 24)),
+    ("pk_test_", ("run", "alnum", 24)),
+)
+
+def _secret_class(name: str) -> frozenset[str]:
+    """The class a vendor row's tail spec names (module constants, resolved
+    at call time)."""
+    match name:
+        case "alnum":
+            return _SECRET_B62
+        case "aws":
+            return _SECRET_AWS_TAIL
+        case "hex":
+            return _SECRET_HEX
+        case "key":
+            return _SECRET_KEY_TAIL
+        case "whsec":
+            return _SECRET_B62 | set("+/=_")
+        case "whsk":
+            return _SECRET_B62 | set("+/=")
+        case other:
+            raise AssertionError(f"unknown secret class {other!r}")
+
+
+def _secret_run_end(s: str, at: int, alphabet: frozenset[str]) -> int:
+    """A maximal class run at ``at``, cut at a PEM BEGIN head: no
+    non-PEM tail may consume one, or the block's header never anchors and
+    its body is emitted verbatim."""
+    end = at
+    while end < len(s) and s[end] in alphabet:
+        if s[end] == "-" and _secret_pem_begin_head_at(s, end):
+            break
+        end += 1
+    return end
+
+
+def _secret_row_match_end(s: str, at: int, spec: tuple[object, ...]) -> int | None:
+    """One vendor row's tail end at ``at``, or None."""
+    if spec[0] == "run":
+        _, cls, minimum = spec
+        end = _secret_run_end(s, at, _secret_class(cls))  # type: ignore[arg-type]
+        return end if end - at >= minimum else None  # type: ignore[operator]
+    _, width, delim, minimum, first, second = spec
+    j = _secret_run_end(s, at, _secret_class(first))  # type: ignore[arg-type]
+    if j - at != width or j >= len(s) or s[j] != delim:
+        return None
+    start = j + 1
+    k = _secret_run_end(s, start, _secret_class(second))  # type: ignore[arg-type]
+    return k if k - start >= minimum else None  # type: ignore[operator]
+
+
+def _secret_match_end_at(
+    s: str, i: int, *, defaults: bool, legacy: bool, truncated: bool
+) -> int | None:
+    """The enabled grammars at one boundary-clean position, the scanner's
+    own order (first holding grammar wins): the shared vendor table, then
+    the `gh?_` base62 lanes, Slack, the opt-in bare 40-hex class, and the
+    fused PEM span. The match END, or None. ``defaults`` is the
+    `secret_tokens` selection (the high-precision grammar set); the two
+    opt-in lanes are the separate `github_legacy_token` and
+    `pem_key_truncated` bits."""
+    if defaults:
+        for head, spec in _SECRET_VENDOR_ROWS:
+            if s.startswith(head, i):
+                end = _secret_row_match_end(s, i + len(head), spec)
+                if end is not None:
+                    return end
+        # github_token: one of the five `gh?_` prefixes + a maximal base62
+        # run of AT LEAST 36, consumed maximally (the aws posture: one long
+        # key; a shorter run is the near-miss refusal).
+        for prefix in _SECRET_GITHUB_PREFIXES:
+            if s.startswith(prefix, i):
+                tail = _secret_run_end(s, i + 4, _SECRET_B62)
+                if tail - (i + 4) >= 36:
+                    return tail
+    if defaults:
+        # slack_token: case-insensitive xox[abprso]- (digit-run + -)+ alnum+.
+        # The dash at +4 opens the arm; a non-xox head there (PEM's own dash
+        # head included) falls through to the other grammars. Once the head
+        # ENGAGES, its decision is final (no later grammar shares the xox
+        # head): a section-grammar failure is the per-grammar non-match.
+        if i + 4 < len(s) and s[i + 4] == "-":
+            head = s[i : i + 4].lower()
+            if (
+                head[0] == "x"
+                and head[1] == "o"
+                and head[2] == "x"
+                and (head[3] in "abprso" or head[3] == "\u017f")
+            ):
+                j = i + 5
+                sections = 0
+                while True:
+                    digit_start = j
+                    while j < len(s) and s[j] in "0123456789":
+                        j += 1
+                    if j == digit_start:
+                        break
+                    if j >= len(s) or s[j] != "-":
+                        # The final alnum class consumes digits: rewind this
+                        # run and let the final-run walk below consume it.
+                        j = digit_start
+                        break
+                    j += 1
+                    sections += 1
+                if sections:
+                    final_start = j
+                    j = _secret_run_end(s, j, _SECRET_B62)
+                    if j > final_start:
+                        return j
+                return None
+    # github_legacy_token (opt-in): a maximal hex run of EXACTLY 40 whose
+    # before AND after chars are not word chars (the word-boundary form
+    # the prefixless class needs; the before check is the class's OWN, on
+    # top of the shared gate's — an escape-carved hex-digit predecessor is
+    # still mid-word material).
+    if legacy and s[i] in _SECRET_HEX and (i == 0 or s[i - 1] not in _SECRET_LEGACY_GLUE):
+        tail = _secret_run_end(s, i, _SECRET_HEX)
+        if tail - i == 40 and (tail >= len(s) or s[tail] not in _SECRET_LEGACY_GLUE):
+            return tail
+    # pem_key / pem_key_truncated: the whole BEGIN..END block span, or (in
+    # the opt-in lane) through end of text when the END never arrives.
+    if defaults or truncated:
+        pem = _secret_pem_match_at(s, i, truncated=truncated)
+        if pem is not None:
+            return pem
+    return None
+
+
+def _secret_boundary_clean(s: str, i: int) -> bool:
+    """The shared boundary gate: a candidate glued to a preceding
+    key-charset char is mid-token and never fires, unless that char ends
+    a complete escape sequence or an ANSI CSI sequence (formatting
+    material) or the position opens a PEM BEGIN head (armor and glued
+    key material are not a word)."""
+    if i == 0 or s[i - 1] not in _SECRET_KEY_TAIL:
+        return True
+    return (
+        _secret_escape_ends_before(s, i)
+        or _secret_ansi_csi_ends_before(s, i)
+        or _secret_pem_begin_head_at(s, i)
+    )
+
+
+def _secret_tokens_mask(
+    text: str, *, defaults: bool = True, legacy: bool = False, truncated: bool = False
+) -> str:
+    """The unified secret pass: one left-to-right walk over the selected
+    grammar bits (the high-precision `secret_tokens` set plus the opt-in
+    bare-hex and truncated-PEM lanes), every span spliced to `***`, the scan
+    resuming at each span's end (spans are consumed whole, non-overlapping).
+    """
+    out: list[str] = []
+    pos = 0
+    i = 0
+    while i < len(text):
+        if not _secret_boundary_clean(text, i):
+            i += 1
+            continue
+        end = _secret_match_end_at(
+            text, i, defaults=defaults, legacy=legacy, truncated=truncated
+        )
+        if end is None:
+            i += 1
+            continue
+        out.append(text[pos:i])
+        out.append("***")
+        pos = i = end
+    out.append(text[pos:])
+    return "".join(out)
+
 _SECRET_GITHUB_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
-_SECRET_STRIPE_PREFIXES = ("sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_")
 _SECRET_HEX = frozenset("0123456789abcdefABCDEF")
 _SECRET_OCTAL = frozenset("01234567")
 _SECRET_B62 = frozenset(
@@ -947,7 +1259,8 @@ def _secret_escape_ends_before(s: str, i: int) -> bool:
     ):
         return True
     digits = 0
-    while digits < i and s[i - 1 - digits] in _SECRET_OCTAL:
+    # Four digits already prove maximal-munch refusal; do not rescan the run.
+    while digits < i and digits <= 3 and s[i - 1 - digits] in _SECRET_OCTAL:
         digits += 1
     if (
         1 <= digits <= 3
@@ -970,24 +1283,26 @@ def _secret_ansi_csi_ends_before(s: str, i: int) -> bool:
     return j >= 2 and s[j - 1] == "[" and s[j - 2] == "\x1b"
 
 
-def _secret_pem_head_after_dash_run(s: str, i: int) -> bool:
-    """Char-space twin of pii_impl::pem_head_after_dash_run: the BEGIN
-    head after a dash run (armor) or a shared close's last label word."""
-    if not s.startswith("-----BEGIN ", i):
-        return False
-    if s[i - 1] == "-":
-        return True
-    if s[i - 1] not in _SECRET_PEM_WORD:
-        return False
-    return True
+def _secret_pem_begin_head_at(s: str, i: int) -> bool:
+    """Char-space twin of pii_impl::pem_begin_head_at: any `-----BEGIN `
+    literal is a clean boundary past the word-glue rule (a previous
+    block's close armor, a shared close, a vendor token's tail — one
+    class)."""
+    return s.startswith("-----BEGIN ", i)
 
 
 def _secret_pem_label_at(s: str, i: int) -> tuple[tuple[int, int], int] | None:
-    """The PEM label grammar: word( word)* closed by ` PRIVATE KEY-----`
-    or ` PRIVATE KEY BLOCK-----`, terminator-first (the words are maximal
-    before the close). Returns the words' span and the index past the
-    close, or None."""
+    """The PEM label grammar: zero or more `word` runs single-space
+    separated, closed by ` PRIVATE KEY-----` or ` PRIVATE KEY BLOCK-----`,
+    terminator-first (the words are maximal before the close). The
+    zero-word spelling is RFC 7468 section 4's PKCS#8 `PRIVATE KEY` label,
+    whose head has no separating space. Returns the words' span and the
+    index past the close, or None."""
     start = i
+    if s.startswith("PRIVATE KEY-----", i):
+        return ((i, i), i + len("PRIVATE KEY-----"))
+    # `PRIVATE KEY BLOCK` is not a second zero-word spelling: the PGP
+    # label still needs its algorithm word below.
     while True:
         j = i
         while j < len(s) and s[j] in _SECRET_PEM_WORD:
@@ -1004,10 +1319,12 @@ def _secret_pem_label_at(s: str, i: int) -> tuple[tuple[int, int], int] | None:
         return None
 
 
-def _secret_pem_match_at(s: str, start: int) -> int | None:
+def _secret_pem_match_at(s: str, start: int, *, truncated: bool = False) -> int | None:
     """The PEM block span at ``start``: BEGIN label, then the FIRST
     `-----END ` whose label parses AND spells the same words (a
-    mismatched or unparseable END is skipped, not fatal)."""
+    mismatched or unparseable END is skipped, not fatal). ``truncated`` is
+    the `pem_key_truncated` lane: a parseable BEGIN header with no
+    matching END redacts through end of text."""
     open_head = "-----BEGIN "
     if not s.startswith(open_head, start):
         return None
@@ -1024,120 +1341,7 @@ def _secret_pem_match_at(s: str, start: int) -> int | None:
             ):
                 return end_label[1]
         k += 1
-    return None
-
-
-def _secret_run_end(s: str, at: int, alphabet: frozenset[str]) -> int:
-    end = at
-    while end < len(s) and s[end] in alphabet:
-        end += 1
-    return end
-
-
-def _secret_match_end_at(s: str, i: int) -> int | None:
-    """The six grammars at one boundary-clean position, the scanner's own
-    order (first hit wins): aws_access_key, slack_token, stripe_key,
-    github_token (modern, then legacy), pem_key. The match END, or None."""
-    # aws_access_key: AKIA/ASIA + a maximal [0-9A-Z] run of AT LEAST 16,
-    # consumed MAXIMALLY (one long key -- the keys rule's own doctrine;
-    # a shorter run is the near-miss the minimum refuses). POSTURE
-    # CHANGE: the old exact-width refusal leaked a real key glued to one
-    # more tail char. The first matching prefix decides: a wrong tail
-    # is a non-match, never a fall-through (the prefixes are mutually
-    # exclusive at one position anyway).
-    for prefix in _SECRET_AWS_PREFIXES:
-        if s.startswith(prefix, i):
-            tail = _secret_run_end(s, i + 4, _SECRET_AWS_TAIL)
-            return tail if tail - (i + 4) >= 16 else None
-    # slack_token: case-insensitive xox[abprso]- (digit-run + -)+ alnum+
-    # The dash at +4 opens the arm; a non-xox head there (PEM's own dash
-    # head included) falls through to the other grammars. Once the head
-    # ENGAGES, its decision is final (no later grammar shares the xox
-    # head): a section-grammar failure is the per-grammar non-match.
-    if i + 4 < len(s) and s[i + 4] == "-":
-        head = s[i : i + 4].lower()
-        if head[0] == "x" and head[1] == "o" and head[2] == "x" and head[3] in "abprso":
-            j = i + 5
-            sections = 0
-            while True:
-                digit_start = j
-                while j < len(s) and s[j] in "0123456789":
-                    j += 1
-                if j == digit_start:
-                    break
-                if j >= len(s) or s[j] != "-":
-                    return None  # a digit run not followed by a dash
-                j += 1
-                sections += 1
-            if sections:
-                final_start = j
-                j = _secret_run_end(s, j, _SECRET_B62)
-                if j > final_start:
-                    return j
-            return None
-    # stripe_key: one of the six prefixes + at least 24 base62, maximal.
-    for prefix in _SECRET_STRIPE_PREFIXES:
-        if s.startswith(prefix, i):
-            tail = _secret_run_end(s, i + len(prefix), _SECRET_B62)
-            return tail if tail - (i + len(prefix)) >= 24 else None
-    # github_token, modern: one of the five prefixes + a maximal base62
-    # run of AT LEAST 36, consumed maximally (the aws posture: one long
-    # key; a shorter run is the near-miss refusal).
-    for prefix in _SECRET_GITHUB_PREFIXES:
-        if s.startswith(prefix, i):
-            tail = _secret_run_end(s, i + 4, _SECRET_B62)
-            return tail if tail - (i + 4) >= 36 else None
-    # github_token, legacy: a maximal hex run of EXACTLY 40 whose before
-    # AND after chars are not word chars (the word-boundary form the
-    # prefixless class needs; the before check is the class's OWN, on top
-    # of the shared gate's — an escape-carved hex-digit predecessor is
-    # still mid-word material).
-    if s[i] in _SECRET_HEX and (i == 0 or s[i - 1] not in _SECRET_LEGACY_GLUE):
-        tail = _secret_run_end(s, i, _SECRET_HEX)
-        if tail - i == 40 and (tail >= len(s) or s[tail] not in _SECRET_LEGACY_GLUE):
-            return tail
-    # pem_key: the whole BEGIN..END block span.
-    pem = _secret_pem_match_at(s, i)
-    if pem is not None:
-        return pem
-    return None
-
-
-def _secret_boundary_clean(s: str, i: int) -> bool:
-    """The shared boundary gate: a candidate glued to a preceding
-    key-charset char is mid-token and never fires, unless that char ends
-    a complete escape sequence or an ANSI CSI sequence (formatting
-    material) or the position opens a PEM BEGIN head after a dash run
-    (armor)."""
-    if i == 0 or s[i - 1] not in _SECRET_KEY_TAIL:
-        return True
-    return (
-        _secret_escape_ends_before(s, i)
-        or _secret_ansi_csi_ends_before(s, i)
-        or _secret_pem_head_after_dash_run(s, i)
-    )
-
-
-def _secret_tokens_mask(text: str) -> str:
-    """The secret_tokens pass: one left-to-right walk, every span spliced
-    to `***`, the scan resuming at each span's end (spans are consumed
-    whole, non-overlapping)."""
-    out: list[str] = []
-    pos = 0
-    i = 0
-    while i < len(text):
-        if not _secret_boundary_clean(text, i):
-            i += 1
-            continue
-        end = _secret_match_end_at(text, i)
-        if end is None:
-            i += 1
-            continue
-        out.append(text[pos:i])
-        out.append("***")
-        pos = i = end
-    out.append(text[pos:])
-    return "".join(out)
+    return len(s) if truncated else None
 
 
 _BACKSLASH = 0x5C  # b"\\"[0], the parity byte the whole escape question turns on

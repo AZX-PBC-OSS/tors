@@ -16,11 +16,16 @@ from tors import (
     ChunkQuality,
     CompiledLemmaDict,
     DedupResult,
+    FoldedText,
     GroundingReport,
     GroundingResult,
+    LogRuleName,
+    PiiRuleName,
     RepairAction,
     ScrubPiiReport,
     ScrubSecretsReport,
+    SecretRuleName,
+    SecretRulePreset,
     SentenceGrounding,
     StemmerLanguage,
 )
@@ -30,50 +35,53 @@ async def finalize(text: str) -> tuple[str, str]: ...
 async def strip_controls(text: str) -> str: ...
 async def scrub_pii(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
 ) -> str: ...
 async def scrub_pii_report(
     text: str,
-    rules: Sequence[Literal["contact_email", "contact_phone", "api_keys"]] | None = None,
+    rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
 ) -> ScrubPiiReport: ...
 async def scrub_secrets(
     text: str,
-    rules: Sequence[
-        Literal["aws_access_key", "slack_token", "stripe_key", "github_token", "pem_key"]
-    ]
-    | None = None,
+    rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
 ) -> str: ...
 async def scrub_secrets_report(
     text: str,
-    rules: Sequence[
-        Literal["aws_access_key", "slack_token", "stripe_key", "github_token", "pem_key"]
-    ]
-    | None = None,
+    rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
 ) -> ScrubSecretsReport: ...
 async def scrub_log_text(
     text: str,
-    rules: Sequence[
-        Literal[
-            "pg_detail_lines",
-            "uri_userinfo",
-            "uri_query_creds",
-            "uri_query_creds_extended",
-            "libpq_conninfo_creds",
-            "secret_tokens",
-        ]
-    ]
-    | None = None,
+    rules: Sequence[LogRuleName] | None = None,
 ) -> str: ...
+async def strip_invisible(
+    text: str,
+    *,
+    mode: Literal["renderless", "default_ignorable", "minimal"] = "renderless",
+) -> str: ...
+async def fold_with_offsets(
+    text: str,
+    *,
+    mode: Literal[
+        "nfkc_invisible",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    ] = "nfkc_invisible",
+    fold_fullstop: bool | None = None,
+    max_chars: int | None = None,
+    with_offsets: bool = True,
+) -> FoldedText: ...
 async def word_bounds(text: str) -> list[tuple[int, int]]: ...
 async def sentence_bounds(text: str) -> list[tuple[int, int]]: ...
 async def decode_utf8(raw: bytes, *, errors: Literal["strict", "replace"] = "strict") -> str: ...

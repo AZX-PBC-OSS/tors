@@ -23,10 +23,10 @@ or `maturin develop`.
 
 ```sh
 uv run --no-sync pytest -q
-cargo test --locked --no-default-features
+cargo test --locked --no-default-features --features full,python
 cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 uv run --no-sync ruff check .
 cargo deny check licenses advisories bans sources
 ```
@@ -35,11 +35,12 @@ The pytest line presupposes Setup's `--extra documents`: the payload wheel must 
 be installed (`--no-sync` never reinstalls it), or the documents gates skip at module
 level: a green run that validated nothing on the document side.
 
-`make lint` wraps the fmt/clippy/ruff/rustdoc lines (clippy in all four
-feature-and-manifest configs) plus the version-lockstep check, the strict docs
-build, and pyright; `make test` wraps the pytest and Rust test lines
-(cargo-nextest when it is on PATH, `cargo test` otherwise) plus the extension
-rebuild. The pytest suite has a `timing` marker for the measurement cells
+`make lint` wraps the fmt/clippy/ruff/rustdoc lines (clippy across every shipped
+feature-and-manifest config, the lean `redaction,utf16` graph included) plus the
+version-lockstep check, the strict docs build, and pyright; `make test` wraps the
+pytest and Rust test lines (cargo-nextest when it is on PATH, `cargo test`
+otherwise) plus the extension rebuild. The pytest suite has a `timing` marker for
+the measurement cells
 (`tests/test_gil_release.py`, `tests/test_performance.py`; slow,
 load-sensitive): local runs execute everything, marker or not, while CI's
 matrix legs run `-m "not timing"` and one dedicated 3.12-leg step runs
@@ -155,8 +156,9 @@ Nothing is needed on the crates.io side for the documents work: the four
 engines (`pdf_oxide`, `anydoc`, `office_oxide`, `html-to-markdown-rs`) are
 optional, registry-sourced dependencies of `tors-core`, so they ride the next
 `cargo publish` normally and stay opt-in for Rust consumers (the feature is
-off by default, and publish.yml's crates job publishes with `--no-default-features`,
-so its verification build never even compiles them). The payload crate itself
+off by default, and publish.yml's crates job verifies the crate with
+`--no-default-features --features full`, so its verification build never even
+compiles them). The payload crate itself
 (`tors-documents`) is `publish = false` in its Cargo.toml: its `tors-core`
 dependency is a path dependency, which cargo cannot publish, and PyPI is its
 only distribution channel. That line is intentional.

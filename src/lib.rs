@@ -1,33 +1,35 @@
 //! Fast, GIL-free text normalization for Python, backed by Rust.
 //!
-//! The pure-Rust paths live in [`normalize_impl`] (the v0.1 transform),
-//! [`finalize_impl`] (the transform plus its SHA-256 tail, and its bytes-in
-//! flavors), [`decode_impl`] (CPython-parity UTF-8 decoding of raw bytes),
-//! [`b64_impl`] (RFC 4648 standard base64, both directions), [`forms_impl`]
-//! (the v0.3 standalone normalization forms), [`html_impl`] + [`html_table`]
+//! The pure-Rust paths live in `normalize_impl` (the v0.1 transform),
+//! `finalize_impl` (the transform plus its SHA-256 tail, and its bytes-in
+//! flavors), `decode_impl` (CPython-parity UTF-8 decoding of raw bytes),
+//! `b64_impl` (RFC 4648 standard base64, both directions), `forms_impl`
+//! (the v0.3 standalone normalization forms), `html_impl` + `html_table`
 //! (CPython-parity HTML entity unescaping over generated tables),
-//! [`segmentation_impl`] (UAX #29 grapheme/word segmentation),
-//! [`utf8_impl`] (SIMD UTF-8 validity), [`diff_impl`] (character-level
-//! opcode diffs in difflib's shape), [`search_impl`] (leftmost-longest
-//! multi-pattern search), [`scan_impl`] (escape-parity byte scan),
-//! [`truncate_impl`] (boundary-safe and
-//! ellipsis-marked truncation), [`controls_impl`] (C0/DEL control-run
-//! scrub), [`charset_impl`] (batch codepoint-set validation for
-//! identifier-style rules), [`scrub_impl`] (named-rule log scrubbing),
-//! [`hash_impl`] (the one-shot
-//! md5/sha1/sha256/sha512/hmac hashing surface), [`random_impl`]
+//! `segmentation_impl` (UAX #29 grapheme/word segmentation),
+//! `utf8_impl` (SIMD UTF-8 validity), `diff_impl` (character-level
+//! opcode diffs in difflib's shape), `search_impl` (leftmost-longest
+//! multi-pattern search), `scan_impl` (escape-parity byte scan),
+//! `truncate_impl` (boundary-safe and
+//! ellipsis-marked truncation), `controls_impl` (C0/DEL control-run
+//! scrub), `charset_impl` (batch codepoint-set validation for
+//! identifier-style rules), `scrub_impl` (named-rule log scrubbing),
+//! `fold_impl` (evasion-resistant character folding with an offset map
+//! back to the source text),
+//! `hash_impl` (the one-shot
+//! md5/sha1/sha256/sha512/hmac hashing surface), `random_impl`
 //! (the random-generation family: random
 //! strings over any alphabet, hex/b62/b64url tokens and keys, UUIDv4/v7),
-//! [`pii_impl`] (contact-material scrub, the
-//! telemetry-safety port), [`grounding_impl`] (snippet-provenance
+//! `pii_impl` (contact-material scrub, the
+//! telemetry-safety port), `grounding_impl` (snippet-provenance
 //! grounding: ROUGE-L span alignment for search-result highlighting, the
 //! `ground_sentences` per-sentence batch, and the `grounding_coverage`
 //! utilization twin living beside the `grounded_impl` verdict it twins),
-//! [`rank_fusion_impl`] (reciprocal rank fusion and the IR ranking
-//! metrics over id space), [`score_fusion_impl`] (score-based fusion
+//! `rank_fusion_impl` (reciprocal rank fusion and the IR ranking
+//! metrics over id space), `score_fusion_impl` (score-based fusion
 //! over (id, score) pairs: CombMNZ, Borda, and the linear-retriever
 //! sum, the score-space sibling of `rank_fuse`), and
-//! [`json_valid_impl`] (the RFC 8259
+//! `json_valid_impl` (the RFC 8259
 //! validity gate: orjson's acceptance set, no object tree, #61); they are
 //! public so the criterion benches (benches/normalize.rs, benches/bytes.rs,
 //! benches/text.rs, benches/utf8.rs, benches/diff.rs, benches/search.rs,
@@ -390,20 +392,37 @@
 //! The scrub surface (`scrub_impl::scrub_log_text`, the `tors.scrub_log_text`
 //! named-rule scrubber) adds no residue class: it is
 //! `detached_transform`'s shape over a multi-pass core. The argument
-//! borrow plus the O(rules) name walk (the standard str-in borrow class,
-//! three handles at most) and the ValueError construction on a bad name
-//! run under the GIL; then the whole rule chain — DETAIL line scan,
-//! escaped-run scan, userinfo scan, query-param scan, and the splice —
-//! runs under one `py.detach`; the residue is the single output string's
+//! borrow plus the O(rules) name walk (the standard str-in borrow class)
+//! and the ValueError construction on a bad name
+//! run under the GIL; then the whole canonical rule chain — DETAIL's two
+//! segmenters, userinfo, the four protocol rules, the combined conninfo
+//! pass, the unified secret pass, and the splice — runs under one
+//! `py.detach`; the residue is the single output string's
 //! marshalling on the fired lane, and nothing at all on the identity lane
 //! (no rule fired: the original object comes back). The surface it
 //! replaces is the worst GIL-tax offender in its consumer's error path
-//! (`re.sub` never releases the GIL; four passes per text — the two DETAIL
-//! segmenters plus the two URI masks — times ~6 texts per failed job
-//! (`str(exc)`/`repr(exc)`/rendered traceback/span attributes: up to ~24
-//! passes, all on the event loop), which is the whole
+//! (`re.sub` never releases the GIL; the consumer's compiled-regex chain
+//! runs once per text across `str(exc)`/`repr(exc)`/rendered
+//! traceback/span attributes, all on the event loop), which is the whole
 //! case for the port: measured bands in `tests/test_gil_release.py` and
 //! `tests/test_performance.py`.
+//!
+//! The evasion-resistant folding surface (`has_visible_ink`,
+//! `strip_invisible`, `fold_with_offsets`, `unfold_spans`, `fold_impl`)
+//! adds no residue class: `has_visible_ink` is a single `bool` return with
+//! no marshalling at all; `strip_invisible` is `detached_transform`'s shape
+//! over the table predicate (the whole strip under one `py.detach`, the
+//! original object back on the identity lane, one O(output) string
+//! otherwise); `fold_with_offsets` runs the whole fold under one `detach`
+//! and marshals one string (or reuses the original), storing the requested
+//! O(output) index vector on `FoldedText`. Reading `.origins` clones that
+//! vector into a fresh Python list under the GIL (the `word_bounds`
+//! list-shape band), keeping the frozen object's internal map immutable;
+//! `unfold_spans` is an O(spans) walk with no O(input) work, so it keeps the
+//! GIL and its residue is the size of its argument. The pure-ASCII fast path
+//! in the fold reuses the argument as `.text` (and the no-drop identity in
+//! the strip returns the argument itself): zero text allocation and zero
+//! string marshalling.
 //!
 //! The escape-parity scan surface (`contains_unescaped`/`find_unescaped`)
 //! adds no residue class at all: it is `utf8_is_valid`'s extreme point
@@ -452,38 +471,127 @@
 //! (segmentation, budget cuts, overlap walk-backs) detached end to end,
 //! with the family's usual O(chunks) marshalling after.
 
+//! # Cargo features
+//!
+//! The crate publishes one additive feature graph (`Cargo.toml`'s
+//! `[features]`), so a pure-Rust consumer can take just the surface it
+//! needs:
+//!
+//! - `full` — the whole pure-Rust library (every module below except the
+//!   `python` binding layer and the `documents` engines). This is what
+//!   `tors-core` publishes to crates.io (`publish.yml` verifies with
+//!   `--no-default-features --features full`) and the base of the default
+//!   Python build.
+//! - `redaction` + `utf16` — the lean WASM-safe graph: the redaction family
+//!   (`pii_impl`, `secret_impl`, `scrub_impl`) and the UTF-16 interop cores
+//!   only, on `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
+//!   no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
+//!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
+//!   `cargo tree` check over the library graph.
+//! - `fold` — the `unicode-normalization` dependency the evasion-resistant
+//!   folding core's `nfkc_invisible` mode builds on (part of `full`, never
+//!   part of the lean graph; the fold core's table-only modes ride on
+//!   `redaction`).
+//! - `documents` — the document-format extraction cores plus their engines.
+//! - `python` — the pyo3 binding layer; `extension-module` adds maturin's
+//!   extension-module build on top (the default set is
+//!   `full` + `extension-module`).
+//!
+//! Each module is gated on the feature that owns its dependencies. A module
+//! that needs only `std` gets a feature of its own only when something wants
+//! that module without the rest: `utf16` is the lean graph's. Everything else
+//! that needs no dependency of its own rides under `full` rather than
+//! inventing a feature no consumer would enable alone.
+//!
+//! With no features at all (`cargo check --no-default-features`, the base-graph
+//! check in CI's MSRV job) this is an empty library: every module is gated, so
+//! that configuration proves the manifest carries no always-on dependency and
+//! nothing else. Test lanes name the surface they mean
+//! (`--features full,python`, `--features full,documents`, or the lean
+//! `--features redaction,utf16`).
+
+#[cfg(feature = "full")]
 pub mod b64_impl;
+#[cfg(feature = "full")]
 pub mod bm25_impl;
+#[cfg(feature = "full")]
 pub mod canon_impl;
+#[cfg(feature = "full")]
 pub mod charset_impl;
+#[cfg(feature = "full")]
 pub mod chunk_budget_impl;
+#[cfg(feature = "full")]
 pub mod chunk_by_segment_impl;
+#[cfg(feature = "full")]
 pub mod chunk_hierarchical_impl;
+#[cfg(feature = "full")]
 pub mod chunk_impl;
+#[cfg(feature = "full")]
 pub mod chunk_quality_impl;
+#[cfg(feature = "full")]
 pub mod controls_impl;
+#[cfg(feature = "full")]
 pub mod decode_impl;
+#[cfg(feature = "full")]
 pub mod diff_impl;
+#[cfg(feature = "full")]
 pub mod encoding_impl;
+#[cfg(feature = "full")]
 pub mod fence_impl;
+#[cfg(feature = "full")]
 pub mod finalize_impl;
+#[cfg(feature = "full")]
 pub mod forms_impl;
+#[cfg(feature = "full")]
 pub mod fuzzy_impl;
+#[cfg(feature = "full")]
 pub mod grounded_impl;
+#[cfg(feature = "full")]
 pub mod grounding_impl;
+#[cfg(feature = "full")]
 pub mod hash_impl;
+// Shared by the two surfaces that unescape HTML: `html_unescape` (full) and
+// `gfm_strip_impl`'s entity pass (documents). `html_table` is its generated
+// data file, so it rides along with it.
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod html_impl;
+#[cfg(any(feature = "full", feature = "documents"))]
 pub mod html_table;
+#[cfg(feature = "full")]
 pub mod json_repair;
+#[cfg(feature = "full")]
 pub mod json_schema_impl;
+#[cfg(feature = "full")]
 pub mod json_valid_impl;
+#[cfg(feature = "full")]
 pub mod lsh_impl;
+#[cfg(feature = "full")]
 pub mod merkle_impl;
+#[cfg(feature = "full")]
 pub mod minhash_impl;
+#[cfg(feature = "full")]
 pub mod near_dup_impl;
+#[cfg(feature = "full")]
 pub mod normalize_impl;
+#[cfg(feature = "full")]
 pub mod phonetic_impl;
+// The redaction family (lean WASM-safe graph): contact material and key
+// families, vendor secret grammars, and named-rule log scrubbing. `scrub_impl`
+// splices `secret_impl`'s matches and `secret_impl` shares `pii_impl`'s
+// canonical grammars and token digest, so the three move together.
+#[cfg(feature = "redaction")]
 pub mod pii_impl;
+// The evasion-resistant folding core: the table-only modes (`minimal`,
+// `default_ignorable`, `renderless`, `ascii_printable`) are pure table work
+// with no dependency of their own, so they ride on `redaction` (the lean
+// WASM-safe graph must ship them); `nfkc_invisible` needs the UCD
+// normalization tables and is compiled only under `fold`.
+#[cfg(feature = "redaction")]
+pub mod fold_impl;
+// The generated Unicode 16.0.0 printable-scalar table the folding core's
+// `renderless` mode and `has_visible_ink` read.
+#[cfg(feature = "redaction")]
+pub mod fold_table;
 // The documents surface is feature-gated (`documents`): its engines
 // (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs, html5ever) are
 // optional deps
@@ -499,29 +607,57 @@ pub mod documents_impl;
 pub mod gfm_strip_impl;
 #[cfg(feature = "documents")]
 pub mod pdf_impl;
+#[cfg(feature = "full")]
 pub mod pipeline_impl;
+#[cfg(feature = "full")]
 pub mod random_impl;
+#[cfg(feature = "full")]
 pub mod rank_fusion_impl;
+// The declarative redaction engine (`tors.CompiledRedactor`,
+// `tors.CompiledKeyMatcher`): built on the redaction family's already-
+// direct `aho-corasick`/`memchr` deps and its validators, so it rides on
+// `redaction` and compiles in the lean WASM-safe graph too.
+#[cfg(feature = "redaction")]
+pub mod redactor_impl;
+#[cfg(feature = "full")]
 pub mod scan_impl;
+#[cfg(feature = "full")]
 pub mod score_fusion_impl;
+#[cfg(feature = "redaction")]
 pub mod scrub_impl;
+#[cfg(feature = "full")]
 pub mod search_impl;
+#[cfg(feature = "redaction")]
 pub mod secret_impl;
+#[cfg(feature = "full")]
 pub mod segmentation_impl;
+#[cfg(feature = "full")]
 pub mod simhash_impl;
+#[cfg(feature = "full")]
 pub mod tfidf_impl;
+#[cfg(feature = "full")]
 pub mod tokenize_impl;
+#[cfg(feature = "full")]
 pub mod truncate_impl;
+#[cfg(feature = "full")]
 pub mod url_impl;
+#[cfg(feature = "utf16")]
 pub mod utf16_impl;
+#[cfg(feature = "full")]
 pub mod utf8_impl;
+#[cfg(feature = "full")]
 pub mod uuid_impl;
 
+#[cfg(feature = "python")]
 use std::borrow::Cow;
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyString;
+#[cfg(feature = "python")]
 use pyo3::{Py, PyAny};
 
 /// The str-in identity-return wrapper shape shared by `tors.normalize`, the
@@ -534,6 +670,7 @@ use pyo3::{Py, PyAny};
 /// `is_normalized` fast path returns the input, `html.unescape`'s
 /// no-`&` path returns the input), zero allocation, zero copy, zero
 /// marshalling. Otherwise marshal the transformed output (O(output)).
+#[cfg(feature = "python")]
 pub(crate) fn detached_transform(
     py: Python<'_>,
     text: Bound<'_, PyString>,
@@ -551,48 +688,22 @@ pub(crate) fn detached_transform(
     }
 }
 
+#[cfg(feature = "python")]
 pub mod py;
 
-use py::bm25::*;
-use py::canon::*;
-use py::charset::*;
-use py::chunk::*;
-use py::chunk_budget::*;
-use py::codec::*;
-use py::compiled_patterns::CompiledPatterns;
-use py::diff::*;
-use py::encoding::*;
-use py::fence::*;
-use py::forms::*;
-use py::fuzzy::*;
-use py::grounded::*;
-use py::grounding::*;
-use py::hash::*;
-use py::html::*;
-use py::json_repair::*;
-use py::json_valid::*;
-use py::lemma_dict::CompiledLemmaDict;
-use py::lsh::*;
-use py::merkle::*;
-use py::minhash::*;
-use py::near_dup::*;
-use py::normalize::*;
-use py::phonetic::*;
-use py::pii::*;
-use py::pipeline::*;
-use py::random::*;
-use py::rank_fusion::*;
-use py::scan::*;
-use py::score_fusion::*;
-use py::scrub::*;
-use py::search::*;
-use py::secret::*;
-use py::segmentation::*;
-use py::simhash::*;
-use py::tfidf::*;
-use py::truncate::*;
-use py::url::*;
-use py::uuid::*;
+// The binding modules' free functions and pyclasses, re-exported into the
+// crate root the `#[pymodule]` below registers them from. All of it is
+// `python`-gated with the layer itself.
+#[cfg(feature = "python")]
+use py::{
+    bm25::*, canon::*, charset::*, chunk::*, chunk_budget::*, codec::*,
+    compiled_patterns::CompiledPatterns, diff::*, encoding::*, fence::*, fold::*, forms::*,
+    fuzzy::*, grounded::*, grounding::*, hash::*, html::*, json_repair::*, json_valid::*,
+    lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*, normalize::*,
+    phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, scan::*,
+    score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*, tfidf::*,
+    truncate::*, url::*, uuid::*,
+};
 
 /// The shared core of every `*_iter` streaming iterator (the
 /// segmentation, find_patterns, and chunking families'): the input kept
@@ -602,6 +713,7 @@ use py::uuid::*;
 /// `#[pyclass`] wrappers are thin and a future `*_iter` surface is one
 /// pyclass away (the class name is per-struct in pyo3; the logic is
 /// this one struct, DRY).
+#[cfg(feature = "python")]
 pub(crate) struct EagerIter<T> {
     /// The input, kept alive for the iterator's life (its cached UTF-8 view
     /// with it), held for the drop side effect, never read after
@@ -613,6 +725,7 @@ pub(crate) struct EagerIter<T> {
     cursor: usize,
 }
 
+#[cfg(feature = "python")]
 impl<T: Copy> EagerIter<T> {
     pub(crate) fn new(py: Python<'_>, text: Bound<'_, PyString>, items: Vec<T>) -> Self {
         EagerIter {
@@ -640,6 +753,7 @@ impl<T: Copy> EagerIter<T> {
 /// enormous-but-finite value is legal: the core saturates any `Duration`
 /// overflow to unbounded (`diff_impl::budget_from_ms`) instead of panicking
 /// in `Duration::from_secs_f64`.
+#[cfg(feature = "python")]
 pub(crate) fn validate_deadline_ms(deadline_ms: Option<f64>) -> PyResult<()> {
     if let Some(ms) = deadline_ms
         && !(ms.is_finite() && ms > 0.0)
@@ -654,6 +768,7 @@ pub(crate) fn validate_deadline_ms(deadline_ms: Option<f64>) -> PyResult<()> {
 /// The `boundary=` parameter's two accepted spellings for
 /// `truncate_to_bounds`: the same closed-set-of-strings convention as
 /// `errors=`/`unicodedata.normalize`'s form argument.
+#[cfg(feature = "python")]
 pub(crate) fn parse_boundary(boundary: &str) -> PyResult<truncate_impl::Boundary> {
     match boundary {
         "word" => Ok(truncate_impl::Boundary::Word),
@@ -664,6 +779,7 @@ pub(crate) fn parse_boundary(boundary: &str) -> PyResult<truncate_impl::Boundary
     }
 }
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize, m)?)?;
@@ -713,12 +829,56 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scrub_pii_report, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_secrets, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_secrets_report, m)?)?;
+    m.add_function(wrap_pyfunction!(has_visible_ink, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_invisible, m)?)?;
+    m.add_function(wrap_pyfunction!(fold_with_offsets, m)?)?;
+    m.add_function(wrap_pyfunction!(unfold_spans, m)?)?;
+    m.add_class::<FoldedText>()?;
     // The canonical key-family tuple, in the scanner table's order: the
     // single source is `pii_impl::KEY_FAMILY_NAMES`, so the export can
     // never drift from the scanner (and the battery pins the literal).
     m.add(
         "KEY_FAMILIES",
         pyo3::types::PyTuple::new(m.py(), pii_impl::KEY_FAMILY_NAMES)?,
+    )?;
+    // The `scrub_secrets` rule presets, spelled from the canonical rule
+    // names so a caller can pass either the tuple or its `rules=`
+    // sequence spelling and get the same selection.
+    m.add(
+        "SECRET_RULES_DEFAULT",
+        pyo3::types::PyTuple::new(m.py(), secret_impl::SECRET_RULES_DEFAULT_NAMES)?,
+    )?;
+    m.add(
+        "SECRET_RULES_ALL",
+        pyo3::types::PyTuple::new(m.py(), secret_impl::SECRET_RULES_ALL_NAMES)?,
+    )?;
+    // The `scrub_log_text` rule presets, same discipline: the canonical
+    // pass-order names, so `rules=LOG_RULES_DEFAULT` selects the default
+    // set and `LOG_RULES_ALL` adds the opt-in truncated-PEM lane.
+    m.add(
+        "LOG_RULES_DEFAULT",
+        pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_DEFAULT_NAMES)?,
+    )?;
+    m.add(
+        "LOG_RULES_ALL",
+        pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_ALL_NAMES)?,
+    )?;
+    // The `scrub_pii` rule presets, the same discipline: the default set
+    // (what `rules=None` selects) as the published tuple, the opt-in
+    // structured set alone, and the full preset in canonical pipeline
+    // order — each spelled from one literal in `pii_impl`, never
+    // re-spelled here.
+    m.add(
+        "PII_RULES_DEFAULT",
+        pyo3::types::PyTuple::new(m.py(), pii_impl::PII_RULES_DEFAULT_NAMES)?,
+    )?;
+    m.add(
+        "PII_RULES_STRUCTURED",
+        pyo3::types::PyTuple::new(m.py(), pii_impl::PII_RULES_STRUCTURED_NAMES)?,
+    )?;
+    m.add(
+        "PII_RULES_ALL",
+        pyo3::types::PyTuple::new(m.py(), pii_impl::PII_RULES_ALL_NAMES)?,
     )?;
     m.add_function(wrap_pyfunction!(is_grounded, m)?)?;
     m.add_function(wrap_pyfunction!(highlight, m)?)?;
@@ -807,6 +967,8 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(uuid_parse, m)?)?;
     m.add_class::<CompiledLemmaDict>()?;
     m.add_class::<CompiledPatterns>()?;
+    m.add_class::<CompiledRedactor>()?;
+    m.add_class::<CompiledKeyMatcher>()?;
     m.add_class::<py::json_repair::JsonRepairer>()?;
     Ok(())
 }

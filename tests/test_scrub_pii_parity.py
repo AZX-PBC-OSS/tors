@@ -363,65 +363,103 @@ def _both_lane_has_domestic_shape(text: str, salt: str | None) -> bool:
 # `has_domestic_shape`. The scanner's first-byte dispatch is a pure
 # optimization and is deliberately NOT mirrored: every family prefix is
 # tried at every clean position, which is behaviorally identical and one
-# less thing to drift.
-_KEY_FAMILIES: tuple[tuple[str, int], ...] = (
-    ("_gitlab_session=", 40),
-    ("github_pat_", 22),
-    ("sk-svcacct-", 20),
-    ("AccountKey=", 40),
-    ("sk-proj-", 20),
-    ("sk-ant-", 20),
-    ("azxdev_", 20),
-    ("glpat-", 20),
-    ("glagent-", 20),
-    ("glsoat-", 20),
-    ("glrtr-", 20),
-    ("glcbt-", 20),
-    ("glptt-", 20),
-    ("glimt-", 20),
-    ("gloas-", 20),
-    ("glft-", 20),
-    ("gldt-", 20),
-    ("glrt-", 20),
-    ("glwt-", 20),
-    ("glffct-", 20),
-    ("ya29.", 20),
-    ("ghp_", 36),
-    ("gho_", 36),
-    ("ghu_", 36),
-    ("ghs_", 36),
-    ("ghr_", 36),
-    ("AIza", 35),
-    ("xai-", 20),
-    ("AKIA", 16),
-    ("ASIA", 16),
-    ("A3T", 17),
-    ("AGPA", 16),
-    ("AIDA", 16),
-    ("AIPA", 16),
-    ("ANPA", 16),
-    ("ANVA", 16),
-    ("AROA", 16),
-    ("fw-", 20),
-    ("fw_", 20),
-    ("ak-", 20),
-    ("wk-", 20),
-    ("wd-", 43),
-    ("cn-", 20),
-    ("sk-", 20),
-    ("w-", 43),
-)
+# less thing to drift. Each row is `(head, tail)` where `tail` is the
+# table's two shapes: `_R(min, charset)` is one maximal run,
+# `_S(width, delim, min, charset)` is an exact-width run, one delimiter
+# byte, then a minimum-width run. The row set is
+# `pii_impl::KEY_GRAMMARS`.
+def _R(min_tail: int, charset: frozenset[str]) -> tuple:
+    return ("run", min_tail, charset)
+
+
+def _S(
+    width: int, delim: str, min_tail: int, first: frozenset[str], second: frozenset[str]
+) -> tuple:
+    return ("split", width, delim, min_tail, first, second)
+
+
 _KEY_TAIL = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
-# The two per-family tail alphabets past the shared charset: the AWS
+# The per-family tail alphabets past the shared charset: the AWS
 # access-key ID alphabet (uppercase + digits — no lowercase anywhere in
-# it) and the Azure connection-string secret alphabet (base64 plus the
-# padding/trailing `=`). Every other prefix family — xai-, ya29., the
-# JWT segments included — runs on the shared charset above.
+# it), the Azure connection-string secret alphabet (base64 plus the
+# padding/trailing `=`), the plain alphanumeric vendor tail (no
+# separator, so identifier-shaped prose never matches), the Airtable hex
+# secret, and the two Standard Webhooks spellings (`whsec_` accepts the
+# `_`/`-` characters Stripe's non-base64 secrets carry; `whsk_` is
+# strict base64). Every other prefix family — xai-, ya29., the JWT
+# segments included — runs on the shared charset above.
 _KEY_TAIL_AWS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _KEY_TAIL_AZURE = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
+)
+_KEY_TAIL_ALNUM = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+_KEY_TAIL_HEX = frozenset("0123456789abcdefABCDEF")
+_KEY_TAIL_WHSEC = _KEY_TAIL_AZURE | {"_", "-"}
+_KEY_FAMILIES: tuple[tuple[str, tuple], ...] = (
+    ("_gitlab_session=", _R(40, _KEY_TAIL_AZURE)),
+    ("github_pat_", _R(22, _KEY_TAIL)),
+    ("sk-svcacct-", _R(20, _KEY_TAIL)),
+    ("AccountKey=", _R(40, _KEY_TAIL_AZURE)),
+    ("sk-proj-", _R(20, _KEY_TAIL)),
+    ("sk_live_", _R(24, _KEY_TAIL_ALNUM)),
+    ("sk_test_", _R(24, _KEY_TAIL_ALNUM)),
+    ("sk-ant-", _R(20, _KEY_TAIL)),
+    ("azxdev_", _R(20, _KEY_TAIL)),
+    ("glpat-", _R(20, _KEY_TAIL)),
+    ("glagent-", _R(20, _KEY_TAIL)),
+    ("glsoat-", _R(20, _KEY_TAIL)),
+    ("glrtr-", _R(20, _KEY_TAIL)),
+    ("glcbt-", _R(20, _KEY_TAIL)),
+    ("glptt-", _R(20, _KEY_TAIL)),
+    ("glimt-", _R(20, _KEY_TAIL)),
+    ("gloas-", _R(20, _KEY_TAIL)),
+    ("glft-", _R(20, _KEY_TAIL)),
+    ("gldt-", _R(20, _KEY_TAIL)),
+    ("glrt-", _R(20, _KEY_TAIL)),
+    ("glwt-", _R(20, _KEY_TAIL)),
+    ("glffct-", _R(20, _KEY_TAIL)),
+    ("ya29.", _R(20, _KEY_TAIL)),
+    ("ghp_", _R(36, _KEY_TAIL)),
+    ("gho_", _R(36, _KEY_TAIL)),
+    ("ghu_", _R(36, _KEY_TAIL)),
+    ("ghs_", _R(36, _KEY_TAIL)),
+    ("ghr_", _R(36, _KEY_TAIL)),
+    ("gsk_", _R(20, _KEY_TAIL_ALNUM)),
+    ("AIza", _R(35, _KEY_TAIL)),
+    ("AKIA", _R(16, _KEY_TAIL_AWS)),
+    ("ASIA", _R(16, _KEY_TAIL_AWS)),
+    ("A3T", _R(17, _KEY_TAIL_AWS)),
+    ("AGPA", _R(16, _KEY_TAIL_AWS)),
+    ("AIDA", _R(16, _KEY_TAIL_AWS)),
+    ("AIPA", _R(16, _KEY_TAIL_AWS)),
+    ("ANPA", _R(16, _KEY_TAIL_AWS)),
+    ("ANVA", _R(16, _KEY_TAIL_AWS)),
+    ("AROA", _R(16, _KEY_TAIL_AWS)),
+    ("xai-", _R(20, _KEY_TAIL)),
+    ("fw-", _R(20, _KEY_TAIL)),
+    ("fw_", _R(20, _KEY_TAIL)),
+    ("ak-", _R(20, _KEY_TAIL)),
+    ("wk-", _R(20, _KEY_TAIL)),
+    ("wd-", _R(43, _KEY_TAIL)),
+    ("w-", _R(43, _KEY_TAIL)),
+    ("whsec_", _R(24, _KEY_TAIL_WHSEC)),
+    ("whsk_", _R(24, _KEY_TAIL_AZURE)),
+    ("cn-", _S(12, ".", 43, _KEY_TAIL, _KEY_TAIL)),
+    ("cn-", _R(20, _KEY_TAIL)),
+    ("npm_", _R(36, _KEY_TAIL_ALNUM)),
+    ("hf_", _R(20, _KEY_TAIL_ALNUM)),
+    ("SG.", _S(22, ".", 43, _KEY_TAIL, _KEY_TAIL)),
+    ("pypi-AgE", _R(50, _KEY_TAIL)),
+    ("pat", _S(14, ".", 64, _KEY_TAIL_ALNUM, _KEY_TAIL_HEX)),
+    ("pk_live_", _R(24, _KEY_TAIL_ALNUM)),
+    ("pk_test_", _R(24, _KEY_TAIL_ALNUM)),
+    ("rk_live_", _R(24, _KEY_TAIL_ALNUM)),
+    ("rk_test_", _R(24, _KEY_TAIL_ALNUM)),
+    ("sk-", _R(20, _KEY_TAIL)),
 )
 _PEM_WORD_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -431,26 +469,66 @@ _ASCII_OCTAL = frozenset("01234567")
 _BEARER_MARKER = "Bearer eyJ"
 
 
-def _key_charset_for(prefix: str) -> frozenset[str]:
-    """The tail class one table prefix scans: the AWS/Azure alphabets for
-    their own markers, the shared charset for everything else — the one
-    tail-class branch a 14th family with a new alphabet extends (a
-    shared-charset family touches the table only)."""
-    if prefix in (
-        "AKIA",
-        "ASIA",
-        "A3T",
-        "AGPA",
-        "AIDA",
-        "AIPA",
-        "ANPA",
-        "ANVA",
-        "AROA",
-    ):
-        return _KEY_TAIL_AWS
-    if prefix in ("AccountKey=", "_gitlab_session="):
-        return _KEY_TAIL_AZURE
-    return _KEY_TAIL
+def _tail_run_end(text: str, at: int, charset: frozenset[str]) -> int:
+    """The maximal run of `charset` at `at`, cut at a PEM BEGIN head —
+    no non-PEM tail may consume one (`pii_impl`'s `PEM_BEGIN_HEAD`):
+    swallowing the head leaves the block unanchored and its body
+    verbatim."""
+    n = len(text)
+    j = at
+    while j < n and text[j] in charset:
+        if text[j] == "-" and text.startswith(_PEM_BEGIN, j):
+            break
+        j += 1
+    return j
+
+
+def _tail_end(text: str, at: int, tail: tuple) -> int | None:
+    """The end offset of one table row's tail at `at`, or None: the
+    char-space twin of the shared table's tail matcher."""
+    if tail[0] == "run":
+        _, min_tail, charset = tail
+        j = _tail_run_end(text, at, charset)
+        return j if j - at >= min_tail else None
+    _, width, delim, min_tail, first, second = tail
+    j = _tail_run_end(text, at, first)
+    if j - at != width or j >= len(text) or text[j] != delim:
+        return None
+    k = _tail_run_end(text, j + 1, second)
+    return k if k - (j + 1) >= min_tail else None
+
+
+def _slack_span_at(text: str, start: int) -> int | None:
+    """The Slack family at one position: case-insensitive `xox[abprso]-`,
+    one-or-more (digit-run + `-`) sections, then a maximal alphanumeric
+    final run (a digit run not followed by a dash opens that final run).
+    """
+    if start + 5 > len(text) or text[start + 4] != "-":
+        return None
+    head = text[start : start + 4].lower()
+    if len(head) != 4 or head[0] != "x" or head[1] != "o" or head[2] != "x":
+        return None
+    if head[3] not in "abprso" and head[3] != "\u017f":
+        return None
+    i = start + 5
+    sections = 0
+    while True:
+        digit_start = i
+        while i < len(text) and text[i] in "0123456789":
+            i += 1
+        if i == digit_start:
+            break
+        if i >= len(text) or text[i] != "-":
+            i = digit_start
+            break
+        i += 1
+        sections += 1
+    if sections == 0:
+        return None
+    final_start = i
+    while i < len(text) and text[i].isascii() and text[i].isalnum():
+        i += 1
+    return i if i > final_start else None
 
 
 def _jwt_span_at(text: str, start: int) -> int | None:
@@ -465,6 +543,8 @@ def _jwt_span_at(text: str, start: int) -> int | None:
     for seg in range(3):
         run_start = i
         while i < len(text) and text[i] in _KEY_TAIL:
+            if text[i] == "-" and text.startswith(_PEM_BEGIN, i):
+                break
             i += 1
         if i == run_start:
             return None
@@ -480,44 +560,48 @@ _PEM_CLOSE = " PRIVATE KEY-----"
 
 
 def _pem_span_at(text: str, start: int) -> int | None:
-    """The PEM family at one position: `-----BEGIN <words> PRIVATE
-    KEY-----`, any bytes (newlines included), then `-----END <the same
-    words> PRIVATE KEY-----` — `<words>` one-or-more `[A-Za-z0-9]+`
-    runs, single-space separated (an empty, doubled-space, or non-alnum
-    spelling never opens a block). Both markers required: an
+    """The PEM family at one position: `-----BEGIN [words] PRIVATE
+    KEY-----`, any bytes (newlines included), then `-----END [the same
+    words] PRIVATE KEY-----` — `[words]` zero or more `[A-Za-z0-9]+`
+    runs, single-space separated (a doubled-space or non-alnum
+    spelling never opens a block; the ZERO-word spelling is RFC 7468
+    section 4's PKCS#8 label). Both markers required: an
     unterminated BEGIN or mismatched END words is a non-match, and the
     whole block is the one span. The end offset, or None."""
     if not text.startswith(_PEM_BEGIN, start):
         return None
     words_at = start + len(_PEM_BEGIN)
-    close = text.find(_PEM_CLOSE, words_at)
-    if close < 0:
-        return None
-    words = text[words_at:close]
-    parts = words.split(" ")
-    if any(part == "" or any(c not in _PEM_WORD_CHARS for c in part) for part in parts):
-        return None
-    marker = "-----END " + words + _PEM_CLOSE
-    end = text.find(marker, close + len(_PEM_CLOSE))
+    zero_word_head = "PRIVATE KEY-----"
+    if text.startswith(zero_word_head, words_at):
+        words = ""
+        body_at = words_at + len(zero_word_head)
+    else:
+        close = text.find(_PEM_CLOSE, words_at)
+        if close < 0:
+            return None
+        words = text[words_at:close]
+        parts = words.split(" ")
+        if any(part == "" or any(c not in _PEM_WORD_CHARS for c in part) for part in parts):
+            return None
+        body_at = close + len(_PEM_CLOSE)
+    # The END marker: `-----END ` + the same words + the close. A
+    # ZERO-word label's close has no word to separate from, so the one
+    # space after `-----END` is the close's own.
+    marker = "-----END " + words + _PEM_CLOSE if words else "-----END" + _PEM_CLOSE
+    end = text.find(marker, body_at)
     if end < 0:
         return None
     return end + len(marker)
 
 
 def _pem_head_carve(text: str, i: int) -> bool:
-    """Whether `i` opens a `-----BEGIN ` head after armor — the mirror
-    of pem_head_after_dash_run: a dash directly before the head (the
-    previous close's own run), or the SHARED CLOSE, the head's dash run
-    entirely the preceding close's — a PEM word byte directly before
-    the head (`…CERTIFICATE-----BEGIN `). The carve fires on any word
-    byte directly before the head; it only
-    opens the boundary, and the block grammar `_pem_span_at` checks
-    downstream still requires both markers with the same words."""
-    if not text.startswith(_PEM_BEGIN, i):
-        return False
-    if text[i - 1] == "-":
-        return True
-    return text[i - 1] in _PEM_WORD_CHARS
+    """Whether `i` opens a `-----BEGIN ` head — the mirror of
+    pem_begin_head_at: any `-----BEGIN ` literal is a clean boundary
+    past the word-glue rule (a previous block's close armor, a shared
+    close, or a vendor token's tail are one class). It only opens the
+    boundary; the block grammar `_pem_span_at` checks downstream still
+    requires both markers with the same words."""
+    return text.startswith(_PEM_BEGIN, i)
 
 
 def _backslash_run_before(text: str, at: int) -> int:
@@ -577,7 +661,8 @@ def _escape_ends_before(text: str, pos: int) -> bool:
     ):
         return True
     digits = 0
-    while digits < pos and text[pos - 1 - digits] in _ASCII_OCTAL:
+    # Four digits already prove maximal-munch refusal; do not rescan the run.
+    while digits < pos and digits <= 3 and text[pos - 1 - digits] in _ASCII_OCTAL:
         digits += 1
     if (
         digits in (1, 2, 3)
@@ -611,25 +696,22 @@ def has_api_key_shape(text: str) -> bool:
             # a complete escape sequence ending directly before the head
             # is a clean boundary (the mirror of escape_ends_before; the
             # ANSI CSI arm rides _escape_ends_before's lane separately),
-            # and a `-----BEGIN ` head directly after a dash run or a
-            # shared close is another: the previous block's
-            # `-----END …-----` close is armor, not a word (the twin of
-            # pem_head_after_dash_run)
+            # and a `-----BEGIN ` head is another whatever precedes it:
+            # armor and a glued vendor tail are not words (the twin of
+            # pem_begin_head_at)
             _escape_ends_before(text, i)
             or _ansi_csi_ends_before(text, i)
             or _pem_head_carve(text, i)
         ):
             continue  # a mid-token prefix: the boundary rule
-        for prefix, min_tail in _KEY_FAMILIES:
+        for prefix, tail in _KEY_FAMILIES:
             if not text.startswith(prefix, i):
                 continue
-            charset = _key_charset_for(prefix)
-            j = i + len(prefix)
-            while j < n and text[j] in charset:
-                j += 1
-            if j - (i + len(prefix)) >= min_tail:
+            if _tail_end(text, i + len(prefix), tail) is not None:
                 return True
-            # a too-short tail falls through to the shorter prefixes
+            # a too-short tail falls through to the shorter heads
+        if _slack_span_at(text, i) is not None:
+            return True
         if _jwt_span_at(text, i) is not None:
             return True
         if _pem_span_at(text, i) is not None:
@@ -653,8 +735,8 @@ def _both_lane_diverges(text: str, salt: str | None) -> bool:
 @pytest.mark.parametrize("text", CORPUS, ids=[f"corpus-{i}" for i in range(len(CORPUS))])
 def test_quoted_pin_parity(text: str, salt: str | None) -> None:
     """The CI oracle lane, every rule at the canonical order: every corpus
-    shape at every salt spelling — tors's documented defaults (the
-    per-rule contact/keys split), the
+    shape at every salt spelling — tors's documented unified default
+    tag, the
     unsalted source-parity spelling, and a caller secret. Domestic-bearing
     and key-bearing inputs route to their extension lanes (the source has
     no domestic or key grammar to be parity-checked against)."""
@@ -1114,9 +1196,9 @@ class TestOracleUcd:
     that could move the `re` digit class invalidates the parity lanes'
     shared premise. The pin is strict only where it can fire:
     interpreters at or past the pinned UCD must match it exactly, while
-    older legs skip explicitly (their UCD predates the tables by
-    construction, and the behavioral lanes — the Nd-exhaustive and parity
-    suites — run unskipped everywhere)."""
+    older legs skip explicitly. The behavioral lanes still run on those
+    older legs; the Nd-exhaustive sweep is scoped to interpreters at or
+    below the pin, where its one-directional premise holds."""
 
     def test_interpreter_ucd_matches_pinned_tables(self) -> None:
         import reference
@@ -1129,7 +1211,7 @@ class TestOracleUcd:
             pytest.skip(
                 f"interpreter UCD {running} < pinned {pinned}: older leg "
                 "predates the tables by construction; the behavioral lanes "
-                "(Nd-exhaustive, parity) run unskipped everywhere"
+                "still exercise their shared older-UCD subset on this leg"
             )
         assert running == pinned, (
             f"interpreter UCD {running} != pinned "
@@ -1291,6 +1373,15 @@ def _key_azure_tail(n: int) -> str:
     return "".join(_KEY_AZURE_ALPHABET[(i + 13) % 65] for i in range(n))
 
 
+# The Airtable secret's hex alphabet ([0-9A-Fa-f]), the same offset
+# posture into its own 22-char alphabet.
+_KEY_HEX_ALPHABET = "0123456789abcdefABCDEF"
+
+
+def _key_hex_tail(n: int) -> str:
+    return "".join(_KEY_HEX_ALPHABET[(i + 13) % 22] for i in range(n))
+
+
 # PEM material: a multi-line SPAN family, raised by its own block builder
 # (body lines independently spelled from the battery's, same base64-line
 # shape). The body is base64 lines (no separators, no `@`), so an
@@ -1310,9 +1401,18 @@ def _pem_block(words: str, body: tuple[str, ...] = _PEM_BODY) -> str:
 
 _PEM_EC = _pem_block("EC")
 
-# The tail builder per tail class: the one branch a 14th family with a
-# new alphabet extends, next to the guard's `_key_charset_for`.
-_KEY_TAIL_BUILDERS = {"std": _key_tail, "aws": _key_aws_tail, "azure": _key_azure_tail}
+# The tail builder per tail class: the one branch a family with a new
+# alphabet extends, next to the guard's table.
+_KEY_TAIL_BUILDERS = {
+    "std": _key_tail,
+    "aws": _key_aws_tail,
+    "azure": _key_azure_tail,
+    # The plain alphanumeric vendor tail (`_KEY_TAIL_ALNUM`): the std
+    # alphabet is the same class.
+    "alnum": _key_tail,
+    # `whsec_`'s non-strict base64 tail: base64 is a subset of its class.
+    "whsec": _key_azure_tail,
+}
 
 
 def _key_case(shape: str, prefix: str, n: int, kind: str) -> tuple[str, str, str]:
@@ -1357,6 +1457,15 @@ _KEYS_TABLE: tuple[tuple[str, str, int, str], ...] = (
     ("xai-", "xai-", 20, "std"),
     ("ya29.", "ya29.", 20, "std"),
     ("AccountKey=", "AccountKey=", 40, "azure"),
+    # The major-service vendor grammars: one row per tail shape.
+    ("gsk_", "gsk_", 20, "alnum"),
+    ("hf_", "hf_", 20, "alnum"),
+    ("npm_", "npm_", 36, "alnum"),
+    ("pypi-AgE", "pypi-AgE", 50, "std"),
+    ("whsec_", "whsec_", 24, "whsec"),
+    ("whsk_", "whsk_", 24, "azure"),
+    ("sk_live_", "sk_live_", 24, "alnum"),
+    ("rk_test_", "rk_test_", 24, "alnum"),
 )
 
 # (input, the span tors scrubs, the token's family prefix): every family
@@ -1367,6 +1476,35 @@ _KEYS_CASES: list[tuple[str, str, str]] = [
     _key_case(shape, prefix, n, kind) for shape, prefix, n, kind in _KEYS_TABLE
 ] + [
     (_KEYS_JWT, _KEYS_JWT, "Bearer"),
+    # The two segmented grammars and the Airtable split: an exact-width
+    # first run, one delimiter, then the secret run.
+    (
+        "cn-" + _key_tail(12) + "." + _key_tail(43),
+        "cn-" + _key_tail(12) + "." + _key_tail(43),
+        "cn-",
+    ),
+    (
+        "SG." + _key_tail(22) + "." + _key_tail(43),
+        "SG." + _key_tail(22) + "." + _key_tail(43),
+        "SG.",
+    ),
+    (
+        "pat" + _key_tail(14) + "." + _key_hex_tail(64),
+        "pat" + _key_tail(14) + "." + _key_hex_tail(64),
+        "pat",
+    ),
+    # The Slack section grammar.
+    (
+        "xoxb" + "-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv",
+        "xoxb" + "-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv",
+        "xoxb",
+    ),
+    # RFC 7468 section 4's PKCS#8 label: zero algorithm words.
+    (
+        "-----BEGIN PRIVATE KEY-----\n" + "\n".join(_PEM_BODY) + "\n-----END PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\n" + "\n".join(_PEM_BODY) + "\n-----END PRIVATE KEY-----",
+        "PEM",
+    ),
     (
         f"leaked sk-proj-415-555-2671{_key_tail(20)} in an error",
         f"sk-proj-415-555-2671{_key_tail(20)}",
@@ -1465,8 +1603,25 @@ _KEYS_NON_MATCHES: list[str] = [
     _pem_block("EC").replace(
         "-----END EC PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
     ),
-    "-----BEGIN PRIVATE KEY-----\n" + "\n".join(_PEM_BODY) + "\n-----END PRIVATE KEY-----",
     "-----begin ec private key-----\n" + "\n".join(_PEM_BODY) + "\n-----end ec private key-----",
+    # The new vendor grammars' one-under spellings and benign prose.
+    "cn-" + _key_tail(11) + "." + _key_tail(43),
+    "cn-" + _key_tail(13) + "." + _key_tail(43),
+    "cn-" + _key_tail(12) + "." + _key_tail(42),
+    "pat" + _key_tail(13) + "." + _key_hex_tail(64),
+    "pat" + _key_tail(14) + "." + _key_hex_tail(63),
+    "SG." + _key_tail(21) + "." + _key_tail(43),
+    "SG." + _key_tail(22) + "." + _key_tail(42),
+    "whsec_" + _key_azure_tail(23),
+    "whsk_" + _key_azure_tail(23),
+    "hf_" + _key_tail(19),
+    "gsk_" + _key_tail(19),
+    "npm_" + _key_tail(35),
+    "pypi-AgE" + _key_tail(49),
+    "sk_live_" + _key_tail(23),
+    "hf_model_checkpoint_dir",
+    "gsk_api_key_value",
+    "xoxb-abc",
     "AccountKey=" + _key_azure_tail(39),
     "Accountkey=" + _key_azure_tail(44),
     "xAccountKey=" + _key_azure_tail(40),
@@ -1564,7 +1719,8 @@ class TestApiKeyExtension:
 
 # --- The family-selection routing: the `families=` mask over the closed set --
 #
-# `families=None` is all thirteen families; a recipe names its subset.
+# `families=None` is every family this version knows; a recipe names
+# its subset.
 # The scanner still walks longest-prefix-first and the FIRST family whose
 # grammar HOLDS wins the span: selected, it redacts; unselected, the span
 # is spent whole and preserved verbatim (counted as skipped, no redaction
@@ -1573,7 +1729,7 @@ class TestApiKeyExtension:
 # bearing only other families are parity-assertable directly — tors and
 # the oracle both leave them whole — and the selected family's own shapes
 # pin in the extension lane. The routing tables below derive from the one
-# case table above, so the 15th family joins them by joining it.
+# case table above, so the next family joins them by joining it.
 _ALL_KEY_FAMILIES: tuple[str, ...] = (
     "openai",
     "anthropic",
@@ -1589,6 +1745,15 @@ _ALL_KEY_FAMILIES: tuple[str, ...] = (
     "pem",
     "azure",
     "gitlab",
+    "airtable",
+    "sendgrid",
+    "webhook_secret",
+    "huggingface",
+    "groq",
+    "npm",
+    "pypi",
+    "slack",
+    "stripe",
 )
 
 # Token prefix -> recipe family: the new families' markers are
@@ -1636,12 +1801,38 @@ _KEY_TOKEN_FAMILY: dict[str, str] = {
     "ya29.": "gcp_oauth",
     "PEM": "pem",
     "AccountKey=": "azure",
+    "pat": "airtable",
+    "SG.": "sendgrid",
+    "whsec_": "webhook_secret",
+    "whsk_": "webhook_secret",
+    "hf_": "huggingface",
+    "gsk_": "groq",
+    "npm_": "npm",
+    "pypi-AgE": "pypi",
+    "sk_live_": "stripe",
+    "rk_test_": "stripe",
+    "xoxb": "slack",
 }
 
 # The selections this lane exercises: each new family alone (its own
 # shapes pin, everything else passes through) and the all-but-jwt recipe
 # (the JWT passes through).
-_NEW_FAMILIES: tuple[str, ...] = ("aws", "xai", "gcp_oauth", "pem", "azure")
+_NEW_FAMILIES: tuple[str, ...] = (
+    "aws",
+    "xai",
+    "gcp_oauth",
+    "pem",
+    "azure",
+    "airtable",
+    "sendgrid",
+    "webhook_secret",
+    "huggingface",
+    "groq",
+    "npm",
+    "pypi",
+    "slack",
+    "stripe",
+)
 _ALL_BUT_JWT: list[str] = [f for f in _ALL_KEY_FAMILIES if f != "jwt"]
 
 # (selecting family, input, span, token prefix): every case whose family

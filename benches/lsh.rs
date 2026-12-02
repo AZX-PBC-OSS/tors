@@ -8,9 +8,9 @@
 //! per-band bucket tables, the cost class the scaling pins in
 //! `tests/test_scaling_pins.py` hold linear.
 //!
-//! Run locally with `cargo bench --no-default-features --bench lsh`.
+//! Run locally with `cargo bench --no-default-features --features full --bench lsh`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;

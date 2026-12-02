@@ -46,10 +46,11 @@
 //! The `scrub_log_text` group benches the named-rule scrub chain over the
 //! exception-shaped corpus (the text.rs-local `scrub` recipe, pinned to
 //! `reference.scrub_corpus` by the corpus-parity gate) at the same ladder:
-//! every rule fires once per unit, so the cells measure the four
-//! memchr/memmem scan passes plus the splice, never the identity fast path
+//! the DETAIL/userinfo/conninfo rules fire once per unit and the protocol
+//! and unified secret no-fire lanes execute too, so the cells measure the
+//! canonical chain plus the splice, not the whole-call identity fast path
 //! — plus the extended-key-set legs (`uri_query_creds_extended`, the
-//! wider 15-entry name table: the same chain over the same corpus, and a
+//! wider 19-entry name table: the same chain over the same corpus, and a
 //! query-dense corpus the extended names actually fire on).
 //!
 //! These guard tors against its own regressions across versions — the
@@ -59,10 +60,11 @@
 //! marshalling-band finding, which lives at the pyo3 layer this bench
 //! deliberately does not measure).
 //!
-//! Run locally with `cargo bench --no-default-features --bench text` — the
-//! `--no-default-features` is required because `extension-module` deliberately
-//! does not link libpython, which a bench binary needs. CI only compiles it
-//! (`cargo bench --no-run`, equally with `--no-default-features`). Sample
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! text` — `--no-default-features` because `extension-module` deliberately does
+//! not link libpython, which a bench binary needs, and `--features full` because
+//! every bench target declares that required feature. CI only compiles it
+//! (`cargo bench --no-run`, equally with both flags). Sample
 //! sizes are criterion's defaults.
 //!
 //! Results are recorded in the README (performance table) from a local run on
@@ -282,7 +284,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024, 100 * 1024 * 1024] {
         let corpus = scrub(target_bytes);
         group.throughput(Throughput::Bytes(corpus.len() as u64));
-        // The full four-pass rule chain (the only spelling the Python-side
+        // The full canonical rule chain (the only spelling the Python-side
         // cells measure), the DETAIL deletions leaving the output ~87% of
         // the input: a linear scan+splice at every leg, so this file's
         // default sampling convention holds.
@@ -294,7 +296,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
             },
         );
         // The extended key set under the same chain: the conninfo pass's
-        // name walk reads the 15-entry extended table instead of the
+        // name walk reads the 19-entry extended table instead of the
         // five-entry one (the corpus's query params are shared-five
         // names, so the extra names cost their scan and fire nothing).
         group.bench_with_input(

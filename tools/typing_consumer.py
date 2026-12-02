@@ -13,8 +13,10 @@ from __future__ import annotations
 import asyncio
 
 import tors
+import tors.aio
 import tors.documents
 import tors.documents.aio
+from tors.redactor import Rule as DirectRule
 
 normalized: str = tors.normalize("line one  \n\n\n\nline two\r\n")
 assert normalized == "line one\n\nline two"
@@ -33,6 +35,17 @@ assert hierarchy == [(0, 46), (50, 125), (129, 189)]
 
 scrubbed: str = tors.scrub_log_text("postgres://u:pw@h/db")
 assert "***" in scrubbed
+
+# Exported presets are valid `rules=` sequences, not merely runtime tuples.
+default_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_DEFAULT)
+all_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_ALL)
+default_secret: str = tors.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
+all_secrets: str = tors.scrub_secrets_report("plain", tors.SECRET_RULES_ALL)["text"]
+
+
+async def scrub_with_exported_preset() -> str:
+    return await tors.aio.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
+
 
 valid: bool = tors.json_is_valid('{"a": 1}')
 assert valid is True
@@ -97,6 +110,7 @@ extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
 assert extracted.title == plain
 assert extracted.markdown == markdown
 
+
 async def _consume_aio() -> None:
     aio_fmt, aio_markdown = await tors.documents.aio.to_markdown(
         data=page, exclude_tags=boilerplate
@@ -109,4 +123,74 @@ async def _consume_aio() -> None:
     assert aio_extracted.title == await tors.documents.aio.html_title(data=page) == plain
     assert aio_extracted == extracted
 
+
 asyncio.run(_consume_aio())
+
+# The compiled-redaction surface: the direct mapping schema, the typed
+# builders that produce it, and every scan method's typed answer. The
+# builder output IS the mapping the constructor takes, so an integrator can
+# mix literal dicts and builders in one rule sequence.
+redactor: tors.CompiledRedactor = tors.CompiledRedactor(
+    [
+        tors.Rule.prefix(
+            "hold_token",
+            ["sk-", "pk-", "rk-"],
+            min_tail=7,
+            tail_charset="token_dot",
+            replace=tors.Replace.literal("***"),
+        ),
+        tors.Rule.context(
+            "dob",
+            ["dob"],
+            [tors.Seg.run({"chars": "0123456789/-"}, min=8, max=10)],
+            validator="calendar_date",
+            replace=tors.Replace.mask_capture(),
+        ),
+        tors.Rule.kv("password", ["password"], label="credential"),
+        tors.Rule.builtin("pem", "secret:pem_key_truncated", stage=1),
+        tors.Rule.segment(
+            "fs_path",
+            [tors.Seg.literal("/"), tors.Seg.delimited("/", "path_seg")],
+            left_boundary={"exclude": {"chars": ":/"}},
+            right_boundary="none",
+        ),
+    ],
+    default_replace="[redacted]",
+    salt="consumer",
+    max_spans=1_000,
+)
+scrubbed_text: str = redactor.scrub("account=sk-12345678")
+assert scrubbed_text == "account=***"
+fires: bool = redactor.contains("sk-12345678")
+assert fires is True
+redactor_spans: list[tors.RedactorSpan] = redactor.find_spans("box:id:4111111111111111")
+assert redactor_spans == []
+raw_spans: list[tors.RedactorSpan] = redactor.find_spans(
+    "sk-12345678", resolve_overlaps=False
+)
+assert len(raw_spans) == 1
+redactor_report: tors.RedactorReport = redactor.scrub_report("account=sk-12345678")
+assert redactor_report["counts"] == {"hold_token": 1}
+report_span: tors.RedactorSpan = redactor_report["spans"][0]
+assert (report_span["rule"], report_span["label"]) == ("hold_token", "hold_token")
+folded_scrub: str = redactor.scrub_folded(
+    "sk-123\u200b45678", mode="ascii_printable", max_chars=None
+)
+assert folded_scrub == "***"
+
+matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["authorization", "session"],
+    match_mode="segment",
+    separators="._-",
+    exact_keys=["api.key"],
+    case_insensitive=True,
+)
+assert matcher.is_sensitive("http.request.header.authorization") is True
+assert matcher.matching_key("tokenizer.version") is None
+matched_key: str | None = matcher.matching_key("api.key")
+assert matched_key == "api.key"
+
+# The implementation module itself, not only the package stub, accepts the
+# builder contract's Sequence parameters.
+direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))
+assert tors.CompiledRedactor([direct_rule]).scrub("sk-12345678") == "***"

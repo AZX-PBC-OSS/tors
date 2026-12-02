@@ -241,6 +241,8 @@ class TestAwaitCorrectness:
             ("repair_json_loads", ('{"a": 1,}',), {}),
             ("repair_json_diagnostics", ('{"a": 1,}',), {}),
             ("strip_controls", ("a\x00b\x7fc",), {}),
+            ("strip_invisible", ("a\u200bb\u00adc",), {}),
+            ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
             ("scrub_pii", ("a@b.co +1 415 555 2671",), {}),
             (
                 "scrub_pii_report",
@@ -314,3 +316,36 @@ class TestAwaitCorrectness:
         # something, on the sample the machinery's verdict cleared.
         wall = walls[-1]
         assert wall > 0.010, "the corpus must actually cost something"
+
+
+class TestFoldTwins:
+    """The evasion-folding pair's twins. ``FoldedText`` exposes read-only
+    views and no equality contract, so the pair is compared on the
+    observable fields rather than on object identity — and the identity
+    lane is asserted the other way round, on the shared object itself."""
+
+    def test_awaiting_the_fold_matches_the_sync_spelling(self) -> None:
+        # Fullwidth A, a zero-width space, an ideographic full stop, and a
+        # ligature that expands 18x under NFKC: drop, rewrite, expand, and
+        # offset-map all in one await.
+        text = "\uff21\u200bB\u3002 \ufdfa"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text)
+
+        expected = tors.fold_with_offsets(text)
+        folded = asyncio.run(run())
+        assert folded.original == text
+        assert folded.text == expected.text
+        assert folded.origins == expected.origins
+        assert folded.origins is not None
+
+    def test_the_identity_lane_shares_the_original_object(self) -> None:
+        text = "plain ascii, nothing renderless here"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text, mode="renderless")
+
+        folded = asyncio.run(run())
+        assert folded.text is text
+        assert folded.origins is None

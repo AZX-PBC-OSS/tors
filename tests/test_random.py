@@ -1158,9 +1158,11 @@ class TestNoRngStateGuard:
         # Parsed as TOML, not grepped as text: Cargo.toml prose names the
         # declined features in comments, so a substring scan would false-
         # positive on its own documentation. The dev-dependency's `v4`
-        # (the bench's `new_v4()` comparator) unifies only into test/bench
-        # builds — `cargo tree -e normal --no-default-features` shows the
-        # published graph's uuid with no children; the lockfile's uuid ->
+        # (the bench's `new_v4()` comparator) is declared under the
+        # wasm-excluding target table (host-only test/bench deps) and unifies
+        # only into test/bench builds — `cargo tree -e normal
+        # --no-default-features --features full` shows the published graph's
+        # uuid with no children; the lockfile's uuid ->
         # getrandom edge is that dev unification, not the library path.
         import pathlib
         import re
@@ -1168,6 +1170,10 @@ class TestNoRngStateGuard:
         cargo_text = (pathlib.Path(__file__).parent.parent / "Cargo.toml").read_text(
             encoding="utf-8"
         )
+        # The host-only dev tree's table spelling: dev-dependencies live under
+        # [target.'cfg(not(target_family = "wasm"))'.dev-dependencies] so a
+        # wasm build resolves none of them.
+        dev_section = "target.'cfg(not(target_family = \"wasm\"))'.dev-dependencies"
         # tomllib is 3.11+; on 3.10 fall back to tomli when present,
         # else a minimal section-scoped manual parse (keeps the guard
         # effective on all versions without a new dependency).
@@ -1190,7 +1196,9 @@ class TestNoRngStateGuard:
             assert "thread-rng" not in rand_dep.get("features", [])
             assert "fast-rng" not in rand_dep.get("features", [])
             assert "small_rng" not in rand_dep.get("features", [])
-            dev_uuid = manifest["dev-dependencies"]["uuid"]
+            dev_uuid = manifest["target"]['cfg(not(target_family = "wasm"))'][
+                "dev-dependencies"
+            ]["uuid"]
             for feat in dev_uuid.get("features", []):
                 assert feat not in ("fast-rng",), f"dev uuid feature: {feat}"
         else:
@@ -1228,7 +1236,7 @@ class TestNoRngStateGuard:
             assert "thread-rng" not in feats
             assert "fast-rng" not in feats
             assert "small_rng" not in feats
-            _, dev_feats = _dep_fields("dev-dependencies", "uuid")
+            _, dev_feats = _dep_fields(dev_section, "uuid")
             for feat in dev_feats:
                 assert feat not in ("fast-rng",), f"dev uuid feature: {feat}"
 

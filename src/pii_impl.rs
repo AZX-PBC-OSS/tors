@@ -2,8 +2,10 @@
 //! `tors.scrub_pii`.
 //!
 //! Replaces email addresses, phone numbers (the `+`-led international
-//! grammar plus the domestic NANP extension), and provider/platform
-//! API-key material inside free text with correlation tokens: the scrub
+//! grammar plus the domestic NANP extension), provider/platform
+//! API-key material, and — opt-in — checksum/structurally validated
+//! identifiers (payment cards, US SSNs, IBANs, IPv4 addresses) inside
+//! free text with correlation tokens: the scrub
 //! an error excerpt, rejection message, or response-body excerpt needs
 //! before it reaches telemetry, because telemetry is the one store a
 //! data purge cannot reach — a candidate scrubbed from the primary store
@@ -12,8 +14,9 @@
 //! private consumer's telemetry-safety module, pinned byte-identical to
 //! it at `salt=""` (the quoted-pin oracle in `tests/reference.py` is the
 //! transcription; `tests/test_scrub_pii_parity.py` is the differential);
-//! the keys rule and the domestic phone matcher are extensions past that
-//! contract, the same maintainer-directed posture.
+//! the keys rule, the domestic phone matcher and the four structured
+//! rules are extensions past that contract, the same maintainer-directed
+//! posture.
 //!
 //! The contract, exactly as the source states it:
 //!
@@ -94,7 +97,9 @@
 //!   cookie marker (20+; the cookie on the Azure alphabet), the minted
 //!   shapes
 //!   `azxdev_` (20+), `wd-` (43+), `w-` (43+),
-//!   `cn-` (20+), MARKER-SCOPED JWTs — `Bearer eyJ` plus three maximal
+//!   `cn-` (the legacy 20+ run and the first-party Cennan segmented
+//!   `cn-<12>.<43+>` grammar; `KeyFamily::Minted` is frozen at that
+//!   pair), MARKER-SCOPED JWTs — `Bearer eyJ` plus three maximal
 //!   base64url segments, single-dot separated (a bare `eyJ` never
 //!   matches: one consumer's API legitimately carries eyJ-shaped
 //!   non-secret cursors, and redacting those would destroy the
@@ -110,11 +115,20 @@
 //!   SPAN family (`-----BEGIN <words>
 //!   PRIVATE KEY-----` … `-----END <same words> PRIVATE KEY-----`, both
 //!   markers required; the PGP label's ` PRIVATE KEY BLOCK-----` close
-//!   is accepted the same way, and the PKCS#8 bare header carries no
-//!   algorithm words and stays a documented exclusion), and Azure
+//!   is accepted the same way, and RFC 7468 §4's PKCS#8 label carries
+//!   ZERO algorithm words — `-----BEGIN PRIVATE KEY-----` …
+//!   `-----END PRIVATE KEY-----` — so that block redacts whole), and
+//!   Azure
 //!   `AccountKey=` + `[A-Za-z0-9+/=]{40,}` (Azure client secrets carry
 //!   no distinctive prefix and stay a documented exclusion, Mistral
 //!   keys with them).
+//!   The major-service rows (`github_pat_`, Airtable, SendGrid, Standard
+//!   Webhooks `whsec_`/`whsk_`, Hugging Face, Groq, npm, PyPI) and the
+//!   Slack/Stripe families carry their own canonical tail shapes; the
+//!   provenance table (primary-source citations vs.
+//!   observed/recall-broadened consumer grammars) lives on
+//!   `KeyGrammar`, the single source both this rule and
+//!   `scrub_secrets` consume.
 //!   The rule takes a per-family selection (`families=`: `None` is
 //!   every family this version knows; a list selects exactly those —
 //!   the binding walks the names into a private mask, and an unselected
@@ -124,9 +138,8 @@
 //!   quote the credential back — five private consumers evidenced, the
 //!   strongest a platform whose own code comments that a vendor auth
 //!   failure "can quote the key" and keeps the full text in an
-//!   admin-served ledger. Slack `xox` and Stripe shapes are deliberately
-//!   absent (zero evidence): growing the set is a new-evidence decision,
-//!   never a drive-by. Three discipline rules:
+//!   admin-served ledger. Growing the family set is a new-evidence
+//!   decision, never a drive-by. Three discipline rules:
 //!   the prefixes are tried LONGEST-FIRST with fall-through (a
 //!   too-short `sk-ant-` tail falls through to the bare `sk-` family,
 //!   whose own tail swallows the `ant-` spelling — still scrubbed, with
@@ -144,7 +157,9 @@
 //!   and the tail run is MAXIMAL, so a key glued to further charset
 //!   material is one long key, over-redaction in the safe direction.
 //! * **Pass order** — the keys substitution over the whole string FIRST,
-//!   then the email substitution over its result, then the phone
+//!   then the email substitution over its result, then the ONE opt-in
+//!   structured pass (`iban` → `credit_card` → `us_ssn` → `ipv4`, skip when
+//!   the caller selected none), then the phone
 //!   substitution over that, each exactly once, no cascade. The keys
 //!   pass must run before the contact passes because a key's tail can
 //!   spell a dash-separated ten-digit run (a domestic phone match if
@@ -153,7 +168,18 @@
 //!   must run before the phone rule because an email's local part may
 //!   itself contain a `+`-led digit run (`user+14155552671@example.com`
 //!   is one email), so the phone rule must see the email tokens, never
-//!   the addresses that produced them. Three reachable interactions are
+//!   the addresses that produced them. The structured pass runs before
+//!   the phone pass for ONE direction of overlap, stated exactly: the
+//!   domestic matcher's space-bridged group re-cut rewrites ten-digit
+//!   windows of a longer run, so with `iban` enabled a spaced IBAN
+//!   (`DE89 3704 0044 0532 0130 00`) is one `iban~` token rather than
+//!   the two phone tokens the phone pass leaves behind on its own
+//!   (pinned). A dash-separated card and a dashed SSN are NOT
+//!   phone-shaped — the domestic grammar wants ten or eleven digits —
+//!   so for those the order is belt-and-braces, not a repair; and in
+//!   the other direction a structured token's `~<12hex>` tail is a
+//!   phone breaker, so nothing inside it can be phone-matched after the
+//!   fact. Three reachable interactions are
 //!   documented rather than fixed: the two below (an email token whose
 //!   DOMAIN spells a domestic number has its digit half re-tokenized by
 //!   the phone pass, and an email local removal can trim a too-long
@@ -175,7 +201,9 @@
 //!   and `<family-prefix>~<digest>` for a key match, where the family
 //!   prefix is kept VERBATIM (`sk-`, `sk-ant-`, `github_pat_`, `AIza`,
 //!   `Bearer`) — the non-secret half that tells the operator WHICH
-//!   credential to rotate. In every rule `<digest>` is the first 12 hex
+//!   credential to rotate — and `<rule prefix>~<digest>` for a structured
+//!   match (`cc`, `ssn`, `iban`, `ipv4`; nothing verbatim, the prefix IS
+//!   the rule's identity). In every rule `<digest>` is the first 12 hex
 //!   chars of `sha256(salt + match)`, and for a key the match span is
 //!   the FULL key text (prefix + tail). A token is a correlation handle,
 //!   not a secret: the E.164 space is small enough to enumerate, so the
@@ -209,7 +237,7 @@
 //!   prefix is at most three codepoints (under ten digits), the digest
 //!   hex carries no separator, and a run starting inside a digest
 //!   resumes after the token instead of flowing out into following
-//!   text. The same rules are what make the both-rules email-token
+//!   text. The same rules are what make the default-pipeline email-token
 //!   corners converge: the domain that spells a number leaves only
 //!   letter-bearing fragments behind, and a digest tail followed by an
 //!   adjacent number splits at the token — the tail never composes, and
@@ -225,8 +253,21 @@
 //!   tails — are all outside `[0-9a-f]`), so the digest half is inert
 //!   too. A key token's `~` + 12 hex is a token span for the phone
 //!   pass's existing breaker, so a number after it keeps its clean run.
+//!   The structured pass is a fixed point over its own output by
+//!   construction: it skips the whole matched span, a token's prefix is
+//!   lowercase
+//!   letters and its digest half carries no `-`, no space, no dot and no
+//!   uppercase, and a candidate that starts inside a token's digest half
+//!   is a breaker (the phone pass's rule) — so no one of the four
+//!   grammars can open there. In the full pipeline the one seam that can
+//!   expose a further candidate is the phone pass AFTER it: the domestic
+//!   group re-cut can split a long digit run the structured pass declined
+//!   (no digit-group end inside its window), and the second scrub then
+//!   finds it — the email corner's posture (converging, not strictly
+//!   idempotent), pinned by
+//!   `a_phone_recut_exposes_a_second_pass_candidate_that_converges`.
 //!   `tests/test_scrub_pii.py` and the unit tests below pin the fixed
-//!   point per family.
+//!   point per family and per structured rule.
 //! * **The salt.** `DEFAULT_SALT` is tors's own constant — the source
 //!   chain digests unsalted, and re-publishing that as a default would
 //!   re-publish its documented weakness (an enumerated E.164 space
@@ -238,11 +279,10 @@
 //!   care pass their own secret. A KNOWN salt — the public default
 //!   included — still leaves candidate-list confirmation possible: the
 //!   tokens are redaction, not pseudonymization crypto. `salt=None`
-//!   resolves PER RULE: the contact rules keep `DEFAULT_SALT` and the
-//!   keys rule digests with its own `KEYS_DEFAULT_SALT` tag — the split
-//!   is load-bearing, keeping a key digest from ever aliasing a contact
-//!   digest at the default settings — while an explicit string salts
-//!   every rule alike.
+//!   resolves to `DEFAULT_SALT` for EVERY rule — one unified tag across
+//!   contacts, keys and the structured rules (there is deliberately no
+//!   second, rule-specific default constant) — and an explicit string
+//!   salts every rule alike, the `salt=""` spelling included.
 //!
 //! No new dependency: hand-rolled `memchr`-anchored scanners over the
 //! input bytes (the crate's charter cuts regex engines at runtime; see
@@ -265,8 +305,10 @@
 //! silently would break byte-identity), so attacker-controlled
 //! formatting bypasses by design — `/ : , ;` split runs, fullwidth
 //! U+FF0B and fullwidth spaces bypass, IDN/non-ASCII domains leak whole
-//! (idna-to-punycode before scrub for IDN threat), IP-literal
-//! `user@[192.168.1.1]` and dotted-quad `user@192.168.1.1` leak whole,
+//! (idna-to-punycode before scrub for IDN threat). Without the opt-in
+//! `ipv4` rule, IP-literal `user@[192.168.1.1]` and dotted-quad
+//! `user@192.168.1.1` leak whole; enabling `ipv4` still redacts the
+//! address half even though neither spelling is an email match.
 //! RFC quoted-string locals (`"user@name"@example.com`) leak whole (the
 //! quote before `@` blocks the match — not a fragment-leak),
 //! RFC local chars outside `[A-Za-z0-9._%+-]` fragment-leak (`a!`
@@ -278,9 +320,8 @@
 //! (`sk-…/…-rest` never matches whole), an unlisted provider's key
 //! shape leaks whole (the family set is closed on evidence — the
 //! exclusion is deliberate, and a new family is a new-evidence
-//! decision; the named exclusions are prefix-less shapes — AWS secret
-//! keys, Azure client secrets, Mistral keys — plus Slack `xox` and
-//! Stripe, all on zero distinctive-prefix evidence), and the kept
+//! decision; the named exclusions are the prefix-less shapes — AWS secret
+//! keys, Azure client secrets and Mistral keys), and the kept
 //! family prefix is a coarse provider label, not a credential. For
 //! adversarial threat, map Zs/Zl/Zp plus `\t\n\r\f\v` to U+0020 and
 //! canonicalize separators/domains before scrub (`tors.nfkc` alone is
@@ -293,7 +334,11 @@
 //! only its own head-byte group of the family table, never the whole
 //! table) plus the marker grammars on their
 //! disjoint heads (PEM hoists one END sweep per pass, bucketed by
-//! parsed words: O(ENDs) to build, O(log ENDs) per BEGIN) —
+//! parsed words: O(ENDs) to build, one amortized cursor step per BEGIN),
+//! and the structured pass's four scanners, each bounded by a constant
+//! window (19 digits, 11 SSN bytes, 15 address bytes, 67 IBAN bytes) so
+//! a near-miss flood costs constant work per position rather than a run
+//! walk —
 //! `Cow::Borrowed`
 //! identity when nothing matches, `py.detach` around the whole scan on
 //! the Python side (the keys pass rides that same single detach; no new
@@ -307,29 +352,24 @@ use std::collections::HashMap;
 use memchr::memchr;
 use sha2::{Digest, Sha256};
 
-/// tors's documented default digest salt for the CONTACT rules (email,
-/// phone). A fixed, non-secret, versioned domain-separation tag, frozen:
-/// changing it would silently change every deployment's token values.
-/// Mirrored in `tests/reference.py` (`SCRUB_PII_DEFAULT_SALT`), which the
-/// salt=None differential lane pins byte-equal to this constant.
-pub const DEFAULT_SALT: &str = "tors/scrub_pii/v1";
-
-/// The keys rule's own documented default digest salt — the same
-/// frozen-tag discipline as `DEFAULT_SALT`, and a SEPARATE tag because
-/// `salt=None` resolves per rule: key digests must never alias contact
-/// digests at the default settings (an operator correlating a token
-/// across log lines must not have to wonder which rule produced it).
-/// An explicit salt string salts every rule alike; `salt=""` is unsalted
-/// for every rule (the migration lane). Pinned in
+/// tors's documented default digest salt for EVERY `scrub_pii` rule —
+/// the two contact rules, the keys rule and the four opt-in structured
+/// rules share this one unified tag, so there is deliberately no
+/// second, rule-specific default constant. A fixed, non-secret,
+/// versioned domain-separation tag, frozen: changing it would silently
+/// change every deployment's token values. Mirrored in
+/// `tests/reference.py` (`SCRUB_PII_DEFAULT_SALT`), which the salt=None
+/// differential lane pins byte-equal to this constant. Pinned in
 /// `tests/test_scrub_pii.py`'s salt lanes.
-pub const KEYS_DEFAULT_SALT: &str = "tors/scrub_keys/v1";
+pub const DEFAULT_SALT: &str = "tors/scrub_pii/v1";
 
 /// One api-key family: the evidence-backed closed set's identity, in the
 /// canonical order the `families=` names and the `tors.KEY_FAMILIES`
 /// tuple mirror. The discriminant IS the selection-mask bit (bit i is
-/// `ALL[i]`): fourteen families fit a `u16` with room to grow, and the
-/// binding walks names into that mask — an implementation detail, never
-/// a public bit arithmetic surface.
+/// `ALL[i]`): the families fit a `u32`, and the binding walks names into
+/// that mask — an implementation detail, never a public bit arithmetic
+/// surface. The first fourteen discriminants are the 0.18 surface and
+/// stay exactly where they were; new families append after them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyFamily {
     OpenAi,
@@ -346,14 +386,27 @@ pub enum KeyFamily {
     Pem,
     Azure,
     GitLab,
+    Airtable,
+    SendGrid,
+    WebhookSecret,
+    HuggingFace,
+    Groq,
+    Npm,
+    Pypi,
+    Slack,
+    Stripe,
 }
+
+/// The number of families this version knows: the per-family count
+/// arrays' width (`ALL` order).
+pub const KEY_FAMILY_COUNT: usize = KeyFamily::ALL.len();
 
 impl KeyFamily {
     /// Every family in the canonical order: the scanner table's order,
     /// the `families=` closed set's order, the `KEY_FAMILIES` tuple's
     /// order — one order everywhere, so a new family has exactly one
     /// place to land.
-    pub const ALL: [KeyFamily; 14] = [
+    pub const ALL: [KeyFamily; 23] = [
         KeyFamily::OpenAi,
         KeyFamily::Anthropic,
         KeyFamily::Google,
@@ -368,6 +421,15 @@ impl KeyFamily {
         KeyFamily::Pem,
         KeyFamily::Azure,
         KeyFamily::GitLab,
+        KeyFamily::Airtable,
+        KeyFamily::SendGrid,
+        KeyFamily::WebhookSecret,
+        KeyFamily::HuggingFace,
+        KeyFamily::Groq,
+        KeyFamily::Npm,
+        KeyFamily::Pypi,
+        KeyFamily::Slack,
+        KeyFamily::Stripe,
     ];
 
     /// The `families=` name: lowercase, the tuple's spelling.
@@ -387,19 +449,28 @@ impl KeyFamily {
             KeyFamily::Pem => "pem",
             KeyFamily::Azure => "azure",
             KeyFamily::GitLab => "gitlab",
+            KeyFamily::Airtable => "airtable",
+            KeyFamily::SendGrid => "sendgrid",
+            KeyFamily::WebhookSecret => "webhook_secret",
+            KeyFamily::HuggingFace => "huggingface",
+            KeyFamily::Groq => "groq",
+            KeyFamily::Npm => "npm",
+            KeyFamily::Pypi => "pypi",
+            KeyFamily::Slack => "slack",
+            KeyFamily::Stripe => "stripe",
         }
     }
 
     /// The selection-mask bit for this family.
-    pub(crate) const fn bit(&self) -> u16 {
-        1u16 << (*self as u16)
+    pub(crate) const fn bit(&self) -> u32 {
+        1u32 << (*self as u32)
     }
 }
 
 /// The canonical family-name tuple in `ALL` order: the single source
 /// the binding's `KEY_FAMILIES` export and the unknown-name `ValueError`
 /// both spell from, so the message can never drift from the tuple.
-pub const KEY_FAMILY_NAMES: [&str; 14] = [
+pub const KEY_FAMILY_NAMES: [&str; KEY_FAMILY_COUNT] = [
     "openai",
     "anthropic",
     "google",
@@ -414,12 +485,21 @@ pub const KEY_FAMILY_NAMES: [&str; 14] = [
     "pem",
     "azure",
     "gitlab",
+    "airtable",
+    "sendgrid",
+    "webhook_secret",
+    "huggingface",
+    "groq",
+    "npm",
+    "pypi",
+    "slack",
+    "stripe",
 ];
 
 /// Every family this version knows: the `families=None` selection and
 /// the `PiiRules::BOTH` default. A new family sets one more bit here —
 /// and nowhere else in the selection path.
-pub const KEY_FAMILY_MASK_ALL: u16 = (1u16 << KeyFamily::ALL.len()) - 1;
+pub const KEY_FAMILY_MASK_ALL: u32 = (1u32 << KeyFamily::ALL.len()) - 1;
 
 /// The digest half of every token: 12 lowercase hex chars.
 pub(crate) const TOKEN_HEX: usize = 12;
@@ -1289,7 +1369,9 @@ pub(crate) fn escape_ends_before(bytes: &[u8], pos: usize) -> bool {
     // octal digits sit inside the hex tail class, so the gate lets the
     // arm run.
     let mut digits = 0usize;
-    while digits < pos && matches!(bytes[pos - 1 - digits], b'0'..=b'7') {
+    // Four octal digits already prove the maximal-munch refusal; looking
+    // farther back would re-walk a long digit run at every hex position.
+    while digits < pos && digits <= 3 && matches!(bytes[pos - 1 - digits], b'0'..=b'7') {
         digits += 1;
     }
     if (1..=3).contains(&digits)
@@ -1333,13 +1415,22 @@ pub(crate) fn ansi_csi_ends_before(bytes: &[u8], pos: usize) -> bool {
 
 /// The tail alphabet a family consumes maximally. Most families share
 /// the key-tail charset; the marker families carry their own — the
-/// access-key ID alphabet (`[0-9A-Z]`, no lowercase anywhere in it) and
-/// the connection-string secret alphabet (`[A-Za-z0-9+/=]`).
+/// access-key ID alphabet (`[0-9A-Z]`, no lowercase anywhere in it), the
+/// connection-string secret alphabet (`[A-Za-z0-9+/=]`), the plain
+/// alphanumeric vendor tail (`[A-Za-z0-9]`, no separator, so identifiers
+/// like `hf_model_name` and `gsk_api_key` never match), the ASCII hex
+/// tail (Airtable's 64+-char secret), and the loose Standard Webhooks
+/// `whsec_` spelling (base64 plus the padding, separator and `_`/`-`
+/// characters Stripe's non-base64 secrets carry; `whsk_` is strict
+/// base64, the Azure class).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum KeyTailClass {
+pub(crate) enum KeyTailClass {
     Shared,
     Aws,
     Azure,
+    Alnum,
+    Hex,
+    WebhookWhsec,
 }
 
 /// One tail-class predicate per class, ASCII-only like the shared one.
@@ -1357,31 +1448,197 @@ fn is_azure_tail_byte(b: u8) -> bool {
 }
 
 #[inline]
+fn is_alnum_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+#[inline]
+fn is_whsec_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+#[inline]
 fn tail_predicate(class: KeyTailClass) -> fn(u8) -> bool {
     match class {
         KeyTailClass::Shared => is_key_tail_byte,
         KeyTailClass::Aws => is_aws_tail_byte,
         KeyTailClass::Azure => is_azure_tail_byte,
+        KeyTailClass::Alnum => is_alnum_tail_byte,
+        KeyTailClass::Hex => is_hex_tail_byte,
+        KeyTailClass::WebhookWhsec => is_whsec_tail_byte,
     }
 }
 
-/// The family table: (literal prefix, family, minimum tail length, tail
-/// class), ordered LONGEST-PREFIX-FIRST within each HEAD-BYTE GROUP (at
-/// one scan position only the prefixes that byte can begin are
-/// reachable, so the head is the only cross-entry order that can matter,
-/// and the table is grouped by it: the group is contiguous, and
-/// [`families_for_anchor`] slices it out). Within a group the entries
-/// are tried longest-first and the first whose own grammar holds wins,
-/// so `sk-ant-` outranks bare `sk-`, and a too-short `sk-ant-` tail
-/// FALLS THROUGH to the `sk-` family, whose tail swallows the `ant-`
-/// spelling (still scrubbed, the generic prefix); entries that do not
-/// prefix one another (`github_pat_` vs `ghp_`) can never both match at
-/// one position regardless, and the length-desc order inside the group
-/// settles the ones that do (the `sk-` chain). This is the
-/// evidence-backed closed set, the leaked-credential shapes the
-/// consumers evidenced; Slack `xox` and Stripe stay deliberately absent
-/// (zero evidence), and growing the set is a new-evidence decision,
-/// never a drive-by. Three evidence passes
+/// The tail shape one grammar scans after its literal head. Every vendor
+/// grammar is one of these two shapes; nothing else is expressible, so a
+/// new family cannot smuggle in a backtracking pattern.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KeyTail {
+    /// One maximal run over `class`, at least `min` bytes wide (a shorter
+    /// run is the near-miss refusal).
+    Run { class: KeyTailClass, min: usize },
+    /// Two maximal runs joined by exactly one `delim` byte: the first is
+    /// EXACTLY `first_width` wide (the vendor pins that segment's width),
+    /// the second at least `second_min`.
+    Split {
+        first: KeyTailClass,
+        first_width: usize,
+        delim: u8,
+        second: KeyTailClass,
+        second_min: usize,
+    },
+}
+
+/// The PEM BEGIN marker head's literal: the one position no other
+/// grammar's tail may consume THROUGH. `-` is a key-tail byte and PEM is
+/// the only family anchoring on one, so without this cut a tail whose
+/// class holds dashes (the shared `[A-Za-z0-9_-]`, the webhook base64
+/// class, a JWT segment) swallows the head's five dashes and `BEGIN`,
+/// the scan resumes at the space INSIDE the header, no position ever
+/// carries the `-----BEGIN ` literal the PEM lane anchors on, and the
+/// block's body is emitted verbatim — exactly when a vendor token is
+/// also present. Cutting the run instead ends the vendor span before
+/// the armor and leaves the head where `pem_begin_head_at`'s carve-out
+/// admits it, so the block redacts whole. Linear: the compare is gated
+/// on a `-` byte, and `starts_with` fails inside the first five bytes of
+/// any dash run.
+///
+/// The cut can leave exactly one thing behind that a maximal run would
+/// have swallowed: the ten literal bytes `-----BEGIN` themselves, and
+/// only when no valid private-key label follows (a real header is
+/// consumed by the PEM lane whole, and a label the grammar refuses —
+/// `-----BEGIN RSA CERTIFICATE-----` — keeps its own dashes visible the
+/// same way a lone header does). Those ten bytes are a fixed constant
+/// with no secret content in them, and the alternative is the leak this
+/// cut exists to close: a body emitted verbatim.
+const PEM_BEGIN_HEAD: &[u8] = b"-----BEGIN ";
+
+/// The maximal run of `class` bytes starting at `at`, cut at a PEM BEGIN
+/// head ([`PEM_BEGIN_HEAD`]) so no non-PEM tail can consume one.
+#[inline]
+fn tail_run(bytes: &[u8], at: usize, class: KeyTailClass) -> usize {
+    let class_ok = tail_predicate(class);
+    let mut end = at;
+    while end < bytes.len() && class_ok(bytes[end]) {
+        if bytes[end] == b'-' && bytes[end..].starts_with(PEM_BEGIN_HEAD) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// The end offset of the tail this grammar pins at `at`, or `None` when
+/// the candidate is not the shape.
+#[inline]
+fn tail_end(bytes: &[u8], at: usize, tail: KeyTail) -> Option<usize> {
+    match tail {
+        KeyTail::Run { class, min } => {
+            let end = tail_run(bytes, at, class);
+            (end - at >= min).then_some(end)
+        }
+        KeyTail::Split {
+            first,
+            first_width,
+            delim,
+            second,
+            second_min,
+        } => {
+            let first_end = tail_run(bytes, at, first);
+            if first_end - at != first_width || bytes.get(first_end) != Some(&delim) {
+                return None;
+            }
+            let second_start = first_end + 1;
+            let second_end = tail_run(bytes, second_start, second);
+            (second_end - second_start >= second_min).then_some(second_end)
+        }
+    }
+}
+
+/// One canonical vendor-key grammar: the literal head (kept verbatim in
+/// the token — the non-secret half that says WHICH credential to rotate)
+/// and the tail shape after it. The single source both the keys rule
+/// (`scrub_pii`) and the secret-token scanner (`scrub_secrets`) consume:
+/// a grammar can never drift between the two scanners.
+///
+/// Provenance, one grammar each (verified locators are primary-source;
+/// the rest are honestly observed/consumer grammars — never dressed as a
+/// published spec). The PEM entry is a label change on the marker
+/// grammar [`pem_marker_end`], not a row of this table:
+///
+/// * PKCS#8 PEM (`PRIVATE KEY`) — RFC 7468 §4,
+///   <https://www.rfc-editor.org/rfc/rfc7468#section-4>: the exact
+///   `PRIVATE KEY` label, zero algorithm words.
+/// * `github_pat` (`github_pat_[A-Za-z0-9_]{22,}` documented) — GitHub's
+///   "Managing your personal access tokens" docs,
+///   <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens>,
+///   plus community observation (`github_pat_<22>_<59>`; the vendor
+///   publishes no fixed length). OBSERVED/CONSUMER grammar, deliberately
+///   recall-broadened: the same 22+ floor the keys rule already carried,
+///   on the shared key charset rather than the documented `[A-Za-z0-9_]`,
+///   so one canonical grammar serves both scanners.
+/// * `airtable_token` (`pat[A-Za-z0-9]{14}\.[0-9a-fA-F]{64,}`) —
+///   Airtable's Help Center, "a 17-character ID, a period, then a
+///   64-character secret",
+///   <https://support.airtable.com/docs/creating-and-using-api-keys-and-access-tokens>,
+///   and its PAT guide (length may grow),
+///   <https://airtable.com/developers/web/guides/personal-access-tokens.md>;
+///   the 64+ tail is a deliberate maximal-tail recall broadening of the
+///   documented width.
+/// * `sendgrid_key` (`SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}`) —
+///   SendGrid support's fixed 69-character total,
+///   <https://support.sendgrid.com/hc/en-us/articles/44146758703387-Can-I-Use-a-Reduced-Shorter-API-Key-Size-in-SendGrid>,
+///   plus industry scanner corroboration; the 43+ tail is the
+///   maximal-tail broadening.
+/// * `webhook_secret` (`whsec_[A-Za-z0-9+/=_-]{24,}` /
+///   `whsk_[A-Za-z0-9+/=]{24,}`) — the Standard Webhooks spec (`whsec_`
+///   base64 of 24–64 random bytes, `whsk_` the asymmetric secret key),
+///   <https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md>.
+///   Stripe's `whsec_` is an OBSERVED/CONSUMER shape (random alnum, not
+///   always padded base64, no published length); the 24+ floor and the
+///   non-strict base64 tail on `whsec_` are deliberate recall broadening
+///   so both vendors are caught without false misses.
+/// * `huggingface_token` (`hf_[A-Za-z0-9]{20,}`) — OBSERVED/CONSUMER
+///   grammar: the vendor publishes the prefix, no length spec; 20+ is a
+///   recall-broadened floor and the alnum-only tail keeps identifiers
+///   like `hf_model_name` out.
+/// * `groq_key` (`gsk_[A-Za-z0-9]{20,}`) — OBSERVED/CONSUMER grammar
+///   (vendor publishes the prefix only); alnum-only so
+///   `gsk_api_key_value` never matches.
+/// * `npm_token` (`npm_[A-Za-z0-9]{36,}`) — OBSERVED/CONSUMER grammar
+///   (`npm_` + 36 base62), maximal tail.
+/// * `pypi_token` (`pypi-AgE[A-Za-z0-9_-]{50,}`) — OBSERVED/CONSUMER
+///   grammar over the PyPI macaroon shape; the shared `pypi-AgE` head
+///   catches both `pypi.org` and `test.pypi.org` macaroons.
+/// * `cn-` (`cn-[A-Za-z0-9_-]{12}\.[A-Za-z0-9_-]{43,}`, appended to the
+///   legacy `cn-[A-Za-z0-9_-]{20,}`) — the first-party Cennan PAT
+///   grammar (`cennan/src/cennan/redaction.py:820`). `KeyFamily::Minted`
+///   is FROZEN at this pair: no further phrase joins it.
+/// * `slack_token`, `stripe_key` — the secret-token scanner's cited
+///   grammars (Slack's documented prefixes and digit-section structure,
+///   Stripe's six live/test prefixes), shared here so the keys rule
+///   carries the same shapes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct KeyGrammar {
+    pub head: &'static [u8],
+    pub family: KeyFamily,
+    pub tail: KeyTail,
+}
+
+/// The grammar table: literal head, family, tail shape. Ordered
+/// LONGEST-PREFIX-FIRST within each HEAD-BYTE GROUP (at one scan position
+/// only the heads that byte can begin are reachable, so the head is the
+/// only cross-entry order that can matter, and the table is grouped by
+/// it: the group is contiguous, and [`grammars_for_anchor`] slices it
+/// out). Within a group the entries are tried in order and the first
+/// whose own grammar holds wins, so `sk-ant-` outranks bare `sk-`, and a
+/// too-short `sk-ant-` tail FALLS THROUGH to the `sk-` family, whose tail
+/// swallows the `ant-` spelling (still scrubbed, the generic prefix);
+/// entries that do not prefix one another (`github_pat_` vs `ghp_`) can
+/// never both match at one position regardless. This is the
+/// evidence-backed closed set, the leaked-credential shapes the consumers
+/// evidenced; growing the set is a new-evidence decision, never a
+/// drive-by. Three evidence passes
 /// are rows here, taken whole: the GitLab token-prefix set of GitLab's
 /// documented token overview (docs.gitlab.com/security/tokens) —
 /// `glpat-` plus every sibling prefix that page lists, the workspace
@@ -1402,85 +1659,532 @@ fn tail_predicate(class: KeyTailClass) -> fn(u8) -> bool {
 /// condition for the row.
 /// A
 /// sibling prefix lands as a table row, never a reopened ticket. The
-/// JWT and PEM families live outside this table (their grammars are
-/// marker/span shapes, not prefix-plus-tail), tried after it on their
-/// disjoint head bytes (`B`/`-`, which no table prefix starts with).
-const KEY_FAMILIES: &[(&[u8], KeyFamily, usize, KeyTailClass)] = &[
-    // `g`: the GitHub and GitLab families, longest literal first
-    // (github_pat_ has no shorter prefix inside the group;
-    // gho_/ghu_/ghs_/ghr_ and the gl* rows are mutually exclusive
-    // literals at the same length).
-    (b"github_pat_", KeyFamily::GitHub, 22, KeyTailClass::Shared),
-    (b"glpat-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glagent-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glsoat-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glrtr-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glcbt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glptt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glimt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"gloas-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glft-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"gldt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glrt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glwt-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"glffct-", KeyFamily::GitLab, 20, KeyTailClass::Shared),
-    (b"ghp_", KeyFamily::GitHub, 36, KeyTailClass::Shared),
-    (b"gho_", KeyFamily::GitHub, 36, KeyTailClass::Shared),
-    (b"ghu_", KeyFamily::GitHub, 36, KeyTailClass::Shared),
-    (b"ghs_", KeyFamily::GitHub, 36, KeyTailClass::Shared),
-    (b"ghr_", KeyFamily::GitHub, 36, KeyTailClass::Shared),
-    // `s`: the sk- chain, longest first, bare sk- last (its tail
-    // swallows a too-short longer prefix's spelling).
-    (b"sk-svcacct-", KeyFamily::OpenAi, 20, KeyTailClass::Shared),
-    (b"sk-proj-", KeyFamily::OpenAi, 20, KeyTailClass::Shared),
-    (b"sk-ant-", KeyFamily::Anthropic, 20, KeyTailClass::Shared),
-    (b"sk-", KeyFamily::OpenAi, 20, KeyTailClass::Shared),
+/// JWT, Slack and PEM families live outside this table (their grammars
+/// are marker/span/section shapes, not head-plus-tail), tried after it
+/// on their disjoint head bytes (`B`/`x`/`-`, which no table head starts
+/// with).
+pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
+    // `g`: the GitHub, GitLab and Groq families, longest literal first
+    // (github_pat_ has no shorter head inside the group; gho_/ghu_/ghs_/
+    // ghr_ and the gl* rows are mutually exclusive literals at the same
+    // length; gsk_ shares no prefix with any of them).
+    KeyGrammar {
+        head: b"github_pat_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 22,
+        },
+    },
+    KeyGrammar {
+        head: b"glagent-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glsoat-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glffct-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glpat-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glrtr-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glcbt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glptt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glimt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"gloas-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glft-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"gldt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glrt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"glwt-",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"ghp_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"gho_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"ghu_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"ghs_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"ghr_",
+        family: KeyFamily::GitHub,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"gsk_",
+        family: KeyFamily::Groq,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 20,
+        },
+    },
+    // `s`: the sk- chain, longest first, bare sk- last (its tail swallows
+    // a too-short longer head's spelling); the Stripe heads sit between
+    // them (`sk_live_`/`sk_test_` never prefix-collide with the `sk-`
+    // chain).
+    KeyGrammar {
+        head: b"sk-svcacct-",
+        family: KeyFamily::OpenAi,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"sk-proj-",
+        family: KeyFamily::OpenAi,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"sk_live_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"sk_test_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"sk-ant-",
+        family: KeyFamily::Anthropic,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"sk-",
+        family: KeyFamily::OpenAi,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    // `p`: the PyPI, Stripe and Airtable families.
+    KeyGrammar {
+        head: b"pypi-AgE",
+        family: KeyFamily::Pypi,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 50,
+        },
+    },
+    KeyGrammar {
+        head: b"pk_live_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"pk_test_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"pat",
+        family: KeyFamily::Airtable,
+        tail: KeyTail::Split {
+            first: KeyTailClass::Alnum,
+            first_width: 14,
+            delim: b'.',
+            second: KeyTailClass::Hex,
+            second_min: 64,
+        },
+    },
     // `A`: the uppercase heads, longest first.
-    (b"AccountKey=", KeyFamily::Azure, 40, KeyTailClass::Azure),
-    (b"AIza", KeyFamily::Google, 35, KeyTailClass::Shared),
-    (b"AKIA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"ASIA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"AGPA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"AIDA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"AIPA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"ANPA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"ANVA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"AROA", KeyFamily::Aws, 16, KeyTailClass::Aws),
-    (b"A3T", KeyFamily::Aws, 17, KeyTailClass::Aws),
-    // `a`, `f`, `w`, `c`, `x`, `y`: the single- and double-entry groups.
-    (b"azxdev_", KeyFamily::Minted, 20, KeyTailClass::Shared),
-    (b"ak-", KeyFamily::Modal, 20, KeyTailClass::Shared),
-    (b"fw-", KeyFamily::Fireworks, 20, KeyTailClass::Shared),
-    (b"fw_", KeyFamily::Fireworks, 20, KeyTailClass::Shared),
-    (b"wk-", KeyFamily::Modal, 20, KeyTailClass::Shared),
-    (b"wd-", KeyFamily::Minted, 43, KeyTailClass::Shared),
-    (b"w-", KeyFamily::Minted, 43, KeyTailClass::Shared),
-    (b"cn-", KeyFamily::Minted, 20, KeyTailClass::Shared),
-    (b"xai-", KeyFamily::Xai, 20, KeyTailClass::Shared),
-    (b"ya29.", KeyFamily::GcpOauth, 20, KeyTailClass::Shared),
+    KeyGrammar {
+        head: b"AccountKey=",
+        family: KeyFamily::Azure,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Azure,
+            min: 40,
+        },
+    },
+    KeyGrammar {
+        head: b"AIza",
+        family: KeyFamily::Google,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 35,
+        },
+    },
+    KeyGrammar {
+        head: b"AKIA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"ASIA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"AGPA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"AIDA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"AIPA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"ANPA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"ANVA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"AROA",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 16,
+        },
+    },
+    KeyGrammar {
+        head: b"A3T",
+        family: KeyFamily::Aws,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Aws,
+            min: 17,
+        },
+    },
+    // `a`, `f`, `w`, `c`, `x`, `y`, `n`, `h`, `S`, `r`, `_`: the single-
+    // and few-entry groups.
+    KeyGrammar {
+        head: b"azxdev_",
+        family: KeyFamily::Minted,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"ak-",
+        family: KeyFamily::Modal,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"fw-",
+        family: KeyFamily::Fireworks,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"fw_",
+        family: KeyFamily::Fireworks,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"whsec_",
+        family: KeyFamily::WebhookSecret,
+        tail: KeyTail::Run {
+            class: KeyTailClass::WebhookWhsec,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"whsk_",
+        family: KeyFamily::WebhookSecret,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Azure,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"wk-",
+        family: KeyFamily::Modal,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"wd-",
+        family: KeyFamily::Minted,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 43,
+        },
+    },
+    KeyGrammar {
+        head: b"w-",
+        family: KeyFamily::Minted,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 43,
+        },
+    },
+    // `cn-`: the Cennan PAT's segmented grammar FIRST (the more specific
+    // row), the legacy 20+ run second (a too-short or unsegmented
+    // candidate falls through to it). `KeyFamily::Minted` is frozen here.
+    KeyGrammar {
+        head: b"cn-",
+        family: KeyFamily::Minted,
+        tail: KeyTail::Split {
+            first: KeyTailClass::Shared,
+            first_width: 12,
+            delim: b'.',
+            second: KeyTailClass::Shared,
+            second_min: 43,
+        },
+    },
+    KeyGrammar {
+        head: b"cn-",
+        family: KeyFamily::Minted,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"xai-",
+        family: KeyFamily::Xai,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"ya29.",
+        family: KeyFamily::GcpOauth,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Shared,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"npm_",
+        family: KeyFamily::Npm,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 36,
+        },
+    },
+    KeyGrammar {
+        head: b"hf_",
+        family: KeyFamily::HuggingFace,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 20,
+        },
+    },
+    KeyGrammar {
+        head: b"SG.",
+        family: KeyFamily::SendGrid,
+        tail: KeyTail::Split {
+            first: KeyTailClass::Shared,
+            first_width: 22,
+            delim: b'.',
+            second: KeyTailClass::Shared,
+            second_min: 43,
+        },
+    },
+    KeyGrammar {
+        head: b"rk_live_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
+    KeyGrammar {
+        head: b"rk_test_",
+        family: KeyFamily::Stripe,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Alnum,
+            min: 24,
+        },
+    },
     // `_`: the single-entry evidence-pass group (the GitLab
     // session-cookie marker on the Azure alphabet).
-    (
-        b"_gitlab_session=",
-        KeyFamily::GitLab,
-        40,
-        KeyTailClass::Azure,
-    ),
+    KeyGrammar {
+        head: b"_gitlab_session=",
+        family: KeyFamily::GitLab,
+        tail: KeyTail::Run {
+            class: KeyTailClass::Azure,
+            min: 40,
+        },
+    },
 ];
 
-/// One head-byte group's `(start, len)` range in [`KEY_FAMILIES`],
+/// One head-byte group's `(start, len)` range in [`KEY_GRAMMARS`],
 /// derived from the table at compile time (const evaluation walks it),
 /// so the ranges can never go stale against the rows they slice. The
 /// derivation assumes the group is CONTIGUOUS (first row with the
 /// head through the last), which is the table's stated layout and what
-/// the `anchor_buckets_slice_the_family_table` test pins; a
+/// the `anchor_buckets_slice_the_grammar_table` test pins; a
 /// non-contiguous spelling would slice wrong rows and fail it.
 const fn bucket_range(head: u8) -> (usize, usize) {
     let mut start = usize::MAX;
     let mut len = 0usize;
     let mut i = 0usize;
-    while i < KEY_FAMILIES.len() {
-        if KEY_FAMILIES[i].0[0] == head {
+    while i < KEY_GRAMMARS.len() {
+        if KEY_GRAMMARS[i].head[0] == head {
             if start == usize::MAX {
                 start = i;
             }
@@ -1496,12 +2200,12 @@ const fn bucket_range(head: u8) -> (usize, usize) {
 }
 
 /// The head-byte groups the anchor dispatch slices out, in the order
-/// [`is_key_anchor`] spells them. `B` and `-` carry no table rows (the
-/// JWT and PEM marker grammars own those heads) and every other byte's
-/// group is derived by [`bucket_range`]. A `match` on the byte, not a
-/// 256-entry range table: the table would put a load→load pair (range
-/// entry, then the row slice) on the walk's carried chain at every
-/// anchor, and the arm compares stay off it (the same reasoning
+/// [`is_key_anchor`] spells them. `B`, `x`, `X` and `-` carry no table rows
+/// (the JWT, Slack and PEM marker grammars own those heads) and every
+/// other byte's group is derived by [`bucket_range`]. A `match` on the
+/// byte, not a 256-entry range table: the table would put a load→load
+/// pair (range entry, then the row slice) on the walk's carried chain at
+/// every anchor, and the arm compares stay off it (the same reasoning
 /// [`chunk_by_segment_impl`]'s `ASCII_WS` comment carries for its own
 /// break check).
 const G_BUCKET: (usize, usize) = bucket_range(b'g');
@@ -1513,10 +2217,15 @@ const W_BUCKET: (usize, usize) = bucket_range(b'w');
 const C_BUCKET: (usize, usize) = bucket_range(b'c');
 const X_BUCKET: (usize, usize) = bucket_range(b'x');
 const Y_BUCKET: (usize, usize) = bucket_range(b'y');
+const P_BUCKET: (usize, usize) = bucket_range(b'p');
+const R_BUCKET: (usize, usize) = bucket_range(b'r');
+const N_BUCKET: (usize, usize) = bucket_range(b'n');
+const H_BUCKET: (usize, usize) = bucket_range(b'h');
+const S_UPPER_BUCKET: (usize, usize) = bucket_range(b'S');
 const UNDERSCORE_BUCKET: (usize, usize) = bucket_range(b'_');
 
-/// The family rows one scan position can reach: exactly the table rows
-/// whose prefix starts with that byte (a prefix whose head differs from
+/// The grammar rows one scan position can reach: exactly the table rows
+/// whose head starts with that byte (a head whose first byte differs from
 /// the position byte can never match there), in table order. This is
 /// the walk's per-anchor cost (one match arm plus the group's own
 /// `starts_with` compares, never a scan of the whole table), and it is
@@ -1524,7 +2233,7 @@ const UNDERSCORE_BUCKET: (usize, usize) = bucket_range(b'_');
 /// letters walk one to seven rows, a `-` (the PEM head, and the common
 /// dash of ordinary hyphenated text) walks none.
 #[inline]
-fn families_for_anchor(b: u8) -> &'static [(&'static [u8], KeyFamily, usize, KeyTailClass)] {
+pub(crate) fn grammars_for_anchor(b: u8) -> &'static [KeyGrammar] {
     let (start, len) = match b {
         b'g' => G_BUCKET,
         b's' => S_BUCKET,
@@ -1535,24 +2244,56 @@ fn families_for_anchor(b: u8) -> &'static [(&'static [u8], KeyFamily, usize, Key
         b'c' => C_BUCKET,
         b'x' => X_BUCKET,
         b'y' => Y_BUCKET,
+        b'p' => P_BUCKET,
+        b'r' => R_BUCKET,
+        b'n' => N_BUCKET,
+        b'h' => H_BUCKET,
+        b'S' => S_UPPER_BUCKET,
         b'_' => UNDERSCORE_BUCKET,
-        // `B` (JWT) and `-` (PEM) own no table rows; any other byte is
-        // not an anchor at all (is_key_anchor filtered it already).
+        // `B`/`x`/`-` own no table rows; any other byte is not an anchor
+        // at all (is_key_anchor filtered it already).
         _ => (0, 0),
     };
-    &KEY_FAMILIES[start..start + len]
+    &KEY_GRAMMARS[start..start + len]
 }
 
-/// The first bytes any family prefix (or the JWT/PEM marker) can start
-/// with: the per-byte dispatch that keeps the walk linear-cheap on
+/// The end offset of the grammar `grammar`'s match at `pos`, or `None`
+/// when the head does not sit there or the tail is not the shape.
+#[inline]
+pub(crate) fn grammar_match_at(bytes: &[u8], pos: usize, grammar: &KeyGrammar) -> Option<usize> {
+    if !bytes[pos..].starts_with(grammar.head) {
+        return None;
+    }
+    tail_end(bytes, pos + grammar.head.len(), grammar.tail)
+}
+
+/// The first bytes any family head (or the JWT/Slack/PEM marker) can
+/// start with: the per-byte dispatch that keeps the walk linear-cheap on
 /// prose (one `matches!` per byte; an anchor hit walks only its own
-/// head-byte group in [`KEY_FAMILIES`]). Every table prefix and both
-/// markers begin with one of these, so nothing is missed by the filter.
+/// head-byte group in [`KEY_GRAMMARS`]). Every table head and all three
+/// marker grammars begin with one of these, so nothing is missed by the
+/// filter.
 #[inline]
 fn is_key_anchor(b: u8) -> bool {
     matches!(
         b,
-        b'g' | b's' | b'a' | b'A' | b'f' | b'w' | b'c' | b'B' | b'x' | b'y' | b'-' | b'_'
+        b'g' | b's'
+            | b'a'
+            | b'A'
+            | b'f'
+            | b'w'
+            | b'c'
+            | b'p'
+            | b'r'
+            | b'n'
+            | b'h'
+            | b'S'
+            | b'B'
+            | b'x'
+            | b'X'
+            | b'y'
+            | b'-'
+            | b'_'
     )
 }
 
@@ -1576,6 +2317,9 @@ fn jwt_match_at(bytes: &[u8], start: usize) -> Option<usize> {
     for seg in 0..3 {
         let run_start = i;
         while i < bytes.len() && is_key_tail_byte(bytes[i]) {
+            if bytes[i] == b'-' && bytes[i..].starts_with(PEM_BEGIN_HEAD) {
+                break; // a PEM head is never JWT material (see `tail_run`)
+            }
             i += 1;
         }
         if i == run_start {
@@ -1591,6 +2335,128 @@ fn jwt_match_at(bytes: &[u8], start: usize) -> Option<usize> {
     Some(i)
 }
 
+/// Whether one ASCII literal byte matches `c` under CPython's Unicode
+/// `re.IGNORECASE`. Besides ASCII case pairs, Python's simple case folding
+/// admits exactly four non-ASCII codepoints for ASCII literals: `İ`/`ı` for
+/// `i`, `ſ` for `s`, and `K` for `k`.
+pub(crate) fn re_ignorecase_byte_matches(needle: u8, c: char) -> bool {
+    if c.is_ascii() {
+        return needle.eq_ignore_ascii_case(&(c as u8));
+    }
+    match needle.to_ascii_lowercase() {
+        b'i' => matches!(c, '\u{0130}' | '\u{0131}'),
+        b's' => c == '\u{017f}',
+        b'k' => c == '\u{212a}',
+        _ => false,
+    }
+}
+
+/// CPython-`IGNORECASE` prefix test at `at`, returning the byte end because
+/// a non-ASCII fold can be wider than its ASCII literal. `at` may be any
+/// byte offset in the caller's scan; non-boundaries simply cannot match.
+pub(crate) fn starts_with_re_ci(text: &str, at: usize, needle: &[u8]) -> Option<usize> {
+    if !text.is_char_boundary(at) {
+        return None;
+    }
+    let mut end = at;
+    for &literal in needle {
+        let c = text[end..].chars().next()?;
+        if !re_ignorecase_byte_matches(literal, c) {
+            return None;
+        }
+        end += c.len_utf8();
+    }
+    Some(end)
+}
+
+/// CPython-`IGNORECASE` suffix test ending at the character boundary `end`,
+/// returning the candidate's byte start. The needles are short, closed rule
+/// names, so this reverse walk is bounded exactly like the old byte compare.
+pub(crate) fn ends_with_re_ci(text: &str, end: usize, needle: &[u8]) -> Option<usize> {
+    debug_assert!(text.is_char_boundary(end));
+    let mut start = end;
+    for &literal in needle.iter().rev() {
+        let (i, c) = text[..start].char_indices().next_back()?;
+        if !re_ignorecase_byte_matches(literal, c) {
+            return None;
+        }
+        start = i;
+    }
+    Some(start)
+}
+
+/// The Slack family at one position: case-insensitive `xox`, one of
+/// `[abprso]` (case-insensitive), `-`, then one-or-more
+/// (digit-run + `-`) sections, then a final alphanumeric run of at
+/// least one char (detect-secrets' `xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+`
+/// under IGNORECASE, pinned verbatim — Slack's documented `xoxb-`/`xoxp-`
+/// prefixes and dash-separated section structure). The final run is
+/// maximal and its class consumes digits: a digit run NOT followed by a
+/// dash is where the final (secret) section starts, digit-led spellings
+/// included (`xoxb-1-23`, the modern bot-token layout's digit-led
+/// 32-char secret) — the run is rewound to the final class, not refused.
+/// A trailing digit run with NO dash-terminated section before it
+/// (`xoxb-123`) is still no match: the grammar needs one full
+/// digit-run+dash section first. Single-pass, no backtracking: the
+/// scanner never re-opens a consumed section (the pinned refusals
+/// `xoxb-1-2-3-`, `xoxb-1-2--3` — the greedy regex would backtrack a
+/// trailing dash run into the final class; the scanner's refusal is
+/// the pinned contract). The head follows the cited IGNORECASE rule's
+/// Unicode simple folds; the digit and final-run classes are ASCII only:
+/// Python's `\d` under the cited pattern would also match Unicode
+/// digits (`xoxb-١٢٣-…`), which the scanner refuses — the documented
+/// scanner/oracle divergence. Returns the matched head's byte length and
+/// the match END on success (a Unicode case fold can widen the head).
+pub(crate) fn slack_match_at(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut head_end = starts_with_re_ci(text, pos, b"xox")?;
+    let family = text[head_end..].chars().next()?;
+    if !matches!(
+        family,
+        'a' | 'A' | 'b' | 'B' | 'p' | 'P' | 'r' | 'R' | 's' | 'S' | '\u{017f}' | 'o' | 'O'
+    ) {
+        return None;
+    }
+    head_end += family.len_utf8();
+    if bytes.get(head_end) != Some(&b'-') {
+        return None;
+    }
+    let head_len = head_end - pos;
+    let mut i = head_end + 1;
+    let mut sections = 0;
+    loop {
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_start {
+            break;
+        }
+        if bytes.get(i) != Some(&b'-') {
+            // A digit run not followed by a dash is where the FINAL
+            // section starts: the cited grammar's final `[a-z0-9]+`
+            // class consumes digits, so the final (secret) section may
+            // open with a digit run (`xoxb-1-23`, the modern bot-token
+            // layout's digit-led 32-char secret). Rewind the run — the
+            // final-run class re-consumes it below — rather than
+            // refusing the token: refusing here leaked every token
+            // whose final section starts with a digit (RT-SLACK-1).
+            i = digits_start;
+            break;
+        }
+        i += 1;
+        sections += 1;
+    }
+    if sections == 0 {
+        return None;
+    }
+    let final_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    (i > final_start).then_some((head_len, i))
+}
+
 /// The PEM label word class: `[A-Za-z0-9]`, ASCII only, so the marker
 /// parse walks raw bytes.
 #[inline]
@@ -1600,17 +2466,20 @@ fn is_pem_word_byte(b: u8) -> bool {
 
 /// One PEM label production, `<words> PRIVATE KEY-----` (or the PGP
 /// spelling `<words> PRIVATE KEY BLOCK-----`), at `words_start` (the
-/// first byte after `-----BEGIN ` or `-----END `): one-or-more
-/// `[A-Za-z0-9]+` words, single-space separated, then the fixed tail,
-/// the FIRST position where a complete word is followed by a tail
-/// winning (so `RSA` in `RSA PRIVATE KEY-----` is the words; a doubled
-/// space, a non-word byte, or a missing tail fails the marker, and the
-/// PKCS#8 bare `BEGIN PRIVATE KEY` header with it: no algorithm words,
-/// a new-evidence decision like any other family shape). The `BLOCK`
-/// close is the PGP private-key label's own (`PGP PRIVATE KEY BLOCK`);
-/// both closes share the head ` PRIVATE KEY`, and the byte after that
-/// head selects between them, so one fused check answers both at each
-/// word end. Returns the words end and the marker end.
+/// first byte after `-----BEGIN ` or `-----END `): zero or more
+/// `[A-Za-z0-9]+` words, single-space separated, then the fixed tail, the
+/// FIRST position where a word boundary is followed by a tail winning
+/// (so `RSA` in `RSA PRIVATE KEY-----` is the words; a doubled space, a
+/// non-word byte, or a missing tail fails the marker). The zero-word
+/// spelling is RFC 7468 §4's PKCS#8 label (`-----BEGIN PRIVATE KEY-----`,
+/// <https://www.rfc-editor.org/rfc/rfc7468#section-4>): the label carries
+/// no algorithm words, so the run walk starts at a close, not at a word.
+/// The `BLOCK` close is the PGP private-key label's own (`PGP PRIVATE
+/// KEY BLOCK`) and still requires at least one word; only the plain
+/// close has a zero-word spelling. Both closes share the head ` PRIVATE
+/// KEY`, and the byte after that head selects between them, so one fused
+/// check answers both at each word end. Returns the words end and the
+/// marker end.
 pub(crate) fn pem_marker_end(bytes: &[u8], words_start: usize) -> Option<(usize, usize)> {
     // Both closes share the head " PRIVATE KEY"; the byte after it
     // selects which one can follow, so the two never compete at one
@@ -1623,6 +2492,15 @@ pub(crate) fn pem_marker_end(bytes: &[u8], words_start: usize) -> Option<(usize,
     const HEAD: &[u8] = b" PRIVATE KEY";
     const DASHES: &[u8] = b"-----";
     const BLOCK: &[u8] = b" BLOCK-----";
+    // The zero-word close at `words_start` itself: the RFC 7468 PKCS#8
+    // label, whose head has no separating space because there is no word
+    // to separate it from. Only the plain close is valid here: `PRIVATE
+    // KEY BLOCK` belongs to the PGP label and still requires its `PGP`
+    // (or another algorithm) word below.
+    const PKCS8: &[u8] = b"PRIVATE KEY-----";
+    if bytes[words_start..].starts_with(PKCS8) {
+        return Some((words_start, words_start + PKCS8.len()));
+    }
     let mut p = words_start;
     loop {
         let w = p;
@@ -1632,20 +2510,38 @@ pub(crate) fn pem_marker_end(bytes: &[u8], words_start: usize) -> Option<(usize,
         if w == p {
             return None; // an empty word: the label ran out or doubled its space
         }
-        if bytes[p..].starts_with(HEAD) {
-            let q = p + HEAD.len();
-            if bytes[q..].starts_with(DASHES) {
-                return Some((p, q + DASHES.len()));
-            }
-            if bytes[q..].starts_with(BLOCK) {
-                return Some((p, q + BLOCK.len()));
-            }
+        if let Some(end) = pem_close_end(bytes, p, HEAD, DASHES, BLOCK) {
+            return Some((p, end));
         }
         if p >= bytes.len() || bytes[p] != b' ' {
             return None;
         }
         p += 1;
     }
+}
+
+/// The close tail at `at`: `head` immediately followed by the plain
+/// dashes or by `BLOCK-----`. Returns the marker end (one past the
+/// tail) when either holds.
+#[inline]
+fn pem_close_end(
+    bytes: &[u8],
+    at: usize,
+    head: &[u8],
+    dashes: &[u8],
+    block: &[u8],
+) -> Option<usize> {
+    if !bytes[at..].starts_with(head) {
+        return None;
+    }
+    let q = at + head.len();
+    if bytes[q..].starts_with(dashes) {
+        return Some(q + dashes.len());
+    }
+    if bytes[q..].starts_with(block) {
+        return Some(q + block.len());
+    }
+    None
 }
 
 /// The PEM family at one position, over a hoisted END-literal index:
@@ -1660,42 +2556,91 @@ pub(crate) fn pem_marker_end(bytes: &[u8], words_start: usize) -> Option<(usize,
 /// is the constant `PEM` (never input material, so the report's offset
 /// map collapses the whole token to the replaced span's end). Returns
 /// the match END on success.
+///
+/// `truncate_through_eof` is the `pem_key_truncated` lane: when the BEGIN
+/// header parses and NO matching END exists, the match runs through the
+/// end of the text instead of refusing — a truncated key dump never
+/// leaves raw key bytes behind. The lane is a SUPERSET of the plain one
+/// (a complete block keeps its normal span either way), so selecting both
+/// runs this one fused scan.
 /// `index` is the pass's one `-----END ` sweep (see `pem_end_index`),
 /// built lazily here on the first VALID header (headers are rare;
 /// dashes are not — an eager sweep would tax every dash-bearing
-/// input). Each BEGIN then pays one hash probe on its words and one
-/// binary search inside that words' bucket — bucket membership IS
-/// words equality, so the first entry at or past the body start is the
-/// match by construction, and ENDs belonging to earlier blocks (before
-/// the body start) or to other words are never touched. A pass costs
-/// O(ENDs) to build plus O(log ENDs) per BEGIN: a flood of distinct
-/// BEGIN words against mismatched ENDs — the shape the old per-words
-/// failure memo degraded super-linearly on (~2.87 exponent measured) —
-/// is now a lookup that misses. The one canonical spelling, the
-/// secret-token scanner's `pem_key` grammar reuses it verbatim (the
-/// keys rule's own marker machinery, shared not duplicated).
+/// input). Each BEGIN then pays one hash probe on its words and walks
+/// that words' cursor forward — bucket membership IS words equality, so
+/// the first candidate at or past the body start is the match by
+/// construction, and ENDs belonging to earlier blocks (before the body
+/// start) are passed once and never revisited. A pass costs O(ENDs) to
+/// build plus O(ENDs) over all of its BEGINs, so a same-label flood (n
+/// unmatched ENDs, then n complete blocks) stays linear instead of
+/// paying a search per BEGIN; a flood of distinct BEGIN words against
+/// mismatched ENDs — the shape the old per-words failure memo degraded
+/// super-linearly on (~2.87 exponent measured) — is a probe that
+/// misses. The one canonical spelling, the secret-token scanner's
+/// `pem_key` grammar reuses it verbatim (the keys rule's own marker
+/// machinery, shared not duplicated).
 pub(crate) fn pem_match_at(
     bytes: &[u8],
     start: usize,
     index: &mut Option<PemEndIndex>,
+    truncate_through_eof: bool,
 ) -> Option<usize> {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    if !bytes[start..].starts_with(BEGIN) {
+    if !bytes[start..].starts_with(PEM_BEGIN_HEAD) {
         return None;
     }
-    let (words_end, body_start) = pem_marker_end(bytes, start + BEGIN.len())?;
-    let words = &bytes[start + BEGIN.len()..words_end];
+    let (words_end, body_start) = pem_marker_end(bytes, start + PEM_BEGIN_HEAD.len())?;
+    let words = &bytes[start + PEM_BEGIN_HEAD.len()..words_end];
     let ends = index.get_or_insert_with(|| pem_end_index(bytes));
-    let bucket = ends.get(words)?;
-    let first = bucket.partition_point(|&(cand, _)| cand < body_start);
-    bucket.get(first).map(|&(_, end)| end)
+    match ends.first_at_or_after(words, body_start) {
+        Some(end) => Some(end),
+        None if truncate_through_eof => Some(bytes.len()),
+        None => None,
+    }
 }
 
-/// The END-literal index's shape: parsed END words → that words'
-/// `(candidate, marker_end)` pairs in increasing candidate order.
+/// One parsed-END label's candidates — `(candidate, marker_end)` pairs in
+/// increasing candidate order, one left-to-right sweep filling them —
+/// plus the cursor the scan walks them with.
+#[derive(Default)]
+struct PemEnds {
+    pairs: Vec<(usize, usize)>,
+    /// The candidate the next lookup starts from. BEGIN body starts
+    /// arrive in NONdecreasing order in both passes (the scan resumes at
+    /// each match's end), so the cursor only ever advances and every
+    /// candidate is compared once per pass — the amortization that keeps
+    /// a same-label flood linear. A caller that asked out of order would
+    /// still get the leftmost answer, never a later one: see
+    /// [`PemEnds::first_at_or_after`]'s rewind.
+    cursor: usize,
+}
+
+/// The END-literal index: parsed END words → that words' candidates.
 /// Byte-vec keys are sound — the word class is ASCII-only
 /// (`is_pem_word_byte`), so the raw marker bytes hash as themselves.
-pub(crate) type PemEndIndex = HashMap<Vec<u8>, Vec<(usize, usize)>>;
+pub(crate) struct PemEndIndex {
+    buckets: HashMap<Vec<u8>, PemEnds>,
+}
+
+impl PemEndIndex {
+    /// The marker end of the first candidate for `words` at or past
+    /// `body_start`.
+    fn first_at_or_after(&mut self, words: &[u8], body_start: usize) -> Option<usize> {
+        let bucket = self.buckets.get_mut(words)?;
+        if bucket.cursor > 0 && bucket.pairs[bucket.cursor - 1].0 >= body_start {
+            // The cursor is already past the answer: a query whose body
+            // start moved BACKWARD (no in-tree caller — both scans are
+            // left-to-right). Rewind by binary search so the answer is
+            // still the leftmost candidate; a later one could skip the
+            // very END that closes this block.
+            bucket.cursor = bucket.pairs.partition_point(|&(cand, _)| cand < body_start);
+        } else {
+            while bucket.cursor < bucket.pairs.len() && bucket.pairs[bucket.cursor].0 < body_start {
+                bucket.cursor += 1;
+            }
+        }
+        bucket.pairs.get(bucket.cursor).map(|&(_, end)| end)
+    }
+}
 
 /// The pass's one `-----END ` sweep, bucketed by parsed words: every
 /// position where the END literal opens AND the marker after it parses,
@@ -1704,12 +2649,14 @@ pub(crate) type PemEndIndex = HashMap<Vec<u8>, Vec<(usize, usize)>>;
 /// fills them). Built lazily on the first valid PEM header (headers are
 /// rare; dashes are not — an eager sweep would tax every dash-bearing
 /// input), then shared by every BEGIN in the pass: a BEGIN pays one
-/// hash probe plus a binary search inside its bucket, never a re-scan
-/// of the suffix. A candidate whose words do not parse is dropped at
-/// build time — BEGIN-independently, it can never match any BEGIN.
+/// hash probe plus a cursor step, never a re-scan of the suffix. A
+/// candidate whose words do not parse is dropped at build time —
+/// BEGIN-independently, it can never match any BEGIN.
 pub(crate) fn pem_end_index(bytes: &[u8]) -> PemEndIndex {
     const END_HEAD: &[u8] = b"-----END ";
-    let mut ends: PemEndIndex = HashMap::new();
+    let mut ends = PemEndIndex {
+        buckets: HashMap::new(),
+    };
     let mut q = 0;
     while q < bytes.len() {
         let Some(rel) = memchr(b'-', &bytes[q..]) else {
@@ -1721,74 +2668,57 @@ pub(crate) fn pem_end_index(bytes: &[u8]) -> PemEndIndex {
             && let Some((words_end, end)) = pem_marker_end(bytes, cand + END_HEAD.len())
         {
             let bucket = ends
+                .buckets
                 .entry(bytes[cand + END_HEAD.len()..words_end].to_vec())
                 .or_default();
-            // The invariant the lookup's partition_point leans on: one
-            // left-to-right sweep fills every bucket in increasing
-            // candidate order (debug-only: free in release).
+            // The invariant the cursor leans on: one left-to-right
+            // sweep fills every bucket in increasing candidate order
+            // (debug-only: free in release).
             debug_assert!(
-                bucket.last().is_none_or(|&(last_cand, _)| last_cand < cand),
+                bucket
+                    .pairs
+                    .last()
+                    .is_none_or(|&(last_cand, _)| last_cand < cand),
                 "END bucket out of candidate order"
             );
-            bucket.push((cand, end));
+            bucket.pairs.push((cand, end));
         }
     }
     ends
 }
 
-/// Whether `pos` opens the PEM BEGIN marker head (`-----BEGIN `)
-/// directly after a dash run or a shared close — the boundary-rule
-/// carve-out for PEM blocks glued to a preceding block's END marker:
-/// `-` is a key-tail byte, so every dash of a preceding block's
-/// `-----END …-----` close reads as mid-token material and the next
-/// block's head glued to that run never scans (`END
-/// CERTIFICATE----------BEGIN …`: the whole RSA key survives). The
-/// head's own dash run is armor, not a word's fragment — PEM is the
-/// only family anchoring on `-` — and the block grammar self-validates
-/// (both markers, same words), so a dash immediately before the head is
-/// a CLEAN boundary, the same formatting-material reasoning as
-/// `escape_ends_before`, one byte class over.
+/// Whether `pos` opens the PEM BEGIN marker head (`-----BEGIN `) — the
+/// boundary rule's carve-out. `-` is a key-tail byte, and PEM is the only
+/// family anchoring on one, so a head glued to preceding key material
+/// reads as mid-token and never scans on its own: a preceding block's
+/// `-----END …-----` close is a dash run of key-tail material (the
+/// cert-then-key bundle with the newline squeezed out), a shared close
+/// puts the previous label's last word directly before the head, and a
+/// vendor token's tail sits there just as easily. All three are one
+/// class: a `-----BEGIN ` literal is a CLEAN boundary, the same
+/// formatting-material reasoning as `escape_ends_before`, one byte class
+/// over.
 ///
-/// Two armor spellings carve, both pinned:
+/// The glue byte's CLASS is deliberately not consulted — any key-tail
+/// byte carves, not only a PEM word byte. A token tail ending in `_`,
+/// `+`, `/`, `=` or `.` puts exactly that byte before the head, and
+/// asking for a word byte there resurrected the leak this carve exists
+/// to close (`github_pat_…=-----BEGIN …`: the header is right there and
+/// the body verbatim). What the carve opens, the block grammar closes:
+/// `pem_match_at` still requires both valid markers with equal words, so
+/// the only input this redacts past the plain word-boundary rule is a
+/// complete, self-validating private-key block glued to preceding
+/// material.
 ///
-/// * *dash run* — a dash directly before the head: the previous
-///   block's own close run serving as armor beyond the head's five
-///   (`END CERTIFICATE----------BEGIN …`).
-/// * *shared close* — the head's dash run IS the preceding close's, a
-///   PEM word byte directly before it (`…CERTIFICATE-----BEGIN …`,
-///   `-----END-----BEGIN …`, a word-glued head generally): the close's
-///   five dashes double as the head's five, so no dash of its own
-///   precedes it. The carve fires on ANY word byte directly before the
-///   head — the carve only opens the boundary, and the PEM match it
-///   leads to still
-///   requires the full block grammar (both markers, same words), so
-///   the only input this redacts past the old behavior is a complete,
-///   self-validating private-key block whose head was word-glued.
-///   Linear-cheap by the same argument as the marker parse: BEGIN
-///   heads never overlap (each ends in a space), so every byte is
-///   walked once.
-///
-/// Still mid-token (pinned): any run too short to spell the head at
-/// all — no `-----BEGIN ` literal exists to carve. Only BEGIN is
-/// carved: the END half never anchors the walk (`pem_end_index` sweeps
-/// every dash boundary-rule-free), and a real key tail directly before
-/// `-----BEGIN` keeps its own maximal-run match (the tail charset
-/// includes `-`, so the key match swallows the glue and the head).
+/// Still mid-token (pinned): any run too short to spell the head at all —
+/// no `-----BEGIN ` literal exists to carve. Only the head is carved:
+/// the END half never anchors the walk (`pem_end_index` sweeps every
+/// dash boundary-rule-free). And no non-PEM tail may consume a head —
+/// see [`PEM_BEGIN_HEAD`]: without that cut the run swallows the head and
+/// this carve never gets a position to fire at.
 #[inline]
-pub(crate) fn pem_head_after_dash_run(bytes: &[u8], pos: usize) -> bool {
-    if !bytes[pos..].starts_with(b"-----BEGIN ") {
-        return false;
-    }
-    if bytes[pos - 1] == b'-' {
-        return true; // dash run: the close's armor beyond the head's own five
-    }
-    if !is_pem_word_byte(bytes[pos - 1]) {
-        return false;
-    }
-    // Shared close: any word byte directly before the head carves —
-    // the block grammar downstream self-validates the match, so the
-    // lookback this once paid can never sharpen the decision.
-    true
+pub(crate) fn pem_begin_head_at(bytes: &[u8], pos: usize) -> bool {
+    bytes[pos..].starts_with(PEM_BEGIN_HEAD)
 }
 
 /// The keys pass: every leftmost match of a family grammar becomes
@@ -1806,9 +2736,8 @@ pub(crate) fn pem_head_after_dash_run(bytes: &[u8], pos: usize) -> bool {
 /// `\xHH`, `\NNN`, `\X`; see `escape_ends_before`) or an ANSI CSI
 /// sequence (see `ansi_csi_ends_before`), whose tail byte is
 /// formatting material and the head after it a fresh start, OR the
-/// position opens a PEM BEGIN head after a dash run or shared close
-/// (see `pem_head_after_dash_run`: the previous block's close armor is
-/// not a word). The check sits
+/// position opens a PEM BEGIN head (see `pem_begin_head_at`: armor and
+/// glued key material are not a word). The check sits
 /// ahead of the grammar tries because it is the cheap arm (one table
 /// load, one more on a non-hex tail) while the tries are a handful of
 /// prefix compares: prose and dash runs are anchor-dense and
@@ -1827,6 +2756,7 @@ pub enum SpanKind {
     Email,
     Phone,
     Key(KeyFamily),
+    Structured(StructuredRule),
 }
 
 /// One substitution a recorded pass made, in the pass's OWN input
@@ -1838,8 +2768,9 @@ pub enum SpanKind {
 /// no preimage and collapses to the replaced span's end (see
 /// `map_back`). Tokens that keep nothing (PEM, and a domestic phone
 /// token whose head digits are the area code) carry `verbatim_len` 0;
-/// no later match can land inside a head anyway (every token's `~`
-/// blocks the walk-back).
+/// A later match can land inside a verbatim head (an email domain can
+/// spell a phone number or structured identifier), which is why that
+/// half needs affine mapping rather than collapsing to the source end.
 pub struct PassEdit {
     pub start: usize,
     pub end: usize,
@@ -1856,7 +2787,7 @@ pub struct PassEdit {
 pub struct PassRec {
     pub edits: Vec<PassEdit>,
     pub kinds: Vec<SpanKind>,
-    pub skipped: [usize; 14],
+    pub skipped: [usize; KEY_FAMILY_COUNT],
 }
 
 /// The keys pass core: every leftmost match of a family grammar over
@@ -1872,7 +2803,7 @@ pub struct PassRec {
 fn keys_pass_impl<'a>(
     text: &'a str,
     salt: &str,
-    mask: u16,
+    mask: u32,
     rec: Option<&mut PassRec>,
 ) -> Cow<'a, str> {
     let bytes = text.as_bytes();
@@ -1896,9 +2827,9 @@ fn keys_pass_impl<'a>(
         // a complete escape sequence (`%XX`, `\uXXXX`, `\xHH`, `\NNN`,
         // `\X`; see `escape_ends_before`), whose tail byte is formatting
         // material and the head after it a fresh start, OR the position
-        // opens a PEM BEGIN head after a dash run (see
-        // `pem_head_after_dash_run`: the previous block's close armor is
-        // not a word). Checked here,
+        // opens a PEM BEGIN head (see
+        // `pem_begin_head_at`: armor and glued key material are not a
+        // word). Checked here,
         // ahead of the family walk, because the walk is the expensive
         // arm (a handful of prefix compares) and the boundary check is
         // one table load plus, on a non-hex tail, one more: prose and
@@ -1908,39 +2839,35 @@ fn keys_pass_impl<'a>(
             && is_key_tail_byte(bytes[pos - 1])
             && !escape_ends_before(bytes, pos)
             && !ansi_csi_ends_before(bytes, pos)
-            && !pem_head_after_dash_run(bytes, pos)
+            && !pem_begin_head_at(bytes, pos)
         {
             pos += 1; // a mid-token prefix: the boundary rule (an escape
             // sequence's tail byte is formatting, not a word; a PEM head
-            // after a dash run is armor, not one either)
+            // is armor, not one either)
             continue;
         }
         // (family, verbatim prefix length in the token, match end). The
         // verbatim length is the matched head's own length for the
-        // table/JWT families (the token keeps the head verbatim) and 0
-        // for PEM (the token's `PEM` is a constant).
+        // table/JWT/Slack families (the token keeps the head verbatim) and
+        // 0 for PEM (the token's `PEM` is a constant).
         let mut hit: Option<(KeyFamily, usize, usize)> = None;
-        for &(prefix, family, min_tail, class) in families_for_anchor(b) {
-            if !bytes[pos..].starts_with(prefix) {
-                continue;
-            }
-            let tail_start = pos + prefix.len();
-            let mut tail_end = tail_start;
-            let class_ok = tail_predicate(class);
-            while tail_end < bytes.len() && class_ok(bytes[tail_end]) {
-                tail_end += 1;
-            }
-            if tail_end - tail_start >= min_tail {
-                hit = Some((family, prefix.len(), tail_end));
+        for grammar in grammars_for_anchor(b) {
+            if let Some(end) = grammar_match_at(bytes, pos, grammar) {
+                hit = Some((grammar.family, grammar.head.len(), end));
                 break;
             }
-            // A too-short tail falls through to the shorter prefixes.
+            // A too-short tail falls through to the shorter heads.
         }
         if hit.is_none() && b == b'B' {
             hit = jwt_match_at(bytes, pos).map(|end| (KeyFamily::Jwt, b"Bearer".len(), end));
         }
+        if hit.is_none() && matches!(b, b'x' | b'X') {
+            hit =
+                slack_match_at(text, pos).map(|(head_len, end)| (KeyFamily::Slack, head_len, end));
+        }
         if hit.is_none() && b == b'-' {
-            hit = pem_match_at(bytes, pos, &mut pem_ends).map(|end| (KeyFamily::Pem, 0, end));
+            hit =
+                pem_match_at(bytes, pos, &mut pem_ends, false).map(|end| (KeyFamily::Pem, 0, end));
         }
         let Some((family, verbatim_len, end)) = hit else {
             pos += 1;
@@ -1985,31 +2912,772 @@ fn keys_pass_impl<'a>(
     }
 }
 
+// --- The structured rules: checksum- or structurally-validated
+// identifiers (opt-in) -------------------------------------------------
+//
+// `contact_email`/`contact_phone` are shape grammars: a phone number is a
+// digit run in a NANP spelling, and the rule is deliberately recall-biased.
+// Payment cards, national identity numbers, bank accounts and network
+// addresses cannot be told apart from order numbers and build versions by
+// shape alone, so these four rules are OPT-IN and every one of them
+// validates a checksum or a registry constraint before it fires. They are
+// also the rules most likely to be wrong in the expensive direction (a
+// visa card number that reaches telemetry), so each failure of validation
+// leaves the candidate in clear rather than redacting half of it: the
+// grammars are anchored at clean boundaries and validated whole.
+
+/// One opt-in structured rule. The discriminant is the selection-mask bit
+/// (`StructuredRules`), the name is the report's span `type` and the
+/// `rules=` spelling, and the token prefix is the non-secret label that
+/// tells the operator WHAT was redacted (`cc`/`ssn`/`iban`/`ipv4` — the
+/// digest alone would make a 16-digit card and a 16-digit build id
+/// indistinguishable).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StructuredRule {
+    Iban,
+    CreditCard,
+    UsSsn,
+    Ipv4,
+}
+
+impl StructuredRule {
+    /// Every rule in the canonical PRECEDENCE order — `iban`, then
+    /// `credit_card`, `us_ssn`, `ipv4` — which is also the order the
+    /// `PII_RULES_STRUCTURED` preset and the pass try them at a shared
+    /// start position.
+    pub const ALL: [StructuredRule; 4] = [
+        StructuredRule::Iban,
+        StructuredRule::CreditCard,
+        StructuredRule::UsSsn,
+        StructuredRule::Ipv4,
+    ];
+
+    /// The `rules=`/report name: the closed set's spelling.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            StructuredRule::Iban => "iban",
+            StructuredRule::CreditCard => "credit_card",
+            StructuredRule::UsSsn => "us_ssn",
+            StructuredRule::Ipv4 => "ipv4",
+        }
+    }
+
+    /// The token's non-secret head: `iban~<12hex>` and kin.
+    pub const fn token_prefix(&self) -> &'static str {
+        match self {
+            StructuredRule::Iban => "iban",
+            StructuredRule::CreditCard => "cc",
+            StructuredRule::UsSsn => "ssn",
+            StructuredRule::Ipv4 => "ipv4",
+        }
+    }
+
+    /// The selection-mask bit for this rule.
+    pub(crate) const fn bit(&self) -> u8 {
+        1u8 << (*self as u8)
+    }
+}
+
+/// The number of structured rules: the per-rule count arrays' width
+/// (`StructuredRule::ALL` order).
+pub const STRUCTURED_RULE_COUNT: usize = StructuredRule::ALL.len();
+
+/// Which structured rules a call applies: a private bit set over
+/// [`StructuredRule::ALL`] (no public bit arithmetic — the binding walks
+/// `rules=` names into it). The default `rules=None` selection is
+/// [`StructuredRules::NONE`]: these rules are opt-in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StructuredRules(u8);
+
+impl StructuredRules {
+    /// No structured rule: the `rules=None` default.
+    pub const NONE: Self = Self(0);
+    /// Every structured rule (`PII_RULES_STRUCTURED` / `PII_RULES_ALL`).
+    pub const ALL: Self = Self((1u8 << STRUCTURED_RULE_COUNT) - 1);
+
+    /// The selection with `rule` added.
+    pub const fn with(self, rule: StructuredRule) -> Self {
+        Self(self.0 | rule.bit())
+    }
+
+    /// Whether `rule` is selected.
+    pub const fn contains(self, rule: StructuredRule) -> bool {
+        self.0 & rule.bit() != 0
+    }
+
+    /// Whether no rule is selected (the pass is the identity).
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The selection one [`StructuredRule::name`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        StructuredRule::ALL
+            .into_iter()
+            .find(|rule| rule.name() == name)
+            .map(|rule| Self::NONE.with(rule))
+    }
+}
+
+/// The ISO 13616 IBAN prefix/length table: each country code with the
+/// total IBAN length (country code + check digits + BBAN) the registry
+/// assigns it. Sorted by code for the scanner's binary search, and pinned
+/// entry-by-entry by `the_iban_table_is_sorted_unique_and_plausible`.
+///
+/// The 89 registry rows are the SWIFT IBAN registry's lengths (registry
+/// v101: `AD 24`, `DE 22`, `NO 15`, …), verified entry-for-entry against
+/// python-stdnum's `iban.dat` transcription of that registry with zero
+/// mismatches, and further cross-checked by the 55 published example
+/// IBANs in `iban_mod97_accepts_the_published_examples` — an example only
+/// validates when BOTH its length here and its MOD-97 are right.
+///
+/// The table also carries the 22 prefixes in national use OUTSIDE that
+/// registry (AO, BF, BJ, CF, CG, CI, CM, CV, DZ, GA, GQ, GW, IR, KM, MA,
+/// MG, ML, MZ, NE, SN, TD, TG): omitting a prefix here is a MISSED
+/// REDACTION for that country,
+/// so the table is recall-biased the same way the vendor grammars are,
+/// and `iban_mod97` still has to pass for the candidate to fire.
+const IBAN_LENGTHS: [(&str, u8); 111] = [
+    ("AD", 24),
+    ("AE", 23),
+    ("AL", 28),
+    ("AO", 25),
+    ("AT", 20),
+    ("AZ", 28),
+    ("BA", 20),
+    ("BE", 16),
+    ("BF", 28),
+    ("BG", 22),
+    ("BH", 22),
+    ("BI", 27),
+    ("BJ", 28),
+    ("BR", 29),
+    ("BY", 28),
+    ("CF", 27),
+    ("CG", 27),
+    ("CH", 21),
+    ("CI", 28),
+    ("CM", 27),
+    ("CR", 22),
+    ("CV", 25),
+    ("CY", 28),
+    ("CZ", 24),
+    ("DE", 22),
+    ("DJ", 27),
+    ("DK", 18),
+    ("DO", 28),
+    ("DZ", 26),
+    ("EE", 20),
+    ("EG", 29),
+    ("ES", 24),
+    ("FI", 18),
+    ("FK", 18),
+    ("FO", 18),
+    ("FR", 27),
+    ("GA", 27),
+    ("GB", 22),
+    ("GE", 22),
+    ("GI", 23),
+    ("GL", 18),
+    ("GQ", 27),
+    ("GR", 27),
+    ("GT", 28),
+    ("GW", 25),
+    ("HN", 28),
+    ("HR", 21),
+    ("HU", 28),
+    ("IE", 22),
+    ("IL", 23),
+    ("IQ", 23),
+    ("IR", 26),
+    ("IS", 26),
+    ("IT", 27),
+    ("JO", 30),
+    ("KM", 27),
+    ("KW", 30),
+    ("KZ", 20),
+    ("LB", 28),
+    ("LC", 32),
+    ("LI", 21),
+    ("LT", 20),
+    ("LU", 20),
+    ("LV", 21),
+    ("LY", 25),
+    ("MA", 28),
+    ("MC", 27),
+    ("MD", 24),
+    ("ME", 22),
+    ("MG", 27),
+    ("MK", 19),
+    ("ML", 28),
+    ("MN", 20),
+    ("MR", 27),
+    ("MT", 31),
+    ("MU", 30),
+    ("MZ", 25),
+    ("NE", 28),
+    ("NI", 28),
+    ("NL", 18),
+    ("NO", 15),
+    ("OM", 23),
+    ("PK", 24),
+    ("PL", 28),
+    ("PS", 29),
+    ("PT", 25),
+    ("QA", 29),
+    ("RO", 24),
+    ("RS", 22),
+    ("RU", 33),
+    ("SA", 24),
+    ("SC", 31),
+    ("SD", 18),
+    ("SE", 24),
+    ("SI", 19),
+    ("SK", 24),
+    ("SM", 27),
+    ("SN", 28),
+    ("SO", 23),
+    ("ST", 25),
+    ("SV", 28),
+    ("TD", 27),
+    ("TG", 28),
+    ("TL", 23),
+    ("TN", 24),
+    ("TR", 26),
+    ("UA", 29),
+    ("VA", 22),
+    ("VG", 24),
+    ("XK", 20),
+    ("YE", 30),
+];
+
+/// The registered total length for a two-letter IBAN country code.
+fn iban_country_length(code: &[u8]) -> Option<u8> {
+    IBAN_LENGTHS
+        .binary_search_by(|(c, _)| c.as_bytes().cmp(code))
+        .ok()
+        .map(|i| IBAN_LENGTHS[i].1)
+}
+
+/// ISO/IEC 7812 Luhn: is `candidate` a Luhn-valid number? The candidate
+/// spells ASCII digits with OPTIONAL single ASCII space/hyphen separators
+/// (`4111-1111-1111-1111`), which is how a card is printed; every other
+/// byte (a second separator in a row, a leading or trailing separator, a
+/// non-ASCII digit) makes it not a number at all, so a caller validating
+/// an arbitrary candidate fails closed.
+///
+/// The checksum only: how many digits a caller requires is its grammar's
+/// business (the `credit_card` rule wants 13..=19), which is what lets
+/// `CompiledRedactor`'s `luhn` validator reuse this over its own spans.
+/// Pure integer arithmetic, one pass to read the digits and one to fold
+/// them — the `luhn_digits` helper.
+pub fn luhn(candidate: &str) -> bool {
+    let mut digits = [0u8; 32];
+    let mut count = 0;
+    let mut after_separator = true; // a leading separator is not a number
+    for b in candidate.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                let Some(slot) = digits.get_mut(count) else {
+                    return false; // longer than any number this validates
+                };
+                *slot = b - b'0';
+                count += 1;
+                after_separator = false;
+            }
+            b' ' | b'-' => {
+                if after_separator {
+                    return false; // doubled, leading or separating-nothing
+                }
+                after_separator = true;
+            }
+            _ => return false,
+        }
+    }
+    if count < 2 || after_separator {
+        return false;
+    }
+    luhn_digits(digits.get(..count).unwrap_or(&digits))
+}
+
+/// The Luhn fold over already-validated decimal digits: double every
+/// second digit from the right, subtract 9 from the doubled values that
+/// overflow a digit, and require the total to end in zero.
+fn luhn_digits(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = u32::from(d);
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// ISO 13616 IBAN validation: the `[A-Z]{2}\d{2}` country/check head, the
+/// country's registered total length, single-space grouping only, and the
+/// MOD-97 check over the rotated spelling (the four head characters moved
+/// to the tail and every letter expanded to its two-digit base-36 value)
+/// equal to 1. Lowercase is refused: an IBAN is uppercase by definition,
+/// and accepting lowercase would make the country/length table guess.
+///
+/// MOD-97 is computed INCREMENTALLY — one running remainder below 97,
+/// multiplied by 10 per digit or 100 per letter — so no bigint is needed
+/// and the cost is linear in the candidate.
+pub fn iban_mod97(candidate: &str) -> bool {
+    let mut chars = [0u8; 34];
+    let mut count = 0;
+    let mut after_space = true; // a leading space is not an IBAN
+    for b in candidate.bytes() {
+        match b {
+            b'A'..=b'Z' | b'0'..=b'9' => {
+                let Some(slot) = chars.get_mut(count) else {
+                    return false; // longer than the IBAN maximum
+                };
+                *slot = b;
+                count += 1;
+                after_space = false;
+            }
+            b' ' => {
+                if after_space || count < 4 {
+                    return false; // doubled, leading, or inside the country/check head
+                }
+                after_space = true;
+            }
+            _ => return false,
+        }
+    }
+    if after_space || count < 15 {
+        return false;
+    }
+    let head = chars.get(..count).unwrap_or(&chars);
+    if !(head[0].is_ascii_uppercase() && head[1].is_ascii_uppercase()) {
+        return false;
+    }
+    if !(head[2].is_ascii_digit() && head[3].is_ascii_digit()) {
+        return false;
+    }
+    let code = &head[..2];
+    match iban_country_length(code) {
+        Some(len) if usize::from(len) == count => {}
+        _ => return false,
+    }
+    let mut remainder = 0u32;
+    for &b in head[4..].iter().chain(head[..4].iter()) {
+        if b.is_ascii_digit() {
+            remainder = (remainder * 10 + u32::from(b - b'0')) % 97;
+        } else {
+            remainder = (remainder * 100 + u32::from(b - b'A') + 10) % 97;
+        }
+    }
+    remainder == 1
+}
+
+/// Strict dotted-quad IPv4: exactly four decimal octets of one to three
+/// ASCII digits with no leading `+`/`-`/spaces, each in `0..=255`.
+/// Leading zeros are accepted (`010` is the decimal 10) because the shape
+/// is unambiguous once the value is checked; anything else — three
+/// octets, a fifth, `256`, a non-ASCII digit — is not an address.
+pub fn ipv4(candidate: &str) -> bool {
+    let mut octets = 0u32;
+    let mut value = 0u32;
+    let mut digits = 0u32;
+    for b in candidate.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                digits += 1;
+                if digits > 3 {
+                    return false;
+                }
+                value = value * 10 + u32::from(b - b'0');
+            }
+            b'.' => {
+                if digits == 0 || octets == 3 || value > 255 {
+                    return false;
+                }
+                octets += 1;
+                value = 0;
+                digits = 0;
+            }
+            _ => return false,
+        }
+    }
+    digits > 0 && octets == 3 && value <= 255
+}
+
+/// US Social Security Number structural validation: the dashed
+/// `AAA-GG-SSSS` spelling only (the SSA's own form; the undashed run is
+/// an ordinary nine-digit number and is deliberately not a match), with
+/// the SSA's assignment rules — area `001..=899` excluding `666` (never
+/// issued), group `01..=99`, serial `0001..=9999` — so the paper-format
+/// placeholders (`000-00-0000`, `666-…`, `9xx-…`) never fire.
+pub fn us_ssn(candidate: &str) -> bool {
+    let b = candidate.as_bytes();
+    if b.len() != 11 || b[3] != b'-' || b[6] != b'-' {
+        return false;
+    }
+    let mut n = [0u32; 9];
+    let mut k = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if i == 3 || i == 6 {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            return false;
+        }
+        n[k] = u32::from(c - b'0');
+        k += 1;
+    }
+    let area = n[0] * 100 + n[1] * 10 + n[2];
+    let group = n[3] * 10 + n[4];
+    let serial = n[5] * 1000 + n[6] * 100 + n[7] * 10 + n[8];
+    (1..=899).contains(&area) && area != 666 && group != 0 && serial != 0
+}
+
+/// The IBAN candidate at `start`: the country/length gate first (so the
+/// tail walk is bounded by the registry length, never by the text), then
+/// the alnum/single-space run, then `iban_mod97`. A glued alnum byte on
+/// either side is a mid-token fragment and never fires.
+fn iban_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let head = bytes.get(start..start + 4)?;
+    if !(head[0].is_ascii_uppercase() && head[1].is_ascii_uppercase()) {
+        return None;
+    }
+    if !(head[2].is_ascii_digit() && head[3].is_ascii_digit()) {
+        return None;
+    }
+    let want = usize::from(iban_country_length(&head[..2])?);
+    let mut i = start;
+    let mut count = 0;
+    let mut after_space = true;
+    while i < bytes.len() && count < want {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() {
+            count += 1;
+            i += 1;
+            after_space = false;
+        } else if b == b' ' && !after_space {
+            i += 1;
+            after_space = true;
+        } else {
+            return None;
+        }
+    }
+    if count != want || after_space {
+        return None;
+    }
+    if bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+        return None; // a longer alnum run: not this country's length
+    }
+    let candidate = text.get(start..i)?;
+    iban_mod97(candidate).then_some(i)
+}
+
+/// The `credit_card` candidate at `start`: a `13..=19`-digit run spelled
+/// with single optional space/hyphen separators, ending at a digit that no
+/// further digit follows, and Luhn-valid. Candidates are digit-group ends
+/// only, longest first, so the redaction boundary always falls between
+/// printed groups and never inside one — and a card followed by another
+/// number (`4111 1111 1111 1111 2025`) still matches the card, the
+/// failure mode a single maximal run has.
+fn credit_card_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && bytes[start - 1].is_ascii_digit() {
+        return None;
+    }
+    let mut i = start;
+    let mut digits = 0;
+    let mut best = None;
+    while i < bytes.len() && digits < 19 {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits += 1;
+            i += 1;
+            let group_end = bytes.get(i).is_none_or(|n| !n.is_ascii_digit());
+            if group_end && digits >= 13 && luhn(text.get(start..i)?) {
+                best = Some(i);
+            }
+        } else if matches!(b, b' ' | b'-')
+            && digits > 0
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            i += 1; // one separator between two digits is part of the spelling
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// The `us_ssn` candidate at `start`: the fixed 11-byte dashed spelling,
+/// `us_ssn`'s structural rules, and clean neighbours (no digit and no
+/// further dash group on either side, so a fragment of a longer
+/// number/date chain never fires).
+fn us_ssn_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && matches!(bytes[start - 1], b'0'..=b'9' | b'-') {
+        return None;
+    }
+    let end = start.checked_add(11)?;
+    let candidate = text.get(start..end)?;
+    if !us_ssn(candidate) {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|&b| b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// The `ipv4` candidate at `start`: four decimal octets joined by single
+/// dots, `ipv4`'s value check, and a clean START — no digit and no dot
+/// immediately before the candidate, so a fragment of a longer dotted
+/// numeral (`999.1.2.3.4`, `x256.0.0.1`) never fires and no chain is
+/// re-scanned from an interior position. The end only requires that no
+/// digit follows: a quad inside a longer dotted numeral is still a
+/// complete address (`1.2.3.4.5` redacts the quad and leaves `.5`),
+/// which is over-redaction in the safe direction — the alternative, a
+/// chain lookahead, makes the decision depend on bytes a neighbouring
+/// rule's redaction rewrites, and that is both a first-pass leak and a
+/// fixed-point violation (pinned by the idempotence tests).
+fn ipv4_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_digit() || prev == b'.' {
+            return None;
+        }
+    }
+    let mut i = start;
+    let mut octets = 0;
+    while octets < 4 {
+        let mut digits = 0;
+        while digits < 3 && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+            digits += 1;
+        }
+        if digits == 0 || bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        octets += 1;
+        if octets < 4 {
+            if bytes.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if bytes.get(i).is_some_and(|&b| b.is_ascii_digit()) {
+        return None;
+    }
+    let candidate = text.get(start..i)?;
+    ipv4(candidate).then_some(i)
+}
+
+/// One structured candidate at `start`, in the canonical precedence order
+/// (`iban` → `credit_card` → `us_ssn` → `ipv4`). The heads are disjoint —
+/// an IBAN opens on an uppercase letter, the rest on a digit — so the
+/// letter arm tries only the IBAN and the digit arm walks the other three.
+fn structured_match_at(
+    text: &str,
+    bytes: &[u8],
+    start: usize,
+    rules: StructuredRules,
+) -> Option<(StructuredRule, usize)> {
+    let b = bytes[start];
+    if b.is_ascii_uppercase() {
+        return rules
+            .contains(StructuredRule::Iban)
+            .then(|| iban_match_at(text, bytes, start))
+            .flatten()
+            .map(|end| (StructuredRule::Iban, end));
+    }
+    if !b.is_ascii_digit() {
+        return None;
+    }
+    if rules.contains(StructuredRule::CreditCard)
+        && let Some(end) = credit_card_match_at(text, bytes, start)
+    {
+        return Some((StructuredRule::CreditCard, end));
+    }
+    if rules.contains(StructuredRule::UsSsn)
+        && let Some(end) = us_ssn_match_at(text, bytes, start)
+    {
+        return Some((StructuredRule::UsSsn, end));
+    }
+    if rules.contains(StructuredRule::Ipv4)
+        && let Some(end) = ipv4_match_at(text, bytes, start)
+    {
+        return Some((StructuredRule::Ipv4, end));
+    }
+    None
+}
+
+/// The structured pass: every leftmost validated candidate becomes
+/// `<prefix>~<digest>` (`cc`/`ssn`/`iban`/`ipv4`), in ONE left-to-right
+/// walk over the selected rules. Skipping the whole matched span is what
+/// makes the pass strictly idempotent: no rule can fire inside a token it
+/// produced, and the phone pass that follows treats the token's
+/// `~<12hex>` tail as the breaker it already treats every other token
+/// tail as. Every scanner draws from a bounded window (the longest legal
+/// spelling is a 34-character grouped IBAN, 67 bytes), so the pass is
+/// O(n) even on separator floods. `Cow::Borrowed` when nothing fires.
+fn structured_pass_impl<'a>(
+    text: &'a str,
+    salt: &str,
+    rules: StructuredRules,
+    rec: Option<&mut PassRec>,
+) -> Cow<'a, str> {
+    if rules.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    let mut emitted = 0;
+    let mut out: Option<String> = None;
+    let mut rec = rec;
+    while pos < bytes.len() {
+        // A token's `~<12hex>` tail is DERIVED material, not input: step
+        // over the whole span so no candidate can open inside it — a
+        // digest hex run flowing into following text through a dot or a
+        // dash (`…cc~<12hex>.168.0.1` would otherwise re-fire as an
+        // address) — the phone pass's breaker rule. Every position is
+        // visited in order, so the `~` is always reached before the
+        // digest it opens; the token is a finished unit, so a real
+        // candidate after it starts its own clean run past the digest.
+        // This is what makes the pass a fixed point, and it costs one
+        // compare per position on prose.
+        if bytes[pos] == b'~'
+            && let Some(end) = token_span_end_at(text, pos)
+        {
+            pos = end;
+            continue;
+        }
+        let Some((rule, end)) = structured_match_at(text, bytes, pos, rules) else {
+            pos += 1;
+            continue;
+        };
+        let token = format!(
+            "{}~{}",
+            rule.token_prefix(),
+            token_digest(salt, &text[pos..end])
+        );
+        if let Some(r) = rec.as_deref_mut() {
+            r.edits.push(PassEdit {
+                start: pos,
+                end,
+                token: token.clone(),
+                verbatim_src: pos,
+                verbatim_len: 0,
+            });
+            r.kinds.push(SpanKind::Structured(rule));
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[emitted..pos]);
+        buf.push_str(&token);
+        emitted = end;
+        pos = end;
+    }
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut buf) => {
+            buf.push_str(&text[emitted..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
 /// Which rules a call applies. `scrub_pii` with no rule is the
 /// identity (the caller's `rules=[]`). `key_families` scopes the keys
 /// rule to a subset of families (the `families=` selection as a private
 /// mask over the scanner's family table — an implementation detail, no
 /// public bit arithmetic); it is meaningless when `keys` is false, and
 /// with `keys` true a zero mask selects nothing (the identity — the
-/// Python binding refuses that spelling outright).
-#[derive(Clone, Copy)]
+/// Python binding refuses that spelling outright). `structured` selects
+/// the opt-in checksum-validated rules ([`StructuredRules`]); the
+/// `rules=None` default is [`StructuredRules::NONE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PiiRules {
     pub email: bool,
     pub phone: bool,
     pub keys: bool,
-    pub key_families: u16,
+    pub key_families: u32,
+    pub structured: StructuredRules,
 }
 
 impl PiiRules {
-    /// The default `rules=None`: every rule in the canonical order —
-    /// keys first, then email, then phone — over every key family this
-    /// version knows.
+    /// The default `rules=None`: the canonical pipeline — keys first,
+    /// then email, then phone — over every key family this version
+    /// knows, and NO structured rule: those are opt-in through
+    /// [`StructuredRules`] / the Python `PII_RULES_STRUCTURED` preset,
+    /// so the default never redacts a plain number that happens to look
+    /// like a network address or a build id. (The name is historical:
+    /// it predates the keys and structured rules; it is NOT "every
+    /// rule".)
     pub const BOTH: PiiRules = PiiRules {
         email: true,
         phone: true,
         keys: true,
         key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::NONE,
     };
+}
+
+/// The `PII_RULES_DEFAULT` preset — what `rules=None` selects — as the
+/// exported tuple's exact membership and order (Addendum 9's spelling:
+/// the two contact rules, then the keys rule, NOT the canonical pipeline
+/// order; execution order and the preset's published spelling are
+/// deliberately separate contracts).
+pub const PII_RULES_DEFAULT_NAMES: [&str; 3] = ["contact_email", "contact_phone", "api_keys"];
+
+/// The `PII_RULES_STRUCTURED` preset: the four opt-in structured rules
+/// in their canonical precedence order [`StructuredRule::ALL`].
+pub const PII_RULES_STRUCTURED_NAMES: [&str; 4] = ["iban", "credit_card", "us_ssn", "ipv4"];
+
+/// The `PII_RULES_ALL` preset: every rule, in the canonical PIPELINE
+/// order (`api_keys` → `contact_email` → the structured pass →
+/// `contact_phone`). This tuple is also the accepted set the binding's
+/// unknown-name `ValueError` prints, so the message can never drift from
+/// what actually parses.
+pub const PII_RULES_ALL_NAMES: [&str; 7] = [
+    "api_keys",
+    "contact_email",
+    "iban",
+    "credit_card",
+    "us_ssn",
+    "ipv4",
+    "contact_phone",
+];
+
+/// The selection one [`PII_RULES_ALL_NAMES`] name stands for: the single
+/// rule alone, with every key family when the name is `api_keys` (the
+/// `families=` selection has no name spelling of its own).
+pub fn rules_from_name(name: &str) -> Option<PiiRules> {
+    let one = |email, phone, keys| PiiRules {
+        email,
+        phone,
+        keys,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::NONE,
+    };
+    match name {
+        "api_keys" => Some(one(false, false, true)),
+        "contact_email" => Some(one(true, false, false)),
+        "contact_phone" => Some(one(false, true, false)),
+        other => StructuredRules::from_name(other).map(|structured| PiiRules {
+            structured,
+            ..one(false, false, false)
+        }),
+    }
 }
 
 /// One pipeline stage's `Cow` fold: an inactive stage passes its input
@@ -2017,7 +3685,7 @@ impl PiiRules {
 /// the borrow, and over an `Owned` intermediate folds back into it —
 /// fired, its own output; unfired, the intermediate itself. Neither
 /// branch copies, the zero-copy discipline the two-stage spelling paid
-/// for, kept whole as the pipeline grew to three stages. Generic over
+/// for, kept whole as the pipeline grew to four stages. Generic over
 /// the pass so the keys stage can close over its family mask.
 fn fold_stage<'a, P>(mid: Cow<'a, str>, active: bool, mut pass: P, salt: &str) -> Cow<'a, str>
 where
@@ -2047,40 +3715,46 @@ where
 /// substitution over the whole string FIRST (a key's tail can spell a
 /// dash-separated domestic phone run and a whole key an email local
 /// part, so the credential must be eaten before the contact passes
-/// scan), then the email substitution over its result, then the phone
-/// substitution over that — each exactly once, no cascade — or
-/// whichever subset `rules` selects (the keys rule over whichever
-/// subset `rules.key_families` selects). The contact rules digest with
-/// `contact_salt` and the keys rule with `keys_salt`: the `salt=None`
-/// per-rule defaults (`DEFAULT_SALT` / `KEYS_DEFAULT_SALT`) never alias
-/// a contact digest with a key digest, an explicit string salts every
-/// rule alike, and `""` is unsalted for every rule. `Cow::Borrowed` —
-/// the identity path — exactly when no active rule matches (a skipped,
+/// scan), then the email substitution over its result, then the single
+/// structured pass over that (the opt-in checksum-validated rules, in
+/// their own `iban` → `credit_card` → `us_ssn` → `ipv4` precedence),
+/// then the phone substitution last — each exactly once, no cascade —
+/// or whichever subset `rules` selects (the keys rule over whichever
+/// subset `rules.key_families` selects). The structured pass runs
+/// BEFORE the phone pass so the domestic group re-cut cannot rewrite
+/// ten-digit windows inside a spaced IBAN; each structured token's
+/// `~<12hex>` tail is then a phone breaker.
+/// Every pass digests with the SAME `salt`: one unified tag at
+/// `salt=None` (the binding's `DEFAULT_SALT`) and an explicit string —
+/// `""` included — salts every rule alike. `Cow::Borrowed` — the
+/// identity path — exactly when no active rule matches (a skipped,
 /// unselected family still passes its bytes through untouched).
-pub fn scrub_pii<'a>(
-    text: &'a str,
-    rules: PiiRules,
-    contact_salt: &str,
-    keys_salt: &str,
-) -> Cow<'a, str> {
+pub fn scrub_pii<'a>(text: &'a str, rules: PiiRules, salt: &str) -> Cow<'a, str> {
     let mask = rules.key_families;
+    let structured = rules.structured;
     let after_keys = fold_stage(
         Cow::Borrowed(text),
         rules.keys,
         |t, s| keys_pass_impl(t, s, mask, None),
-        keys_salt,
+        salt,
     );
     let after_email = fold_stage(
         after_keys,
         rules.email,
         |t, s| email_pass_impl(t, s, None),
-        contact_salt,
+        salt,
+    );
+    let after_structured = fold_stage(
+        after_email,
+        !structured.is_empty(),
+        |t, s| structured_pass_impl(t, s, structured, None),
+        salt,
     );
     fold_stage(
-        after_email,
+        after_structured,
         rules.phone,
         |t, s| phone_pass_impl(t, s, None),
-        contact_salt,
+        salt,
     )
 }
 
@@ -2160,68 +3834,120 @@ pub struct ReportSpan {
 }
 
 /// The `scrub_pii_report` accounting, in pipeline order: the scrubbed
-/// text, the per-rule redacted counts, the per-family redacted counts
-/// (`key_counts`, `ALL` order) and skipped counts (`skipped_counts`,
-/// families NOT in the active selection that would have matched anyway
-/// — detection ran, redaction did not), and the redaction spans in
-/// input coordinates, ordered by start.
+/// text, the per-rule redacted counts (the two contact rules, the
+/// per-family key counts — `key_counts`, `ALL` order — and the per-rule
+/// structured counts — `structured_counts`, `StructuredRule::ALL`
+/// order), the per-family skipped counts (`skipped_counts`, families NOT
+/// in the active selection that would have matched anyway — detection
+/// ran, redaction did not), and the redaction spans in input
+/// coordinates, ordered by start.
 pub struct ScrubReport {
     pub text: String,
     pub email_count: usize,
     pub phone_count: usize,
-    pub key_counts: [usize; 14],
-    pub skipped_counts: [usize; 14],
+    pub key_counts: [usize; KEY_FAMILY_COUNT],
+    pub structured_counts: [usize; STRUCTURED_RULE_COUNT],
+    pub skipped_counts: [usize; KEY_FAMILY_COUNT],
     pub spans: Vec<ReportSpan>,
+}
+
+/// Merge the four already start-ordered pass streams in linear time.
+/// Iterating the heads in pass order preserves the old stable sort's
+/// keys < email < structured < phone order when starts tie.
+fn merge_report_passes(spans: Vec<ReportSpan>, lengths: [usize; 4]) -> Vec<ReportSpan> {
+    debug_assert_eq!(lengths.iter().sum::<usize>(), spans.len());
+    let mut ends = [0usize; 4];
+    let mut next = 0usize;
+    for (end, length) in ends.iter_mut().zip(lengths) {
+        next += length;
+        *end = next;
+    }
+    let mut cursors = [0, ends[0], ends[1], ends[2]];
+    let mut slots: Vec<Option<ReportSpan>> = spans.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(slots.len());
+    for _ in 0..slots.len() {
+        let mut winner: Option<(usize, usize)> = None;
+        for pass in 0..4 {
+            if cursors[pass] == ends[pass] {
+                continue;
+            }
+            let start = slots[cursors[pass]]
+                .as_ref()
+                .expect("each report slot is merged once")
+                .start;
+            if winner.is_none_or(|(best_start, _)| start < best_start) {
+                winner = Some((start, pass));
+            }
+        }
+        let (_, pass) = winner.expect("a non-empty merge has a remaining pass");
+        out.push(
+            slots[cursors[pass]]
+                .take()
+                .expect("each report slot is merged once"),
+        );
+        cursors[pass] += 1;
+    }
+    out
 }
 
 /// Scrub `text` exactly as `scrub_pii` would for the same arguments,
 /// and account for every redaction: the keys substitution over the
 /// input (its spans are already input coordinates), then the email
-/// substitution over its result, then the phone substitution over that
-/// — each pass recorded, each later span mapped back through the
-/// earlier passes' substitutions by `map_back`, the three span sets
-/// merged in start order. Counts and spans cover only ACTIVE rules; a
-/// skipped (unselected but matching) family counts in `skipped_counts`
-/// and leaves no span.
-pub fn scrub_pii_report(
-    text: &str,
-    rules: PiiRules,
-    contact_salt: &str,
-    keys_salt: &str,
-) -> ScrubReport {
+/// substitution over its result, then the structured substitution over
+/// that, then the phone substitution — each pass recorded, each later
+/// span mapped back through the earlier passes' substitutions by the
+/// `BackMap` cursor, the four span sets merged in start order. Counts
+/// and spans cover only ACTIVE rules; a skipped (unselected but
+/// matching) family counts in `skipped_counts` and leaves no span.
+pub fn scrub_pii_report(text: &str, rules: PiiRules, salt: &str) -> ScrubReport {
     // The same Cow fold as `scrub_pii` (one owned string out, zero
     // transient copies on clean input), each stage recorded.
     let mask = rules.key_families;
+    let structured = rules.structured;
     let mut krec = PassRec::default();
     let mut erec = PassRec::default();
+    let mut srec = PassRec::default();
     let mut prec = PassRec::default();
     let after_keys = fold_stage(
         Cow::Borrowed(text),
         rules.keys,
         |t, s| keys_pass_impl(t, s, mask, Some(&mut krec)),
-        keys_salt,
+        salt,
     );
     let after_email = fold_stage(
         after_keys,
         rules.email,
         |t, s| email_pass_impl(t, s, Some(&mut erec)),
-        contact_salt,
+        salt,
+    );
+    let after_structured = fold_stage(
+        after_email,
+        !structured.is_empty(),
+        |t, s| structured_pass_impl(t, s, structured, Some(&mut srec)),
+        salt,
     );
     let final_text = fold_stage(
-        after_email,
+        after_structured,
         rules.phone,
         |t, s| phone_pass_impl(t, s, Some(&mut prec)),
-        contact_salt,
+        salt,
     )
     .into_owned();
-    let mut key_counts = [0usize; 14];
+    let mut key_counts = [0usize; KEY_FAMILY_COUNT];
     for kind in &krec.kinds {
         if let SpanKind::Key(f) = kind {
             key_counts[*f as usize] += 1;
         }
     }
-    let mut spans: Vec<ReportSpan> =
-        Vec::with_capacity(krec.edits.len() + erec.edits.len() + prec.edits.len());
+    let mut structured_counts = [0usize; STRUCTURED_RULE_COUNT];
+    for kind in &srec.kinds {
+        if let SpanKind::Structured(r) = kind {
+            structured_counts[*r as usize] += 1;
+        }
+    }
+    let mut spans: Vec<ReportSpan> = Vec::with_capacity(
+        krec.edits.len() + erec.edits.len() + srec.edits.len() + prec.edits.len(),
+    );
     for (e, kind) in krec.edits.iter().zip(krec.kinds.iter()) {
         spans.push(ReportSpan {
             kind: *kind,
@@ -2239,23 +3965,49 @@ pub fn scrub_pii_report(
             end: kmap.map(e.end),
         });
     }
+    // The structured pass runs on the email pass's output: its spans map
+    // back through email, then through keys — the same two-hop shape the
+    // phone pass has always needed, one stage earlier.
+    let mut emap_s = BackMap::new(&erec.edits);
+    let mut kmap_s = BackMap::new(&krec.edits);
+    for (e, kind) in srec.edits.iter().zip(srec.kinds.iter()) {
+        let s1 = emap_s.map(e.start);
+        let e1 = emap_s.map(e.end);
+        spans.push(ReportSpan {
+            kind: *kind,
+            start: kmap_s.map(s1),
+            end: kmap_s.map(e1),
+        });
+    }
+    let mut smap = BackMap::new(&srec.edits);
     let mut emap = BackMap::new(&erec.edits);
     let mut kmap2 = BackMap::new(&krec.edits);
     for e in &prec.edits {
-        let s2 = emap.map(e.start);
-        let e2 = emap.map(e.end);
+        let s3 = smap.map(e.start);
+        let e3 = smap.map(e.end);
+        let s2 = emap.map(s3);
+        let e2 = emap.map(e3);
         spans.push(ReportSpan {
             kind: SpanKind::Phone,
             start: kmap2.map(s2),
             end: kmap2.map(e2),
         });
     }
-    spans.sort_by_key(|s| s.start); // stable: start ties keep keys<email<phone
+    let spans = merge_report_passes(
+        spans,
+        [
+            krec.edits.len(),
+            erec.edits.len(),
+            srec.edits.len(),
+            prec.edits.len(),
+        ],
+    );
     ScrubReport {
         text: final_text,
         email_count: erec.edits.len(),
         phone_count: prec.edits.len(),
         key_counts,
+        structured_counts,
         skipped_counts: krec.skipped,
         spans,
     }
@@ -2266,9 +4018,7 @@ mod tests {
     use super::*;
 
     fn scrub(text: &str, rules: PiiRules, salt: &str) -> String {
-        // (salt, salt): the unit lanes salt every rule alike — the
-        // per-rule None split has its own pins below.
-        scrub_pii(text, rules, salt, salt).into_owned()
+        scrub_pii(text, rules, salt).into_owned()
     }
 
     fn digest(salt: &str, matched: &str) -> String {
@@ -2286,6 +4036,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         for (text, groups) in [
             (
@@ -2329,6 +4080,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         for text in ["4111 1111 1111 1111", "415-555-2671-555-123-4567"] {
             assert_eq!(scrub(text, phone, ""), text);
@@ -2344,7 +4096,7 @@ mod tests {
     fn clean_input_is_identity() {
         let text = "plain prose, café, emoji \u{1f600}, digits 4096 and 1200";
         assert!(matches!(
-            scrub_pii(text, PiiRules::BOTH, DEFAULT_SALT, KEYS_DEFAULT_SALT),
+            scrub_pii(text, PiiRules::BOTH, DEFAULT_SALT),
             Cow::Borrowed(_)
         ));
     }
@@ -2360,8 +4112,8 @@ mod tests {
                     phone: false,
                     keys: false,
                     key_families: KEY_FAMILY_MASK_ALL,
+                    structured: StructuredRules::NONE,
                 },
-                "",
                 ""
             ),
             Cow::Borrowed(_)
@@ -2375,6 +4127,7 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(
             scrub("a@b.co", rules, ""),
@@ -2397,6 +4150,7 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         // The largest dot with a two-letter tail wins; the tail's own
         // trailing class bytes survive the match.
@@ -2423,6 +4177,7 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         // The first match ends before "9"; the resume makes "9" the next
         // local part.
@@ -2443,6 +4198,7 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(scrub("a@b.cö", rules, ""), "a@b.cö");
         assert_eq!(scrub("a@ö.co", rules, ""), "a@ö.co");
@@ -2458,6 +4214,7 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         for text in [
             r#""user@name"@example.com"#,
@@ -2466,7 +4223,7 @@ mod tests {
             "user@192.168.1.1",
         ] {
             assert!(
-                matches!(scrub_pii(text, rules, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
                 "{text}"
             );
         }
@@ -2484,13 +4241,11 @@ mod tests {
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         let dots: String = "a.".repeat(50_000);
         let non_match = format!("x@{dots}a");
-        assert!(matches!(
-            scrub_pii(&non_match, rules, "", ""),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(scrub_pii(&non_match, rules, ""), Cow::Borrowed(_)));
         let matched = format!("x@{dots}zz");
         let expected = format!("@{dots}zz~{}", digest("", &matched));
         assert_eq!(scrub(&matched, rules, ""), expected);
@@ -2503,6 +4258,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(
             scrub("+14155552671", rules, ""),
@@ -2528,6 +4284,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(
             scrub("read 4096 bytes in 1200 ms", rules, ""),
@@ -2545,6 +4302,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         let matched = "+4712345678 1234567890";
         assert_eq!(
@@ -2560,6 +4318,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(
             scrub("call +1 (415) 555-2671 , ok", rules, ""),
@@ -2574,6 +4333,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         assert_eq!(
             scrub("+1+4155552671", rules, ""),
@@ -2589,6 +4349,7 @@ mod tests {
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         }
     }
 
@@ -2754,7 +4515,7 @@ mod tests {
         );
         let twice = scrub(&once, PiiRules::BOTH, "");
         assert!(matches!(
-            scrub_pii(&twice, PiiRules::BOTH, "", ""),
+            scrub_pii(&twice, PiiRules::BOTH, ""),
             Cow::Borrowed(_)
         ));
     }
@@ -2813,7 +4574,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
         assert!(once.ends_with(" 4096 bytes in 1200 ms"), "{once}");
         let twice = scrub(&once, PiiRules::BOTH, "");
         assert!(matches!(
-            scrub_pii(&twice, PiiRules::BOTH, "", ""),
+            scrub_pii(&twice, PiiRules::BOTH, ""),
             Cow::Borrowed(_)
         ));
     }
@@ -2842,7 +4603,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             );
             let twice = scrub(&once, PiiRules::BOTH, "");
             assert!(
-                matches!(scrub_pii(&twice, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(&twice, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "no convergence in {twice:?}"
             );
         }
@@ -2852,7 +4613,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
     fn phone_only_stays_strictly_idempotent_with_domestic_matches() {
         let once = scrub("(415) 555-2671 415-555-2672 +14155552673", phone_only(), "");
         assert!(matches!(
-            scrub_pii(&once, phone_only(), "", ""),
+            scrub_pii(&once, phone_only(), ""),
             Cow::Borrowed(_)
         ));
     }
@@ -2883,9 +4644,10 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             phone: true,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         let once = scrub("+14155552671 +14155552672", rules, "");
-        assert!(matches!(scrub_pii(&once, rules, "", ""), Cow::Borrowed(_)));
+        assert!(matches!(scrub_pii(&once, rules, ""), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2895,11 +4657,12 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         let once = scrub("a@b.co9@x.yz", rules, "");
         let twice = scrub(&once, rules, "");
         assert_ne!(once, twice);
-        assert!(matches!(scrub_pii(&twice, rules, "", ""), Cow::Borrowed(_)));
+        assert!(matches!(scrub_pii(&twice, rules, ""), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2913,11 +4676,12 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             phone: false,
             keys: false,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         };
         let once = scrub("x@b.co@w.vu", rules, "");
         let twice = scrub(&once, rules, "");
         assert_ne!(once, twice);
-        assert!(matches!(scrub_pii(&twice, rules, "", ""), Cow::Borrowed(_)));
+        assert!(matches!(scrub_pii(&twice, rules, ""), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2941,11 +4705,11 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
         );
         let twice = scrub(&once, PiiRules::BOTH, "");
         assert!(
-            matches!(scrub_pii(&twice, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+            matches!(scrub_pii(&twice, PiiRules::BOTH, ""), Cow::Borrowed(_)),
             "no convergence in {twice:?}"
         );
         assert!(matches!(
-            scrub_pii("A@a.Az.A@a.Az", phone_only(), "", ""),
+            scrub_pii("A@a.Az.A@a.Az", phone_only(), ""),
             Cow::Borrowed(_)
         ));
     }
@@ -2958,7 +4722,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             format!("+1 ~{}", digest("", "+1 (415) 555-2671")),
         ] {
             assert!(
-                matches!(scrub_pii(&token, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(&token, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "{token}"
             );
         }
@@ -3011,6 +4775,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
             phone: false,
             keys: true,
             key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
         }
     }
 
@@ -3093,6 +4858,28 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             (format!("wd-{}", key_tail(43)), "wd-"),
             (format!("w-{}", key_tail(43)), "w-"),
             (format!("cn-{}", key_tail(20)), "cn-"),
+            // The Cennan segmented PAT: exactly 12 + `.` + 43+.
+            (format!("cn-{}.{}", key_tail(12), key_tail(43)), "cn-"),
+            // The 17-character Airtable ID plus the 64-hex secret.
+            (
+                format!("pat{}.{}", key_tail(14), "0123456789abcdef".repeat(4)),
+                "pat",
+            ),
+            (format!("SG.{}.{}", key_tail(22), key_tail(43)), "SG."),
+            (format!("whsec_{}", key_tail(24)), "whsec_"),
+            (format!("whsk_{}", key_tail(24)), "whsk_"),
+            (format!("hf_{}", key_tail(20)), "hf_"),
+            (format!("gsk_{}", key_tail(20)), "gsk_"),
+            (format!("npm_{}", key_tail(36)), "npm_"),
+            (format!("pypi-AgE{}", key_tail(50)), "pypi-AgE"),
+            (format!("sk_live_{}", key_tail(24)), "sk_live_"),
+            (format!("rk_test_{}", key_tail(24)), "rk_test_"),
+            // Slack's cited section grammar (digit sections + alnum final
+            // run), assembled at runtime.
+            (
+                "xoxb".to_string() + "-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv",
+                "xoxb",
+            ),
             (JWT.to_string(), "Bearer"),
             // Split across the concatenation: the joined shape trips
             // push protection (Amazon's documented example, not a
@@ -3106,6 +4893,12 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             (format!("ya29.{}", key_tail(20)), "ya29."),
             (pem_block("RSA"), "PEM"),
             (pem_block_close("PGP", " PRIVATE KEY BLOCK"), "PEM"),
+            // RFC 7468 §4's PKCS#8 label: zero algorithm words.
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7b\n-----END PRIVATE KEY-----"
+                    .to_string(),
+                "PEM",
+            ),
             (format!("AccountKey={}", azure_tail(44)), "AccountKey="),
         ]
     }
@@ -3130,6 +4923,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     #[test]
     fn key_non_matches_stay_identity() {
         let t48 = key_tail(48);
+        // Letters-only hex tails (`a`-`f`): no near-miss composes a
+        // domestic phone run, so each shape is inert to EVERY rule.
+        let hex64 = "abcdef".repeat(10) + "abcd";
+        let hex48 = "abcdef".repeat(8);
         for text in [
             format!("sk-{}", key_tail(19)),  // one under
             "sk-".to_string(),               // the bare prefix
@@ -3146,6 +4943,26 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             format!("wd-{}", key_tail(42)),
             format!("w-{}", key_tail(42)),
             format!("cn-{}", key_tail(19)),
+            // The segmented Cennan grammar's own near misses: 11 and 13
+            // leading chars, a 42-char secret.
+            format!("cn-{}.{}", key_tail(11), key_tail(43)),
+            format!("cn-{}.{}", key_tail(13), key_tail(43)),
+            format!("cn-{}.{}", key_tail(12), key_tail(42)),
+            // The new vendor grammars' one-under tails.
+            format!("pat{}.{}", key_tail(13), hex64),
+            format!("pat{}.{}", key_tail(14), hex48),
+            format!("SG.{}.{}", key_tail(21), key_tail(43)),
+            format!("SG.{}.{}", key_tail(22), key_tail(42)),
+            format!("whsec_{}", key_tail(23)),
+            format!("whsk_{}", key_tail(23)),
+            format!("hf_{}", key_tail(19)),
+            format!("gsk_{}", key_tail(19)),
+            format!("npm_{}", key_tail(35)),
+            format!("pypi-AgE{}", key_tail(49)),
+            format!("sk_live_{}", key_tail(23)),
+            // Identifier-shaped prose the alnum-only tails reject.
+            "hf_model_checkpoint_dir".to_string(),
+            "gsk_api_key_value".to_string(),
             format!("fw-{}", key_tail(19)),
             format!("ak-{}", key_tail(19)),
             format!("wk-{}", key_tail(19)),
@@ -3182,12 +4999,16 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 let full = pem_block("RSA");
                 full[..full.len() - "-----END RSA PRIVATE KEY-----".len()].to_string()
             }, // unterminated BEGIN
+            // Mismatched words: the first verifying END wins, a
+            // mismatched one is skipped.
             pem_block("RSA").replace(
                 "-----END RSA PRIVATE KEY-----",
                 "-----END EC PRIVATE KEY-----",
             ), // mismatched words
-            "-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7b\n-----END PRIVATE KEY-----"
-                .to_string(), // no algorithm words
+            // The bare PKCS#8 label is a MATCH now (RFC 7468 §4), so it
+            // is a positive vector; the doubled-space / hyphen /
+            // underscore labels below stay refused (the zero-word arm
+            // needs the head at the exact close position).
             "-----begin rsa private key-----\nMIIEpAIBAAKCAQEA7b\n-----end rsa private key-----"
                 .to_string(), // lowercase markers
             "-----BEGIN RSA  PRIVATE KEY-----\nMIIE\n-----END RSA  PRIVATE KEY-----".to_string(), // doubled space
@@ -3195,10 +5016,6 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 .to_string(), // hyphen word
             "-----BEGIN RSA_EC PRIVATE KEY-----\nMIIE\n-----END RSA_EC PRIVATE KEY-----"
                 .to_string(), // underscore word
-            // Split across the concatenation: the joined shape trips
-            // push protection (a synthetic vector, not a secret).
-            "xoxb-".to_string() + "123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUv", // Slack: excluded
-            "sk_test_51MZ".to_string() + "ABCDefghijklmnOP0123456789abcdefghiJ", // Stripe: excluded
             format!("xak-{t48}"), // mid-token prefix (the boundary rule)
             "bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.c2ln".to_string(), // lowercase marker
             // The non-secret cursor class: eyJ-shaped, never behind Bearer.
@@ -3211,7 +5028,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             "Bearer eyJhbGciOiJIUzI1Ni..dozjgNryP4J3".to_string(),
         ] {
             assert!(
-                matches!(scrub_pii(&text, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(&text, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "{text}"
             );
         }
@@ -3318,7 +5135,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             );
         }
         assert!(matches!(
-            scrub_pii(&format!("[31m{sk}"), keys_only(), "", ""),
+            scrub_pii(&format!("[31m{sk}"), keys_only(), ""),
             Cow::Borrowed(_)
         ));
         // The JWT marker grammar behind a CSI sequence fires too (the
@@ -3345,18 +5162,18 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // the head.
         let tail = key_tail(48);
         assert!(matches!(
-            scrub_pii(&format!("err:\\\\nsk-{tail}"), keys_only(), "", ""),
+            scrub_pii(&format!("err:\\\\nsk-{tail}"), keys_only(), ""),
             Cow::Borrowed(_)
         ));
         assert!(matches!(
-            scrub_pii(&format!("x%3sk-{tail}"), keys_only(), "", ""),
+            scrub_pii(&format!("x%3sk-{tail}"), keys_only(), ""),
             Cow::Borrowed(_)
         ));
         // A complete escape NOT directly before the head leaves the
         // intervening word letters between it and the head: the head is
         // still that word's fragment.
         assert!(matches!(
-            scrub_pii(&format!("x%41abcsk-{tail}"), keys_only(), "", ""),
+            scrub_pii(&format!("x%41abcsk-{tail}"), keys_only(), ""),
             Cow::Borrowed(_)
         ));
         // ...while the complete spelling right before the head fires.
@@ -3386,7 +5203,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // evidence: a documented non-match, the grammar closed on
         // evidence like the family set.
         assert!(matches!(
-            scrub_pii(&format!("\\cA{sk}"), keys_only(), "", ""),
+            scrub_pii(&format!("\\cA{sk}"), keys_only(), ""),
             Cow::Borrowed(_)
         ));
     }
@@ -3401,7 +5218,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             "C:\\Users\\n%41profiles",
         ] {
             assert!(
-                matches!(scrub_pii(text, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(text, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "{text}"
             );
         }
@@ -3420,7 +5237,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // secrets, and the label grammar names PRIVATE KEY.
         let public = pem_block_close("PGP", " PUBLIC KEY BLOCK");
         assert!(matches!(
-            scrub_pii(&public, keys_only(), "", ""),
+            scrub_pii(&public, keys_only(), ""),
             Cow::Borrowed(_)
         ));
     }
@@ -3448,7 +5265,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             let once = scrub(&key, PiiRules::BOTH, "");
             assert_eq!(once, format!("{prefix}~{}", digest("", &key)));
             assert!(
-                matches!(scrub_pii(&once, PiiRules::BOTH, "", ""), Cow::Borrowed(_)),
+                matches!(scrub_pii(&once, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "{once}"
             );
         }
@@ -3488,6 +5305,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 phone: true,
                 keys: false,
                 key_families: KEY_FAMILY_MASK_ALL,
+                structured: StructuredRules::NONE,
             },
             "",
         );
@@ -3508,32 +5326,22 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
-    fn the_default_salts_split_per_rule() {
-        // salt=None resolves per rule: the contact tag and the keys tag
-        // are different constants, and the pipeline threads them
-        // independently — a key digest can never alias a contact digest
-        // at the default settings.
-        assert_ne!(DEFAULT_SALT, KEYS_DEFAULT_SALT);
+    fn one_default_tag_salts_every_rule() {
+        // salt=None resolves to ONE tag for every rule: contacts and
+        // keys digest with the same constant, and an explicit string —
+        // "" included — salts every rule alike.
         let key = format!("sk-{}", key_tail(48));
         let text = format!("a@b.co {key}");
-        let out = scrub_pii(
-            text.as_str(),
-            PiiRules::BOTH,
-            DEFAULT_SALT,
-            KEYS_DEFAULT_SALT,
-        )
-        .into_owned();
+        let out = scrub_pii(text.as_str(), PiiRules::BOTH, DEFAULT_SALT).into_owned();
         assert_eq!(
             out,
             format!(
                 "@b.co~{} sk-~{}",
                 digest(DEFAULT_SALT, "a@b.co"),
-                digest(KEYS_DEFAULT_SALT, &key)
+                digest(DEFAULT_SALT, &key)
             )
         );
-        // An explicit string salts every rule alike; "" is unsalted for
-        // every rule.
-        let site = scrub_pii(text.as_str(), PiiRules::BOTH, "site", "site").into_owned();
+        let site = scrub_pii(text.as_str(), PiiRules::BOTH, "site").into_owned();
         assert_eq!(
             site,
             format!(
@@ -3546,39 +5354,42 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
 
     // --- Per-family selection and the report ---------------------------------
 
-    fn keys_with_mask(mask: u16) -> PiiRules {
+    fn keys_with_mask(mask: u32) -> PiiRules {
         PiiRules {
             email: false,
             phone: false,
             keys: true,
             key_families: mask,
+            structured: StructuredRules::NONE,
         }
     }
 
     #[test]
     fn the_table_is_longest_prefix_first() {
         // The table's one total order, pinned structurally: whenever
-        // one prefix is a proper prefix of another, the longer comes
-        // first — so a 14th nesting family has exactly one place to
+        // one head is a proper prefix of another, the longer comes
+        // first — so a new nesting family has exactly one place to
         // land, and drift fails here instead of as a fall-through
         // mystery. (The known nestings are the `sk-*` group and
         // `github_pat_`/`ghp_`.)
-        for (i, (a, _, _, _)) in KEY_FAMILIES.iter().enumerate() {
-            for (b, _, _, _) in &KEY_FAMILIES[i + 1..] {
-                // A shorter prefix before a longer one it opens is the
+        for (i, a) in KEY_GRAMMARS.iter().enumerate() {
+            for b in &KEY_GRAMMARS[i + 1..] {
+                // A shorter head before a longer one it opens is the
                 // misorder (the longer would never win); the reverse —
                 // the `sk-*` group, `github_pat_`/`ghp_` — is the
                 // discipline working.
                 assert!(
-                    !(b.starts_with(a) && a.len() < b.len()),
-                    "misordered nesting: {a:?} at {i} opens {b:?}"
+                    !(b.head.starts_with(a.head) && a.head.len() < b.head.len()),
+                    "misordered nesting: {:?} at {i} opens {:?}",
+                    a.head,
+                    b.head
                 );
             }
         }
     }
 
     #[test]
-    fn anchor_buckets_slice_the_family_table() {
+    fn anchor_buckets_slice_the_grammar_table() {
         // The head-byte groups the scan dispatches through are exactly
         // the table's rows for that head, in table order, contiguous
         // (the layout `bucket_range`'s (start, len) derivation assumes).
@@ -3587,11 +5398,11 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // reaching rows at the scan positions that byte gates.
         let mut seen = 0usize;
         for b in 0u8..=255 {
-            let bucket = families_for_anchor(b);
-            let expected: Vec<_> = KEY_FAMILIES
+            let bucket = grammars_for_anchor(b);
+            let expected: Vec<_> = KEY_GRAMMARS
                 .iter()
-                .filter(|(prefix, _, _, _)| prefix[0] == b)
-                .copied()
+                .filter(|g| g.head[0] == b)
+                .cloned()
                 .collect();
             assert_eq!(
                 bucket,
@@ -3602,14 +5413,14 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         }
         // Every row is reachable through exactly one bucket: the
         // dispatch cannot skip a family.
-        assert_eq!(seen, KEY_FAMILIES.len());
+        assert_eq!(seen, KEY_GRAMMARS.len());
         // The marker heads own no rows (pinned above by the bucket
-        // assertion), so the post-walk JWT/PEM tries are the only
+        // assertion), so the post-walk JWT/Slack/PEM tries are the only
         // grammars those heads ever reach; a future family row
-        // starting with either byte lands in its bucket and fails
+        // starting with one of those bytes lands in its bucket and fails
         // here only if the grouping is spelled wrong.
-        assert!(families_for_anchor(b'-').is_empty());
-        assert!(families_for_anchor(b'B').is_empty());
+        assert!(grammars_for_anchor(b'-').is_empty());
+        assert!(grammars_for_anchor(b'B').is_empty());
     }
 
     #[test]
@@ -3640,10 +5451,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         assert_eq!(KeyFamily::ALL.len(), KEY_FAMILY_NAMES.len());
         for (i, f) in KeyFamily::ALL.iter().enumerate() {
             assert_eq!(f.name(), KEY_FAMILY_NAMES[i]);
-            assert_eq!(f.bit(), 1u16 << i);
+            assert_eq!(f.bit(), 1u32 << i);
             assert_eq!(*f as usize, i);
         }
-        assert_eq!(KEY_FAMILY_MASK_ALL, (1u16 << 14) - 1);
+        assert_eq!(KEY_FAMILY_MASK_ALL, (1u32 << 23) - 1);
     }
 
     #[test]
@@ -3796,6 +5607,93 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn a_non_pem_tail_is_cut_at_a_pem_head() {
+        // A tail class that holds `-` must not consume an adjacent
+        // block's head: the run stops there, the vendor span ends before
+        // the armor, and the block still matches whole. Swallowing the
+        // head instead left the body verbatim (the scan resumed at the
+        // space inside the header, where no `-----BEGIN ` literal is).
+        let block = pem_block("RSA");
+        let pat = format!("github_pat_{}", key_tail(22));
+        let text = format!("{pat}{block}");
+        assert_eq!(
+            scrub(&text, keys_only(), ""),
+            format!("github_pat_~{}PEM~{}", digest("", &pat), digest("", &block))
+        );
+        // The cut is on the HEAD, not on a preceding run's width: a tail
+        // ending in dashes of its OWN keeps them, the armor stays whole.
+        let tail = format!("github_pat_{}--", key_tail(20));
+        let trailing = format!("{tail}{block}");
+        assert_eq!(
+            scrub(&trailing, keys_only(), ""),
+            format!(
+                "github_pat_~{}PEM~{}",
+                digest("", &tail),
+                digest("", &block)
+            )
+        );
+    }
+
+    #[test]
+    fn pem_end_cursor_answers_a_backward_query_with_the_leftmost_end() {
+        // Both passes ask in increasing body-start order and the cursor's
+        // amortization leans on it; a backward query (no in-tree caller)
+        // must still answer the LEFTMOST candidate at or past the body
+        // start — a later END would skip the marker that closes the
+        // block and leak the body.
+        let block = pem_block("K");
+        let text = format!("{block}\n{block}");
+        let bytes = text.as_bytes();
+        let mut index = None;
+        let second = block.len() + 1;
+        assert_eq!(
+            pem_match_at(bytes, second, &mut index, false),
+            Some(text.len())
+        );
+        assert_eq!(pem_match_at(bytes, 0, &mut index, false), Some(block.len()));
+    }
+
+    #[test]
+    fn pem_end_cursor_advances_once_per_candidate() {
+        // The state machine the amortization leans on, pinned
+        // structurally: a monotone sweep of same-label BEGINs leaves the
+        // cursor on the last answer, having advanced one candidate at a
+        // time and never moved backward. This does NOT prove the
+        // asymptote — no wall-clock cell can see a log factor here (the
+        // binary-search version ran a 20k-block same-label flood in
+        // 1.05-1.20x the control's per-byte time, so a timing cell would
+        // pass on it), and a `#[cfg(test)]` probe counter in the hot
+        // path was rejected as instrumentation. What it does pin: one
+        // cursor advance per candidate, and the bucket order the
+        // advance leans on (the END sweep's own debug_assert).
+        const UNUSABLE: usize = 4;
+        const BLOCKS: usize = 3;
+        let block = pem_block("K");
+        let flood = "-----END K PRIVATE KEY-----\n".repeat(UNUSABLE);
+        let text = format!("{flood}{block}{block}{block}");
+        let bytes = text.as_bytes();
+        let mut index = None;
+        let mut pos = flood.len();
+        let mut matched = 0;
+        while let Some(end) = pem_match_at(bytes, pos, &mut index, false) {
+            pos = end;
+            matched += 1;
+        }
+        assert_eq!(matched, BLOCKS);
+        let bucket = index
+            .as_ref()
+            .expect("a matched block builds the index")
+            .buckets
+            .get(b"K".as_slice())
+            .expect("every parsed END is bucketed by its words");
+        assert_eq!(bucket.pairs.len(), UNUSABLE + BLOCKS);
+        // Six advances for seven candidates: the cursor stops ON the
+        // answer it returned, so the last candidate is the one it sits
+        // at rather than one it passed.
+        assert_eq!(bucket.cursor, UNUSABLE + BLOCKS - 1);
+    }
+
+    #[test]
     fn pem_crlf_and_glued_mismatched_ends_match_whole() {
         // CRLF endings: \r is body material on both sides of the block.
         let block =
@@ -3829,12 +5727,12 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                       -----END EC PRIVATE KEY-----\n\
                       -----END RSA PRIVATE KEY-----";
         let no_pem = KEY_FAMILY_MASK_ALL & !KeyFamily::Pem.bit();
-        let rep = scrub_pii_report(nested, keys_with_mask(no_pem), "", "");
+        let rep = scrub_pii_report(nested, keys_with_mask(no_pem), "");
         assert_eq!(rep.skipped_counts[KeyFamily::Pem as usize], 1);
         assert_eq!(rep.skipped_counts.iter().sum::<usize>(), 1);
         assert_eq!(rep.spans.len(), 0);
         // Selected again: one redaction, one span.
-        let rep = scrub_pii_report(nested, keys_only(), "", "");
+        let rep = scrub_pii_report(nested, keys_only(), "");
         assert_eq!(rep.key_counts[KeyFamily::Pem as usize], 1);
         assert_eq!(rep.spans.len(), 1);
     }
@@ -3866,10 +5764,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // marker parse: no match, the text survives whole.
         let text =
             "-----BEGIN R\u{00e9}S PRIVATE KEY-----\nbody\n-----END R\u{00e9}S PRIVATE KEY-----";
-        assert!(matches!(
-            scrub_pii(text, keys_only(), "", ""),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(scrub_pii(text, keys_only(), ""), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -3922,6 +5817,60 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn the_report_merge_preserves_pass_order_at_equal_starts() {
+        let spans = vec![
+            ReportSpan {
+                kind: SpanKind::Key(KeyFamily::OpenAi),
+                start: 4,
+                end: 6,
+            },
+            ReportSpan {
+                kind: SpanKind::Key(KeyFamily::OpenAi),
+                start: 8,
+                end: 9,
+            },
+            ReportSpan {
+                kind: SpanKind::Email,
+                start: 4,
+                end: 7,
+            },
+            ReportSpan {
+                kind: SpanKind::Email,
+                start: 9,
+                end: 10,
+            },
+            ReportSpan {
+                kind: SpanKind::Structured(StructuredRule::CreditCard),
+                start: 4,
+                end: 5,
+            },
+            ReportSpan {
+                kind: SpanKind::Phone,
+                start: 4,
+                end: 8,
+            },
+            ReportSpan {
+                kind: SpanKind::Phone,
+                start: 10,
+                end: 11,
+            },
+        ];
+
+        let merged = merge_report_passes(spans, [2, 2, 1, 2]);
+        assert_eq!(
+            merged.iter().map(|span| span.start).collect::<Vec<_>>(),
+            [4, 4, 4, 4, 8, 9, 10]
+        );
+        assert!(matches!(merged[0].kind, SpanKind::Key(KeyFamily::OpenAi)));
+        assert!(matches!(merged[1].kind, SpanKind::Email));
+        assert!(matches!(
+            merged[2].kind,
+            SpanKind::Structured(StructuredRule::CreditCard)
+        ));
+        assert!(matches!(merged[3].kind, SpanKind::Phone));
+    }
+
+    #[test]
     fn the_report_counts_spans_and_sorts() {
         // The assembly contract, byte coordinates: keys spans direct,
         // email spans mapped through the keys edits, phone spans through
@@ -3929,13 +5878,13 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // counts, skipped in ALL order.
         let key = format!("sk-{}", key_tail(48));
         let text = format!("a@b.co {key} 415-555-2671");
-        let rep = scrub_pii_report(&text, PiiRules::BOTH, "", "");
+        let rep = scrub_pii_report(&text, PiiRules::BOTH, "");
         assert_eq!(rep.text, scrub(&text, PiiRules::BOTH, ""));
         assert_eq!(rep.email_count, 1);
         assert_eq!(rep.phone_count, 1);
         assert_eq!(rep.key_counts[KeyFamily::OpenAi as usize], 1);
         assert_eq!(rep.key_counts.iter().sum::<usize>(), 1);
-        assert_eq!(rep.skipped_counts, [0; 14]);
+        assert_eq!(rep.skipped_counts, [0; KEY_FAMILY_COUNT]);
         // Sorted by start: the email span [0,6) first, then the key
         // span, then the phone span (mapped through the keys edit's
         // delta back to its input position).
@@ -3968,7 +5917,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         let a = format!("sk-{}", key_tail(48));
         let b = format!("fw-{}", key_tail(48));
         let text = format!("{a} {b} a@b.co");
-        let rep = scrub_pii_report(&text, PiiRules::BOTH, "", "");
+        let rep = scrub_pii_report(&text, PiiRules::BOTH, "");
         assert_eq!(rep.spans.len(), 3);
         let email_at = a.len() + 1 + b.len() + 1;
         assert!(matches!(rep.spans[2].kind, SpanKind::Email));
@@ -3991,8 +5940,8 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 phone: false,
                 keys: true,
                 key_families: no_jwt,
+                structured: StructuredRules::NONE,
             },
-            "",
             "",
         );
         assert_eq!(rep.key_counts[KeyFamily::OpenAi as usize], 1);
@@ -4003,5 +5952,613 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             rep.spans[0].kind,
             SpanKind::Key(KeyFamily::OpenAi)
         ));
+    }
+
+    // --- The structured rules -----------------------------------------
+
+    /// A selection with only `rule` among the structured rules, every
+    /// shape rule off.
+    fn structured_only(rule: StructuredRule) -> PiiRules {
+        PiiRules {
+            email: false,
+            phone: false,
+            keys: false,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE.with(rule),
+        }
+    }
+
+    /// The `rules=None` selection with the four structured rules added:
+    /// the composition the `PII_RULES_ALL` preset selects.
+    fn everything() -> PiiRules {
+        PiiRules {
+            structured: StructuredRules::ALL,
+            ..PiiRules::BOTH
+        }
+    }
+
+    #[test]
+    fn luhn_accepts_the_published_test_numbers_only() {
+        for ok in [
+            "4111111111111111",
+            "4111-1111-1111-1111",
+            "4111 1111 1111 1111",
+            "4012888888881881",
+            "4222222222222",
+            "378282246310005",
+            "5555555555554444",
+            "6011111111111117",
+        ] {
+            assert!(luhn(ok), "{ok} should validate");
+        }
+        // A checksum failure, and every spelling that is not a number:
+        // doubled/leading/trailing separators, non-ASCII digits, junk.
+        for bad in [
+            "4111111111111112",
+            "",
+            "4",
+            "4111--1111-1111-1111",
+            "4111-1111-1111-1111-",
+            "-4111111111111111",
+            "411111111111111a",
+            "\u{0664}\u{0661}\u{0661}\u{0661}",
+        ] {
+            assert!(!luhn(bad), "{bad} should not validate");
+        }
+    }
+
+    #[test]
+    fn the_iban_table_is_sorted_unique_and_plausible() {
+        assert_eq!(IBAN_LENGTHS.len(), 111);
+        for pair in IBAN_LENGTHS.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "{} then {}", pair[0].0, pair[1].0);
+        }
+        for (code, len) in IBAN_LENGTHS {
+            assert_eq!(code.len(), 2, "{code}");
+            assert!(code.bytes().all(|b| b.is_ascii_uppercase()), "{code}");
+            assert!((15..=34).contains(&len), "{code}: {len}");
+            assert_eq!(iban_country_length(code.as_bytes()), Some(len));
+        }
+        assert_eq!(iban_country_length(b"DE"), Some(22));
+        assert_eq!(iban_country_length(b"NO"), Some(15));
+        assert_eq!(iban_country_length(b"MT"), Some(31));
+        assert_eq!(iban_country_length(b"ZZ"), None);
+    }
+
+    #[test]
+    fn iban_mod97_accepts_the_published_examples() {
+        // Published registry examples: each validates BOTH the country
+        // length (the table above) and the incremental MOD-97, which is
+        // the cross-check that keeps a table typo from shipping.
+        for ok in [
+            "DE89 3704 0044 0532 0130 00",
+            "GB29 NWBK 6016 1331 9268 19",
+            "FR14 2004 1010 0505 0001 3M02 606",
+            "NL91 ABNA 0417 1643 00",
+            "ES91 2100 0418 4502 0005 1332",
+            "IT60 X054 2811 1010 0000 0123 456",
+            "BE68 5390 0754 7034",
+            "CH93 0076 2011 6238 5295 7",
+            "AT61 1904 3002 3457 3201",
+            "NO93 8601 1117 947",
+            "PL61 1090 1014 0000 0712 1981 2874",
+            "PT50 0002 0123 1234 5678 9015 4",
+            "IE29 AIBK 9311 5212 3456 78",
+            "LU28 0019 4006 4475 0000",
+            "DK50 0040 0440 1162 43",
+            "FI21 1234 5600 0007 85",
+            "SE45 5000 0000 0583 9825 7466",
+            "SI56 2633 0001 2039 086",
+            "CZ65 0800 0000 1920 0014 5399",
+            "SK31 1200 0000 1987 4263 7541",
+            "HU42 1177 3016 1111 1018 0000 0000",
+            "GR16 0110 1250 0000 0001 2300 695",
+            "MT84 MALT 0110 0001 2345 MTLC AST0 01S",
+            "CY17 0020 0128 0000 0012 0052 7600",
+            "TR33 0006 1005 1978 6457 8413 26",
+            "IL62 0108 0000 0009 9999 999",
+            "SA03 8000 0000 6080 1016 7519",
+            "AE07 0331 2345 6789 0123 456",
+            "BR15 0000 0000 0000 1093 2840 814 P2",
+            "AL47 2121 1009 0000 0002 3569 8741",
+            "BA39 1290 0794 0102 8494",
+            "BG80 BNBG 9661 1020 3456 78",
+            "HR12 1001 0051 8630 0016 0",
+            "MK07 2501 2000 0058 984",
+            "RO49 AAAA 1B31 0075 9384 0000",
+            "RS35 2600 0560 1001 6113 79",
+            "LT12 1000 0111 0100 1000",
+            "EE38 2200 2210 2014 5685",
+            "IS14 0159 2600 7654 5510 7303 39",
+            "MD24 AG00 0225 1000 1310 4168",
+            "GE29 NB00 0000 0101 9049 17",
+            "AZ21 NABZ 0000 0000 1370 1000 1944",
+            "KZ86 125K ZT50 0410 0100",
+            "BY13 NBRB 3600 9000 0000 2Z00 AB00",
+            "UA21 3223 1300 0002 6007 2335 6600 1",
+            "JO94 CBJO 0010 0000 0000 0131 0003 02",
+            "KW81 CBKU 0000 0000 0000 1234 5601 01",
+            "PK36 SCBL 0000 0011 2345 6702",
+            "QA58 DOHB 0000 1234 5678 90AB CDEF G",
+            "CR05 0152 0200 1026 2840 66",
+            "VA59 0011 2300 0012 3456 78",
+            "SM86 U032 2509 8000 0000 0270 100",
+            "MU17 BOMM 0101 1010 3030 0200 000M UR",
+            "SC18 SSCB 1101 0000 0000 0000 1497 USD",
+            "TL38 0080 0123 4567 8910 157",
+            "XK05 1212 0123 4567 8906",
+        ] {
+            assert!(iban_mod97(ok), "{ok} should validate");
+        }
+        assert!(iban_mod97("DE89370400440532013000"));
+        // A bad check pair, an unregistered country, the wrong length for
+        // the country, lowercase, and a longer alnum run.
+        for bad in [
+            "DE89 3704 0044 0532 0130 01",
+            "ZZ89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130",
+            "de89 3704 0044 0532 0130 00",
+            "D E89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130 00 11",
+            "DE89  3704 0044 0532 0130 00",
+        ] {
+            assert!(!iban_mod97(bad), "{bad} should not validate");
+        }
+    }
+
+    #[test]
+    fn ipv4_validates_the_dotted_quad_only() {
+        for ok in [
+            "0.0.0.0",
+            "255.255.255.255",
+            "192.168.0.1",
+            "10.0.0.1",
+            "01.2.3.4",
+            "8.8.8.8",
+        ] {
+            assert!(ipv4(ok), "{ok}");
+        }
+        for bad in [
+            "256.0.0.1",
+            "1.2.3",
+            "1.2.3.4.5",
+            "1..3.4",
+            "1.2.3.",
+            ".1.2.3",
+            "1.2.3.-4",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "\u{0661}.2.3.4",
+            "1e.2.3.4",
+        ] {
+            assert!(!ipv4(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn us_ssn_applies_the_ssa_assignment_rules() {
+        for ok in ["123-45-6789", "001-01-0001", "899-99-9999", "219-08-1234"] {
+            assert!(us_ssn(ok), "{ok}");
+        }
+        for bad in [
+            "000-12-3456",
+            "666-12-3456",
+            "900-12-3456",
+            "123-00-6789",
+            "123-45-0000",
+            "123456789",
+            "123-456-789",
+            "123-45-678",
+            "123-45-678a",
+        ] {
+            assert!(!us_ssn(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn credit_card_fires_at_clean_boundaries_with_its_own_spelling() {
+        let rules = structured_only(StructuredRule::CreditCard);
+        for card in [
+            "4111-1111-1111-1111",
+            "4111 1111 1111 1111",
+            "4111111111111111",
+            "4111-1111 1111-1111",
+        ] {
+            let token = format!("cc~{}", digest("", card));
+            assert_eq!(scrub(card, rules, ""), token, "{card}");
+            assert_eq!(
+                scrub(&format!("card {card} exp"), rules, ""),
+                format!("card {token} exp"),
+                "{card}"
+            );
+        }
+        // A card glued to a following number still matches the card (the
+        // digit-group re-scan): the maximal run is 20 digits, the longest
+        // valid group end inside it is the card.
+        let card = "4111-1111-1111-1111";
+        assert_eq!(
+            scrub(&format!("{card} 2025"), rules, ""),
+            format!("cc~{} 2025", digest("", card))
+        );
+        // Luhn failures, over-long runs and non-boundary digits are the
+        // identity, never a partial redaction.
+        for text in [
+            "4111-1111-1111-1112",
+            "41111111111111110000",
+            "411111111111",
+            "4111-1111-1111",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text} should be the identity"
+            );
+        }
+        // Deliberate corner: an all-zero run is vacuously Luhn-valid, so
+        // the spec'd grammar (digits + Luhn only) matches it. Redacting a
+        // placeholder is the safe direction, and adding a first-digit
+        // rule would be grammar the ticket does not ask for.
+        let zeros = "0000 0000 0000 0000";
+        assert_eq!(scrub(zeros, rules, ""), format!("cc~{}", digest("", zeros)));
+    }
+
+    #[test]
+    fn us_ssn_fires_at_clean_boundaries_only() {
+        let rules = structured_only(StructuredRule::UsSsn);
+        let ssn = "123-45-6789";
+        let token = format!("ssn~{}", digest("", ssn));
+        assert_eq!(scrub(ssn, rules, ""), token);
+        assert_eq!(
+            scrub(&format!("ssn {ssn} ok"), rules, ""),
+            format!("ssn {token} ok")
+        );
+        for text in [
+            "000-12-3456",
+            "666-12-3456",
+            "900-12-3456",
+            "123-00-6789",
+            "123-45-0000",
+            "4123-45-6789",
+            "123-45-67890",
+            "123-45-6789-01",
+            "123-45-678",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text} should be the identity"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_fires_at_clean_boundaries_only() {
+        let rules = structured_only(StructuredRule::Ipv4);
+        let addr = "192.168.0.1";
+        let token = format!("ipv4~{}", digest("", addr));
+        assert_eq!(scrub(addr, rules, ""), token);
+        assert_eq!(
+            scrub(&format!("connect to {addr}. done"), rules, ""),
+            format!("connect to {token}. done")
+        );
+        for text in [
+            "256.0.0.1",
+            "1.2.3",
+            "x256.0.0.1",
+            "999.1.2.3.4",
+            ".1.2.3.4",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text} should be the identity"
+            );
+        }
+        // A quad inside a longer dotted numeral is a complete address:
+        // over-redaction in the safe direction, and the reason the pass
+        // needs no chain lookahead (see the scanner's doc).
+        assert_eq!(
+            scrub("1.2.3.4.5", rules, ""),
+            format!("ipv4~{}.5", digest("", "1.2.3.4"))
+        );
+    }
+
+    #[test]
+    fn iban_fires_at_clean_boundaries_only() {
+        let rules = structured_only(StructuredRule::Iban);
+        let iban = "DE89 3704 0044 0532 0130 00";
+        let token = format!("iban~{}", digest("", iban));
+        assert_eq!(scrub(iban, rules, ""), token);
+        assert_eq!(
+            scrub(&format!("pay to {iban} now"), rules, ""),
+            format!("pay to {token} now")
+        );
+        // A bad check pair, an unregistered country, a wrong length, a
+        // glued word and a lowercase spelling all stay verbatim.
+        for text in [
+            "DE89 3704 0044 0532 0130 01",
+            "ZZ89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130",
+            "xDE89 3704 0044 0532 0130 00",
+            "de89 3704 0044 0532 0130 00",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text} should be the identity"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_tokens_outrank_the_phone_pass_at_a_shared_span() {
+        // What this cell pins, stated exactly: enabling the structured
+        // rules alongside the phone rule yields the structured tokens
+        // and nothing phone-shaped, and those tokens are phone breakers.
+        //
+        // Note what it does NOT claim: a dash-separated card and a
+        // dashed SSN are not domestic phone shapes (that grammar wants
+        // ten or eleven digits), so phone-only leaves them alone — the
+        // run-order dependence that is load-bearing is the SPACED-IBAN
+        // one (`an_iban_outranks_the_domestic_phone_shape_inside_it`),
+        // where the domestic re-cut would otherwise rewrite a digit
+        // window inside the candidate.
+        let rules = everything();
+        let card = "4111-1111-1111-1111";
+        let ssn = "123-45-6789";
+        let phone_only = PiiRules {
+            email: false,
+            phone: true,
+            keys: false,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
+        };
+        assert_eq!(scrub(card, phone_only, ""), card);
+        assert_eq!(scrub(ssn, phone_only, ""), ssn);
+        assert_eq!(
+            scrub(&format!("{card} {ssn}"), rules, ""),
+            format!("cc~{} ssn~{}", digest("", card), digest("", ssn))
+        );
+        // The structured tokens are the phone pass's breakers: a second
+        // pass over them is the identity.
+        let once = scrub(&format!("{card} {ssn} +14155552671"), rules, "");
+        assert!(matches!(scrub_pii(&once, rules, ""), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_candidate_inside_a_token_digest_is_a_breaker() {
+        // A token's `~<12hex>` tail is derived material: the last digest
+        // char here is a digit, and without the breaker `5.168.0.1` — a
+        // complete quad — would open inside the digest and fire, breaking
+        // the fixed point (`cc~<12hex>.168.0.1` is the realistic shape:
+        // a redacted card immediately followed by an address). The
+        // breaker steps over the span, so the pass leaves it alone.
+        let rules = everything();
+        for text in ["~0123456789a5.168.0.1", "x~0123456789a5.168.0.1"] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text} must not fire inside a token's digest"
+            );
+        }
+        // A candidate that starts AFTER the digest is its own word and
+        // still fires (the breaker is one token wide, not one word).
+        let addr = "5.168.0.1";
+        assert_eq!(
+            scrub(&format!("~0123456789af{addr}"), rules, ""),
+            format!("~0123456789afipv4~{}", digest("", addr))
+        );
+    }
+
+    #[test]
+    fn the_structured_pass_is_strictly_idempotent() {
+        let rules = everything();
+        for text in [
+            "4111-1111-1111-1111",
+            "123-45-6789",
+            "DE89 3704 0044 0532 0130 00",
+            "192.168.0.1",
+            "a@b.co 4111-1111-1111-1111",
+            "123-45-6789 123-45-6789",
+            // The glued shapes a neighbouring redaction rewrites: the
+            // tokens must not change any later boundary decision.
+            "192.168.0.1.123-45-6789",
+            "WD4111-1111-1111-1111192.168.0.1ND",
+            "4111-1111-1111-1111.192.168.0.1",
+            "192.168.0.1.192.168.0.1",
+        ] {
+            let once = scrub(text, rules, "");
+            assert_ne!(once, text, "{text}");
+            assert!(
+                matches!(scrub_pii(&once, rules, ""), Cow::Borrowed(_)),
+                "{text} -> {once} did not converge in one pass"
+            );
+        }
+    }
+
+    #[test]
+    fn default_rules_leave_the_structured_shapes_alone() {
+        // The domain boundary: these rules are opt-in, so `rules=None`
+        // (the `PII_RULES_DEFAULT` preset) never redacts a card, an SSN
+        // or an address. The phone rule is exactly why the boundary
+        // matters: it is recall-biased and must not start eating build
+        // ids, and the structured rules must not fire without the
+        // caller asking for them.
+        for text in ["4111-1111-1111-1111", "123-45-6789", "192.168.0.1"] {
+            assert!(
+                matches!(scrub_pii(text, PiiRules::BOTH, ""), Cow::Borrowed(_)),
+                "{text} should need an opt-in"
+            );
+        }
+    }
+
+    #[test]
+    fn an_iban_outranks_the_domestic_phone_shape_inside_it() {
+        // A spaced IBAN carries space-bridged 10-digit windows the
+        // pre-existing domestic phone matcher treats as numbers; with the
+        // structured pass enabled the IBAN is ONE token, taken before the
+        // phone pass can see it. This is what the canonical pass order
+        // buys, and why the structured rules exist at all.
+        let iban = "DE89 3704 0044 0532 0130 00";
+        assert_eq!(
+            scrub(iban, everything(), ""),
+            format!("iban~{}", digest("", iban))
+        );
+        // The default lanes are unchanged: the phone matcher still
+        // tokenizes the windows it always has, so the default output is
+        // neither the identity nor the IBAN token (the pre-existing
+        // behaviour this opt-in rule is for).
+        let defaulted = scrub(iban, PiiRules::BOTH, "");
+        assert_ne!(defaulted, iban);
+        assert!(!defaulted.contains("3704"), "{defaulted}");
+        assert!(!defaulted.contains("iban~"), "{defaulted}");
+    }
+
+    #[test]
+    fn the_report_counts_and_maps_structured_spans() {
+        let text = "card 4111-1111-1111-1111 ssn 123-45-6789 iban DE89 3704 0044 0532 0130 00 ip 192.168.0.1";
+        let rep = scrub_pii_report(text, everything(), "");
+        assert_eq!(rep.text, scrub(text, everything(), ""));
+        assert_eq!(
+            rep.structured_counts,
+            [1usize, 1, 1, 1],
+            "counts are in StructuredRule::ALL order"
+        );
+        let spans: Vec<(SpanKind, usize, usize)> =
+            rep.spans.iter().map(|s| (s.kind, s.start, s.end)).collect();
+        let located = |needle: &str| {
+            let start = text.find(needle).expect("needle in the input");
+            (start, start + needle.len())
+        };
+        for (kind, needle) in [
+            (StructuredRule::CreditCard, "4111-1111-1111-1111"),
+            (StructuredRule::UsSsn, "123-45-6789"),
+            (StructuredRule::Iban, "DE89 3704 0044 0532 0130 00"),
+            (StructuredRule::Ipv4, "192.168.0.1"),
+        ] {
+            let (start, end) = located(needle);
+            assert!(
+                spans.contains(&(SpanKind::Structured(kind), start, end)),
+                "{kind:?} span {start}..{end} missing from {spans:?}"
+            );
+        }
+        // The report's spans reconstruct the text byte-exactly: every
+        // structured token is `<prefix>~<digest of its own input span>`.
+        let mut rebuilt = String::new();
+        let mut frontier = 0;
+        for span in &rep.spans {
+            rebuilt.push_str(&text[frontier..span.start]);
+            let matched = &text[span.start..span.end];
+            match span.kind {
+                SpanKind::Structured(r) => {
+                    rebuilt.push_str(&format!("{}~{}", r.token_prefix(), digest("", matched)));
+                }
+                other => panic!("unexpected span kind {other:?}"),
+            }
+            frontier = span.end;
+        }
+        rebuilt.push_str(&text[frontier..]);
+        assert_eq!(rebuilt, rep.text);
+    }
+
+    #[test]
+    fn a_structured_span_maps_back_through_the_email_pass() {
+        // The structured pass runs on the email pass's output, so its
+        // spans need the same two-hop map back the phone pass has: an
+        // email ahead of a card shifts every later span.
+        let text = "a@b.co then 4111-1111-1111-1111";
+        let rep = scrub_pii_report(text, everything(), "");
+        let card_start = text.find("4111").expect("card in the input");
+        let card = &text[card_start..];
+        assert_eq!(
+            rep.spans
+                .iter()
+                .filter(|s| matches!(s.kind, SpanKind::Structured(StructuredRule::CreditCard)))
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>(),
+            vec![(card_start, card_start + card.len())]
+        );
+        assert_eq!(rep.text, scrub(text, everything(), ""));
+    }
+
+    #[test]
+    fn the_preset_names_agree_with_the_rules() {
+        for (i, name) in PII_RULES_STRUCTURED_NAMES.iter().enumerate() {
+            assert_eq!(*name, StructuredRule::ALL[i].name());
+        }
+        assert_eq!(
+            PII_RULES_DEFAULT_NAMES,
+            ["contact_email", "contact_phone", "api_keys"]
+        );
+        assert_eq!(
+            PII_RULES_ALL_NAMES,
+            [
+                "api_keys",
+                "contact_email",
+                "iban",
+                "credit_card",
+                "us_ssn",
+                "ipv4",
+                "contact_phone"
+            ]
+        );
+        // The accepted set prints exactly what parses: every name in the
+        // ALL tuple is a rule the parse knows.
+        for name in PII_RULES_ALL_NAMES {
+            assert!(
+                PII_RULES_DEFAULT_NAMES.contains(&name)
+                    || PII_RULES_STRUCTURED_NAMES.contains(&name),
+                "{name} is in no preset"
+            );
+        }
+    }
+
+    #[test]
+    fn a_phone_recut_exposes_a_second_pass_candidate_that_converges() {
+        // The one seam where a LATER pass rewrites digit material the
+        // structured pass already declined: the domestic group re-cut
+        // splits this 25-digit run, and the shorter run it leaves behind
+        // holds a candidate the first pass could not see. The corner is
+        // reachable and converging, not strict idempotence — the email
+        // corner's posture — and this pins the convergence in one more
+        // pass rather than hiding it.
+        let rules = everything();
+        let text = "3704 004474111-1111-1111-1111IW2=Oa";
+        let once = scrub(text, rules, "");
+        assert_ne!(once, text, "the phone re-cut must still fire");
+        let twice = scrub(&once, rules, "");
+        assert!(
+            matches!(scrub_pii(&twice, rules, ""), Cow::Borrowed(_)),
+            "{text} -> {once} -> {twice} did not converge in two passes"
+        );
+    }
+
+    #[test]
+    fn hard_negative_floods_stay_identity() {
+        // Every scanner draws from a bounded window (a 19-digit run, a dot
+        // chain's four octets, a 4-character IBAN head, an 11-byte SSN),
+        // so a flood of near-miss candidate starts is rejected after
+        // constant work each instead of walking an unbounded run. These
+        // shapes are hard negatives — nothing may fire — at 160-340 KiB,
+        // far past the point where a quadratic run walk would crawl.
+        let rules = everything();
+        for flood in [
+            // A run longer than 19 digits has no digit-group end inside
+            // the window: the credit-card arm must walk 19 bytes and give
+            // up, every time.
+            "12345678901234567890".repeat(15_000),
+            // A dotted numeral chain whose first octet is out of range:
+            // every start inside it is glued to a digit or a dot, so the
+            // address arm rejects each one after constant work.
+            "999.1.2.3.4.".repeat(20_000),
+            // An unregistered IBAN country: the length table answers
+            // before any tail is walked.
+            "AB12 ".repeat(20_000),
+            // Structural SSN placeholders, comma-separated so no
+            // adjacent run can spell a card: the 11-byte shape is read
+            // and rejected at the first violated assignment rule.
+            "000-00-0000,".repeat(20_000),
+        ] {
+            assert!(
+                matches!(scrub_pii(&flood, rules, ""), Cow::Borrowed(_)),
+                "a hard-negative flood matched: {:?}",
+                &flood[..flood.len().min(48)]
+            );
+        }
     }
 }

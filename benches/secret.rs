@@ -6,9 +6,9 @@
 //! with-tokens lane adds the match walks, the splices, and the token
 //! digests).
 //!
-//! Run locally with `cargo bench --no-default-features --bench secret`.
+//! Run locally with `cargo bench --no-default-features --features full --bench secret`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;

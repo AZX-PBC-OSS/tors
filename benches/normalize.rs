@@ -10,10 +10,11 @@
 //! `tests/test_performance.py` instead, because only the Python side can run the
 //! reference.
 //!
-//! Run locally with `cargo bench --no-default-features --bench normalize` — the
-//! `--no-default-features` is required because `extension-module` deliberately does not
-//! link libpython, which a bench binary needs. CI only compiles it
-//! (`cargo bench --no-run`, equally with `--no-default-features`). Sample sizes are
+//! Run locally with `cargo bench --no-default-features --features full --bench
+//! normalize` — `--no-default-features` because `extension-module` deliberately
+//! does not link libpython, which a bench binary needs, and `--features full`
+//! because every bench target declares that required feature. CI only compiles
+//! it (`cargo bench --no-run`, equally with both flags). Sample sizes are
 //! criterion's defaults.
 //!
 //! Results are recorded in the README (performance table) from a local run on the

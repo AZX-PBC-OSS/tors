@@ -10,9 +10,9 @@
 //! sweep-budget ceiling, issue #91), plus the distinct-rich worst-case row
 //! below.
 //!
-//! Run locally with `cargo bench --no-default-features --bench minhash`.
+//! Run locally with `cargo bench --no-default-features --features full --bench minhash`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
-//! `--no-default-features`).
+//! `--no-default-features --features full`).
 //!
 //! The worst-case row (`distinct_1MiB`, k=128/1024) runs the sweep where
 //! the prose ladder does not: the repeated-sentence corpus rides a handful
