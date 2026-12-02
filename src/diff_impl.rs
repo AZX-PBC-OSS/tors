@@ -532,7 +532,7 @@ fn matched_chars(a: &str, b: &str, deadline: Option<Instant>) -> usize {
 /// `difflib.SequenceMatcher(None, a, b).ratio()` at native speed: `2.0*M/T`
 /// with `T` the total char length of both operands and `M` the matched
 /// total over the same Myers equal-ops [`diff_opcodes`] emits on the pair
-/// (the shared [`matched_chars`] spine). Bounded to `[0.0, 1.0]`, symmetric,
+/// (the shared `matched_chars` spine). Bounded to `[0.0, 1.0]`, symmetric,
 /// and exactly `1.0` iff `a == b`.
 ///
 /// The degenerate rows are difflib's own answers, probe-verified against
@@ -564,7 +564,7 @@ pub fn similarity_ratio(a: &str, b: &str) -> f64 {
 /// bounds the whole call (the `Vec<char>` materialization on non-ASCII
 /// pairs, the Myers search, and the identical-input fast path alike, one
 /// clock started at entry), with the same saturating arithmetic and expiry
-/// tail as [`diff_opcodes_deadline`] ([`budget_from_ms`]/[`exceeded_after`],
+/// tail as [`diff_opcodes_deadline`] (`budget_from_ms`/`exceeded_after`,
 /// the same bail-then-verdict two-step over similar's deadline mechanism).
 /// The caller guarantees a positive finite value where `Some` (the pyo3
 /// layer validates before calling). On expiry the approximated M similar's
@@ -573,7 +573,7 @@ pub fn similarity_ratio(a: &str, b: &str) -> f64 {
 /// score. `None` is exactly [`similarity_ratio`]. The O(ND) worst case on
 /// hard pairs (the character-permutation shape, the same DoS class the
 /// opcode spellings document) is the whole reason this spelling exists.
-/// The total T comes out of the same pass ([`matched_and_total`]), not a
+/// The total T comes out of the same pass (`matched_and_total`), not a
 /// second `chars().count()` walk over each operand the call just
 /// tokenized or measured.
 pub fn similarity_ratio_deadline(
@@ -645,16 +645,16 @@ mod search_seam {
 /// kept), ordered best-first, and truncated to `n`.
 ///
 /// The scan is prefILTERED by a provable ceiling before any search (see
-/// [`ratio_ceiling`] for the three-line proof): a candidate whose length
+/// `ratio_ceiling` for the three-line proof): a candidate whose length
 /// ratio `2.0*min(len_word, len_cand)/(len_word + len_cand)` is strictly
 /// below `cutoff` can never reach the cutoff, so its Myers search is pure
 /// waste, exactly the under-cutoff miss class a bulk scan against a
 /// short-word dictionary measures (the bench's own shape: a 41-char query
 /// against a dictionary whose longest entry is 17 chars, where every
 /// single candidate is under-ceiling at the 0.6 default). A skipped
-/// candidate costs one length pass over its bytes ([`char_len`]: the
+/// candidate costs one length pass over its bytes (`char_len`: the
 /// ASCII shortcut included) and allocates nothing: the two `Vec<char>`
-/// tokenizations a searched pair pays inside [`matched_chars`] never
+/// tokenizations a searched pair pays inside `matched_chars` never
 /// happen, so a 10k-candidate miss scan runs zero searches and zero
 /// token-vector allocations.
 ///

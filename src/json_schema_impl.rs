@@ -1,7 +1,7 @@
 //! Schema-guided repair and alignment: a port of json_repair's
 //! `schema_repair.py` + `parser_schema.py` + `utils/pattern_properties.py`
 //! with `json_repair`'s standard and salvage modes (upstream:
-//! https://github.com/mangiucugna/json_repair by Stefano Baccianella, MIT,
+//! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT,
 //! commit 251d141786d0f6ff561f6ec04d90188a338e2470), plus tors-native
 //! extensions and a different choice of validation engine.
 //!

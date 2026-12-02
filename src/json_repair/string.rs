@@ -1,7 +1,7 @@
 //! The string-repair heuristics: a port of json_repair's `parse_string.py`
 //! plus its `parse_string_helpers/` (object_value_context.py,
 //! parse_boolean_or_null.py, parse_json_llm_block.py): upstream:
-//! https://github.com/mangiucugna/json_repair by Stefano Baccianella, MIT,
+//! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT,
 //! pinned at commit 251d141786d0f6ff561f6ec04d90188a338e2470 (version
 //! 0.63.4). This is the heart of the repair parser: the 900-odd lines of
 //! heuristics that decide, for every quote/comma/brace the cursor meets,

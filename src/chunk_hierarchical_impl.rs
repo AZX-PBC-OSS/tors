@@ -14,7 +14,7 @@
 //!
 //! Default hierarchy (`separators = None`): heading → paragraph →
 //! sentence → word → grapheme-safe raw cut, reusing tors's own accurate
-//! segmenters ([`crate::chunk_by_segment_impl::paragraph_bounds`],
+//! segmenters (`crate::chunk_by_segment_impl::paragraph_bounds`,
 //! [`crate::segmentation_impl::sentence_bounds`],
 //! [`crate::segmentation_impl::word_bounds`]) rather than the naive literal
 //! guesses (`"\n\n"`, `". "`, `" "`) LangChain's own default falls back to:
@@ -162,12 +162,12 @@
 //! walks nothing: one codepoint count, one chunk out). Building each chunk is one
 //! `partition_point` binary search per level: O(n × levels) total, levels
 //! bounded by the small, caller-supplied list length. The codepoint `total`
-//! the budget arithmetic needs is [`char_count`]'s one ASCII-first pass
+//! the budget arithmetic needs is `char_count`'s one ASCII-first pass
 //! (pure-ASCII text answers its own byte length; non-ASCII text pays the
-//! branchless non-continuation-byte count ([`char_count`]'s own docs carry
+//! branchless non-continuation-byte count (`char_count`'s own docs carry
 //! why the split exists), not a materialized `Vec<char>`. The one other
 //! whole-text structure is the grapheme boundary
-//! index (see [`GraphemeIndex`]): one `graphemes(true)` walk emitting one
+//! index (see `GraphemeIndex`): one `graphemes(true)` walk emitting one
 //! bit per codepoint on non-ASCII text, or, on pure-ASCII text, an
 //! all-ones bitmap plus the CRLF fixup, two SIMD byte scans, no
 //! segmentation walk at all. It is built at most once per call and only
@@ -1090,7 +1090,7 @@ pub enum OverlapBoundary {
 /// finer levels only when a coarser one has none over the current window.
 /// The one exception, the same rule `crate::chunk_impl::chunk_text`
 /// applies via its own `grapheme_safe_hard_cut` (replicated here against
-/// the [`GraphemeIndex`] bitmap and differential-pinned against the
+/// the `GraphemeIndex` bitmap and differential-pinned against the
 /// original in the tests): a single grapheme cluster wider than the
 /// whole remaining budget (e.g. an oversized ZWJ emoji chain) is kept
 /// whole rather than split, so that one chunk can exceed `max_chars`:

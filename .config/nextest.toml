@@ -1,0 +1,28 @@
+# nextest's configuration. Profile keys are ONLY read under a profile
+# header — a top-level `fail-fast`/`slow-timeout` is silently ignored with
+# just a warning (verified against nextest 0.9.152), so everything lives
+# under [profile.default], which `cargo nextest run` applies implicitly.
+#
+# fail-fast off: the full test surface (1100+ Rust units per feature
+# config) is the pre-PR gate; one failure should not mask the rest of the
+# run's signal.
+#
+# slow-timeout: 60s marks a test SLOW in the output, and terminate-after=2
+# kills it at 120s. Measured over a full 1120-test run at nextest's default
+# parallelism (44s wall, zero SLOW markers): the slowest cell is
+# search_impl's the_output_ceiling_is_exact_at_the_boundary at 37.5s, the
+# next three 18.5s / 12.0s / 9.8s. So the period carries ~1.6x headroom
+# over the slowest cell and a quiet run IS the healthy state — a cell that
+# crosses 60s is a regression signal, not contention noise. The kill lands
+# only at 2x the period, so a runaway dies loudly instead of hanging the
+# gate.
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# The CI profile, for a `cargo nextest run --profile ci` lane that wants
+# JUnit output. Nothing runs it yet: ci.yml's Rust lanes still use plain
+# `cargo test` (nextest is not in CI's installed toolchain); this is the
+# seam a CI runner swap wires into.
+[profile.ci.junit]
+path = "target/nextest/ci/junit.xml"

@@ -22,12 +22,12 @@
 //! for.
 //!
 //! This module is also the crate's shared home for the boundary-set
-//! machinery the chunking family builds on: [`char_count`] (the
-//! allocation-free codepoint count), [`GraphemeIndex`] (the boundary set
+//! machinery the chunking family builds on: `char_count` (the
+//! allocation-free codepoint count), `GraphemeIndex` (the boundary set
 //! as one bit per codepoint: membership, largest-at-or-before, and
 //! first-after queries without the usize grid or hash set a
 //! document-scale input would otherwise pay for), and
-//! [`cluster_safe_ends`] (the single-ended intersection `chunk_text`
+//! `cluster_safe_ends` (the single-ended intersection `chunk_text`
 //! filters its cuts through).
 
 use std::borrow::Cow;
@@ -372,7 +372,7 @@ impl GraphemeIndex {
 ///   as its own segment; sentence boundaries carry a trailing space on the
 ///   preceding sentence per UAX #29 SB9-SB11: see
 ///   `segmentation_impl::sentence_bounds`'s docs), which this trims away.
-///   The trim is cluster-safe ([`trim_end_grapheme_safe`], not
+///   The trim is cluster-safe (`trim_end_grapheme_safe`, not
 ///   `str::trim_end`: the stdlib trim strips whitespace codepoint by
 ///   codepoint, so a cut landing on a whole whitespace-carrying cluster
 ///   (a Prepend plus a no-break space, one cluster per GB9b) would strip

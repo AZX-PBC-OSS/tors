@@ -184,7 +184,7 @@ fn validate_counter_return(result: &Bound<'_, PyAny>) -> Result<u64, BudgetError
 /// extraction instead, the `truncate_to_bounds`-identical pattern for
 /// every i64-typed size argument; text beyond `u32::MAX` bytes (the
 /// codepoint→byte offset grid's width, see
-/// [`crate::chunk_budget_impl::grid_overflow`]) raises `ValueError`
+/// `crate::chunk_budget_impl::grid_overflow`) raises `ValueError`
 /// rather than silently truncating offsets.
 ///
 /// GIL model: NOT GIL-free, and not documented as one; the counter is

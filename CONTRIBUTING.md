@@ -23,20 +23,23 @@ or `maturin develop`.
 
 ```sh
 uv run --no-sync pytest -q
-cargo test --no-default-features
-cargo clippy --all-targets -- -D warnings
+cargo test --locked --no-default-features
+cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --locked
 uv run --no-sync ruff check .
-cargo deny check licenses advisories bans
+cargo deny check licenses advisories bans sources
 ```
 
 The pytest line presupposes Setup's `--extra documents`: the payload wheel must still
 be installed (`--no-sync` never reinstalls it), or the documents gates skip at module
 level: a green run that validated nothing on the document side.
 
-`make lint` wraps the fmt/clippy/ruff lines (clippy in both feature configs);
-`make test` wraps the pytest and cargo-test lines plus the extension rebuild. The
-pytest suite has a `timing` marker for the measurement cells
+`make lint` wraps the fmt/clippy/ruff/rustdoc lines (clippy in all four
+feature-and-manifest configs) plus the version-lockstep check, the strict docs
+build, and pyright; `make test` wraps the pytest and Rust test lines
+(cargo-nextest when it is on PATH, `cargo test` otherwise) plus the extension
+rebuild. The pytest suite has a `timing` marker for the measurement cells
 (`tests/test_gil_release.py`, `tests/test_performance.py`; slow,
 load-sensitive): local runs execute everything, marker or not, while CI's
 matrix legs run `-m "not timing"` and one dedicated 3.12-leg step runs

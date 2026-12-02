@@ -1,5 +1,5 @@
 //! Score-based fusion: the pure-Rust core of `tors.score_fuse`, the
-//! score-space sibling of [`rank_fusion_impl`]'s rank-space `rank_fuse`.
+//! score-space sibling of `rank_fusion_impl`'s rank-space `rank_fuse`.
 //!
 //! # What this is: score-space arithmetic over an already-materialized
 //! candidate universe
@@ -27,7 +27,7 @@
 //!   is a vote of confidence in the score itself, not just its rank).
 //!   This is the best performer of the score-based family in Cormack,
 //!   Clarke & Buüttcher's SIGIR 2009 comparison (the RRF paper's own
-//!   baseline set, https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf),
+//!   baseline set, <https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf>),
 //!   which is why it is the default here.
 //! - **Borda**, the rank-based count -- `score(d) = Σ_i w_i × (n_i -
 //!   rank_i(d)) / n_i`, with `n_i` the list's distinct-document count
@@ -43,7 +43,7 @@
 //!   whose entire point is that only the ordering votes.
 //! - **Linear**, Elasticsearch's linear-retriever pattern -- `score(d)
 //!   = Σ_i w_i × norm_i(d)` (no MNZ multiplier):
-//!   https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/linear-retriever,
+//!   <https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/linear-retriever>,
 //!   which sums min-max-normalized scores across retrievers with the
 //!   same per-retriever `weight` shape weighted RRF carries. tors
 //!   follows that shape: min-max normalization per list, weights

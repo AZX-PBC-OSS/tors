@@ -18,7 +18,7 @@ use crate::score_fusion_impl;
 ///   (CombSUM × the consensus count). The best of the score-based
 ///   family in Cormack, Clarke & Buüttcher's SIGIR 2009 comparison (the
 ///   RRF paper's own baseline set,
-///   https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf), hence the
+///   <https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf>), hence the
 ///   default.
 /// - `method="borda"`: the rank-based count, `score(d) = Σ_lists w_i ×
 ///   (n_i - rank_i(d)) / n_i`, ranks 1-based over the DEDUPLICATED
@@ -31,7 +31,7 @@ use crate::score_fusion_impl;
 ///   normalizing the scores there would smuggle magnitudes into the
 ///   one method whose entire point is that only the ordering votes.
 /// - `method="linear"`: Elasticsearch's linear-retriever pattern
-///   (https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/linear-retriever):
+///   (<https://www.elastic.co/docs/reference/elasticsearch/rest-apis/retrievers/linear-retriever>):
 ///   `score(d) = Σ_lists w_i × norm(score_i(d))`, no MNZ multiplier,
 ///   min-max normalized, the same per-retriever `weight` shape weighted
 ///   RRF carries.

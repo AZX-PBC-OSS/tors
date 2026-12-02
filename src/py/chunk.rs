@@ -134,7 +134,7 @@ pub fn chunk_text(
 
 eager_iter_class! {
     /// The streaming twin of [`chunk_text`]: same `(start, end)` sequence, same
-    /// argument contract, the [`EagerIter`] shape (whole scan under one
+    /// argument contract, the `EagerIter` shape (whole scan under one
     /// `py.detach` at construction, one 2-tuple per `__next__`) `word_bounds_iter`
     /// already established. Avoids materializing a `list` for documents that
     /// chunk into the hundreds of thousands of pieces, where the GIL-held
@@ -361,7 +361,7 @@ eager_iter_class! {
 /// `tors.chunk_by_paragraphs_iter(text, paragraphs_per_chunk, *,
 /// overlap=0)`: [`chunk_by_paragraphs`]'s streaming spelling; see
 /// [`ChunkByParagraphsIter`]. Same `(start, end)` sequence, same
-/// argument contract, the [`EagerIter`] shape (whole scan under one
+/// argument contract, the `EagerIter` shape (whole scan under one
 /// `py.detach` at construction, one 2-tuple per `__next__`). Error
 /// precedence is [`chunk_by_paragraphs`]'s exactly, for conversion
 /// errors and validation errors alike: the iter twin's pyo3 wrapper

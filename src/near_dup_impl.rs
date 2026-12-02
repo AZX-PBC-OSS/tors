@@ -63,7 +63,7 @@
 //! core folds first rather than calling them on the raw input.)
 //!
 //! Each shingle is hashed with the MinHash core's own shingle hash —
-//! [`crate::minhash_impl::hash_tokens`], the injective length-prefixed
+//! `crate::minhash_impl::hash_tokens`, the injective length-prefixed
 //! framing over XXH64, reused verbatim so there is exactly one shingle
 //! hashing contract in the crate (its WB4/separator-injectivity
 //! rationale carries over unchanged). Set operations run over the u64

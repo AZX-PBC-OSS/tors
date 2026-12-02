@@ -54,7 +54,7 @@
 //!
 //! # Algorithm and its memory shape
 //!
-//! 1. Tokenize the query into normalized terms (see [`tokens`]) — the token
+//! 1. Tokenize the query into normalized terms (see `tokens`) — the token
 //!    sequence `Q`, capped at [`MAX_QUERY_TOKENS`].
 //! 2. Tokenize the text the same way, keeping each token's character AND
 //!    byte span, capped at the first [`MAX_TEXT_TOKENS`] tokens (the
@@ -77,7 +77,7 @@
 //!    covering the sentence reads as quoted). A sentence larger than the
 //!    budget is skipped (the run itself is the candidate), and every
 //!    candidate is then clamped to `max_chars` at token boundaries. At most
-//!    [`MAX_CANDIDATES`] candidates, pre-ranked by matched-token density
+//!    `MAX_CANDIDATES` candidates, pre-ranked by matched-token density
 //!    (matched count desc, position asc — a cheap O(1)-per-run key), reach
 //!    the DP; the rest are discarded, which bounds the total DP work
 //!    independently of how match-dense an adversarial text is.
@@ -133,9 +133,9 @@
 //! the DP to get numbers the DP already yields. (2) Lin's Equation 15
 //! normalization, which needs the scalar WLCS alongside `f(|Q|)` and `f(|C|)`
 //! to produce an F1 in `[0, 1]` — a summary no diff-script API exposes. (3)
-//! The calling shape: up to [`MAX_CANDIDATES`] candidate spans scored against
+//! The calling shape: up to `MAX_CANDIDATES` candidate spans scored against
 //! ONE short query with a single reused two-row scratch
-//! ([`Scratch`]) — a fill per candidate, not one fill per document pair.
+//! (`Scratch`) — a fill per candidate, not one fill per document pair.
 //! The custom two-row fill stays.
 
 //!
@@ -152,7 +152,7 @@
 //!
 //! [`ground_sentences`] is the batch bridge primitive a downstream NLI
 //! verifier (MiniCheck/SummaC style) consumes: segment `text` with the SAME
-//! UAX #29 sentence bounds `sentence_bounds` publishes ([`sentence_spans`],
+//! UAX #29 sentence bounds `sentence_bounds` publishes (`sentence_spans`,
 //! shared with `highlight`'s expansion step, so the batch's offsets are
 //! by construction those bounds), score EVERY sentence against `query`
 //! with the same ROUGE-W F1, and return every sentence with its score in
@@ -180,7 +180,7 @@
 //! "café"), ZWJ emoji sequences survive as single tokens, RTL text yields
 //! the same logical-order tokens any scanner should. One refinement the
 //! UAX #29 tables do not make themselves: every character in the blocks
-//! [`is_cjk`] covers (Hiragana + Katakana U+3040-30FF, CJK Extension A
+//! `is_cjk` covers (Hiragana + Katakana U+3040-30FF, CJK Extension A
 //! U+3400-4DBF, the CJK Unified Ideographs U+4E00-9FFF, Hangul syllables
 //! U+AC00-D7AF, CJK Compatibility Ideographs U+F900-FAFF) inside a word
 //! segment becomes its OWN token. UAX #29 splits Han and Hiragana per
@@ -190,7 +190,7 @@
 //! IR per-character fallback (Lin 2004's Chinese evaluations tokenize per
 //! character for the same reason): without it a Katakana query term could
 //! never partially match inside a longer Katakana run. The refinement does
-//! NOT reach the CJK-family blocks outside [`is_cjk`]: halfwidth Katakana
+//! NOT reach the CJK-family blocks outside `is_cjk`: halfwidth Katakana
 //! (U+FF66-FF9F), halfwidth Hangul (U+FFA0-FFDC) and Hangul jamo
 //! (U+1100-11FF) runs stay ONE token, so such a run matches only whole.
 //! The sub-split walks
@@ -839,7 +839,7 @@ pub(crate) fn normalized_tokens(text: &str) -> Vec<String> {
 /// Total DP work is `sum_i |Q| * |s_i| <= |Q| * N` (N = the text's tokens,
 /// capped at [`MAX_TEXT_TOKENS`]; the query capped at [`MAX_QUERY_TOKENS`])
 /// is linear in the text at a bounded query width, one reusable
-/// [`Scratch`] never wider than the longest sentence's token count. A
+/// `Scratch` never wider than the longest sentence's token count. A
 /// sentence whose tokens fall past the cap (a pathological single-token-
 /// flood chunk) scores `0.0`: its tokens are not evidence for this call,
 /// the same discipline `highlight` applies, while its offsets and text

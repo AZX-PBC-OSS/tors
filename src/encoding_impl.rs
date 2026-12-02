@@ -57,11 +57,11 @@ fn python_codec_name(whatwg_name: &'static str) -> &'static str {
 }
 
 /// Best-guess encoding name for `raw`, as a Python `bytes.decode`-usable
-/// codec name (see [`python_codec_name`] for the two labels this crate's
+/// codec name (see `python_codec_name` for the two labels this crate's
 /// candidate set can produce that need translating). `tld` is an optional
 /// top-level-domain hint that disambiguates language-family-ambiguous
 /// input: accepted in whatever natural spelling a caller has (leading dot
-/// or not, any case; see [`normalize_tld`]), degrading to "no hint" rather
+/// or not, any case; see `normalize_tld`), degrading to "no hint" rather
 /// than panicking on anything chardetng's own precondition would reject.
 ///
 /// UTF-8 and ISO-2022-JP are both allowed guess results: this is a

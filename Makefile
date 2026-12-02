@@ -17,16 +17,67 @@
 # contributors without a global config. CI does NOT use sccache; see the Cache
 # cargo step in .github/workflows/ci.yml for why rust-cache wins there.
 ifneq ($(shell command -v sccache 2>/dev/null),)
-export RUSTC_WRAPPER := sccache
+# ?= (not :=) so an explicit RUSTC_WRAPPER in the caller's environment wins;
+# the guard keeps the default off for contributors without sccache installed.
+export RUSTC_WRAPPER ?= sccache
+# sccache cannot cache incremental units (it keys on the non-incremental
+# compile), so with incremental compilation on, every local dev/test build
+# would silently miss the cache; disabling it makes the cache hits real.
+export CARGO_INCREMENTAL := 0
+SCCACHE_CACHE_SIZE ?= 5G
+export SCCACHE_CACHE_SIZE
 endif
 
 .DEFAULT_GOAL := check
 
-.PHONY: check install dev lint test bench fmt deny gen-html-table gen-documents fuzz fuzz-quick
+.PHONY: check install dev lint check-version test bench fmt deny gen-html-table gen-documents fuzz fuzz-quick
 
 # The full CONTRIBUTING.md "Before you open a PR" gate (the standard
 # aggregate-target pattern: one `check` target wrapping the whole list).
 check: lint test
+# Version lockstep across the seven release-please-managed version surfaces
+# CONTRIBUTING.md's "Never hand-bump any of the four files" rule protects:
+# the two wheels' pyproject.tomls, the two crates' Cargo.tomls, the extra's
+# `tors-documents==X.Y.*` pin, .release-please-manifest.json, and pyo3
+# parity between the two independent Cargo.locks (the base and payload
+# manifests declare pyo3 separately, and dependabot updates them as separate
+# cargo directories — a skew would break the abi3 symbol contract between
+# the wheels). publish.yml's version-lockstep job asserts the pyproject/pin
+# half of this at publish time; this target runs the FULL set at PR time,
+# before anything is built, so a hand-bump or a skew dependabot left behind
+# fails the pre-PR gate instead of surfacing in the release job. The
+# extraction spells mirror that job's exactly (first `version = ` line per
+# manifest — [package]/[project] lead every one of the four).
+check-version:
+	@set -e; \
+	base_py=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' pyproject.toml | head -n1); \
+	base_rs=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -n1); \
+	payload_py=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' tors-documents/pyproject.toml | head -n1); \
+	payload_rs=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' tors-documents/Cargo.toml | head -n1); \
+	pin=$$(sed -n 's/^documents = \["tors-documents==\(.*\)\.\*"\]$$/\1/p' pyproject.toml | head -n1); \
+	manifest=$$(sed -n 's/^  "\.": "\(.*\)"$$/\1/p' .release-please-manifest.json); \
+	pyo3_root=$$(sed -n '/^name = "pyo3"$$/{n;s/^version = "\(.*\)"$$/\1/p;}' Cargo.lock); \
+	pyo3_payload=$$(sed -n '/^name = "pyo3"$$/{n;s/^version = "\(.*\)"$$/\1/p;}' tors-documents/Cargo.lock); \
+	if [ -z "$$base_py" ] || [ -z "$$base_rs" ] || [ -z "$$payload_py" ] || \
+	   [ -z "$$payload_rs" ] || [ -z "$$pin" ] || [ -z "$$manifest" ] || \
+	   [ -z "$$pyo3_root" ] || [ -z "$$pyo3_payload" ]; then \
+		echo "version lockstep input missing or unparseable: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py pin=$$pin .release-please-manifest.json=$$manifest pyo3 root=$$pyo3_root payload=$$pyo3_payload" >&2; \
+		exit 1; \
+	fi; \
+	if [ "$$base_py" != "$$base_rs" ] || [ "$$base_py" != "$$payload_py" ] || \
+	   [ "$$base_py" != "$$payload_rs" ] || [ "$$base_py" != "$$manifest" ]; then \
+		echo "version lockstep broken: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py .release-please-manifest.json=$$manifest" >&2; \
+		exit 1; \
+	fi; \
+	if [ "$$pin" != "$${base_py%.*}" ]; then \
+		echo "payload pin drift: pyproject.toml pins tors-documents==$$pin.* but base version is $$base_py" >&2; \
+		exit 1; \
+	fi; \
+	if [ "$$pyo3_root" != "$$pyo3_payload" ]; then \
+		echo "pyo3 parity broken: root Cargo.lock has $$pyo3_root, tors-documents/Cargo.lock has $$pyo3_payload" >&2; \
+		exit 1; \
+	fi; \
+	echo "version lockstep ok ($$base_py, pin $$pin.*, pyo3 $$pyo3_root)"
 
 # Setup: build the extension + dev deps (CONTRIBUTING.md "Setup"). The
 # documents extra is always synced: the pytest suite's documents gates
@@ -86,15 +137,24 @@ dev:
 # is cfg-gated code the other configs never compile; the same reason the
 # two-config pass exists), and ruff over the Python side (tests/, tools/,
 # python/; config in pyproject.toml, the dev-group ruff runs it).
-lint:
+lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
-	cargo clippy --all-targets -- -D warnings
-	cargo clippy --all-targets --no-default-features -- -D warnings
-	cargo clippy --all-targets --no-default-features --features documents -- -D warnings
-	cargo clippy --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
+	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
 	uv run --no-sync ruff check .
+	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
+	# to private items, bare URLs) fail the build like any other lint.
+	# --no-default-features: the same libpython reason as every cargo gate;
+	# --no-deps: only this crate's doc comments are the PR's business.
+	# Coverage boundary: the documents-feature modules (documents_impl,
+	# pdf_impl, gfm_strip_impl) compile only under --features documents, so
+	# their doc links are NOT gated here. Widening this needs those three
+	# swept first.
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --locked
 	# The docs gate: the site builds strict (a broken nav entry or bad
 	# link fails the PR instead of red main's deploy after merge; the
 	# deploy itself stays the docs workflow's, main-push-only).
@@ -113,22 +173,36 @@ lint:
 # target runs EVERYTHING, the timing measurement cells included, because a
 # local `make test` is the full pre-PR gate; the lane split exists to stop CI
 # paying the slow, load-sensitive cells five times, not to thin the local run.
+#
+# Runner: cargo-nextest when it is on PATH (the same guard idiom as the
+# sccache block above), plain `cargo test` otherwise — a contributor without
+# cargo-nextest is never broken. nextest's one gap vs cargo test is doctests,
+# which this crate has exactly one of and that one is `rust,ignore`
+# (src/json_repair/parser.rs), so nothing is lost by the swap. The runner's
+# policy (fail-fast off, the slow-test budget) lives in .config/nextest.toml,
+# which cargo test silently ignores.
+ifneq ($(shell command -v cargo-nextest 2>/dev/null),)
+CARGO_TEST := cargo nextest run
+else
+CARGO_TEST := cargo test
+endif
+
 test: dev
-	cargo test --no-default-features
-	cargo test --no-default-features --features documents
+	$(CARGO_TEST) --locked --no-default-features
+	$(CARGO_TEST) --locked --no-default-features --features documents
 	uv run --no-sync pytest -q
 
 # Run the criterion suite (CI only compiles it, with --no-run): both benches.
 bench:
-	cargo bench --no-default-features
+	cargo bench --locked --no-default-features
 
 # Fix formatting (`lint` checks it).
 fmt:
 	cargo fmt
 
 # The licensing gate (the ci.yml lint job's three Cargo deny steps): the
-# permissive-only license allowlist, the advisory policy, and the ban
-# policy live in deny.toml. ALL THREE lockfiles are gated: tors-documents
+# permissive-only license allowlist, and the advisory, ban, and source
+# policies live in deny.toml. ALL THREE lockfiles are gated: tors-documents
 # resolves its own independent Cargo.lock (not a workspace member; its
 # Cargo.toml's header) whose package set is not a subset of the root
 # lock's (deny.toml's [graph] comment), so the payload manifest gets its
@@ -137,9 +211,9 @@ fmt:
 # Requires cargo-deny on PATH
 # (`cargo install cargo-deny --locked`, ~1min).
 deny:
-	cargo deny check licenses advisories bans
-	cargo deny --manifest-path tors-documents/Cargo.toml check licenses advisories bans
-	cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories bans
+	cargo deny check licenses advisories bans sources
+	cargo deny --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
+	cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
 
 # Regenerate src/html_table.rs from the RUNNING interpreter's html module
 # (tools/gen_html_table.py; the provenance line lives in the generated header).

@@ -400,7 +400,7 @@ pub(crate) fn utf16_combine_counts(codepoints: u64, astral: u64) -> Option<usize
 /// range states the valid-UTF-8 fact and fails safe if the input ever
 /// were not valid UTF-8: a stray `0xF5..=0xFF` byte is refused rather
 /// than counted as astral) — no decoding, no allocation, summed
-/// in [`UTF16_COUNT_CHUNK`]-sized chunks (the auto-vectorizing shape;
+/// in `UTF16_COUNT_CHUNK`-sized chunks (the auto-vectorizing shape;
 /// see that constant's docs for the measurement). The identity is
 /// proved against the `chars()`-based naive count over the boundary
 /// battery and an exhaustive length-<=3 sweep (both sides additive
@@ -415,7 +415,7 @@ pub(crate) fn utf16_combine_counts(codepoints: u64, astral: u64) -> Option<usize
 /// `2 * isize::MAX` = `usize::MAX - 1`, which fits on 32-bit and
 /// 64-bit alike. The accumulators are `u64`, so no per-chunk add can
 /// wrap before the single narrowing step either; the only checked
-/// point is the final [`utf16_combine_counts`] narrow, which the
+/// point is the final `utf16_combine_counts` narrow, which the
 /// Python wrapper maps to `OverflowError` (see `src/py/scan.rs`) — the
 /// loud refusal if the byte-bound invariant ever breaks, pinned at
 /// synthetic boundary counts by the combine unit. There is no `expect`

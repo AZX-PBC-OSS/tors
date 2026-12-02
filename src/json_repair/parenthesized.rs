@@ -1,6 +1,6 @@
 //! The parenthesized-value parser: a port of json_repair's
 //! `parser_parenthesized.py` (upstream:
-//! https://github.com/mangiucugna/json_repair by Stefano Baccianella, MIT,
+//! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT,
 //! pinned at commit 251d141786d0f6ec04d90188a338e2470, version 0.63.4):
 //! the two quote/bracket/backslash classifier state machines that decide
 //! whether a `(` starts an explicit Python tuple literal or a standalone

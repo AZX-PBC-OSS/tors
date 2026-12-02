@@ -440,3 +440,25 @@ harness = false
 [[bench]]
 name = "secret"
 harness = false
+
+# Release-wheel profile: the shape maturin's --release builds (publish.yml's
+# wheel matrix, the wasm build, crates.io's verification build) compile with.
+# lto "thin": cross-crate inlining on the hot paths while keeping the
+# 8-platform wheel matrix's build time (and the wasm32/emscripten leg, the
+# slowest cross-compile) in family — "fat" trades that wall time for
+# inlining this crate's Python-boundary-shaped workload does not need.
+# codegen-units 1 + strip: one inlining-friendly unit, symbols stripped from
+# the shipped .so. `panic` is deliberately LEFT at its default "unwind":
+# PyO3 converts Rust panics into Python exceptions by unwinding, so
+# panic = "abort" would abort the interpreter instead of raising.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Zero-unsafe discipline: the crate's one unsafe block (src/py/minhash.rs's
+# PyLong_AsUnsignedLongLongMask seed reduction) is fenced by a #[expect]
+# at the block itself, so any new unsafe code fails the build until it
+# carries its own justified expectation.
+[lints.rust]
+unsafe_code = "deny"
