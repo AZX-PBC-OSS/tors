@@ -222,22 +222,49 @@ fn log_scrub_defaults_presets_and_selection_agree() {
 }
 
 #[test]
-fn log_scrub_is_a_one_call_fixed_point() {
-    // Cross-rule round interaction: the param mask deletes the `/` that
-    // capped the userinfo user run, so the chain's first round is not the
-    // fixed point. The binding returns the stable value in one call.
-    assert_eq!(
-        core::scrub_log_text("x://u?pwd=a/b&:pw@h", None).expect("the default set"),
-        "x://u?pwd=***&:***@h"
-    );
-    // The same holds for the three-value-changing-round corner (the quoted
-    // conninfo alternative leaves a tail the unquoted one consumes).
-    let once = core::scrub_log_text("x://u?pwd='a'/b&:pw@h", None).expect("the default set");
-    assert_eq!(once, "x://u?pwd=***&:***@h");
-    assert_eq!(
-        core::scrub_log_text(&once, None).expect("the default set"),
-        once
-    );
+fn log_scrub_returns_the_one_call_fixed_point() {
+    // A round's replacement can arm a later round's anchor, so the chain's
+    // first round is not the fixed point: the binding must return the stable
+    // value in one call, and a second call must be value-equal.
+    for text in [
+        // The param mask deletes the `/` that capped the userinfo user run.
+        "x://u?pwd=a/b&:pw@h",
+        // The quoted conninfo alternative leaves a tail the unquoted one
+        // consumes: three value-changing rounds.
+        "x://u?pwd='a'/b&:pw@h",
+    ] {
+        let once = core::scrub_log_text(text, None).expect("the default set");
+        assert_eq!(once, "x://u?pwd=***&:***@h", "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, None).expect("the default set"),
+            once,
+            "{text:?} is stable on a second call"
+        );
+    }
+}
+
+#[test]
+fn log_scrub_converges_for_a_single_rule_selection() {
+    // The binding parses the names into the rule set, so both a one-round lane
+    // and a lane that needs the loop are observable here: `uri_userinfo` alone
+    // is a proven one-round fixed point, while the conninfo value grammar's
+    // quoted alternative leaves a tail the unquoted one consumes next round.
+    for (rules, text, expected) in [
+        (
+            r#"["uri_userinfo"]"#,
+            "postgres://u:pw@h",
+            "postgres://u:***@h",
+        ),
+        (r#"["uri_query_creds"]"#, "?pwd='a b'c&x=1", "?pwd=***&x=1"),
+    ] {
+        let once = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
+        assert_eq!(once, expected, "{rules}");
+        assert_eq!(
+            core::scrub_log_text(&once, Some(rules)).expect("the binding accepts the name"),
+            once,
+            "{rules} is stable on a second call"
+        );
+    }
 }
 
 #[test]
