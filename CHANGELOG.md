@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.19.0...v0.19.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **redaction:** guard standalone auth_headers schemes with length and digit checks ([#255](https://github.com/AZX-PBC-OSS/tors/issues/255)) ([08dff7b](https://github.com/AZX-PBC-OSS/tors/commit/08dff7b8a9faf34d322f84272048856a7c56a1bf))
+
 ## [0.19.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.18.1...v0.19.0) (2026-12-02)
 
 
