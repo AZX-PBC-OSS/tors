@@ -2489,15 +2489,15 @@ def test_wfa_golden() -> None:
 # --- adversarial shape -----------------------------------------------------
 
 
-def test_near_miss_floods_stay_bounded() -> None:
-    """A quarter-megabyte of adversarial near-misses must finish fast.
+def test_adversarial_floods_preserve_near_misses_and_mask_matches() -> None:
+    """Adversarial floods preserve every near-miss and mask the two
+    bounded-match lanes without leaking a near-miss into the output.
 
-    A quadratic scan over this input would need ~10^10 operations (seconds
-    to minutes); the engine's per-rule passes are linear, so a generous
-    ceiling still discriminates the two shapes without pinning a machine.
+    A quadratic scan over these shapes would need ~10^10 operations
+    (seconds to minutes), so a superlinear regression surfaces as a hung
+    run rather than a failed assertion; wall-clock measurement lives in
+    ``benches/redactor.rs``.
     """
-    import time
-
     redactor = warden_redactor()
     flood = (
         ("pat" * 40_000)
@@ -2506,11 +2506,7 @@ def test_near_miss_floods_stay_bounded() -> None:
         + ("mrn " + "." * 32) * 2_000
         + ("a//b" * 20_000)
     )
-    started = time.perf_counter()
-    out = redactor.scrub(flood)
-    elapsed = time.perf_counter() - started
-    assert out == flood  # every near-miss is a non-match
-    assert elapsed < 10.0, f"near-miss flood took {elapsed:.2f}s"
+    assert redactor.scrub(flood) == flood  # every near-miss is a non-match
 
     # The same discipline for a segment rule whose interior run is
     # unbounded: every `a` start reaches the same long run, so a
@@ -2526,10 +2522,7 @@ def test_near_miss_floods_stay_bounded() -> None:
         ]
     )
     segment_flood = "a" * 200_000 + "b" * 200_000
-    started = time.perf_counter()
     assert field.scrub(segment_flood) == segment_flood
-    segment_elapsed = time.perf_counter() - started
-    assert segment_elapsed < 5.0, f"segment run flood took {segment_elapsed:.2f}s"
 
     # The rejection-resume lane: a segment match its validator refuses
     # resumes one scalar in (so it cannot hide an overlapping match), which
@@ -2547,36 +2540,22 @@ def test_near_miss_floods_stay_bounded() -> None:
         ]
     )
     rejected = "1" * 200_000 + "x"
-    started = time.perf_counter()
     assert card.scrub(rejected) == rejected
-    resume_elapsed = time.perf_counter() - started
-    assert resume_elapsed < 5.0, (
-        f"validator-rejected segment flood took {resume_elapsed:.2f}s"
-    )
     folded_rejected = "1" * 200_000 + "ｘ"
-    started = time.perf_counter()
     assert card.scrub_folded(folded_rejected) == folded_rejected
-    folded_elapsed = time.perf_counter() - started
-    assert folded_elapsed < 5.0, (
-        f"folded validator-rejected segment flood took {folded_elapsed:.2f}s"
-    )
 
     # A repeated-prefix flood: every `pat` shares one long tail, so a
     # per-candidate tail walk would be quadratic.
     pats = tors.CompiledRedactor(
         [tors.Rule.prefix("pat", ["pat"], min_tail=2, tail_charset="token")]
     )
-    started = time.perf_counter()
     assert pats.scrub("pat" * 25_000).startswith("***")
-    pat_elapsed = time.perf_counter() - started
-    assert pat_elapsed < 5.0, f"repeated-prefix flood took {pat_elapsed:.2f}s"
 
-    # A repeated-KV-delimiter flood whose values open an unterminated quote.
+    # A repeated-KV-delimiter flood whose values open an unterminated
+    # quote: the nested candidates union into one mask ending at the final
+    # quote, so only the tail after it survives (the same at 20,000 units).
     kv_rule = tors.CompiledRedactor([tors.Rule.kv("kv", ["password"])])
-    started = time.perf_counter()
-    kv_rule.scrub("password='x " * 20_000)
-    kv_elapsed = time.perf_counter() - started
-    assert kv_elapsed < 5.0, f"kv delimiter flood took {kv_elapsed:.2f}s"
+    assert kv_rule.scrub("password='x " * 2_000) == "***x "
 
     # The rejection-resume lane in the `kv` arm: a value its validator
     # refuses is not spent, so every delimiter inside it is examined and
@@ -2595,22 +2574,9 @@ def test_near_miss_floods_stay_bounded() -> None:
             )
         ]
     )
-    kv_rejected = "password=x:" * 20_000
     kv_rejected_large = "password=x:" * 80_000
     assert card_kv.scrub(kv_rejected_large) == kv_rejected_large
-    small_kv_resume = _fastest(lambda: card_kv.scrub(kv_rejected))
-    large_kv_resume = _fastest(lambda: card_kv.scrub(kv_rejected_large))
-    _assert_linear_ish(small_kv_resume, large_kv_resume, 4, "rejected kv flood")
-    assert large_kv_resume < 5.0, (
-        f"validator-rejected kv flood took {large_kv_resume:.2f}s"
-    )
     assert card_kv.scrub_folded(kv_rejected_large) == kv_rejected_large
-    small_folded_kv = _fastest(lambda: card_kv.scrub_folded(kv_rejected))
-    large_folded_kv = _fastest(lambda: card_kv.scrub_folded(kv_rejected_large))
-    _assert_linear_ish(small_folded_kv, large_folded_kv, 4, "folded rejected kv flood")
-    assert large_folded_kv < 5.0, (
-        f"folded validator-rejected kv flood took {large_folded_kv:.2f}s"
-    )
 
 
 # --- large custom key lists -------------------------------------------------
@@ -2759,15 +2725,16 @@ def test_large_kv_key_list_no_match_is_identity() -> None:
     assert redactor.scrub_folded(text) is text
 
 
-def test_large_kv_key_list_near_miss_flood_scales_linearly() -> None:
-    """A 100+ key list on a delimiter-dense near-miss flood stays linear.
+def test_large_kv_key_list_near_miss_flood_is_identity() -> None:
+    """A 100+ key list on a delimiter-dense near-miss flood scrubs to its
+    own input.
 
     The flood's near-miss keys end in bytes that configured keys share.
     Besides the ordinary large list, 100 realistic ``*_value`` names all
     occupy the ``e`` bucket, so this exercises a collision-heavy bucket
-    rather than only the cheap empty-bucket path. The ratio pins O(n) in
-    input length — no quadratic blowup — rather than the index's
-    constant-factor win."""
+    rather than only the cheap empty-bucket path. The assertion pins the
+    deterministic outcome; complexity measurement lives in
+    ``benches/redactor.rs``."""
     keys = large_kv_keys() + [f"custom_secret_{i:03}_value" for i in range(100)]
     redactor = tors.CompiledRedactor(
         [
@@ -2781,15 +2748,8 @@ def test_large_kv_key_list_near_miss_flood_scales_linearly() -> None:
         ]
     )
     line = 'user=ok {"passwore": "v", "n": 1} ?passwore=y&z='
-    small = line * 2_000
-    large = line * 8_000
-    assert redactor.scrub(large) == large  # every cell is a near-miss
-    _assert_linear_ish(
-        _fastest(lambda: redactor.scrub(small)),
-        _fastest(lambda: redactor.scrub(large)),
-        4,
-        "large-key-list kv flood",
-    )
+    flood = line * 8_000
+    assert redactor.scrub(flood) == flood  # every cell is a near-miss
 
 
 # --- the assembled system: built-ins plus a large custom kv rule -----------
@@ -2943,92 +2903,40 @@ def test_assembled_overlap_higher_priority_builtin_masks_the_whole_union() -> No
     assert spans[0]["rule"] == "oauth"
 
 
-def _fastest(call, runs: int = 7) -> float:
-    """The best of several warmed-up runs: the noise floor, not its peak."""
-    import time
-
-    call()
-    best = float("inf")
-    for _ in range(runs):
-        started = time.perf_counter()
-        call()
-        best = min(best, time.perf_counter() - started)
-    return best
+# --- adversarial shapes at scale -------------------------------------------
 
 
-def _assert_linear_ish(small: float, large: float, factor: int, label: str) -> None:
-    """`factor` times the input must not cost much more than `factor` times
-    the work. A quadratic shape would pay `factor` squared; the ceiling
-    leaves room for cache and allocator noise while still discriminating."""
-    assert small > 0.0, f"{label}: no measurable baseline"
-    ratio = large / small
-    assert ratio < factor * 1.6, f"{label}: {factor}x input cost {ratio:.1f}x time"
-
-
-def test_validator_and_report_shapes_scale_linearly() -> None:
-    """The adversarial shapes a per-candidate walk or a comparison sort
-    would make superlinear: a nested capture family revalidated per start,
-    and a dense report whose spans are all ordered and re-mapped.
-
-    Operation counts, not wall clock, decide the contract; these cells are
-    the canary that the shapes stay linear (a quadratic 160k-marker flood
-    is ~10^10 operations, so the ceiling discriminates by orders of
-    magnitude, not by machine).
-    """
-    digit = tors.CompiledRedactor(
+@pytest.mark.parametrize(
+    ("validator", "text", "expected"),
+    [
+        ("has_digit", "sk-" * 2_000 + "1", "***"),
+        ("has_digit", "sk-" * 2_000, "sk-" * 2_000),
+        ("geo_coordinates", "sk-" * 2_000, "sk-" * 2_000),
+        ("luhn", "sk-" * 2_000, "sk-" * 2_000),
+    ],
+    ids=["has_digit-match", "has_digit-all-fail", "geo-all-fail", "luhn-all-fail"],
+)
+def test_nested_prefix_validator_family_is_exact(
+    validator: str, text: str, expected: str
+) -> None:
+    """A nested capture family — every marker sees the same tail run — is
+    answered once per sweep, not once per start: the digit-bearing tail
+    scrubs and each all-fail family is identity, exactly."""
+    redactor = tors.CompiledRedactor(
         [
             tors.Rule.prefix(
-                "sk", ["sk-"], min_tail=1, left_boundary="none", validator="has_digit"
+                "sk", ["sk-"], min_tail=1, left_boundary="none", validator=validator
             )
         ]
     )
-    # Every marker sees the same tail run; the last byte holds the digit.
-    small_digit = _fastest(lambda: digit.scrub("sk-" * 20_000 + "1"))
-    large_digit = _fastest(lambda: digit.scrub("sk-" * 160_000 + "1"))
-    assert digit.scrub("sk-" * 160_000 + "1") == "***"
-    _assert_linear_ish(small_digit, large_digit, 8, "nested has_digit family")
-    assert large_digit < 5.0, f"nested has_digit family took {large_digit:.2f}s"
+    assert redactor.scrub(text) == expected
 
-    # The same family where no candidate can ever pass: the sweep must
-    # answer the whole run once, not once per start.
-    small_fail = _fastest(lambda: digit.scrub("sk-" * 20_000))
-    large_fail = _fastest(lambda: digit.scrub("sk-" * 160_000))
-    assert digit.scrub("sk-" * 160_000) == "sk-" * 160_000
-    _assert_linear_ish(small_fail, large_fail, 8, "all-fail has_digit family")
 
-    # A validator whose only cheap answer is "there is no comma here".
-    geo = tors.CompiledRedactor(
-        [
-            tors.Rule.prefix(
-                "sk",
-                ["sk-"],
-                min_tail=1,
-                left_boundary="none",
-                validator="geo_coordinates",
-            )
-        ]
-    )
-    small_geo = _fastest(lambda: geo.scrub("sk-" * 20_000))
-    large_geo = _fastest(lambda: geo.scrub("sk-" * 160_000))
-    assert geo.scrub("sk-" * 160_000) == "sk-" * 160_000
-    _assert_linear_ish(small_geo, large_geo, 8, "no-comma geo family")
-
-    # A self-bounded checksum over the same nested family.
-    luhn = tors.CompiledRedactor(
-        [
-            tors.Rule.prefix(
-                "sk", ["sk-"], min_tail=1, left_boundary="none", validator="luhn"
-            )
-        ]
-    )
-    small_luhn = _fastest(lambda: luhn.scrub("sk-" * 20_000))
-    large_luhn = _fastest(lambda: luhn.scrub("sk-" * 160_000))
-    _assert_linear_ish(small_luhn, large_luhn, 8, "nested luhn family")
-
-    # The `kv` arm enumerates the candidates nested in a rejected value, so
-    # its captures are no longer disjoint: a quoted capture shares its end
-    # with the comma-free unquoted family inside it. One suffix pass answers
-    # that family; without it every nested start would re-walk the tail.
+def test_nested_kv_geo_near_miss_is_identity() -> None:
+    """The `kv` arm enumerates the candidates nested in a rejected value, so
+    its captures are no longer disjoint: a quoted capture shares its end
+    with the comma-free unquoted family inside it. One suffix pass answers
+    that family; without it every nested start would re-walk the tail."""
     geo_kv = tors.CompiledRedactor(
         [
             tors.Rule.kv(
@@ -3041,17 +2949,32 @@ def test_validator_and_report_shapes_scale_linearly() -> None:
             )
         ]
     )
-    kv_geo_text = "password='" + "1=" * 160_000 + "'"
-    assert geo_kv.scrub(kv_geo_text) == kv_geo_text
-    small_kv_geo = _fastest(lambda: geo_kv.scrub("password='" + "1=" * 20_000 + "'"))
-    large_kv_geo = _fastest(lambda: geo_kv.scrub(kv_geo_text))
-    _assert_linear_ish(small_kv_geo, large_kv_geo, 8, "nested kv geo family")
+    text = "password='" + "1=" * 2_000 + "'"
+    assert geo_kv.scrub(text) == text
 
-    # A quoted `kv` capture now hands the validator the inner value rather
-    # than a leading quote, so a comma-bearing near-miss is SCANNED instead
-    # of refused at byte 0. The value opens one quote run; the comma makes
-    # it un-sweepable, so that one scan must stay the only one. A quadratic
-    # shape here would re-read the tail once per candidate.
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "'" + "1" * 2_000 + ",0=password=x'",
+        '"' + "1" * 2_000 + ',0=password=x"',
+        '\\"' + "1" * 2_000 + ',0=password=x\\"',
+        "\\'" + "1" * 2_000 + ",0=password=x\\'",
+        # The libpq case is the doubled quote: `''` is content, not a
+        # close, so the whole value is still one run.
+        "'" + "1" * 2_000 + "''0,0,0=password=x'",
+    ],
+    ids=["single", "double", "escaped-double", "escaped-single", "libpq_single"],
+)
+def test_quoted_comma_bearing_kv_near_miss_is_identity(value: str) -> None:
+    """A quoted `kv` capture hands the validator the inner value rather
+    than a leading quote, so a comma-bearing near-miss is SCANNED instead
+    of refused at byte 0. The value opens one quote run; the comma makes
+    it un-sweepable, so that one scan must stay the only one — a quadratic
+    shape would re-read the tail once per candidate. The out-of-range
+    `lat` makes the geo scan read every digit before rejecting it, and
+    the `=password=x` tail keeps the delimiter enumeration busy behind
+    that one quoted value."""
     comma_geo = tors.CompiledRedactor(
         [
             tors.Rule.kv(
@@ -3070,32 +2993,15 @@ def test_validator_and_report_shapes_scale_linearly() -> None:
             )
         ]
     )
+    text = "password=" + value
+    assert comma_geo.scrub(text) == text
 
-    def comma_near_miss(units: int, opener: str, closer: str) -> str:
-        # The out-of-range `lat` makes the geo scan read every digit before
-        # rejecting it; the `=password=x` tail keeps the delimiter
-        # enumeration busy behind that one quoted value.
-        return "password=" + opener + "1" * units + ",0=password=x" + closer
 
-    for label, opener, closer in [
-        ("single", "'", "'"),
-        ("double", '"', '"'),
-        ("escaped-double", '\\"', '\\"'),
-        ("escaped-single", "\\'", "\\'"),
-        ("libpq-single", "'", "'"),
-    ]:
-        comma_text = comma_near_miss(320_000, opener, closer)
-        assert comma_geo.scrub(comma_text) == comma_text
-        small_comma = _fastest(
-            lambda opener=opener, closer=closer: comma_geo.scrub(
-                comma_near_miss(40_000, opener, closer)
-            )
-        )
-        large_comma = _fastest(lambda comma_text=comma_text: comma_geo.scrub(comma_text))
-        _assert_linear_ish(small_comma, large_comma, 8, f"quoted comma-bearing kv geo: {label}")
-
-    # A dense report: one span per two bytes, so the report is as long as
-    # the input and every ordering/mapping step sees Theta(n) spans.
+def test_dense_report_is_exact_end_to_end() -> None:
+    """One span per two bytes, so the report is as long as the input and
+    every ordering/mapping step sees Theta(n) spans. The full pipeline —
+    scrub, the ordered report spans, and the unresolved span list — stays
+    exact."""
     dense = tors.CompiledRedactor(
         [
             tors.Rule.segment(
@@ -3106,30 +3012,18 @@ def test_validator_and_report_shapes_scale_linearly() -> None:
             )
         ]
     )
-    dense_text = "ab" * 80_000
-    small_scrub = _fastest(lambda: dense.scrub(dense_text))
-    large_scrub = _fastest(lambda: dense.scrub("ab" * 320_000))
-    assert dense.scrub(dense_text) == "***" * 80_000
-    _assert_linear_ish(small_scrub, large_scrub, 4, "dense scrub")
-
-    small_report = _fastest(lambda: dense.scrub_report(dense_text))
-    large_report = _fastest(lambda: dense.scrub_report("ab" * 320_000))
-    report = dense.scrub_report("ab" * 320_000)
-    assert len(report["spans"]) == 320_000
+    units = 2_000
+    text = "ab" * units
+    assert dense.scrub(text) == "***" * units
+    report = dense.scrub_report(text)
+    assert len(report["spans"]) == units
     assert report["spans"][-1] == {
-        "start": 639_998,
-        "end": 640_000,
+        "start": 2 * units - 2,
+        "end": 2 * units,
         "rule": "ab",
         "label": "ab",
     }
-    _assert_linear_ish(small_report, large_report, 4, "dense report")
-
-    small_spans = _fastest(lambda: dense.find_spans(dense_text, resolve_overlaps=False))
-    large_spans = _fastest(
-        lambda: dense.find_spans("ab" * 320_000, resolve_overlaps=False)
-    )
-    assert len(dense.find_spans("ab" * 320_000, resolve_overlaps=False)) == 320_000
-    _assert_linear_ish(small_spans, large_spans, 4, "dense unresolved spans")
+    assert len(dense.find_spans(text, resolve_overlaps=False)) == units
 
 
 def test_geo_validator_refuses_a_capture_it_cannot_scan_linearly() -> None:

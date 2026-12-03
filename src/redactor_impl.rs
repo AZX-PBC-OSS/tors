@@ -4286,10 +4286,11 @@ mod tests {
     #[test]
     fn a_long_interior_run_stays_a_non_match() {
         // The shape a per-start re-walk would make quadratic: every `a`
-        // start reaches the same long run and fails the same literal. The
-        // wall-clock bound is pinned by tests/test_redactor.py's flood cell
-        // (this module must stay off the wall clock: wasm builds have no
-        // ambient source for it).
+        // start reaches the same long run and fails the same literal.
+        // tests/test_redactor.py's flood cell pins that shape's output, not
+        // its cost: this module must stay off the wall clock (wasm builds
+        // have no ambient source for it) and the redactor's Python cells
+        // assert no timing, so benches/redactor.rs owns the cost side.
         let rule = rule(
             "field",
             RuleSpecKind::Segment {
