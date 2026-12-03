@@ -18,6 +18,8 @@ so the GIL is free for the rest of your program while it runs.
 
 ## Install
 
+`tors` requires Python 3.12 or newer.
+
 ```sh
 pip install tors
 ```

@@ -1,7 +1,7 @@
 """Parity pins: tors's own Unicode tables against the running interpreter's.
 
 tors ships its own tables (the ``unicode-normalization`` crate) precisely so its output is
-identical on every supported interpreter (3.10-3.14), the property that makes its hashes
+identical on every supported interpreter (3.12-3.14), the property that makes its hashes
 safe for hash-gated dedupe, and one CPython's per-version ``unicodedata`` cannot promise.
 These tests pin the other direction: parity with *each interpreter's own* tables, by
 exhausting every canonically-decomposable codepoint, every Hangul syllable, and every

@@ -351,7 +351,7 @@ pub fn unwrap_code_fence(text: &str) -> Option<&str> {
 /// margin is any Unicode whitespace, not just space/tab. Following this
 /// crate's `b64_decode`-style convention for cross-version stdlib parity
 /// (see `src/b64_impl.rs`'s module doc), tors ships the fixed, 3.14
-/// behavior unconditionally on every Python version it supports (3.10+);
+/// behavior unconditionally on every Python version it supports (3.12+);
 /// callers on an older interpreter will see `tors.dedent` diverge from
 /// their own `textwrap.dedent` on inputs containing non-space/tab
 /// whitespace-only lines. Ordinary indentation (space/tab, by far the

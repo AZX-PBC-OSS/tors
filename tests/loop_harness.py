@@ -63,9 +63,6 @@ import itertools
 import threading
 import time
 from collections.abc import Callable
-from typing import TypeVar
-
-T = TypeVar("T")
 
 # The shared budgets (tests/test_gil_release.py's defaults): the ratio
 # budget against the op's own wall, plus the absolute ceiling.
@@ -430,7 +427,7 @@ def assert_heartbeat_clean(
     )
 
 
-def first_clean(
+def first_clean[T](
     run: Callable[[], T],
     check: Callable[[T], None],
     *,
@@ -475,7 +472,7 @@ def min_wall_ms(
     return best * 1000.0
 
 
-def assert_bounded(
+def assert_bounded[T](
     call: Callable[[], T],
     ceiling_s: float,
     *,

@@ -24,7 +24,7 @@ env:
 jobs:
   lint:
     # Runs once, not per matrix leg: Rust fmt/clippy is Python-version-agnostic, so the
-    # 3.10–3.14 matrix would buy five identical copies of the same signal.
+    # 3.12–3.14 matrix would buy three identical copies of the same signal.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -302,7 +302,7 @@ jobs:
 
   test:
     # Cheap signals first: a fmt or clippy
-    # failure surfaces from `lint` in one fast job instead of after five matrix legs have
+    # failure surfaces from `lint` in one fast job instead of after three matrix legs have
     # each spent a uv sync + extension build on the same break.
     needs: [lint]
     runs-on: ubuntu-latest
@@ -310,7 +310,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -352,7 +352,7 @@ jobs:
 
       - name: Pytest
         # -m "not timing and not sweep": two lanes are deselected here and
-        # run ONCE in the `test-heavy` job below instead of on all five
+        # run ONCE in the `test-heavy` job below instead of on all three
         # matrix legs:
         #   - timing: the load-sensitive measurement cells
         #     (tests/test_gil_release.py, tests/test_performance.py).

@@ -218,8 +218,8 @@ lint: check-version
 # ci.yml's matrix legs (which deselect the timing lane and run it in ONE
 # dedicated 3.12 step), this target runs EVERYTHING, the timing measurement
 # cells included, because a local `make test` is the full pre-PR gate; the
-# lane split exists to stop CI paying the slow, load-sensitive cells five
-# times, not to thin the local run.
+# lane split exists to stop CI paying the slow, load-sensitive cells on
+# every matrix leg, not to thin the local run.
 #
 # Runner: cargo-nextest when it is on PATH (the same guard idiom as the
 # sccache block above), plain `cargo test` otherwise — a contributor without
