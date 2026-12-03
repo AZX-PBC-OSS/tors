@@ -544,10 +544,10 @@ class TestUriQueryCredsExtended:
         assert scrub_log_text("?sas_token=v", ["uri_query_creds_extended"]) == (
             "?sas_token=***"
         )
-        # The set's one PREFIX pair: `pw` inside `pwd`. Each name
-        # matches only its own full text at the `=`, so `?pw=` and
-        # `?pwd=` both mask (as themselves), while a word-char tail
-        # (`pwx=`) or head (`xpw=`) is a near miss, never a mask.
+        # The prefix pairs include `pw` inside `pwd`. Each name matches
+        # only its own full text at the `=`, so `?pw=` and `?pwd=` both
+        # mask (as themselves), while a word-char tail (`pwx=`) or head
+        # (`xpw=`) is a near miss, never a mask.
         assert scrub_log_text("?pw=v", ["uri_query_creds_extended"]) == "?pw=***"
         assert scrub_log_text("?pwd=v", ["uri_query_creds_extended"]) == "?pwd=***"
         assert scrub_log_text("?pwx=v", ["uri_query_creds_extended"]) == "?pwx=v"
@@ -930,6 +930,28 @@ class TestOauthTokens:
 
         assert scrub_log_text(normal_text, OAUTH) == normal_expected
         assert scrub_log_text(escaped_text, OAUTH) == escaped_expected
+
+    @given(
+        secret=st.text(
+            alphabet=["\\", "a", "\n", "é"],
+            min_size=1,
+            max_size=24,
+        )
+    )
+    @settings(max_examples=300, deadline=None, derandomize=True)
+    def test_escaped_repr_value_escape_parity_matches_python(self, secret: str) -> None:
+        # A double quote in a separate non-secret field makes the outer repr
+        # choose single-quote framing without putting a bare quote delimiter
+        # in the credential. Quote-bearing content is pinned separately above.
+        payload = repr({"client_secret": secret, "quote": '"'})
+        text = repr(payload)[1:-1]
+        masked_payload = repr({"client_secret": "***", "quote": '"'})
+        expected = repr(masked_payload)[1:-1]
+
+        assert r"\'client_secret\'" in text
+        assert scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
 
     def test_empty_value_is_identity(self) -> None:
         text = "?access_token=&x=1"

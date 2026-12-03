@@ -67,8 +67,8 @@
 //!   standalone it must also carry at least 16 bytes of value with an ASCII
 //!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
-//! * `oauth_tokens`: the RFC 6749 tokens (`access_token`,
-//!   `refresh_token`, `id_token`), RFC 6749 §2.3.1's `client_secret`,
+//! * `oauth_tokens`: RFC 6749's `access_token`/`refresh_token`, OpenID
+//!   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`,
 //!   RFC 7523 §2.2's `client_assertion`, and the camelCase JSON spellings
 //!   of each, case-insensitively, behind a `=` (query or bare) or a `:`
 //!   (bare, JSON, repr, escaped) — key and delimiter preserved, value `***`.
@@ -1312,10 +1312,10 @@ fn mask_auth_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_auth_headers_edits(text), "***")
 }
 
-/// The OAuth credential-parameter names, longest first: RFC 6749's tokens
-/// (`access_token`/`refresh_token`/`id_token`), RFC 6749 §2.3.1's
-/// `client_secret`, RFC 7523 §2.2's `client_assertion`, and the camelCase
-/// spellings that JSON APIs (and JSON-shaped log lines) use.
+/// The OAuth/OIDC credential-parameter names, longest first: RFC 6749's
+/// `access_token`/`refresh_token`, OpenID Connect's `id_token`, RFC 6749
+/// §2.3.1's `client_secret`, RFC 7523 §2.2's `client_assertion`, and the
+/// camelCase spellings that JSON APIs (and JSON-shaped log lines) use.
 const OAUTH_KEY_NAMES: [&str; 10] = [
     "client_assertion",
     "clientAssertion",
@@ -2708,9 +2708,10 @@ mod tests {
         );
         // The documented prefix pairs: `pw` inside `pwd`, `secret`
         // inside `secret_access_key`/`secret_key`, `auth` inside
-        // `auth_token`. Each name matches only its own full text at the
-        // `=`, so each masks as itself, while a word-char tail (`pwx=`)
-        // or head (`xpw=`) is a near miss, never a mask.
+        // `auth_token`, and `sig` inside `signing_secret`. Each name
+        // matches only its own full text at the `=`, so each masks as
+        // itself, while a word-char tail (`pwx=`) or head (`xpw=`) is a
+        // near miss, never a mask.
         assert_eq!(scrub("?pw=v", RuleSet::URI_QUERY_CREDS_EXTENDED), "?pw=***");
         assert_eq!(
             scrub("?pwd=v", RuleSet::URI_QUERY_CREDS_EXTENDED),

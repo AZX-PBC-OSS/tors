@@ -907,8 +907,8 @@ Eleven names, one closed set:
   from prose, so the value must also be at least 16 UTF-8 bytes long and
   contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
   while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
-- `oauth_tokens` — RFC 6749's tokens `access_token`, `refresh_token`,
-  `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
+- `oauth_tokens` — RFC 6749's `access_token` and `refresh_token`, OpenID
+  Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
   `client_assertion`, and the camelCase JSON spellings of each
   (`accessToken`, `refreshToken`, `idToken`, `clientSecret`,
   `clientAssertion`), case-insensitively, behind a `=` (query or bare) or

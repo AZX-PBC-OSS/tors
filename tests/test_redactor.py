@@ -2943,10 +2943,11 @@ def test_assembled_overlap_higher_priority_builtin_masks_the_whole_union() -> No
     assert spans[0]["rule"] == "oauth"
 
 
-def _fastest(call, runs: int = 3) -> float:
-    """The best of a few runs: the floor of the noise, not its peak."""
+def _fastest(call, runs: int = 7) -> float:
+    """The best of several warmed-up runs: the noise floor, not its peak."""
     import time
 
+    call()
     best = float("inf")
     for _ in range(runs):
         started = time.perf_counter()

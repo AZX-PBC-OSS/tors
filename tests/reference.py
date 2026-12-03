@@ -786,10 +786,10 @@ _AUTH_HEADER_RE = re.compile(
 #: carries an ASCII digit (``is_ascii_digit``, never Unicode ``\d``).
 _BARE_AUTH_MIN_VALUE_BYTES = 16
 
-#: The OAuth credential-parameter names, longest first: RFC 6749's tokens
-#: (``access_token``/``refresh_token``/``id_token``), RFC 6749 §2.3.1's
-#: ``client_secret``, RFC 7523 §2.2's ``client_assertion``, and the
-#: camelCase JSON spellings of each.
+#: The OAuth/OIDC credential-parameter names, longest first: RFC 6749's
+#: ``access_token``/``refresh_token``, OpenID Connect's ``id_token``, RFC
+#: 6749 §2.3.1's ``client_secret``, RFC 7523 §2.2's ``client_assertion``,
+#: and the camelCase JSON spellings of each.
 _OAUTH_KEY_NAMES = (
     "client_assertion",
     "clientAssertion",
