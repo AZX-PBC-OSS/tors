@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "tors-core"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "aho-corasick",
  "const-hex",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "tors-wasm"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "serde",
  "serde_json",
