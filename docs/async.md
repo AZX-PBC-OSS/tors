@@ -42,7 +42,10 @@ fuzzy-matching, near-duplicate, and JSON-repair families
 quadratic and linear native passes whose documented measurements reach
 seconds and minutes on large inputs, exactly the calls that starve a loop
 un-wrapped), both truncate spellings,
-`strip_controls`/`scrub_log_text`/`scrub_pii`/`scrub_pii_report`, the
+`strip_controls`/`scrub_log_text`/`scrub_pii`/`scrub_pii_report`
+(`scrub_log_text` runs its whole chain to a bounded fixed point inside the
+one detached transform, failing closed to `"***"` if the value is still
+changing when the round cap is reached), the
 evasion-folding pair `strip_invisible`/`fold_with_offsets` (one detached
 pass that can allocate the whole folded output, plus the O(text) offset
 vector beside it), and the

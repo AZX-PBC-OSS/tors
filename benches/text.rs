@@ -284,10 +284,16 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024, 100 * 1024 * 1024] {
         let corpus = scrub(target_bytes);
         group.throughput(Throughput::Bytes(corpus.len() as u64));
-        // The full canonical rule chain (the only spelling the Python-side
-        // cells measure), the DETAIL deletions leaving the output ~87% of
-        // the input: a linear scan+splice at every leg, so this file's
-        // default sampling convention holds.
+        // The public one-call path (the only spelling the Python-side
+        // cells measure): the canonical rule chain run to its bounded fixed
+        // point. This corpus fires DETAIL/userinfo/conninfo in round one and
+        // arms no later anchor, so it measures the two-round firing shape
+        // (the value-changing round plus the confirming round where the
+        // spliced `***` values re-match themselves); the convergence-corner
+        // leg below measures the deepest documented interaction.
+        // The DETAIL deletions leave the output ~87% of the input, a linear
+        // scan+splice at every leg, so this file's default sampling
+        // convention holds.
         group.bench_with_input(
             BenchmarkId::new("exceptions", format!("{}B", corpus.len())),
             &corpus,
@@ -329,6 +335,20 @@ fn bench_scrub_log_text(c: &mut Criterion) {
                 )
             })
         },
+    );
+    // The adversarial convergence corner: the quoted conninfo alternative
+    // masks the quoted span and leaves its tail, the next round's unquoted
+    // alternative consumes the tail, and only then does the userinfo rule
+    // fire — three value-changing rounds plus the confirming round, so this
+    // leg pays four whole chains per unit where the corpus above pays two.
+    // The dedicated leg exists so a round-count regression shows up as a
+    // wall movement here rather than as a hidden multiplier everywhere.
+    let adversarial = "x://u?pwd='a'/b&:pw@h\n".repeat(1024);
+    group.throughput(Throughput::Bytes(adversarial.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("convergence-corner", format!("{}B", adversarial.len())),
+        &adversarial,
+        |b, text| b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL))),
     );
     group.finish();
 }

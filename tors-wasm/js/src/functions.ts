@@ -45,6 +45,10 @@ export type StripMode = "default_ignorable" | "minimal" | "renderless";
  *
  * `rules` absent or `"default"` runs the high-precision default set; `"all"` adds the
  * opt-in truncated-PEM lane; an array selects exactly the named rules.
+ *
+ * One call returns the stable, fully redacted value: the chain's rounds are
+ * repeated internally to a bounded fixed point (cap 32, failing closed to
+ * `"***"` if the value is still changing), so the result never needs reapplying.
  */
 export function scrubLogText(text: string, rules?: LogRules): string {
   assertValidUtf16(text, "text");

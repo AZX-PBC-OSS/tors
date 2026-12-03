@@ -222,6 +222,25 @@ fn log_scrub_defaults_presets_and_selection_agree() {
 }
 
 #[test]
+fn log_scrub_is_a_one_call_fixed_point() {
+    // Cross-rule round interaction: the param mask deletes the `/` that
+    // capped the userinfo user run, so the chain's first round is not the
+    // fixed point. The binding returns the stable value in one call.
+    assert_eq!(
+        core::scrub_log_text("x://u?pwd=a/b&:pw@h", None).expect("the default set"),
+        "x://u?pwd=***&:***@h"
+    );
+    // The same holds for the three-value-changing-round corner (the quoted
+    // conninfo alternative leaves a tail the unquoted one consumes).
+    let once = core::scrub_log_text("x://u?pwd='a'/b&:pw@h", None).expect("the default set");
+    assert_eq!(once, "x://u?pwd=***&:***@h");
+    assert_eq!(
+        core::scrub_log_text(&once, None).expect("the default set"),
+        once
+    );
+}
+
+#[test]
 fn every_log_rule_name_selects_the_canonical_rule() {
     let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9";
     let cases = [

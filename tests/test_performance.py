@@ -562,25 +562,34 @@ def test_hmac_sha256_hex_beats_the_fastest_stdlib_hmac_spelling(
 def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int) -> None:
     """The scrub wall cells, at the two sizes the consumer's error path
     actually pays: a single failed job scrubs a message and a traceback at
-    up to ~100 KB scale, and the issue's own cost profile for the chain
-    (~20-35µs/KiB, ~2-3.4ms at 100 KB) is what these cells measure against
-    the corpus that fires every rule once per unit (the DETAIL line, both
-    credential shapes on the DSN, the repr()-flattened run).
+    up to ~100 KB scale, and the issue's own cost profile for the
+    consumer's four-regex chain was ~20-35µs/KiB (~2-3.4ms at 100 KB).
 
-    The comparator is the pinned regex chain itself (the four grammar
-    patterns as compiled in ``tests/reference.py``, the same spellings the
-    differential suite races tors against), so the wall race and the parity
-    harness cross-reference on one oracle. Measured on the dev box (min-of-7
+    Both sides now run the same semantics: the public call and
+    ``reference_scrub_log_text`` each iterate their whole chain to the
+    bounded value fixed point — two whole chains for this corpus (one
+    value-changing round, then the confirming round where the spliced
+    ``***`` values re-match themselves) — so this is a like-for-like
+    comparison, not a single round against a converging one.
+
+    The comparator is the pinned oracle itself (the four grammar patterns
+    plus the hand-rolled secret-token scanner as compiled in
+    ``tests/reference.py``, the same spellings the differential suite races
+    tors against), so the wall race and the parity harness cross-reference
+    on one oracle. The oracle's Python secret scanner is now the dominant
+    cost on its side, which is why the chain-side numbers sit far above the
+    consumer's old four-regex profile. Measured on the dev box (min-of-7
     at 1 KiB, min-of-3 at 100 KiB, after warmup):
 
-        size    tors        chain      tors/chain
-        1 KiB   0.001ms     0.045ms    0.03
-        100 KiB 0.064ms     2.735ms    0.02
+        size     tors        chain      tors/chain
+        1 KiB    0.02ms      1.3ms      0.02
+        100 KiB  1.4ms       83ms       0.02
 
-    A ~30-40x win, asserted with the shared 0.9 margin: the chain is four
-    whole-text ``re.sub`` passes while tors is four linear memchr/memmem
-    scans + splice under one ``py.detach``. The 1 KiB cell is fast-cell
-    territory (µs-scale samples) and draws ``_FAST_CELL_SAMPLES``
+    A ~50x win, asserted with the shared 0.9 margin: the oracle runs two
+    whole chains of Python ``re.sub``/scanner work per call while tors runs
+    two linear memchr/memmem chains + splice under one ``py.detach``. The 1
+    KiB cell is fast-cell territory (µs-scale samples) and draws
+    ``_FAST_CELL_SAMPLES``
     accordingly; even at that scale the margin
     absorbs a loaded runner many times over. The GIL-release side of the
     same surface is pinned in tests/test_gil_release.py (the 96 MiB

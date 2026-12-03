@@ -58,13 +58,17 @@ What this gate pins, oracle-derived literal by literal:
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (ten rules); ``LOG_RULES_ALL``
   adds ``pem_key_truncated``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
-  fires — including the ``***`` fixed points, where a rule fires but the
-  spliced output equals the input: those return a fresh object.
-- convergence, not strict idempotence: a password-param replacement can
-  delete a ``/`` that was capping the userinfo user run, so a later pass
-  finds one more redaction (``x://u?pwd=a/b&:pw@h`` — pinned literally,
-  with oracle parity at both passes). The source chain behaves
-  identically; no fixed pass count is promised.
+  fires in any round — including the ``***`` fixed points, where a rule
+  fires but the spliced output equals the input: those return a fresh,
+  equal object.
+- one-call fixed point: the call runs bounded whole-chain rounds
+  internally, so a param replacement that deletes a ``/`` capping the
+  userinfo user run (``x://u?pwd=a/b&:pw@h`` — pinned literally) is fully
+  absorbed before the value is returned; a second call is value-equal. The
+  chain is capped at the implementation's round budget and fails closed to
+  ``***`` if a value is still changing when the cap is reached, so no
+  caller ever reapplies the scrub or sees an intermediate redaction. The
+  per-round grammar and canonical order are unchanged.
 """
 
 from __future__ import annotations
@@ -78,6 +82,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+import reference
 from reference import reference_scrub_log_text
 from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
 
@@ -1398,8 +1403,8 @@ class TestConninfoPassRedteam:
         ) == "?sig=xoxb-12345678901234567890&password=***"
 
     def test_the_extended_rule_alone_is_idempotent_on_its_own_masks(self) -> None:
-        # The `***` splice re-matches its own value class: converges by
-        # the second pass, byte-identical thereafter.
+        # The `***` splice re-matches its own value class, so the first
+        # call already returns a value-equal fixed point.
         once = scrub_log_text("?key=a b?sig=c", ["uri_query_creds_extended"])
         assert once == "?key=*** b?sig=***"
         assert scrub_log_text(once, ["uri_query_creds_extended"]) == once
@@ -1797,27 +1802,39 @@ class TestCredentialPayloadEquivalence:
 class TestHypothesisInvariants:
     @given(_ANY_TEXT)
     @settings(max_examples=300)
-    def test_never_raises_and_converges_by_the_second_pass(self, text: str) -> None:
-        # Convergence, not strict idempotence: a param replacement can
-        # delete a `/` that was blocking a userinfo match, so a later pass
-        # may find one more redaction (the corner pinned literally below).
-        # The source chain behaves identically — the parity harness pins
-        # both passes, and this corpus reaches its fixed point on the third.
+    def test_one_call_is_a_value_fixed_point(self, text: str) -> None:
+        # The call absorbs its own rounds: a second public call never finds
+        # one more redaction (the old contract was "convergent, reapply").
         once = scrub_log_text(text)
-        twice = scrub_log_text(once)
-        assert scrub_log_text(twice) == twice
+        assert scrub_log_text(once) == once
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)
-    def test_the_extended_rule_is_idempotent_and_byte_preserving(self, text: str) -> None:
-        # The extended rule's own lane: the identity return is the
-        # ORIGINAL object (byte-preservation — a pass that never fired
-        # must not spend a copy), and the rule converges by the second
-        # pass (its `***` splice re-matches its own value class).
+    def test_the_userinfo_fast_path_lane_is_a_one_call_fixed_point(
+        self, text: str
+    ) -> None:
+        # The only lane that skips the confirming round is `uri_userinfo`,
+        # on the premise that its mask re-matches only itself. This asserts
+        # the premise through the public entry point, so a mask change that
+        # makes the lane need another round fails here rather than silently
+        # returning an intermediate redaction.
+        once = scrub_log_text(text, URI_USER)
+        assert scrub_log_text(once, URI_USER) == once
+
+    @given(_ANY_TEXT)
+    @settings(max_examples=300)
+    def test_the_extended_rule_reaches_its_fixed_point_in_one_call(self, text: str) -> None:
+        # The extended lane's own spelling: the identity return is the
+        # ORIGINAL object and never lies (a borrowed object is
+        # byte-identical), the converse does NOT hold — a fired `***`
+        # replacement can be value-equal and still return a fresh object
+        # (pinned literally below) — and one call is already the fixed point
+        # (the lane's `***` splice re-matches its own value class).
         once = scrub_log_text(text, ["uri_query_creds_extended"])
-        twice = scrub_log_text(once, ["uri_query_creds_extended"])
-        assert scrub_log_text(twice, ["uri_query_creds_extended"]) == twice
-        if once == text:
+        assert scrub_log_text(once, ["uri_query_creds_extended"]) == once
+        if once == text and "***" not in text:
+            # With no mask already present, a value-equal result cannot be a
+            # fired replacement, so the no-fire path must preserve identity.
             assert once is text
 
     @given(_ANY_TEXT)
@@ -1841,23 +1858,70 @@ class TestHypothesisInvariants:
         for name in EXTENDED_RULE_NAMES:
             assert scrub_log_text(f"?{name}={payload}&x=1") == f"?{name}=***&x=1", name
 
-    def test_the_param_mask_can_unblock_a_userinfo_match_on_pass_two(self) -> None:
-        """A documented cross-rule non-idempotence class, pinned literally
-        with oracle parity at BOTH passes: pass 1's param value eats the
-        `/` that was capping the userinfo user run (`u?pwd=a` stops at
-        the `/`), so pass 2's user class spans the `***` and the `&`
-        (`u?pwd=***&`) and the userinfo rule fires — the same shape CI's
-        fuzz-smoke found (crash-9268942a). Pass 3 re-matches the
-        already-`***` password to itself: the fixed point."""
+    def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
+        """A documented cross-rule interaction, now absorbed by one call:
+        the round-1 param value eats the ``/`` that was capping the userinfo
+        user run (``u?pwd=a`` stops at the ``/``), so a later internal round's
+        user class spans the ``***`` and the ``&`` (``u?pwd=***&``) and the
+        userinfo rule fires — the same shape CI's fuzz-smoke found
+        (crash-9268942a). The public value is the fixed point: a second call
+        returns it unchanged, and the oracle agrees."""
         text = "x://u?pwd=a/b&:pw@h"
         once = scrub_log_text(text)
-        twice = scrub_log_text(once)
-        assert once == "x://u?pwd=***&:pw@h"
-        assert twice == "x://u?pwd=***&:***@h"
-        assert scrub_log_text(twice) == twice
-        # The source chain, byte-identical at every pass.
+        assert once == "x://u?pwd=***&:***@h"
+        assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
-        assert twice == reference_scrub_log_text(once)
+
+    def test_a_three_value_changing_round_corner_converges_in_one_call(self) -> None:
+        # The quoted conninfo alternative leaves a tail the unquoted
+        # alternative consumes, and only then does the userinfo rule fire:
+        # three value-changing rounds before the fixed point. Pinned so a
+        # future two-round "optimization" cannot ship a partial redaction.
+        text = "x://u?pwd='a'/b&:pw@h"
+        once = scrub_log_text(text)
+        assert once == "x://u?pwd=***&:***@h"
+        assert scrub_log_text(once) == once
+        assert once == reference_scrub_log_text(text)
+
+    def test_a_single_rule_other_than_userinfo_still_converges_in_one_call(self) -> None:
+        # No blanket single-rule fast path: the conninfo quoted alternative
+        # masks the quoted span and leaves its tail, which a later round's
+        # unquoted alternative consumes.
+        text = "?pwd='a b'c&x=1"
+        assert scrub_log_text(text, URI_QUERY) == "?pwd=***&x=1"
+        assert scrub_log_text(text, URI_QUERY) == reference_scrub_log_text(
+            text, URI_QUERY
+        )
+
+    def test_the_fired_equal_fixed_point_is_not_the_identity_object(self) -> None:
+        # Clean input is the identity object; a fired splice that happens to
+        # be value-equal (``***`` re-matching itself) returns a fresh, equal
+        # string. The two cases are distinct, and both are stable in one
+        # call.
+        clean = "job 42 finished in 1.2s"
+        assert scrub_log_text(clean) is clean
+        fired = "?pwd=***"
+        masked = scrub_log_text(fired, URI_QUERY)
+        assert masked == fired
+        assert masked is not fired
+        assert scrub_log_text(masked, URI_QUERY) == masked
+
+    @pytest.mark.parametrize("rules", [None, LOG_RULES_ALL, *[[n] for n in LOG_RULES_ALL]])
+    def test_the_stable_masked_value_is_a_fixed_point_under_every_lane(
+        self, rules: list[str] | None
+    ) -> None:
+        # The cap's fail-closed value is itself stable, so a caller that
+        # re-scrubs it never sees it change (and every lane agrees).
+        assert scrub_log_text("***", rules) == "***"
+
+    def test_the_oracle_fails_closed_when_its_round_budget_is_exhausted(
+        self, monkeypatch
+    ) -> None:
+        # The three-changing-round corner above still needs another round
+        # after a two-round budget, so the oracle must not return its partial
+        # value or silently iterate beyond the cap.
+        monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)
+        assert reference_scrub_log_text("x://u?pwd='a'/b&:pw@h") == "***"
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)

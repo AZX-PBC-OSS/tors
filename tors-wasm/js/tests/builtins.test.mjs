@@ -63,6 +63,17 @@ test("scrubLogText redacts the default rules and only adds the truncated-PEM lan
   assert.doesNotMatch(all, /BEGIN RSA PRIVATE KEY/, "`all` adds the truncated-PEM lane");
 });
 
+test("scrubLogText returns the one-call fixed point", () => {
+  // Cross-rule round interaction: the param mask deletes the `/` that capped
+  // the userinfo user run, so the first round is not the fixed point.
+  assert.equal(scrubLogText("x://u?pwd=a/b&:pw@h"), "x://u?pwd=***&:***@h");
+  // The three-value-changing-round corner (the quoted conninfo alternative
+  // leaves a tail the unquoted one consumes) is also absorbed in one call.
+  const once = scrubLogText("x://u?pwd='a'/b&:pw@h");
+  assert.equal(once, "x://u?pwd=***&:***@h");
+  assert.equal(scrubLogText(once), once, "a second call is value-equal");
+});
+
 test("scrubLogText takes exactly the named rules", () => {
   const both = `password=hunter2 ${AWS_KEY}`;
   assert.equal(

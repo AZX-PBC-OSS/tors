@@ -1,7 +1,8 @@
-//! `scrub_log_text` never panics, is CONVERGENT on the full chain and on
-//! every single-rule lane (pass 3 == pass 2: the grammar's own alternation
-//! and the passes' interactions are not pass-1-idempotent — the reference
-//! chain behaves identically), the borrowed (identity) lane never lies,
+//! `scrub_log_text` never panics, is a ONE-CALL FIXED POINT on the full
+//! chain and on every single-rule lane (a second public call returns the
+//! same value: the call itself runs the bounded whole-chain rounds, so a
+//! cross-rule interaction that arms a later round's anchor is absorbed
+//! inside it), the borrowed (identity) lane never lies,
 //! and the redaction-completeness invariant holds: a payload legal for the
 //! password/value classes, planted in the userinfo, query-param, and
 //! DETAIL-line shapes, never survives the scrub — asserted as the exact
@@ -17,35 +18,18 @@ use libfuzzer_sys::fuzz_target;
 use tors::scrub_impl::{RuleSet, scrub_log_text};
 
 fuzz_target!(|s: &str| {
-    // Terminating convergence — the honest contract on raw inputs, on the
-    // full chain and on every single-rule lane. The pass interactions are
-    // real and pinned by the pytest battery at two passes over its corpus
-    // (crash-9268942a: a param replacement deletes a `/` and arms a
-    // userinfo match; the grammar's own alternation is also not
-    // pass-1-idempotent where the quoted arm's mask leaves a tail —
-    // `\p&pwd='wH\0\0\0')[n` masks the quoted span, whose `***` + tail
-    // the unquoted arm then re-swallows on the next pass — the pinned
-    // regex chain itself behaves identically, the reference re-applied
-    // matches it exactly). On RAW adversarial input the pass count to the
-    // fixed point is input-dependent, so the invariant asserted here is
-    // that the chain REACHES its fixed point — within a generous pass
-    // budget — and never oscillates. Strict pass-1 idempotence and a
-    // global 2-pass bound were this target's over-assertions, not the
-    // grammar's.
-    let mut cur = scrub_log_text(s, RuleSet::ALL);
-    let mut converged = false;
-    for _ in 0..32 {
-        let next = scrub_log_text(cur.as_ref(), RuleSet::ALL);
-        if next.as_ref() == cur.as_ref() {
-            converged = true;
-            break;
-        }
-        // The Cow may borrow its input: own it before reassigning.
-        cur = std::borrow::Cow::Owned(next.into_owned());
-    }
-    assert!(
-        converged,
-        "the full chain did not reach a fixed point within 32 passes: s={s:?} stuck at {cur:?}"
+    // One-call fixed point — the public contract on raw inputs, on the full
+    // chain and on every single-rule lane. Cross-rule interactions are real
+    // (a param replacement can delete a `/` and arm a userinfo match; the
+    // conninfo grammar's quoted alternative can leave a tail the unquoted
+    // one consumes), but the call runs the bounded rounds internally, so a
+    // second call must be value-equal — never merely eventually convergent.
+    let once = scrub_log_text(s, RuleSet::ALL);
+    let twice = scrub_log_text(once.as_ref(), RuleSet::ALL);
+    assert_eq!(
+        twice.as_ref(),
+        once.as_ref(),
+        "the full chain is not a one-call fixed point: s={s:?} once={once:?} twice={twice:?}"
     );
     for rule in [
         RuleSet::PG_DETAIL_LINES,
@@ -60,19 +44,12 @@ fuzz_target!(|s: &str| {
         RuleSet::PRESIGNED_URL_SIGS,
         RuleSet::PEM_KEY_TRUNCATED,
     ] {
-        let mut cur = scrub_log_text(s, rule);
-        let mut converged = false;
-        for _ in 0..32 {
-            let next = scrub_log_text(cur.as_ref(), rule);
-            if next.as_ref() == cur.as_ref() {
-                converged = true;
-                break;
-            }
-            cur = std::borrow::Cow::Owned(next.into_owned());
-        }
-        assert!(
-            converged,
-            "single-rule lane did not reach a fixed point within 32 passes: rule={rule:?} s={s:?} stuck at {cur:?}"
+        let once = scrub_log_text(s, rule);
+        let twice = scrub_log_text(once.as_ref(), rule);
+        assert_eq!(
+            twice.as_ref(),
+            once.as_ref(),
+            "single-rule lane is not a one-call fixed point: rule={rule:?} s={s:?} once={once:?} twice={twice:?}"
         );
     }
 
@@ -186,6 +163,18 @@ fuzz_target!(|s: &str| {
     }
 
     // Coverage pins (fixed shapes, input-independent): the red-team battery.
+    // Both convergence corners the scrub chain must absorb in ONE call: a
+    // param mask that deletes the `/` capping a userinfo user run (two
+    // value-changing rounds), and the quoted conninfo alternative whose tail
+    // the unquoted alternative then consumes (three).
+    assert_eq!(
+        scrub_log_text("x://u?pwd=a/b&:pw@h", RuleSet::ALL).as_ref(),
+        "x://u?pwd=***&:***@h"
+    );
+    assert_eq!(
+        scrub_log_text("x://u?pwd='a'/b&:pw@h", RuleSet::ALL).as_ref(),
+        "x://u?pwd=***&:***@h"
+    );
     // \b demote-mark: an Other_Alphabetic mark before the scheme IS a
     // boundary, so the mask fires (a naive is_alphanumeric check would skip).
     assert_eq!(

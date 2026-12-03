@@ -120,6 +120,16 @@ class TestApiReferenceExamples:
             == "connect dsn=postgresql://worker:***@db.internal:5432/prod"
         )
 
+    def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
+        # docs/api.md's one-call fixed-point contract: the corner needs
+        # several internal rounds, but the first returned value is already
+        # fully redacted and stable.
+        text = "x://u?pwd=a/b&:pw@h"
+        assert tors.scrub_log_text(text) == "x://u?pwd=***&:***@h"
+        assert tors.scrub_log_text(tors.scrub_log_text(text)) == (
+            "x://u?pwd=***&:***@h"
+        )
+
     def test_scrub_log_text_auth_headers_bare_scheme_examples(self) -> None:
         # docs/api.md's auth_headers bullet, pinned byte-exact: behind the
         # header name the scheme identifies the credential, while a bare

@@ -35,9 +35,10 @@ both truncate spellings, ``strip_controls``, ``scrub_log_text``,
 ``extract_code_blocks``/``strip_code_fences``, and the evasion-folding
 pair ``strip_invisible``/``fold_with_offsets``: one detached pass over
 the whole text that can allocate an output string, and for
-``fold_with_offsets`` an O(text) offset vector beside it); each a single
-native pass whose cost scales with its input (``scrub_log_text``: the
-canonical multi-rule scan chain + splice under one ``py.detach``), e.g.
+``fold_with_offsets`` an O(text) offset vector beside it); each a native
+call whose cost scales with its input (``scrub_log_text``: the canonical
+multi-rule scan chain + splice, repeated over bounded rounds to its fixed
+point, under one ``py.detach``), e.g.
 ``finalize`` over a 12 MiB
 document. Exception-size guidance: ``scrub_log_text``'s error-path inputs
 are KiB-scale (a single message/traceback scrubs in microseconds, well
@@ -127,9 +128,9 @@ __all__: list[str] = []
 # code-block family (extract_code_blocks, strip_code_fences), and the
 # evasion-folding pair (strip_invisible, fold_with_offsets; the second
 # can allocate an O(text) offset vector beside the folded text): each a
-# single native pass
-# whose cost scales with its input (scrub_log_text: the canonical multi-rule
-# scan chain + splice under one py.detach), the 12 MiB-document shape this module exists
+# native call whose cost scales with its input (scrub_log_text: the canonical
+# multi-rule scan chain + splice, repeated over bounded rounds to its fixed
+# point, under one py.detach), the 12 MiB-document shape this module exists
 # for). Microsecond-scale calls over short strings (the normalization
 # forms, html_unescape, quote/unquote, the utf8/utf16 validity booleans and
 # json_is_valid (whose 1 MiB ceiling scans sub-millisecond, the

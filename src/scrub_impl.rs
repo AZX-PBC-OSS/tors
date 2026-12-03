@@ -151,7 +151,8 @@
 //!   `[?&]|(?<![A-Za-z0-9_])`); the
 //!   default chain (all selected) is that combined leftmost-first pass,
 //!   never two sequential substitutions — a value's `***` splice must not
-//!   become a new anchor for a second pass. Selection is per anchor
+//!   become a new anchor for the other anchor grammar inside the same round.
+//!   Selection is per anchor
 //!   grammar and key set, so `["uri_query_creds"]` alone masks only
 //!   `?`/`&`-anchored params over the shared five,
 //!   `["uri_query_creds_extended"]` the same anchor over the extended
@@ -209,12 +210,18 @@
 //! > site.
 //!
 //! The passes never rescan their own output (`re.sub`'s no-cascade
-//! semantics) and only allocate when they fire, so the crate-wide `Cow`
-//! identity convention holds one level up: `tors.scrub_log_text(s, rules)`
-//! returns the original object exactly when no rule fires — including the
-//! `***` fixed points, where a rule fires and splices to an equal value:
-//! those return a fresh, equal string (fired is fired; the contract is
-//! identity exactly when nothing fired, pinned in
+//! semantics) and only allocate when they fire. One public call, however,
+//! runs those whole chains to a bounded fixed point: a round's replacements
+//! can arm a later round's anchor (a param mask deleting the `/` that
+//! capped a userinfo user run is the documented case), so `scrub_log_text`
+//! repeats the chain until a round leaves the value unchanged, capped at
+//! `MAX_SCRUB_ROUNDS`, and fails closed to `***` if the value is still
+//! changing when the cap is reached. The crate-wide `Cow` identity
+//! convention holds across the whole call: `tors.scrub_log_text(s, rules)`
+//! returns the original object exactly when no rule fired in any round —
+//! including the `***` fixed points, where a rule fires and splices to an
+//! equal value: those return a fresh, equal string (fired is fired; the
+//! contract is identity exactly when nothing fired, pinned in
 //! `tests/test_scrub_log_text.py`).
 //!
 //! Two classification seams between CPython's `re` and Rust's std are
@@ -1748,7 +1755,7 @@ fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> O
 /// the libpq keyword anchor (the `libpq_conninfo_creds` rule); the
 /// default chain selects everything, which is the combined leftmost-first
 /// pass, never two sequential substitutions (a value's `***` splice must
-/// not become a new anchor for a second pass).
+/// not become a new anchor for the other arm in the same round).
 ///
 /// Name and delimiter are kept verbatim — the masked form still names
 /// which setting carried the credential — and the value is replaced with
@@ -1953,7 +1960,72 @@ fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, st
     }
 }
 
-/// The full chain, in canonical order (caller selection order is
+/// The most whole-chain rounds one [`scrub_log_text`] call may run. Each
+/// round is one complete pass over the current text, so a firing input is
+/// bounded to this many chains' worth of work; the deepest documented
+/// cross-rule interaction needs three value-changing rounds
+/// (`x://u?pwd='a'/b&:pw@h`, pinned in the tests below), and the fast-path
+/// lane needs one.
+const MAX_SCRUB_ROUNDS: usize = 32;
+
+/// The fail-closed output when [`MAX_SCRUB_ROUNDS`] is exhausted while the
+/// value is still changing: an unstable, partly redacted string never
+/// leaves the call, and `***` is itself a fixed point under every rule.
+const FAIL_CLOSED_SCRUB: &str = "***";
+
+/// Scrub `text` under `rules` to its bounded fixed point: one call returns
+/// the stable value, so callers never reapply the scrub and never see an
+/// intermediate redaction.
+///
+/// One round is `scrub_log_text_once`, the canonical chain (no pass
+/// rescans another's output). A round's replacements can arm a later
+/// round's anchor — a param mask deleting the `/` that capped a userinfo
+/// user run is the documented case — so the whole chain repeats until a
+/// round leaves the value unchanged, capped at `MAX_SCRUB_ROUNDS` rounds.
+/// A value still changing at the cap fails closed to `***`.
+///
+/// Identity-return contract: the original object comes back exactly when no
+/// rule fired in any round. A firing round keeps the result owned even when
+/// its replacement is value-equal, so a `***` fixed point returns a fresh,
+/// equal string.
+pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
+    // `uri_userinfo` alone is a proven one-round value fixed point (the mask
+    // re-matches its own `***` password to itself), so this lane skips the
+    // confirming second round. No other single rule qualifies: the conninfo
+    // value grammar's quoted alternative can leave a tail that the unquoted
+    // alternative consumes on the next round.
+    if rules == RuleSet::URI_USERINFO {
+        return scrub_log_text_once(text, rules);
+    }
+    scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS)
+}
+
+/// Run whole-chain rounds until the value stops changing, at most
+/// `round_limit` of them, and fail closed to [`FAIL_CLOSED_SCRUB`] if the
+/// value is still changing when the budget runs out. The limit is a
+/// parameter — [`scrub_log_text`] passes [`MAX_SCRUB_ROUNDS`] — so the
+/// fail-closed path is directly testable without a pathological fixture.
+fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize) -> Cow<'a, str> {
+    let mut current: Cow<'a, str> = Cow::Borrowed(text);
+    for _ in 0..round_limit {
+        match scrub_log_text_once(current.as_ref(), rules) {
+            // The round left the text alone: the current value is the fixed
+            // point, borrowed on round one and owned after a firing round.
+            Cow::Borrowed(_) => return current,
+            Cow::Owned(next) => {
+                // Compare by value, never by `Cow` variant: an equal `***`
+                // replacement is a fixed point, and a same-length edit is not.
+                if next == current.as_ref() {
+                    return Cow::Owned(next);
+                }
+                current = Cow::Owned(next);
+            }
+        }
+    }
+    Cow::Owned(FAIL_CLOSED_SCRUB.to_owned())
+}
+
+/// One whole-chain round, in canonical order (caller selection order is
 /// irrelevant): the DETAIL rule's two passes, the userinfo mask, then the
 /// protocol rules (`auth_headers` before `jwt_tokens`, so an
 /// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
@@ -1965,8 +2037,12 @@ fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, st
 /// current text and no pass rescans another's output. A pass that fires
 /// moves the chain onto its owned output; a pass that does not fire
 /// returns the borrow, and the chain stays where it was. The result is
-/// borrowed — the identity lane — exactly when no rule fired.
-pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
+/// borrowed — the identity lane — exactly when no rule fired in this round.
+///
+/// One round is not a value fixed point: a round's replacements can arm a
+/// later round's anchor, which is why the public [`scrub_log_text`] runs
+/// bounded rounds over this function.
+fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     let mut owned: Option<String> = None;
     if rules.pg_detail_lines() {
         run_pass(&mut owned, text, drop_detail_lines);
@@ -2881,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_is_value_idempotent() {
+    fn one_call_returns_the_bounded_fixed_point() {
         for text in [
             "a\nDETAIL: v\npg://u:pw@h/db?password=x",
             "E('x\\nDETAIL: K=(v)')",
@@ -2895,18 +2971,93 @@ mod tests {
     }
 
     #[test]
-    fn a_param_mask_can_unblock_a_userinfo_match_on_pass_two() {
+    fn a_param_mask_can_unblock_a_userinfo_match_on_a_later_round() {
         // A cross-rule non-idempotence class (CI fuzz-found,
-        // crash-a2d92f3d): pass 1's param value eats the `/` capping the
-        // userinfo user run, so pass 2's user class spans the `***` and
-        // the `&` and the userinfo rule fires; pass 3 re-matches the
-        // already-`***` password to itself — the fixed point.
+        // crash-a2d92f3d): round 1's param value eats the `/` capping the
+        // userinfo user run, so round 2's user class spans the `***` and
+        // the `&` and the userinfo rule fires; round 3 re-matches the
+        // already-`***` password to itself — the fixed point. The public
+        // call absorbs every round, so its FIRST result is the stable one.
         let text = "x://u?pwd=a/b&:pw@h";
-        let once = scrub(text, RuleSet::ALL);
-        assert_eq!(once, "x://u?pwd=***&:pw@h");
-        let twice = scrub(&once, RuleSet::ALL);
-        assert_eq!(twice, "x://u?pwd=***&:***@h");
-        assert_eq!(scrub(&twice, RuleSet::ALL), twice);
+        assert_eq!(
+            scrub_log_text_once(text, RuleSet::ALL),
+            "x://u?pwd=***&:pw@h"
+        );
+        let out = scrub_log_text(text, RuleSet::ALL);
+        assert_eq!(out, "x://u?pwd=***&:***@h");
+        assert!(matches!(out, Cow::Owned(_)), "a firing call stays owned");
+        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
+    }
+
+    #[test]
+    fn one_call_absorbs_three_value_changing_rounds() {
+        // The quoted conninfo alternative masks the quoted span and leaves
+        // its tail; the unquoted alternative consumes that tail on the next
+        // round, and only then does the userinfo rule fire. Three
+        // value-changing rounds, pinned so a future two-round
+        // "optimization" cannot silently ship a partially redacted value.
+        let text = "x://u?pwd='a'/b&:pw@h";
+        assert_eq!(
+            scrub_log_text_once(text, RuleSet::ALL),
+            "x://u?pwd=***/b&:pw@h"
+        );
+        let second = scrub_log_text_once("x://u?pwd=***/b&:pw@h", RuleSet::ALL);
+        assert_eq!(second, "x://u?pwd=***&:pw@h");
+        let third = scrub_log_text_once(second.as_ref(), RuleSet::ALL);
+        assert_eq!(third, "x://u?pwd=***&:***@h");
+        assert_eq!(scrub_log_text(text, RuleSet::ALL), third);
+    }
+
+    #[test]
+    fn only_userinfo_takes_the_one_round_fast_path() {
+        // A single ruleset is not automatically one-round idempotent: the
+        // conninfo pass's quoted alternative masks the quoted span and
+        // leaves its tail, which the next round's unquoted alternative
+        // consumes. The public call still converges in one call.
+        let text = "?pwd='a b'c&x=1";
+        assert_eq!(
+            scrub_log_text_once(text, RuleSet::URI_QUERY_CREDS),
+            "?pwd=***c&x=1"
+        );
+        assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS), "?pwd=***&x=1");
+    }
+
+    #[test]
+    fn the_fail_closed_value_is_a_fixed_point_under_every_lane() {
+        for rules in [
+            RuleSet::ALL,
+            RuleSet::DEFAULT,
+            RuleSet::PG_DETAIL_LINES,
+            RuleSet::URI_USERINFO,
+            RuleSet::AUTH_HEADERS,
+            RuleSet::OAUTH_TOKENS,
+            RuleSet::JWT_TOKENS,
+            RuleSet::PRESIGNED_URL_SIGS,
+            RuleSet::URI_QUERY_CREDS,
+            RuleSet::URI_QUERY_CREDS_EXTENDED,
+            RuleSet::LIBPQ_CONNINFO_CREDS,
+            RuleSet::SECRET_TOKENS,
+            RuleSet::PEM_KEY_TRUNCATED,
+        ] {
+            assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
+        }
+    }
+
+    #[test]
+    fn cap_exhaustion_fails_closed() {
+        // Two rounds of the three-value-changing-round input leave it still
+        // changing, so the bounded helper returns the fail-closed value
+        // rather than the unstable partial redaction.
+        let text = "x://u?pwd='a'/b&:pw@h";
+        let capped = scrub_log_text_bounded(text, RuleSet::ALL, 2);
+        assert!(matches!(capped, Cow::Owned(_)));
+        assert_eq!(capped, FAIL_CLOSED_SCRUB);
+        // The production budget absorbs the same input to its true fixed
+        // point, so the fallback is a cap artifact, not a policy on input.
+        assert_eq!(
+            scrub_log_text_bounded(text, RuleSet::ALL, MAX_SCRUB_ROUNDS),
+            "x://u?pwd=***&:***@h"
+        );
     }
 
     #[test]

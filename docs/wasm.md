@@ -41,6 +41,14 @@ scrubSecrets("AKIAIOSFODNN7EXAMPLE");        // "AKIA~d46f248e6407"
 scrubPii("george@example.com");              // "@example.com~3efaacf93a33"
 ```
 
+`scrubLogText` returns the stable, fully redacted value in one call: it runs
+the rule chain's bounded rounds internally (capped at 32 whole chains, with a
+value still changing at the cap failing closed to `"***"`), so a cross-rule
+interaction such as
+`scrubLogText("x://u?pwd=a/b&:pw@h")` returns `"x://u?pwd=***&:***@h"`
+immediately and the result never needs reapplying. The same Rust core backs
+the Python surface, so both inherit that contract.
+
 A secret scrubs to a correlation token: the rule's head (`AKIA~…`) plus a
 salted digest, so occurrences of the same secret stay linked across lines
 without the secret itself leaving the process. Pass `salt` to change the
