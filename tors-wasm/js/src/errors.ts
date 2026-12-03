@@ -11,7 +11,8 @@
  * The codes are the crate's closed set (`invalid_json`, `invalid_rule`,
  * `invalid_mode`, `invalid_argument`, `invalid_spec`, `span_limit_exceeded`,
  * `char_limit_exceeded`, `internal_error`) plus the failures this layer owns:
- * `argument_not_utf8`, `wasm_unavailable`, `wasm_error` and `unsupported_runtime`.
+ * `argument_not_utf8`, `handle_disposed`, `wasm_unavailable`, `wasm_error` and
+ * `unsupported_runtime`.
  * The union is open (`string & {}`) so a code a later release adds still arrives as
  * a `TorsError`; match on the codes you handle and treat the rest as a rejection.
  */
@@ -24,6 +25,7 @@
 export type TorsErrorCode =
   | "argument_not_utf8"
   | "char_limit_exceeded"
+  | "handle_disposed"
   | "internal_error"
   | "invalid_argument"
   | "invalid_json"

@@ -25,6 +25,29 @@ import { reason, rejection, TorsError } from "./errors.js";
 import { isObject } from "./json.js";
 
 /**
+ * The compiled redactor handle, as the crate exports it.
+ *
+ * `max_chars` is declared `number` because that is what this package passes: the
+ * module reads the raw JavaScript value, so an invalid limit is the module's
+ * `invalid_argument` rather than a pre-coerced integer.
+ */
+export interface WasmRedactorHandle {
+  scrub(text: string): string;
+  scrub_report_json(text: string): string;
+  find_spans_json(text: string, resolveOverlaps: boolean): string;
+  contains(text: string): boolean;
+  scrub_folded(text: string, mode?: string | null, maxChars?: number | null): string;
+  free(): void;
+}
+
+/** The compiled sensitive-key matcher handle, as the crate exports it. */
+export interface WasmKeyMatcherHandle {
+  is_sensitive(key: string): boolean;
+  matching_key(key: string): string | undefined;
+  free(): void;
+}
+
+/**
  * The exports this package calls, as the crate exports them.
  *
  * `max_chars` is declared `number` because that is what this package passes: the
@@ -32,6 +55,10 @@ import { isObject } from "./json.js";
  * `invalid_argument` rather than a pre-coerced integer.
  */
 interface WasmModule {
+  // The two handles: a `wasm-bindgen` class is a constructor plus a `from_json`
+  // factory, and the wrapper owns the disposal protocol over `free`.
+  readonly WasmRedactor: { from_json(specJson: string): WasmRedactorHandle };
+  readonly WasmKeyMatcher: { from_json(specJson: string): WasmKeyMatcherHandle };
   version(): string;
   scrub_log_text(text: string, rulesJson?: string | null): string;
   scrub_secrets(text: string, rulesJson?: string | null, salt?: string | null): string;
@@ -54,8 +81,10 @@ interface WasmModule {
   unfold_spans_json(foldedJson: string, spansJson: string): string;
 }
 
-/** The free functions this package calls, checked by name when the module loads. */
-const FUNCTIONS = [
+/** The exports this package calls, checked by name when the module loads. */
+const EXPORTS = [
+  "WasmRedactor",
+  "WasmKeyMatcher",
   "version",
   "scrub_log_text",
   "scrub_secrets",
@@ -135,7 +164,7 @@ function load(): WasmModule {
       `the tors WASM module at ${MODULE_PATH} did not load as a module object. ${REPAIR}`,
     );
   }
-  const missing = FUNCTIONS.filter((name) => typeof members[name] !== "function");
+  const missing = EXPORTS.filter((name) => typeof members[name] !== "function");
   if (missing.length > 0) {
     throw rejection(
       "wasm_unavailable",

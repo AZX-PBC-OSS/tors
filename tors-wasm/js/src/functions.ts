@@ -8,12 +8,13 @@
  * numeric limit it cannot accept, a span outside the folded text.
  */
 
-import { assertValidUtf16, reason, rejection } from "./errors.js";
+import { assertValidUtf16 } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 import {
   countsOf,
   documentOf,
   integerOf,
+  jsonText,
   originsOf,
   spanListOf,
   spansOf,
@@ -197,7 +198,7 @@ export function unfoldSpans<T extends SpanInput>(
     utf16_length: folded.utf16Length,
     origins: folded.origins,
   });
-  const spansJson = spanInputJson(spans);
+  const spansJson = jsonText(spans, "the spans");
   const answer = translated(() => wasmModule().unfold_spans_json(document, spansJson));
   return spanListOf(answer, "unfoldSpans");
 }
@@ -217,20 +218,6 @@ function presetOrList(rules: "default" | "all" | readonly string[] | undefined):
     return rules;
   }
   return listJson(rules, "rules");
-}
-
-/** The span list as JSON, with serialization failures kept inside the error contract. */
-function spanInputJson(spans: readonly SpanInput[]): string {
-  let text: string | undefined;
-  try {
-    text = JSON.stringify(spans);
-  } catch (cause) {
-    throw rejection("invalid_json", `the spans have no JSON spelling: ${reason(cause)}`, cause);
-  }
-  if (text === undefined) {
-    throw rejection("invalid_json", "the spans have no JSON spelling: JSON writes no value for them");
-  }
-  return text;
 }
 
 /** A name selection as the JSON array the crate reads, or absent. */

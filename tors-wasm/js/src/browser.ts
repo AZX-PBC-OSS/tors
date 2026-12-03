@@ -34,6 +34,8 @@ function unsupported(): never {
 }
 
 export {
+  unsupported as CompiledKeyMatcher,
+  unsupported as CompiledRedactor,
   unsupported as LOG_RULES_ALL,
   unsupported as LOG_RULES_DEFAULT,
   unsupported as PII_DEFAULT_SALT,
@@ -41,9 +43,12 @@ export {
   unsupported as PII_RULES_DEFAULT,
   unsupported as PII_RULES_STRUCTURED,
   unsupported as REDACTOR_DEFAULT_SALT,
+  unsupported as Replace,
+  unsupported as Rule,
   unsupported as SECRETS_DEFAULT_SALT,
   unsupported as SECRET_RULES_ALL,
   unsupported as SECRET_RULES_DEFAULT,
+  unsupported as Seg,
   unsupported as TorsError,
   unsupported as VERSION,
   unsupported as foldWithOffsets,

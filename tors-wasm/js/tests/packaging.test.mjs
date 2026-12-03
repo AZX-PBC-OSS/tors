@@ -15,7 +15,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +41,22 @@ async function withoutModule(check) {
   try {
     cpSync(DIST, join(root, "dist"), { recursive: true });
     rmSync(join(root, "dist", "pkg"), { recursive: true, force: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify(MANIFEST));
+    return await check(
+      await import(pathToFileURL(join(root, "dist", "index.js")).href),
+      join(root, "dist"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Runs `check` against a copy of `dist/` whose compiled module is `source`. */
+async function withModule(source, check) {
+  const root = mkdtempSync(join(tmpdir(), "tors-stale-"));
+  try {
+    cpSync(DIST, join(root, "dist"), { recursive: true });
+    writeFileSync(join(root, "dist", "pkg", "tors_wasm.cjs"), source);
     return await check(await import(pathToFileURL(join(root, "dist", "index.js")).href));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -74,6 +90,115 @@ test("importing the package and reading its constants loads no WebAssembly", asy
       "the source-checkout repair works from the repository root",
     );
     assert.ok(error.cause !== undefined, "the runtime's own failure is kept as the cause");
+  });
+});
+
+test("the builders entry point builds specs without a compiled module", async () => {
+  // The copy has no module and no `.wasm`, so a builders entry that loaded either
+  // would throw here. Building every spec shape and serializing it proves the entry
+  // point is pure data: a caller can assemble a rule set for another runtime.
+  await withoutModule(async (pkg, dist) => {
+    const builders = await import(pathToFileURL(join(dist, "builders.js")).href);
+    assert.equal(builders.VERSION, pkg.VERSION, "the constants travel with the builders");
+
+    const spec = {
+      rules: [
+        builders.Rule.builtin("jwt", "log:jwt_tokens"),
+        builders.Rule.prefix("sk", ["sk-"], { minTail: 4 }),
+        builders.Rule.segment("marker", [builders.Seg.literal("abc")]),
+        builders.Rule.context("dob", ["dob"], [builders.Seg.digits(8)]),
+        builders.Rule.kv("password", ["password"], {
+          replace: builders.Replace.maskCapture(),
+        }),
+      ],
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(spec)), spec);
+    assert.deepEqual(
+      spec.rules.map((rule) => rule.kind),
+      ["builtin", "prefix", "segment", "context", "kv"],
+    );
+
+    // Resolve the package's own `./builders` export in a fresh process with `pkg/`
+    // absent. A direct dist import alone would not catch the export map pointing at
+    // an eager-WASM entry point.
+    const root = join(dist, "..");
+    const entry = join(root, "check.mjs");
+    writeFileSync(
+      entry,
+      'import { Rule, VERSION } from "@azx-pbc/tors/builders";\n' +
+        'console.log(JSON.stringify({ prefixes: Rule.prefix("sk", ["sk-"], { minTail: 4 }).prefixes, version: VERSION }));\n',
+    );
+    const run = spawnSync(process.execPath, [entry], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(run.error, undefined, `the builders import did not finish: ${run.error?.message}`);
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), { prefixes: ["sk-"], version: VERSION });
+  });
+});
+
+test("a module built from an older surface is refused when it loads", async () => {
+  // The failure a partial upgrade produces: the package is the new one, the compiled
+  // module beside it predates the compiled handles. Loading it must name what is
+  // missing rather than failing later as `undefined is not a function`.
+  await withModule('module.exports = { version: () => "0.18.1" };', (pkg) => {
+    let raised;
+    try {
+      pkg.CompiledRedactor.fromRules([]);
+    } catch (error) {
+      raised = error;
+    }
+    assert.ok(raised instanceof pkg.TorsError, `expected the package's TorsError, got ${raised?.name}`);
+    assert.equal(raised.code, "wasm_unavailable");
+    assert.match(raised.message, /does not export/);
+    assert.match(raised.message, /WasmRedactor/);
+    assert.match(raised.message, /WasmKeyMatcher/);
+    assert.match(raised.message, /older surface/, "the message says what the module is");
+  });
+});
+
+test("compiled key matcher failures stay inside the package error contract", async () => {
+  // Supply the unrelated exports from the real module and fail only the matcher call:
+  // a native failure must not escape as the runtime's own Error class.
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    class WasmKeyMatcher {
+      static from_json() {
+        return {
+          is_sensitive() { throw new Error("matcher native failure"); },
+          matching_key() { throw new Error("matcher native failure"); },
+          free() {},
+        };
+      }
+    }
+    module.exports = { ...real, WasmKeyMatcher };
+  `;
+  await withModule(source, (pkg) => {
+    const matcher = pkg.CompiledKeyMatcher.fromKeys(["token"]);
+    try {
+      for (const call of [
+        () => matcher.isSensitive("token"),
+        () => matcher.matchingKey("token"),
+      ]) {
+        let raised;
+        try {
+          call();
+        } catch (error) {
+          raised = error;
+        }
+        assert.ok(
+          raised instanceof pkg.TorsError,
+          `expected the package's TorsError, got ${raised?.name}`,
+        );
+        assert.equal(raised.code, "wasm_error");
+        assert.match(raised.message, /matcher native failure/);
+      }
+    } finally {
+      matcher.free();
+    }
   });
 });
 

@@ -86,8 +86,10 @@ foldWithOffsets("abc", undefined, 2);    // char_limit_exceeded
 
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
 `invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
-`internal_error`, plus `wasm_unavailable`, `wasm_error` and `unsupported_runtime` for the
-binding itself.
+`handle_disposed`, `internal_error`, plus `wasm_unavailable`, `wasm_error` and
+`unsupported_runtime` for the binding itself. `handle_disposed` is what a compiled
+`CompiledRedactor` or `CompiledKeyMatcher` raises once it has been released — the free
+happened, the handle will not scan again.
 
 ## Runtimes and bundling
 

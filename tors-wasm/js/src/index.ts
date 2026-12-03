@@ -18,6 +18,11 @@
  * `foldWithOffsets` then `unfoldSpans` — so detection sees through the invisible
  * characters an attacker uses to evade a pattern match.
  *
+ * A consumer that wants its own rules compiles them: `Rule`/`Seg`/`Replace` build the
+ * portable spec, `CompiledRedactor` compiles and scans it, and `CompiledKeyMatcher`
+ * decides whether a metadata key names something sensitive. Those builders also have
+ * their own `@azx-pbc/tors/builders` entry point, which loads no WebAssembly at all.
+ *
  * Every failure is a {@link TorsError} carrying a stable {@link TorsErrorCode}.
  */
 
@@ -54,9 +59,44 @@ export {
   type SecretRules,
   type StripMode,
 } from "./functions.js";
+export { Replace, Rule, Seg } from "./builders.js";
 export type {
+  AnchorName,
+  BoundaryName,
+  BoundarySpec,
+  BuiltinRuleSpec,
+  BuiltinSpec,
+  CharsetName,
+  CharsetSpec,
+  ContextRuleSpec,
+  CustomCharset,
+  DelimitedSegment,
+  ExcludeBoundary,
+  KeyMatchName,
+  KvRuleSpec,
+  LiteralSegment,
+  PrefixRuleSpec,
+  QuoteModeName,
+  RedactTargetName,
+  RepeatSegment,
+  ReplaceSpec,
+  RuleSpec,
+  RunSegment,
+  SegmentRuleSpec,
+  SegmentSpec,
+  ValidatorName,
+} from "./builders.js";
+export {
+  CompiledKeyMatcher,
+  CompiledRedactor,
+  type KeyMatcherOptions,
+  type RedactorOptions,
+} from "./redactor.js";
+export type {
+  CompiledSpan,
   FoldedText,
   PiiReport,
+  RedactorReport,
   RedactorSpan,
   SecretReport,
   SpanCoordinates,

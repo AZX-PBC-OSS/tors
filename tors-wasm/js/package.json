@@ -37,6 +37,10 @@
       "node": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./builders": {
+      "types": "./dist/builders.d.ts",
+      "default": "./dist/builders.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

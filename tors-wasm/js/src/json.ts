@@ -8,8 +8,8 @@
  * mismatch means the package and the compiled module shipped out of step.
  */
 
-import { rejection, reason, type TorsError } from "./errors.js";
-import type { RedactorSpan, SpanInput } from "./types.js";
+import { rejection, reason, type TorsError, type TorsErrorCode } from "./errors.js";
+import type { CompiledSpan, RedactorSpan, SpanInput } from "./types.js";
 
 /** A parsed JSON object: the shape every document this package reads has. */
 type JsonObject = Readonly<Record<string, unknown>>;
@@ -39,6 +39,52 @@ function parse(source: string, operation: string): unknown {
       cause,
     );
   }
+}
+
+/** Internal signal that keeps a spec's non-finite-number refusal out of error wrapping. */
+const NON_FINITE_NUMBER = Symbol("non-finite JSON number");
+
+/**
+ * `value` as the JSON text the module reads, or the failure naming what has no JSON
+ * spelling.
+ *
+ * `JSON.stringify` throws on a circular structure and returns `undefined` for a
+ * function or a symbol, so both are a caller's argument rather than a module failure.
+ * Spec callers supply `nonFiniteCode`: JSON otherwise writes NaN and infinities as
+ * `null`, which the schema reads as an absent field and silently replaces with a default.
+ */
+export function jsonText(
+  value: unknown,
+  argument: string,
+  nonFiniteCode?: TorsErrorCode,
+): string {
+  let text: string | undefined;
+  let nonFiniteKey = "";
+  try {
+    text = JSON.stringify(value, (key, item: unknown): unknown => {
+      if (nonFiniteCode !== undefined && typeof item === "number" && !Number.isFinite(item)) {
+        nonFiniteKey = key;
+        throw NON_FINITE_NUMBER;
+      }
+      return item;
+    });
+  } catch (cause) {
+    if (cause === NON_FINITE_NUMBER && nonFiniteCode !== undefined) {
+      const field = nonFiniteKey === "" ? "the root value" : `field ${JSON.stringify(nonFiniteKey)}`;
+      throw rejection(
+        nonFiniteCode,
+        `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
+      );
+    }
+    throw rejection("invalid_json", `${argument} has no JSON spelling: ${reason(cause)}`, cause);
+  }
+  if (text === undefined) {
+    throw rejection(
+      "invalid_json",
+      `${argument} has no JSON spelling: JSON writes no value for it`,
+    );
+  }
+  return text;
 }
 
 /** `source` parsed as the document `operation` answers with. */
@@ -83,7 +129,14 @@ export function countsOf(
     if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
       throw malformed(operation, `a \`${field}\` entry that is not a count: ${name}`);
     }
-    counts[name] = count;
+    // Compiled rule names are caller-controlled; define a data property so a rule
+    // named "__proto__" is counted rather than invoking Object.prototype's setter.
+    Object.defineProperty(counts, name, {
+      value: count,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return counts;
 }
@@ -116,6 +169,46 @@ export function spansOf(
     throw malformed(operation, `no span list \`${field}\``);
   }
   return value.map((span: unknown) => spanOf(span, operation));
+}
+
+/** One compiled-redactor span, or the failure naming the operation. */
+function compiledSpanOf(value: unknown, operation: string): CompiledSpan {
+  if (isObject(value)) {
+    const { rule, label, start, end } = value;
+    if (
+      typeof rule === "string" &&
+      typeof label === "string" &&
+      typeof start === "number" &&
+      Number.isSafeInteger(start) &&
+      typeof end === "number" &&
+      Number.isSafeInteger(end)
+    ) {
+      return { rule, label, start, end };
+    }
+  }
+  throw malformed(operation, "a span that is not `{ rule, label, start, end }`");
+}
+
+/** The compiled-redactor spans `document` holds at `field`. */
+export function compiledSpansOf(
+  document: JsonObject,
+  field: string,
+  operation: string,
+): readonly CompiledSpan[] {
+  const value = document[field];
+  if (!Array.isArray(value)) {
+    throw malformed(operation, `no span list \`${field}\``);
+  }
+  return value.map((span: unknown) => compiledSpanOf(span, operation));
+}
+
+/** The compiled-redactor spans a bare span-list document holds. */
+export function compiledSpanListOf(source: string, operation: string): readonly CompiledSpan[] {
+  const parsed = parse(source, operation);
+  if (!Array.isArray(parsed)) {
+    throw malformed(operation, "a document that is not a span list");
+  }
+  return parsed.map((span: unknown) => compiledSpanOf(span, operation));
 }
 
 /** The fold-origin map `document` holds at `origins`: one source offset per folded unit. */

@@ -1,5 +1,5 @@
 /**
- * The documents and coordinate shapes the built-in functions answer with.
+ * The documents and coordinate shapes this package answers with.
  *
  * Every offset here is a **UTF-16 code-unit** offset — the unit a JavaScript string
  * indexes with — so `text.slice(span.start, span.end)` selects exactly the text the
@@ -59,6 +59,28 @@ export interface PiiReport {
   readonly skipped: Readonly<Record<string, number>>;
   /** The replaced spans, in the input's UTF-16 coordinates, in input order. */
   readonly spans: readonly RedactorSpan[];
+}
+
+/** One redaction a compiled redactor made: the rule, its label, and the UTF-16 span. */
+export interface CompiledSpan {
+  /** The rule that fired, as it was named in the spec. */
+  readonly rule: string;
+  /** The rule's label: its human-readable name, or its `name` when the spec set none. */
+  readonly label: string;
+  /** The first UTF-16 code unit of the redacted text. */
+  readonly start: number;
+  /** One past the last UTF-16 code unit of the redacted text. */
+  readonly end: number;
+}
+
+/** A compiled redactor's report: the redacted text, what fired, and where. */
+export interface RedactorReport {
+  /** The input with every match replaced by its rule's replacement. */
+  readonly text: string;
+  /** How many replacements each rule made, keyed by rule name; absent rules made none. */
+  readonly counts: Readonly<Record<string, number>>;
+  /** The replaced spans, in the input's UTF-16 coordinates, in input order. */
+  readonly spans: readonly CompiledSpan[];
 }
 
 /**

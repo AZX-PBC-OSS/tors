@@ -1,19 +1,21 @@
 import {
+  CompiledKeyMatcher,
+  CompiledRedactor,
   unfoldSpans,
+  type CompiledSpan,
   type FoldedText,
+  type RedactorReport,
   type SpanInput,
 } from "../src/index.js";
+import {
+  Replace,
+  Rule,
+  Seg,
+  type PrefixRuleSpec,
+  type RuleSpec,
+} from "../src/builders.js";
 
 declare const folded: FoldedText;
-
-/** The shape a compiled redactor reports, without built-in spans' `type` field. */
-interface CompiledSpan {
-  readonly rule: string;
-  readonly label: string;
-  readonly start: number;
-  readonly end: number;
-}
-
 declare const compiled: CompiledSpan;
 
 // External interfaces and inline metadata-bearing objects are both valid inputs.
@@ -24,3 +26,39 @@ unfoldSpans(folded, [{ rule: "credential", label: "secret", start: 1, end: 2 }])
 unfoldSpans(folded, [{ type: "aws_access_key", start: 1, end: 2 }]);
 unfoldSpans(folded, [[0, 1]]);
 unfoldSpans(folded, [{ type: "aws_access_key", start: 1, end: 2 }, [0, 1]]);
+
+// Every rule kind is a `RuleSpec`, and a builder's own kind narrows it.
+const rules: readonly RuleSpec[] = [
+  Rule.builtin("jwt", "log:jwt_tokens", { stage: 2 }),
+  Rule.prefix("sk", ["sk-"], { minTail: 4, replace: Replace.maskCapture() }),
+  Rule.segment("marker", [Seg.literal("abc"), Seg.run("hex", { min: 8 })]),
+  Rule.context("dob", ["dob"], [Seg.digits(2), Seg.literal("/"), Seg.digits(4)], {
+    redactTarget: "full",
+    validator: "calendar_date",
+  }),
+  Rule.kv("password", ["password"], {
+    keyMatch: "segment",
+    anchors: ["query"],
+    quoteModes: ["double", "unquoted"],
+  }),
+];
+const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
+
+/**
+ * A `using` block releases both compiled handles on every exit path, which only
+ * type-checks because both classes implement `Disposable`.
+ */
+export function scrubWithHandles(): readonly string[] {
+  using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8 });
+  using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+
+  const report: RedactorReport = redactor.scrubReport("text");
+  const matched: string | undefined = matcher.matchingKey("x.token");
+  const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
+  const count: number = prefix.min_tail ?? 0;
+  return [
+    ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),
+    ...spans.map((span) => span.label),
+    `${matched ?? ""}:${count}:${redactor.scrubFolded("text", "ascii_printable", 64)}`,
+  ];
+}
