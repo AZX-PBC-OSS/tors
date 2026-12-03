@@ -2745,7 +2745,12 @@ doubling), `"unquoted"`), `case_insensitive` (default `True`), and
 `preserve_key` (default `True`). The scanner walks the delimiters once with
 `memchr2(b'=', b':')` and resolves each key from an index bucketed by the
 key's final byte (longest first within a bucket), so scanning stays linear
-in the text however many keys are configured.
+in the text however many keys are configured. An anchor judges the start of
+the enclosing ASCII key token — for `segment` the whole path joined by
+`separators`, for `substring` the whole run of key bytes — so
+`?api_key=1` is anchored at the `?`, not at the `_`. Replacement geometry
+is unaffected: `preserve_key=False` and `Replace::Drop` still start at the
+matched key suffix (`?api_***`).
 
 A `kv` value is parsed quote-preserving: the resolved span covers the whole
 `key = value` pair (so the span report still names what matched), while the
