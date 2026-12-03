@@ -530,6 +530,30 @@ fn scrub_folded_detects_through_invisibles_and_splices_the_original() {
 }
 
 #[test]
+fn scrub_folded_covers_non_ascii_fragments_at_credential_boundaries() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "context",
+        "name": "bare_auth",
+        "phrases": ["bearer"],
+        "value_segments": [{"kind": "run", "charset": "non_ws_delim", "min": 16}],
+        "sep_chars": " \t",
+        "validator": "has_digit"
+    }]}));
+
+    for value in ["tok1234567890abcdefé", "étok1234567890abcdef"] {
+        let text = format!("Bearer {value}");
+        assert_eq!(redactor.scrub(&text).expect("a plain scan"), "Bearer ***");
+        assert_eq!(
+            redactor
+                .scrub_folded(&text, Some("ascii_printable"), None)
+                .expect("a folded scan"),
+            "Bearer ***",
+            "the lossy fold left a fragment of {value:?}"
+        );
+    }
+}
+
+#[test]
 fn scrub_folded_caps_characters_and_refuses_unknown_modes() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}

@@ -1,8 +1,8 @@
 /**
  * The assertions the test files share.
  *
- * Not a test file: the `test` script runs `tests/*.test.mjs`, so this module is only
- * ever imported by one of them.
+ * Not a test file: the `test` script runs `tests/*.test.mjs`, so the runner never
+ * collects this shared helper directly.
  */
 
 import assert from "node:assert/strict";

@@ -13,7 +13,6 @@
  */
 
 import assert from "node:assert/strict";
-import test from "node:test";
 
 import {
   LOG_RULES_ALL,
@@ -35,6 +34,10 @@ import {
 } from "@azx-pbc/tors";
 
 import { refused } from "./support.mjs";
+
+// Bun 1.2's node:test shim throws when called. Select the built-in runner
+// without importing node:test into Bun's module graph.
+const { test } = await import(process.versions.bun === undefined ? "node:test" : "bun:test");
 
 /** A well-formed AWS access key: the shape the secret rules match. */
 const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
@@ -209,6 +212,18 @@ test("unfoldSpans translates span metadata that has no JSON spelling", () => {
     unfoldSpans(folded, [{ start: 0, end: 1, id: 1n }]),
   );
   assert.ok(error.cause instanceof TypeError, "the serialization failure remains the cause");
+});
+
+test("caller-controlled JSON serialization failures are invalid_json, not runtime or WASM failures", () => {
+  const folded = foldWithOffsets("ab");
+
+  const foldedError = refused("invalid_json", () =>
+    unfoldSpans({ ...folded, utf16Length: 1n }, [[0, 1]]),
+  );
+  assert.ok(foldedError.cause instanceof TypeError, "the folded document keeps its cause");
+
+  const rulesError = refused("invalid_json", () => scrubLogText("text", [1n]));
+  assert.ok(rulesError.cause instanceof TypeError, "the rule selection keeps its cause");
 });
 
 test("unfoldSpans refuses malformed numeric spans on both fold kinds", () => {

@@ -192,7 +192,7 @@ export class CompiledRedactor implements Disposable {
       return;
     }
     this.#closed = true;
-    this.#handle.free();
+    translated(() => this.#handle.free());
   }
 
   /** Release the handle when the enclosing `using` block exits. */
@@ -276,7 +276,7 @@ export class CompiledKeyMatcher implements Disposable {
       return;
     }
     this.#closed = true;
-    this.#handle.free();
+    translated(() => this.#handle.free());
   }
 
   /** Release the handle when the enclosing `using` block exits. */

@@ -283,6 +283,10 @@ wasm:
 # dist/, which `npm run build` bundles from pkg/. `npm ci` enforces the
 # dependency/lock agreement; the lockfile's two release-version fields are
 # check-version's gate (and CI reaches this lane only after lint passes).
+# The one CI leg this cannot reproduce is the declared-Node-floor rerun of
+# `npm test`: it needs a Node 22 binary, which is the developer's to install
+# (CI takes it from setup-node), so a green run here proves the suite on this
+# host's Node only.
 wasm-test:
 	cargo test --locked --manifest-path tors-wasm/Cargo.toml
 	$(MAKE) wasm

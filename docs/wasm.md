@@ -143,7 +143,7 @@ its rules list unchanged:
 import { CompiledRedactor } from "@azx-pbc/tors";
 import { Rule, Seg, Replace } from "@azx-pbc/tors/builders";
 
-using redactor = CompiledRedactor.fromRules([
+const redactor = CompiledRedactor.fromRules([
   Rule.prefix("hold_token", ["sk-"], {
     minTail: 7,
     tailCharset: "token_dot",
@@ -159,6 +159,7 @@ using redactor = CompiledRedactor.fromRules([
 
 redactor.scrub("account=sk-abc12345"); // "account=sk-***"
 redactor.scrub("dob 02/29/2024");      // "dob ***"
+// the handle stays live for the calls below; release it as Disposal shows
 ```
 
 The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
@@ -196,28 +197,43 @@ while `http.request.header.token` fires:
 ```ts
 import { CompiledKeyMatcher } from "@azx-pbc/tors";
 
-using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
 matcher.isSensitive("http.request.header.token"); // true
 matcher.isSensitive("tokenizer.version");         // false
 matcher.matchingKey("http.request.header.token"); // "token" — the entry it matched
+// then `matcher.free()`, or `using`, exactly as in Disposal
 ```
 
 ## Disposal
 
 A compiled handle holds memory on the WebAssembly heap that JavaScript's
-garbage collector cannot reclaim, so it must be released explicitly.
-`using` (both runtimes) releases it however the block exits — the block calls
-the handle's `[Symbol.dispose]()`, which is `free()` under another name:
+garbage collector cannot reclaim, so it must be released explicitly. `free()`
+in a `finally` does that on every runtime the package supports, and still
+releases the handle when a scan throws mid-batch:
+
+```ts
+const redactor = CompiledRedactor.fromRules(rules);
+try {
+  // ... scan as many texts as the batch holds
+} finally {
+  redactor.free();
+}
+```
+
+A runtime with explicit resource management — Node 24+, and Bun — can spell
+the same lifetime as a `using` binding, which calls the handle's
+`[Symbol.dispose]()`, `free()` under another name, however the block exits.
+Node 22 rejects that syntax at parse time, so there the `finally` form above is
+the one to copy:
 
 ```ts
 using redactor = CompiledRedactor.fromRules(rules);
 // ... scan as many texts as the batch holds; disposal runs at the block's end
 ```
 
-A caller managing the lifetime by hand calls `free()` in a `finally`. Releasing
-twice is harmless — a double `free()` is a no-op — and every call on a released
-handle fails immediately with `handle_disposed`, before anything reaches the
-freed memory:
+Releasing twice is harmless — a double `free()` is a no-op — and every call on
+a released handle fails immediately with `handle_disposed`, before anything
+reaches the freed memory:
 
 ```ts
 const redactor = CompiledRedactor.fromRules(rules);

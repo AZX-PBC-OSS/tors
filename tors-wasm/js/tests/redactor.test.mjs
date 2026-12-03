@@ -14,12 +14,15 @@
  */
 
 import assert from "node:assert/strict";
-import test from "node:test";
 
 import { CompiledKeyMatcher, CompiledRedactor, TorsError } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused } from "./support.mjs";
+
+// Bun 1.2's node:test shim throws when called. Select the built-in runner
+// without importing node:test into Bun's module graph.
+const { test } = await import(process.versions.bun === undefined ? "node:test" : "bun:test");
 
 /** The whole PEM block the truncated-PEM lane consumes. */
 const PEM_BLOCK = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----";
@@ -401,6 +404,29 @@ test("scrubFolded detects through an invisible scalar and splices the original",
   assert.equal(redactor.scrub("sk-\u200babc12345"), "sk-\u200babc12345");
   assert.equal(redactor.scrubFolded("sk-\u200babc12345"), "***");
   assert.equal(redactor.scrubFolded("sk-\u200babc12345", "ascii_printable"), "***");
+});
+
+test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
+  const redactor = CompiledRedactor.fromRules([
+    Rule.context("bare_auth", ["bearer"], [Seg.run("non_ws_delim", { min: 16 })], {
+      sepChars: " \t",
+      validator: "has_digit",
+    }),
+  ]);
+
+  try {
+    for (const value of ["tok1234567890abcdefé", "étok1234567890abcdef"]) {
+      const text = `Bearer ${value}`;
+      assert.equal(redactor.scrub(text), "Bearer ***");
+      assert.equal(
+        redactor.scrubFolded(text, "ascii_printable"),
+        "Bearer ***",
+        `the lossy fold left a fragment of ${value}`,
+      );
+    }
+  } finally {
+    redactor.free();
+  }
 });
 
 test("scrubFolded separates an exceeded valid limit from an invalid one", () => {

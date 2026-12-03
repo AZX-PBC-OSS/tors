@@ -77,7 +77,7 @@ silently ignored.
 import { CompiledRedactor } from "@azx-pbc/tors";
 import { Rule, Seg, Replace } from "@azx-pbc/tors/builders";
 
-using redactor = CompiledRedactor.fromRules([
+const redactor = CompiledRedactor.fromRules([
   Rule.prefix("hold_token", ["sk-"], {
     minTail: 7,
     tailCharset: "token_dot",
@@ -91,8 +91,12 @@ using redactor = CompiledRedactor.fromRules([
   ),
 ]);
 
-redactor.scrub("account=sk-abc12345"); // "account=sk-***"
-redactor.scrub("dob 02/29/2024");      // "dob ***"
+try {
+  redactor.scrub("account=sk-abc12345"); // "account=sk-***"
+  redactor.scrub("dob 02/29/2024");      // "dob ***"
+} finally {
+  redactor.free();
+}
 ```
 
 The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
@@ -105,17 +109,23 @@ the questions short of a full scrub, and `scrubFolded` folds, detects, and
 splices the original.
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
-cannot reclaim, so release it explicitly: a `using` block (above) or `free()`
-in a `finally`. A double `free()` is a no-op, and a call on a released handle
+cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which
+every supported runtime parses, or a `using` block where the runtime has
+explicit resource management (Node 24+, and Bun); Node 22 rejects that syntax
+at parse time. A double `free()` is a no-op, and a call on a released handle
 fails immediately with `handle_disposed`.
 
 ```ts
 import { CompiledKeyMatcher } from "@azx-pbc/tors";
 
-using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
-matcher.isSensitive("http.request.header.token"); // true
-matcher.isSensitive("tokenizer.version");         // false
-matcher.matchingKey("http.request.header.token"); // "token"
+const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+try {
+  matcher.isSensitive("http.request.header.token"); // true
+  matcher.isSensitive("tokenizer.version");         // false
+  matcher.matchingKey("http.request.header.token"); // "token"
+} finally {
+  matcher.free();
+}
 ```
 
 ## Errors

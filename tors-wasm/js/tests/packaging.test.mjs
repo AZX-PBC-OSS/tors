@@ -28,10 +28,13 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 import { TorsError, VERSION } from "@azx-pbc/tors";
+
+// Bun 1.2's node:test shim throws when called. Select the built-in runner
+// without importing node:test into Bun's module graph.
+const { test } = await import(process.versions.bun === undefined ? "node:test" : "bun:test");
 
 
 /** The package root this suite belongs to. */
@@ -216,6 +219,36 @@ test("compiled key matcher failures stay inside the package error contract", asy
   });
 });
 
+test("compiled handle disposal failures stay inside the package error contract", async () => {
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    const failedHandle = () => ({ free() { throw new Error("disposal native failure"); } });
+    class WasmRedactor { static from_json() { return failedHandle(); } }
+    class WasmKeyMatcher { static from_json() { return failedHandle(); } }
+    module.exports = { ...real, WasmRedactor, WasmKeyMatcher };
+  `;
+  await withModule(source, (pkg) => {
+    for (const handle of [
+      pkg.CompiledRedactor.fromRules([]),
+      pkg.CompiledKeyMatcher.fromKeys(["token"]),
+    ]) {
+      let raised;
+      try {
+        handle.free();
+      } catch (error) {
+        raised = error;
+      }
+      assert.ok(
+        raised instanceof pkg.TorsError,
+        `expected the package's TorsError, got ${raised?.name}`,
+      );
+      assert.equal(raised.code, "wasm_error");
+      assert.match(raised.message, /disposal native failure/);
+    }
+  });
+});
+
 test("the browser, edge and worker conditions resolve the unsupported-runtime stub", async () => {
   // Resolve through the manifest's own `exports`: each condition must win over
   // Node's always-active `node` condition and produce the structured refusal.
@@ -267,8 +300,10 @@ test("the browser, edge and worker conditions resolve the unsupported-runtime st
     ],
     { cwd: PACKAGE, encoding: "utf8", timeout: 10_000 },
   );
-  assert.equal(linked.error, undefined, `the linked import did not finish: ${linked.error?.message}`);
   const output = `${linked.stdout}\n${linked.stderr}`;
+  // Node reports this expected non-zero exit through `status`; Bun 1.2 also
+  // sets `error`. The child output below, not that runner-specific split,
+  // distinguishes the intended runtime refusal from a spawn/link failure.
   assert.notEqual(linked.status, 0, "the statically linked browser import was accepted");
   assert.match(output, /TorsError/);
   assert.match(output, /unsupported_runtime/);

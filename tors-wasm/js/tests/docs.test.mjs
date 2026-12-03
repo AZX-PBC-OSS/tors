@@ -19,7 +19,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
 
 import {
   CompiledKeyMatcher,
@@ -35,6 +34,10 @@ import {
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused } from "./support.mjs";
+
+// Bun 1.2's node:test shim throws when called. Select the built-in runner
+// without importing node:test into Bun's module graph.
+const { test } = await import(process.versions.bun === undefined ? "node:test" : "bun:test");
 /** The package root, the documents whose examples are pinned here, and the front page. */
 const PACKAGE = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WASM_DOC = readFileSync(join(PACKAGE, "../../docs/wasm.md"), "utf8");
@@ -117,7 +120,9 @@ test("docs/wasm.md UTF-16 offset semantics", () => {
 
 test("docs/wasm.md compiled redactor", () => {
   const doc = WASM_DOC;
-  using redactor = CompiledRedactor.fromRules([
+  // `free()` in a `finally`, not `using`: this suite must parse on the oldest
+  // Node the manifest declares, and `using` is a later language feature.
+  const redactor = CompiledRedactor.fromRules([
     Rule.prefix("hold_token", ["sk-"], {
       minTail: 7,
       tailCharset: "token_dot",
@@ -130,29 +135,37 @@ test("docs/wasm.md compiled redactor", () => {
       { validator: "calendar_date" },
     ),
   ]);
-  example(doc, () => redactor.scrub("account=sk-abc12345"), "account=sk-***", 'redactor.scrub("account=sk-abc12345"); // "account=sk-***"');
-  example(doc, () => redactor.scrub("dob 02/29/2024"), "dob ***", 'redactor.scrub("dob 02/29/2024");      // "dob ***"');
-  assert.equal(redactor.scrub("dob 02/29/2023"), "dob 02/29/2023", "the calendar validator rejects a non-date");
+  try {
+    example(doc, () => redactor.scrub("account=sk-abc12345"), "account=sk-***", 'redactor.scrub("account=sk-abc12345"); // "account=sk-***"');
+    example(doc, () => redactor.scrub("dob 02/29/2024"), "dob ***", 'redactor.scrub("dob 02/29/2024");      // "dob ***"');
+    assert.equal(redactor.scrub("dob 02/29/2023"), "dob 02/29/2023", "the calendar validator rejects a non-date");
 
-  const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
-  example(doc, () => report.text, "account=sk-*** and sk-***", 'report.text;   // "account=sk-*** and sk-***"');
-  example(doc, () => report.counts, { hold_token: 2 }, "report.counts; // { hold_token: 2 }");
+    const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
+    example(doc, () => report.text, "account=sk-*** and sk-***", 'report.text;   // "account=sk-*** and sk-***"');
+    example(doc, () => report.counts, { hold_token: 2 }, "report.counts; // { hold_token: 2 }");
 
-  example(
-    doc,
-    () => redactor.findSpans("account=sk-abc12345"),
-    [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }],
-    'redactor.findSpans("account=sk-abc12345"); // [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }]',
-  );
-  example(doc, () => redactor.contains("account=sk-abc12345"), true, 'redactor.contains("account=sk-abc12345");  // true');
+    example(
+      doc,
+      () => redactor.findSpans("account=sk-abc12345"),
+      [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }],
+      'redactor.findSpans("account=sk-abc12345"); // [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }]',
+    );
+    example(doc, () => redactor.contains("account=sk-abc12345"), true, 'redactor.contains("account=sk-abc12345");  // true');
+  } finally {
+    redactor.free();
+  }
 });
 
 test("docs/wasm.md sensitive keys", () => {
   const doc = WASM_DOC;
-  using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
-  example(doc, () => matcher.isSensitive("http.request.header.token"), true, 'matcher.isSensitive("http.request.header.token"); // true');
-  example(doc, () => matcher.isSensitive("tokenizer.version"), false, 'matcher.isSensitive("tokenizer.version");         // false');
-  example(doc, () => matcher.matchingKey("http.request.header.token"), "token", 'matcher.matchingKey("http.request.header.token"); // "token" — the entry it matched');
+  const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+  try {
+    example(doc, () => matcher.isSensitive("http.request.header.token"), true, 'matcher.isSensitive("http.request.header.token"); // true');
+    example(doc, () => matcher.isSensitive("tokenizer.version"), false, 'matcher.isSensitive("tokenizer.version");         // false');
+    example(doc, () => matcher.matchingKey("http.request.header.token"), "token", 'matcher.matchingKey("http.request.header.token"); // "token" — the entry it matched');
+  } finally {
+    matcher.free();
+  }
 });
 
 test("docs/wasm.md disposal", () => {
@@ -291,9 +304,36 @@ test("the documented runtime floors are the manifest's engines", () => {
   }
 });
 
+test("a document offering `using` names the runtimes that parse it", () => {
+  // `using` is a language feature newer than the declared Node floor and fails
+  // at parse time there, so a document that offers it has to name the runtime
+  // that parses it and the floor that does not. The suite itself is proved on
+  // the floor by the `wasm-node` lane's declared-floor rerun; this keeps the
+  // sentence a Node 22 reader needs from drifting out of the pages.
+  for (const [name, doc] of [
+    ["docs/wasm.md", WASM_DOC],
+    ["tors-wasm/js/README.md", README],
+  ]) {
+    const prose = doc.replace(/\s+/g, " ");
+    assert.match(prose, /`using`/, `${name} no longer documents the \`using\` form`);
+    assert.match(
+      prose,
+      /Node ?24\+/,
+      `${name} offers \`using\` without naming a runtime that parses it`,
+    );
+    assert.match(
+      prose,
+      /Node ?22\b/,
+      `${name} offers \`using\` without naming the floor that rejects it`,
+    );
+  }
+});
+
 test("README.md compiled-handle examples", () => {
   const doc = README;
-  using redactor = CompiledRedactor.fromRules([
+  // `free()` in a `finally`, not `using`: this suite must parse on the oldest
+  // Node the manifest declares, and `using` is a later language feature.
+  const redactor = CompiledRedactor.fromRules([
     Rule.prefix("hold_token", ["sk-"], {
       minTail: 7,
       tailCharset: "token_dot",
@@ -306,14 +346,19 @@ test("README.md compiled-handle examples", () => {
       { validator: "calendar_date" },
     ),
   ]);
-  example(doc, () => redactor.scrub("account=sk-abc12345"), "account=sk-***", 'redactor.scrub("account=sk-abc12345"); // "account=sk-***"');
-  example(doc, () => redactor.scrub("dob 02/29/2024"), "dob ***", 'redactor.scrub("dob 02/29/2024");      // "dob ***"');
-  assert.equal(redactor.scrub("dob 02/29/2023"), "dob 02/29/2023", "the calendar validator rejects a non-date");
+  const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+  try {
+    example(doc, () => redactor.scrub("account=sk-abc12345"), "account=sk-***", 'redactor.scrub("account=sk-abc12345"); // "account=sk-***"');
+    example(doc, () => redactor.scrub("dob 02/29/2024"), "dob ***", 'redactor.scrub("dob 02/29/2024");      // "dob ***"');
+    assert.equal(redactor.scrub("dob 02/29/2023"), "dob 02/29/2023", "the calendar validator rejects a non-date");
 
-  using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
-  example(doc, () => matcher.isSensitive("http.request.header.token"), true, 'matcher.isSensitive("http.request.header.token"); // true');
-  example(doc, () => matcher.isSensitive("tokenizer.version"), false, 'matcher.isSensitive("tokenizer.version");         // false');
-  example(doc, () => matcher.matchingKey("http.request.header.token"), "token", 'matcher.matchingKey("http.request.header.token"); // "token"');
+    example(doc, () => matcher.isSensitive("http.request.header.token"), true, 'matcher.isSensitive("http.request.header.token"); // true');
+    example(doc, () => matcher.isSensitive("tokenizer.version"), false, 'matcher.isSensitive("tokenizer.version");         // false');
+    example(doc, () => matcher.matchingKey("http.request.header.token"), "token", 'matcher.matchingKey("http.request.header.token"); // "token"');
+  } finally {
+    redactor.free();
+    matcher.free();
+  }
 
   const disposed = CompiledRedactor.fromRules([Rule.prefix("x", ["sk-"], { minTail: 7 })]);
   disposed.free();

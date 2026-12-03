@@ -489,10 +489,12 @@ jobs:
           workspaces: "tors-wasm -> target"
 
       - name: Install Node
-        # The package declares engines.node >=22 and is verified on 24. The
-        # npm cache keys on the committed lockfile. `npm ci` enforces
-        # dependency/lock agreement; lint's check-version gate has already
-        # enforced the lockfile's two release-version fields before this job.
+        # The package declares engines.node >=22, so the suite is proved on both
+        # ends of that range: this step runs it on 24, the `declared Node floor`
+        # steps below re-run it on 22. The npm cache keys on the committed
+        # lockfile. `npm ci` enforces dependency/lock agreement; lint's
+        # check-version gate has already enforced the lockfile's two
+        # release-version fields before this job.
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
@@ -524,6 +526,21 @@ jobs:
         run: npm run build
 
       - name: Test
+        working-directory: tors-wasm/js
+        run: npm test
+
+      - name: Install Node (declared floor)
+        # `engines.node` is a promise to consumers, not a note: a language
+        # feature newer than the floor (explicit resource management's `using`
+        # is Node 24+) makes the shipped suite unrunnable on the runtime the
+        # manifest declares, and a newest-Node-only lane cannot see it. The
+        # steps above already produced dist/ and node_modules, so this only
+        # swaps the interpreter; the floor test runs the same suite again.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Test on the declared Node floor
         working-directory: tors-wasm/js
         run: npm test
 

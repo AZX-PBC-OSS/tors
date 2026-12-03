@@ -189,6 +189,35 @@ def test_the_ci_wasm_lane_covers_every_tors_wasm_gate() -> None:
         assert f"working-directory: tors-wasm/js\n        {command}" in wasm
 
 
+def test_the_ci_wasm_lane_tests_the_declared_node_floor() -> None:
+    """`engines.node` is a promise the lane has to prove, not prose.
+
+    A language feature newer than the declared floor (explicit resource
+    management's `using` is Node 24+) leaves the shipped tests and the
+    documented examples unparseable on the runtime `engines.node` names, while
+    a lane that runs only the newest Node stays green. The floor rerun must
+    come after the build, because the suite imports the bundled `dist/`.
+    """
+    wasm = _ci_job("wasm-node")
+    package = json.loads(
+        (_REPO / "tors-wasm/js/package.json").read_text(encoding="utf-8")
+    )
+    floor = re.match(r">=\s*(\d+)", package["engines"]["node"])
+    assert floor is not None, (
+        f"engines.node is no longer a floor range: {package['engines']['node']!r}"
+    )
+
+    floor_step = wasm.find(f'node-version: "{floor.group(1)}"')
+    assert floor_step != -1, (
+        f"the wasm-node lane never installs Node {floor.group(1)}, the floor "
+        f"engines.node declares ({package['engines']['node']})"
+    )
+    assert wasm.rfind("run: npm test") > floor_step, (
+        "the declared Node floor is installed after the lane's last test run, "
+        "so no test executes on the runtime the manifest promises"
+    )
+
+
 def _makefile_fuzz_targets() -> list[str]:
     for line in (_REPO / "Makefile").read_text(encoding="utf-8").splitlines():
         if line.startswith("FUZZ_TARGETS :="):

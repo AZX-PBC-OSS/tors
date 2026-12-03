@@ -193,11 +193,14 @@ export function unfoldSpans<T extends SpanInput>(
   spans: readonly T[],
 ): T[] {
   assertValidUtf16(folded.text, "folded.text");
-  const document = JSON.stringify({
-    text: folded.text,
-    utf16_length: folded.utf16Length,
-    origins: folded.origins,
-  });
+  const document = jsonText(
+    {
+      text: folded.text,
+      utf16_length: folded.utf16Length,
+      origins: folded.origins,
+    },
+    "the folded result",
+  );
   const spansJson = jsonText(spans, "the spans");
   const answer = translated(() => wasmModule().unfold_spans_json(document, spansJson));
   // The mapper preserves pair/object shape and every extra object field; the parser
@@ -230,7 +233,7 @@ function listJson(names: readonly string[] | undefined, argument: string): strin
   for (const name of names) {
     assertValidUtf16(name, argument);
   }
-  return JSON.stringify(names);
+  return jsonText(names, argument);
 }
 
 /** Refuse a lone surrogate in an optional string argument that is present. */

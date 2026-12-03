@@ -1717,23 +1717,49 @@ impl FoldedMapper {
         original_offsets.push(original.len());
         let original_chars = original_offsets.len() - 1;
         let map_start = |index: usize| {
-            let original = origins
+            if index == folded.chars {
+                return original_offsets[original_chars];
+            }
+            let current = origins
                 .and_then(|origins| origins.get(index))
                 .copied()
                 .unwrap_or(index)
                 .min(original_chars);
-            original_offsets[original]
+            // A deletion immediately before the first kept scalar may itself
+            // be credential material (`ascii_printable` drops printable
+            // non-ASCII too). Start after the previous kept source scalar,
+            // not at the current one, so that gap cannot survive redaction.
+            // Repeated origins are an NFKC expansion, not a deletion gap:
+            // taking the minimum keeps the whole expanded source scalar.
+            let previous_end = if index == 0 {
+                0
+            } else {
+                origins
+                    .and_then(|origins| origins.get(index - 1))
+                    .copied()
+                    .map_or(index, |origin| origin + 1)
+                    .min(original_chars)
+            };
+            original_offsets[previous_end.min(current)]
         };
         let map_end = |index: usize| {
             if index == 0 {
                 return 0;
             }
-            let original = origins
+            let last_end = origins
                 .and_then(|origins| origins.get(index - 1))
                 .copied()
                 .map_or(index, |origin| origin + 1)
                 .min(original_chars);
-            original_offsets[original]
+            // Likewise, extend through a deletion gap to the next kept
+            // scalar, and through trailing deletions at EOF. Repeated origins
+            // still collapse an NFKC expansion to its one source scalar.
+            let next = origins
+                .and_then(|origins| origins.get(index))
+                .copied()
+                .unwrap_or(original_chars)
+                .min(original_chars);
+            original_offsets[last_end.max(next)]
         };
         let mut boundaries = vec![(0, 0); folded_text.len() + 1];
         for (index, (byte, _)) in folded_text.char_indices().enumerate() {
