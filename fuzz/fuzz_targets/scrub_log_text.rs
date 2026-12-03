@@ -5,8 +5,8 @@
 //! inside it), the borrowed (identity) lane never lies,
 //! and the redaction-completeness invariant holds: a payload legal for the
 //! password/value classes, planted in the userinfo, query-param, and
-//! DETAIL-line shapes, never survives the scrub — asserted as the exact
-//! masked template shape, the Rust twin of the battery's hypothesis
+//! DETAIL-line shapes, never survives the scrub — asserted by absence from
+//! the output, the Rust twin of the battery's hypothesis
 //! invariants, over raw fuzzer strings. The DETAIL shape has both
 //! spellings of the segmenter: the real-newline line template and the
 //! repr-flattened escaped-run template (`\nDETAIL:...`), the two passes

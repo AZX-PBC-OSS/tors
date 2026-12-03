@@ -572,29 +572,30 @@ def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int)
     ``***`` values re-match themselves) — so this is a like-for-like
     comparison, not a single round against a converging one.
 
-    The comparator is the pinned oracle itself (the four grammar patterns
-    plus the hand-rolled secret-token scanner as compiled in
+    The comparator is the pinned oracle itself (the compiled grammar patterns
+    plus the hand-rolled secret-token scanner in
     ``tests/reference.py``, the same spellings the differential suite races
     tors against), so the wall race and the parity harness cross-reference
     on one oracle. The oracle's Python secret scanner is now the dominant
     cost on its side, which is why the chain-side numbers sit far above the
     consumer's old four-regex profile. Measured on the dev box (min-of-7
-    at 1 KiB, min-of-3 at 100 KiB, after warmup):
+    at both sizes — both sit below the 4 MiB fast-cell cutoff — after
+    warmup, ambient load ~15):
 
         size     tors        chain      tors/chain
-        1 KiB    0.02ms      1.3ms      0.02
-        100 KiB  1.4ms       83ms       0.02
+        1 KiB    0.02ms      1.2ms      0.02
+        100 KiB  1.3ms       74ms       0.02
 
-    A ~50x win, asserted with the shared 0.9 margin: the oracle runs two
+    A ~55x win, asserted with the shared 0.9 margin: the oracle runs two
     whole chains of Python ``re.sub``/scanner work per call while tors runs
-    two linear memchr/memmem chains + splice under one ``py.detach``. The 1
-    KiB cell is fast-cell territory (µs-scale samples) and draws
-    ``_FAST_CELL_SAMPLES``
-    accordingly; even at that scale the margin
-    absorbs a loaded runner many times over. The GIL-release side of the
-    same surface is pinned in tests/test_gil_release.py (the 96 MiB
-    heartbeat cell; the chain holds the loop for ~2.5s of a ~2.76s wall at
-    that size, the red side this port exists for)."""
+    two linear memchr/memmem chains + splice under one ``py.detach``. Both
+    cells are fast-cell territory (µs-scale samples at 1 KiB, a
+    millisecond-scale one at 100 KiB) and draw ``_FAST_CELL_SAMPLES``
+    accordingly; even at that scale the margin absorbs a loaded runner
+    many times over. The GIL-release side of the same surface is pinned in
+    tests/test_gil_release.py (the 96 MiB heartbeat cell; the consumer's
+    four-regex chain holds the loop for ~2.5s of a ~2.76s wall at that
+    size, the red side this port exists for)."""
     corpus = scrub_corpus(size_bytes)
     tors_ms = _min_wall_ms(tors.scrub_log_text, corpus, samples=_samples_for(size_bytes))
     chain_ms = _min_wall_ms(

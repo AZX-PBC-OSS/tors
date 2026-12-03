@@ -1961,7 +1961,7 @@ fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, st
 }
 
 /// The most whole-chain rounds one [`scrub_log_text`] call may run. Each
-/// round is one complete pass over the current text, so a firing input is
+/// round is one complete chain over the current text, so a firing input is
 /// bounded to this many chains' worth of work; the deepest documented
 /// cross-rule interaction needs three value-changing rounds
 /// (`x://u?pwd='a'/b&:pw@h`, pinned in the tests below), and the fast-path
@@ -2143,8 +2143,8 @@ impl LogRule {
 
     /// The input byte spans this rule alone redacts, ordered by start.
     /// `pg_detail_lines` reports both of its segmenters' deletions against
-    /// the input (the chain applies them sequentially, so the second
-    /// round's report can name bytes the first round already deleted; a
+    /// the input (the chain applies them sequentially, so the escaped
+    /// pass's report can name bytes the plain pass already deleted; a
     /// caller resolving overlaps unions them). Every other rule reports
     /// the one pass's replacements.
     pub fn spans(self, text: &str) -> Vec<(usize, usize)> {
@@ -3005,7 +3005,9 @@ mod tests {
         assert_eq!(second, "x://u?pwd=***&:pw@h");
         let third = scrub_log_text_once(second.as_ref(), RuleSet::ALL);
         assert_eq!(third, "x://u?pwd=***&:***@h");
-        assert_eq!(scrub_log_text(text, RuleSet::ALL), third);
+        let out = scrub_log_text(text, RuleSet::ALL);
+        assert_eq!(out, third);
+        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
     }
 
     #[test]

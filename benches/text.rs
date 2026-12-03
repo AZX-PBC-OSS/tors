@@ -50,7 +50,7 @@
 //! and unified secret no-fire lanes execute too, so the cells measure the
 //! canonical chain plus the splice, not the whole-call identity fast path
 //! — plus the extended-key-set legs (`uri_query_creds_extended`, the
-//! wider 19-entry name table: the same chain over the same corpus, and a
+//! wider 33-entry name table: the same chain over the same corpus, and a
 //! query-dense corpus the extended names actually fire on).
 //!
 //! These guard tors against its own regressions across versions — the
@@ -104,8 +104,8 @@ const ENTITY_SENTENCE: &str = "The quarterly &amp; field &lt;outage&gt; interval
 // (a rendered asyncpg-style failure with a DETAIL line, a DSN carrying
 // both credential shapes, and a repr()-flattened DETAIL run whose escaped
 // newline is a literal backslash-n, spelled `\\n` here and `\\n` there):
-// the scrub_log_text corpus, every rule firing once per unit, so the
-// scrub cells measure the scan+splice, never the identity fast path.
+// the scrub_log_text corpus, the DETAIL/userinfo/conninfo rules firing once
+// per unit, so the scrub cells measure the scan+splice, never the identity fast path.
 const SCRUB_SENTENCE: &str = "Traceback (most recent call last):\n  File 'worker/run.py', line 88, in run\nJobError: duplicate key value violates unique constraint 'jobs_idempotency_key'\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.\nHINT: The SQL statement is unchanged.\nconnect dsn=postgresql://worker:S3cr3t-x9@db.internal:5432/prod?password=fallback\nJobError('duplicate key\\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.')\n";
 
 fn repeat_to(target_bytes: usize, unit: &str) -> String {
@@ -302,7 +302,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
             },
         );
         // The extended key set under the same chain: the conninfo pass's
-        // name walk reads the 19-entry extended table instead of the
+        // name walk reads the 33-entry extended table instead of the
         // five-entry one (the corpus's query params are shared-five
         // names, so the extra names cost their scan and fire nothing).
         group.bench_with_input(

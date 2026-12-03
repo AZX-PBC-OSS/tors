@@ -1402,8 +1402,9 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     value, an `xkey=v&` flood whose longest-first name walk fails the
     `[?&]` anchor, an unterminated PEM header) must cost one pass, not a
     rescan per candidate. Each lane scrubs 200KB and 400KB of the unit
-    under its own rule inside 60ms — the measured linear band is ~0.3-0.8ms
-    at 200KB and ~0.6-1.6ms at 400KB, a 37-250x margin only a complexity
+    under its own rule inside 60ms — the measured linear band on the dev
+    box (min-of-7, ambient load ~15) is ~0.3-1.0ms at 200KB and
+    ~0.7-2.1ms at 400KB, a 29-200x margin only a complexity
     regression can reach (a quadratic rescan-per-candidate pass on 200KB
     costs ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`,
     `=`, `:`, `;` and unterminated-PEM shapes). No wall-clock RATIO is

@@ -276,6 +276,23 @@ class TestAwaitCorrectness:
             "abcabcabcXdefdefdef", "abcabcabcYdefdefdef", deadline_ms=60_000.0
         )
 
+    def test_awaiting_the_scrub_returns_the_one_call_fixed_point(self) -> None:
+        """The async facade inherits the scrub's bounded fixed point as-is:
+        the awaited call returns the fully redacted convergence corner (the
+        input whose quoted conninfo tail and masked param arm the userinfo
+        rule over three value-changing rounds) on the FIRST await, and a
+        second await is value-equal. No caller-side iteration, and the
+        wrapper adds no round of its own."""
+        corner = "x://u?pwd='a'/b&:pw@h"
+
+        async def run() -> tuple[str, str]:
+            first = await tors.aio.scrub_log_text(corner)
+            return first, await tors.aio.scrub_log_text(first)
+
+        first, second = asyncio.run(run())
+        assert first == "x://u?pwd=***&:***@h"
+        assert second == first
+
     def test_the_event_loop_stays_responsive_during_a_whole_corpus_call(self) -> None:
         """The facade's reason to exist, asserted directly: while a large
         ``diff_opcodes`` call runs in the worker thread (a call whose sync

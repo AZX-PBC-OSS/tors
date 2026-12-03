@@ -3039,7 +3039,9 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     surface it exists for: the whole canonical rule chain (DETAIL's two
     segmenters, userinfo, the four protocol rules, the combined conninfo
     pass answering to its three names with the EXTENDED key set, the
-    unified secret pass, and the splice) detached under one ``py.detach``, over the
+    unified secret pass, and the splice) run to its bounded fixed point
+    (two whole chains here: the value-changing round plus the confirming
+    one) and detached under one ``py.detach``, over the
     exception-shaped scrub corpus whose DETAIL/userinfo/conninfo rules fire
     once per unit (the protocol and unified secret no-fire lanes execute too),
     and the return is one string, so the GIL-held residue is the argument
@@ -3049,20 +3051,20 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     rule's GIL cell (the default chain runs the widest key set).
 
     The 96 MiB size is the cell's own derivation, not the suite's usual
-    12 MiB: the scrub core is memchr/memmem-scanned Rust, so 12 MiB walls
-    only 8-10ms — at the 10ms ping floor, where the ratio is the
-    documented sub-ping artifact (the b64 12 MiB precedent) and cannot
-    carry the shared budget. 96 MiB walls 56-72ms, clearing the floor ~6x.
+    12 MiB: it is the suite's heaviest scrub corpus, so the call's wall
+    sits ~130x above the 10ms ping floor and the loop's residue is judged
+    against a wall it cannot be mistaken for.
 
-    Measured on the dev box (ambient load ~4, 3 samples per side): worst
-    gaps 11.1-13.6ms of 56-72ms walls (ratio 0.19-0.20) — the ping floor
+    Measured on the dev box (ambient load ~15, 3 samples): worst gaps
+    11.7-15.4ms of 1310-1350ms walls (ratio 0.009-0.012) — the ping floor
     plus the one output string's marshalling (the DETAIL deletions leave
-    the output ~87% of the input). The cell takes the shared budgets: the
-    0.30 ratio sits ~1.5x above the worst measured ratio and ~70% below
-    the ~1.0 a detach regression shows, and the 100ms ceiling holds ~7x
-    over the worst gap. The red side, measured in the same placement: the
-    compiled ``re.sub`` chain this port replaces holds the loop for
-    2487-2489ms of 2759-2762ms walls (ratio 0.90) over the same corpus —
+    the output ~87% of the input). The cell keeps the shared budgets: the
+    0.30 ratio holds ~25x above the worst measured ratio, and the 100ms
+    ceiling ~6.5x above the worst gap; a detach regression turns the whole
+    ~1.3s wall into one gap (ratio ~1.0), which both budgets reject. The
+    red side, measured in the same placement: the compiled ``re.sub``
+    chain this port replaces holds the loop for 2487-2489ms of
+    2759-2762ms walls (ratio 0.90) over the same corpus —
     ``re.sub`` never releases the GIL, the exact GIL-tax the port exists
     to remove across the consumer's exception texts)."""
     text = scrub_corpus(size_bytes)
