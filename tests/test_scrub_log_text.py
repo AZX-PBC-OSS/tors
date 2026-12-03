@@ -719,6 +719,10 @@ class TestOauthTokens:
             "accessToken",
             "refreshToken",
             "idToken",
+            "client_secret",
+            "client_assertion",
+            "clientSecret",
+            "clientAssertion",
         ],
     )
     def test_every_key_spelling_masks_under_every_delimiter(self, key: str) -> None:
@@ -733,6 +737,9 @@ class TestOauthTokens:
         ]:
             assert scrub_log_text(text, OAUTH) == expected, text
 
+        uppercase = key.upper()
+        assert scrub_log_text(f"?{uppercase}=tok123", OAUTH) == f"?{uppercase}=***"
+
     def test_keys_are_case_insensitive(self) -> None:
         assert scrub_log_text("?ACCESS_TOKEN=x1", OAUTH) == "?ACCESS_TOKEN=***"
 
@@ -742,8 +749,112 @@ class TestOauthTokens:
         )
 
     def test_a_word_char_before_the_key_is_not_an_anchor(self) -> None:
-        for text in ["?xaccess_token=v", "xaccess_token=v"]:
+        for text in [
+            "?xaccess_token=v",
+            "xaccess_token=v",
+            "?xclient_secret=v",
+            "xclientAssertion=v",
+        ]:
             assert scrub_log_text(text, OAUTH) is text, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # A JSON escape at the value head no longer stops the scan.
+            ('"access_token": "\\u005asecret123"', '"access_token": "***"'),
+            (
+                '"access_token": "abc\\/def\\u002fghi"',
+                '"access_token": "***"',
+            ),
+            # An escaped backslash is content, so a value ending in one still
+            # closes at the quote that follows it.
+            ('"access_token": "secret\\\\"', '"access_token": "***"'),
+            # The escaped-JSON closing quote ends the value BEFORE its
+            # backslash, so the framing survives.
+            (
+                '\\"access_token\\": \\"secret\\"',
+                '\\"access_token\\": \\"***\\"',
+            ),
+            (
+                "\\'refresh_token\\': \\'abc\\/def\\'",
+                "\\'refresh_token\\': \\'***\\'",
+            ),
+            # Unquoted values consume escapes and still stop at an unescaped
+            # query separator.
+            (
+                "access_token=abc\\/def\\u002fghi&expires_in=3600",
+                "access_token=***&expires_in=3600",
+            ),
+            (
+                "client_secret=\\u005aabc\\\\&scope=read",
+                "client_secret=***&scope=read",
+            ),
+            ("'refresh_token': '\\u005asecret123'", "'refresh_token': '***'"),
+            ("access_token=abc\\édef&x=1", "access_token=***&x=1"),
+            (
+                r'\"access_token\": \"secret\\\"}',
+                r'\"access_token\": \"***\"}',
+            ),
+        ],
+    )
+    def test_backslash_escaped_values_mask_whole(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, OAUTH) == expected, text
+        assert reference_scrub_log_text(text, OAUTH) == expected, text
+
+    def test_default_chain_uses_the_new_names_and_escape_scanner(self) -> None:
+        text = (
+            '{"client_secret": "\\u005asecret123", '
+            '"clientAssertion": "abc\\/def\\u002fghi"}'
+        )
+        expected = '{"client_secret": "***", "clientAssertion": "***"}'
+
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('"client_secret": "se\\"cret"', '"client_secret": "***"'),
+            ("'access_token': 'se\\'cret'", "'access_token': '***'"),
+            ('"client_secret": "\\"secret"', '"client_secret": "***"'),
+            (
+                r'\"client_secret\": \"se\\\"cret\"',
+                r'\"client_secret\": \"***\"',
+            ),
+            (
+                r'\"client_secret\": \"\\\"secret\"',
+                r'\"client_secret\": \"***\"',
+            ),
+            (
+                r"\'client_secret\': \'se\\\'cret\'",
+                r"\'client_secret\': \'***\'",
+            ),
+            (
+                r'\"client_secret\": \"secret\\\"\"',
+                r'\"client_secret\": \"***\"',
+            ),
+        ],
+        ids=[
+            "json-inner-quote",
+            "repr-inner-quote",
+            "json-leading-quote",
+            "escaped-json-inner-quote",
+            "escaped-json-leading-quote",
+            "escaped-repr-inner-quote",
+            "escaped-json-trailing-inner-quote",
+        ],
+    )
+    def test_escaped_quotes_inside_quoted_values_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        actual = scrub_log_text(text, OAUTH)
+        default_actual = scrub_log_text(text)
+        reference_actual = reference_scrub_log_text(text, OAUTH)
+        default_reference = reference_scrub_log_text(text)
+
+        assert (actual, default_actual, reference_actual, default_reference) == (
+            (expected,) * 4
+        )
 
     def test_empty_value_is_identity(self) -> None:
         text = "?access_token=&x=1"

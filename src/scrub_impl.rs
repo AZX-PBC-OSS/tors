@@ -67,10 +67,16 @@
 //!   standalone it must also carry at least 16 bytes of value with an ASCII
 //!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
-//! * `oauth_tokens`: the RFC 6749 parameters (`access_token`,
-//!   `refresh_token`, `id_token`, and the camelCase spellings),
-//!   case-insensitively, behind a `=` (query or bare) or a `:` (bare, JSON,
-//!   repr, escaped) — key and delimiter preserved, value `***`.
+//! * `oauth_tokens`: the RFC 6749 tokens (`access_token`,
+//!   `refresh_token`, `id_token`), RFC 6749 §2.3.1's `client_secret`,
+//!   RFC 7523 §2.2's `client_assertion`, and the camelCase JSON spellings
+//!   of each, case-insensitively, behind a `=` (query or bare) or a `:`
+//!   (bare, JSON, repr, escaped) — key and delimiter preserved, value `***`.
+//!   Backslash escapes in the value (`\u005a`, `\/`, `\\`) are credential
+//!   content and mask with it. Normal quoted values consume quote-bearing
+//!   escapes too. Escaped-JSON values consume quote-bearing escapes followed
+//!   by credential content and stop before their closing escaped quote;
+//!   unquoted values stop before quote-bearing escapes.
 //! * `jwt_tokens`: a bare JWS compact token (two `eyJ`-led base64url
 //!   segments plus a signature segment, at word boundaries) becomes `***`; the strict segment grammar
 //!   keeps a three-label hostname from matching.
@@ -606,8 +612,9 @@ impl RuleSet {
     /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
     /// credentials.
     pub const AUTH_HEADERS: Self = Self(64);
-    /// Mask RFC 6749 OAuth token parameters (`access_token`,
-    /// `refresh_token`, `id_token` and their camelCase spellings).
+    /// Mask the OAuth credential parameters (`access_token`,
+    /// `refresh_token`, `id_token`, `client_secret`, `client_assertion` and
+    /// their camelCase spellings), backslash escapes included.
     pub const OAUTH_TOKENS: Self = Self(128);
     /// Mask bare JWS compact tokens (two `eyJ`-led base64url segments
     /// plus a signature segment, dot-separated).
@@ -1190,7 +1197,8 @@ fn is_auth_value_byte(c: char) -> bool {
 
 /// The OAuth token value class: as [`is_auth_value_byte`], plus `&` (the
 /// query-string separator that would otherwise be swallowed as token
-/// material).
+/// material). Backslashes are escapes, not delimiters — see
+/// [`oauth_value_span`].
 fn is_oauth_value_byte(c: char) -> bool {
     is_auth_value_byte(c) && c != '&'
 }
@@ -1297,19 +1305,77 @@ fn mask_auth_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_auth_headers_edits(text), "***")
 }
 
-/// The RFC 6749 token parameter names, longest first: the spec's
-/// `access_token`/`refresh_token`/`id_token` plus the camelCase spellings
-/// that JSON APIs (and JSON-shaped log lines) use.
-const OAUTH_KEY_NAMES: [&str; 6] = [
+/// The OAuth credential-parameter names, longest first: RFC 6749's tokens
+/// (`access_token`/`refresh_token`/`id_token`), RFC 6749 §2.3.1's
+/// `client_secret`, RFC 7523 §2.2's `client_assertion`, and the camelCase
+/// spellings that JSON APIs (and JSON-shaped log lines) use.
+const OAUTH_KEY_NAMES: [&str; 10] = [
+    "client_assertion",
+    "clientAssertion",
     "refresh_token",
+    "client_secret",
     "refreshToken",
     "access_token",
+    "clientSecret",
     "accessToken",
     "id_token",
     "idToken",
 ];
 
-/// Mask RFC 6749 token parameters: the six documented key spellings,
+#[derive(Clone, Copy)]
+enum OAuthValueFrame {
+    Unquoted,
+    Quoted,
+    EscapedQuoted,
+}
+
+/// Whether the escaped quote immediately before `after` closes an
+/// escaped-JSON value rather than belonging to its credential content.
+fn escaped_quote_is_closing(text: &str, after: usize) -> bool {
+    text[after..].chars().next().is_none_or(|c| {
+        is_python_space(c) || matches!(c, ',' | ';' | '&' | '}' | ']' | ')' | '"' | '\'')
+    })
+}
+
+/// The OAuth token value span at `i`: the value runs to the first delimiter,
+/// or `None` when the span consumes no byte (an empty value is not a mask).
+/// A backslash escape is credential content, so `\u005a`, `\/` and `\\`
+/// never truncate the mask. Normal quoted values consume quote-bearing
+/// escapes too, and unquoted values stop before them. In an escaped-JSON
+/// value, a quote-bearing escape followed by credential content is content;
+/// one followed by the end, a delimiter, or a structural closer ends the
+/// span BEFORE its backslash. Consuming `\\` pairwise is what lets a value
+/// ending in an escaped backslash (`"secret\\"`) still close at the quote
+/// that follows it.
+fn oauth_value_span(text: &str, i: usize, frame: OAuthValueFrame) -> Option<(usize, usize)> {
+    let start = i;
+    let mut end = i;
+    while let Some(c) = text[end..].chars().next() {
+        if c == '\\' {
+            match text[end + 1..].chars().next() {
+                Some('"' | '\'')
+                    if matches!(frame, OAuthValueFrame::Unquoted)
+                        || (matches!(frame, OAuthValueFrame::EscapedQuoted)
+                            && escaped_quote_is_closing(text, end + 2)) =>
+                {
+                    break;
+                }
+                Some(escaped) => {
+                    end += 1 + escaped.len_utf8();
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if !is_oauth_value_byte(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    (end > start).then_some((start, end))
+}
+
+/// Mask the OAuth credential parameters: the ten documented key spellings,
 /// case-insensitively, behind a `=` (query or bare) or `:` (bare, JSON,
 /// repr, or escaped) delimiter. The key and delimiter are preserved; the
 /// value becomes `***`.
@@ -1333,8 +1399,16 @@ fn mask_oauth_tokens_edits(text: &str) -> Vec<(usize, usize)> {
         if name_start > 0 && is_ascii_word_byte(bytes[name_start - 1]) {
             continue;
         }
-        let i = skip_quote_frame(bytes, skip_hspace(bytes, delim + 1));
-        let Some((value_start, end)) = value_end(text, i, is_oauth_value_byte) else {
+        let value = skip_hspace(bytes, delim + 1);
+        let frame = match bytes.get(value) {
+            Some(b'"' | b'\'') => OAuthValueFrame::Quoted,
+            Some(b'\\') if matches!(bytes.get(value + 1), Some(b'"' | b'\'')) => {
+                OAuthValueFrame::EscapedQuoted
+            }
+            _ => OAuthValueFrame::Unquoted,
+        };
+        let i = skip_quote_frame(bytes, value);
+        let Some((value_start, end)) = oauth_value_span(text, i, frame) else {
             continue;
         };
         edits.push((value_start, end));
@@ -2855,6 +2929,10 @@ mod tests {
             "accessToken",
             "refreshToken",
             "idToken",
+            "client_secret",
+            "client_assertion",
+            "clientSecret",
+            "clientAssertion",
         ] {
             for (text, want) in [
                 (format!("?{key}=tok1&x=1"), format!("?{key}=***&x=1")),
@@ -2875,8 +2953,94 @@ mod tests {
             scrub("?ACCESS_TOKEN=t1", RuleSet::OAUTH_TOKENS),
             "?ACCESS_TOKEN=***"
         );
-        for text in ["?xaccess_token=v", "?access_token=", "access_token"] {
-            assert_eq!(scrub(text, RuleSet::OAUTH_TOKENS), text, "{text:?}");
+        for text in [
+            "?xaccess_token=v",
+            "?xclient_secret=v",
+            "xclientAssertion=v",
+            "?access_token=",
+            "access_token",
+        ] {
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::OAUTH_TOKENS),
+                    Cow::Borrowed(_)
+                ),
+                "expected identity borrow for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_token_values_consume_backslash_escapes() {
+        for (text, want) in [
+            // A JSON escape at the value's head no longer stops the scan.
+            (
+                r#""access_token": "\u005asecret123""#,
+                r#""access_token": "***""#,
+            ),
+            (
+                r#""access_token": "abc\/def\u002fghi""#,
+                r#""access_token": "***""#,
+            ),
+            // An escaped backslash is content, so a value ending in one still
+            // closes at the quote that follows it.
+            (r#""access_token": "secret\\""#, r#""access_token": "***""#),
+            // The escaped-JSON closing quote ends the value BEFORE its
+            // backslash, so the framing survives.
+            (
+                r#"\"access_token\": \"secret\""#,
+                r#"\"access_token\": \"***\""#,
+            ),
+            (
+                r#"\'refresh_token\': \'abc\/def\'"#,
+                r#"\'refresh_token\': \'***\'"#,
+            ),
+            // A doubly escaped quote inside an escaped-JSON value is
+            // content, including at the value's head; a closing escape
+            // followed by a structural closer still ends the value.
+            (
+                r#"\"client_secret\": \"se\\\"cret\""#,
+                r#"\"client_secret\": \"***\""#,
+            ),
+            (
+                r#"\"client_secret\": \"\\\"secret\""#,
+                r#"\"client_secret\": \"***\""#,
+            ),
+            (
+                r#"\'client_secret\': \'se\\\'cret\'"#,
+                r#"\'client_secret\': \'***\'"#,
+            ),
+            (
+                r#"\"access_token\": \"secret\\\"}"#,
+                r#"\"access_token\": \"***\"}"#,
+            ),
+            // Unquoted values consume escapes too, and still stop at an
+            // unescaped query separator.
+            (
+                r"access_token=abc\/def\u002fghi&expires_in=3600",
+                "access_token=***&expires_in=3600",
+            ),
+            (
+                r"client_secret=\u005aabc\\&scope=read",
+                "client_secret=***&scope=read",
+            ),
+            (
+                r#""client_assertion": "\u005aabc\\\\""#,
+                r#""client_assertion": "***""#,
+            ),
+            // A quote-bearing escape inside a normal quoted value is
+            // content, not an escaped-JSON closing frame.
+            (
+                r#""client_secret": "se\"cret""#,
+                r#""client_secret": "***""#,
+            ),
+            (r#"'access_token': 'se\'cret'"#, r#"'access_token': '***'"#),
+            (
+                r#""client_secret": "\"secret""#,
+                r#""client_secret": "***""#,
+            ),
+        ] {
+            assert_eq!(scrub(text, RuleSet::OAUTH_TOKENS), want, "{text:?}");
         }
     }
 

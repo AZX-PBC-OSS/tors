@@ -29,9 +29,13 @@ extension is pinned against them exactly (
         re.IGNORECASE,
     )
     _OAUTH_TOKEN_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:refresh_token|refreshToken|access_token|accessToken"
-        r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*(?:\\\\?[\\"'])?)"
-        r"([^\\s,;&\\"'\\\\]+)",
+        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
+        r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*"
+        r"(?:(?P<quoted>[\\"'])|(?P<escaped>\\\\[\\"']))?)"
+        r"((?(quoted)(?:[^\\s,;&\\"'\\\\]|\\\\[\\s\\S])+|(?(escaped)"
+        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"']|\\\\[\\"'](?![\\s,;&}\\])\\"']|$))+|"
+        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"'])+)))",
         re.IGNORECASE,
     )
     _JWT_RE = re.compile(
@@ -100,9 +104,10 @@ fails no structural check; only equality against the exact chain the
 consumer runs can catch it, so that equality is asserted over per-PR lanes
 (hand corpus, generated grids, needle-chain + userinfo-fail-chain parity
 shapes, the suite's scrub corpus at three sizes, seed-free hypothesis lanes
-over four alphabets) and nightly lanes (the exhaustive short-string sweep
-over the param-rule alphabet — 67,200 cells, the ``sweep`` lane,
-json_repair's precedent — and the ``timing`` wall/scaling cells). Lane
+over four alphabets) and nightly lanes (the exhaustive short-string sweeps
+over the param-rule alphabet — 67,200 cells — and the OAuth escape value
+class — 11,204 cells — the ``sweep`` lane, json_repair's precedent — and the
+``timing`` wall/scaling cells). Lane
 counts are reported per lane, never as one combined headline presented as
 the per-PR gate: per-PR is the default selection (``-m "not timing and not
 sweep"``); sweep + timing run once on the 3.12 leg.
@@ -170,9 +175,13 @@ QUOTED_PATTERNS: dict[str, str] = {
         r"(?P<value>[^\s,;\"'\\]+)"
     ),
     "_OAUTH_TOKEN_RE": (
-        r"((?<![A-Za-z0-9_])(?:refresh_token|refreshToken|access_token|accessToken"
-        r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*(?:\\?[\"'])?)"
-        r"([^\s,;&\"'\\]+)"
+        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
+        r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
+        r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
+        r"((?(quoted)(?:[^\s,;&\"'\\]|\\[\s\S])+|(?(escaped)"
+        r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$))+|"
+        r"(?:[^\s,;&\"'\\]|\\[^\"'])+)))"
     ),
     "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
     "_PRESIGNED_SIG_RE": (
@@ -1146,11 +1155,12 @@ class TestExhaustiveSweep:
         assert got == want
 
 
-# The conninfo value grammar's quoted legs are the one place the scanner
-# reproduces a regex's GREEDY-WITH-BACKTRACKING parse by hand (the doubled
-# quote is the grammar's only choice point). These cells pin that state
-# machine directly: every quote-run parity around a value, every escape
-# position, and the unquoted fallback, under both anchors.
+# The conninfo value grammar's quoted legs are one of the two places the
+# scanner reproduces a regex's GREEDY-WITH-BACKTRACKING parse by hand (the
+# OAuth escape value class below is the other; the doubled quote is the
+# grammar's only choice point). These cells pin that state machine directly:
+# every quote-run parity around a value, every escape position, and the
+# unquoted fallback, under both anchors.
 _QUOTE_SWEEP_TEXTS: list[str] = [
     f"{anchor}password={open_run}a{close_run}"
     for anchor in ("", "?", "host=db ")
@@ -1171,6 +1181,39 @@ class TestQuotedValueSweep:
     def test_quoted_value_parity(self, text: str) -> None:
         got = tors.scrub_log_text(text)
         want = reference_scrub_log_text(text)
+        assert got == want, text
+
+
+# The OAuth value class is the second hand-rolled state machine: the regex
+# twin selects its value class from the opening frame. Normal quoted values
+# consume every escape; escaped JSON distinguishes inner quote escapes from
+# closers by their following context; unquoted values stop before quote
+# escapes. Every length-<=4 string over this
+# alphabet, in each of the four framings, pins that choice directly — `\\`,
+# `\"`, `\'`, a trailing `\`, a bare quote mid-value, and the `&` boundary —
+# so a scanner/oracle divergence in any escape position fails here rather
+# than silently under-redacting.
+_OAUTH_ESCAPE_ALPHABET = ["\\", '"', "'", "x", "&", "u", "0"]
+_OAUTH_ESCAPE_FRAMINGS = (
+    "access_token={}&x=1",
+    '"access_token": "{}", "expires_in": 3600',
+    "'client_secret': '{}', 'scope': 'read'",
+    '\\"client_assertion\\": \\"{}\\"',
+)
+_OAUTH_ESCAPE_SWEEP_TEXTS: list[str] = [
+    framing.format("".join(tup))
+    for length in range(5)
+    for tup in itertools.product(_OAUTH_ESCAPE_ALPHABET, repeat=length)
+    for framing in _OAUTH_ESCAPE_FRAMINGS
+]
+
+
+@pytest.mark.sweep
+class TestOauthEscapeSweep:
+    @pytest.mark.parametrize("text", _OAUTH_ESCAPE_SWEEP_TEXTS)
+    def test_oauth_escape_parity(self, text: str) -> None:
+        got = tors.scrub_log_text(text, ["oauth_tokens"])
+        want = reference_scrub_log_text(text, ["oauth_tokens"])
         assert got == want, text
 
 

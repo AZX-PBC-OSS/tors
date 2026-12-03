@@ -747,7 +747,21 @@ _CRED_EQ = r"[ \t]*=[ \t]*"
 #: punctuation that ends the value (whitespace, quotes, backslash; plus
 #: ``,``/``;`` for headers and ``&`` for OAuth parameters).
 _AUTH_VALUE = r"[^\s,;\"'\\]+"
-_OAUTH_VALUE = r"[^\s,;&\"'\\]+"
+#: The OAuth value class adds the escape grammar the other protocol values
+#: do not need: a backslash escape is credential content (``\u005a``,
+#: ``\/``, ``\\``), so JSON/repr/escaped values mask whole instead of
+#: stopping at the first backslash. A normal quoted frame consumes every
+#: escape, quote-bearing ones included, and an unquoted value stops before
+#: quote-bearing escapes. In escaped JSON, a quote-bearing escape followed
+#: by credential content is content; one followed by the end, a delimiter,
+#: or a structural closer ends the value BEFORE its backslash. Consuming
+#: ``\\`` as a pair is what lets a value ending in an escaped backslash
+#: still close at the quote that follows it.
+_OAUTH_QUOTED_VALUE = r"(?:[^\s,;&\"'\\]|\\[\s\S])+"
+_OAUTH_ESCAPED_VALUE = (
+    r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$))+"
+)
+_OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
@@ -770,20 +784,33 @@ _AUTH_HEADER_RE = re.compile(
 #: carries an ASCII digit (``is_ascii_digit``, never Unicode ``\d``).
 _BARE_AUTH_MIN_VALUE_BYTES = 16
 
-#: The RFC 6749 token parameter names (longest first), plus the camelCase
-#: spellings JSON APIs use.
+#: The OAuth credential-parameter names, longest first: RFC 6749's tokens
+#: (``access_token``/``refresh_token``/``id_token``), RFC 6749 §2.3.1's
+#: ``client_secret``, RFC 7523 §2.2's ``client_assertion``, and the
+#: camelCase JSON spellings of each.
 _OAUTH_KEY_NAMES = (
+    "client_assertion",
+    "clientAssertion",
     "refresh_token",
+    "client_secret",
     "refreshToken",
     "access_token",
+    "clientSecret",
     "accessToken",
     "id_token",
     "idToken",
 )
 _OAUTH_TOKEN_RE = re.compile(
     r"((?<![A-Za-z0-9_])(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
-    r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*(?:\\?[\"'])?)"
-    r"(" + _OAUTH_VALUE + r")",
+    r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
+    r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
+    r"((?(quoted)"
+    + _OAUTH_QUOTED_VALUE
+    + r"|(?(escaped)"
+    + _OAUTH_ESCAPED_VALUE
+    + r"|"
+    + _OAUTH_VALUE
+    + r")))",
     re.IGNORECASE,
 )
 

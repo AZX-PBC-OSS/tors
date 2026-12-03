@@ -903,11 +903,21 @@ Eleven names, one closed set:
   from prose, so the value must also be at least 16 UTF-8 bytes long and
   contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
   while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
-- `oauth_tokens` — the RFC 6749 parameters `access_token`,
-  `refresh_token`, `id_token` and their camelCase spellings
-  (`accessToken`, `refreshToken`, `idToken`), case-insensitively, behind
-  a `=` (query or bare) or a `:` (bare, JSON, repr, or escaped) — key and
-  delimiter preserved, value `***`.
+- `oauth_tokens` — RFC 6749's tokens `access_token`, `refresh_token`,
+  `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
+  `client_assertion`, and the camelCase JSON spellings of each
+  (`accessToken`, `refreshToken`, `idToken`, `clientSecret`,
+  `clientAssertion`), case-insensitively, behind a `=` (query or bare) or
+  a `:` (bare, JSON, repr, or escaped) — key and delimiter preserved,
+  value `***`. The value scan consumes backslash escapes (`\u005a`,
+  `\/`, `\\`) as credential content, so a JSON, repr, or escaped value
+  masks whole instead of stopping at its first backslash. Normal quoted
+  values consume quote-bearing escapes as content too. In escaped JSON,
+  a quote-bearing escape followed by credential content is content; the
+  closing escaped quote (`\"`/`\'`), followed by the end, a delimiter, or
+  a structural closer, ends the mask before its backslash so the framing
+  survives. Unquoted values stop before quote-bearing escapes. An escaped
+  backslash before a real closing quote still closes there.
 - `jwt_tokens` — a bare JWS compact token (`eyJ…​.eyJ…​.…`, three
   base64url segments at word boundaries) becomes `***`. The strict
   segment grammar is what keeps a three-label hostname from matching
