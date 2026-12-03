@@ -27,17 +27,19 @@
 //! - `context` is one aho-corasick automaton over trigger phrases plus a
 //!   horizontal-only separator budget and a value-segment walk (the
 //!   `mrn 12345678`, `DOB: 02/29/2024` shape).
-//! - `kv` is one `memchr2(b'=', b':')` pass that reads the key backwards
-//!   from each delimiter and the value forwards (the `password=…`
-//!   shape, with `exact`/`segment`/`substring` key matching, four
-//!   anchors, optional spaces around the delimiter and five quote modes).
+//! - `kv` is one `memchr2(b'=', b':')` pass that resolves the key at each
+//!   delimiter through a final-byte index (longest first per bucket) and
+//!   the value forwards (the `password=…` shape, with
+//!   `exact`/`segment`/`substring` key matching, four anchors, optional
+//!   spaces around the delimiter and five quote modes).
 //!
 //! Every pass visits each byte a bounded number of times: the
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
-//! delimiters (plus one bounded backward key comparison each), and every
-//! maximal charset run — a prefix tail, a segment run, a delimited part —
-//! goes through one per-scan run memo, so a run is walked forward once for
-//! the whole scan rather than once per candidate start.
+//! delimiters (plus a bounded backward key comparison over that
+//! delimiter's index bucket), and every maximal charset run — a prefix
+//! tail, a segment run, a delimited part — goes through one per-scan run
+//! memo, so a run is walked forward once for the whole scan rather than
+//! once per candidate start.
 //! A rule scan is therefore O(n) and a stage O(n · rules).
 //!
 //! No host callback, no regex engine, no new dependency: `aho-corasick`
@@ -1622,7 +1624,7 @@ enum RuleKind {
     /// text before the delimiter counts as the key; `anchors` names the
     /// positions a key may start at (an empty list accepts any).
     Kv {
-        keys: Vec<String>,
+        keys: KvKeyIndex,
         key_match: KeyMatch,
         separators: String,
         anchors: Vec<Anchor>,
@@ -2739,7 +2741,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
 fn kv_candidates(
     index: usize,
     text: &str,
-    keys: &[String],
+    keys: &KvKeyIndex,
     key_match: KeyMatch,
     separators: &str,
     anchors: &[Anchor],
@@ -2778,8 +2780,14 @@ fn kv_candidates(
                 key_end -= 1;
             }
         }
+        // Compile rejects empty keys, so when `key_end` sits exactly at
+        // `consumed` no key fits between them and nothing can match; this
+        // also keeps `key_end - 1` in bounds when both are zero.
+        if key_end == consumed {
+            continue;
+        }
         let mut found = None;
-        for key in keys {
+        for key in keys.candidates(bytes[key_end - 1]) {
             let Some(key_start) = key_end.checked_sub(key.len()) else {
                 continue;
             };
@@ -2871,6 +2879,40 @@ fn kv_candidates(
 /// separator that is also a word-ish connector.
 fn is_key_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// The configured keys of a `kv` rule, indexed by their final byte so a
+/// delimiter only ever scans the keys that could match it. Bucketing folds
+/// ASCII case because a case-insensitive match folds both sides' final
+/// bytes identically, and non-ASCII final bytes compare exactly — so one
+/// bucket per lowered byte serves both case modes. Keys keep the
+/// compile-time longest-first order inside each bucket, which is what makes
+/// the per-bucket scan resolve exactly what a full linear scan over all
+/// keys did.
+struct KvKeyIndex {
+    /// Indexed by ASCII-lowercased final byte; an unused bucket is an
+    /// empty `Vec` and allocates nothing.
+    buckets: Vec<Vec<Box<str>>>,
+}
+
+impl KvKeyIndex {
+    fn build(mut keys: Vec<String>) -> Self {
+        // Longest key first, so a suffix key can never pre-empt the longer
+        // key it is a suffix of at the same delimiter.
+        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+        let mut buckets: Vec<_> = (0..256).map(|_| Vec::new()).collect();
+        for key in keys {
+            let bytes = key.as_bytes();
+            let last = bytes[bytes.len() - 1];
+            buckets[usize::from(last.to_ascii_lowercase())].push(key.into_boxed_str());
+        }
+        Self { buckets }
+    }
+
+    /// The keys that can byte-match a key ending in `last`, longest first.
+    fn candidates(&self, last: u8) -> &[Box<str>] {
+        &self.buckets[usize::from(last.to_ascii_lowercase())]
+    }
 }
 
 // --- compilation -----------------------------------------------------------
@@ -3148,13 +3190,12 @@ fn compile_kind(
                 ))));
             }
             *spec_bytes += separators.len();
-            // Longest key first, so a suffix key can never pre-empt the
-            // longer key it is a suffix of at the same delimiter.
-            let mut keys = keys;
-            keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+            // The index keeps the longest-first order inside each bucket,
+            // so suffix keys can never pre-empt the longer keys they are
+            // suffixes of at the same delimiter.
             Ok((
                 RuleKind::Kv {
-                    keys,
+                    keys: KvKeyIndex::build(keys),
                     key_match,
                     separators,
                     anchors,
@@ -4317,6 +4358,182 @@ mod tests {
         spec.replace = Some(Replace::Drop);
         let redactor = compile(vec![spec]);
         assert_eq!(scrub(&redactor, "?password=hunter2&x=1"), "?&x=1");
+    }
+
+    // --- the indexed kv key lookup ------------------------------------------
+
+    /// A `kv` rule over an arbitrary key list: any start position and only
+    /// the `unquoted` grammar, so the assertions see pure key resolution.
+    fn kv_lookup_spec(keys: Vec<String>, key_match: KeyMatch, case_insensitive: bool) -> RuleSpec {
+        rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys,
+                key_match,
+                separators: "-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive,
+                preserve_key: true,
+            },
+        )
+    }
+
+    /// A key list large enough to make a per-delimiter scan over all keys
+    /// visible: generated names, overlapping suffixes, mixed ASCII casing,
+    /// and non-ASCII keys.
+    fn large_kv_keys() -> Vec<String> {
+        let mut keys: Vec<String> = (0..100).map(|i| format!("secret_{i:03}")).collect();
+        keys.extend([
+            "key".to_owned(),
+            "api_key".to_owned(),
+            "aws_secret_access_key".to_owned(),
+            "Api_Key".to_owned(),
+            "clé".to_owned(),
+            "mot_de_passe".to_owned(),
+        ]);
+        keys
+    }
+
+    #[test]
+    fn kv_key_index_buckets_longest_first_and_byte_scoped() {
+        let index = KvKeyIndex::build(vec![
+            "ab".to_owned(),
+            "Ab".to_owned(),
+            "cab".to_owned(),
+            "x!".to_owned(),
+        ]);
+        let names: Vec<&str> = index
+            .candidates(b'b')
+            .iter()
+            .map(|key| key.as_ref())
+            .collect();
+        assert_eq!(names, ["cab", "ab", "Ab"]);
+        // A final byte no key ends in (under either casing) finds nothing.
+        assert!(index.candidates(b'a').is_empty());
+        // A non-ASCII final byte only ever sees its exact keys.
+        let unicode = KvKeyIndex::build(vec!["clé".to_owned()]);
+        let é_last = "clé".as_bytes()["clé".len() - 1];
+        assert_eq!(unicode.candidates(é_last).len(), 1);
+        assert!(unicode.candidates(0x89).is_empty());
+    }
+
+    #[test]
+    fn kv_index_resolves_overlapping_suffix_keys_longest_first() {
+        let redactor = compile(vec![kv_lookup_spec(
+            vec![
+                "key".to_owned(),
+                "api_key".to_owned(),
+                "aws_secret_access_key".to_owned(),
+            ],
+            KeyMatch::Exact,
+            true,
+        )]);
+        // The longest byte-matching key owns the delimiter even though its
+        // shorter suffixes match the same bytes.
+        assert_eq!(
+            scrub(&redactor, "aws_secret_access_key=x"),
+            "aws_secret_access_key=***"
+        );
+        assert_eq!(scrub(&redactor, "api_key=x"), "api_key=***");
+        assert_eq!(scrub(&redactor, "key=x"), "key=***");
+        // An exact boundary rejects a key that only shares the tail.
+        assert_eq!(scrub(&redactor, "skey=x"), "skey=x");
+    }
+
+    #[test]
+    fn kv_index_falls_through_when_a_longer_key_fails_its_boundary() {
+        // `x-key` byte-matches at the delimiter but starts inside a word;
+        // the shorter suffix `key` begins right after the separator and
+        // takes the match. `Drop` replaces the whole pair from the winning
+        // key's start, so which key won is visible in the output.
+        let mut spec = kv_lookup_spec(
+            vec!["x-key".to_owned(), "key".to_owned()],
+            KeyMatch::Segment,
+            true,
+        );
+        spec.replace = Some(Replace::Drop);
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "ax-key=1"), "ax-");
+        // When the longer key's boundary holds, it pre-empts the suffix.
+        assert_eq!(scrub(&redactor, "a-x-key=1"), "a-");
+    }
+
+    #[test]
+    fn kv_index_substring_prefers_the_longest_matching_suffix() {
+        let mut spec = kv_lookup_spec(
+            vec!["x-key".to_owned(), "key".to_owned()],
+            KeyMatch::Substring,
+            true,
+        );
+        spec.replace = Some(Replace::Drop);
+        let redactor = compile(vec![spec]);
+
+        // Both keys match with no boundary to reject the longer one. Drop
+        // exposes the winning start: `key` alone would leave `ax-` behind.
+        assert_eq!(scrub(&redactor, "ax-key=1"), "a");
+    }
+
+    #[test]
+    fn kv_index_matches_both_case_modes() {
+        let insensitive = compile(vec![kv_lookup_spec(
+            vec!["Api_Key".to_owned(), "clé".to_owned()],
+            KeyMatch::Exact,
+            true,
+        )]);
+        assert_eq!(scrub(&insensitive, "API_KEY=x"), "API_KEY=***");
+        // Non-ASCII letters have no ASCII case fold: É is not é.
+        assert_eq!(scrub(&insensitive, "CLÉ=x"), "CLÉ=x");
+        assert_eq!(scrub(&insensitive, "clé=x"), "clé=***");
+
+        let sensitive = compile(vec![kv_lookup_spec(
+            vec!["Api_Key".to_owned()],
+            KeyMatch::Exact,
+            false,
+        )]);
+        assert_eq!(scrub(&sensitive, "api_key=x"), "api_key=x");
+        assert_eq!(scrub(&sensitive, "Api_Key=x"), "Api_Key=***");
+    }
+
+    #[test]
+    fn kv_index_scales_to_large_custom_key_lists() {
+        let redactor = compile(vec![kv_lookup_spec(large_kv_keys(), KeyMatch::Exact, true)]);
+        assert_eq!(
+            scrub(&redactor, "?aws_secret_access_key=x&secret_042=y&ok=1"),
+            "?aws_secret_access_key=***&secret_042=***&ok=1"
+        );
+        assert_eq!(scrub(&redactor, "?none=missing"), "?none=missing");
+        // No match at all: the input is returned by reference, untouched.
+        let untouched = redactor.scrub("?nothing=here").expect("scan runs");
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn kv_index_skips_a_delimiter_with_no_key_room_before_it() {
+        // `key_end` can land exactly on `consumed`: a leading `=`/`:`, a
+        // leading quote the key adjustment strips, or leading spaces under
+        // `allow_spaces`. The bucket lookup reads `bytes[key_end - 1]`, so
+        // that delimiter must be skipped rather than indexed behind, and the
+        // empty key region must match nothing.
+        let redactor = compile(vec![kv_lookup_spec(
+            vec!["password".to_owned()],
+            KeyMatch::Exact,
+            true,
+        )]);
+        assert_eq!(scrub(&redactor, "=x"), "=x");
+        assert_eq!(scrub(&redactor, ":x"), ":x");
+        assert_eq!(scrub(&redactor, "\"=x"), "\"=x");
+        // A real pair right after the empty one still resolves.
+        assert_eq!(scrub(&redactor, "=password=x"), "=password=***");
+
+        let mut spaced = kv_lookup_spec(vec!["password".to_owned()], KeyMatch::Exact, true);
+        if let RuleSpecKind::Kv { allow_spaces, .. } = &mut spaced.kind {
+            *allow_spaces = true;
+        }
+        let spaced = compile(vec![spaced]);
+        assert_eq!(scrub(&spaced, "  =x"), "  =x");
+        assert_eq!(scrub(&spaced, "password = x"), "password = ***");
     }
 
     // --- the security ordering ---------------------------------------------

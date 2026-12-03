@@ -2729,8 +2729,9 @@ any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
 repr-escaped `\"…\"` / `\'…\'`), `"libpq_single"` (libpq `'…'` with `''`
 doubling), `"unquoted"`), `case_insensitive` (default `True`), and
 `preserve_key` (default `True`). The scanner walks the delimiters once with
-`memchr2(b'=', b':')` and reads each key backwards from them, so it is
-linear in the text however many keys are configured.
+`memchr2(b'=', b':')` and resolves each key from an index bucketed by the
+key's final byte (longest first within a bucket), so scanning stays linear
+in the text however many keys are configured.
 
 A `kv` value is parsed quote-preserving: the resolved span covers the whole
 `key = value` pair (so the span report still names what matched), while the

@@ -2613,6 +2613,185 @@ def test_near_miss_floods_stay_bounded() -> None:
     )
 
 
+# --- large custom key lists -------------------------------------------------
+
+
+def large_kv_keys() -> list[str]:
+    """A large custom secret list: generated names, overlapping suffixes,
+    mixed ASCII casing, and non-ASCII keys."""
+    keys = [f"secret_{i:03}" for i in range(100)]
+    keys += [
+        "key",
+        "password",
+        "api_key",
+        "aws_secret_access_key",
+        "Api_Key",
+        "clé",
+        "mot_de_passe",
+    ]
+    return keys
+
+
+@pytest.mark.parametrize("case_insensitive", [True, False])
+@pytest.mark.parametrize("key_match", ["exact", "segment", "substring"])
+def test_large_kv_key_list_resolves_keys_identically(
+    key_match: str, case_insensitive: bool
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                key_match=key_match,
+                anchors=[],
+                quote_modes=["unquoted"],
+                case_insensitive=case_insensitive,
+            )
+        ]
+    )
+    # Whole-token keys match under every mode and casing, and the longest
+    # key wins even though its shorter suffixes byte-match the same text.
+    assert redactor.scrub("?aws_secret_access_key=x") == "?aws_secret_access_key=***"
+    assert redactor.scrub("?secret_042=y") == "?secret_042=***"
+    assert redactor.scrub("?api_key=x") == "?api_key=***"
+    assert redactor.scrub("?Api_Key=x") == "?Api_Key=***"
+    # Key-match scoping: substring accepts a key inside a word, segment
+    # needs a separator before it, exact a token boundary.
+    assert redactor.scrub("?xkey=x") == (
+        "?xkey=***" if key_match == "substring" else "?xkey=x"
+    )
+    assert redactor.scrub("?x.api_key=x") == (
+        "?x.api_key=***"
+        if key_match in ("segment", "substring")
+        else "?x.api_key=x"
+    )
+    # A key sharing only a tail fragment is a match for substring alone.
+    assert redactor.scrub("?skey=x") == (
+        "?skey=***" if key_match == "substring" else "?skey=x"
+    )
+    # Casing follows the flag.
+    assert redactor.scrub("?API_KEY=x") == (
+        "?API_KEY=***" if case_insensitive else "?API_KEY=x"
+    )
+    # Non-ASCII keys match exactly; ASCII case folding never touches them.
+    assert redactor.scrub("?clé=x") == "?clé=***"
+    assert redactor.scrub("?CLÉ=x") == "?CLÉ=x"
+
+
+@pytest.mark.parametrize(
+    ("quote_modes", "text", "expected"),
+    [
+        (["single"], "password = 's3cret!'", "password = '***'"),
+        (["double"], '{"password": "s3cret!"}', '{"password": "***"}'),
+        (
+            ["json_escaped"],
+            ESCAPED_JSON,
+            ESCAPED_JSON.replace('\\"secret\\"', '\\"***\\"'),
+        ),
+        (["libpq_single"], "password = 'my''pass'", "password = '***'"),
+        (["unquoted"], "?password=s3cret!", "?password=***"),
+    ],
+    ids=["single", "double", "json_escaped", "libpq_single", "unquoted"],
+)
+def test_large_kv_key_list_across_quote_modes(
+    quote_modes: list[str], text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+    assert redactor.scrub(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("anchor", "quote_modes", "text", "expected"),
+    [
+        ("query", ["unquoted"], "?password=s3cret", "?password=***"),
+        (
+            "conninfo",
+            ["unquoted"],
+            "host=db password=s3cret",
+            "host=db password=***",
+        ),
+        (
+            "json",
+            ["double"],
+            '{"password": "s3cret"}',
+            '{"password": "***"}',
+        ),
+        ("header", ["unquoted"], "password: s3cret\n", "password: ***\n"),
+    ],
+    ids=["query", "conninfo", "json", "header"],
+)
+def test_large_kv_key_list_across_anchors(
+    anchor: str, quote_modes: list[str], text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                anchors=[anchor],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+
+
+def test_large_kv_key_list_no_match_is_identity() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.kv("kv", large_kv_keys(), anchors=[], quote_modes=["unquoted"])]
+    )
+    # The invisible forces the folded lane rather than its ASCII shortcut;
+    # both no-match paths must return the caller's original object.
+    text = "?nothing=here\u200b"
+    assert redactor.scrub(text) is text
+    assert redactor.scrub_folded(text) is text
+
+
+def test_large_kv_key_list_near_miss_flood_scales_linearly() -> None:
+    """A 100+ key list on a delimiter-dense near-miss flood stays linear.
+
+    The flood's near-miss keys end in bytes that configured keys share.
+    Besides the ordinary large list, 100 realistic ``*_value`` names all
+    occupy the ``e`` bucket, so this exercises a collision-heavy bucket
+    rather than only the cheap empty-bucket path. The ratio pins O(n) in
+    input length — no quadratic blowup — rather than the index's
+    constant-factor win."""
+    keys = large_kv_keys() + [f"custom_secret_{i:03}_value" for i in range(100)]
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                keys,
+                key_match="substring",
+                anchors=[],
+                quote_modes=["unquoted"],
+            )
+        ]
+    )
+    line = 'user=ok {"passwore": "v", "n": 1} ?passwore=y&z='
+    small = line * 2_000
+    large = line * 8_000
+    assert redactor.scrub(large) == large  # every cell is a near-miss
+    _assert_linear_ish(
+        _fastest(lambda: redactor.scrub(small)),
+        _fastest(lambda: redactor.scrub(large)),
+        4,
+        "large-key-list kv flood",
+    )
+
+
 def _fastest(call, runs: int = 3) -> float:
     """The best of a few runs: the floor of the noise, not its peak."""
     import time
