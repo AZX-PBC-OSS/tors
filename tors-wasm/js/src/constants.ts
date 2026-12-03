@@ -13,7 +13,7 @@
  */
 
 /** The version of the crate this package was built from, matching `package.json`. */
-export const VERSION: string = "0.19.1"; // x-release-please-version
+export const VERSION: string = "0.20.0"; // x-release-please-version
 
 /** The log rules a scrub runs when the caller selects nothing. */
 export const LOG_RULES_DEFAULT = [
