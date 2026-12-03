@@ -747,7 +747,23 @@ _CRED_EQ = r"[ \t]*=[ \t]*"
 #: punctuation that ends the value (whitespace, quotes, backslash; plus
 #: ``,``/``;`` for headers and ``&`` for OAuth parameters).
 _AUTH_VALUE = r"[^\s,;\"'\\]+"
-_OAUTH_VALUE = r"[^\s,;&\"'\\]+"
+#: The OAuth value class adds the escape grammar the other protocol values
+#: do not need: a backslash escape is credential content (``\u005a``,
+#: ``\/``, ``\\``), so JSON/repr/escaped values mask whole instead of
+#: stopping at the first backslash. A normal quoted frame consumes every
+#: escape, quote-bearing ones included, and an unquoted value stops before
+#: quote-bearing escapes. In escaped JSON, a quote-bearing escape followed
+#: by credential content is content; one followed by the end or a delimiter
+#: ends the value BEFORE its backslash. A quote before a structural closer is
+#: content when a later escaped quote arrives before the next delimiter;
+#: otherwise it is the closing frame. Consuming ``\\`` as a pair is what lets
+#: a value ending in an escaped backslash still close at a following quote.
+_OAUTH_QUOTED_VALUE = r"(?:[^\s,;&\"'\\]|\\[\s\S])+"
+_OAUTH_ESCAPED_VALUE = (
+    r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$)"
+    r"|\\[\"'](?=[}\])])(?=(?:[^\s,;&\"'\\]|\\[^\"'])*\\[\"']))+"
+)
+_OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
@@ -770,20 +786,33 @@ _AUTH_HEADER_RE = re.compile(
 #: carries an ASCII digit (``is_ascii_digit``, never Unicode ``\d``).
 _BARE_AUTH_MIN_VALUE_BYTES = 16
 
-#: The RFC 6749 token parameter names (longest first), plus the camelCase
-#: spellings JSON APIs use.
+#: The OAuth/OIDC credential-parameter names, longest first: RFC 6749's
+#: ``access_token``/``refresh_token``, OpenID Connect's ``id_token``, RFC
+#: 6749 §2.3.1's ``client_secret``, RFC 7523 §2.2's ``client_assertion``,
+#: and the camelCase JSON spellings of each.
 _OAUTH_KEY_NAMES = (
+    "client_assertion",
+    "clientAssertion",
     "refresh_token",
+    "client_secret",
     "refreshToken",
     "access_token",
+    "clientSecret",
     "accessToken",
     "id_token",
     "idToken",
 )
 _OAUTH_TOKEN_RE = re.compile(
     r"((?<![A-Za-z0-9_])(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
-    r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*(?:\\?[\"'])?)"
-    r"(" + _OAUTH_VALUE + r")",
+    r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
+    r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
+    r"((?(quoted)"
+    + _OAUTH_QUOTED_VALUE
+    + r"|(?(escaped)"
+    + _OAUTH_ESCAPED_VALUE
+    + r"|"
+    + _OAUTH_VALUE
+    + r")))",
     re.IGNORECASE,
 )
 
@@ -808,21 +837,38 @@ _PRESIGNED_SIG_RE = re.compile(
 )
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
-#: masks: the shared five plus the ops-standard query-parameter names
-#: (the published scanner lists, transcribed and closed — see
+#: masks: the shared five plus the ops-standard query-parameter names and
+#: the evidenced cloud, webhook, OAuth, and signing credential names (the
+#: published scanner lists, transcribed and closed — see
 #: src/scrub_impl.rs for the sources and the judicious cuts). A SUPERSET
 #: of ``_CRED_PARAM_NAMES``; spelled longest-first like the scanner's
 #: table (the alternation is spelled in this same order: it backtracks
-#: either way, but pwd-before-pw keeps the set's one prefix pair --
-#: ``pw`` inside ``pwd``, detect-secrets' own spelling -- off the
-#: backtracking path).
+#: either way, but each documented prefix pair's longer name is tried
+#: before its prefix — ``pwd`` before ``pw`` (detect-secrets' own
+#: spelling), ``secret_access_key``/``secret_key`` before ``secret``,
+#: ``auth_token`` before ``auth``, ``signing_secret`` before ``sig`` —
+#: off the backtracking path).
 _CRED_PARAM_NAMES_EXTENDED = (
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
     "refresh_token",
     "access_token",
-    "sslpassword",
+    "bearer_token",
     "oauth_token",
+    "private_key",
+    "account_key",
+    "sslpassword",
     "passphrase",
     "access_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
     "sas_token",
     "password",
     "api_key",

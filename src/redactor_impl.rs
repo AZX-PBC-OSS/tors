@@ -27,17 +27,19 @@
 //! - `context` is one aho-corasick automaton over trigger phrases plus a
 //!   horizontal-only separator budget and a value-segment walk (the
 //!   `mrn 12345678`, `DOB: 02/29/2024` shape).
-//! - `kv` is one `memchr2(b'=', b':')` pass that reads the key backwards
-//!   from each delimiter and the value forwards (the `password=…`
-//!   shape, with `exact`/`segment`/`substring` key matching, four
-//!   anchors, optional spaces around the delimiter and five quote modes).
+//! - `kv` is one `memchr2(b'=', b':')` pass that resolves the key at each
+//!   delimiter through a final-byte index (longest first per bucket) and
+//!   the value forwards (the `password=…` shape, with
+//!   `exact`/`segment`/`substring` key matching, four anchors, optional
+//!   spaces around the delimiter and five quote modes).
 //!
 //! Every pass visits each byte a bounded number of times: the
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
-//! delimiters (plus one bounded backward key comparison each), and every
-//! maximal charset run — a prefix tail, a segment run, a delimited part —
-//! goes through one per-scan run memo, so a run is walked forward once for
-//! the whole scan rather than once per candidate start.
+//! delimiters (plus a bounded backward key comparison over that
+//! delimiter's index bucket), and every maximal charset run — a prefix
+//! tail, a segment run, a delimited part — goes through one per-scan run
+//! memo, so a run is walked forward once for the whole scan rather than
+//! once per candidate start.
 //! A rule scan is therefore O(n) and a stage O(n · rules).
 //!
 //! No host callback, no regex engine, no new dependency: `aho-corasick`
@@ -54,7 +56,8 @@
 //!
 //! 1. generate candidates (per rule, ascending rule index);
 //! 2. drop empty spans;
-//! 3. apply `allow_exact` / `allow_prefixes` to the candidate's full text;
+//! 3. apply `allow_exact` / `allow_prefixes` (to a `kv` candidate's inner
+//!    value, otherwise to the candidate's full text);
 //! 4. apply the rule's validator to the captured sub-span when the rule
 //!    defines one, the full span otherwise;
 //! 5. resolve overlaps;
@@ -869,10 +872,14 @@ impl Validator {
     /// be both unbounded and comma-bearing can present Theta(n) overlapping
     /// captures of length Theta(n). A bounded capture costs a configured
     /// constant per candidate, and a comma-free one is answered by a single
-    /// suffix pass. A `kv` capture that carries a comma is always quoted
-    /// (the unquoted class stops at `,`), so `geo_coordinates` rejects its
-    /// opening quote in O(1). Nested unquoted captures are comma-free and
-    /// cost one suffix pass.
+    /// suffix pass.
+    ///
+    /// A `kv` capture needs no bound. A comma-bearing one is quoted (the
+    /// unquoted class stops at `,`), and a quoted capture is the inner value
+    /// of a quote run, so the delimiters inside it do not re-validate the
+    /// run: a scan reads the quoted captures' bytes a constant number of
+    /// times, total O(n). An unquoted capture is comma-free, and nested ones
+    /// are answered by one suffix pass.
     fn capture_needs_a_bound(self, kind: &RuleKind) -> Option<&'static str> {
         if self != Self::GeoCoordinates {
             return None;
@@ -1388,7 +1395,7 @@ pub enum QuoteMode {
     Single,
     /// `"…"`, `\` escapes.
     Double,
-    /// `"…"` or the repr-escaped `\"…\"`.
+    /// `"…"`, or the repr-escaped `\"…\"` / `\'…\'`.
     JsonEscaped,
     /// libpq `'…'` with `''` doubling and `\` escapes.
     LibpqSingle,
@@ -1416,33 +1423,20 @@ impl QuoteMode {
         })
     }
 
-    /// The value's end at `start`, quotes included, or `None`.
-    fn value_end(self, bytes: &[u8], start: usize) -> Option<usize> {
+    /// The value at `start`: where its closing framing ends and the inner
+    /// span the credential occupies, or `None`.
+    fn value_span(self, bytes: &[u8], start: usize) -> Option<ValueSpan> {
         match self {
-            Self::Single => quoted_end(bytes, start, b'\'', b'\\'),
-            Self::Double => quoted_end(bytes, start, b'"', b'\\'),
+            Self::Single => quoted_span(bytes, start, b'\'', b'\\'),
+            Self::Double => quoted_span(bytes, start, b'"', b'\\'),
             Self::JsonEscaped => {
                 if bytes.get(start) == Some(&b'\\') {
-                    json_escaped_end(bytes, start)
+                    json_escaped_span(bytes, start)
                 } else {
-                    quoted_end(bytes, start, b'"', b'\\')
+                    quoted_span(bytes, start, b'"', b'\\')
                 }
             }
-            Self::LibpqSingle => {
-                if bytes.get(start) != Some(&b'\'') {
-                    return None;
-                }
-                let mut i = start + 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
-                        b'\'' => return Some(i + 1),
-                        _ => i += 1,
-                    }
-                }
-                None
-            }
+            Self::LibpqSingle => libpq_span(bytes, start),
             Self::Unquoted => {
                 let mut i = start;
                 while i < bytes.len()
@@ -1453,10 +1447,24 @@ impl QuoteMode {
                 {
                     i += 1;
                 }
-                (i > start).then_some(i)
+                (i > start).then_some(ValueSpan {
+                    end: i,
+                    inner: (start, i),
+                })
             }
         }
     }
+}
+
+/// One parsed `kv` value: where the value ends (surrounding quotes included)
+/// and the inner span a capture-preserving replacement, validator, or allowlist
+/// targets.
+#[derive(Clone, Copy)]
+struct ValueSpan {
+    /// Just past the value's closing quote, when it has one.
+    end: usize,
+    /// The credential between the quotes; the run itself when unquoted.
+    inner: (usize, usize),
 }
 
 /// The memo of the last `unquoted` value run. An unquoted value ends where
@@ -1467,27 +1475,32 @@ impl QuoteMode {
 struct UnquotedRuns(Option<(usize, usize)>);
 
 impl UnquotedRuns {
-    fn end(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+    fn span(&mut self, bytes: &[u8], start: usize) -> Option<ValueSpan> {
         if let Some((run_start, run_end)) = self.0
             && run_start <= start
             && start < run_end
         {
-            return Some(run_end);
+            return Some(ValueSpan {
+                end: run_end,
+                inner: (start, run_end),
+            });
         }
-        let end = QuoteMode::Unquoted.value_end(bytes, start)?;
-        self.0 = Some((start, end));
-        Some(end)
+        let span = QuoteMode::Unquoted.value_span(bytes, start)?;
+        self.0 = Some((start, span.end));
+        Some(span)
     }
 }
 
-/// The end of a JSON string encoded inside another JSON string. The outer
-/// `\\\"` opens the inner quote. Decoding one outer escape at a time tracks
-/// the inner escape state, so an escaped inner quote stays content and only
-/// the inner closing quote terminates the value.
-fn json_escaped_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start..start + 2) != Some(b"\\\"") {
-        return None;
-    }
+/// A JSON string encoded inside another JSON string. The outer `\"` (or
+/// repr-escaped `\'`) opens the inner quote. Decoding one outer escape at a
+/// time tracks the inner escape state, so an escaped inner quote stays
+/// content and only the inner closing quote terminates the value.
+fn json_escaped_span(bytes: &[u8], start: usize) -> Option<ValueSpan> {
+    let quote = match bytes.get(start..start + 2) {
+        Some(b"\\\"") => b'"',
+        Some(b"\\'") => b'\'',
+        _ => return None,
+    };
     let mut i = start + 2;
     let mut inner_escaped = false;
     while i < bytes.len() {
@@ -1500,8 +1513,11 @@ fn json_escaped_end(bytes: &[u8], start: usize) -> Option<usize> {
             inner_escaped = false;
         } else if decoded == b'\\' {
             inner_escaped = true;
-        } else if decoded == b'"' {
-            return Some(next);
+        } else if decoded == quote {
+            return Some(ValueSpan {
+                end: next,
+                inner: (start + 2, i),
+            });
         }
         i = next;
     }
@@ -1509,8 +1525,8 @@ fn json_escaped_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// A quoted run opening at `start`: the index just past its closing `quote`,
-/// with `escape`-prefixed bytes skipped.
-fn quoted_end(bytes: &[u8], start: usize, quote: u8, escape: u8) -> Option<usize> {
+/// with `escape`-prefixed bytes skipped, and the inner span between them.
+fn quoted_span(bytes: &[u8], start: usize, quote: u8, escape: u8) -> Option<ValueSpan> {
     if bytes.get(start) != Some(&quote) {
         return None;
     }
@@ -1518,7 +1534,35 @@ fn quoted_end(bytes: &[u8], start: usize, quote: u8, escape: u8) -> Option<usize
     while i < bytes.len() {
         match bytes[i] {
             b if b == escape => i += 2,
-            b if b == quote => return Some(i + 1),
+            b if b == quote => {
+                return Some(ValueSpan {
+                    end: i + 1,
+                    inner: (start + 1, i),
+                });
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// A libpq `'…'` run: `''` doubling and `\` escapes are content, the first
+/// other `'` closes it.
+fn libpq_span(bytes: &[u8], start: usize) -> Option<ValueSpan> {
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+            b'\'' => {
+                return Some(ValueSpan {
+                    end: i + 1,
+                    inner: (start + 1, i),
+                });
+            }
             _ => i += 1,
         }
     }
@@ -1580,7 +1624,7 @@ enum RuleKind {
     /// text before the delimiter counts as the key; `anchors` names the
     /// positions a key may start at (an empty list accepts any).
     Kv {
-        keys: Vec<String>,
+        keys: KvKeyIndex,
         key_match: KeyMatch,
         separators: String,
         anchors: Vec<Anchor>,
@@ -1687,6 +1731,17 @@ impl CompiledRule {
                 .allow_prefixes
                 .iter()
                 .any(|allowed| matched.starts_with(allowed.as_str()))
+    }
+
+    /// The text `allow_exact`/`allow_prefixes` are matched against: a `kv`
+    /// candidate's unquoted value (the same target as its validator), the
+    /// full match for every other kind. An exempt `kv` match still spends
+    /// its whole `key=value` span during enumeration.
+    fn allowlist_subject<'t>(&self, candidate: &Candidate, text: &'t str) -> &'t str {
+        match (&self.kind, candidate.cap) {
+            (RuleKind::Kv { .. }, Some((start, end))) => &text[start..end],
+            _ => &text[candidate.start..candidate.end],
+        }
     }
 }
 
@@ -2218,7 +2273,7 @@ impl CompiledRedactor {
             return Verdict::Drop;
         }
         let rule = &self.rules[candidate.rule];
-        if rule.allows(&text[candidate.start..candidate.end]) {
+        if rule.allows(rule.allowlist_subject(candidate, text)) {
             return Verdict::Skip;
         }
         let Some(validator) = rule.validator else {
@@ -2686,7 +2741,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
 fn kv_candidates(
     index: usize,
     text: &str,
-    keys: &[String],
+    keys: &KvKeyIndex,
     key_match: KeyMatch,
     separators: &str,
     anchors: &[Anchor],
@@ -2701,10 +2756,11 @@ fn kv_candidates(
     // A rejected candidate does not spend its value, so the delimiters
     // inside it are enumerated too and each asks for the end of the run it
     // starts in. Nested `unquoted` candidates share one run end (the class
-    // excludes whitespace and separators but neither `=` nor `:`); quoted
-    // walks are disjoint. The memo keeps a delimiter-dense rejection linear:
-    // a walk is only performed at a start at or past the memoized run's end,
-    // so the walks are disjoint.
+    // excludes whitespace and separators but neither `=` nor `:`). Each quote
+    // grammar's walks are disjoint, and the closed mode set bounds re-reads
+    // across grammars. The memo keeps a delimiter-dense rejection linear: a
+    // walk is only performed at a start at or past the memoized run's end, so
+    // the unquoted walks are disjoint too.
     let mut unquoted = UnquotedRuns::default();
     for delim in memchr2_iter(b'=', b':', bytes) {
         if delim < consumed {
@@ -2724,8 +2780,14 @@ fn kv_candidates(
                 key_end -= 1;
             }
         }
+        // Compile rejects empty keys, so when `key_end` sits exactly at
+        // `consumed` no key fits between them and nothing can match; this
+        // also keeps `key_end - 1` in bounds when both are zero.
+        if key_end == consumed {
+            continue;
+        }
         let mut found = None;
-        for key in keys {
+        for key in keys.candidates(bytes[key_end - 1]) {
             let Some(key_start) = key_end.checked_sub(key.len()) else {
                 continue;
             };
@@ -2771,33 +2833,40 @@ fn kv_candidates(
         }
         // Overlapping quote grammars must not make caller order a secrecy
         // decision: ordinary `single` closes on the first half of a libpq
-        // doubled quote, while `libpq_single` consumes the whole value.
-        let Some(value_end) = quote_modes
+        // doubled quote, while `libpq_single` consumes the whole value. The
+        // longest full value wins, and its inner span is the one the
+        // replacement and filters target.
+        let Some(value) = quote_modes
             .iter()
             .filter_map(|mode| match mode {
-                QuoteMode::Unquoted => unquoted.end(bytes, value_start),
-                mode => mode.value_end(bytes, value_start),
+                QuoteMode::Unquoted => unquoted.span(bytes, value_start),
+                mode => mode.value_span(bytes, value_start),
             })
-            .max()
+            .max_by_key(|span| span.end)
         else {
             continue;
         };
+        // An empty quoted value is not a credential: mask nothing rather
+        // than rewriting `""` to `"***"`.
+        if value.inner.0 == value.inner.1 {
+            continue;
+        }
         let candidate = Candidate {
             start: key_start,
-            end: value_end,
-            cap: Some((value_start, value_end)),
+            end: value.end,
+            cap: Some(value.inner),
             rule: index,
         };
         // An allowlisted pair is the operator declaring the region safe and
         // spends its value. Every other verdict leaves later delimiters
-        // visible: a nested pair can extend beyond this one when this
-        // unquoted value ends at its opening quote, so consuming a survivor
-        // would expose that quoted tail. The caller suppresses contained
+        // visible: a nested pair inside this value is its own candidate (an
+        // unquoted value even ends at its opening quote), so consuming a
+        // survivor would hide that tail. The caller suppresses contained
         // survivors; resolution unions the partial overlaps.
         match keep(&candidate) {
             Verdict::Keep => out.push(candidate),
             Verdict::Drop => {}
-            Verdict::Skip => consumed = value_end,
+            Verdict::Skip => consumed = value.end,
             Verdict::Stop => {
                 out.push(candidate);
                 return;
@@ -2810,6 +2879,40 @@ fn kv_candidates(
 /// separator that is also a word-ish connector.
 fn is_key_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// The configured keys of a `kv` rule, indexed by their final byte so a
+/// delimiter only ever scans the keys that could match it. Bucketing folds
+/// ASCII case because a case-insensitive match folds both sides' final
+/// bytes identically, and non-ASCII final bytes compare exactly — so one
+/// bucket per lowered byte serves both case modes. Keys keep the
+/// compile-time longest-first order inside each bucket, which is what makes
+/// the per-bucket scan resolve exactly what a full linear scan over all
+/// keys did.
+struct KvKeyIndex {
+    /// Indexed by ASCII-lowercased final byte; an unused bucket is an
+    /// empty `Vec` and allocates nothing.
+    buckets: Vec<Vec<Box<str>>>,
+}
+
+impl KvKeyIndex {
+    fn build(mut keys: Vec<String>) -> Self {
+        // Longest key first, so a suffix key can never pre-empt the longer
+        // key it is a suffix of at the same delimiter.
+        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+        let mut buckets: Vec<_> = (0..256).map(|_| Vec::new()).collect();
+        for key in keys {
+            let bytes = key.as_bytes();
+            let last = bytes[bytes.len() - 1];
+            buckets[usize::from(last.to_ascii_lowercase())].push(key.into_boxed_str());
+        }
+        Self { buckets }
+    }
+
+    /// The keys that can byte-match a key ending in `last`, longest first.
+    fn candidates(&self, last: u8) -> &[Box<str>] {
+        &self.buckets[usize::from(last.to_ascii_lowercase())]
+    }
 }
 
 // --- compilation -----------------------------------------------------------
@@ -3087,13 +3190,12 @@ fn compile_kind(
                 ))));
             }
             *spec_bytes += separators.len();
-            // Longest key first, so a suffix key can never pre-empt the
-            // longer key it is a suffix of at the same delimiter.
-            let mut keys = keys;
-            keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+            // The index keeps the longest-first order inside each bucket,
+            // so suffix keys can never pre-empt the longer keys they are
+            // suffixes of at the same delimiter.
             Ok((
                 RuleKind::Kv {
-                    keys,
+                    keys: KvKeyIndex::build(keys),
                     key_match,
                     separators,
                     anchors,
@@ -3922,7 +4024,7 @@ mod tests {
         );
         assert_eq!(
             scrub(&redactor, "host=db pwd = 'my''pass' password = \"secret\""),
-            "host=db pwd = *** password = ***"
+            "host=db pwd = '***' password = \"***\""
         );
     }
 
@@ -4258,6 +4360,182 @@ mod tests {
         assert_eq!(scrub(&redactor, "?password=hunter2&x=1"), "?&x=1");
     }
 
+    // --- the indexed kv key lookup ------------------------------------------
+
+    /// A `kv` rule over an arbitrary key list: any start position and only
+    /// the `unquoted` grammar, so the assertions see pure key resolution.
+    fn kv_lookup_spec(keys: Vec<String>, key_match: KeyMatch, case_insensitive: bool) -> RuleSpec {
+        rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys,
+                key_match,
+                separators: "-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive,
+                preserve_key: true,
+            },
+        )
+    }
+
+    /// A key list large enough to make a per-delimiter scan over all keys
+    /// visible: generated names, overlapping suffixes, mixed ASCII casing,
+    /// and non-ASCII keys.
+    fn large_kv_keys() -> Vec<String> {
+        let mut keys: Vec<String> = (0..100).map(|i| format!("secret_{i:03}")).collect();
+        keys.extend([
+            "key".to_owned(),
+            "api_key".to_owned(),
+            "aws_secret_access_key".to_owned(),
+            "Api_Key".to_owned(),
+            "clé".to_owned(),
+            "mot_de_passe".to_owned(),
+        ]);
+        keys
+    }
+
+    #[test]
+    fn kv_key_index_buckets_longest_first_and_byte_scoped() {
+        let index = KvKeyIndex::build(vec![
+            "ab".to_owned(),
+            "Ab".to_owned(),
+            "cab".to_owned(),
+            "x!".to_owned(),
+        ]);
+        let names: Vec<&str> = index
+            .candidates(b'b')
+            .iter()
+            .map(|key| key.as_ref())
+            .collect();
+        assert_eq!(names, ["cab", "ab", "Ab"]);
+        // A final byte no key ends in (under either casing) finds nothing.
+        assert!(index.candidates(b'a').is_empty());
+        // A non-ASCII final byte only ever sees its exact keys.
+        let unicode = KvKeyIndex::build(vec!["clé".to_owned()]);
+        let é_last = "clé".as_bytes()["clé".len() - 1];
+        assert_eq!(unicode.candidates(é_last).len(), 1);
+        assert!(unicode.candidates(0x89).is_empty());
+    }
+
+    #[test]
+    fn kv_index_resolves_overlapping_suffix_keys_longest_first() {
+        let redactor = compile(vec![kv_lookup_spec(
+            vec![
+                "key".to_owned(),
+                "api_key".to_owned(),
+                "aws_secret_access_key".to_owned(),
+            ],
+            KeyMatch::Exact,
+            true,
+        )]);
+        // The longest byte-matching key owns the delimiter even though its
+        // shorter suffixes match the same bytes.
+        assert_eq!(
+            scrub(&redactor, "aws_secret_access_key=x"),
+            "aws_secret_access_key=***"
+        );
+        assert_eq!(scrub(&redactor, "api_key=x"), "api_key=***");
+        assert_eq!(scrub(&redactor, "key=x"), "key=***");
+        // An exact boundary rejects a key that only shares the tail.
+        assert_eq!(scrub(&redactor, "skey=x"), "skey=x");
+    }
+
+    #[test]
+    fn kv_index_falls_through_when_a_longer_key_fails_its_boundary() {
+        // `x-key` byte-matches at the delimiter but starts inside a word;
+        // the shorter suffix `key` begins right after the separator and
+        // takes the match. `Drop` replaces the whole pair from the winning
+        // key's start, so which key won is visible in the output.
+        let mut spec = kv_lookup_spec(
+            vec!["x-key".to_owned(), "key".to_owned()],
+            KeyMatch::Segment,
+            true,
+        );
+        spec.replace = Some(Replace::Drop);
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "ax-key=1"), "ax-");
+        // When the longer key's boundary holds, it pre-empts the suffix.
+        assert_eq!(scrub(&redactor, "a-x-key=1"), "a-");
+    }
+
+    #[test]
+    fn kv_index_substring_prefers_the_longest_matching_suffix() {
+        let mut spec = kv_lookup_spec(
+            vec!["x-key".to_owned(), "key".to_owned()],
+            KeyMatch::Substring,
+            true,
+        );
+        spec.replace = Some(Replace::Drop);
+        let redactor = compile(vec![spec]);
+
+        // Both keys match with no boundary to reject the longer one. Drop
+        // exposes the winning start: `key` alone would leave `ax-` behind.
+        assert_eq!(scrub(&redactor, "ax-key=1"), "a");
+    }
+
+    #[test]
+    fn kv_index_matches_both_case_modes() {
+        let insensitive = compile(vec![kv_lookup_spec(
+            vec!["Api_Key".to_owned(), "clé".to_owned()],
+            KeyMatch::Exact,
+            true,
+        )]);
+        assert_eq!(scrub(&insensitive, "API_KEY=x"), "API_KEY=***");
+        // Non-ASCII letters have no ASCII case fold: É is not é.
+        assert_eq!(scrub(&insensitive, "CLÉ=x"), "CLÉ=x");
+        assert_eq!(scrub(&insensitive, "clé=x"), "clé=***");
+
+        let sensitive = compile(vec![kv_lookup_spec(
+            vec!["Api_Key".to_owned()],
+            KeyMatch::Exact,
+            false,
+        )]);
+        assert_eq!(scrub(&sensitive, "api_key=x"), "api_key=x");
+        assert_eq!(scrub(&sensitive, "Api_Key=x"), "Api_Key=***");
+    }
+
+    #[test]
+    fn kv_index_scales_to_large_custom_key_lists() {
+        let redactor = compile(vec![kv_lookup_spec(large_kv_keys(), KeyMatch::Exact, true)]);
+        assert_eq!(
+            scrub(&redactor, "?aws_secret_access_key=x&secret_042=y&ok=1"),
+            "?aws_secret_access_key=***&secret_042=***&ok=1"
+        );
+        assert_eq!(scrub(&redactor, "?none=missing"), "?none=missing");
+        // No match at all: the input is returned by reference, untouched.
+        let untouched = redactor.scrub("?nothing=here").expect("scan runs");
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn kv_index_skips_a_delimiter_with_no_key_room_before_it() {
+        // `key_end` can land exactly on `consumed`: a leading `=`/`:`, a
+        // leading quote the key adjustment strips, or leading spaces under
+        // `allow_spaces`. The bucket lookup reads `bytes[key_end - 1]`, so
+        // that delimiter must be skipped rather than indexed behind, and the
+        // empty key region must match nothing.
+        let redactor = compile(vec![kv_lookup_spec(
+            vec!["password".to_owned()],
+            KeyMatch::Exact,
+            true,
+        )]);
+        assert_eq!(scrub(&redactor, "=x"), "=x");
+        assert_eq!(scrub(&redactor, ":x"), ":x");
+        assert_eq!(scrub(&redactor, "\"=x"), "\"=x");
+        // A real pair right after the empty one still resolves.
+        assert_eq!(scrub(&redactor, "=password=x"), "=password=***");
+
+        let mut spaced = kv_lookup_spec(vec!["password".to_owned()], KeyMatch::Exact, true);
+        if let RuleSpecKind::Kv { allow_spaces, .. } = &mut spaced.kind {
+            *allow_spaces = true;
+        }
+        let spaced = compile(vec![spaced]);
+        assert_eq!(scrub(&spaced, "  =x"), "  =x");
+        assert_eq!(scrub(&spaced, "password = x"), "password = ***");
+    }
+
     // --- the security ordering ---------------------------------------------
 
     #[test]
@@ -4521,12 +4799,254 @@ mod tests {
         // The other side of the same decision: an exempt pair is the
         // operator declaring the region safe, so what is nested in it is
         // not re-examined — the `fs_path` lane's contract, in the `kv` arm.
+        // The allowlist reads the unquoted value, so the exempt prefix is the
+        // value's own `x:` rather than the full `password=x:` pair.
         let redactor = compile(vec![luhn_kv_card(
             vec![QuoteMode::Unquoted],
-            vec!["password=x:".to_owned()],
+            vec!["x:".to_owned()],
         )]);
         let text = "password=x:password=378282246310005";
         assert_eq!(scrub(&redactor, text), text);
+    }
+
+    #[test]
+    fn a_full_span_kv_allowlist_does_not_exempt_the_unquoted_value() {
+        // `allow_prefixes` targets the credential, not the `key=value` frame:
+        // the old full-span entry does not exempt this pair, so a value
+        // that merely starts with the key's own text is still redacted.
+        let mut full_span = kv_rule("password", &["password"]);
+        full_span.allow_prefixes = vec!["password=vault:".to_owned()];
+        let redactor = compile(vec![full_span]);
+        assert_eq!(scrub(&redactor, "password=vault:secret"), "password=***");
+
+        let mut value_prefix = kv_rule("password", &["password"]);
+        value_prefix.allow_prefixes = vec!["vault:".to_owned()];
+        let redactor = compile(vec![value_prefix]);
+        assert_eq!(
+            scrub(&redactor, "password=vault:secret"),
+            "password=vault:secret"
+        );
+    }
+
+    fn every_quote_mode() -> Vec<QuoteMode> {
+        vec![
+            QuoteMode::Single,
+            QuoteMode::Double,
+            QuoteMode::JsonEscaped,
+            QuoteMode::LibpqSingle,
+            QuoteMode::Unquoted,
+        ]
+    }
+
+    /// A `kv` rule over the credential names these tests write, with any
+    /// quote mode reachable from any position.
+    fn quoted_kv(quote_modes: Vec<QuoteMode>) -> RuleSpec {
+        rule(
+            "secret",
+            RuleSpecKind::Kv {
+                keys: ["password", "pwd", "token", "loc"]
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+                key_match: KeyMatch::Substring,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: true,
+                quote_modes,
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        )
+    }
+
+    #[test]
+    fn kv_preserves_quote_framing_across_every_quote_mode() {
+        let redactor = compile(vec![quoted_kv(every_quote_mode())]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "secret"}"#),
+            r#"{"password": "***"}"#
+        );
+        assert_eq!(
+            scrub(&redactor, "{'password': 'secret'}"),
+            "{'password': '***'}"
+        );
+        assert_eq!(
+            scrub(&redactor, r#"\"password\": \"secret\""#),
+            r#"\"password\": \"***\""#
+        );
+        assert_eq!(
+            scrub(&redactor, r#"\'password\': \'secret\'"#),
+            r#"\'password\': \'***\'"#
+        );
+        // `single` closes on the first half of a libpq doubled quote;
+        // `libpq_single` consumes the whole value, and the longest wins.
+        assert_eq!(scrub(&redactor, "pwd = 'my''pass'"), "pwd = '***'");
+        assert_eq!(scrub(&redactor, "?token=abc"), "?token=***");
+
+        // The reported span is the whole pair (closing quote included);
+        // only the capture is inner.
+        let spans = redactor
+            .find_spans(r#"{"password": "secret"}"#, true)
+            .expect("scan runs");
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].start, spans[0].end), (2, 21));
+    }
+
+    #[test]
+    fn kv_leaves_empty_quoted_values_untouched() {
+        let redactor = compile(vec![quoted_kv(every_quote_mode())]);
+        for text in [
+            r#"{"password": ""}"#,
+            "{'password': ''}",
+            r#"\"password\": \"\""#,
+            r#"\'password\': \'\'"#,
+            "pwd = ''",
+            "?token=",
+        ] {
+            let out = redactor.scrub(text).expect("scan runs");
+            assert!(matches!(out, Cow::Borrowed(_)), "{text:?} -> {out:?}");
+            assert_eq!(out, text);
+            assert!(!redactor.contains(text));
+            assert!(redactor.find_spans(text, false).expect("runs").is_empty());
+        }
+    }
+
+    #[test]
+    fn kv_replacements_target_the_unquoted_value() {
+        // preserve_key=False still replaces the whole `key=value` span,
+        // which starts at the key (the key's opening quote is framing) and
+        // ends past the value's closing quote.
+        let mut whole = quoted_kv(vec![QuoteMode::Double]);
+        if let RuleSpecKind::Kv { preserve_key, .. } = &mut whole.kind {
+            *preserve_key = false;
+        }
+        let redactor = compile(vec![whole]);
+        assert_eq!(scrub(&redactor, r#"{"password": "secret"}"#), "{\"***}");
+
+        // mask_capture preserves the frame, quotes included.
+        let mut masked = quoted_kv(vec![QuoteMode::Double]);
+        masked.replace = Some(Replace::MaskCapture("###".to_owned()));
+        let redactor = compile(vec![masked]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "secret"}"#),
+            "{\"password\": \"###\"}"
+        );
+
+        // A token digests the unquoted value, not the quotes around it.
+        let mut token = quoted_kv(vec![QuoteMode::Double]);
+        token.replace = Some(Replace::Token(None));
+        let redactor = compile(vec![token]);
+        let digest = pii_impl::token_digest(REDACTOR_DEFAULT_SALT, "secret");
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "secret"}"#),
+            format!(r#"{{"password": "~{digest}"}}"#)
+        );
+
+        // A template replaces the value only, and a drop removes the pair.
+        let mut templated = quoted_kv(vec![QuoteMode::Double]);
+        templated.replace = Some(Replace::Template("[{rule}]".to_owned()));
+        let redactor = compile(vec![templated]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "secret"}"#),
+            r#"{"password": "[secret]"}"#
+        );
+
+        let mut dropped = quoted_kv(vec![QuoteMode::Double]);
+        dropped.replace = Some(Replace::Drop);
+        let redactor = compile(vec![dropped]);
+        assert_eq!(scrub(&redactor, r#"{"password": "secret"}"#), "{\"}");
+
+        // A partial overlap that grows past the pair's own bounds falls back
+        // to masking the whole union: the capture frame no longer describes
+        // the secret once the union includes the tail.
+        let mut overlapping = quoted_kv(vec![QuoteMode::Double]);
+        overlapping.priority = 10;
+        overlapping.replace = Some(Replace::MaskCapture("###".to_owned()));
+        let mut tail = rule("tail", literal_segments(&["\"tail"]));
+        tail.priority = 0;
+        let redactor = compile(vec![overlapping, tail]);
+        assert_eq!(scrub(&redactor, "password=\"secret\"tail"), "###");
+    }
+
+    #[test]
+    fn kv_validators_read_the_unquoted_value() {
+        let mut luhn = quoted_kv(vec![QuoteMode::Double, QuoteMode::Single]);
+        luhn.validator = Some(Validator::Luhn);
+        let redactor = compile(vec![luhn]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "378282246310005"}"#),
+            r#"{"password": "***"}"#
+        );
+        let invalid = r#"{"password": "378282246310006"}"#;
+        assert_eq!(scrub(&redactor, invalid), invalid);
+
+        let mut digits = quoted_kv(vec![QuoteMode::Double]);
+        digits.validator = Some(Validator::HasDigit);
+        let redactor = compile(vec![digits]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "abc123"}"#),
+            r#"{"password": "***"}"#
+        );
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "abc"}"#),
+            r#"{"password": "abc"}"#
+        );
+
+        let mut geo = quoted_kv(vec![QuoteMode::Double]);
+        geo.validator = Some(Validator::GeoCoordinates);
+        let redactor = compile(vec![geo]);
+        assert_eq!(
+            scrub(&redactor, r#"{"loc": "37.7749, -122.4194"}"#),
+            r#"{"loc": "***"}"#
+        );
+        let near_miss = r#"{"loc": "95.1234, 10.1234"}"#;
+        assert_eq!(scrub(&redactor, near_miss), near_miss);
+    }
+
+    #[test]
+    fn kv_allowlists_read_the_unquoted_value() {
+        let mut exact = quoted_kv(vec![QuoteMode::Double]);
+        exact.allow_exact = vec!["dummy".to_owned()];
+        let redactor = compile(vec![exact]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "dummy"}"#),
+            r#"{"password": "dummy"}"#
+        );
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "dummy2"}"#),
+            r#"{"password": "***"}"#
+        );
+
+        // A quoted spelling of the exempt value is not the exempt value.
+        let mut quoted_exact = quoted_kv(vec![QuoteMode::Double]);
+        quoted_exact.allow_exact = vec!["\"dummy\"".to_owned()];
+        let redactor = compile(vec![quoted_exact]);
+        assert_eq!(
+            scrub(&redactor, r#"{"password": "dummy"}"#),
+            r#"{"password": "***"}"#
+        );
+
+        // An exempt pair spends its whole span, so the nested `password=`
+        // inside the exempt value is never re-examined (the unquoted mode is
+        // enabled, so it would otherwise be its own candidate).
+        let mut prefix = quoted_kv(vec![QuoteMode::Double, QuoteMode::Unquoted]);
+        prefix.allow_prefixes = vec!["dummy".to_owned()];
+        let redactor = compile(vec![prefix]);
+        let nested = r#"{"password": "dummy:password=378282246310005"}"#;
+        assert_eq!(scrub(&redactor, nested), nested);
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_kv_quoted_capture_maps_back_to_the_original_quotes() {
+        let redactor = compile(vec![quoted_kv(vec![QuoteMode::Single])]);
+        let text = "password='sec\u{200b}ret'";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("folded scan runs"),
+            "password='***'"
+        );
     }
 
     #[test]

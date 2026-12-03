@@ -167,8 +167,8 @@ def test_kv_rule_matches_key_value_with_anchors_quotes_and_spaces() -> None:
             }
         ]
     )
-    assert spaced.scrub("host=db pwd = 'my''pass'") == "host=db pwd = ***"
-    assert spaced.scrub('pwd = "secret"') == "pwd = ***"
+    assert spaced.scrub("host=db pwd = 'my''pass'") == "host=db pwd = '***'"
+    assert spaced.scrub('pwd = "secret"') == 'pwd = "***"'
     # preserve_key=False replaces the whole `key=value` span.
     whole = tors.CompiledRedactor(
         [{"kind": "kv", "name": "creds", "keys": ["token"], "preserve_key": False}]
@@ -189,19 +189,217 @@ def test_kv_combined_quote_modes_cannot_leave_a_doubled_quote_tail() -> None:
         ]
     )
 
-    assert redactor.scrub("password='my''secret'") == "password=***"
+    assert redactor.scrub("password='my''secret'") == "password='***'"
+
+
+def test_kv_preserves_the_quote_framing_of_the_value_it_masks() -> None:
+    """One `kv` rule covers every framing: the credentials are written
+    between the quotes, so the quotes (and the key, delimiter, and spacing)
+    survive the mask."""
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "secret",
+                ["password", "pwd", "token"],
+                key_match="substring",
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=[
+                    "single",
+                    "double",
+                    "json_escaped",
+                    "libpq_single",
+                    "unquoted",
+                ],
+            )
+        ]
+    )
+
+    assert redactor.scrub('{"password": "secret"}') == '{"password": "***"}'
+    assert redactor.scrub("{'password': 'secret'}") == "{'password': '***'}"
+    assert redactor.scrub(r'\"password\": \"secret\"') == r'\"password\": \"***\"'
+    assert redactor.scrub(r"\'password\': \'secret\'") == r"\'password\': \'***\'"
+    assert redactor.scrub("pwd = 'my''pass'") == "pwd = '***'"
+    assert redactor.scrub("?token=abc") == "?token=***"
+
+    # An empty quoted value is not a credential: nothing fires, and the
+    # identity object comes back unchanged.
+    for text in (
+        '{"password": ""}',
+        "{'password': ''}",
+        r'\"password\": \"\"',
+        r"\'password\': \'\'",
+        "pwd = ''",
+        "?token=",
+    ):
+        assert redactor.scrub(text) is text, text
+        assert not redactor.contains(text)
+        assert redactor.find_spans(text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            json.dumps({"password": 'se"cret\\'}),
+            json.dumps({"password": "***"}),
+        ),
+        (
+            repr({"password": "se'\"cret\\"}),
+            repr({"password": "***"}),
+        ),
+        (r"password = 'my\'pass'", "password = '***'"),
+    ],
+    ids=["json", "repr", "libpq-escape"],
+)
+def test_kv_quoted_values_do_not_close_on_escaped_quotes(text: str, expected: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=["single", "double", "libpq_single"],
+            )
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+
+
+def test_kv_replacements_target_the_unquoted_value() -> None:
+    text = '{"password": "secret"}'
+    masked = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                replace=tors.Replace.mask_capture("###"),
+            )
+        ]
+    )
+    assert masked.scrub(text) == '{"password": "###"}'
+
+    whole = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                preserve_key=False,
+            )
+        ]
+    )
+    # preserve_key=False replaces the whole pair; the byte before it is the
+    # key's own opening quote, which the span does not include.
+    assert whole.scrub(text) == '{"***}'
+
+    templated = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                replace=tors.Replace.template("[{rule}]"),
+            )
+        ]
+    )
+    assert templated.scrub(text) == '{"password": "[password]"}'
+
+    tokenized = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                replace=tors.Replace.token(),
+            )
+        ]
+    )
+    assert tokenized.scrub(text) == f'{{"password": "~{digest(DEFAULT_SALT, "secret")}"}}'
+
+    dropped = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert dropped.scrub(text) == '{"}'
+
+
+def test_kv_validators_and_allowlists_read_the_unquoted_value() -> None:
+    geo = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "loc",
+                ["loc"],
+                anchors=["json"],
+                allow_spaces=True,
+                quote_modes=["double"],
+                validator="geo_coordinates",
+            )
+        ]
+    )
+    assert (
+        geo.scrub('{"loc": "37.7749, -122.4194"}') == '{"loc": "***"}'
+    )
+    near_miss = '{"loc": "95.1234, 10.1234"}'
+    assert geo.scrub(near_miss) is near_miss
+
+    exempt = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                allow_exact=["dummy"],
+                allow_prefixes=["vault:"],
+            )
+        ]
+    )
+    for text in ('{"password": "dummy"}', '{"password": "vault:secret"}'):
+        assert exempt.scrub(text) is text
+    # A full-span allowlist entry is not this unquoted value, so the old
+    # spelling does not exempt this pair.
+    full_span = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "password",
+                ["password"],
+                anchors=["json"],
+                allow_spaces=True,
+                allow_prefixes=["password=vault:"],
+            )
+        ]
+    )
+    assert (
+        full_span.scrub('{"password": "vault:secret"}')
+        == '{"password": "***"}'
+    )
 
 
 @pytest.mark.parametrize(
     ("text", "quote_modes", "expected"),
     [
-        ('{"password":"secret"}', ["double"], '{"password":***}'),
-        ('{"password" : "secret"}', ["double"], '{"password" : ***}'),
-        ("{'password':'secret'}", ["single"], "{'password':***}"),
+        ('{"password":"secret"}', ["double"], '{"password":"***"}'),
+        ('{"password" : "secret"}', ["double"], '{"password" : "***"}'),
+        ("{'password':'secret'}", ["single"], "{'password':'***'}"),
         (
             ESCAPED_JSON,
             ["json_escaped"],
-            ESCAPED_JSON.replace('\\"secret\\"', "***"),
+            ESCAPED_JSON.replace('\\"secret\\"', '\\"***\\"'),
         ),
     ],
     ids=["json", "json-with-spaces", "single-quoted", "escaped-json"],
@@ -243,7 +441,7 @@ def test_kv_escaped_json_value_does_not_close_on_an_inner_escaped_quote(value: s
         ]
     )
 
-    assert redactor.scrub(text) == text.replace(encoded_value, "***")
+    assert redactor.scrub(text) == text.replace(encoded_value, '\\"***\\"')
 
 
 @given(st.text(alphabet=st.sampled_from(["\\", '"', "a", "\n", "é"]), max_size=24))
@@ -265,7 +463,36 @@ def test_kv_escaped_json_value_escape_parity_matches_json(value: str) -> None:
         ]
     )
 
-    assert redactor.scrub(text) == text.replace(encoded_value, "***")
+    assert redactor.scrub(text) == (
+        text if value == "" else text.replace(encoded_value, '\\"***\\"')
+    )
+
+
+@given(st.text(alphabet=st.sampled_from(["\\", "'", "a", "\n", "é"]), max_size=24))
+@settings(max_examples=300, deadline=None, derandomize=True)
+def test_kv_escaped_repr_value_escape_parity_matches_python(value: str) -> None:
+    # A double quote makes Python's repr choose single-quote framing even
+    # when the value also contains single quotes. The second repr supplies
+    # the escaped-outer representation without hand-encoding the test case.
+    value = '"' + value
+    payload = repr({"password": value})
+    text = repr(payload)[1:-1]
+    encoded_value = repr(repr(value))[1:-1]
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "kv",
+                "name": "password",
+                "keys": ["password"],
+                "anchors": ["json"],
+                "allow_spaces": True,
+                "quote_modes": ["json_escaped"],
+            }
+        ]
+    )
+
+    assert r"\'password\'" in text
+    assert redactor.scrub(text) == text.replace(encoded_value, "\\'***\\'")
 
 
 def test_builtin_rule_invokes_each_namespace_atomically() -> None:
@@ -1328,6 +1555,15 @@ def test_scrub_folded_detects_through_invisibles_and_splices_the_original() -> N
         redactor.scrub_folded("x", mode="ascii_printable", fold_fullstop=True)
 
 
+def test_folded_kv_capture_preserves_the_original_quoted_frame() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.kv("password", ["password"], anchors=[], quote_modes=["single"])]
+    )
+    text = "password='sec\u200bret'"
+
+    assert redactor.scrub_folded(text, mode="ascii_printable") == "password='***'"
+
+
 # --- fail-closed invariants ------------------------------------------------
 
 
@@ -2183,7 +2419,7 @@ def test_warden_golden() -> None:
         "?api-key=k1;password=p2&client_secret=s3&sharedaccesskey=a4&ok=1"
     ) == "?api-key=***;password=***&client_secret=***&sharedaccesskey=***&ok=1"
     assert redactor.scrub('host=db pwd = \'my\'\'pass\' password = "secret"') == (
-        "host=db pwd = *** password = ***"
+        'host=db pwd = \'***\' password = "***"'
     )
     # The compliance detectors.
     assert redactor.scrub("mrn 12345678") == "mrn ***"
@@ -2377,10 +2613,341 @@ def test_near_miss_floods_stay_bounded() -> None:
     )
 
 
-def _fastest(call, runs: int = 3) -> float:
-    """The best of a few runs: the floor of the noise, not its peak."""
+# --- large custom key lists -------------------------------------------------
+
+
+def large_kv_keys() -> list[str]:
+    """A large custom secret list: generated names, overlapping suffixes,
+    mixed ASCII casing, and non-ASCII keys."""
+    keys = [f"secret_{i:03}" for i in range(100)]
+    keys += [
+        "key",
+        "password",
+        "api_key",
+        "aws_secret_access_key",
+        "Api_Key",
+        "clé",
+        "mot_de_passe",
+    ]
+    return keys
+
+
+@pytest.mark.parametrize("case_insensitive", [True, False])
+@pytest.mark.parametrize("key_match", ["exact", "segment", "substring"])
+def test_large_kv_key_list_resolves_keys_identically(
+    key_match: str, case_insensitive: bool
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                key_match=key_match,
+                anchors=[],
+                quote_modes=["unquoted"],
+                case_insensitive=case_insensitive,
+            )
+        ]
+    )
+    # Whole-token keys match under every mode and casing, and the longest
+    # key wins even though its shorter suffixes byte-match the same text.
+    assert redactor.scrub("?aws_secret_access_key=x") == "?aws_secret_access_key=***"
+    assert redactor.scrub("?secret_042=y") == "?secret_042=***"
+    assert redactor.scrub("?api_key=x") == "?api_key=***"
+    assert redactor.scrub("?Api_Key=x") == "?Api_Key=***"
+    # Key-match scoping: substring accepts a key inside a word, segment
+    # needs a separator before it, exact a token boundary.
+    assert redactor.scrub("?xkey=x") == (
+        "?xkey=***" if key_match == "substring" else "?xkey=x"
+    )
+    assert redactor.scrub("?x.api_key=x") == (
+        "?x.api_key=***"
+        if key_match in ("segment", "substring")
+        else "?x.api_key=x"
+    )
+    # A key sharing only a tail fragment is a match for substring alone.
+    assert redactor.scrub("?skey=x") == (
+        "?skey=***" if key_match == "substring" else "?skey=x"
+    )
+    # Casing follows the flag.
+    assert redactor.scrub("?API_KEY=x") == (
+        "?API_KEY=***" if case_insensitive else "?API_KEY=x"
+    )
+    # Non-ASCII keys match exactly; ASCII case folding never touches them.
+    assert redactor.scrub("?clé=x") == "?clé=***"
+    assert redactor.scrub("?CLÉ=x") == "?CLÉ=x"
+
+
+@pytest.mark.parametrize(
+    ("quote_modes", "text", "expected"),
+    [
+        (["single"], "password = 's3cret!'", "password = '***'"),
+        (["double"], '{"password": "s3cret!"}', '{"password": "***"}'),
+        (
+            ["json_escaped"],
+            ESCAPED_JSON,
+            ESCAPED_JSON.replace('\\"secret\\"', '\\"***\\"'),
+        ),
+        (["libpq_single"], "password = 'my''pass'", "password = '***'"),
+        (["unquoted"], "?password=s3cret!", "?password=***"),
+    ],
+    ids=["single", "double", "json_escaped", "libpq_single", "unquoted"],
+)
+def test_large_kv_key_list_across_quote_modes(
+    quote_modes: list[str], text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+    assert redactor.scrub(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("anchor", "quote_modes", "text", "expected"),
+    [
+        ("query", ["unquoted"], "?password=s3cret", "?password=***"),
+        (
+            "conninfo",
+            ["unquoted"],
+            "host=db password=s3cret",
+            "host=db password=***",
+        ),
+        (
+            "json",
+            ["double"],
+            '{"password": "s3cret"}',
+            '{"password": "***"}',
+        ),
+        ("header", ["unquoted"], "password: s3cret\n", "password: ***\n"),
+    ],
+    ids=["query", "conninfo", "json", "header"],
+)
+def test_large_kv_key_list_across_anchors(
+    anchor: str, quote_modes: list[str], text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                large_kv_keys(),
+                anchors=[anchor],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+
+    assert redactor.scrub(text) == expected
+
+
+def test_large_kv_key_list_no_match_is_identity() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.kv("kv", large_kv_keys(), anchors=[], quote_modes=["unquoted"])]
+    )
+    # The invisible forces the folded lane rather than its ASCII shortcut;
+    # both no-match paths must return the caller's original object.
+    text = "?nothing=here\u200b"
+    assert redactor.scrub(text) is text
+    assert redactor.scrub_folded(text) is text
+
+
+def test_large_kv_key_list_near_miss_flood_scales_linearly() -> None:
+    """A 100+ key list on a delimiter-dense near-miss flood stays linear.
+
+    The flood's near-miss keys end in bytes that configured keys share.
+    Besides the ordinary large list, 100 realistic ``*_value`` names all
+    occupy the ``e`` bucket, so this exercises a collision-heavy bucket
+    rather than only the cheap empty-bucket path. The ratio pins O(n) in
+    input length — no quadratic blowup — rather than the index's
+    constant-factor win."""
+    keys = large_kv_keys() + [f"custom_secret_{i:03}_value" for i in range(100)]
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                keys,
+                key_match="substring",
+                anchors=[],
+                quote_modes=["unquoted"],
+            )
+        ]
+    )
+    line = 'user=ok {"passwore": "v", "n": 1} ?passwore=y&z='
+    small = line * 2_000
+    large = line * 8_000
+    assert redactor.scrub(large) == large  # every cell is a near-miss
+    _assert_linear_ish(
+        _fastest(lambda: redactor.scrub(small)),
+        _fastest(lambda: redactor.scrub(large)),
+        4,
+        "large-key-list kv flood",
+    )
+
+
+# --- the assembled system: built-ins plus a large custom kv rule -----------
+
+
+def assembled_kv_keys() -> list[str]:
+    """A 100+ key custom list whose names no built-in log rule claims, so
+    each lane's mask in the disjoint payload is attributable to exactly one
+    rule (`client_secret` joins only in the overlap cells, where the overlap
+    is the point)."""
+    return [f"custom_secret_{i:03}" for i in range(100)]
+
+
+def assembled_redactor() -> tors.CompiledRedactor:
+    """The assembled system: the `log:oauth_tokens` and
+    `log:uri_query_creds_extended` built-ins and one multi-quote-mode 100+
+    key quote-preserving `kv` rule, all in a single stage."""
+    return tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens"),
+            tors.Rule.builtin("extended", "log:uri_query_creds_extended"),
+            tors.Rule.kv(
+                "custom-kv",
+                assembled_kv_keys(),
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=[
+                    "single",
+                    "double",
+                    "json_escaped",
+                    "libpq_single",
+                    "unquoted",
+                ],
+                allow_exact=["REDACTED"],
+                allow_prefixes=["vault:"],
+                replace=tors.Replace.mask_capture("<kv>"),
+            ),
+        ]
+    )
+
+
+def test_assembled_rules_mask_disjoint_secret_shapes_across_quote_modes() -> None:
+    """The full composition over one mixed payload: an escaped OAuth JSON
+    value, an escaped-JSON `client_secret`, an extended query parameter, and
+    custom kv keys in the JSON, repr, libpq, and escaped-JSON framings all
+    mask their values while every key, framing quote, escape, and non-secret
+    neighbor survives. The zero-config `scrub_log_text` chain masks the same
+    payload's built-in lanes identically and leaves its custom lanes alone,
+    so a caller that never builds a `CompiledRedactor` gets the same
+    protection on the same shapes."""
+    redactor = assembled_redactor()
+    mixed = (
+        r'{"access_token": "a\/b\u002fc", "custom_secret_042": "v1", "note": "ok"} '
+        + r"\"client_secret\": \"x\\y\" "
+        + r"\"custom_secret_011\": \"v3\" "
+        + "?aws_secret_access_key=k1&ok=1 "
+        + "custom_secret_003 = 'my''pass' "
+        + "{'custom_secret_007': 'v2'}"
+    )
+    assert redactor.scrub(mixed) == (
+        r'{"access_token": "***", "custom_secret_042": "<kv>", "note": "ok"} '
+        + r"\"client_secret\": \"***\" "
+        + r"\"custom_secret_011\": \"<kv>\" "
+        + "?aws_secret_access_key=***&ok=1 "
+        + "custom_secret_003 = '<kv>' "
+        + "{'custom_secret_007': '<kv>'}"
+    )
+    # The zero-config chain masks exactly the built-in lanes of the SAME
+    # payload and leaves all four custom kv lanes verbatim: the two public
+    # entry points agree, and no built-in over-reaches onto a custom key.
+    assert tors.scrub_log_text(mixed) == (
+        r'{"access_token": "***", "custom_secret_042": "v1", "note": "ok"} '
+        + r"\"client_secret\": \"***\" "
+        + r"\"custom_secret_011\": \"v3\" "
+        + "?aws_secret_access_key=***&ok=1 "
+        + "custom_secret_003 = 'my''pass' "
+        + "{'custom_secret_007': 'v2'}"
+    )
+
+
+def test_assembled_rules_preserve_empty_and_allowlisted_values_verbatim() -> None:
+    """An empty quoted custom value and unquoted allowlisted values stay
+    verbatim; when nothing else fires the caller's original string object
+    comes back."""
+    redactor = assembled_redactor()
+    preserved = (
+        r'{"custom_secret_099": ""} '
+        + "custom_secret_099=REDACTED "
+        + "?custom_secret_001=vault:abc123&x=1"
+    )
+    assert redactor.scrub(preserved) == preserved
+    assert redactor.scrub(preserved) is preserved
+    clean = "user action completed normally"
+    assert redactor.scrub(clean) is clean
+
+
+def test_assembled_overlap_kv_win_keeps_the_key_and_quotes() -> None:
+    """`log:oauth_tokens` and the custom kv rule matching the same secret in
+    one stage: the kv candidate's key-through-closing-quote span is the
+    longer one, so it wins the cluster at equal priority, and a higher kv
+    priority wins outright — in both cases the capture replacement preserves
+    the key and both quotes."""
+    secret_text = r'{"client_secret": "a\/b\u002fc"}'
+    for kv_priority in (0, 5):
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("oauth", "log:oauth_tokens"),
+                tors.Rule.builtin("extended", "log:uri_query_creds_extended"),
+                tors.Rule.kv(
+                    "overlap-kv",
+                    assembled_kv_keys() + ["client_secret"],
+                    anchors=[],
+                    allow_spaces=True,
+                    quote_modes=["double"],
+                    priority=kv_priority,
+                    replace=tors.Replace.mask_capture("<kv>"),
+                ),
+            ]
+        )
+        out = redactor.scrub(secret_text)
+        assert out == '{"client_secret": "<kv>"}', f"kv priority {kv_priority}"
+        # The resolved cluster is the kv rule's own span, and the kv rule
+        # owns it.
+        spans = redactor.find_spans(secret_text)
+        assert len(spans) == 1
+        assert spans[0]["rule"] == "overlap-kv"
+
+
+def test_assembled_overlap_higher_priority_builtin_masks_the_whole_union() -> None:
+    """When the built-in wins the same cluster via higher priority, the
+    merged span grows past the built-in's inner value span, so the fail-closed
+    union resolution masks the full key-through-closing-quote span: no secret
+    byte and no framing quote survives."""
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("oauth", "log:oauth_tokens", priority=10),
+            tors.Rule.kv(
+                "overlap-kv",
+                assembled_kv_keys() + ["client_secret"],
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=["double"],
+            ),
+        ]
+    )
+    secret_text = r'{"client_secret": "a\/b\u002fc"}'
+    out = redactor.scrub(secret_text)
+    assert out == '{"***}'
+    spans = redactor.find_spans(secret_text)
+    assert len(spans) == 1
+    assert spans[0]["rule"] == "oauth"
+
+
+def _fastest(call, runs: int = 7) -> float:
+    """The best of several warmed-up runs: the noise floor, not its peak."""
     import time
 
+    call()
     best = float("inf")
     for _ in range(runs):
         started = time.perf_counter()
@@ -2479,6 +3046,53 @@ def test_validator_and_report_shapes_scale_linearly() -> None:
     small_kv_geo = _fastest(lambda: geo_kv.scrub("password='" + "1=" * 20_000 + "'"))
     large_kv_geo = _fastest(lambda: geo_kv.scrub(kv_geo_text))
     _assert_linear_ish(small_kv_geo, large_kv_geo, 8, "nested kv geo family")
+
+    # A quoted `kv` capture now hands the validator the inner value rather
+    # than a leading quote, so a comma-bearing near-miss is SCANNED instead
+    # of refused at byte 0. The value opens one quote run; the comma makes
+    # it un-sweepable, so that one scan must stay the only one. A quadratic
+    # shape here would re-read the tail once per candidate.
+    comma_geo = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "geo",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                quote_modes=[
+                    "single",
+                    "double",
+                    "json_escaped",
+                    "libpq_single",
+                    "unquoted",
+                ],
+                validator="geo_coordinates",
+            )
+        ]
+    )
+
+    def comma_near_miss(units: int, opener: str, closer: str) -> str:
+        # The out-of-range `lat` makes the geo scan read every digit before
+        # rejecting it; the `=password=x` tail keeps the delimiter
+        # enumeration busy behind that one quoted value.
+        return "password=" + opener + "1" * units + ",0=password=x" + closer
+
+    for label, opener, closer in [
+        ("single", "'", "'"),
+        ("double", '"', '"'),
+        ("escaped-double", '\\"', '\\"'),
+        ("escaped-single", "\\'", "\\'"),
+        ("libpq-single", "'", "'"),
+    ]:
+        comma_text = comma_near_miss(320_000, opener, closer)
+        assert comma_geo.scrub(comma_text) == comma_text
+        small_comma = _fastest(
+            lambda opener=opener, closer=closer: comma_geo.scrub(
+                comma_near_miss(40_000, opener, closer)
+            )
+        )
+        large_comma = _fastest(lambda comma_text=comma_text: comma_geo.scrub(comma_text))
+        _assert_linear_ish(small_comma, large_comma, 8, f"quoted comma-bearing kv geo: {label}")
 
     # A dense report: one span per two bytes, so the report is as long as
     # the input and every ordering/mapping step sees Theta(n) spans.

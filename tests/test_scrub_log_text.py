@@ -71,10 +71,11 @@ from __future__ import annotations
 
 import collections.abc
 import itertools
+import json
 import re
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reference import reference_scrub_log_text
@@ -84,7 +85,8 @@ from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
 # rule), one spelling for the per-name vectors and the completeness lanes
 # below (src/scrub_impl.rs carries the sources and the judicious cuts;
 # the evidenced `_token` trio — access_token, refresh_token, oauth_token —
-# joined the set in the closed-set widening).
+# and the cloud, webhook, OAuth, and signing credential names joined the
+# set in the closed-set widenings).
 EXTENDED_RULE_NAMES = (
     "sig",
     "api_key",
@@ -100,6 +102,20 @@ EXTENDED_RULE_NAMES = (
     "passkey",
     "auth",
     "pw",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
+    "bearer_token",
+    "private_key",
+    "account_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
 )
 
 PG = ["pg_detail_lines"]
@@ -447,7 +463,22 @@ class TestUriQueryCredsExtended:
             ), name
 
     def test_names_are_case_insensitive(self) -> None:
-        assert scrub_log_text("?SIG=abc&Api_Key=x&TOKEN=y") == "?SIG=***&Api_Key=***&TOKEN=***"
+        for name in (
+            *self.EXTENDED_NAMES,
+            "password",
+            "passphrase",
+            "passwd",
+            "pwd",
+            "sslpassword",
+        ):
+            upper = name.upper()
+            assert scrub_log_text(f"?{upper}=v", ["uri_query_creds_extended"]) == (
+                f"?{upper}=***"
+            ), name
+        # Mixed-case spellings also survive the full default chain.
+        assert scrub_log_text("?Auth_Token=a&Aws_Secret_Access_Key=b&Client_Secret=c") == (
+            "?Auth_Token=***&Aws_Secret_Access_Key=***&Client_Secret=***"
+        )
 
     def test_the_default_chain_includes_the_extension(self) -> None:
         # The full chain runs the widest key set: the adoption verdict's
@@ -488,10 +519,13 @@ class TestUriQueryCredsExtended:
         assert scrub_log_text("?xkey=v", ["uri_query_creds_extended"]) == "?xkey=v"
         assert scrub_log_text("xkey=v", ["uri_query_creds_extended"]) == "xkey=v"
         # POSTURE CHANGE (the closed-set widening): `oauth_token=` masked
-        # the seam this pin once documented (the evidenced `_token` trio
-        # — `access_token=` the canonical CWE-598 shape — joined the
-        # set; `auth_token=` remains the open-ended tail).
+        # the seam this pin once documented (the evidenced `_token` family
+        # — `access_token=` the canonical CWE-598 shape — joined the set,
+        # `auth_token=` with it).
         assert scrub_log_text("?oauth_token=v", ["uri_query_creds_extended"]) == "?oauth_token=***"
+        assert scrub_log_text("?auth_token=v", ["uri_query_creds_extended"]) == "?auth_token=***"
+        non_anchored = "auth_token=v"
+        assert scrub_log_text(non_anchored, ["uri_query_creds_extended"]) is non_anchored
         # The `#`-fragment and host splits are the caller's URL parsing:
         # the grammar sees only the query-string text it is given.
         assert scrub_log_text("https://h/p?sig=abc", ["uri_query_creds_extended"]) == (
@@ -510,10 +544,10 @@ class TestUriQueryCredsExtended:
         assert scrub_log_text("?sas_token=v", ["uri_query_creds_extended"]) == (
             "?sas_token=***"
         )
-        # The set's one PREFIX pair: `pw` inside `pwd`. Each name
-        # matches only its own full text at the `=`, so `?pw=` and
-        # `?pwd=` both mask (as themselves), while a word-char tail
-        # (`pwx=`) or head (`xpw=`) is a near miss, never a mask.
+        # The prefix pairs include `pw` inside `pwd`. Each name matches
+        # only its own full text at the `=`, so `?pw=` and `?pwd=` both
+        # mask (as themselves), while a word-char tail (`pwx=`) or head
+        # (`xpw=`) is a near miss, never a mask.
         assert scrub_log_text("?pw=v", ["uri_query_creds_extended"]) == "?pw=***"
         assert scrub_log_text("?pwd=v", ["uri_query_creds_extended"]) == "?pwd=***"
         assert scrub_log_text("?pwx=v", ["uri_query_creds_extended"]) == "?pwx=v"
@@ -719,6 +753,10 @@ class TestOauthTokens:
             "accessToken",
             "refreshToken",
             "idToken",
+            "client_secret",
+            "client_assertion",
+            "clientSecret",
+            "clientAssertion",
         ],
     )
     def test_every_key_spelling_masks_under_every_delimiter(self, key: str) -> None:
@@ -733,6 +771,9 @@ class TestOauthTokens:
         ]:
             assert scrub_log_text(text, OAUTH) == expected, text
 
+        uppercase = key.upper()
+        assert scrub_log_text(f"?{uppercase}=tok123", OAUTH) == f"?{uppercase}=***"
+
     def test_keys_are_case_insensitive(self) -> None:
         assert scrub_log_text("?ACCESS_TOKEN=x1", OAUTH) == "?ACCESS_TOKEN=***"
 
@@ -742,8 +783,175 @@ class TestOauthTokens:
         )
 
     def test_a_word_char_before_the_key_is_not_an_anchor(self) -> None:
-        for text in ["?xaccess_token=v", "xaccess_token=v"]:
+        for text in [
+            "?xaccess_token=v",
+            "xaccess_token=v",
+            "?xclient_secret=v",
+            "xclientAssertion=v",
+        ]:
             assert scrub_log_text(text, OAUTH) is text, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # A JSON escape at the value head no longer stops the scan.
+            ('"access_token": "\\u005asecret123"', '"access_token": "***"'),
+            (
+                '"access_token": "abc\\/def\\u002fghi"',
+                '"access_token": "***"',
+            ),
+            # An escaped backslash is content, so a value ending in one still
+            # closes at the quote that follows it.
+            ('"access_token": "secret\\\\"', '"access_token": "***"'),
+            # The escaped-JSON closing quote ends the value BEFORE its
+            # backslash, so the framing survives.
+            (
+                '\\"access_token\\": \\"secret\\"',
+                '\\"access_token\\": \\"***\\"',
+            ),
+            (
+                "\\'refresh_token\\': \\'abc\\/def\\'",
+                "\\'refresh_token\\': \\'***\\'",
+            ),
+            # Unquoted values consume escapes and still stop at an unescaped
+            # query separator.
+            (
+                "access_token=abc\\/def\\u002fghi&expires_in=3600",
+                "access_token=***&expires_in=3600",
+            ),
+            (
+                "client_secret=\\u005aabc\\\\&scope=read",
+                "client_secret=***&scope=read",
+            ),
+            ("'refresh_token': '\\u005asecret123'", "'refresh_token': '***'"),
+            ("access_token=abc\\édef&x=1", "access_token=***&x=1"),
+            (
+                r'\"access_token\": \"secret\\\"}',
+                r'\"access_token\": \"***\"}',
+            ),
+        ],
+    )
+    def test_backslash_escaped_values_mask_whole(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, OAUTH) == expected, text
+        assert reference_scrub_log_text(text, OAUTH) == expected, text
+
+    def test_default_chain_uses_the_new_names_and_escape_scanner(self) -> None:
+        text = (
+            '{"client_secret": "\\u005asecret123", '
+            '"clientAssertion": "abc\\/def\\u002fghi"}'
+        )
+        expected = '{"client_secret": "***", "clientAssertion": "***"}'
+
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('"client_secret": "se\\"cret"', '"client_secret": "***"'),
+            ("'access_token': 'se\\'cret'", "'access_token': '***'"),
+            ('"client_secret": "\\"secret"', '"client_secret": "***"'),
+            (
+                r'\"client_secret\": \"se\\\"cret\"',
+                r'\"client_secret\": \"***\"',
+            ),
+            (
+                r'\"client_secret\": \"\\\"secret\"',
+                r'\"client_secret\": \"***\"',
+            ),
+            (
+                r"\'client_secret\': \'se\\\'cret\'",
+                r"\'client_secret\': \'***\'",
+            ),
+            (
+                r'\"client_secret\": \"secret\\\"\"',
+                r'\"client_secret\": \"***\"',
+            ),
+            (
+                r'\"client_secret\": \"se\\\"}cret\"}',
+                r'\"client_secret\": \"***\"}',
+            ),
+            (
+                r'\"client_secret\": \"\\\"]secret\"}',
+                r'\"client_secret\": \"***\"}',
+            ),
+        ],
+        ids=[
+            "json-inner-quote",
+            "repr-inner-quote",
+            "json-leading-quote",
+            "escaped-json-inner-quote",
+            "escaped-json-leading-quote",
+            "escaped-repr-inner-quote",
+            "escaped-json-trailing-inner-quote",
+            "escaped-json-inner-quote-before-brace",
+            "escaped-json-leading-quote-before-bracket",
+        ],
+    )
+    def test_escaped_quotes_inside_quoted_values_mask_whole(
+        self, text: str, expected: str
+    ) -> None:
+        actual = scrub_log_text(text, OAUTH)
+        default_actual = scrub_log_text(text)
+        reference_actual = reference_scrub_log_text(text, OAUTH)
+        default_reference = reference_scrub_log_text(text)
+
+        assert (actual, default_actual, reference_actual, default_reference) == (
+            (expected,) * 4
+        )
+
+    @pytest.mark.parametrize("secret", ['se"}cret', '"]secret'])
+    def test_double_encoded_json_secrets_with_structural_content_mask_whole(
+        self, secret: str
+    ) -> None:
+        text = json.dumps(json.dumps({"client_secret": secret}))
+        expected = json.dumps('{"client_secret": "***"}')
+
+        assert scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        assert reference_scrub_log_text(text) == expected
+
+    @given(
+        secret=st.text(
+            alphabet=["\\", '"', "x", "}", "]", ")"],
+            min_size=1,
+            max_size=8,
+        )
+    )
+    @settings(max_examples=100, deadline=None)
+    def test_json_secret_escape_shapes_mask_whole(self, secret: str) -> None:
+        # Every generated character belongs to the pinned OAuth value class
+        # after JSON escaping; bare quote/delimiter boundaries are unchanged.
+        normal_text = json.dumps({"client_secret": secret})
+        normal_expected = json.dumps({"client_secret": "***"})
+        escaped_text = json.dumps(normal_text)
+        escaped_expected = json.dumps('{"client_secret": "***"}')
+
+        assert scrub_log_text(normal_text, OAUTH) == normal_expected
+        assert scrub_log_text(escaped_text, OAUTH) == escaped_expected
+
+    @given(
+        secret=st.text(
+            alphabet=["\\", "a", "\n", "é"],
+            min_size=1,
+            max_size=24,
+        )
+    )
+    @settings(max_examples=300, deadline=None, derandomize=True)
+    def test_escaped_repr_value_escape_parity_matches_python(self, secret: str) -> None:
+        # A double quote in a separate non-secret field makes the outer repr
+        # choose single-quote framing without putting a bare quote delimiter
+        # in the credential. Quote-bearing content is pinned separately above.
+        payload = repr({"client_secret": secret, "quote": '"'})
+        text = repr(payload)[1:-1]
+        masked_payload = repr({"client_secret": "***", "quote": '"'})
+        expected = repr(masked_payload)[1:-1]
+
+        assert r"\'client_secret\'" in text
+        assert scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
 
     def test_empty_value_is_identity(self) -> None:
         text = "?access_token=&x=1"
@@ -1136,17 +1344,15 @@ class TestConninfoPassRedteam:
             "secrets",
             "apikey2",
             "authorize",
-            # `oauth_token` was once the documented near-miss here; the
-            # evidenced `_token` trio joined the extended set (the
-            # closed-set widening) and it masks now.
-            "auth_token",
+            # `oauth_token`/`auth_token` were once documented near-misses
+            # here; the evidenced `_token` family joined the extended set
+            # (the closed-set widening) and both mask now.
             "xkey",
             "pwx",
             "pw2",
         ):
-            assert scrub_log_text(f"?{name}=v", ["uri_query_creds_extended"]) == (
-                f"?{name}=v"
-            ), name
+            text = f"?{name}=v"
+            assert scrub_log_text(text, ["uri_query_creds_extended"]) is text, name
 
     def test_fragment_hash_rides_inside_the_value_span(self) -> None:
         # The unquoted value runs to whitespace/`&` — a `#` is VALUE
@@ -1217,6 +1423,17 @@ class TestConninfoPassRedteam:
         text = "?" + "a" * 100_000 + "&sig=" + "b" * 100_000
         out = scrub_log_text(text, ["uri_query_creds_extended"])
         assert out == "?" + "a" * 100_000 + "&sig=***"
+
+    def test_a_near_miss_equals_flood_never_fires_and_borrows(self) -> None:
+        # Every `=` in the flood triggers the full longest-first name walk
+        # and fails it (the `key` tail of `xkey` anchors on the word char
+        # `x`, never `?`/`&`; `pwd2`/`signature` end on a char no name
+        # ends on), so nothing fires over 75k near-miss `=`s and the pass
+        # is the identity borrow, byte for byte. The measured complexity
+        # ceiling for this shape is the timing lane's `extended-eq-flood`
+        # cell in tests/test_scrub_log_text_parity.py.
+        text = "xkey=v&pwd2=q&signature=s&" * 25_000
+        assert scrub_log_text(text, ["uri_query_creds_extended"]) is text
 
 
 class TestCanonicalOrder:
@@ -1533,12 +1750,11 @@ def _legal_credential_payload(s: str) -> str:
 def _legal_conninfo_value(s: str) -> str:
     """A char run the conninfo value's UNQUOTED token class accepts: no
     Python whitespace, no ``&`` (the class stops there — ``@`` rides along
-    since #107), no backslash (the escaped-DETAIL interaction, as above),
-    and no quote (a leading ``'`` would route the value through the
-    libpq quoted leg, whose whole-run consumption is pinned literally in
-    ``TestLibpqConninfoCreds`` and differentially everywhere — the token
-    property below pins the token leg in isolation)."""
-    return "".join(ch for ch in s if not ch.isspace() and ch not in "&\\'")
+    since #107), and no backslash (the escaped-DETAIL interaction, as
+    above). Quotes ride the token leg except at position zero; the property
+    below strips a leading quote run so it exercises that leg in isolation,
+    while retaining mid-token and trailing quotes of both kinds."""
+    return "".join(ch for ch in s if not ch.isspace() and ch not in "&\\")
 
 
 class TestCredentialPayloadEquivalence:
@@ -1555,14 +1771,14 @@ class TestCredentialPayloadEquivalence:
             for cp in list(range(0x00, 0x30))
             + [0x7F, 0xA0, 0x1C, 0x1D, 0x1E, 0x1F, 0x2028, 0x2029, 0x200B, 0x3000, 0x093E, 0x24B6]
         ]
-        edge += ["&", "@", "a", ":", "/", "?", "=", "*", "p", "\\", "'"]
+        edge += ["&", "@", "a", ":", "/", "?", "=", "*", "p", "\\", "'", '"']
         for ch in edge:
             assert ch.isspace() == (pat.match(ch) is not None), repr(ch)
             assert (ch in _legal_credential_payload(ch)) == (
                 not ch.isspace() and ch not in "@\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
-                not ch.isspace() and ch not in "&\\'"
+                not ch.isspace() and ch not in "&\\"
             ), repr(ch)
 
     @given(_ANY_TEXT)
@@ -1574,7 +1790,7 @@ class TestCredentialPayloadEquivalence:
                 pat.match(ch) is None and ch not in "@\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
-                pat.match(ch) is None and ch not in "&\\'"
+                pat.match(ch) is None and ch not in "&\\"
             ), repr(ch)
 
 
@@ -1619,7 +1835,7 @@ class TestHypothesisInvariants:
         # Redaction completeness: an alnum payload planted behind each
         # extended key shape never survives the full chain (the value
         # classes accept it whole, so a survivor is unambiguously a miss).
-        payload = _legal_conninfo_value(text)
+        payload = _legal_conninfo_value(text).lstrip("'\"")
         if not payload:
             return
         for name in EXTENDED_RULE_NAMES:
@@ -1660,6 +1876,9 @@ class TestHypothesisInvariants:
         else:
             assert scrub_log_text("a://u:@h") == "a://u:@h"  # empty password: no mask
 
+    @example(text='a"b')
+    @example(text="a'b")
+    @example(text='0""')
     @given(_ANY_TEXT)
     @settings(max_examples=300)
     def test_the_param_mask_always_claims_the_whole_value(self, text: str) -> None:
@@ -1670,7 +1889,7 @@ class TestHypothesisInvariants:
         # here — is always masked whole (the quoted leg's shapes are
         # pinned literally in TestLibpqConninfoCreds and differentially
         # everywhere).
-        payload = _legal_conninfo_value(text)
+        payload = _legal_conninfo_value(text).lstrip("'\"")
         if payload:
             assert scrub_log_text(f"?password={payload}&x=1") == "?password=***&x=1"
         else:

@@ -115,6 +115,21 @@ struct RuleCase {
     replace: u8,
 }
 
+/// The kv arm's key pair: a seeded base key, plus a longer key ending in it
+/// behind a `-`, so the indexed lookup's bucket walk and its longest-first
+/// resolution both have a suffix collision to work on. When the base key
+/// seeds to its fallback it is `password`, which also matches the augmented
+/// lane's fixed `password=secret123` shape. One source of truth: the
+/// augmented lane below plants shapes for the longer key, and a drift
+/// between the two would silently cost that coverage without failing.
+fn kv_keys(case: &RuleCase) -> Vec<String> {
+    let base = seed(&case.text, "password").to_owned();
+    vec![
+        base.clone(),
+        format!("{}-{base}", seed(&case.chars, "custom")),
+    ]
+}
+
 fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
     let mut spec = match case.kind % 5 {
@@ -205,7 +220,7 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
         _ => rule(
             &name,
             RuleSpecKind::Kv {
-                keys: vec![seed(&case.text, "password").to_owned()],
+                keys: kv_keys(case),
                 key_match: match case.count % 3 {
                     0 => KeyMatch::Exact,
                     1 => KeyMatch::Segment,
@@ -217,7 +232,12 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                     1 => vec![Anchor::Conninfo],
                     2 => vec![Anchor::Json],
                     3 => vec![Anchor::Header],
-                    _ => vec![Anchor::Query, Anchor::Conninfo],
+                    _ => vec![
+                        Anchor::Query,
+                        Anchor::Conninfo,
+                        Anchor::Json,
+                        Anchor::Header,
+                    ],
                 },
                 allow_spaces: case.flag_a,
                 quote_modes: match case.kind % 3 {
@@ -547,12 +567,22 @@ struct Case {
 
 fuzz_target!(|case: Case| {
     // The plain text, plus one marker-shaped variant built from the spec's own
-    // seeds so the fire-dense lane is reached at a meaningful rate.
+    // seeds so the fire-dense lane is reached at a meaningful rate. The first
+    // kv rule's longer suffix-sharing key gets a direct pair and a pair whose
+    // word-glued prefix rejects the longer key in segment mode, leaving the
+    // shorter key behind its `-` separator. The two trailing kv shapes plant
+    // EMPTY quoted values (escaped-JSON and libpq framings): the kv value
+    // grammar must skip them without reporting a span, so the
+    // empty-input-slice assertion has a dedicated trigger.
+    let first_keys = kv_keys(&case.first);
+    let first_long_key = &first_keys[1];
+    let first_long_shapes = format!("{first_long_key}=secret123 x{first_long_key}=secret123");
     let augmented = format!(
-        "{} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a dob 42",
+        "{} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a dob 42 \\\"password\\\": \\\"\\\" password=''",
         case.text,
         seed(&case.first.text, "sk-"),
         seed(&case.second.text, "password"),
+        first_long_shapes,
     );
 
     // `RuleSpec` is consumed by compile, so each text gets freshly built specs.

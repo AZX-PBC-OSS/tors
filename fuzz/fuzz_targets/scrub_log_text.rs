@@ -124,6 +124,24 @@ fuzz_target!(|s: &str| {
         format!("?secret={secret}&x=1"),
         format!("?passkey={secret}&x=1"),
         format!("?auth={secret}&x=1"),
+        // The evidenced cloud, webhook, OAuth, and signing names (the
+        // closed-set widening): the multi-step suffix chain's longest
+        // name and a prefix-pair member included, plus the rest of the
+        // 14 added names so every widened key is fuzz-covered.
+        format!("?aws_secret_access_key={secret}&x=1"),
+        format!("?client_secret={secret}&x=1"),
+        format!("?client_assertion={secret}&x=1"),
+        format!("?auth_token={secret}&x=1"),
+        format!("?session_token={secret}&x=1"),
+        format!("?aws_session_token={secret}&x=1"),
+        format!("?secret_access_key={secret}&x=1"),
+        format!("?signing_secret={secret}&x=1"),
+        format!("?webhook_secret={secret}&x=1"),
+        format!("?bearer_token={secret}&x=1"),
+        format!("?private_key={secret}&x=1"),
+        format!("?account_key={secret}&x=1"),
+        format!("?secret_key={secret}&x=1"),
+        format!("?shared_key={secret}&x=1"),
         format!("x\nDETAIL:{secret}\ny"),
         format!("x\n| | DETAIL:{secret}\ny"),
         format!("E('x\\nDETAIL:{secret}')"),
@@ -134,6 +152,24 @@ fuzz_target!(|s: &str| {
         format!("Authorization: Basic {secret}"),
         format!("access_token={secret}&x=1"),
         format!("refreshToken: {secret}"),
+        // Backslash escapes are credential content in every OAuth frame,
+        // not a truncation point that can leave the planted suffix behind:
+        // the four framings (unquoted, quoted, escaped-JSON, repr) over the
+        // escape spellings the value grammar must consume (\uXXXX, \/, \\,
+        // a trailing \\ before the closing quote) and the RFC 6749/7523
+        // names in their snake_case and camelCase JSON spellings.
+        format!(r#""access_token": "\u005a{secret}""#),
+        format!(r#""access_token": "abc\/def\u002f{secret}""#),
+        format!(r#""access_token": "{secret}\\""#),
+        format!(r#""client_secret": "abc\\{secret}""#),
+        format!(r#"\"client_secret\": \"\u005a{secret}\""#),
+        format!(r#"\"client_secret\": \"abc\\def{secret}\""#),
+        format!(r"\'refresh_token\': \'abc\/def{secret}\'"),
+        format!(r"refresh_token=abc\\def{secret}&expires_in=3600"),
+        format!(r#""clientSecret": "{secret}""#),
+        format!(r#"\"clientAssertion\": \"\u005a{secret}\""#),
+        format!(r#""client_assertion": "abc\/def{secret}""#),
+        format!(r"client_assertion=abc\/def{secret}&expires_in=3600"),
         format!("sig={secret}"),
         format!("eyJaaaaaaaaaa.eyJbbbbbbbbbb.{secret}{secret}"),
         format!("-----BEGIN RSA PRIVATE KEY-----\n{secret}"),

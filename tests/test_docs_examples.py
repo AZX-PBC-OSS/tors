@@ -757,6 +757,20 @@ class TestRedactorBuilderExamples:
         )
         assert (
             tors.CompiledRedactor(
+                [
+                    tors.Rule.kv(
+                        "password",
+                        ["password"],
+                        anchors=["json"],
+                        allow_spaces=True,
+                        quote_modes=["double"],
+                    )
+                ]
+            ).scrub('{"password": "hunter2"}')
+            == '{"password": "***"}'
+        )
+        assert (
+            tors.CompiledRedactor(
                 [tors.Rule.kv("password", ["password"], preserve_key=False)]
             ).scrub("password=hunter2")
             == "***"
