@@ -11,7 +11,8 @@ dataframes.
 Full documentation lives at
 [azx-pbc-oss.github.io/tors](https://azx-pbc-oss.github.io/tors/) and in
 [`docs/`](docs/) in this repo: the [API reference](docs/api.md),
-[Documents](docs/documents.md), [Performance](docs/performance.md),
+[Documents](docs/documents.md), [Node and Bun (WASM)](docs/wasm.md),
+[Performance](docs/performance.md),
 [Async use](docs/async.md), [Design and scope](docs/design.md),
 [Dependencies and licensing](docs/dependencies.md), and three worked
 [recipes](docs/recipe-ingest.md).
@@ -67,6 +68,13 @@ The underlying Rust crate is also on crates.io, published separately as
 `cargo add tors-core`, then `use tors::...` in code: `[lib] name` in
 `Cargo.toml` keeps the importable crate name `tors` regardless of the
 published package name.
+
+### Node and Bun
+
+The redaction, secret/PII scrubbing, and folding cores are OS-free Rust, so
+they also compile to WebAssembly: `@azx-pbc/tors` (npm) gives Node (>= 22) and
+Bun (>= 1.2) the same rules, digests, and error semantics as the Python
+scrubbers, with UTF-16 offsets. See [Node and Bun (WASM)](docs/wasm.md).
 
 ### Pyodide / WebAssembly
 

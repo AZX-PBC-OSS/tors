@@ -4,7 +4,7 @@
 # Cargo.toml's [package].version (the `tors-core` crate published to crates.io),
 # tors-documents/Cargo.toml's and tors-documents/pyproject.toml's versions (the
 # `tors-documents` payload wheel, version-locked to `tors`: one release, two wheels;
-# publish.yml's publish-documents job asserts the lockstep before uploading), and
+# publish.yml's version-lockstep job asserts the lockstep before uploading), and
 # tors-wasm/Cargo.toml's, tors-wasm/js/package.json's and
 # tors-wasm/js/src/constants.ts's versions (the `tors-wasm` crate and the
 # `@azx-pbc/tors` npm package, which `make check-version` holds to the same

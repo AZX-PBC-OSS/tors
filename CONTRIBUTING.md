@@ -100,13 +100,14 @@ step with pyproject.toml's on every release).
 
 ## Releasing
 
-One release ships three artifacts: the `tors` wheels + sdist and the
-`tors-documents` wheels to PyPI, and the `tors-core` crate to crates.io. The
+One release ships four artifacts: the `tors` wheels + sdist and the
+`tors-documents` wheels to PyPI, the `tors-core` crate to crates.io, and the
+`@azx-pbc/tors` package to npm. The
 `tors-documents` wheel is version-locked to `tors` (same number, one release
-PR, two wheels), and `publish.yml`'s `publish-documents` job asserts the
-lockstep before uploading, because the `tors[documents]` extra pins the payload
-by name, not version: a mismatched pair would install side by side silently.
-Drift is therefore a build failure, not a user-visible bug.
+PR, two wheels), and `publish.yml`'s `version-lockstep` job asserts the
+lockstep before uploading. The `tors[documents]` extra pins the payload by
+minor, so a stale pin would install the new base beside the previous minor's
+payload. Drift is therefore a build failure, not a user-visible bug.
 
 Release-please owns every version: the release PR it opens from Conventional
 Commits bumps `pyproject.toml`, `Cargo.toml`, `tors-documents/Cargo.toml`,
@@ -122,15 +123,19 @@ Merging the release PR cuts the tag but does not publish: a tag cut with
 which prints this reminder with the tag name on every release). Unless the
 optional GitHub App token described there is configured, trigger the publish
 run by hand: Actions → publish → Run workflow → select the new tag `vX.Y.Z`.
-That one run publishes everything: the base jobs, the documents jobs, and the
-crates.io job run from the same workflow file.
+That one run publishes everything: the base jobs, the documents jobs, the
+crates.io job, and the npm job run from the same workflow file.
 
 ### One-time publishing setup
 
 The base `tors` PyPI project, the `tors-core` crates.io crate, and the `pypi`
 and `crates-io` GitHub environments are already configured (crates.io has had
-a Trusted Publisher on this repo since `tors-core` 0.3.1). One setup remains, required once, before the first `tors-documents` release
-tag:
+a Trusted Publisher on this repo since `tors-core` 0.3.1). The `npm` environment
+is also hardened with required reviewers and a `v*` tag policy. Before the first
+`@azx-pbc/tors` release, its npm Trusted Publisher must name owner `AZX-PBC-OSS`,
+repository `tors`, workflow `publish.yml`, environment `npm`, and allow direct
+`npm publish`; the workflow deliberately stores no npm token. One setup remains,
+required once, before the first `tors-documents` release tag:
 
 - **PyPI pending publisher** (no API token exists or is needed anywhere). On
   pypi.org, logged in as the account that

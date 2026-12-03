@@ -65,6 +65,59 @@ identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChar
 bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the "is this line
 worth shipping" question.
 
+## Compile your own rules
+
+The preset functions cover the grammars tors already knows; a caller with its
+own rules compiles them. The spec the engine reads is the JSON document
+Python's `CompiledRedactor` takes, validated fail closed at compile time â€” an
+unknown field, a bad value, or a mistyped enum is a `TorsError`, never
+silently ignored.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule, Seg, Replace } from "@azx-pbc/tors/builders";
+
+using redactor = CompiledRedactor.fromRules([
+  Rule.prefix("hold_token", ["sk-"], {
+    minTail: 7,
+    tailCharset: "token_dot",
+    replace: Replace.maskCapture(),
+  }),
+  Rule.context(
+    "dob",
+    ["dob"],
+    [Seg.digits(2), Seg.literal("/"), Seg.digits(2), Seg.literal("/"), Seg.digits(4)],
+    { validator: "calendar_date" },
+  ),
+]);
+
+redactor.scrub("account=sk-abc12345"); // "account=sk-***"
+redactor.scrub("dob 02/29/2024");      // "dob ***"
+```
+
+The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+`JSON.parse(JSON.stringify(rule))` is the exact mapping Python's
+`tors.CompiledRedactor` accepts in its rules list, so a spec is portable between
+the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
+`@azx-pbc/tors/builders` imports the builders without loading WebAssembly.
+`scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
+the questions short of a full scrub, and `scrubFolded` folds, detects, and
+splices the original.
+
+A compiled handle holds memory on the WebAssembly heap the garbage collector
+cannot reclaim, so release it explicitly: a `using` block (above) or `free()`
+in a `finally`. A double `free()` is a no-op, and a call on a released handle
+fails immediately with `handle_disposed`.
+
+```ts
+import { CompiledKeyMatcher } from "@azx-pbc/tors";
+
+using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+matcher.isSensitive("http.request.header.token"); // true
+matcher.isSensitive("tokenizer.version");         // false
+matcher.matchingKey("http.request.header.token"); // "token"
+```
+
 ## Errors
 
 Every failure is a `TorsError` with a stable `code`. Match on the code, not the message:
@@ -100,8 +153,9 @@ manifest's `browser` condition, which throws `TorsError("unsupported_runtime", â
 import.
 
 If you bundle the package, keep it external so `dist/pkg/` travels beside it:
-`serverExternalPackages: ["@azx-pbc/tors"]` in `next.config.*`, or
-`external: ["@azx-pbc/tors"]` in esbuild, Vite and Bun. A bundled build that inlined it
+`serverExternalPackages: ["@azx-pbc/tors"]` in `next.config.*`,
+`external: ["@azx-pbc/tors"]` in esbuild and Bun, or
+`ssr: { external: ["@azx-pbc/tors"] }` in Vite. A bundled build that inlined it
 fails with `wasm_unavailable` and the same instruction in its message.
 
 ## Building from a source checkout

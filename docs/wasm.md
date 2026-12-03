@@ -1,0 +1,273 @@
+# Node and Bun (WebAssembly)
+
+tors's redaction, secret/PII scrubbing, and evasion-resistant folding cores are
+OS-free Rust, so they also compile to WebAssembly and ship as the npm package
+**`@azx-pbc/tors`** (source: `tors-wasm/`) for Node (>= 22) and Bun (>= 1.2).
+The rule grammar, the preset rule sets, the replacement digests, and the error
+semantics are the Python package's; the wire format is the exact JSON rule
+schema Python's `CompiledRedactor` takes, so a spec written for one service is
+portable to the other unchanged. Every offset is a **UTF-16 code-unit** offset —
+the unit a JavaScript string indexes with — so `slice` is always exact.
+
+## Install and build
+
+```sh
+npm install @azx-pbc/tors
+```
+
+The package has zero runtime dependencies and loads its compiled module lazily:
+importing it, reading `VERSION`, or reading a preset constant instantiates no
+WebAssembly. Building from a checkout:
+
+```sh
+wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+npm --prefix tors-wasm/js ci
+npm --prefix tors-wasm/js run build
+```
+
+## Built-in scrubbers
+
+Three one-call scrubbers cover the grammar sets the Python surface names the
+same way: `scrubLogText` for the credential material a log line carries
+(auth headers, URLs, connection strings), `scrubSecrets` for vendor secrets
+(AWS keys, provider tokens, PEM keys), and `scrubPii` for contacts and
+credential keys:
+
+```ts
+import { scrubLogText, scrubSecrets, scrubPii } from "@azx-pbc/tors";
+
+scrubLogText("GET /login?password=hunter2"); // "GET /login?password=***"
+scrubSecrets("AKIAIOSFODNN7EXAMPLE");        // "AKIA~d46f248e6407"
+scrubPii("george@example.com");              // "@example.com~3efaacf93a33"
+```
+
+A secret scrubs to a correlation token: the rule's head (`AKIA~…`) plus a
+salted digest, so occurrences of the same secret stay linked across lines
+without the secret itself leaving the process. Pass `salt` to change the
+digest's domain separation. `scrubSecrets` and `scrubPii` have `…Report` twins
+that also return what fired and where:
+
+```ts
+import { scrubSecretsReport } from "@azx-pbc/tors";
+
+const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
+report.text;     // "🔐 AKIA~d46f248e6407"
+report.redacted; // { aws_access_key: 1 }
+report.spans[0]; // { type: "aws_access_key", start: 3, end: 23 }
+```
+
+`scrubPii`'s structured identifiers (card numbers, IBANs, SSNs, IPv4) are
+opt-in, so a caller redacting card or SSN text passes a selection that names
+them; the `scrubPiiReport` twin additionally reports what a narrowed family
+selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
+`"default"` and `"all"`, an explicit array, or the exported constants;
+`scrubPii` takes an array or a constant:
+
+```ts
+import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
+
+scrubLogText(line, "default");        // the default preset
+scrubLogText(line, "all");            // adds the truncated-PEM lane
+scrubLogText(line, ["uri_query_creds"]);
+scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4
+```
+
+The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `SECRET_RULES_DEFAULT`,
+`SECRET_RULES_ALL`, `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`,
+`PII_RULES_ALL`) are plain data: they are read without loading WebAssembly.
+
+## Fold, then detect
+
+An attacker hides a credential behind invisible characters so a pattern match
+misses it. Folding deletes what a renderer never shows, detection runs over the
+folded text, and `unfoldSpans` maps what fired back onto the original:
+
+```ts
+import { foldWithOffsets, scrubSecretsReport, unfoldSpans } from "@azx-pbc/tors";
+
+const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
+const folded = foldWithOffsets(source, "renderless");
+const report = scrubSecretsReport(folded.text);
+const [span] = unfoldSpans(folded, report.spans);
+source.slice(span.start, span.end); // "AKIAIOSFODNN7EXAMPLE"
+```
+
+`foldWithOffsets(text, mode?, maxChars?)` returns `{ text, utf16Length,
+origins }`; pass the whole object to `unfoldSpans`, because an identity fold
+has no origin map to derive a folded length from. The four fold modes are
+`"minimal"`, `"default_ignorable"`, `"renderless"`, and `"ascii_printable"`
+(the default); `hasVisibleInk` answers the "is this line worth shipping"
+question, and `stripInvisible` deletes under the same tables: it takes
+`"renderless"` (its default), `"default_ignorable"`, or `"minimal"` — not
+`"ascii_printable"`, which is a fold mode alone.
+
+### UTF-16 offset semantics
+
+Every span the package returns is in UTF-16 code units, matching
+`String.prototype.slice` exactly — including astral characters, which are one
+scalar but two UTF-16 code units (`"🔐".length === 2`):
+
+```ts
+const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
+"🔐 AKIAIOSFODNN7EXAMPLE".slice(report.spans[0].start, report.spans[0].end);
+// "AKIAIOSFODNN7EXAMPLE" — starts at 3, the code unit after the space
+```
+
+The mirror-image guarantee: a string that cannot be spelled in UTF-8 is refused
+at the boundary instead of silently scrubbed. A lone surrogate has no UTF-8
+encoding, so the compiled module would replace it with U+FFFD and scrub text
+that differs from what the caller passed; the package rejects it first with
+`argument_not_utf8`:
+
+```ts
+import { TorsError, scrubLogText } from "@azx-pbc/tors";
+
+try {
+  scrubLogText("\ud800"); // an unpaired surrogate has no UTF-8 spelling
+} catch (error) {
+  if (error instanceof TorsError && error.code === "argument_not_utf8") {
+    // the string is not well-formed UTF-16
+  }
+}
+```
+
+## Compile your own rules
+
+`CompiledRedactor` compiles a rule spec once and scans many texts. Rules are
+built with the typed `Rule`/`Seg`/`Replace` builders, which assemble the exact
+mappings Python's `CompiledRedactor` takes — snake_case keys included, so
+`JSON.parse(JSON.stringify(rule))` is a mapping a Python service can place in
+its rules list unchanged:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule, Seg, Replace } from "@azx-pbc/tors/builders";
+
+using redactor = CompiledRedactor.fromRules([
+  Rule.prefix("hold_token", ["sk-"], {
+    minTail: 7,
+    tailCharset: "token_dot",
+    replace: Replace.maskCapture(),
+  }),
+  Rule.context(
+    "dob",
+    ["dob"],
+    [Seg.digits(2), Seg.literal("/"), Seg.digits(2), Seg.literal("/"), Seg.digits(4)],
+    { validator: "calendar_date" },
+  ),
+]);
+
+redactor.scrub("account=sk-abc12345"); // "account=sk-***"
+redactor.scrub("dob 02/29/2024");      // "dob ***"
+```
+
+The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+The engine validates the spec at compile time — an unknown field, a value it
+cannot accept, or a mistyped enum is a `TorsError` before any text is scanned,
+never silently ignored. `fromJson` compiles the raw JSON document, the shape a
+Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
+and the preset constants without loading WebAssembly at all.
+
+The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
+`findSpans`, `contains`, and `scrubFolded` cover the questions short of a
+full scrub:
+
+```ts
+const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
+report.text;   // "account=sk-*** and sk-***"
+report.counts; // { hold_token: 2 }
+
+redactor.findSpans("account=sk-abc12345"); // [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }]
+redactor.contains("account=sk-abc12345");  // true
+```
+
+`scrubFolded(text, mode?, maxChars?)` folds the text, detects over the folded
+text, and splices the *original*, so a fold can only reveal a match, never
+rewrite unrelated bytes.
+
+## Sensitive keys
+
+`CompiledKeyMatcher` decides whether a metadata key names something sensitive —
+the question a telemetry pipeline answers per attribute before it scrubs the
+value. `matchMode` is `"segment"` by default: a key matches one
+separator-delimited segment of the path, so `tokenizer.version` stays clear
+while `http.request.header.token` fires:
+
+```ts
+import { CompiledKeyMatcher } from "@azx-pbc/tors";
+
+using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+matcher.isSensitive("http.request.header.token"); // true
+matcher.isSensitive("tokenizer.version");         // false
+matcher.matchingKey("http.request.header.token"); // "token" — the entry it matched
+```
+
+## Disposal
+
+A compiled handle holds memory on the WebAssembly heap that JavaScript's
+garbage collector cannot reclaim, so it must be released explicitly.
+`using` (both runtimes) releases it however the block exits — the block calls
+the handle's `[Symbol.dispose]()`, which is `free()` under another name:
+
+```ts
+using redactor = CompiledRedactor.fromRules(rules);
+// ... scan as many texts as the batch holds; disposal runs at the block's end
+```
+
+A caller managing the lifetime by hand calls `free()` in a `finally`. Releasing
+twice is harmless — a double `free()` is a no-op — and every call on a released
+handle fails immediately with `handle_disposed`, before anything reaches the
+freed memory:
+
+```ts
+const redactor = CompiledRedactor.fromRules(rules);
+redactor.free();
+redactor.free(); // no-op
+redactor.scrub("sk-abc12345");
+// TorsError: code "handle_disposed" — compile a new redactor instead
+```
+
+## Errors
+
+Every failure is a `TorsError` with a stable `code` — match on the code, not
+the message. The taxonomy is closed:
+
+| code | meaning |
+|---|---|
+| `argument_not_utf8` | a string argument holds a lone surrogate and has no UTF-8 spelling |
+| `invalid_argument` | a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; unfold coordinates are empty or out of bounds |
+| `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
+| `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
+| `invalid_rule` | an unknown rule or other closed-vocabulary name |
+| `invalid_mode` | an unknown fold or strip mode name |
+| `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
+| `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
+| `handle_disposed` | a compiled handle was used after `free()` |
+| `internal_error` | the engine refused a state it should never reach |
+| `wasm_unavailable` | the compiled module could not be loaded (a bundled build that inlined it) |
+| `wasm_error` | the compiled module itself failed |
+| `unsupported_runtime` | a browser/worker/edge-light build resolved the stub entry point |
+
+The union is deliberately open: a code a later release adds still arrives as a
+`TorsError`, so handle the codes you know and treat the rest as a rejection.
+
+## Bundling
+
+Keep the package external so `dist/pkg/` (the compiled module) travels beside
+it in a server bundle: `serverExternalPackages: ["@azx-pbc/tors"]` in
+`next.config.*`, `external: ["@azx-pbc/tors"]` in esbuild and Bun, or
+`ssr: { external: ["@azx-pbc/tors"] }` in Vite.
+A bundled build that inlined the package fails with `wasm_unavailable` and the
+same instruction in its message. A browser, Edge, or service-worker build
+resolves the manifest's `browser` condition, which throws
+`TorsError("unsupported_runtime", …)` at import.
+
+## Dependency discipline
+
+The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
+build over `tors-core`'s `redaction,utf16` feature graph: four direct
+dependencies (tors-core, serde, serde_json, wasm-bindgen), and zero forbidden
+crates in the active normal dependency graph (`cargo tree --manifest-path
+tors-wasm/Cargo.toml -e normal`). Its fourth independent lock goes through the
+same `cargo deny` license, advisory, ban, and source gate as the rest of the
+repository. See [Dependencies and licensing](dependencies.md).

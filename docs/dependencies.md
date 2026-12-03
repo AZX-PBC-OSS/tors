@@ -235,7 +235,20 @@ The WASM crate resolves a FOURTH independent lock (`tors-wasm/Cargo.lock`,
 tors-wasm/Cargo.toml's header), gated by its own pass in the same lint job
 and in `make deny`: it resolves the lean `redaction,utf16` graph the
 `@azx-pbc/tors` binding ships, and release-lock-sync.yml keeps its version
-field fresh.
+field fresh. That shipped graph is four direct dependencies — `tors-core`
+(path dependency, `default-features = false`, features `redaction,utf16`),
+`serde`, `serde_json`, and `wasm-bindgen` — and the active normal dependency
+tree (`cargo tree --manifest-path tors-wasm/Cargo.toml -e normal`) resolves
+zero forbidden crates: no pyo3, rand, getrandom, regex, unicode-normalization,
+jiff, jsonschema, or document engines ride along. (The committed lock does
+carry `proptest`, `rand`, and `getrandom`: Cargo records a resolved package's
+optional dependencies whether or not an enabled feature elects them, and
+`const-hex` — a `tors-core` normal dependency — declares `proptest` optional
+behind its own `__fuzzing` feature, which nothing here enables, so no build
+graph elects the three. The gate's SPDX evaluation covers them all the same.)
+The npm package itself is zero-runtime-dependency TypeScript over that one
+compiled module (`@azx-pbc/tors`, documented in
+[Node and Bun (WASM)](wasm.md)).
 
 Two documents-tree entries the engine tree forced into `deny.toml`:
 `CC0-1.0` is allowlisted (`tiny-keccak` 2.0.2, public-domain-equivalent,

@@ -25,6 +25,7 @@ nav:
   - Home: index.md
   - API reference: api.md
   - Documents: documents.md
+  - Node and Bun (WASM): wasm.md
   - Performance: performance.md
   - Cache proof: cache-proof.md
   - Async use: async.md

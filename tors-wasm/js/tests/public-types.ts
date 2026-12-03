@@ -26,16 +26,21 @@ unfoldSpans(folded, [{ rule: "credential", label: "secret", start: 1, end: 2 }])
 unfoldSpans(folded, [{ type: "aws_access_key", start: 1, end: 2 }]);
 unfoldSpans(folded, [[0, 1]]);
 unfoldSpans(folded, [{ type: "aws_access_key", start: 1, end: 2 }, [0, 1]]);
+// Mapping preserves the input's element type, including compiled-span metadata.
+const mappedCompiled: CompiledSpan[] = unfoldSpans(folded, [compiled]);
+void mappedCompiled;
 
 // Every rule kind is a `RuleSpec`, and a builder's own kind narrows it.
 const rules: readonly RuleSpec[] = [
   Rule.builtin("jwt", "log:jwt_tokens", { stage: 2 }),
   Rule.prefix("sk", ["sk-"], { minTail: 4, replace: Replace.maskCapture() }),
   Rule.segment("marker", [Seg.literal("abc"), Seg.run("hex", { min: 8 })]),
-  Rule.context("dob", ["dob"], [Seg.digits(2), Seg.literal("/"), Seg.digits(4)], {
-    redactTarget: "full",
-    validator: "calendar_date",
-  }),
+  Rule.context(
+    "dob",
+    ["dob"],
+    [Seg.digits(2), Seg.literal("/"), Seg.digits(2), Seg.literal("/"), Seg.digits(4)],
+    { redactTarget: "full", validator: "calendar_date" },
+  ),
   Rule.kv("password", ["password"], {
     keyMatch: "segment",
     anchors: ["query"],

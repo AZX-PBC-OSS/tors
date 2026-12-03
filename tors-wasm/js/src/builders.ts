@@ -17,9 +17,12 @@
  *     tailCharset: "token_dot",
  *     replace: Replace.maskCapture(),
  *   }),
- *   Rule.context("dob", ["dob"], [Seg.digits(2), Seg.literal("/"), Seg.digits(2)], {
- *     validator: "calendar_date",
- *   }),
+ *   Rule.context(
+ *     "dob",
+ *     ["dob"],
+ *     [Seg.digits(2), Seg.literal("/"), Seg.digits(2), Seg.literal("/"), Seg.digits(4)],
+ *     { validator: "calendar_date" },
+ *   ),
  * ]);
  * ```
  *

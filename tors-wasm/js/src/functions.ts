@@ -191,7 +191,7 @@ export function foldWithOffsets(text: string, mode?: FoldMode, maxChars?: number
 export function unfoldSpans<T extends SpanInput>(
   folded: FoldedText,
   spans: readonly T[],
-): SpanInput[] {
+): T[] {
   assertValidUtf16(folded.text, "folded.text");
   const document = JSON.stringify({
     text: folded.text,
@@ -200,7 +200,9 @@ export function unfoldSpans<T extends SpanInput>(
   });
   const spansJson = jsonText(spans, "the spans");
   const answer = translated(() => wasmModule().unfold_spans_json(document, spansJson));
-  return spanListOf(answer, "unfoldSpans");
+  // The mapper preserves pair/object shape and every extra object field; the parser
+  // validated the mapped coordinates. Restore the input element type JSON erases.
+  return spanListOf(answer, "unfoldSpans") as T[];
 }
 
 /**

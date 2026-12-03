@@ -120,11 +120,21 @@ jobs:
         # the wall clock, which wasm has no ambient source for: the file list
         # is exactly the set of modules that graph compiles, so it moves with
         # lib.rs's gating.
+        #
+        # The second `cargo tree` covers `tors-wasm`'s OWN normal graph: the
+        # crate is not a workspace member, so the root graph above cannot see
+        # the edges the shipped WASM module is built from, and `cargo deny` has
+        # no crate deny-list to name-check them.
         run: |
           set -e
           tree=$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none)
           if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) " <<<"$tree"; then
             echo "::error::the lean redaction,utf16 library graph contains a forbidden crate"
+            exit 1
+          fi
+          wasm_tree=$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none)
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) " <<<"$wasm_tree"; then
+            echo "::error::the tors-wasm normal graph contains a forbidden crate"
             exit 1
           fi
           if grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs; then

@@ -124,7 +124,8 @@ const REPAIR =
 const BUNDLED =
   "If a bundler produced this build, keep `@azx-pbc/tors` external so its `dist/pkg/` " +
   'directory travels beside the module: `serverExternalPackages: ["@azx-pbc/tors"]` in ' +
-  "next.config.*, or `external: [\"@azx-pbc/tors\"]` in esbuild, Vite and Bun.";
+  "next.config.*, `external: [\"@azx-pbc/tors\"]` in esbuild and Bun, or " +
+  "`ssr: { external: [\"@azx-pbc/tors\"] }` in Vite.";
 
 /** Whether `cause` is the runtime saying it could not resolve the module at all. */
 function resolutionFailure(cause: unknown): boolean {

@@ -44,12 +44,12 @@ check: lint test
 # Cargo.locks (the base and payload manifests declare pyo3 separately, and
 # dependabot updates them as separate cargo directories — a skew would break
 # the abi3 symbol contract between the wheels). publish.yml's
-# version-lockstep job asserts the pyproject/pin half of this at publish time;
-# this target runs the FULL set at PR time, before anything is built, so a
-# hand-bump or a skew dependabot left behind fails the pre-PR gate instead of
-# surfacing in the release job. The four wheel manifests' extraction spells
-# mirror that job's exactly (first `version = ` line — [package]/[project]
-# lead every one of them).
+# version-lockstep job re-checks the base/payload pyprojects, pin, pyo3 parity,
+# and npm surfaces at publish time; this target runs the FULL set at PR time,
+# before anything is built, so a hand-bump or a skew dependabot left behind
+# fails the pre-PR gate instead of surfacing in the release job. The shared
+# extraction spells match (the first `version = ` line, with [package]/[project]
+# leading each manifest).
 #
 # The three JSON surfaces are parsed, not grepped: tors-wasm/js/package-lock.json
 # carries the package version twice (top-level `version` and
@@ -181,6 +181,12 @@ lint: check-version
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
 	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
+	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
+	# needs its own call: the crate is deliberately not a workspace member
+	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
+	# dependency edges the shipped WASM module is built from, and `cargo deny`
+	# has no crate deny-list to name-check them either.
+	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
 	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links

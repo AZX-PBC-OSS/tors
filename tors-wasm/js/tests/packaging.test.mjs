@@ -20,6 +20,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -92,6 +93,11 @@ test("importing the package and reading its constants loads no WebAssembly", asy
     assert.equal(error.code, "wasm_unavailable");
     assert.match(error.message, /tors_wasm\.cjs/, "the message names the artefact that is missing");
     assert.match(error.message, /external/, "a resolution failure carries the bundler hint");
+    assert.match(
+      error.message,
+      /ssr:\s*\{\s*external:\s*\["@azx-pbc\/tors"\]/,
+      "the Vite hint names its SSR setting, not esbuild/Bun's top-level option",
+    );
     assert.match(
       error.message,
       /npm --prefix tors-wasm\/js run build/,
@@ -349,6 +355,34 @@ test("the published module is the build output and is inside its size budget", (
   assert.ok(
     BUDGET.baselineBytes <= BUDGET.budgetBytes,
     "the budget is a ceiling above the measured baseline, not below it",
+  );
+});
+
+test("npm pack ships the compiled pair and only the declared package surface", () => {
+  const run = spawnSync("npm", ["pack", "--dry-run", "--json"], {
+    cwd: PACKAGE,
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.equal(run.error, undefined, `npm pack did not finish: ${run.error?.message}`);
+  assert.equal(run.status, 0, run.stderr);
+  const [packed] = JSON.parse(run.stdout);
+  const paths = packed.files.map((file) => file.path).sort();
+  const generated = readdirSync(join(PACKAGE, "src"))
+    .filter((name) => name.endsWith(".ts"))
+    .flatMap((name) => [`dist/${name.slice(0, -3)}.js`, `dist/${name.slice(0, -3)}.d.ts`]);
+  const expected = [
+    ...generated,
+    "dist/pkg/tors_wasm.cjs",
+    "dist/pkg/tors_wasm_bg.wasm",
+    "README.md",
+    "LICENSE",
+    "package.json",
+  ].sort();
+  assert.deepEqual(
+    paths,
+    expected,
+    "the tarball must contain exactly current sources' output, the compiled pair, and package metadata",
   );
 });
 
