@@ -33,7 +33,18 @@
           "type": "toml",
           "path": "tors-documents/pyproject.toml",
           "jsonpath": "$.project.version"
-        }
+        },
+        {
+          "type": "toml",
+          "path": "tors-wasm/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "json",
+          "path": "tors-wasm/js/package.json",
+          "jsonpath": "$.version"
+        },
+        "tors-wasm/js/src/constants.ts"
       ]
     }
   }

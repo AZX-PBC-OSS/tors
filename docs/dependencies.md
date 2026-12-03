@@ -231,6 +231,12 @@ pass). First pass over that lock caught two real entries: the `NCSA`
 allowlist addition above, and the fuzz crate itself declaring no `license`
 field (now `MIT`, the repo's own).
 
+The WASM crate resolves a FOURTH independent lock (`tors-wasm/Cargo.lock`,
+tors-wasm/Cargo.toml's header), gated by its own pass in the same lint job
+and in `make deny`: it resolves the lean `redaction,utf16` graph the
+`@azx-pbc/tors` binding ships, and release-lock-sync.yml keeps its version
+field fresh.
+
 Two documents-tree entries the engine tree forced into `deny.toml`:
 `CC0-1.0` is allowlisted (`tiny-keccak` 2.0.2, public-domain-equivalent,
 pulled by html-to-markdown-rs's `compile-time-rng` ahash feature; it is not

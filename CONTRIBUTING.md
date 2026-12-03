@@ -109,10 +109,13 @@ by name, not version: a mismatched pair would install side by side silently.
 Drift is therefore a build failure, not a user-visible bug.
 
 Release-please owns every version: the release PR it opens from Conventional
-Commits bumps `pyproject.toml`, `Cargo.toml`, `tors-documents/Cargo.toml`, and
-`tors-documents/pyproject.toml` together (`release-please-config.json`'s
-`extra-files`), and `release-lock-sync.yml` refreshes `uv.lock` and both
-`Cargo.lock`s on the PR itself. Never hand-bump any of the four files.
+Commits bumps `pyproject.toml`, `Cargo.toml`, `tors-documents/Cargo.toml`,
+`tors-documents/pyproject.toml`, `tors-wasm/Cargo.toml`,
+`tors-wasm/js/package.json`, and `tors-wasm/js/src/constants.ts` together
+(`release-please-config.json`'s `extra-files`), and `release-lock-sync.yml`
+refreshes `uv.lock`, the three `Cargo.lock`s, and
+`tors-wasm/js/package-lock.json` on the PR itself. Never
+hand-bump any of those files.
 
 Merging the release PR cuts the tag but does not publish: a tag cut with
 `GITHUB_TOKEN` cannot start a workflow run (see `release-please.yml`'s header,

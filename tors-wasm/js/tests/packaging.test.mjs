@@ -15,7 +15,15 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -259,6 +267,55 @@ test("the browser, edge and worker conditions resolve the unsupported-runtime st
   assert.match(output, /TorsError/);
   assert.match(output, /unsupported_runtime/);
   assert.doesNotMatch(output, /SyntaxError|export.*not found/i, "every public name is linked");
+});
+
+test("release lock sync rewrites both npm lockfile versions", () => {
+  const workflow = readFileSync(
+    join(PACKAGE, "../../.github/workflows/release-lock-sync.yml"),
+    "utf8",
+  );
+  const command = workflow.match(
+    /^\s*(\(cd tors-wasm\/js && npm install --package-lock-only --ignore-scripts\))$/m,
+  )?.[1];
+  assert.ok(command, "the release workflow's npm lock refresh is missing or changed directory");
+
+  const root = mkdtempSync(join(tmpdir(), "tors-release-lock-"));
+  try {
+    const packageRoot = join(root, "tors-wasm/js");
+    mkdirSync(packageRoot, { recursive: true });
+    const released = "999.0.0";
+    const manifest = { ...MANIFEST, version: released };
+    delete manifest.devDependencies;
+    writeFileSync(join(packageRoot, "package.json"), JSON.stringify(manifest, null, 2));
+    writeFileSync(
+      join(packageRoot, "package-lock.json"),
+      JSON.stringify({
+        name: MANIFEST.name,
+        version: MANIFEST.version,
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": { name: MANIFEST.name, version: MANIFEST.version, license: MANIFEST.license },
+        },
+      }),
+    );
+
+    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", command], {
+      cwd: root,
+      env: { ...process.env, npm_config_offline: "true" },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+
+    assert.equal(run.error, undefined, `npm lock sync did not finish: ${run.error?.message}`);
+    assert.equal(run.status, 0, run.stderr);
+    const lock = JSON.parse(readFileSync(join(packageRoot, "package-lock.json"), "utf8"));
+    assert.equal(lock.version, released);
+    assert.equal(lock.packages[""].version, released);
+    assert.equal(existsSync(join(packageRoot, "node_modules")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the public version function answers the compiled module's version", async () => {

@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parent.parent
+
+
+def _ci_job(name: str) -> str:
+    """The ci.yml job block, from its key to the next job key."""
+
+    workflow = (_REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    blocks = re.split(r"(?m)^  (?=[a-z][a-z0-9-]*:)", jobs)
+    matches = [block for block in blocks if block.startswith(f"{name}:")]
+    assert len(matches) == 1, f"ci.yml no longer has exactly one {name} job"
+    return matches[0]
 
 
 def _lean_graph_script() -> str:
@@ -51,6 +63,54 @@ def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
         "the forbidden-crate grep failed, but the following clean clock grep "
         "masked it and the workflow step exited zero"
     )
+
+
+def test_the_ci_wasm_lane_covers_every_tors_wasm_gate() -> None:
+    """tors-wasm is gated in CI, not merely buildable locally.
+
+    The `lint` job carries the source gates every other crate gets (fmt, clippy
+    and cargo-deny through the crate's own standalone manifest), and
+    `wasm-node` carries the lane `make wasm-test` reproduces: host cargo test,
+    the release wasm-pack build, then the npm package's check/build/test over
+    the bundled artifact. A step dropped or renamed here leaves the module
+    ungated while the workflow still goes green.
+    """
+    lint = _ci_job("lint")
+    wasm = _ci_job("wasm-node")
+
+    assert "run: cargo fmt --check --manifest-path tors-wasm/Cargo.toml" in lint
+    assert (
+        "run: cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml"
+        " -- -D warnings" in lint
+    )
+    # The cargo-deny action takes the manifest as an input, not a run command.
+    assert "manifest-path: tors-wasm/Cargo.toml" in lint
+
+    assert "runs-on: ubuntu-latest" in wasm
+    assert "needs: [lint]" in wasm
+    assert re.search(r"^\s+timeout-minutes: \d+$", wasm, re.MULTILINE)
+    assert re.search(r'^\s+node-version: "24"$', wasm, re.MULTILINE)
+    assert "targets: wasm32-unknown-unknown" in wasm
+    assert "run: cargo install wasm-pack --locked" in wasm
+    actions = re.findall(r"^\s+uses: (\S+)", wasm, re.MULTILINE)
+    assert actions
+    assert all(re.search(r"@[0-9a-f]{40}$", action) for action in actions)
+
+    commands = (
+        "cargo test --locked --manifest-path tors-wasm/Cargo.toml",
+        "wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release",
+        "run: npm ci",
+        "run: npm run check",
+        "run: npm run build",
+        "run: npm test",
+    )
+    positions = [wasm.index(command) for command in commands]
+    assert positions == sorted(positions), (
+        "the wasm-node steps are missing or out of order (the build must precede "
+        "npm test, whose size-budget cell measures the bundled artifact)"
+    )
+    for command in commands[2:]:
+        assert f"working-directory: tors-wasm/js\n        {command}" in wasm
 
 
 def _makefile_fuzz_targets() -> list[str]:

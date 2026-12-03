@@ -43,12 +43,17 @@ jobs:
         # top of it. rust-cache already keys per job on the lockfile. sccache is wired
         # where it does pay: the local edit/compile loop, via the Makefile (which does
         # the same: sccache locally, no compiler cache in CI). The workspaces list adds
-        # tors-documents/target: the payload crate is deliberately NOT a cargo workspace
+        # tors-documents: the payload crate is deliberately NOT a cargo workspace
         # member (its Cargo.toml's header), so it builds into its own target dir the
-        # root key would never cache; the same reason the fuzz job maps fuzz/ below.
+        # root key would never cache; the same reason the fuzz job maps fuzz/ below,
+        # and the wasm-node job maps tors-wasm/ (the third standalone manifest). The
+        # second half of each entry is resolved RELATIVE to the workspace path, so a
+        # standalone crate's own target dir is spelled `-> target`, not
+        # `-> <crate>/target` (which would name `<crate>/<crate>/target` and cache
+        # nothing).
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> tors-documents/target"
+          workspaces: ". -> target\ntors-documents -> target\ntors-wasm -> target"
 
       - name: Cargo fmt
         run: cargo fmt --check
@@ -64,6 +69,12 @@ jobs:
         # workspace member (the fuzz-crate precedent), so the root fmt gate
         # never sees it either; `make lint` runs this same line locally.
         run: cargo fmt --check --manifest-path tors-documents/Cargo.toml
+
+      - name: Cargo fmt (wasm crate)
+        # The third standalone manifest (the fuzz/documents precedent), and the
+        # one whose sources the root fmt gate never sees either. `make lint`
+        # runs this same line locally.
+        run: cargo fmt --check --manifest-path tors-wasm/Cargo.toml
 
       - name: Version lockstep
         # The Makefile's local lint prerequisite must gate the PR too: this
@@ -130,6 +141,13 @@ jobs:
         # compiles the engine surface.
         run: cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
 
+      - name: Cargo clippy (wasm crate)
+        # The WASM binding crate's pure-Rust cores, through its own manifest
+        # (not a workspace member, the fuzz/documents precedent): host-target
+        # clippy, the configuration the wasm-node job's `cargo test` builds.
+        # `make lint` runs this same line locally.
+        run: cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
+
       - name: Cargo deny (licenses, advisories, bans, sources)
         # The repo-wide, permanent licensing gate (spec v0.4 item 6): the
         # permissive-only allowlist and the advisory/ban/source policy live in
@@ -164,6 +182,16 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: fuzz/Cargo.toml
+          command-arguments: licenses advisories bans sources
+
+      - name: Cargo deny (wasm crate lock)
+        # The FOURTH independent lockfile: tors-wasm/ resolves its own
+        # Cargo.lock for the lean graph the npm package ships, which none of
+        # the three passes above reads. `make deny` runs the same line
+        # locally.
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: tors-wasm/Cargo.toml
           command-arguments: licenses advisories bans sources
 
       - name: Rustdoc (full Rust library)
@@ -242,7 +270,7 @@ jobs:
         # workspaces list covers the payload crate's own target dir.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> tors-documents/target"
+          workspaces: ". -> target\ntors-documents -> target"
 
       - name: Cargo check (base graph)
         # Every module is feature-gated, so this is the empty library plus its
@@ -295,7 +323,7 @@ jobs:
         # leg pays a cold engine-tree build per run.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> tors-documents/target"
+          workspaces: ". -> target\ntors-documents -> target"
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -363,7 +391,7 @@ jobs:
         # tors-documents/target.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> tors-documents/target"
+          workspaces: ". -> target\ntors-documents -> target"
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -416,6 +444,78 @@ jobs:
         # b64 battery's recorded gh-145264 divergences, should this stdlib
         # predate the fix) surface in the log.
         run: uv run --no-sync pytest -q -rP -m timing
+
+  wasm-node:
+    # The Node lane for `@azx-pbc/tors`: the binding crate's host `cargo test`
+    # (the pure-Rust cores, no WASM runtime), the release wasm-pack build
+    # (its wasm-opt profile lives in tors-wasm/Cargo.toml), and the TypeScript
+    # package's own tsc check, bundle, and node:test suite. Order matters: the
+    # size-budget test measures the wasm-opt output and the packaging tests
+    # load dist/, which `npm run build` bundles out of pkg/.
+    #
+    # Gated on `lint` like the Python lanes: that job runs the same crate's
+    # fmt/clippy/deny steps and fails in minutes, while these build-and-test
+    # steps stay well under the matrix legs' measured ~11 min (the test-heavy
+    # job's note), so the edge adds nothing to the critical path on a green run
+    # and skips the whole lane when lint is already red.
+    needs: [lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (wasm32 target)
+        # The host target runs `cargo test`; wasm32-unknown-unknown is what
+        # wasm-pack compiles. Stable, matching the lint and test lanes.
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        # Same choice as the lint job's cache step (rationale there). Only the
+        # wasm crate's target dir is built here, so only it is mapped.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "tors-wasm -> target"
+
+      - name: Install Node
+        # The package declares engines.node >=22 and is verified on 24. The
+        # npm cache keys on the committed lockfile. `npm ci` enforces
+        # dependency/lock agreement; lint's check-version gate has already
+        # enforced the lockfile's two release-version fields before this job.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tors-wasm/js/package-lock.json
+
+      - name: Cargo test (host)
+        run: cargo test --locked --manifest-path tors-wasm/Cargo.toml
+
+      - name: Install wasm-pack
+        # The fuzz-smoke job's precedent (`cargo install --locked`): wasm-pack
+        # has no first-party action, and this repo pins actions to SHAs rather
+        # than trusting a third party's release tag.
+        run: cargo install wasm-pack --locked
+
+      - name: Build the WASM module
+        run: wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+
+      - name: Install dependencies
+        working-directory: tors-wasm/js
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: tors-wasm/js
+        run: npm run check
+
+      - name: Build the package
+        working-directory: tors-wasm/js
+        run: npm run build
+
+      - name: Test
+        working-directory: tors-wasm/js
+        run: npm test
 
   fuzz-smoke:
     # A cheap regression net, not a real fuzzing campaign: 15s per target

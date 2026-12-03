@@ -1,15 +1,16 @@
 # Keeps release-please PRs shippable: release-please bumps versions in
-# pyproject.toml/Cargo.toml (root and tors-documents/) without refreshing
-# uv.lock/Cargo.lock, so every release tag ships stale locks, which breaks
-# docs CI (`uv sync --locked`) on the merge commit and trips `cargo publish`'s
-# clean-tree gate in publish.yml. Its extra-files bumps also never touch the
-# `tors-documents==X.Y.*` extra pin in pyproject.toml (jsonpath targets
-# version lines only), which would drift a minor behind on every minor bump
-# and hand the publish.yml assert a release PR to reject. This workflow
-# rewrites the pin to the release's version, runs `uv lock` plus lock-writing
-# cargo passes on the release PR itself, and pushes any resulting sync into
-# the PR branch, so the tag release-please cuts already carries fresh locks
-# and a fresh pin.
+# pyproject.toml/Cargo.toml (root, tors-documents/ and tors-wasm/) without
+# refreshing uv.lock or any of the three Cargo.locks, and it bumps
+# tors-wasm/js/package.json and src/constants.ts without touching
+# package-lock.json, so every release tag ships stale locks, which breaks docs CI (`uv sync --locked`) on
+# the merge commit and trips `cargo publish`'s clean-tree gate in publish.yml.
+# Its extra-files bumps also never touch the `tors-documents==X.Y.*` extra pin
+# in pyproject.toml (jsonpath targets version lines only), which would drift a
+# minor behind on every minor bump and hand the publish.yml assert a release PR
+# to reject. This workflow rewrites the pin to the release's version, runs
+# `uv lock` plus lock-writing cargo and npm passes on the release PR itself,
+# and pushes any resulting sync into the PR branch, so the tag release-please
+# cuts already carries fresh locks and a fresh pin.
 #
 # Same-repo branch only (release-please--branches--main): pushing to a
 # fork's branch would fail, and release-please never opens forks here.
@@ -81,6 +82,17 @@ jobs:
           # payload ships as a wheel, never via cargo publish, so nothing
           # ever gates on its lock beyond freshness).
           cargo metadata --manifest-path tors-documents/Cargo.toml --format-version 1 > /dev/null
+          # The WASM crate's lock, the same doctrine again: it is the fourth
+          # independent lockfile, and the graph it pins is the one npm
+          # consumers get.
+          cargo metadata --manifest-path tors-wasm/Cargo.toml --format-version 1 > /dev/null
+          # The npm lock is a lockfile too, so it rides here rather than in
+          # release-please's extra-files: npm's own resolver rewrites both
+          # version fields it carries (`version` and `packages[""].version`)
+          # from the bumped package.json. --package-lock-only confines it to
+          # the lock (no node_modules), and --ignore-scripts keeps install
+          # hooks off the release lane.
+          (cd tors-wasm/js && npm install --package-lock-only --ignore-scripts)
       - name: Push the sync back into the release PR
         # HEAD_REF through the environment, not inline: github.head_ref is
         # attacker-influenceable text (actionlint's script-injection rule),
@@ -88,12 +100,12 @@ jobs:
         env:
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          if git diff --exit-code -- pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock; then
+          if git diff --exit-code -- pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock tors-wasm/js/package-lock.json; then
             echo "lockfiles and documents pin already fresh, nothing to push"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock
+          git add pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock tors-wasm/js/package-lock.json
           git commit -m "chore: sync lockfiles and documents pin to the release versions"
           git push origin HEAD:"$HEAD_REF"

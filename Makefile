@@ -30,43 +30,64 @@ endif
 
 .DEFAULT_GOAL := check
 
-.PHONY: check install dev lint check-version test bench fmt deny gen-html-table gen-documents fuzz fuzz-quick
+.PHONY: check install dev lint check-version test bench fmt deny wasm wasm-test gen-html-table gen-documents fuzz fuzz-quick
 
 # The full CONTRIBUTING.md "Before you open a PR" gate (the standard
 # aggregate-target pattern: one `check` target wrapping the whole list).
 check: lint test
-# Version lockstep across the seven release-please-managed version surfaces
-# CONTRIBUTING.md's "Never hand-bump any of the four files" rule protects:
-# the two wheels' pyproject.tomls, the two crates' Cargo.tomls, the extra's
-# `tors-documents==X.Y.*` pin, .release-please-manifest.json, and pyo3
-# parity between the two independent Cargo.locks (the base and payload
-# manifests declare pyo3 separately, and dependabot updates them as separate
-# cargo directories — a skew would break the abi3 symbol contract between
-# the wheels). publish.yml's version-lockstep job asserts the pyproject/pin
-# half of this at publish time; this target runs the FULL set at PR time,
-# before anything is built, so a hand-bump or a skew dependabot left behind
-# fails the pre-PR gate instead of surfacing in the release job. The
-# extraction spells mirror that job's exactly (first `version = ` line per
-# manifest — [package]/[project] lead every one of the four).
+# Version lockstep across every release-please-managed version surface
+# CONTRIBUTING.md's "Never hand-bump any of the files" rule protects: the two
+# wheels' pyproject.tomls, the three crates' Cargo.tomls, the WASM npm
+# package, its public TypeScript VERSION and its lockfile, the extra's
+# `tors-documents==X.Y.*` pin, .release-please-manifest.json, and pyo3 parity
+# between the two independent
+# Cargo.locks (the base and payload manifests declare pyo3 separately, and
+# dependabot updates them as separate cargo directories — a skew would break
+# the abi3 symbol contract between the wheels). publish.yml's
+# version-lockstep job asserts the pyproject/pin half of this at publish time;
+# this target runs the FULL set at PR time, before anything is built, so a
+# hand-bump or a skew dependabot left behind fails the pre-PR gate instead of
+# surfacing in the release job. The four wheel manifests' extraction spells
+# mirror that job's exactly (first `version = ` line — [package]/[project]
+# lead every one of them).
+#
+# The three JSON surfaces are parsed, not grepped: tors-wasm/js/package-lock.json
+# carries the package version twice (top-level `version` and
+# `packages[""].version`) and also carries every dependency's version, so a
+# line-shaped sed spell cannot say which field it read. Cargo likewise parses the
+# standalone TOML manifest (`--no-deps --frozen` performs no fetch, build, or lock
+# write); sed would accept malformed TOML whose version line remained intact. A
+# parse failure exits non-zero with the parser's cause above the message below.
+# The TypeScript constant is the marked line release-please's generic updater
+# owns, so the same line-shaped extraction as the other text surfaces is exact.
 check-version:
 	@set -e; \
 	base_py=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' pyproject.toml | head -n1); \
 	base_rs=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -n1); \
 	payload_py=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' tors-documents/pyproject.toml | head -n1); \
 	payload_rs=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' tors-documents/Cargo.toml | head -n1); \
+	wasm_rs=$$(cargo metadata --manifest-path tors-wasm/Cargo.toml --format-version 1 --no-deps --frozen | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])') || wasm_rs=; \
+	wasm_js=$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' tors-wasm/js/package.json) || wasm_js=; \
+	wasm_ts=$$(sed -n 's/^export const VERSION: string = "\(.*\)";.*x-release-please-version.*$$/\1/p' tors-wasm/js/src/constants.ts | head -n1); \
+	npm_lock=$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' tors-wasm/js/package-lock.json) || npm_lock=; \
+	npm_lock_pkg=$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["packages"][""]["version"])' tors-wasm/js/package-lock.json) || npm_lock_pkg=; \
 	pin=$$(sed -n 's/^documents = \["tors-documents==\(.*\)\.\*"\]$$/\1/p' pyproject.toml | head -n1); \
 	manifest=$$(sed -n 's/^  "\.": "\(.*\)"$$/\1/p' .release-please-manifest.json); \
 	pyo3_root=$$(sed -n '/^name = "pyo3"$$/{n;s/^version = "\(.*\)"$$/\1/p;}' Cargo.lock); \
 	pyo3_payload=$$(sed -n '/^name = "pyo3"$$/{n;s/^version = "\(.*\)"$$/\1/p;}' tors-documents/Cargo.lock); \
 	if [ -z "$$base_py" ] || [ -z "$$base_rs" ] || [ -z "$$payload_py" ] || \
-	   [ -z "$$payload_rs" ] || [ -z "$$pin" ] || [ -z "$$manifest" ] || \
-	   [ -z "$$pyo3_root" ] || [ -z "$$pyo3_payload" ]; then \
-		echo "version lockstep input missing or unparseable: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py pin=$$pin .release-please-manifest.json=$$manifest pyo3 root=$$pyo3_root payload=$$pyo3_payload" >&2; \
+	   [ -z "$$payload_rs" ] || [ -z "$$wasm_rs" ] || [ -z "$$wasm_js" ] || \
+	   [ -z "$$wasm_ts" ] || [ -z "$$npm_lock" ] || [ -z "$$npm_lock_pkg" ] || [ -z "$$pin" ] || \
+	   [ -z "$$manifest" ] || [ -z "$$pyo3_root" ] || [ -z "$$pyo3_payload" ]; then \
+		echo "version lockstep input missing or unparseable: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py tors-wasm/Cargo.toml=$$wasm_rs tors-wasm/js/package.json=$$wasm_js tors-wasm/js/src/constants.ts=$$wasm_ts tors-wasm/js/package-lock.json version=$$npm_lock packages[''].version=$$npm_lock_pkg pin=$$pin .release-please-manifest.json=$$manifest pyo3 root=$$pyo3_root payload=$$pyo3_payload" >&2; \
 		exit 1; \
 	fi; \
 	if [ "$$base_py" != "$$base_rs" ] || [ "$$base_py" != "$$payload_py" ] || \
-	   [ "$$base_py" != "$$payload_rs" ] || [ "$$base_py" != "$$manifest" ]; then \
-		echo "version lockstep broken: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py .release-please-manifest.json=$$manifest" >&2; \
+	   [ "$$base_py" != "$$payload_rs" ] || [ "$$base_py" != "$$wasm_rs" ] || \
+	   [ "$$base_py" != "$$wasm_js" ] || [ "$$base_py" != "$$wasm_ts" ] || \
+	   [ "$$base_py" != "$$npm_lock" ] || \
+	   [ "$$base_py" != "$$npm_lock_pkg" ] || [ "$$base_py" != "$$manifest" ]; then \
+		echo "version lockstep broken: pyproject.toml=$$base_py Cargo.toml=$$base_rs tors-documents/Cargo.toml=$$payload_rs tors-documents/pyproject.toml=$$payload_py tors-wasm/Cargo.toml=$$wasm_rs tors-wasm/js/package.json=$$wasm_js tors-wasm/js/src/constants.ts=$$wasm_ts tors-wasm/js/package-lock.json version=$$npm_lock packages[''].version=$$npm_lock_pkg .release-please-manifest.json=$$manifest" >&2; \
 		exit 1; \
 	fi; \
 	if [ "$$pin" != "$${base_py%.*}" ]; then \
@@ -129,10 +150,11 @@ dev:
 	uv sync --locked --extra documents --group docs --reinstall-package tors \
 		--reinstall-package tors-documents
 
-# The ci.yml lint job, verbatim: fmt gate (root workspace AND the fuzz
-# crate (not a workspace member, so root cargo fmt never sees it); without
-# this line the fuzz targets rot silently, truncate_ellipsis.rs had
-# already drifted), clippy in every feature configuration the crate ships
+# The ci.yml lint job, verbatim: fmt gate (root workspace AND the three
+# standalone crates (tors-documents, fuzz, tors-wasm) — none is a workspace
+# member, so root cargo fmt never sees them; without those lines the fuzz
+# targets rot silently, truncate_ellipsis.rs had already drifted), clippy in
+# every feature configuration the crate ships
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
@@ -143,11 +165,13 @@ lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
+	cargo fmt --check --manifest-path tors-wasm/Cargo.toml
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
+	cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
 	# The lean WASM-safe graph (Cargo.toml's `redaction,utf16`): the pure-Rust
 	# redaction + UTF-16 cores must compile and lint with none of the crates
 	# that make a build host- or Python-bound. `-e normal` scopes the proof to
@@ -220,20 +244,43 @@ bench:
 fmt:
 	cargo fmt
 
-# The licensing gate (the ci.yml lint job's three Cargo deny steps): the
+# The licensing gate (the ci.yml lint job's four Cargo deny steps): the
 # permissive-only license allowlist, and the advisory, ban, and source
-# policies live in deny.toml. ALL THREE lockfiles are gated: tors-documents
+# policies live in deny.toml. ALL FOUR lockfiles are gated: tors-documents
 # resolves its own independent Cargo.lock (not a workspace member; its
 # Cargo.toml's header) whose package set is not a subset of the root
 # lock's (deny.toml's [graph] comment), so the payload manifest gets its
 # own pass; fuzz/ likewise resolves its own fuzz/Cargo.lock (the
-# libFuzzer tree's advisories), which neither of the other passes reads.
+# libFuzzer tree's advisories), and tors-wasm/ its own lock for the graph it
+# ships to npm consumers; no other pass reads either.
 # Requires cargo-deny on PATH
 # (`cargo install cargo-deny --locked`, ~1min).
 deny:
 	cargo deny check licenses advisories bans sources
 	cargo deny --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
 	cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
+	cargo deny --manifest-path tors-wasm/Cargo.toml check licenses advisories bans sources
+
+# The WASM lane. `wasm` is the single build command (the release profile and
+# its wasm-opt flags live in tors-wasm/Cargo.toml); requires wasm-pack on PATH
+# (`cargo install wasm-pack --locked`) and the wasm32-unknown-unknown target
+# (`rustup target add wasm32-unknown-unknown`). The first build downloads the
+# wasm-bindgen CLI and binaryen, and `wasm-test`'s `npm ci` needs the registry:
+# this lane is not offline-capable.
+wasm:
+	wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+
+# The ci.yml `wasm-node` job, verbatim: the host cargo test over the
+# pure-Rust cores (no WASM runtime needed), the release build, then the npm
+# package's own check/build/test — the order matters, because the size-budget
+# test measures the wasm-opt output of the build and the packaging tests load
+# dist/, which `npm run build` bundles from pkg/. `npm ci` enforces the
+# dependency/lock agreement; the lockfile's two release-version fields are
+# check-version's gate (and CI reaches this lane only after lint passes).
+wasm-test:
+	cargo test --locked --manifest-path tors-wasm/Cargo.toml
+	$(MAKE) wasm
+	cd tors-wasm/js && npm ci && npm run check && npm run build && npm test
 
 # Regenerate src/html_table.rs from the RUNNING interpreter's html module
 # (tools/gen_html_table.py; the provenance line lives in the generated header).
