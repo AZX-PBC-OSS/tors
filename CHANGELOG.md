@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.20.0...v0.21.0) (2026-12-03)
+
+
+### Features
+
+* **redaction:** run scrub_log_text to a bounded fixed point in one call ([#263](https://github.com/AZX-PBC-OSS/tors/issues/263)) ([4d579f2](https://github.com/AZX-PBC-OSS/tors/commit/4d579f29979b73802a00b9ee5883be539ac94bbc))
+
+
+### Miscellaneous Chores
+
+* **python:** require 3.12+ and trim CI to 3.12/3.13/3.14 ([#261](https://github.com/AZX-PBC-OSS/tors/issues/261)) ([624930e](https://github.com/AZX-PBC-OSS/tors/commit/624930ed9b9e08fadbe928abb5738981349bbda6))
+
 ## [0.20.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.19.1...v0.20.0) (2026-12-03)
 
 
