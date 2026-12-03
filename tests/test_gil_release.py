@@ -574,7 +574,7 @@ from reference import (
 # heartbeat-gap bands over multi-MiB corpora), slow and load-sensitive, so
 # CI's matrix legs deselect it (`-m "not timing"`) and one dedicated step on
 # the 3.12 leg runs it (`-m timing`): the GIL contracts still gate every
-# push, once, instead of being paid on all five legs. Locally a bare
+# push, once, instead of being paid on every matrix leg. Locally a bare
 # ``pytest`` (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 
@@ -4901,15 +4901,15 @@ def _busy_token_counter(text: str) -> int:
     between-callbacks cell.
 
     The time budget (not a fixed iteration count) keeps every callback
-    comfortably above ``sys.getswitchinterval()`` (5ms) on any
-    interpreter speed (3.10-3.14). The mechanism: a sub-interval
-    callback starves the loop for the whole call, because the
-    worker drops and re-acquires the GIL faster than the woken loop
-    thread can take it, and ``gil_drop_request``'s fair handoff only
-    fires for callbacks that straddle the interval. Keeping every
-    callback comfortably above the interval on any interpreter speed
-    (3.10-3.14) is what makes the handoff the cell needs the one the
-    mechanism actually gives, in isolation and under load."""
+    comfortably above ``sys.getswitchinterval()`` (5ms) on any supported
+    interpreter. The mechanism: a sub-interval callback starves the loop
+    for the whole call, because the worker drops and re-acquires the GIL
+    faster than the woken loop thread can take it, and
+    ``gil_drop_request``'s fair handoff only fires for callbacks that
+    straddle the interval. Keeping every callback comfortably above the
+    interval on any supported interpreter is what makes the handoff the
+    cell needs the one the mechanism actually gives, in isolation and
+    under load."""
 
     def count(_text: str) -> int:
         deadline = time.monotonic() + 3 * sys.getswitchinterval()

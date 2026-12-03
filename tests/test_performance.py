@@ -139,7 +139,7 @@ from tors import (
 # bands and races over multi-MiB corpora), slow and load-sensitive, so CI's
 # matrix legs deselect it (`-m "not timing"`) and one dedicated step on the
 # 3.12 leg runs it (`-m timing`). The wall contracts still gate every push,
-# once, instead of being paid on all five legs. Locally a bare ``pytest``
+# once, instead of being paid on every matrix leg. Locally a bare ``pytest``
 # (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 

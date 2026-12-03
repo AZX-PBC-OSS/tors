@@ -1623,7 +1623,7 @@ def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
 # its_callbacks pins "the worst gap tracks the callbacks themselves, never
 # the whole call" with a busy counter time-budgeted at ~3x the GIL switch
 # interval per call, so every callback stays above sys.getswitchinterval()
-# (0.005s) on any interpreter (3.10-3.14). The mechanism: with a
+# (0.005s) on any supported interpreter. The mechanism: with a
 # callback-dominated wall on a small text (microsecond detach windows), a
 # callback shorter than the switch interval starves the event loop for the
 # WHOLE call (the worker drops and re-acquires the GIL faster than the
@@ -1646,7 +1646,7 @@ def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
 def test_loop_schedulable_between_callbacks_above_the_switch_interval() -> None:
     """The qualified claim's own boundary. A GIL-held callback
     time-budgeted at ~3x ``sys.getswitchinterval()`` (so it stays above
-    the interval on every interpreter 3.10-3.14) straddles the interval
+    the interval on every supported interpreter) straddles the interval
     and fires ``gil_drop_request``'s fair handoff, so the loop stays
     schedulable between callbacks on a SMALL text too: the worst gap
     tracks the callbacks, never the whole call. The sub-switch-interval

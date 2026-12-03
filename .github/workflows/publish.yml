@@ -1,5 +1,6 @@
-# Builds abi3 wheels (one per platform, valid for every Python 3.10+ per Cargo.toml's
-# `abi3-py310` feature: no per-Python-version build matrix needed) plus an sdist, then
+# Builds abi3 wheels (one per platform: Cargo.toml's `abi3-py310` feature keeps them
+# ABI-compatible with Python 3.10+, while Requires-Python >=3.12 gates installation;
+# no per-Python-version build matrix is needed) plus an sdist, then
 # publishes to PyPI via Trusted Publishing (OIDC) on a release-please tag. No PyPI API
 # token exists anywhere in this repo; `id-token: write` is the only auth it needs.
 # The same platform set builds the tors-documents payload wheel (the `tors[documents]`

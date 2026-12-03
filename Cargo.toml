@@ -20,9 +20,10 @@ name = "tors"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# abi3-py310 builds against the stable CPython ABI floor (matches requires-python in
-# pyproject.toml): one wheel per platform runs on every Python 3.10+ release rather than
-# needing a wheel built per minor version.
+# abi3-py310 builds against the stable CPython 3.10 ABI, deliberately below the
+# requires-python floor (>=3.12): one wheel per platform serves every supported 3.12+
+# interpreter rather than needing a wheel built per minor version, and requires-python
+# gates installation on the older ABI-compatible releases.
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
 # HELD pin (=`0.1.25`, via --precise in all three locks — root,
 # tors-documents/, fuzz/ — by the 2026 deps rev, #215): a deliberate hold

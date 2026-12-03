@@ -3239,7 +3239,7 @@ changed observable behavior, not just performance: a line consisting solely of s
 *other* Unicode whitespace character (`\v`, `\f`, a non-breaking space, ...) is now
 recognized as blank and normalized, where the pre-3.14 implementation only recognized
 `[ \t]` as blank-line whitespace. `tors.dedent` ships the 3.14 behavior unconditionally
-on every Python version it supports (3.10+), the same cross-version parity convention
+on every Python version it supports (3.12+), the same cross-version parity convention
 `b64_decode` uses (see its docs above): on an older interpreter, `tors.dedent` and that
 interpreter's own `textwrap.dedent` can diverge on inputs containing a non-space/tab
 whitespace-only line. Ordinary space/tab indentation, the overwhelming common case, is

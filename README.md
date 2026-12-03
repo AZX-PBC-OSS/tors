@@ -47,6 +47,8 @@ of your program on every CPython `tors` installs into.
 
 ## Install
 
+`tors` requires Python 3.12 or newer.
+
 ```sh
 pip install tors
 ```
@@ -81,7 +83,7 @@ scrubbers, with UTF-16 offsets. See [Node and Bun (WASM)](docs/wasm.md).
 The Rust cores are OS-free, so `tors` also builds for
 [Pyodide](https://pyodide.org) as a PEP 783 `pyemscripten` wheel: the
 abi3-py310 story carries over unchanged, so one wheel covers every Pyodide
-Python >= 3.10. The `WASM` workflow builds it on every push (artifact only;
+Python >= 3.12. The `WASM` workflow builds it on every push (artifact only;
 publishing to PyPI's Emscripten platform is not wired up). To build one
 locally:
 

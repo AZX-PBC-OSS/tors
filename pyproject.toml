@@ -7,7 +7,7 @@ name = "tors"
 version = "0.20.0"
 description = "Fast, GIL-free text and document operations for Python — normalization, Unicode segmentation, diffing, fuzzy matching, chunking, encoding/near-dup detection, Merkle integrity, and URL/redaction utilities, backed by Rust."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "AZX, PBC." }]
 maintainers = [{ name = "AZX, PBC." }]
@@ -25,8 +25,6 @@ keywords = [
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -133,14 +131,14 @@ markers = [
     # bands) — slow and load-sensitive. CI's matrix legs run
     # `-m "not timing"` and ONE dedicated step on the 3.12 leg runs
     # `-m timing`, so the GIL/perf contracts still gate every push without
-    # paying the lane five times; locally `pytest` (and `make test`) run
+    # paying the lane three times; locally `pytest` (and `make test`) run
     # everything, marker or not.
     "timing: measurement cell (GIL heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once on the 3.12 leg",
     # The sweep lane: the 67k-cell exhaustive structural parity battery in
     # tests/test_json_repair_parity.py (L<=6 over the structural alphabet,
     # parametrized). It is extension-parity against the json_repair oracle —
     # Python-version-independent, so CI runs it once on the 3.12 leg instead
-    # of on all five matrix legs; locally `pytest` (and `make test`) run
+    # of on all three matrix legs; locally `pytest` (and `make test`) run
     # everything, marker or not.
     "sweep: exhaustive structural parity cell — the Python-version-independent battery; CI runs it once on the 3.12 leg",
 ]
@@ -155,6 +153,17 @@ line-length = 100
 # existing noqa comments cite are all enforced, so those suppressions stay
 # meaningful.
 select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
+
+[tool.ruff.lint.per-file-ignores]
+# UP042 (StrEnum) is declined for the documents enums: they are a published
+# typing surface documented as `class X(str, Enum)` (docs/api.md and the
+# matching .pyi), and `StrEnum` changes their `str()`/`__format__` from
+# "X.MEMBER" to the member value — a user-visible behaviour change that does
+# not belong in a supported-interpreter bump. Scoped to the enum definitions
+# so the rule still guards everything else.
+"python/tors/documents/__init__.pyi" = ["UP042"]
+"tors-documents/python/tors_documents/__init__.py" = ["UP042"]
+"tors-documents/python/tors_documents/__init__.pyi" = ["UP042"]
 
 [tool.ruff.lint.isort]
 # tors (the package under test), reference (the tests' shared oracle
