@@ -21,9 +21,11 @@ extension is pinned against them exactly (
         re.IGNORECASE,
     )
     _AUTH_HEADER_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
-        r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+|Bearer[ \\t]+))"
-        r"([^\\s,;\\"'\\\\]+)",
+        r"(?<![A-Za-z0-9_])"
+        r"(?:(?P<framed>(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
+        r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+)"
+        r"|(?P<bare>(?:Bearer|Token|Basic)[ \\t]+))"
+        r"(?P<value>[^\\s,;\\"'\\\\]+)",
         re.IGNORECASE,
     )
     _OAUTH_TOKEN_RE = re.compile(
@@ -54,7 +56,12 @@ the credential-parameter mask (URI-query and libpq keyword anchors,
 IGNORECASE, ``[ \\t]*`` around the ``=``, single-quoted
 (``\\'``/``''``) / double-quoted / unquoted values), each a whole pass over
 the current text. ``auth_headers`` runs BEFORE ``jwt_tokens`` so
-``Authorization: Bearer eyJ...`` keeps its frame and masks whole; the
+``Authorization: Bearer eyJ...`` keeps its frame and masks whole, and its
+bare arm is the ONE place the quoted pattern is not the whole rule: a
+standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
+UTF-8 bytes and carries an ASCII digit, the guard
+``reference_scrub_log_text`` applies in ``_auth_headers_mask`` (the same
+pairing discipline ``secret_tokens`` below carries); the
 conninfo pass is ONE pass under THREE names
 (``uri_query_creds`` selects the ``[?&]`` anchor grammar over the five
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
@@ -156,9 +163,11 @@ QUOTED_PATTERNS: dict[str, str] = {
         + r")"
     ),
     "_AUTH_HEADER_RE": (
-        r"((?<![A-Za-z0-9_])(?:(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
-        r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+|Bearer[ \t]+))"
-        r"([^\s,;\"'\\]+)"
+        r"(?<![A-Za-z0-9_])"
+        r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
+        r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
+        r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
+        r"(?P<value>[^\s,;\"'\\]+)"
     ),
     "_OAUTH_TOKEN_RE": (
         r"((?<![A-Za-z0-9_])(?:refresh_token|refreshToken|access_token|accessToken"
@@ -677,6 +686,35 @@ _CORPUS: list[str] = [
     "sent bearer abc123 ok",
     "Basic information follows",
     "Token revocation is next",
+    # The bare arm's guards: a value must clear 16 UTF-8 BYTES and carry an
+    # ASCII digit, so prose and short/letter-only values survive while a
+    # guarded credential masks under any of the three scheme heads.
+    "bearer bond custodian",
+    "bearer of bad news",
+    "token revocation service",
+    "basic authentication reviewer",
+    "Bearer abcdefghijklmnop",
+    "Token abcdefghijklmnop",
+    "Basic abcdefghijklmnop",
+    "Bearer a12345678901234",
+    "Token a12345678901234",
+    "Basic a12345678901234",
+    "Bearer a123456789012345",
+    "Token ghp_0123456789abcdef",
+    "Basic dXNlcjpwYXNzMTIzNDU2",
+    "basic\tdXNlcjpwYXNzMTIzNDU2",
+    "Bearer " + "é" * 8 + "0",
+    "Bearer " + "é" * 7 + "0",
+    "Bearer " + "\u0660" * 16,
+    "Bearer " + "\uff15" * 16,
+    # A rejected bare candidate is not consumed: the scheme inside its value
+    # still answers at its own position.
+    "Bearer Basic dXNlcjpwYXNzMTIzNDU2",
+    "Bearer Authorization: Bearer short",
+    "aBearer a123456789012345",
+    "Ba\u017fic dXNlcjpwYXNzMTIzNDU2",
+    "To\u212aen ghp_0123456789abcdef",
+    "Bas\u0130c dXNlcjpwYXNzMTIzNDU2",
     "Authorization: Bearer\nabc",
     "Authorization: Bearer",
     "README Authorization: Bearer abc",
@@ -836,6 +874,42 @@ def _param_grid() -> list[str]:
     return out
 
 
+# The bare-scheme guard grid: the bare `auth_headers` arm is the one place the
+# grammar's pattern alone is not the whole rule (the value must also clear 16
+# UTF-8 bytes and carry an ASCII digit), so its seams are crossed here rather
+# than left to the hypothesis alphabets, which cannot spell a scheme: the byte
+# vs codepoint floor, ASCII vs Unicode digits, the scheme's IGNORECASE folds,
+# the horizontal-only separator, and the non-consuming rejection that lets a
+# scheme inside a rejected value answer at its own position (the `Bearer `
+# prefix rows). Value terminators and value-class edges are the `_CORPUS`
+# rows' job.
+_BARE_AUTH_GRID_PREFIX = ["", "x", "Bearer ", "Authorization: "]
+_BARE_AUTH_GRID_HEAD = ["Bearer", "bEaReR", "Token", "Basic", "Ba\u017fic", "To\u212aen"]
+_BARE_AUTH_GRID_SEP = [" ", "\t", "\n"]
+_BARE_AUTH_GRID_VALUE = [
+    "a" * 14 + "1",  # 15 bytes, digit
+    "a" * 15 + "1",  # 16 bytes, digit
+    "a" * 16,  # 16 bytes, no digit
+    "\u00e9" * 7 + "0",  # 15 bytes, digit
+    "\u00e9" * 8 + "0",  # 17 bytes, digit
+    "\u0660" * 16,  # 32 bytes, non-ASCII digits only
+    "dXNlcjpwYXNzMTIzNDU2",
+    "***",
+]
+
+
+def _bare_auth_grid() -> list[str]:
+    return [
+        f"{prefix}{head}{sep}{value}"
+        for prefix, head, sep, value in itertools.product(
+            _BARE_AUTH_GRID_PREFIX,
+            _BARE_AUTH_GRID_HEAD,
+            _BARE_AUTH_GRID_SEP,
+            _BARE_AUTH_GRID_VALUE,
+        )
+    ]
+
+
 # --- the needle-chain lane: K escaped DETAIL needles sharing one line ------------------
 #
 # The escaped pass's line state (line end, line start, trailing-ws start) is
@@ -904,6 +978,7 @@ _CORPUS_CASES: list[str] = (
     + _userinfo_grid()
     + _escaped_grid()
     + _param_grid()
+    + _bare_auth_grid()
     + _needle_chain_cases()
     + _userinfo_fail_cases()
     + [scrub_corpus(1024), scrub_corpus(100 * 1024), scrub_corpus(1024 * 1024)]
@@ -1178,6 +1253,8 @@ def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
     [
         ("auth_headers", "Authorization"),
         ("auth_headers", "Bearer "),
+        ("auth_headers", "Token "),
+        ("auth_headers", "Basic "),
         ("oauth_tokens", "access_token:"),
         ("oauth_tokens", "?access_token="),
         ("jwt_tokens", "eyJ"),
@@ -1187,6 +1264,8 @@ def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
     ids=[
         "authorization-flood",
         "bearer-flood",
+        "token-flood",
+        "basic-flood",
         "oauth-colon-flood",
         "oauth-eq-flood",
         "jwt-head-flood",

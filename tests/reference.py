@@ -752,16 +752,23 @@ _OAUTH_VALUE = r"[^\s,;&\"'\\]+"
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
 #: colon, the scheme, horizontal whitespace only, then the value; or a
-#: standalone ``Bearer`` credential. ``Basic``/``Token`` mask only behind
-#: the header name (standalone they would fire on ordinary prose).
+#: standalone credential whose scheme is its own head. The two arms are
+#: named because they do not share a value contract: the frame names the
+#: credential, while a bare scheme is only one word away from ordinary
+#: prose, so `_auth_headers_mask` applies the bare-scheme guards there.
 _AUTH_HEADER_RE = re.compile(
-    r"((?<![A-Za-z0-9_])"
-    r"(?:(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
-    r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+"
-    r"|Bearer[ \t]+))"
-    r"(" + _AUTH_VALUE + r")",
+    r"(?<![A-Za-z0-9_])"
+    r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
+    r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
+    r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
+    r"(?P<value>" + _AUTH_VALUE + r")",
     re.IGNORECASE,
 )
+
+#: The bare-scheme guards: a standalone ``<scheme> <value>`` masks only when
+#: the value is at least 16 UTF-8 BYTES (the scanner's byte span) and
+#: carries an ASCII digit (``is_ascii_digit``, never Unicode ``\d``).
+_BARE_AUTH_MIN_VALUE_BYTES = 16
 
 #: The RFC 6749 token parameter names (longest first), plus the camelCase
 #: spellings JSON APIs use.
@@ -929,15 +936,43 @@ LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 #: segmenters (real-newline lines, then repr()-flattened escaped runs); the
 #: protocol rules are one pass each; the three conninfo names share ONE pass
 #: (see the anchor split above), so none appears in this table, and the
-#: secret pass is one unified scan (see `_secret_tokens_mask`).
+#: secret pass is one unified scan (see `_secret_tokens_mask`). Two passes
+#: are not plain substitutions and do not appear here either: `auth_headers`
+#: (its bare arm carries the guards, see `_auth_headers_mask`) and the
+#: secret pass.
 _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
     "uri_userinfo": ((_URI_CRED_RE, r"\1:***@"),),
-    "auth_headers": ((_AUTH_HEADER_RE, r"\1***"),),
     "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
     "jwt_tokens": ((_JWT_RE, "***"),),
     "presigned_url_sigs": ((_PRESIGNED_SIG_RE, r"\1***"),),
 }
+
+
+def _auth_headers_mask(text: str) -> str:
+    """The `auth_headers` pass: the framed `Authorization:` arm masks its
+    value unconditionally (the header name identifies the credential); the
+    bare arm masks only a value that clears `_BARE_AUTH_MIN_VALUE_BYTES`
+    UTF-8 bytes and carries an ASCII digit. A rejected bare candidate is
+    NOT consumed — the scan resumes one character past its start, so a
+    scheme inside its value still answers at its own position
+    (`Bearer Basic <cred>` masks the `Basic` value)."""
+    out: list[str] = []
+    pos = 0
+    while (m := _AUTH_HEADER_RE.search(text, pos)) is not None:
+        value = m.group("value")
+        if m.group("bare") is not None and not (
+            len(value.encode("utf-8")) >= _BARE_AUTH_MIN_VALUE_BYTES
+            and any("0" <= c <= "9" for c in value)
+        ):
+            out.append(text[pos : m.start() + 1])
+            pos = m.start() + 1
+            continue
+        out.append(text[pos : m.start("value")])
+        out.append("***")
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> str:
@@ -952,7 +987,9 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
     always the shared five — the live chain's combined leftmost-first scan,
     never sequential per-anchor substitutions. The secret pass is ONE scan
     over the union of `secret_tokens` (the high-precision grammar set) and
-    `pem_key_truncated`."""
+    `pem_key_truncated`. The auth-header pass pairs its pinned pattern with
+    the bare arm's value guards, so it is one cursor scan too (see
+    `_auth_headers_mask`)."""
     selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
     names = [name for name in SCRUB_RULES if name in selected]
     ran_conninfo = False
@@ -980,6 +1017,9 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
             else:
                 pattern = _LIBPQ_KEYWORD_ANCHOR_CRED_RE
             text = pattern.sub(r"\1***", text)
+            continue
+        if name == "auth_headers":
+            text = _auth_headers_mask(text)
             continue
         if name in ("secret_tokens", "pem_key_truncated"):
             if ran_secrets:

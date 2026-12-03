@@ -293,6 +293,18 @@ def test_builtin_rule_invokes_each_namespace_atomically() -> None:
         tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": "nope:x"}])
 
 
+def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"}]
+    )
+
+    assert redactor.scrub("Token ghp_0123456789abcdef") == "Token ***"
+    assert redactor.scrub("Basic dXNlcjpwYXNzMTIzNDU2") == "Basic ***"
+    assert redactor.scrub("Authorization: Bearer short") == "Authorization: Bearer ***"
+    for text in ["bearer of bad news", "Token abcdefghijklmnop", "Basic dXNlcjpwYXNz"]:
+        assert redactor.scrub(text) is text, text
+
+
 # --- the builders ----------------------------------------------------------
 
 
