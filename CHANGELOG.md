@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.20.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.19.1...v0.20.0) (2026-12-03)
+
+
+### Features
+
+* **tors-wasm:** add lean Node/Bun TypeScript WASM package (@azx-pbc/tors) ([#257](https://github.com/AZX-PBC-OSS/tors/issues/257)) ([614a8f1](https://github.com/AZX-PBC-OSS/tors/commit/614a8f1ae162474304c07e0e7f6e311c36da403f))
+
+
+### Bug Fixes
+
+* **redaction:** escape-aware oauth_tokens, extended query creds, and quote-preserving O(n) Rule.kv ([#259](https://github.com/AZX-PBC-OSS/tors/issues/259)) ([4524d9b](https://github.com/AZX-PBC-OSS/tors/commit/4524d9b1bf3058bd3512d44315a24c9181eaad59))
+
 ## [0.19.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.19.0...v0.19.1) (2026-12-03)
 
 
