@@ -2954,6 +2954,12 @@ mod tests {
             scrub_log_text("a://u:***@h", RuleSet::ALL),
             Cow::Owned(_)
         ));
+        // The exact fast path must preserve the same fired-is-owned rule;
+        // it bypasses the outer loop that enforces ownership elsewhere.
+        assert!(matches!(
+            scrub_log_text("a://u:***@h", RuleSet::URI_USERINFO),
+            Cow::Owned(_)
+        ));
     }
 
     #[test]
@@ -3054,6 +3060,16 @@ mod tests {
         let capped = scrub_log_text_bounded(text, RuleSet::ALL, 2);
         assert!(matches!(capped, Cow::Owned(_)));
         assert_eq!(capped, FAIL_CLOSED_SCRUB);
+        // Three changes followed by a confirming fourth round: three rounds
+        // exhaust while still changing, while four return the fixed point.
+        assert_eq!(
+            scrub_log_text_bounded(text, RuleSet::ALL, 3),
+            FAIL_CLOSED_SCRUB
+        );
+        assert_eq!(
+            scrub_log_text_bounded(text, RuleSet::ALL, 4),
+            "x://u?pwd=***&:***@h"
+        );
         // The production budget absorbs the same input to its true fixed
         // point, so the fallback is a cap artifact, not a policy on input.
         assert_eq!(

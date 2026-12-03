@@ -49,9 +49,8 @@
 //! the DETAIL/userinfo/conninfo rules fire once per unit and the protocol
 //! and unified secret no-fire lanes execute too, so the cells measure the
 //! canonical chain plus the splice, not the whole-call identity fast path
-//! — plus the extended-key-set legs (`uri_query_creds_extended`, the
-//! wider 33-entry name table: the same chain over the same corpus, and a
-//! query-dense corpus the extended names actually fire on).
+//! — plus a query-dense corpus whose extended names actually fire (the
+//! wider 33-entry name table, with real masked-output work).
 //!
 //! These guard tors against its own regressions across versions — the
 //! cross-implementation wall-time claims are owned by tests/test_performance.py
@@ -301,22 +300,6 @@ fn bench_scrub_log_text(c: &mut Criterion) {
                 b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL)))
             },
         );
-        // The extended key set under the same chain: the conninfo pass's
-        // name walk reads the 33-entry extended table instead of the
-        // five-entry one (the corpus's query params are shared-five
-        // names, so the extra names cost their scan and fire nothing).
-        group.bench_with_input(
-            BenchmarkId::new("exceptions-extended", format!("{}B", corpus.len())),
-            &corpus,
-            |b, text| {
-                b.iter(|| {
-                    scrub_impl::scrub_log_text(
-                        black_box(text),
-                        black_box(RuleSet::ALL | RuleSet::URI_QUERY_CREDS_EXTENDED),
-                    )
-                })
-            },
-        );
     }
     // A query-dense corpus the extended names actually fire on: one DSN
     // unit carrying sig/api_key/sas_token params, so the leg measures
@@ -327,14 +310,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     group.bench_with_input(
         BenchmarkId::new("query-dense-extended", format!("{}B", dense.len())),
         &dense,
-        |b, text| {
-            b.iter(|| {
-                scrub_impl::scrub_log_text(
-                    black_box(text),
-                    black_box(RuleSet::ALL | RuleSet::URI_QUERY_CREDS_EXTENDED),
-                )
-            })
-        },
+        |b, text| b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL))),
     );
     // The adversarial convergence corner: the quoted conninfo alternative
     // masks the quoted span and leaves its tail, the next round's unquoted

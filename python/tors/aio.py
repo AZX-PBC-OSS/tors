@@ -40,11 +40,12 @@ call whose cost scales with its input (``scrub_log_text``: the canonical
 multi-rule scan chain + splice, repeated over bounded rounds to its fixed
 point, under one ``py.detach``), e.g.
 ``finalize`` over a 12 MiB
-document. Exception-size guidance: ``scrub_log_text``'s error-path inputs
-are KiB-scale (a single message/traceback scrubs in microseconds, well
-under the hop cost — prefer the sync spelling there); its ``aio`` twin is
-for MB-scale aggregates only (batched logs, multi-MB exception corpora),
-where the hop is noise next to the pass. The fuzzy-metric twins
+document. Exception-size guidance: prefer ``scrub_log_text``'s sync
+spelling for short messages/tracebacks that scrub in microseconds, well
+under the hop cost. Larger exception texts can be millisecond-scale, so
+choose its ``aio`` twin whenever the sync call would materially block the
+loop, including large tracebacks and batched aggregates; at MB scale the
+hop is noise next to the pass. The fuzzy-metric twins
 (``levenshtein``/``jaro``/``jaro_winkler``, the ranking metrics,
 ``similarity_ratio``/``get_close_matches``) are included for uniformity
 and completeness rather than for the hop: at word scale the hop costs

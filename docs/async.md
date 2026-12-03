@@ -57,9 +57,12 @@ short string. The fuzzy-metric twins (`levenshtein`/`jaro`/
 `jaro_winkler`, the ranking metrics, `similarity_ratio`/
 `get_close_matches`) are included for uniformity and completeness
 rather than for the hop; each one's section in api.md states the
-per-call cost honestly. Exception-size guidance: `scrub_log_text`'s error-path inputs
-are KiB-scale (microseconds per call — prefer the sync spelling); its `aio`
-twin is for MB-scale aggregates only (batched logs, multi-MB corpora).
+per-call cost honestly. Exception-size guidance: prefer `scrub_log_text`'s
+sync spelling for short messages/tracebacks that scrub in microseconds, well
+under the hop cost. Larger exception texts can be millisecond-scale, so
+choose its `aio` twin whenever the sync call would materially block the loop,
+including large tracebacks and batched aggregates; at MB scale the hop is
+noise next to the pass.
 Wrapping every export would make the small, common calls slower
 through this module than through the plain sync spelling, for no benefit, so
 the rest of `tors` keeps exactly one spelling: call it directly from a

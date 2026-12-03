@@ -2707,7 +2707,9 @@ rule's value):
 **Kind `builtin`** — `{"kind": "builtin", "builtin": "log:<rule>" |
 "secret:<rule>" | "pii:<rule>"}`: one of the built-in named rules of
 `scrub_log_text` / `scrub_secrets` / `scrub_pii`, invoked atomically (its
-own pass order preserved). This is how a consumer stages a built-in
+own pass order preserved). A `log:<rule>` builtin applies that rule's
+single-round span scanner; it does not run `scrub_log_text`'s outer
+fixed-point iteration. This is how a consumer stages a built-in
 scrub beside its own rules, and it also gets a built-in's span set back
 from `find_spans`.
 
