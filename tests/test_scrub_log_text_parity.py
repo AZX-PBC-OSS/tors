@@ -34,7 +34,8 @@ extension is pinned against them exactly (
         r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*"
         r"(?:(?P<quoted>[\\"'])|(?P<escaped>\\\\[\\"']))?)"
         r"((?(quoted)(?:[^\\s,;&\\"'\\\\]|\\\\[\\s\\S])+|(?(escaped)"
-        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"']|\\\\[\\"'](?![\\s,;&}\\])\\"']|$))+|"
+        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"']|\\\\[\\"'](?![\\s,;&}\\])\\"']|$)"
+        r"|\\\\[\\"'](?=[}\\])])(?=(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"'])*\\\\[\\"']))+|"
         r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"'])+)))",
         re.IGNORECASE,
     )
@@ -105,12 +106,12 @@ consumer runs can catch it, so that equality is asserted over per-PR lanes
 (hand corpus, generated grids, needle-chain + userinfo-fail-chain parity
 shapes, the suite's scrub corpus at three sizes, seed-free hypothesis lanes
 over four alphabets) and nightly lanes (the exhaustive short-string sweeps
-over the param-rule alphabet — 67,200 cells — and the OAuth escape value
-class — 11,204 cells — the ``sweep`` lane, json_repair's precedent — and the
-``timing`` wall/scaling cells). Lane
-counts are reported per lane, never as one combined headline presented as
-the per-PR gate: per-PR is the default selection (``-m "not timing and not
-sweep"``); sweep + timing run once on the 3.12 leg.
+over the param-rule alphabet — 67,200 cells — the conninfo quoted-value
+grammar — 635 cells — and the OAuth escape value class — 29,524 cells — the
+``sweep`` lane, json_repair's precedent — and the ``timing`` wall-ceiling
+cells). Lane counts are reported per lane, never as one combined headline
+presented as the per-PR gate: per-PR is the default selection
+(``-m "not timing and not sweep"``); sweep + timing run once on the 3.12 leg.
 """
 
 from __future__ import annotations
@@ -180,7 +181,8 @@ QUOTED_PATTERNS: dict[str, str] = {
         r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
         r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
         r"((?(quoted)(?:[^\s,;&\"'\\]|\\[\s\S])+|(?(escaped)"
-        r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$))+|"
+        r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$)"
+        r"|\\[\"'](?=[}\])])(?=(?:[^\s,;&\"'\\]|\\[^\"'])*\\[\"']))+|"
         r"(?:[^\s,;&\"'\\]|\\[^\"'])+)))"
     ),
     "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -201,12 +203,26 @@ QUOTED_CRED_PARAM_NAMES: tuple[str, ...] = (
 # bytes). The mixed combined pattern's two name lists are quoted as one
 # string each (the reference interpolates both).
 QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
     "refresh_token",
     "access_token",
-    "sslpassword",
+    "bearer_token",
     "oauth_token",
+    "private_key",
+    "account_key",
+    "sslpassword",
     "passphrase",
     "access_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
     "sas_token",
     "password",
     "api_key",
@@ -600,8 +616,8 @@ _CORPUS: list[str] = [
     "?password=a=password",
     # The extended key set (uri_query_creds_extended): the ops-standard
     # names the adoption verdict flagged plus the evidenced `_token`
-    # trio, near misses (longer names whose
-    # tails are keys: auth_token, api_key inside xapi_key), the
+    # family and cloud/webhook/OAuth/signing names, near misses (longer
+    # names whose tails are keys: api_key inside xapi_key), the
     # delimiter boundaries, values spanning to end of text, quoted
     # values, the shared-five vectors byte-identical under the
     # superset lane.
@@ -615,6 +631,15 @@ _CORPUS: list[str] = [
     "?secret=abc&passkey=p&auth=q",
     "?SIG=abc&Api_Key=x&TOKEN=y",
     "?oauth_token=abc&key=abc",
+    "?auth_token=abc&x=1",
+    "?aws_secret_access_key=abc&x=1",
+    "?aws_session_token=abc&secret_access_key=abc",
+    "?client_secret=abc&client_assertion=abc",
+    "?signing_secret=abc&webhook_secret=abc",
+    "?session_token=abc&bearer_token=abc",
+    "?private_key=abc&account_key=abc",
+    "?secret_key=abc&shared_key=abc",
+    "?xaws_secret_access_key=abc&xclient_secret=abc",
     "?xapi_key=abc&xkey=abc",
     "?pw=abc&x=1",
     "?PW=abc&Pwd=y&pwx=z&xpw=1",
@@ -1187,13 +1212,14 @@ class TestQuotedValueSweep:
 # The OAuth value class is the second hand-rolled state machine: the regex
 # twin selects its value class from the opening frame. Normal quoted values
 # consume every escape; escaped JSON distinguishes inner quote escapes from
-# closers by their following context; unquoted values stop before quote
-# escapes. Every length-<=4 string over this
+# closers by their following context, resolving a structural closer against a
+# later quote escape; unquoted values stop before quote escapes. Every
+# length-<=4 string over this
 # alphabet, in each of the four framings, pins that choice directly — `\\`,
-# `\"`, `\'`, a trailing `\`, a bare quote mid-value, and the `&` boundary —
-# so a scanner/oracle divergence in any escape position fails here rather
-# than silently under-redacting.
-_OAUTH_ESCAPE_ALPHABET = ["\\", '"', "'", "x", "&", "u", "0"]
+# `\"`, `\'`, a trailing `\`, a bare quote mid-value, structural closers, and
+# the `&` boundary — so a scanner/oracle divergence in any escape position
+# fails here rather than silently under-redacting.
+_OAUTH_ESCAPE_ALPHABET = ["\\", '"', "'", "x", "&", "u", "0", "}", "]"]
 _OAUTH_ESCAPE_FRAMINGS = (
     "access_token={}&x=1",
     '"access_token": "{}", "expires_in": 3600',
@@ -1275,22 +1301,6 @@ def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
 
 
 @pytest.mark.timing
-def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
-    """C1 scaling contract: doubling the fail-chain input less than triples
-    the wall (linear scaling; a quadratic regression ~4x). Ratio-of-mins,
-    same process, back-to-back, so load noise divides out. Timing-lane."""
-    small = _userinfo_fail_chain(1000, 100_000)
-    large = _userinfo_fail_chain(2000, 200_000)
-    t_small = _min_wall_ms(lambda: tors.scrub_log_text(small, ["uri_userinfo"]))
-    t_large = _min_wall_ms(lambda: tors.scrub_log_text(large, ["uri_userinfo"]))
-    assert t_large < 3.0 * max(t_small, 0.05), (
-        f"userinfo fail-chain scaling regressed: 106KB {t_small:.2f}ms vs "
-        f"212KB {t_large:.2f}ms (ratio {t_large / max(t_small, 1e-9):.2f}x, "
-        "linear must stay <3x)"
-    )
-
-
-@pytest.mark.timing
 @pytest.mark.parametrize(
     ("rule", "unit"),
     [
@@ -1300,6 +1310,7 @@ def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
         ("auth_headers", "Basic "),
         ("oauth_tokens", "access_token:"),
         ("oauth_tokens", "?access_token="),
+        ("uri_query_creds_extended", "xkey=v&"),
         ("jwt_tokens", "eyJ"),
         ("presigned_url_sigs", ";sig="),
         ("pem_key_truncated", "-----BEGIN RSA PRIVATE KEY-----\n"),
@@ -1311,33 +1322,32 @@ def test_scrub_userinfo_fail_chain_scales_linearly() -> None:
         "basic-flood",
         "oauth-colon-flood",
         "oauth-eq-flood",
+        "extended-eq-flood",
         "jwt-head-flood",
         "signature-flood",
         "unterminated-pem-flood",
     ],
 )
-def test_protocol_scanners_scale_linearly_on_near_miss_floods(
+def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     rule: str, unit: str
 ) -> None:
-    """The new scanners' linearity contract as a wall band: a repeated
+    """The new scanners' linearity contract as a wall ceiling: a repeated
     near-miss head that never completes (`Authorization` with no colon,
     `Bearer` with no value, a bare `eyJ` run, a `;sig=` with an empty
-    value, an unterminated PEM header) must cost one pass, not a rescan
-    per candidate. Each lane scrubs 200KB of the unit under its own rule
-    inside 60ms — a ~100x sanity margin over the measured linear band, so
-    only a complexity regression can reach it (the ticket's Review Focus
-    #1 shape: repeated `Authorization`, `Bearer`, `eyJ`, `=`, `:`, `;`,
-    unterminated PEM). Timing-lane: the 3.12 leg runs it, per-PR legs
-    deselect it."""
+    value, an `xkey=v&` flood whose longest-first name walk fails the
+    `[?&]` anchor, an unterminated PEM header) must cost one pass, not a
+    rescan per candidate. Each lane scrubs 200KB and 400KB of the unit
+    under its own rule inside 60ms — the measured linear band is ~0.3-0.8ms
+    at 200KB and ~0.6-1.6ms at 400KB, a 37-250x margin only a complexity
+    regression can reach (a quadratic rescan-per-candidate pass on 200KB
+    costs ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`,
+    `=`, `:`, `;` and unterminated-PEM shapes). No wall-clock RATIO is
+    asserted: sub-millisecond samples sit on the frequency-ramp/cache
+    cliff, where the linear baseline (~2-3x on a doubling) drifts past
+    any fixed ratio band under scheduler load, while the absolute ceiling
+    still separates the two complexity classes with zero ratio noise.
+    Timing-lane: the 3.12 leg runs it, per-PR legs deselect it."""
     text = unit * (200_000 // len(unit))
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, [rule])) < 60.0, rule
-    # Scaling band: doubling 100KB -> 200KB must stay under 3x (a
-    # quadratic pass would be ~4x).
-    small = text[: len(text) // 2]
-    t_small = _min_wall_ms(lambda: tors.scrub_log_text(small, [rule]))
-    t_large = _min_wall_ms(lambda: tors.scrub_log_text(text, [rule]))
-    assert t_large < 3.0 * max(t_small, 0.05), (
-        f"{rule} scaling regressed on {unit!r}: {t_small:.2f}ms vs "
-        f"{t_large:.2f}ms (ratio {t_large / max(t_small, 1e-9):.2f}x, "
-        "linear must stay <3x)"
-    )
+    large = text + text
+    assert _min_wall_ms(lambda: tors.scrub_log_text(large, [rule])) < 60.0, rule

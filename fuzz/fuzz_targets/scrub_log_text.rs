@@ -124,6 +124,13 @@ fuzz_target!(|s: &str| {
         format!("?secret={secret}&x=1"),
         format!("?passkey={secret}&x=1"),
         format!("?auth={secret}&x=1"),
+        // The evidenced cloud, webhook, OAuth, and signing names (the
+        // closed-set widening): the multi-step suffix chain's longest
+        // name and a prefix-pair member included.
+        format!("?aws_secret_access_key={secret}&x=1"),
+        format!("?client_secret={secret}&x=1"),
+        format!("?auth_token={secret}&x=1"),
+        format!("?session_token={secret}&x=1"),
         format!("x\nDETAIL:{secret}\ny"),
         format!("x\n| | DETAIL:{secret}\ny"),
         format!("E('x\\nDETAIL:{secret}')"),

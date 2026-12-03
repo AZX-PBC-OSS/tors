@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import collections.abc
 import itertools
+import json
 import re
 
 import pytest
@@ -84,7 +85,8 @@ from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
 # rule), one spelling for the per-name vectors and the completeness lanes
 # below (src/scrub_impl.rs carries the sources and the judicious cuts;
 # the evidenced `_token` trio — access_token, refresh_token, oauth_token —
-# joined the set in the closed-set widening).
+# and the cloud, webhook, OAuth, and signing credential names joined the
+# set in the closed-set widenings).
 EXTENDED_RULE_NAMES = (
     "sig",
     "api_key",
@@ -100,6 +102,20 @@ EXTENDED_RULE_NAMES = (
     "passkey",
     "auth",
     "pw",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
+    "bearer_token",
+    "private_key",
+    "account_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
 )
 
 PG = ["pg_detail_lines"]
@@ -447,7 +463,22 @@ class TestUriQueryCredsExtended:
             ), name
 
     def test_names_are_case_insensitive(self) -> None:
-        assert scrub_log_text("?SIG=abc&Api_Key=x&TOKEN=y") == "?SIG=***&Api_Key=***&TOKEN=***"
+        for name in (
+            *self.EXTENDED_NAMES,
+            "password",
+            "passphrase",
+            "passwd",
+            "pwd",
+            "sslpassword",
+        ):
+            upper = name.upper()
+            assert scrub_log_text(f"?{upper}=v", ["uri_query_creds_extended"]) == (
+                f"?{upper}=***"
+            ), name
+        # Mixed-case spellings also survive the full default chain.
+        assert scrub_log_text("?Auth_Token=a&Aws_Secret_Access_Key=b&Client_Secret=c") == (
+            "?Auth_Token=***&Aws_Secret_Access_Key=***&Client_Secret=***"
+        )
 
     def test_the_default_chain_includes_the_extension(self) -> None:
         # The full chain runs the widest key set: the adoption verdict's
@@ -488,10 +519,13 @@ class TestUriQueryCredsExtended:
         assert scrub_log_text("?xkey=v", ["uri_query_creds_extended"]) == "?xkey=v"
         assert scrub_log_text("xkey=v", ["uri_query_creds_extended"]) == "xkey=v"
         # POSTURE CHANGE (the closed-set widening): `oauth_token=` masked
-        # the seam this pin once documented (the evidenced `_token` trio
-        # — `access_token=` the canonical CWE-598 shape — joined the
-        # set; `auth_token=` remains the open-ended tail).
+        # the seam this pin once documented (the evidenced `_token` family
+        # — `access_token=` the canonical CWE-598 shape — joined the set,
+        # `auth_token=` with it).
         assert scrub_log_text("?oauth_token=v", ["uri_query_creds_extended"]) == "?oauth_token=***"
+        assert scrub_log_text("?auth_token=v", ["uri_query_creds_extended"]) == "?auth_token=***"
+        non_anchored = "auth_token=v"
+        assert scrub_log_text(non_anchored, ["uri_query_creds_extended"]) is non_anchored
         # The `#`-fragment and host splits are the caller's URL parsing:
         # the grammar sees only the query-string text it is given.
         assert scrub_log_text("https://h/p?sig=abc", ["uri_query_creds_extended"]) == (
@@ -833,6 +867,14 @@ class TestOauthTokens:
                 r'\"client_secret\": \"secret\\\"\"',
                 r'\"client_secret\": \"***\"',
             ),
+            (
+                r'\"client_secret\": \"se\\\"}cret\"}',
+                r'\"client_secret\": \"***\"}',
+            ),
+            (
+                r'\"client_secret\": \"\\\"]secret\"}',
+                r'\"client_secret\": \"***\"}',
+            ),
         ],
         ids=[
             "json-inner-quote",
@@ -842,6 +884,8 @@ class TestOauthTokens:
             "escaped-json-leading-quote",
             "escaped-repr-inner-quote",
             "escaped-json-trailing-inner-quote",
+            "escaped-json-inner-quote-before-brace",
+            "escaped-json-leading-quote-before-bracket",
         ],
     )
     def test_escaped_quotes_inside_quoted_values_mask_whole(
@@ -855,6 +899,37 @@ class TestOauthTokens:
         assert (actual, default_actual, reference_actual, default_reference) == (
             (expected,) * 4
         )
+
+    @pytest.mark.parametrize("secret", ['se"}cret', '"]secret'])
+    def test_double_encoded_json_secrets_with_structural_content_mask_whole(
+        self, secret: str
+    ) -> None:
+        text = json.dumps(json.dumps({"client_secret": secret}))
+        expected = json.dumps('{"client_secret": "***"}')
+
+        assert scrub_log_text(text, OAUTH) == expected
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text, OAUTH) == expected
+        assert reference_scrub_log_text(text) == expected
+
+    @given(
+        secret=st.text(
+            alphabet=["\\", '"', "x", "}", "]", ")"],
+            min_size=1,
+            max_size=8,
+        )
+    )
+    @settings(max_examples=100, deadline=None)
+    def test_json_secret_escape_shapes_mask_whole(self, secret: str) -> None:
+        # Every generated character belongs to the pinned OAuth value class
+        # after JSON escaping; bare quote/delimiter boundaries are unchanged.
+        normal_text = json.dumps({"client_secret": secret})
+        normal_expected = json.dumps({"client_secret": "***"})
+        escaped_text = json.dumps(normal_text)
+        escaped_expected = json.dumps('{"client_secret": "***"}')
+
+        assert scrub_log_text(normal_text, OAUTH) == normal_expected
+        assert scrub_log_text(escaped_text, OAUTH) == escaped_expected
 
     def test_empty_value_is_identity(self) -> None:
         text = "?access_token=&x=1"
@@ -1247,17 +1322,15 @@ class TestConninfoPassRedteam:
             "secrets",
             "apikey2",
             "authorize",
-            # `oauth_token` was once the documented near-miss here; the
-            # evidenced `_token` trio joined the extended set (the
-            # closed-set widening) and it masks now.
-            "auth_token",
+            # `oauth_token`/`auth_token` were once documented near-misses
+            # here; the evidenced `_token` family joined the extended set
+            # (the closed-set widening) and both mask now.
             "xkey",
             "pwx",
             "pw2",
         ):
-            assert scrub_log_text(f"?{name}=v", ["uri_query_creds_extended"]) == (
-                f"?{name}=v"
-            ), name
+            text = f"?{name}=v"
+            assert scrub_log_text(text, ["uri_query_creds_extended"]) is text, name
 
     def test_fragment_hash_rides_inside_the_value_span(self) -> None:
         # The unquoted value runs to whitespace/`&` — a `#` is VALUE
@@ -1328,6 +1401,17 @@ class TestConninfoPassRedteam:
         text = "?" + "a" * 100_000 + "&sig=" + "b" * 100_000
         out = scrub_log_text(text, ["uri_query_creds_extended"])
         assert out == "?" + "a" * 100_000 + "&sig=***"
+
+    def test_a_near_miss_equals_flood_never_fires_and_borrows(self) -> None:
+        # Every `=` in the flood triggers the full longest-first name walk
+        # and fails it (the `key` tail of `xkey` anchors on the word char
+        # `x`, never `?`/`&`; `pwd2`/`signature` end on a char no name
+        # ends on), so nothing fires over 75k near-miss `=`s and the pass
+        # is the identity borrow, byte for byte. The measured complexity
+        # ceiling for this shape is the timing lane's `extended-eq-flood`
+        # cell in tests/test_scrub_log_text_parity.py.
+        text = "xkey=v&pwd2=q&signature=s&" * 25_000
+        assert scrub_log_text(text, ["uri_query_creds_extended"]) is text
 
 
 class TestCanonicalOrder:

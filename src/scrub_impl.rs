@@ -75,8 +75,9 @@
 //!   Backslash escapes in the value (`\u005a`, `\/`, `\\`) are credential
 //!   content and mask with it. Normal quoted values consume quote-bearing
 //!   escapes too. Escaped-JSON values consume quote-bearing escapes followed
-//!   by credential content and stop before their closing escaped quote;
-//!   unquoted values stop before quote-bearing escapes.
+//!   by credential content and stop before their closing escaped quote,
+//!   resolving a structural closer against any later quote escape; unquoted
+//!   values stop before quote-bearing escapes.
 //! * `jwt_tokens`: a bare JWS compact token (two `eyJ`-led base64url
 //!   segments plus a signature segment, at word boundaries) becomes `***`; the strict segment grammar
 //!   keeps a three-label hostname from matching.
@@ -97,9 +98,15 @@
 //! * `uri_query_creds_extended`: the SAME `[?&]` anchor over the
 //!   EXTENDED credential-key set — the five shared names plus the
 //!   ops-standard query-parameter names the adoption verdict flagged
-//!   (`sig=`, `api_key=`, `sas_token=`): `access_key`, `access_token`,
-//!   `api_key`, `apikey`, `auth`, `key`, `oauth_token`, `passkey`, `pw`,
-//!   `refresh_token`, `sas_token`, `secret`, `sig`, `token`. The names
+//!   (`sig=`, `api_key=`, `sas_token=`) and the evidenced cloud, webhook,
+//!   OAuth, and signing credential names (`access_key`, `access_token`,
+//!   `account_key`, `api_key`, `apikey`, `auth`, `auth_token`,
+//!   `aws_secret_access_key`, `aws_session_token`, `bearer_token`,
+//!   `client_assertion`, `client_secret`, `key`, `oauth_token`,
+//!   `passkey`, `private_key`, `pw`, `refresh_token`, `sas_token`,
+//!   `secret`, `secret_access_key`, `secret_key`, `session_token`,
+//!   `shared_key`, `sig`, `signing_secret`, `token`, `webhook_secret`).
+//!   The names
 //!   are the published scanner lists,
 //!   transcribed and closed: ESLint `no-credentials-in-query-params`
 //!   (eslint-plugin-browser-security)'s default sensitive terms
@@ -112,11 +119,11 @@
 //!   logs, proxy logs, browser history, and the `Referer` header).
 //!   Judicious cuts: no `session`/`sessionid`/`sid` (session
 //!   IDENTIFIERS are not credentials; a masked `sid=` corrupts a log
-//!   line for nothing), and no `auth_token` (the `_token` suffix
-//!   family is open-ended — the one `_token` name left out after the
-//!   evidenced trio arrived: `access_token=` is the canonical CWE-598
-//!   leak shape, `refresh_token=`/`oauth_token=` its OAuth siblings;
-//!   more arrive as evidence names them, never by pattern).
+//!   line for nothing). The set stays closed: names arrive as evidence
+//!   names them, never by pattern (`access_token=` is the canonical
+//!   CWE-598 leak shape; `refresh_token=`/`oauth_token=`/`auth_token=`
+//!   its OAuth and session siblings; `aws_secret_access_key=` and
+//!   `client_secret=` the cloud and OAuth-client spellings).
 //!
 //!   WHY A NEW NAME, not a parameter: the design charter ("New scrubs
 //!   arrive as new named rules with their own pinned contracts, never
@@ -1329,12 +1336,15 @@ enum OAuthValueFrame {
     EscapedQuoted,
 }
 
-/// Whether the escaped quote immediately before `after` closes an
-/// escaped-JSON value rather than belonging to its credential content.
+/// Whether the escaped quote immediately before `after` unambiguously
+/// closes an escaped-JSON value rather than belonging to its credential
+/// content. A following structural closer is ambiguous: it may be credential
+/// content, so the caller resolves it against a later escaped quote.
 fn escaped_quote_is_closing(text: &str, after: usize) -> bool {
-    text[after..].chars().next().is_none_or(|c| {
-        is_python_space(c) || matches!(c, ',' | ';' | '&' | '}' | ']' | ')' | '"' | '\'')
-    })
+    text[after..]
+        .chars()
+        .next()
+        .is_none_or(|c| is_python_space(c) || matches!(c, ',' | ';' | '&' | '"' | '\''))
 }
 
 /// The OAuth token value span at `i`: the value runs to the first delimiter,
@@ -1343,22 +1353,33 @@ fn escaped_quote_is_closing(text: &str, after: usize) -> bool {
 /// never truncate the mask. Normal quoted values consume quote-bearing
 /// escapes too, and unquoted values stop before them. In an escaped-JSON
 /// value, a quote-bearing escape followed by credential content is content;
-/// one followed by the end, a delimiter, or a structural closer ends the
-/// span BEFORE its backslash. Consuming `\\` pairwise is what lets a value
-/// ending in an escaped backslash (`"secret\\"`) still close at the quote
-/// that follows it.
+/// one followed by the end or a delimiter ends the span BEFORE its backslash.
+/// A quote followed by a structural closer is a saved closing candidate: a
+/// later quote-bearing escape proves the earlier one was content, while a
+/// delimiter or the end confirms the latest candidate as the closing frame.
+/// Consuming `\\` pairwise is what lets a value ending in an escaped
+/// backslash (`"secret\\"`) still close at the quote that follows it.
 fn oauth_value_span(text: &str, i: usize, frame: OAuthValueFrame) -> Option<(usize, usize)> {
     let start = i;
     let mut end = i;
+    let mut structural_close = None;
     while let Some(c) = text[end..].chars().next() {
         if c == '\\' {
             match text[end + 1..].chars().next() {
-                Some('"' | '\'')
-                    if matches!(frame, OAuthValueFrame::Unquoted)
-                        || (matches!(frame, OAuthValueFrame::EscapedQuoted)
-                            && escaped_quote_is_closing(text, end + 2)) =>
-                {
-                    break;
+                Some('"' | '\'') if matches!(frame, OAuthValueFrame::Unquoted) => break,
+                Some('"' | '\'') if matches!(frame, OAuthValueFrame::EscapedQuoted) => {
+                    // Any later quote escape proves that a saved candidate was
+                    // content. If this quote is structural too, it becomes the
+                    // new candidate; if it closes unambiguously, it is the end.
+                    structural_close = None;
+                    if escaped_quote_is_closing(text, end + 2) {
+                        break;
+                    }
+                    if matches!(text[end + 2..].chars().next(), Some('}' | ']' | ')')) {
+                        structural_close = Some(end);
+                    }
+                    end += 2;
+                    continue;
                 }
                 Some(escaped) => {
                     end += 1 + escaped.len_utf8();
@@ -1372,6 +1393,7 @@ fn oauth_value_span(text: &str, i: usize, frame: OAuthValueFrame) -> Option<(usi
         }
         end += c.len_utf8();
     }
+    end = structural_close.unwrap_or(end);
     (end > start).then_some((start, end))
 }
 
@@ -1630,22 +1652,43 @@ const PARAM_NAMES: [&str; 5] = ["sslpassword", "passphrase", "password", "passwd
 /// rule: the five shared names plus the ops-standard query-parameter
 /// names (the module docs carry the sources and the judicious cuts).
 /// Longest first, the same discipline `PARAM_NAMES` keeps — the set's
-/// suffix overlaps (`key` inside `api_key`/`access_key`/`access_token`,
-/// `token` inside `sas_token`/`access_token`/`refresh_token`/
-/// `oauth_token`, `password` inside `sslpassword`) resolve to the longest
-/// name at each `=`, whose anchor check then decides; a shorter suffix's
-/// anchor position would sit on a name char (a word byte) and fail
-/// either anchor's check anyway. The reference regex's alternation is
-/// spelled in this same longest-first order (it backtracks either way,
-/// but the order keeps `pwd` tried before its prefix `pw`, the set's
-/// one prefix pair). No OTHER name is a prefix of another.
-const EXTENDED_PARAM_NAMES: [&str; 19] = [
+/// suffix overlaps (`key` inside `api_key`/`access_key`/`private_key`/
+/// `account_key`/`secret_key`/`shared_key`, `token` inside
+/// `sas_token`/`access_token`/`refresh_token`/`oauth_token`/`auth_token`/
+/// `bearer_token`/`session_token`/`aws_session_token`, `password` inside
+/// `sslpassword`, and `secret_access_key`/`access_key` inside
+/// `aws_secret_access_key`)
+/// resolve to the longest name at each `=`, whose anchor check then
+/// decides; a shorter suffix's anchor position would sit on a name char
+/// (a word byte) and fail either anchor's check anyway. The reference
+/// regex's alternation is spelled in this same longest-first order (it
+/// backtracks either way, but the order keeps each documented prefix
+/// pair's longer name tried first — `pwd` before its prefix `pw`,
+/// `secret_access_key`/`secret_key` before their prefix `secret`,
+/// `auth_token` before its prefix `auth`, `signing_secret` before its
+/// prefix `sig` — the detect-secrets `pw`/`pwd` spelling the set's
+/// oldest pair). No OTHER name is a prefix of another.
+const EXTENDED_PARAM_NAMES: [&str; 33] = [
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
     "refresh_token",
     "access_token",
-    "sslpassword",
+    "bearer_token",
     "oauth_token",
+    "private_key",
+    "account_key",
+    "sslpassword",
     "passphrase",
     "access_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
     "sas_token",
     "password",
     "api_key",
@@ -2087,9 +2130,10 @@ mod tests {
 
     #[test]
     fn the_token_query_family_masks_under_the_extended_set() {
-        // The evidenced `_token` trio: `access_token=` is the canonical
-        // CWE-598 leak shape, `refresh_token=`/`oauth_token=` its OAuth
-        // siblings; `auth_token=` stays the documented open-ended seam.
+        // The evidenced `_token` family: `access_token=` is the canonical
+        // CWE-598 leak shape, `refresh_token=`/`oauth_token=`/`auth_token=`
+        // its OAuth and session siblings, and `session_token=`,
+        // `aws_session_token=`, `bearer_token=` the cloud spellings.
         assert_eq!(
             scrub(
                 "https://idp.example.com/sso?client_id=abc&access_token=supersecret123",
@@ -2106,7 +2150,14 @@ mod tests {
         );
         assert_eq!(
             scrub("https://x/?auth_token=at55", RuleSet::ALL),
-            "https://x/?auth_token=at55"
+            "https://x/?auth_token=***"
+        );
+        assert_eq!(
+            scrub(
+                "https://x/?session_token=st1&aws_session_token=st2",
+                RuleSet::ALL
+            ),
+            "https://x/?session_token=***&aws_session_token=***"
         );
     }
 
@@ -2528,19 +2579,28 @@ mod tests {
     }
 
     #[test]
-    fn extended_param_names_are_longest_first_with_one_documented_prefix_pair() {
+    fn extended_param_names_are_longest_first_with_documented_prefix_pairs() {
         // The scanner's first-hit-is-longest contract needs the sorted
-        // order. Prefix-freedom holds for every pair but ONE, the
-        // detect-secrets spelling `pw` inside `pwd`: the scanner never
-        // confuses them (a name matches only its own full text ending
-        // at the `=`), and the reference regex resolves the pair
-        // because its alternation is spelled longest-first too (pwd
-        // before pw) — the old "alternation order is free" note is
-        // order-DISCIPLINE for this pair. Both pins travel with the
-        // table.
+        // order. Prefix-freedom holds for every pair but the documented
+        // ones — the detect-secrets spelling `pw` inside `pwd`, `secret`
+        // inside `secret_access_key`/`secret_key`, `auth` inside
+        // `auth_token`, and `sig` inside `signing_secret`. The scanner
+        // never confuses a prefix with its longer name (a name matches
+        // only its own full text ending at the `=`), and the reference
+        // regex resolves each pair because its alternation is spelled
+        // longest-first too — the longer name is always tried before its
+        // prefix. Both pins travel with the table.
+        const PREFIX_PAIRS: [(&str, &str); 5] = [
+            ("pw", "pwd"),
+            ("secret", "secret_access_key"),
+            ("secret", "secret_key"),
+            ("auth", "auth_token"),
+            ("sig", "signing_secret"),
+        ];
         for (i, a) in EXTENDED_PARAM_NAMES.iter().enumerate() {
             for (j, b) in EXTENDED_PARAM_NAMES.iter().enumerate() {
-                if i != j && !(*a == "pwd" && *b == "pw") && !(*a == "pw" && *b == "pwd") {
+                if i != j && !PREFIX_PAIRS.contains(&(*a, *b)) && !PREFIX_PAIRS.contains(&(*b, *a))
+                {
                     assert!(!b.starts_with(a), "{a:?} is a prefix of {b:?}");
                 }
             }
@@ -2578,6 +2638,22 @@ mod tests {
             "passwd",
             "pwd",
             "sslpassword",
+            // The evidenced cloud, webhook, OAuth, and signing credential
+            // names (the closed-set widening).
+            "aws_secret_access_key",
+            "aws_session_token",
+            "secret_access_key",
+            "client_assertion",
+            "signing_secret",
+            "webhook_secret",
+            "client_secret",
+            "session_token",
+            "bearer_token",
+            "private_key",
+            "account_key",
+            "secret_key",
+            "shared_key",
+            "auth_token",
         ] {
             assert_eq!(
                 scrub(&format!("?{name}=v&x=1"), RuleSet::URI_QUERY_CREDS_EXTENDED),
@@ -2585,9 +2661,10 @@ mod tests {
                 "{name}"
             );
             // Case-insensitive, the shared grammar's own rule.
+            let upper = name.to_ascii_uppercase();
             assert_eq!(
-                scrub(&format!("?{name}=v"), RuleSet::URI_QUERY_CREDS_EXTENDED),
-                format!("?{name}=***"),
+                scrub(&format!("?{upper}=v"), RuleSet::URI_QUERY_CREDS_EXTENDED),
+                format!("?{upper}=***"),
                 "{name} uppercase"
             );
         }
@@ -2629,10 +2706,11 @@ mod tests {
             scrub("?sas_token=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
             "?sas_token=***"
         );
-        // The one prefix pair: `pw` inside `pwd` — each name matches
-        // only its own full text at the `=` (the longest-first table
-        // tries `pwd` first), so both mask and a `pw`-suffixed word
-        // never does.
+        // The documented prefix pairs: `pw` inside `pwd`, `secret`
+        // inside `secret_access_key`/`secret_key`, `auth` inside
+        // `auth_token`. Each name matches only its own full text at the
+        // `=`, so each masks as itself, while a word-char tail (`pwx=`)
+        // or head (`xpw=`) is a near miss, never a mask.
         assert_eq!(scrub("?pw=v", RuleSet::URI_QUERY_CREDS_EXTENDED), "?pw=***");
         assert_eq!(
             scrub("?pwd=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
@@ -2640,12 +2718,45 @@ mod tests {
         );
         assert_eq!(scrub("?pwx=v", RuleSet::URI_QUERY_CREDS_EXTENDED), "?pwx=v");
         assert_eq!(scrub("xpw=v", RuleSet::URI_QUERY_CREDS_EXTENDED), "xpw=v");
+        assert_eq!(
+            scrub("?secret=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
+            "?secret=***"
+        );
+        assert_eq!(
+            scrub("?secret_key=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
+            "?secret_key=***"
+        );
+        assert_eq!(
+            scrub("?auth=v&auth_token=w", RuleSet::URI_QUERY_CREDS_EXTENDED),
+            "?auth=***&auth_token=***"
+        );
+        // The multi-step suffix chain `aws_secret_access_key` ->
+        // `secret_access_key` -> `access_key` -> `key` resolves to the
+        // longest name, whose anchor sits before the whole name.
+        assert_eq!(
+            scrub(
+                "?aws_secret_access_key=v",
+                RuleSet::URI_QUERY_CREDS_EXTENDED
+            ),
+            "?aws_secret_access_key=***"
+        );
+        assert_eq!(
+            scrub(
+                "?xaws_secret_access_key=v",
+                RuleSet::URI_QUERY_CREDS_EXTENDED
+            ),
+            "?xaws_secret_access_key=v"
+        );
         // POSTURE CHANGE (the closed-set widening): `oauth_token=` was
-        // the documented non-masking seam; the evidenced `_token` trio
-        // joined the set and it masks now (`auth_token=` remains out).
+        // the documented non-masking seam; the evidenced `_token` family
+        // joined the set and every member masks now.
         assert_eq!(
             scrub("?oauth_token=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
             "?oauth_token=***"
+        );
+        assert_eq!(
+            scrub("?auth_token=v", RuleSet::URI_QUERY_CREDS_EXTENDED),
+            "?auth_token=***"
         );
         // The value grammar is the shared one: to whitespace or `&`, the
         // libpq quoted legs included, and a value may run to end of text.
@@ -2751,6 +2862,7 @@ mod tests {
             RuleSet::PG_DETAIL_LINES,
             RuleSet::URI_USERINFO,
             RuleSet::URI_QUERY_CREDS,
+            RuleSet::URI_QUERY_CREDS_EXTENDED,
             RuleSet::LIBPQ_CONNINFO_CREDS,
         ] {
             assert!(matches!(
@@ -3013,6 +3125,17 @@ mod tests {
             (
                 r#"\"access_token\": \"secret\\\"}"#,
                 r#"\"access_token\": \"***\"}"#,
+            ),
+            // A structural char after an inner quote is credential content,
+            // not necessarily the object's closer. The later escaped quote
+            // resolves the saved closing candidate without a second scan.
+            (
+                r#"\"client_secret\": \"se\\\"}cret\"}"#,
+                r#"\"client_secret\": \"***\"}"#,
+            ),
+            (
+                r#"\"client_secret\": \"\\\"]secret\"}"#,
+                r#"\"client_secret\": \"***\"}"#,
             ),
             // Unquoted values consume escapes too, and still stop at an
             // unescaped query separator.

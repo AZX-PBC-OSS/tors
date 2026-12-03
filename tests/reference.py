@@ -753,13 +753,15 @@ _AUTH_VALUE = r"[^\s,;\"'\\]+"
 #: stopping at the first backslash. A normal quoted frame consumes every
 #: escape, quote-bearing ones included, and an unquoted value stops before
 #: quote-bearing escapes. In escaped JSON, a quote-bearing escape followed
-#: by credential content is content; one followed by the end, a delimiter,
-#: or a structural closer ends the value BEFORE its backslash. Consuming
-#: ``\\`` as a pair is what lets a value ending in an escaped backslash
-#: still close at the quote that follows it.
+#: by credential content is content; one followed by the end or a delimiter
+#: ends the value BEFORE its backslash. A quote before a structural closer is
+#: content when a later escaped quote arrives before the next delimiter;
+#: otherwise it is the closing frame. Consuming ``\\`` as a pair is what lets
+#: a value ending in an escaped backslash still close at a following quote.
 _OAUTH_QUOTED_VALUE = r"(?:[^\s,;&\"'\\]|\\[\s\S])+"
 _OAUTH_ESCAPED_VALUE = (
-    r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$))+"
+    r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$)"
+    r"|\\[\"'](?=[}\])])(?=(?:[^\s,;&\"'\\]|\\[^\"'])*\\[\"']))+"
 )
 _OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 
@@ -835,21 +837,38 @@ _PRESIGNED_SIG_RE = re.compile(
 )
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
-#: masks: the shared five plus the ops-standard query-parameter names
-#: (the published scanner lists, transcribed and closed — see
+#: masks: the shared five plus the ops-standard query-parameter names and
+#: the evidenced cloud, webhook, OAuth, and signing credential names (the
+#: published scanner lists, transcribed and closed — see
 #: src/scrub_impl.rs for the sources and the judicious cuts). A SUPERSET
 #: of ``_CRED_PARAM_NAMES``; spelled longest-first like the scanner's
 #: table (the alternation is spelled in this same order: it backtracks
-#: either way, but pwd-before-pw keeps the set's one prefix pair --
-#: ``pw`` inside ``pwd``, detect-secrets' own spelling -- off the
-#: backtracking path).
+#: either way, but each documented prefix pair's longer name is tried
+#: before its prefix — ``pwd`` before ``pw`` (detect-secrets' own
+#: spelling), ``secret_access_key``/``secret_key`` before ``secret``,
+#: ``auth_token`` before ``auth``, ``signing_secret`` before ``sig`` —
+#: off the backtracking path).
 _CRED_PARAM_NAMES_EXTENDED = (
+    "aws_secret_access_key",
+    "aws_session_token",
+    "secret_access_key",
+    "client_assertion",
+    "signing_secret",
+    "webhook_secret",
+    "client_secret",
+    "session_token",
     "refresh_token",
     "access_token",
-    "sslpassword",
+    "bearer_token",
     "oauth_token",
+    "private_key",
+    "account_key",
+    "sslpassword",
     "passphrase",
     "access_key",
+    "secret_key",
+    "shared_key",
+    "auth_token",
     "sas_token",
     "password",
     "api_key",

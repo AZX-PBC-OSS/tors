@@ -850,9 +850,14 @@ Eleven names, one closed set:
   > keeps the exact five-name contract.
 - `uri_query_creds_extended` — the SAME `[?&]` anchor over the EXTENDED
   credential-key set: the shared five plus the ops-standard
-  query-parameter names (`access_key`, `access_token`, `api_key`,
-  `apikey`, `auth`, `key`, `oauth_token`, `passkey`, `pw`,
-  `refresh_token`, `sas_token`, `secret`, `sig`, `token`). The names
+  query-parameter names and the evidenced cloud, webhook, OAuth, and
+  signing credential names (`access_key`, `access_token`, `account_key`,
+  `api_key`, `apikey`, `auth`, `auth_token`, `aws_secret_access_key`,
+  `aws_session_token`, `bearer_token`, `client_assertion`,
+  `client_secret`, `key`, `oauth_token`, `passkey`, `private_key`, `pw`,
+  `refresh_token`, `sas_token`, `secret`, `secret_access_key`,
+  `secret_key`, `session_token`, `shared_key`, `sig`, `signing_secret`,
+  `token`, `webhook_secret`). The names
   are the published scanner lists, transcribed and closed: ESLint
   `no-credentials-in-query-params` (eslint-plugin-browser-security)'s
   default sensitive terms (`password`, `token`, `secret`, `api_key`/
@@ -863,12 +868,11 @@ Eleven names, one closed set:
   access logs, proxy logs, browser history, and the `Referer` header of
   every outbound link). Judicious cuts, stated: no
   `session`/`sessionid`/`sid` (session identifiers are not credentials;
-  masking them corrupts a log line for nothing), and no
-  `auth_token` (the `_token` suffix family is open-ended — the one
-  `_token` name left out after the evidenced trio arrived:
-  `access_token=` is the canonical CWE-598 leak shape,
-  `refresh_token=`/`oauth_token=` its OAuth siblings; more names
-  arrive as evidence names them, never by pattern).
+  masking them corrupts a log line for nothing). The set stays closed:
+  names arrive as evidence names them, never by pattern (`access_token=`
+  is the canonical CWE-598 leak shape; `refresh_token=`/`oauth_token=`/
+  `auth_token=` its OAuth and session siblings; `aws_secret_access_key=`
+  and `client_secret=` the cloud and OAuth-client spellings).
 - `libpq_conninfo_creds` — the keyword/value anchor of the SAME pass:
   `name=value` where the name is not the tail of a longer word (the
   live chain's `(?<![A-Za-z0-9_])` lookbehind), so libpq conninfo text
@@ -909,15 +913,17 @@ Eleven names, one closed set:
   (`accessToken`, `refreshToken`, `idToken`, `clientSecret`,
   `clientAssertion`), case-insensitively, behind a `=` (query or bare) or
   a `:` (bare, JSON, repr, or escaped) — key and delimiter preserved,
-  value `***`. The value scan consumes backslash escapes (`\u005a`,
-  `\/`, `\\`) as credential content, so a JSON, repr, or escaped value
-  masks whole instead of stopping at its first backslash. Normal quoted
+  value `***`. The value runs to whitespace, `,`, `;`, `&`, or its
+  frame's closing quote. The value scan consumes backslash escapes
+  (`\u005a`, `\/`, `\\`) as credential content, so a JSON, repr, or
+  escaped value masks whole instead of stopping at its first backslash. Normal quoted
   values consume quote-bearing escapes as content too. In escaped JSON,
-  a quote-bearing escape followed by credential content is content; the
-  closing escaped quote (`\"`/`\'`), followed by the end, a delimiter, or
-  a structural closer, ends the mask before its backslash so the framing
-  survives. Unquoted values stop before quote-bearing escapes. An escaped
-  backslash before a real closing quote still closes there.
+  a quote-bearing escape followed by credential content is content; one
+  followed by the end or a delimiter ends the mask before its backslash.
+  A quote before a structural closer is content when a later escaped quote
+  arrives before the next delimiter; otherwise it closes the value, so the
+  framing survives. Unquoted values stop before quote-bearing escapes. An
+  escaped backslash before a real closing quote still closes there.
 - `jwt_tokens` — a bare JWS compact token (`eyJ…​.eyJ…​.…`, three
   base64url segments at word boundaries) becomes `***`. The strict
   segment grammar is what keeps a three-label hostname from matching
