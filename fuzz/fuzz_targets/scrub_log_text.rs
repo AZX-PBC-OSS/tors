@@ -141,6 +141,11 @@ fuzz_target!(|s: &str| {
         format!("Authorization: Basic {secret}"),
         format!("access_token={secret}&x=1"),
         format!("refreshToken: {secret}"),
+        // Backslash escapes are credential content in every OAuth frame,
+        // not a truncation point that can leave the planted suffix behind.
+        format!(r#""access_token": "\u005a{secret}""#),
+        format!(r#"\"client_secret\": \"\u005a{secret}\""#),
+        format!(r"client_assertion=abc\/def{secret}&expires_in=3600"),
         format!("sig={secret}"),
         format!("eyJaaaaaaaaaa.eyJbbbbbbbbbb.{secret}{secret}"),
         format!("-----BEGIN RSA PRIVATE KEY-----\n{secret}"),

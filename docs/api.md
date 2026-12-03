@@ -2617,8 +2617,8 @@ Every rule takes the same common fields:
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
 | `stage` | `int` in `0..=3` | `0` | stages run sequentially, each over the previous stage's output |
 | `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin`) |
-| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match *starts with* one of these (case-sensitive, max 128) |
-| `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match *equals* one of these (case-sensitive, max 128) |
+| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; case-sensitive, max 128) |
+| `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match equals one of these (for `kv`, the unquoted value; case-sensitive, max 128) |
 | `replace` | descriptor (see [Replacements](#replacements)) | `default_replace` | how a surviving match is rendered |
 
 The nine validators are `luhn`, `iban_mod97`, `ipv4`, `us_ssn`,
@@ -2635,14 +2635,22 @@ a context value, or a segment rule's last captured segment (the whole match
 when no segment is marked) that can contain `,` must be finite (`max_tail`,
 or finite bounds on the runs/parts). Otherwise compilation raises
 `ValueError` naming the field to bound. Comma-free captures need no such
-bound. So do `kv` captures: only a quoted one can carry `,`, and the geo
-validator rejects that opening quote in constant time. Candidates nested in
-an unquoted value are comma-free because that value class stops at `,`.
+bound. So do `kv` captures: a comma-bearing one is quoted (the unquoted
+value class stops at `,`), and a quoted capture is the *inner* value of a
+quote run, so a scan validates the quote runs it finds rather than a copy
+per delimiter — total O(n) bytes. Nested unquoted captures cannot carry `,`
+and are answered by one suffix pass.
 
 `allow_prefixes`/`allow_exact` and `validator` are applied to every
 candidate **before** overlap resolution. That ordering is the security
 property: a dropped candidate is never visible to the overlap pass, so it
-cannot suppress another rule's candidate even when it outranks it.
+cannot suppress another rule's candidate even when it outranks it. For a
+`kv` rule both read the **unquoted** value (the credential between the
+quotes). Non-`kv` allowlists keep reading the whole match; non-`kv` validators
+keep the captured-subspan targeting described above. So
+`allow_prefixes=["vault:"]` exempts `password=vault:secret`, while
+`allow_prefixes=["password=vault:"]` does not exempt that pair — the full
+`key=value` text is not the allowlist subject.
 
 Inside one rule the two filters mean different things, and the difference is
 deliberate. An **exempt** match is the operator declaring a *region* safe, so
@@ -2717,11 +2725,21 @@ rule, and would match `mrnabc` as readily as `mrn abc`).
 any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
 (default `False`; optional horizontal bytes around `=`/`:`),
 `quote_modes` (default `("single", "double", "unquoted")`; any of
-`"single"`, `"double"`, `"json_escaped"`, `"libpq_single"`,
-`"unquoted"`), `case_insensitive` (default `True`), and `preserve_key`
-(default `True`). The scanner walks the delimiters once with
+`"single"` (`'…'`), `"double"` (`"…"`), `"json_escaped"` (`"…"`, or the
+repr-escaped `\"…\"` / `\'…\'`), `"libpq_single"` (libpq `'…'` with `''`
+doubling), `"unquoted"`), `case_insensitive` (default `True`), and
+`preserve_key` (default `True`). The scanner walks the delimiters once with
 `memchr2(b'=', b':')` and reads each key backwards from them, so it is
 linear in the text however many keys are configured.
+
+A `kv` value is parsed quote-preserving: the resolved span covers the whole
+`key = value` pair (so the span report still names what matched), while the
+capture, `validator`, `allow_prefixes`/`allow_exact`, and a `preserve_key=True`
+literal/template/token replacement all target only the value **between** the quotes. The quotes,
+key, delimiter, and spacing are frame. When several configured quote modes
+parse the same start, the longest full value wins (so `libpq_single`'s
+`'my''pass'` is not cut short by `single`). An empty quoted value is never a
+candidate, so `{"password": ""}` stays byte-identical.
 
 ### The pipeline
 
@@ -2730,7 +2748,8 @@ previous stage's *output*, and within a stage:
 
 1. generate candidates for every rule in that stage;
 2. drop empty spans;
-3. apply `allow_exact`/`allow_prefixes`;
+3. apply `allow_exact`/`allow_prefixes` (to a `kv` value, otherwise to the
+   whole match);
 4. apply the rule's validator;
 5. resolve overlaps — highest `priority`, then longest original span,
    then earliest start, then lowest rule index;
@@ -2754,8 +2773,12 @@ that is what `mask_capture` preserves a frame around:
   `mask_capture` becomes `sk-***`);
 - `context` — the value segments after the trigger and separator
   (`Bearer secret1234567890` becomes `Bearer ***`);
-- `kv` — the value after the delimiter (`password=hunter2` becomes
-  `password=***`);
+- `kv` — the value after the delimiter, with its surrounding quotes and
+  any spaces kept as frame. The capture is the **unquoted** value, so
+  `password=hunter2` becomes `password=***`, `{"password": "hunter2"}`
+  becomes `{"password": "***"}`, and `pwd = 'my''pass'` becomes
+  `pwd = '***'`. An empty quoted value (`""`, `''`) has no credential and
+  is left untouched;
 - `segment` — the span of the single segment marked `"capture": true`
   (two marked segments are refused at compile time). A nested `repeat` item
   may not carry the flag; mark the `repeat` itself instead;
@@ -2773,14 +2796,17 @@ that is what `mask_capture` preserves a frame around:
 ```
 
 `template` substitutes only `{label}` and `{rule}`; any other `{...}` is
-a `ValueError` at compile time. `drop` emits nothing (for a `kv` rule
-with `preserve_key`, a `drop` removes the whole `key=value` span rather
-than just the value). `token` emits
+a `ValueError` at compile time. `drop` emits nothing (for a `kv` rule it
+removes the pair from the key's first byte through the value's end, including
+any closing quote; `preserve_key=False` does the same for a
+literal/template/token replacement). `token` emits
 `<prefix>~<first 12 lowercase hex chars of sha256(salt || matched)>`, or
 `~<12hex>` when no prefix is given; the digest is domain-separated by
-`salt` exactly as below. `mask_capture` preserves the match frame and
-replaces only the capture, so `kv`'s `password=hunter2` becomes
-`password=***` while the key survives.
+`salt` exactly as below. A `kv` `token` with `preserve_key=True` digests the
+unquoted value. `mask_capture` preserves the match frame and replaces only the
+capture, so `kv`'s `password=hunter2` becomes `password=***` and
+`{"password": "hunter2"}`
+becomes `{"password": "***"}` while the key and quotes survive.
 
 `Replace.token`'s salt spellings, pinned as golden digests (the match is
 `secret1234567890`, prefix `tok`):
@@ -3124,6 +3150,16 @@ tors.CompiledRedactor([
 # 'ticket ####'   (the '#' frame preserved, the four-digit capture masked)
 tors.CompiledRedactor([Rule.kv("password", ["password"])]).scrub("password=hunter2&ok=1")
 # 'password=***&ok=1'
+tors.CompiledRedactor([
+    Rule.kv(
+        "password",
+        ["password"],
+        anchors=["json"],
+        allow_spaces=True,
+        quote_modes=["double"],
+    )
+]).scrub('{"password": "hunter2"}')
+# '{"password": "***"}'   (the value between the quotes is the capture)
 tors.CompiledRedactor([Rule.kv("password", ["password"], preserve_key=False)]).scrub(
     "password=hunter2"
 )
