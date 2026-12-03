@@ -1,0 +1,314 @@
+/**
+ * What the built-in scrub, fold and unfold functions do at the package boundary.
+ *
+ * Every case runs against the built package — `dist/`, through the manifest's own
+ * `exports` map — so it exercises the loader, the boundary guards and the error
+ * translation a consumer gets, not only the compiled module underneath. Run it after
+ * building the module and the package:
+ *
+ * ```sh
+ * wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+ * npm --prefix tors-wasm/js run build && npm --prefix tors-wasm/js test
+ * ```
+ */
+
+import assert from "node:assert/strict";
+
+import {
+  LOG_RULES_ALL,
+  LOG_RULES_DEFAULT,
+  PII_RULES_ALL,
+  PII_RULES_DEFAULT,
+  PII_RULES_STRUCTURED,
+  SECRET_RULES_ALL,
+  SECRET_RULES_DEFAULT,
+  foldWithOffsets,
+  hasVisibleInk,
+  scrubLogText,
+  scrubPii,
+  scrubPiiReport,
+  scrubSecrets,
+  scrubSecretsReport,
+  stripInvisible,
+  unfoldSpans,
+} from "@azx-pbc/tors";
+
+import { refused, test } from "./support.mjs";
+
+/** A well-formed AWS access key: the shape the secret rules match. */
+const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
+
+test("scrubLogText redacts the default rules and only adds the truncated-PEM lane under all", () => {
+  assert.equal(scrubLogText("password=hunter2"), "password=***");
+
+  const line = `password=hunter2 ${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
+  const byDefault = scrubLogText(line);
+  assert.doesNotMatch(byDefault, /hunter2/);
+  assert.doesNotMatch(byDefault, /AKIAIOSFODNN7EXAMPLE/);
+  assert.match(
+    byDefault,
+    /BEGIN RSA PRIVATE KEY/,
+    "the opt-in truncated-PEM lane stays out of the default set",
+  );
+
+  const all = scrubLogText(line, "all");
+  assert.doesNotMatch(all, /BEGIN RSA PRIVATE KEY/, "`all` adds the truncated-PEM lane");
+});
+
+test("scrubLogText takes exactly the named rules", () => {
+  const both = `password=hunter2 ${AWS_KEY}`;
+  assert.equal(
+    scrubLogText(both, ["uri_query_creds"]),
+    `password=hunter2 ${AWS_KEY}`,
+    "a selection runs only the named rules",
+  );
+  assert.equal(scrubLogText(both, ["secret_tokens"]), `password=hunter2 ***`);
+});
+
+test("the log preset constants select what the module selects", () => {
+  const sample = [
+    `password=hunter2 ${AWS_KEY}`,
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "https://user:pw@example.com/callback?token=abc",
+  ].join("\n");
+
+  assert.equal(scrubLogText(sample, LOG_RULES_DEFAULT), scrubLogText(sample));
+  assert.equal(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, "all"));
+  assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
+});
+
+test("scrubSecrets replaces a vendor secret with a stable token that keeps its head", () => {
+  const scrubbed = scrubSecrets(AWS_KEY);
+  assert.match(scrubbed, /^AKIA~[0-9a-f]{12}$/);
+  assert.equal(scrubbed, scrubSecrets(AWS_KEY), "the same secret scrubs to the same token");
+  assert.notEqual(
+    scrubbed,
+    scrubSecrets(AWS_KEY, undefined, "another-salt"),
+    "the salt changes the digest",
+  );
+});
+
+test("the secret preset constants select what the module selects", () => {
+  const sample = `${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
+  assert.equal(scrubSecrets(sample, SECRET_RULES_DEFAULT), scrubSecrets(sample));
+  assert.equal(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample, "all"));
+  assert.notEqual(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample));
+  assert.doesNotMatch(
+    scrubSecrets(sample, SECRET_RULES_ALL),
+    /BEGIN RSA PRIVATE KEY/,
+    "`all` adds the truncated-PEM lane",
+  );
+});
+
+test("scrubSecretsReport counts the rule that fired and slices exactly the secret, astral prefix included", () => {
+  const text = `🔐 ${AWS_KEY}`;
+  const report = scrubSecretsReport(text);
+
+  assert.equal(report.text, `🔐 ${scrubSecrets(AWS_KEY)}`);
+  assert.deepEqual(report.redacted, { aws_access_key: 1 });
+  assert.equal(report.spans.length, 1);
+  const [span] = report.spans;
+  assert.equal(span.type, "aws_access_key");
+  assert.equal(
+    text.slice(span.start, span.end),
+    AWS_KEY,
+    "span offsets are UTF-16 code units, so slice selects the secret after the emoji",
+  );
+});
+
+test("scrubPii redacts contacts and keys by default, and structured identifiers only when selected", () => {
+  const contact = scrubPii("george@example.com");
+  assert.match(contact, /^@example\.com~[0-9a-f]{12}$/);
+  assert.equal(contact, scrubPii("george@example.com"), "the default salt is deterministic");
+
+  const mixed = `george@example.com ${AWS_KEY} 4111111111111111`;
+  assert.equal(
+    scrubPii(mixed, PII_RULES_DEFAULT),
+    scrubPii(mixed),
+    "the default preset constant selects what the module selects",
+  );
+
+  assert.equal(
+    scrubPii("4111111111111111"),
+    "4111111111111111",
+    "the structured identifiers are opt-in",
+  );
+  assert.match(scrubPii("4111111111111111", PII_RULES_STRUCTURED), /^cc~[0-9a-f]{12}$/);
+  assert.match(scrubPii("078-05-1120", PII_RULES_ALL), /^ssn~[0-9a-f]{12}$/);
+  assert.equal(
+    scrubPii(AWS_KEY, undefined, "shared-salt"),
+    scrubSecrets(AWS_KEY, undefined, "shared-salt"),
+    "an explicit salt makes the keys rule and the secret rules agree on one token",
+  );
+});
+
+test("scrubPiiReport names the key family that fired and the families a selection skipped", () => {
+  const selected = scrubPiiReport(`aws ${AWS_KEY}`, PII_RULES_DEFAULT, undefined, ["aws"]);
+  assert.deepEqual(selected.redacted, { api_keys: 1, aws: 1 });
+  assert.deepEqual(selected.skipped, {});
+  assert.equal(selected.spans[0].type, "api_keys:aws");
+
+  const skipped = scrubPiiReport(`aws ${AWS_KEY}`, PII_RULES_DEFAULT, undefined, ["openai"]);
+  assert.deepEqual(skipped.redacted, {}, "a narrower selection redacts nothing here");
+  assert.deepEqual(skipped.skipped, { aws: 1 }, "the match the selection left out is reported");
+  assert.equal(skipped.text, `aws ${AWS_KEY}`);
+});
+
+test("hasVisibleInk answers false for text that is only whitespace and invisible characters", () => {
+  assert.equal(hasVisibleInk(" \u200b\u00a0\t\n"), false);
+  assert.equal(hasVisibleInk("hi"), true);
+});
+
+test("stripInvisible deletes the renderless characters by default", () => {
+  assert.equal(stripInvisible("a\u200bb"), "ab");
+  assert.equal(stripInvisible("a\u200bb", "renderless"), "ab");
+  refused("invalid_mode", () => stripInvisible("a", "nfkc_invisible"));
+});
+
+test("folding and unfolding round-trip a span onto the source through an astral character", () => {
+  const source = `🔐\u200Bkey ${AWS_KEY}\u200B end`;
+  const folded = foldWithOffsets(source, "renderless");
+
+  assert.equal(folded.text, `🔐key ${AWS_KEY} end`, "the zero-width spaces are gone");
+  assert.equal(folded.utf16Length, folded.text.length);
+  assert.ok(folded.origins !== null, "a non-identity fold reports the origin map");
+
+  // Detection runs over the folded text; its span must land on the source's secret,
+  // not on the folded coordinates.
+  const report = scrubSecretsReport(folded.text);
+  const [mapped] = unfoldSpans(folded, report.spans);
+  assert.equal(mapped.type, "aws_access_key", "the mapped span keeps the report's type");
+  assert.equal(source.slice(mapped.start, mapped.end), AWS_KEY);
+});
+
+test("an identity fold reports no origins and maps spans unchanged", () => {
+  const folded = foldWithOffsets("prefix secret suffix");
+  assert.equal(folded.text, "prefix secret suffix");
+  assert.equal(folded.utf16Length, 20);
+  assert.equal(folded.origins, null);
+
+  assert.deepEqual(unfoldSpans(folded, [[0, 6]]), [[0, 6]]);
+  assert.deepEqual(unfoldSpans(folded, [{ type: "plain", start: 7, end: 13 }]), [
+    { type: "plain", start: 7, end: 13 },
+  ]);
+});
+
+test("unfoldSpans accepts span objects without a type and preserves their metadata", () => {
+  const folded = foldWithOffsets("a\u200Bb", "minimal");
+  const [mapped] = unfoldSpans(folded, [
+    { rule: "credential", label: "secret", start: 1, end: 2 },
+  ]);
+
+  assert.deepEqual(mapped, { rule: "credential", label: "secret", start: 2, end: 3 });
+});
+
+test("unfoldSpans translates span metadata that has no JSON spelling", () => {
+  const folded = foldWithOffsets("plain text");
+  const error = refused("invalid_json", () =>
+    unfoldSpans(folded, [{ start: 0, end: 1, id: 1n }]),
+  );
+  assert.ok(error.cause instanceof TypeError, "the serialization failure remains the cause");
+});
+
+test("caller-controlled JSON serialization failures are invalid_json, not runtime or WASM failures", () => {
+  const folded = foldWithOffsets("ab");
+
+  const foldedError = refused("invalid_json", () =>
+    unfoldSpans({ ...folded, utf16Length: 1n }, [[0, 1]]),
+  );
+  assert.ok(foldedError.cause instanceof TypeError, "the folded document keeps its cause");
+
+  const rulesError = refused("invalid_json", () => scrubLogText("text", [1n]));
+  assert.ok(rulesError.cause instanceof TypeError, "the rule selection keeps its cause");
+});
+
+test("unfoldSpans refuses malformed numeric spans on both fold kinds", () => {
+  const identity = foldWithOffsets("plain text");
+  const folded = foldWithOffsets(`🔐\u200Bkey ${AWS_KEY}`, "renderless");
+
+  for (const foldedText of [identity, folded]) {
+    for (const span of [
+      [0, 0], // empty
+      [0, 100], // past the folded length
+      [-1, 2], // negative
+      [0, 1.5], // fractional
+      [0, Number.NaN],
+      [0, Number.POSITIVE_INFINITY],
+      [0, Number.NEGATIVE_INFINITY],
+      [0, 2 ** 32], // above wasm32 usize
+      [0, 2 ** 53], // above the safe-integer boundary too
+    ]) {
+      refused("invalid_argument", () => unfoldSpans(foldedText, [span]));
+    }
+  }
+});
+
+test("unfoldSpans refuses a folded document whose length disagrees with its text", () => {
+  const folded = foldWithOffsets("plain text");
+  refused("invalid_argument", () => unfoldSpans({ ...folded, utf16Length: 99 }, [[0, 5]]));
+});
+
+test("foldWithOffsets refuses a limit it cannot represent, keeping char_limit_exceeded for a valid cap", () => {
+  for (const limit of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 2 ** 32, 2 ** 53]) {
+    const error = refused("invalid_argument", () => foldWithOffsets("abc", undefined, limit));
+    assert.match(error.message, /max_chars/, "the refusal names the argument");
+  }
+
+  assert.equal(foldWithOffsets("abc", undefined, 3).text, "abc", "a limit of exactly the length fits");
+  assert.equal(
+    foldWithOffsets("abc", undefined, 2 ** 32 - 1).text,
+    "abc",
+    "u32::MAX is the largest limit the module accepts",
+  );
+  refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
+});
+
+test("a lone surrogate is refused before the boundary rather than replaced with U+FFFD", () => {
+  for (const call of [
+    () => scrubLogText("\ud800"),
+    () => scrubSecrets("ok", undefined, "\udc00"),
+    () => scrubSecretsReport("\ud800"),
+    () => scrubPii("a\ud83d"),
+    () => scrubPiiReport("ok", undefined, "\udc00"),
+    () => hasVisibleInk("\ud800"),
+    () => stripInvisible("\ud800"),
+    () => foldWithOffsets("\udfff"),
+    () => unfoldSpans({ ...foldWithOffsets("ok"), text: "\ud800" }, [[0, 1]]),
+  ]) {
+    refused("argument_not_utf8", call);
+  }
+  assert.equal(hasVisibleInk("🔐"), true, "a well-formed astral pair is accepted");
+});
+
+test("lone surrogates in direct rule and mode string arguments are refused before the boundary", () => {
+  for (const call of [
+    () => scrubLogText("text", "\ud800"),
+    () => scrubSecrets("text", "\ud800"),
+    () => stripInvisible("text", "\ud800"),
+    () => foldWithOffsets("text", "\ud800"),
+  ]) {
+    refused("argument_not_utf8", call);
+  }
+});
+
+test("lone surrogates in rule and family selections are refused before serialization", () => {
+  for (const call of [
+    () => scrubLogText("text", ["\ud800"]),
+    () => scrubSecrets("text", ["\ud800"]),
+    () => scrubSecretsReport("text", ["\ud800"]),
+    () => scrubPii("text", ["\ud800"]),
+    () => scrubPii("text", undefined, undefined, ["\ud800"]),
+    () => scrubPiiReport("text", ["\ud800"]),
+    () => scrubPiiReport("text", undefined, undefined, ["\ud800"]),
+  ]) {
+    refused("argument_not_utf8", call);
+  }
+});
+
+test("an unknown rule, mode or empty family selection is refused by name", () => {
+  refused("invalid_rule", () => scrubLogText("text", ["not_a_rule"]));
+  refused("invalid_rule", () => scrubSecrets("text", ["not_a_rule"]));
+  refused("invalid_rule", () => scrubPii("text", ["not_a_rule"]));
+  refused("invalid_argument", () => scrubPii("text", PII_RULES_DEFAULT, undefined, []));
+  refused("invalid_mode", () => foldWithOffsets("text", "nfkc_invisible"));
+});

@@ -2088,7 +2088,12 @@ def test_taskq_non_ws_delim_stops_at_unicode_whitespace(whitespace: str) -> None
 def test_taskq_non_ws_delim_retains_unicode_non_whitespace() -> None:
     redactor = taskq_redactor()
 
-    assert redactor.scrub("Bearer tok1234567890abcdefé") == "Bearer ***"
+    # A lossy fold must not leave a printable non-ASCII fragment outside the
+    # mapped span at either credential boundary.
+    for value in ["tok1234567890abcdefé", "étok1234567890abcdef"]:
+        text = f"Bearer {value}"
+        assert redactor.scrub(text) == "Bearer ***"
+        assert redactor.scrub_folded(text, mode="ascii_printable") == "Bearer ***"
 
 
 @pytest.mark.parametrize(
@@ -2782,12 +2787,15 @@ def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
     ),
 )
 @settings(max_examples=500, deadline=None, derandomize=True)
-def test_folded_spans_match_the_public_unfold_oracle(text: str, mode: str) -> None:
-    """The folded scanner's private byte map agrees with unfold_spans.
+def test_folded_redaction_covers_dropped_boundary_scalars(text: str, mode: str) -> None:
+    """Folded redaction covers the source span, including dropped boundaries.
 
-    Candidate detection runs directly on the public fold; the public unfold
-    API then supplies an independent original-coordinate oracle. Dropping one
-    literal rule makes the expected splice unambiguous.
+    Candidate detection runs directly on the public fold and the public unfold
+    API supplies the kept-scalar coordinates. A redactor must additionally
+    consume adjacent scalars the fold dropped: under ``ascii_printable`` those
+    can be printable credential material, not just invisible formatting. The
+    oracle derives that expansion independently by folding each neighbouring
+    source scalar on its own. Dropping one literal rule makes the splice exact.
     """
     redactor = tors.CompiledRedactor(
         [
@@ -2802,7 +2810,18 @@ def test_folded_spans_match_the_public_unfold_oracle(text: str, mode: str) -> No
     )
     folded = tors.fold_with_offsets(text, mode=mode)
     folded_spans = redactor.find_spans(folded.text)
-    original_spans = tors.unfold_spans(folded, folded_spans)
+    original_spans = []
+    for span in tors.unfold_spans(folded, folded_spans):
+        start, end = span["start"], span["end"]
+        while start > 0 and tors.fold_with_offsets(text[start - 1], mode=mode).text == "":
+            start -= 1
+        while end < len(text) and tors.fold_with_offsets(text[end], mode=mode).text == "":
+            end += 1
+        if original_spans and start < original_spans[-1]["end"]:
+            original_spans[-1]["end"] = max(end, original_spans[-1]["end"])
+        else:
+            original_spans.append({"start": start, "end": end})
+
     expected_parts = []
     cursor = 0
     for span in original_spans:

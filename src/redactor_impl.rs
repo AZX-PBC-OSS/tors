@@ -124,26 +124,71 @@ pub const MAX_ALLOWLIST: usize = 128;
 /// The most items one `Repeat` segment may ask for.
 pub const MAX_REPEAT: usize = 16;
 
+/// Why a [`RedactorError`] was refused. The message alone does not say
+/// which kind it is, and a binding that string-matched its message would
+/// change behaviour silently the first time the wording changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactorErrorKind {
+    /// A spec, an argument, or a fold mode was refused.
+    Refused,
+    /// A scan produced more redactions than the compiled `max_spans` budget.
+    SpanLimitExceeded,
+    /// A valid `max_chars` was exceeded while folding.
+    CharLimitExceeded,
+}
+
 /// A spec or runtime refusal. Both land as `ValueError` on the Python
 /// boundary; the message names the offending rule/field so a caller can
 /// find the config line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedactorError(String);
+pub struct RedactorError {
+    kind: RedactorErrorKind,
+    message: String,
+}
 
 impl RedactorError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            kind: RedactorErrorKind::Refused,
+            message: message.into(),
+        }
+    }
+
+    fn span_limit_exceeded(max: usize) -> Self {
+        Self {
+            kind: RedactorErrorKind::SpanLimitExceeded,
+            message: format!("max_spans exceeded: more than {max} redactions"),
+        }
+    }
+
+    /// A folding refusal, classified so a binding can tell a caller's
+    /// exceeded `max_chars` cap from any other argument problem.
+    fn from_fold(error: fold_impl::FoldError) -> Self {
+        let kind = match error {
+            fold_impl::FoldError::MaxCharsExceeded { .. } => RedactorErrorKind::CharLimitExceeded,
+            fold_impl::FoldError::FullstopRequiresNfkc => RedactorErrorKind::Refused,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
     }
 
     /// The message the Python boundary raises.
     pub fn message(&self) -> &str {
-        &self.0
+        &self.message
+    }
+
+    /// Why the engine refused: the classification a binding turns into its
+    /// closed error code.
+    pub fn kind(&self) -> RedactorErrorKind {
+        self.kind
     }
 }
 
 impl fmt::Display for RedactorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -1659,60 +1704,95 @@ struct Candidate {
 
 /// O(1) candidate-boundary mapping after one linear table construction.
 /// The tables are built lazily by the folded lane, only when a candidate exists.
+/// `None` represents an identity fold whose candidates already sit in original
+/// byte coordinates.
 struct FoldedMapper {
-    boundaries: Vec<(usize, usize)>,
+    boundaries: Option<Vec<(usize, usize)>>,
 }
 
 impl FoldedMapper {
     fn new(original: &str, folded: &fold_impl::Folded<'_>) -> Self {
+        let Some(origins) = folded.origins.as_deref() else {
+            return Self { boundaries: None };
+        };
         let folded_text = folded.text.as_ref();
-        let origins = folded.origins.as_deref();
         let mut original_offsets: Vec<usize> =
             original.char_indices().map(|(index, _)| index).collect();
         original_offsets.push(original.len());
         let original_chars = original_offsets.len() - 1;
         let map_start = |index: usize| {
-            let original = origins
-                .and_then(|origins| origins.get(index))
+            if index == folded.chars {
+                return original_offsets[original_chars];
+            }
+            let current = origins
+                .get(index)
                 .copied()
                 .unwrap_or(index)
                 .min(original_chars);
-            original_offsets[original]
+            // A deletion immediately before the first kept scalar may itself
+            // be credential material (`ascii_printable` drops printable
+            // non-ASCII too). Start after the previous kept source scalar,
+            // not at the current one, so that gap cannot survive redaction.
+            // Repeated origins are an NFKC expansion, not a deletion gap:
+            // taking the minimum keeps the whole expanded source scalar.
+            let previous_end = if index == 0 {
+                0
+            } else {
+                origins
+                    .get(index - 1)
+                    .copied()
+                    .map_or(index, |origin| origin + 1)
+                    .min(original_chars)
+            };
+            original_offsets[previous_end.min(current)]
         };
         let map_end = |index: usize| {
             if index == 0 {
                 return 0;
             }
-            let original = origins
-                .and_then(|origins| origins.get(index - 1))
+            let last_end = origins
+                .get(index - 1)
                 .copied()
                 .map_or(index, |origin| origin + 1)
                 .min(original_chars);
-            original_offsets[original]
+            // Likewise, extend through a deletion gap to the next kept
+            // scalar, and through trailing deletions at EOF. Repeated origins
+            // still collapse an NFKC expansion to its one source scalar.
+            let next = origins
+                .get(index)
+                .copied()
+                .unwrap_or(original_chars)
+                .min(original_chars);
+            original_offsets[last_end.max(next)]
         };
         let mut boundaries = vec![(0, 0); folded_text.len() + 1];
         for (index, (byte, _)) in folded_text.char_indices().enumerate() {
             boundaries[byte] = (map_start(index), map_end(index));
         }
         boundaries[folded_text.len()] = (map_start(folded.chars), map_end(folded.chars));
-        Self { boundaries }
+        Self {
+            boundaries: Some(boundaries),
+        }
     }
 
     fn map(&self, candidate: &Candidate) -> Candidate {
+        let Some(boundaries) = &self.boundaries else {
+            return *candidate;
+        };
         let cap = candidate.cap.map(|(start, end)| {
             if start == end {
                 // An empty capture has no final character of its own. Map
                 // both sides through the preceding character so deletion
                 // folds cannot invert it.
-                let offset = self.boundaries[start].1;
+                let offset = boundaries[start].1;
                 (offset, offset)
             } else {
-                (self.boundaries[start].0, self.boundaries[end].1)
+                (boundaries[start].0, boundaries[end].1)
             }
         });
         Candidate {
-            start: self.boundaries[candidate.start].0,
-            end: self.boundaries[candidate.end].1,
+            start: boundaries[candidate.start].0,
+            end: boundaries[candidate.end].1,
             cap,
             rule: candidate.rule,
         }
@@ -2013,7 +2093,7 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
     ) -> Result<Cow<'a, str>> {
         let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
-            .map_err(|err| RedactorError::new(err.to_string()))?;
+            .map_err(RedactorError::from_fold)?;
         if folded.text.as_ref() == text {
             return self.scrub(text);
         }
@@ -2029,7 +2109,7 @@ impl CompiledRedactor {
                     max_chars,
                     true,
                 )
-                .map_err(|err| RedactorError::new(err.to_string()))?;
+                .map_err(RedactorError::from_fold)?;
                 self.folded_stage(current.as_ref(), stage, folded, &mut fired)?
             };
             if let Some(next) = next {
@@ -2154,9 +2234,7 @@ impl CompiledRedactor {
 
     fn check_spans(&self, count: usize) -> Result<()> {
         match self.max_spans {
-            Some(max) if count > max => Err(RedactorError::new(format!(
-                "max_spans exceeded: more than {max} redactions"
-            ))),
+            Some(max) if count > max => Err(RedactorError::span_limit_exceeded(max)),
             _ => Ok(()),
         }
     }
@@ -4599,6 +4677,30 @@ mod tests {
             .scrub_folded(&text, fold_impl::Mode::AsciiPrintable, false, None)
             .expect("runs");
         assert_eq!(folded, "***");
+    }
+
+    #[test]
+    fn scrub_folded_preserves_trailing_text_when_later_stage_folds_as_identity() {
+        // Stage 0 redacts the only non-ASCII/invisible scalar in the text into
+        // pure ASCII, so stage 1's fold is an identity (`origins == None`).
+        // Stage 1 matching that replacement must not swallow trailing text to EOF.
+        let mut stage0 = prefix("stage0", &["sk-"], 4);
+        stage0.replace = Some(Replace::Literal("<STAGE0>".to_owned()));
+        let mut stage1 = rule("stage1", literal_segments(&["<STAGE0>"]));
+        stage1.stage = 1;
+        stage1.replace = Some(Replace::Literal("<STAGE1>".to_owned()));
+        let redactor = compile(vec![stage0, stage1]);
+
+        let text = "lead sk-ab\u{200b}c12345 trailing text";
+        for mode in [
+            fold_impl::Mode::AsciiPrintable,
+            fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+        ] {
+            let out = redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("runs");
+            assert_eq!(out, "lead <STAGE1> trailing text", "{mode:?}");
+        }
     }
 
     #[test]

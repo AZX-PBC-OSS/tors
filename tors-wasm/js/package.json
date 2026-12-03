@@ -1,0 +1,60 @@
+{
+  "name": "@azx-pbc/tors",
+  "version": "0.19.1",
+  "description": "Redaction, secret and PII scrubbing, and evasion-resistant folding for Node and Bun: the WASM binding of tors-core.",
+  "author": "AZX, PBC. <oss@azx.io>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AZX-PBC-OSS/tors.git"
+  },
+  "homepage": "https://github.com/AZX-PBC-OSS/tors/tree/main/tors-wasm/js#readme",
+  "bugs": "https://github.com/AZX-PBC-OSS/tors/issues",
+  "keywords": [
+    "redaction",
+    "secrets",
+    "pii",
+    "unicode",
+    "folding",
+    "wasm"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=22",
+    "bun": ">=1.2"
+  },
+  "sideEffects": [
+    "./dist/browser.js"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
+      "edge-light": "./dist/browser.js",
+      "worker": "./dist/browser.js",
+      "node": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./builders": {
+      "types": "./dist/builders.d.ts",
+      "default": "./dist/builders.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node bin/bundle-module.mjs",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}

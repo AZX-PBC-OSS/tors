@@ -4,11 +4,15 @@
 # Cargo.toml's [package].version (the `tors-core` crate published to crates.io),
 # tors-documents/Cargo.toml's and tors-documents/pyproject.toml's versions (the
 # `tors-documents` payload wheel, version-locked to `tors`: one release, two wheels;
-# publish.yml's publish-documents job asserts the lockstep before uploading), so the
-# registries never drift apart. The two Cargo.locks' own version fields for their
-# packages self-heal on the next `cargo build`, and release-lock-sync.yml refreshes
-# them on the release PR itself — publish.yml's wheel builds pass `--locked`, so the
-# tag's locks must already be fresh (that sync is what makes them so).
+# publish.yml's version-lockstep job asserts the lockstep before uploading), and
+# tors-wasm/Cargo.toml's, tors-wasm/js/package.json's and
+# tors-wasm/js/src/constants.ts's versions (the `tors-wasm` crate and the
+# `@azx-pbc/tors` npm package, which `make check-version` holds to the same
+# number), so the registries never drift apart. The three Cargo.locks' own
+# version fields for their packages self-heal on the next resolving cargo pass, and
+# release-lock-sync.yml refreshes them plus tors-wasm/js/package-lock.json on the
+# release PR itself — publish.yml's wheel builds pass `--locked`, so the tag's locks
+# must already be fresh (that sync is what makes them so).
 #
 # Release-cut policy (recorded here because release-please-config.json is JSON and
 # cannot carry a comment): the config's `changelog-sections` mirrors the python
@@ -61,9 +65,9 @@ jobs:
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           # config-file/manifest-file (not a bare release-type input): the extra-files
-          # entries in release-please-config.json are what bump Cargo.toml's,
-          # tors-documents/Cargo.toml's, and tors-documents/pyproject.toml's versions
-          # alongside pyproject.toml's; that customization needs manifest mode.
+          # entries in release-please-config.json are what bump the standalone
+          # Cargo, npm and TypeScript version surfaces alongside pyproject.toml;
+          # that customization needs manifest mode.
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
@@ -82,8 +86,9 @@ jobs:
             echo "**Stale-locks hazard first:** the release PR was GITHUB_TOKEN-authored, so"
             echo "release-lock-sync.yml's pull_request and push triggers were both suppressed with"
             echo "it. If the release PR carries no \`chore: sync lockfiles and documents pin\`"
-            echo "commit, the tag's uv.lock/Cargo.lock are stale and publish.yml's \`--locked\`"
-            echo "wheel builds will fail. Fix: run Actions -> release-lock-sync -> Run workflow"
+            echo "commit, the tag's lockfiles are stale: publish.yml's \`--locked\` wheel builds"
+            echo "fail on uv/Cargo drift, and check-version rejects npm lock drift. Fix: run"
+            echo "Actions -> release-lock-sync -> Run workflow"
             echo "against branch \`release-please--branches--main\` (it pushes the sync onto that"
             echo "branch), merge the sync commit into main, re-point ${TAG_NAME} at the new"
             echo "commit, and only then run publish."

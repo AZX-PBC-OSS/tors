@@ -1,0 +1,597 @@
+//! Pure-Rust built-in scrub, fold, and unfold entry points over `tors-core`.
+//!
+//! Nothing here touches `wasm_bindgen`: the shell in [`crate`] only marshals
+//! strings and numbers, so host `cargo test` exercises this module directly.
+//! Spans are reported in UTF-16 code units (see [`crate::offsets`]) and
+//! failures return [`CoreError`] (see [`crate::error`]).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use tors::fold_impl::{self, FoldError, Mode, StripMode};
+use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
+use tors::scrub_impl::{self, RuleSet};
+use tors::secret_impl::{self, SecretKind, SecretRules};
+
+use crate::error::{CoreError, ErrorCode};
+use crate::offsets;
+
+// --- argument parsing ---------------------------------------------------
+
+/// Format accepted closed-vocabulary names as `'a', 'b'`.
+pub(crate) fn accepted(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Look up a closed-vocabulary term, refusing unknown spellings with `code`.
+pub(crate) fn parse_enum<T>(
+    label: &str,
+    name: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+    allowed: &[&str],
+    code: ErrorCode,
+) -> Result<T, CoreError> {
+    parse(name).ok_or_else(|| {
+        CoreError::new(
+            code,
+            format!(
+                "{label} must be one of ({}), not {name:?}",
+                accepted(allowed)
+            ),
+        )
+    })
+}
+
+/// JSON type name for error messages, avoiding echoing caller config blobs.
+pub(crate) fn describe(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a bool",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "a mapping",
+    }
+}
+
+/// Parse a JSON argument, naming it in the failure.
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
+    argument: &str,
+    json: &str,
+) -> Result<T, CoreError> {
+    serde_json::from_str(json).map_err(|err| CoreError::invalid_json(format!("{argument}: {err}")))
+}
+
+/// Parse `scrub_log_text`'s `rules_json`: absent, bare `default`/`all`, or a
+/// JSON array of rule names.
+fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
+    let Some(raw) = rules_json else {
+        return Ok(RuleSet::DEFAULT);
+    };
+    match raw {
+        "default" => return Ok(RuleSet::DEFAULT),
+        "all" => return Ok(RuleSet::ALL),
+        _ => {}
+    }
+    let mut set = RuleSet::EMPTY;
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
+        let rule = match name.as_str() {
+            "pg_detail_lines" => RuleSet::PG_DETAIL_LINES,
+            "uri_userinfo" => RuleSet::URI_USERINFO,
+            "uri_query_creds" => RuleSet::URI_QUERY_CREDS,
+            "uri_query_creds_extended" => RuleSet::URI_QUERY_CREDS_EXTENDED,
+            "libpq_conninfo_creds" => RuleSet::LIBPQ_CONNINFO_CREDS,
+            "secret_tokens" => RuleSet::SECRET_TOKENS,
+            "auth_headers" => RuleSet::AUTH_HEADERS,
+            "oauth_tokens" => RuleSet::OAUTH_TOKENS,
+            "jwt_tokens" => RuleSet::JWT_TOKENS,
+            "presigned_url_sigs" => RuleSet::PRESIGNED_URL_SIGS,
+            "pem_key_truncated" => RuleSet::PEM_KEY_TRUNCATED,
+            other => {
+                return Err(CoreError::invalid_rule(format!(
+                    "rules_json: unknown log rule {other:?}; expected one of ({})",
+                    accepted(&scrub_impl::LOG_RULES_ALL_NAMES)
+                )));
+            }
+        };
+        set |= rule;
+    }
+    Ok(set)
+}
+
+/// Parse `scrub_secrets`' `rules_json`: absent, bare `default`/`all`, or a
+/// JSON array of rule names.
+fn parse_secret_rules(rules_json: Option<&str>) -> Result<SecretRules, CoreError> {
+    let Some(raw) = rules_json else {
+        return Ok(SecretRules::DEFAULT);
+    };
+    match raw {
+        "default" => return Ok(SecretRules::DEFAULT),
+        "all" => return Ok(SecretRules::ALL),
+        _ => {}
+    }
+    let mut set = SecretRules::EMPTY;
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
+        set |= parse_enum(
+            "rules_json",
+            &name,
+            SecretRules::from_name,
+            &secret_impl::SECRET_RULE_NAMES,
+            ErrorCode::InvalidRule,
+        )?;
+    }
+    Ok(set)
+}
+
+/// Parse `scrub_pii`'s `rules_json`: absent (contacts + keys) or a JSON array
+/// of rule names (`[]` is the identity).
+fn parse_pii_rules(rules_json: Option<&str>) -> Result<PiiRules, CoreError> {
+    let Some(raw) = rules_json else {
+        return Ok(PiiRules::BOTH);
+    };
+    let mut rules = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: pii_impl::KEY_FAMILY_MASK_ALL,
+        structured: pii_impl::StructuredRules::NONE,
+    };
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
+        match name.as_str() {
+            "contact_email" => rules.email = true,
+            "contact_phone" => rules.phone = true,
+            "api_keys" => rules.keys = true,
+            other => {
+                let rule = StructuredRule::ALL
+                    .iter()
+                    .find(|rule| rule.name() == other)
+                    .ok_or_else(|| {
+                        CoreError::invalid_rule(format!(
+                            "rules_json: unknown PII rule {other:?}; expected one of ({})",
+                            accepted(&pii_impl::PII_RULES_ALL_NAMES)
+                        ))
+                    })?;
+                rules.structured = rules.structured.with(*rule);
+            }
+        }
+    }
+    Ok(rules)
+}
+
+/// Parse `scrub_pii`'s `families_json`: absent (all families) or a non-empty
+/// JSON array of [`pii_impl::KEY_FAMILY_NAMES`].
+fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
+    let Some(raw) = families_json else {
+        return Ok(pii_impl::KEY_FAMILY_MASK_ALL);
+    };
+    let names = parse_json::<Vec<String>>("families_json", raw)?;
+    if names.is_empty() {
+        return Err(CoreError::invalid_argument(
+            "families_json selects no key families; omit it for all or list names",
+        ));
+    }
+    let mut mask = 0u32;
+    for name in &names {
+        // Bit i is `KeyFamily::ALL[i]`, matching `KEY_FAMILY_NAMES`.
+        let family = pii_impl::KEY_FAMILY_NAMES
+            .iter()
+            .position(|known| known == name)
+            .ok_or_else(|| {
+                CoreError::invalid_rule(format!(
+                    "families_json: unknown key family {name:?}; expected one of ({})",
+                    accepted(&pii_impl::KEY_FAMILY_NAMES)
+                ))
+            })?;
+        mask |= 1u32 << family;
+    }
+    Ok(mask)
+}
+
+/// Parse a table-only fold mode (default: `"ascii_printable"`).
+pub(crate) fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
+    parse_enum(
+        "mode",
+        mode.unwrap_or("ascii_printable"),
+        Mode::from_name,
+        fold_impl::MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
+}
+
+/// Parse a strip mode for `strip_invisible` (default: `"renderless"`).
+fn parse_strip_mode(mode: Option<&str>) -> Result<StripMode, CoreError> {
+    parse_enum(
+        "mode",
+        mode.unwrap_or("renderless"),
+        StripMode::from_name,
+        fold_impl::STRIP_MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
+}
+
+/// Validate a raw JS `max_chars` number before it reaches the fold.
+///
+/// Rejects negative, fractional, non-finite, or above-`u32::MAX` values as
+/// `invalid_argument` (keeping `char_limit_exceeded` for a valid cap exceeded
+/// during folding, and matching `wasm32`'s `usize` range on host targets).
+pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
+        return Err(CoreError::invalid_argument(format!(
+            "max_chars must be a non-negative integer no greater than {}, got {value}",
+            u32::MAX
+        )));
+    }
+    Ok(Some(value as usize))
+}
+
+// --- scrub --------------------------------------------------------------
+
+/// Scrub exception/log text under the selected rules.
+pub fn scrub_log_text(text: &str, rules_json: Option<&str>) -> Result<String, CoreError> {
+    let rules = parse_log_rules(rules_json)?;
+    Ok(scrub_impl::scrub_log_text(text, rules).into_owned())
+}
+
+/// Scrub vendor secrets into correlation tokens (`salt`: absent = default, `""` = unsalted).
+pub fn scrub_secrets(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+) -> Result<String, CoreError> {
+    let rules = parse_secret_rules(rules_json)?;
+    let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
+    Ok(secret_impl::scrub_secrets(text, rules, salt).into_owned())
+}
+
+/// [`scrub_secrets`] plus per-kind counts and UTF-16 redaction spans.
+pub fn scrub_secrets_report_json(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+) -> Result<String, CoreError> {
+    let rules = parse_secret_rules(rules_json)?;
+    let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
+    let report = secret_impl::scrub_secrets_report(text, rules, salt);
+    let mut spans: Vec<SpanWire> = report
+        .spans
+        .iter()
+        .map(|span| SpanWire {
+            kind: span.kind.name().to_owned(),
+            start: span.start,
+            end: span.end,
+        })
+        .collect();
+    offsets::remap_byte_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
+    let redacted: BTreeMap<&'static str, usize> = SecretKind::ALL
+        .iter()
+        .copied()
+        .zip(report.kind_counts.iter().copied())
+        .filter(|&(_, count)| count > 0)
+        .map(|(kind, count)| (kind.name(), count))
+        .collect();
+    json_of(&SecretReportWire {
+        text: report.text,
+        redacted,
+        spans,
+    })
+}
+
+/// Scrub contact material, API keys (scoped by `families_json`), and opt-in
+/// structured identifiers into correlation tokens.
+pub fn scrub_pii(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    families_json: Option<&str>,
+) -> Result<String, CoreError> {
+    let rules = parse_pii_rules_with_families(rules_json, families_json)?;
+    let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
+    Ok(pii_impl::scrub_pii(text, rules, salt).into_owned())
+}
+
+/// [`scrub_pii`] plus per-rule/family counts, skipped families, and UTF-16 spans.
+pub fn scrub_pii_report_json(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    families_json: Option<&str>,
+) -> Result<String, CoreError> {
+    let rules = parse_pii_rules_with_families(rules_json, families_json)?;
+    let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
+    let report = pii_impl::scrub_pii_report(text, rules, salt);
+    let mut spans: Vec<SpanWire> = report
+        .spans
+        .iter()
+        .map(|span| SpanWire {
+            kind: span_kind_name(span.kind),
+            start: span.start,
+            end: span.end,
+        })
+        .collect();
+    offsets::remap_byte_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
+    let mut redacted: BTreeMap<&'static str, usize> = BTreeMap::new();
+    if report.email_count > 0 {
+        redacted.insert("contact_email", report.email_count);
+    }
+    if report.phone_count > 0 {
+        redacted.insert("contact_phone", report.phone_count);
+    }
+    let keys_total: usize = report.key_counts.iter().sum();
+    if keys_total > 0 {
+        redacted.insert("api_keys", keys_total);
+    }
+    for (family, &count) in KeyFamily::ALL.iter().zip(report.key_counts.iter()) {
+        if count > 0 {
+            redacted.insert(family.name(), count);
+        }
+    }
+    for (rule, &count) in StructuredRule::ALL
+        .iter()
+        .zip(report.structured_counts.iter())
+    {
+        if count > 0 {
+            redacted.insert(rule.name(), count);
+        }
+    }
+    let skipped: BTreeMap<&'static str, usize> = KeyFamily::ALL
+        .iter()
+        .zip(report.skipped_counts.iter().copied())
+        .filter(|&(_, count)| count > 0)
+        .map(|(family, count)| (family.name(), count))
+        .collect();
+    json_of(&PiiReportWire {
+        text: report.text,
+        redacted,
+        skipped,
+        spans,
+    })
+}
+
+/// The rules and family selection both `scrub_pii` entry points parse, so the
+/// report spelling's boundary is the scrub spelling's boundary.
+fn parse_pii_rules_with_families(
+    rules_json: Option<&str>,
+    families_json: Option<&str>,
+) -> Result<PiiRules, CoreError> {
+    let mut rules = parse_pii_rules(rules_json)?;
+    rules.key_families = parse_key_families(families_json)?;
+    Ok(rules)
+}
+
+/// A PII span's report name: the contact rule that fired, or `api_keys:<family>`
+/// for a key (the Python binding's spelling).
+fn span_kind_name(kind: SpanKind) -> String {
+    match kind {
+        SpanKind::Email => "contact_email".to_owned(),
+        SpanKind::Phone => "contact_phone".to_owned(),
+        SpanKind::Key(family) => format!("api_keys:{}", family.name()),
+        SpanKind::Structured(rule) => rule.name().to_owned(),
+    }
+}
+
+// --- fold / unfold ------------------------------------------------------
+
+/// Wire document written by [`fold_with_offsets_json`] and consumed by
+/// [`unfold_spans_json`].
+///
+/// `origins` carries one source UTF-16 code-unit index per folded code unit, or
+/// an explicit `null` for an identity fold (required on the wire so dropping a
+/// map cannot silently turn into an identity mapping). Extra fields are refused.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldedWire {
+    pub text: String,
+    pub utf16_length: usize,
+    #[serde(deserialize_with = "deserialize_origins")]
+    pub origins: Option<Vec<usize>>,
+}
+
+/// Deserialize the required `origins` field, whose value may still be null.
+fn deserialize_origins<'de, D>(deserializer: D) -> Result<Option<Vec<usize>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+/// Fold `text` under a table mode and return a [`FoldedWire`] document.
+///
+/// `max_chars` caps the folded scalar count; exceeding it returns
+/// `char_limit_exceeded`.
+pub fn fold_with_offsets_json(
+    text: &str,
+    mode: Option<&str>,
+    max_chars: Option<usize>,
+) -> Result<String, CoreError> {
+    let mode = parse_fold_mode(mode)?;
+    let folded =
+        fold_impl::fold_with_offsets(text, mode, false, max_chars, true).map_err(fold_error)?;
+    let origins = folded
+        .origins
+        .as_deref()
+        .map(|origins| offsets::fold_origins_to_utf16(text, &folded.text, origins));
+    let utf16_length = offsets::utf16_len(&folded.text);
+    json_of(&FoldedWire {
+        text: folded.text.into_owned(),
+        utf16_length,
+        origins,
+    })
+}
+
+/// Map a folding refusal onto the shared code set.
+fn fold_error(error: FoldError) -> CoreError {
+    match error {
+        FoldError::MaxCharsExceeded { max } => {
+            CoreError::char_limit_exceeded(format!("folded output exceeds max_chars ({max})"))
+        }
+        // Unreachable from table-only modes, but mapped to stay panic-free.
+        FoldError::FullstopRequiresNfkc => CoreError::invalid_mode(error.to_string()),
+    }
+}
+
+/// Delete every scalar marked invisible by `mode` (default: `"renderless"`).
+pub fn strip_invisible(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
+    let mode = parse_strip_mode(mode)?;
+    Ok(fold_impl::strip_invisible(text, mode).into_owned())
+}
+
+/// Return whether `text` contains any non-whitespace visible scalar.
+#[must_use]
+pub fn has_visible_ink(text: &str) -> bool {
+    fold_impl::has_visible_ink(text)
+}
+
+/// Map non-empty in-bounds spans (`{"start","end",...}` or `[start, end]`)
+/// from a [`FoldedWire`] text back to original UTF-16 coordinates.
+pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, CoreError> {
+    let folded: FoldedWire = parse_json("folded_json", folded_json)?;
+    validate_folded(&folded)?;
+    let items = parse_json::<Vec<Value>>("spans_json", spans_json)?;
+    let mut mapped = Vec::with_capacity(items.len());
+    for item in items {
+        mapped.push(map_span(&folded, item)?);
+    }
+    json_of(&mapped)
+}
+
+/// Verify [`FoldedWire`] invariants before indexing `origins`.
+fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
+    let length = offsets::utf16_len(&folded.text);
+    if length != folded.utf16_length {
+        return Err(CoreError::invalid_argument(format!(
+            "folded_json: utf16_length is {} but text is {length} UTF-16 code units",
+            folded.utf16_length
+        )));
+    }
+    if let Some(origins) = &folded.origins {
+        if origins.len() != folded.utf16_length {
+            return Err(CoreError::invalid_argument(format!(
+                "folded_json: origins has {} entries for {} UTF-16 code units",
+                origins.len(),
+                folded.utf16_length
+            )));
+        }
+        if !origins.is_sorted() {
+            return Err(CoreError::invalid_argument(
+                "folded_json: origins must be non-decreasing",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Map one span entry, preserving an object's extra keys.
+fn map_span(folded: &FoldedWire, span: Value) -> Result<Value, CoreError> {
+    match span {
+        Value::Object(mut object) => {
+            let start = offset_of("start", object.get("start"))?;
+            let end = offset_of("end", object.get("end"))?;
+            let (start, end) = fold_span(folded, start, end)?;
+            object.insert("start".to_owned(), Value::from(start));
+            object.insert("end".to_owned(), Value::from(end));
+            Ok(Value::Object(object))
+        }
+        Value::Array(items) => {
+            if items.len() != 2 {
+                return Err(CoreError::invalid_argument(
+                    "spans_json: a span array must be exactly [start, end]",
+                ));
+            }
+            let start = offset_of("start", items.first())?;
+            let end = offset_of("end", items.get(1))?;
+            let (start, end) = fold_span(folded, start, end)?;
+            Ok(Value::Array(vec![Value::from(start), Value::from(end)]))
+        }
+        other => Err(CoreError::invalid_argument(format!(
+            "spans_json: each span must be an object or a [start, end] array, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+/// Read one span coordinate: a non-negative integer.
+fn offset_of(field: &str, value: Option<&Value>) -> Result<usize, CoreError> {
+    let value = value.ok_or_else(|| {
+        CoreError::invalid_argument(format!("spans_json: a span must carry {field:?}"))
+    })?;
+    value
+        .as_u64()
+        .and_then(|number| usize::try_from(number).ok())
+        .ok_or_else(|| {
+            CoreError::invalid_argument(format!(
+                "spans_json: {field:?} must be a non-negative integer, found {}",
+                describe(value)
+            ))
+        })
+}
+
+/// Validate one folded span and map it to the original text's coordinates.
+fn fold_span(folded: &FoldedWire, start: usize, end: usize) -> Result<(usize, usize), CoreError> {
+    if start >= end {
+        return Err(CoreError::invalid_argument(format!(
+            "spans_json: a span must be non-empty (start < end), got ({start}, {end})"
+        )));
+    }
+    if end > folded.utf16_length {
+        return Err(CoreError::invalid_argument(format!(
+            "spans_json: span ({start}, {end}) is out of bounds for folded text of {} UTF-16 code units",
+            folded.utf16_length
+        )));
+    }
+    match &folded.origins {
+        // An identity fold: the folded text's coordinates are the source's.
+        None => Ok((start, end)),
+        Some(origins) => {
+            let source_end = origins[end - 1].checked_add(1).ok_or_else(|| {
+                CoreError::invalid_argument(
+                    "spans_json: folded_json origins hold an unrepresentable source offset",
+                )
+            })?;
+            Ok((origins[start], source_end))
+        }
+    }
+}
+
+// --- wire documents -----------------------------------------------------
+
+/// One report span, as every report writes it.
+#[derive(Serialize)]
+struct SpanWire {
+    #[serde(rename = "type")]
+    kind: String,
+    start: usize,
+    end: usize,
+}
+
+/// `scrub_secrets_report`'s document.
+#[derive(Serialize)]
+struct SecretReportWire {
+    text: String,
+    redacted: BTreeMap<&'static str, usize>,
+    spans: Vec<SpanWire>,
+}
+
+/// `scrub_pii_report`'s document: `skipped` names the families the selection
+/// left out that would have matched anyway.
+#[derive(Serialize)]
+struct PiiReportWire {
+    text: String,
+    redacted: BTreeMap<&'static str, usize>,
+    skipped: BTreeMap<&'static str, usize>,
+    spans: Vec<SpanWire>,
+}
+
+/// Serialize an answer document.
+pub(crate) fn json_of<T: Serialize>(value: &T) -> Result<String, CoreError> {
+    serde_json::to_string(value)
+        .map_err(|err| CoreError::internal(format!("serializing the result failed: {err}")))
+}

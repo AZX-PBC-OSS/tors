@@ -10,6 +10,11 @@
 # (not maturin generate-ci's full exotic-target sprawl (32-bit x86, armv7, s390x, ppc64le,
 # emscripten, android), which stays out until a real user asks for one of those.
 #
+# `publish-npm` ships the Node/Bun `@azx-pbc/tors` tarball from the same tag: the
+# docs' `npm install @azx-pbc/tors` is only true because that job puts it on the
+# registry, through npm Trusted Publishing (OIDC), so again no API token is stored
+# in this repository.
+#
 # Tag-trigger caveat: release-please publishes its tag using GITHUB_TOKEN by default, and
 # GitHub does not start workflow runs from GITHUB_TOKEN-authored events, so this workflow's
 # `push: tags` trigger will not fire automatically unless release-please.yml is given a
@@ -131,11 +136,12 @@ jobs:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
           path: dist
 
-  # The version-lockstep gate, hoisted into its own job that BOTH publish
-  # jobs need: nothing reaches PyPI unless every build leg (base and
-  # payload) succeeded AND the two manifests are version-locked, so neither
-  # wheel can ship alone and leave `pip install tors[documents]`
-  # unsatisfiable for that minor (the v0.6.0 failure mode).
+  # The version-lockstep gate, hoisted into its own job that every PyPI and npm
+  # publish job needs: nothing reaches those registries unless every build leg
+  # (base and payload) succeeded AND the base/payload and npm surfaces lock, so
+  # neither wheel can ship alone and leave `pip install tors[documents]`
+  # unsatisfiable for that minor (the v0.6.0 failure mode), and the npm
+  # package cannot ship a version the Python release does not carry.
   version-lockstep:
     name: Assert base/payload version lockstep
     needs:
@@ -150,30 +156,11 @@ jobs:
         with:
           lfs: true # uniform policy; see the wheels-linux checkout note.
       - name: Assert version lockstep with base tors
-        # The VERSION-LOCK rule enforced at the gate (see the documents-wheel
-        # jobs' header comment): same version, one release, two wheels. Two
-        # further couplings the version compare alone cannot see:
-        # (i) the extra's payload pin: pyproject.toml's
-        # `tors-documents==X.Y.*` must track THIS release's version or pip
-        # co-installs a stale payload (release-lock-sync.yml rewrites the
-        # pin on every bump; this catches it missing the release PR);
-        # (ii) pyo3 parity: the base and payload manifests declare pyo3
-        # independently and dependabot updates them as separate cargo
-        # directories, so without this check nothing stops two pyo3
-        # versions linking into the payload wheel's extension.
-        run: |
-          base="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n1)"
-          payload="$(sed -n 's/^version = "\(.*\)"$/\1/p' tors-documents/pyproject.toml | head -n1)"
-          pin="$(sed -n 's/^documents = \["tors-documents==\(.*\)\.\*"\]$/\1/p' pyproject.toml | head -n1)"
-          pyo3_root="$(sed -n '/^name = "pyo3"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
-          pyo3_payload="$(sed -n '/^name = "pyo3"$/{n;s/^version = "\(.*\)"$/\1/p;}' tors-documents/Cargo.lock)"
-          echo "tors ${base}, tors-documents ${payload}, extra pin ${pin}.*, pyo3 root ${pyo3_root} / payload ${pyo3_payload}"
-          test "$base" = "$payload"
-          test -n "$pin"
-          test "$pin" = "${base%.*}"
-          test -n "$pyo3_root"
-          test -n "$pyo3_payload"
-          test "$pyo3_root" = "$pyo3_payload"
+        # Single source of truth: `make check-version` is the same gate `ci.yml`
+        # runs on every PR, covering root + tors-documents + tors-wasm manifests,
+        # lockfiles, `VERSION` constant, payload pin, release-please manifest,
+        # and pyo3 parity.
+        run: make check-version
 
   publish:
     name: Publish to PyPI
@@ -235,6 +222,104 @@ jobs:
           else
             uv publish --trusted-publishing automatic dist/*
           fi
+
+  # The npm lane for `@azx-pbc/tors`: `docs/wasm.md`, the root README and the
+  # package's own README all tell a consumer to `npm install @azx-pbc/tors`, so
+  # this job is what makes that instruction true. The tarball is built here
+  # rather than downloaded from anywhere: `dist/` is `tsc` output around the
+  # release module wasm-pack produces, and neither is committed.
+  #
+  # Gated on `version-lockstep` like the PyPI lanes: the tagged commit is the
+  # one that reaches the registry, and the package's own
+  # suite runs again over the exact tree being published, so the artifact
+  # offered is the one that passed. npm Trusted Publishing exchanges the job's
+  # OIDC identity for a short-lived token, so no API token is stored in this
+  # repository; `--provenance` attaches the signed build attestation npm renders
+  # on the package page. The trusted publisher configured for this repo is the
+  # one npmjs.com creates for `npm publish` (a configuration restricted to
+  # `npm stage publish` would refuse the step below).
+  publish-npm:
+    name: Publish to npm
+    needs: [version-lockstep]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing (OIDC): no API token secret needed or used.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (wasm32 target)
+        # The release module is compiled from the locked sources on this fresh
+        # checkout: no Cargo cache is restored here, because this job holds
+        # `id-token: write` and emits the provenance attestation, so the bytes
+        # the registry receives are the ones a clean build produces.
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Node
+        # The ci.yml wasm lane's setup, plus the two publishing-only inputs:
+        # `registry-url` points the CLI at the public registry rather than at
+        # whatever npmrc the runner image carries (and is what makes npm attach
+        # the OIDC-issued token); `package-manager-cache: false` because the
+        # automatic cache setup-node would otherwise restore here is exactly
+        # what a release build must not consume -- `npm ci` resolves the tooling
+        # from the registry through the committed lockfile instead.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Install wasm-pack
+        # Same install as the ci.yml wasm lane: no third-party action, and the
+        # binaryen that optimises the module comes from the same `--locked`
+        # install CI's lane uses, so the artifact matches what CI proved.
+        run: cargo install wasm-pack --locked
+
+      - name: Build the WASM module
+        run: wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+
+      - name: Install dependencies
+        working-directory: tors-wasm/js
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: tors-wasm/js
+        run: npm run check
+
+      - name: Build the package
+        working-directory: tors-wasm/js
+        run: npm run build
+
+      - name: Test
+        # The same suite the PR was merged under, over the artifact about to be
+        # published (the size-budget cell measures pkg/, the packaging cells
+        # read dist/, which the build above just produced).
+        working-directory: tors-wasm/js
+        run: npm test
+
+      - name: Publish
+        # A re-dispatch of a tag whose version already reached npm has to go
+        # green rather than fail on the registry's version conflict; `npm view`
+        # answering with the version is the same probe the crates.io leg uses.
+        # A registry failure is not read as "not published": the publish attempt
+        # that follows fails too, so an outage is red rather than silently
+        # skipped. `--ignore-scripts` only tightens -- the package declares no
+        # lifecycle scripts -- and keeps a future prepublish hook from running in
+        # the one job holding `id-token: write`.
+        working-directory: tors-wasm/js
+        run: |
+          set -euo pipefail
+          name="$(python3 -c 'import json; print(json.load(open("package.json"))["name"])')"
+          version="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          if npm view "${name}@${version}" version >/dev/null 2>&1; then
+            echo "::notice::${name}@${version} is already on npm; nothing to publish (idempotent re-run)"
+            exit 0
+          fi
+          npm publish . --ignore-scripts --provenance --access public
 
   # The tors-documents payload wheel: the `pip install tors[documents]` extra's
   # payload, built from tors-documents/ through that directory's own

@@ -1,0 +1,65 @@
+# The Node/Bun WASM binding for `tors-core`'s lean `redaction,utf16` graph:
+# the built-in scrub/fold surface as plain Rust cores (`src/core.rs`) with a
+# thin `wasm-bindgen` shell (`src/lib.rs`), so a host `cargo test` exercises the
+# whole surface without a WASM runtime.
+#
+# Not a cargo workspace member, the same way `tors-documents/` and `fuzz/` are
+# not (see tors-documents/Cargo.toml's header): a workspace build would unify
+# features across members and silently enable the root crate's default
+# `full`/`extension-module` set, which is exactly the lean graph this crate
+# exists to ship. It builds through its own manifest and owns its own lockfile.
+#
+# Version lockstep: this crate and the `@azx-pbc/tors` npm package carry the
+# same version as the root crate; release-please bumps them together.
+
+[package]
+name = "tors-wasm"
+version = "0.19.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "WASM binding for tors-core's redaction surface: log/secret/PII scrubbing and evasion-resistant folding for Node and Bun."
+publish = false
+
+[lib]
+# `cdylib` is the module wasm-pack builds; `rlib` is what the host-target tests
+# link against.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The lean WASM-safe half of tors-core: the redaction family and the UTF-16
+# interop cores, on memchr/sha2/const-hex/aho-corasick and std. No pyo3, no OS
+# randomness, no regex engine, no unicode-normalization, no clock.
+tors-core = { path = "..", default-features = false, features = ["redaction", "utf16"] }
+# The structured error payload and the fold/unfold wire document cross the
+# boundary as JSON, so the format lives in one place rather than in a
+# hand-written conversion.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+
+# The release module is optimised for size: `-Oz` shrinks the binary at the
+# cost of extra inlining, which is the right trade for code that ships over the
+# network. `--enable-bulk-memory` is required because `wasm32-unknown-unknown`
+# emits `memory.copy`/`memory.fill` by default, and
+# `--enable-nontrapping-float-to-int` because Rust compiles every `as` cast from
+# a float (the JS-number `max_chars` validation) to the saturating
+# `i32.trunc_sat_f64_u`; Binaryen rejects both unless told the module may use
+# them.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Nothing here needs unsafe: the cores it delegates to are already zero-unsafe.
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,806 @@
+//! The compiled `Redactor` and `KeyMatcher`: the portable JSON rule schema,
+//! its fail-closed conversion into `tors-core`'s declarative engine, and the
+//! report documents the WASM handles return.
+//!
+//! The schema is the one `tors.CompiledRedactor` takes as a Python mapping, so
+//! a rule set written for the Python binding compiles here unchanged:
+//!
+//! ```json
+//! {"rules": [...], "default_replace": "***", "salt": null, "max_spans": null}
+//! ```
+//!
+//! Every object in it is closed: an unknown field, an unknown charset /
+//! boundary / validator / replacement / rule-kind spelling, or a value the
+//! engine refuses is a failure before one byte of text is scanned. A typo in a
+//! redaction config is a missing redaction, so silence is the one answer this
+//! layer never gives. The codes are:
+//!
+//! - `invalid_json` — the argument is not JSON at all;
+//! - `invalid_spec` — JSON, but not a spec this schema accepts (unknown field,
+//!   missing or wrong-typed value, out-of-range integer, segment budget,
+//!   and every compile-time rule constraint);
+//! - `invalid_rule` — an unknown named term (rule kind, charset, boundary,
+//!   validator, replacement mode, segment kind, anchor, quote mode, redact
+//!   target, key-match mode, `builtin` spec);
+//! - `span_limit_exceeded` / `char_limit_exceeded` — a scan ran past the
+//!   compiled `max_spans` budget, or a valid `max_chars` cap was exceeded
+//!   while folding.
+//!
+//! # Hostile specs
+//!
+//! The document is parsed with `serde_json`'s own nesting limit, then the
+//! conversion charges every segment — nested `repeat.item` entries included —
+//! against `tors-core`'s `MAX_SEGMENTS` budget before recursing, so a
+//! caller-supplied config cannot drive the walk deeper than the engine itself
+//! allows. All spec integers are bounded to `u32::MAX` so the host and the
+//! `wasm32` module accept exactly the same documents.
+//!
+//! Every span these methods report is a UTF-16 code-unit offset, the unit a
+//! JavaScript string indexes with (see [`crate::offsets`]).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use tors::redactor_impl::{
+    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
+    KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind,
+    Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+};
+
+use crate::core::{accepted, describe, json_of, parse_enum, parse_fold_mode, parse_json};
+use crate::error::{CoreError, ErrorCode};
+use crate::offsets;
+
+/// The rule kinds, in documentation order.
+const RULE_KIND_NAMES: &[&str] = &["builtin", "prefix", "segment", "context", "kv"];
+/// The segment kinds, in documentation order.
+const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
+/// The replacement modes, in documentation order.
+const REPLACE_MODE_NAMES: &[&str] = &["literal", "template", "token", "drop", "mask_capture"];
+
+// --- the field walk -------------------------------------------------------
+
+/// Lazy display wrapper so error context `"rule {name:?}"` is only formatted on
+/// failure paths.
+#[derive(Clone, Copy)]
+struct RuleName<'a>(&'a str);
+
+impl fmt::Display for RuleName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rule {:?}", self.0)
+    }
+}
+
+/// Field extractor for polymorphic spec nodes (rules, segments, replacements,
+/// charsets, boundaries) where unknown vocabulary terms must fail with
+/// `invalid_rule` while structural and unknown-field errors fail with
+/// `invalid_spec`.
+struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn of(value: Value, what: &str) -> Result<Self, CoreError> {
+        match value {
+            Value::Object(map) => Ok(Self(map)),
+            other => Err(CoreError::invalid_spec(format!(
+                "{what} must be a mapping, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
+    fn take(&mut self, key: &str) -> Option<Value> {
+        self.0.remove(key)
+    }
+
+    fn required(&mut self, key: &str, what: &str) -> Result<Value, CoreError> {
+        self.take(key)
+            .ok_or_else(|| CoreError::invalid_spec(format!("{what} needs a {key:?} field")))
+    }
+
+    fn take_str(&mut self, key: &str) -> Result<Option<String>, CoreError> {
+        match self.take(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(other) => Err(CoreError::invalid_spec(format!(
+                "{key} must be a string, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
+    fn required_str(&mut self, key: &str, what: &str) -> Result<String, CoreError> {
+        self.take_str(key)?
+            .ok_or_else(|| CoreError::invalid_spec(format!("{what} needs a {key:?} field")))
+    }
+
+    fn take_bool(&mut self, key: &str, default: bool) -> Result<bool, CoreError> {
+        match self.take(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(flag)) => Ok(flag),
+            Some(other) => Err(CoreError::invalid_spec(format!(
+                "{key} must be a bool, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
+    fn take_int(&mut self, key: &str) -> Result<Option<i64>, CoreError> {
+        match self.take(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(|| {
+                CoreError::invalid_spec(format!("{key} must be an integer, found {number}"))
+            }),
+            Some(other) => Err(CoreError::invalid_spec(format!(
+                "{key} must be an integer, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
+    fn take_int_or(&mut self, key: &str, default: i64) -> Result<i64, CoreError> {
+        Ok(self.take_int(key)?.unwrap_or(default))
+    }
+
+    fn take_usize(&mut self, key: &str) -> Result<Option<usize>, CoreError> {
+        self.take_int(key)?.map(|v| to_usize(v, key)).transpose()
+    }
+
+    fn take_usize_or(&mut self, key: &str, default: usize) -> Result<usize, CoreError> {
+        Ok(self.take_usize(key)?.unwrap_or(default))
+    }
+
+    fn take_opt_with<T>(
+        &mut self,
+        key: &str,
+        parse: impl FnOnce(Value) -> Result<T, CoreError>,
+    ) -> Result<Option<T>, CoreError> {
+        match self.take(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => parse(value).map(Some),
+        }
+    }
+
+    /// Take a list-of-names field. Missing is `None` (caller's default applies);
+    /// an explicit `null` is an explicit empty list (e.g. `"anchors": null`
+    /// means "any anchor", matching the Python mapping).
+    fn take_names(
+        &mut self,
+        key: &str,
+        what: impl fmt::Display,
+    ) -> Result<Option<Vec<String>>, CoreError> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(Vec::new())),
+            Some(value) => names_of(value, key, &what).map(Some),
+        }
+    }
+
+    /// Refuse whatever the schema did not define.
+    fn finish(self, what: impl fmt::Display) -> Result<(), CoreError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(unknown_fields(self.0, &what))
+    }
+}
+
+fn unknown_fields(map: Map<String, Value>, what: &dyn fmt::Display) -> CoreError {
+    let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    CoreError::invalid_spec(format!("{what} has unknown field(s): {}", names.join(", ")))
+}
+
+/// Split a JSON array of strings, naming the owning spec object on failure.
+fn names_of(value: Value, key: &str, what: &dyn fmt::Display) -> Result<Vec<String>, CoreError> {
+    match value {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(name) => Ok(name),
+                other => Err(CoreError::invalid_spec(format!(
+                    "{what} {key} entries must be strings, found {}",
+                    describe(&other)
+                ))),
+            })
+            .collect(),
+        other => Err(CoreError::invalid_spec(format!(
+            "{what} {key} must be an array of strings, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+/// A spec integer as a `usize`, bounded to `u32::MAX` so the host and the
+/// `wasm32` module accept the same documents.
+fn to_usize(value: i64, key: &str) -> Result<usize, CoreError> {
+    u32::try_from(value)
+        .map(|value| value as usize)
+        .map_err(|_| {
+            CoreError::invalid_spec(format!(
+                "{key} must be an integer in 0..={}, got {value}",
+                u32::MAX
+            ))
+        })
+}
+
+fn parse_enum_list<T>(
+    label: &str,
+    names: Vec<String>,
+    mut parse: impl FnMut(&str) -> Option<T>,
+    allowed: &[&str],
+) -> Result<Vec<T>, CoreError> {
+    names
+        .into_iter()
+        .map(|name| parse_enum(label, &name, &mut parse, allowed, ErrorCode::InvalidRule))
+        .collect()
+}
+
+// --- the polymorphic leaves -----------------------------------------------
+
+/// A charset: one of [`Charset::NAMES`], or `{"chars": "<non-empty ASCII>"}`.
+fn charset(value: Value) -> Result<Charset, CoreError> {
+    match value {
+        Value::String(name) => parse_enum(
+            "charset",
+            &name,
+            Charset::from_name,
+            &Charset::NAMES,
+            ErrorCode::InvalidRule,
+        ),
+        Value::Object(_) => {
+            let mut fields = Fields::of(value, "a charset mapping")?;
+            let chars = fields.required_str("chars", "a charset mapping")?;
+            fields.finish("a charset mapping")?;
+            Charset::from_chars(&chars).ok_or_else(|| {
+                CoreError::invalid_spec("charset chars must be a non-empty ASCII char set")
+            })
+        }
+        other => Err(CoreError::invalid_spec(format!(
+            "charset must be a name or a mapping, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+/// A boundary: one of [`Boundary::NAMES`], or `{"exclude": <charset>}`.
+fn boundary(value: Value) -> Result<Boundary, CoreError> {
+    match value {
+        Value::String(name) => parse_enum(
+            "boundary",
+            &name,
+            Boundary::from_name,
+            &Boundary::NAMES,
+            ErrorCode::InvalidRule,
+        ),
+        Value::Object(_) => {
+            let mut fields = Fields::of(value, "a boundary mapping")?;
+            let exclude = fields.required("exclude", "a boundary mapping")?;
+            fields.finish("a boundary mapping")?;
+            Ok(Boundary::Exclude(charset(exclude)?))
+        }
+        other => Err(CoreError::invalid_spec(format!(
+            "boundary must be a name or a mapping, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+/// A replacement: a literal string, or a `{"mode": ...}` descriptor.
+fn replace(value: Value) -> Result<Replace, CoreError> {
+    match value {
+        Value::String(literal) => Ok(Replace::Literal(literal)),
+        Value::Object(_) => {
+            let mut fields = Fields::of(value, "a replace descriptor")?;
+            let mode = fields.required_str("mode", "a replace descriptor")?;
+            let replace = match mode.as_str() {
+                "literal" => Replace::Literal(fields.required_str("value", "a literal replace")?),
+                "template" => {
+                    Replace::Template(fields.required_str("template", "a template replace")?)
+                }
+                "token" => Replace::Token(fields.take_str("prefix")?),
+                "drop" => Replace::Drop,
+                "mask_capture" => Replace::MaskCapture(
+                    fields.take_str("mask")?.unwrap_or_else(|| "***".to_owned()),
+                ),
+                other => {
+                    return Err(CoreError::invalid_rule(format!(
+                        "replace mode must be one of ({}), not {other:?}",
+                        accepted(REPLACE_MODE_NAMES)
+                    )));
+                }
+            };
+            fields.finish("a replace descriptor")?;
+            Ok(replace)
+        }
+        other => Err(CoreError::invalid_spec(format!(
+            "replace must be a string or a descriptor mapping, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+fn validator(value: Value) -> Result<Validator, CoreError> {
+    match value {
+        Value::String(name) => parse_enum(
+            "validator",
+            &name,
+            Validator::from_name,
+            &Validator::NAMES,
+            ErrorCode::InvalidRule,
+        ),
+        other => Err(CoreError::invalid_spec(format!(
+            "validator must be a string, found {}",
+            describe(&other)
+        ))),
+    }
+}
+
+// --- segments -------------------------------------------------------------
+
+/// One segment, charging the rule's segment budget before following a nested
+/// `repeat.item` (the core refuses the spec at compile time too; this is what
+/// keeps the conversion's own recursion bounded first).
+fn segment(value: Value, remaining: &mut usize) -> Result<Seg, CoreError> {
+    if *remaining == 0 {
+        return Err(CoreError::invalid_spec(format!(
+            "segments must hold at most {MAX_SEGMENTS} entries, including nested repeat items"
+        )));
+    }
+    *remaining -= 1;
+    let mut fields = Fields::of(value, "a segment")?;
+    let kind = fields.required_str("kind", "a segment")?;
+    let segment = match kind.as_str() {
+        "literal" => Seg::Literal {
+            value: fields.required_str("value", "a literal segment")?,
+            case_insensitive: fields.take_bool("case_insensitive", false)?,
+            capture: fields.take_bool("capture", false)?,
+        },
+        "run" => Seg::Run {
+            charset: charset(fields.required("charset", "a run segment")?)?,
+            min: fields.take_usize_or("min", 1)?,
+            max: fields.take_usize("max")?,
+            maximal: fields.take_bool("maximal", true)?,
+            capture: fields.take_bool("capture", false)?,
+        },
+        "delimited" => {
+            let delim = fields.required_str("delim", "a delimited segment")?;
+            if delim.len() != 1 || !delim.is_ascii() {
+                return Err(CoreError::invalid_spec(
+                    "delimited delim must be exactly one ASCII byte",
+                ));
+            }
+            let delim = delim.as_bytes()[0];
+            let charset = charset(fields.required("charset", "a delimited segment")?)?;
+            Seg::Delimited {
+                delim,
+                charset,
+                min_parts: fields.take_usize_or("min_parts", 1)?,
+                max_parts: fields.take_usize("max_parts")?,
+                min_part_len: fields.take_usize_or("min_part_len", 1)?,
+                max_part_len: fields.take_usize("max_part_len")?,
+                trailing_delim: fields.take_bool("trailing_delim", false)?,
+                capture: fields.take_bool("capture", false)?,
+            }
+        }
+        "repeat" => {
+            let item = segment(fields.required("item", "a repeat segment")?, remaining)?;
+            let min = fields.take_usize_or("min", 1)?;
+            let max = fields
+                .take_usize("max")?
+                .ok_or_else(|| CoreError::invalid_spec("a repeat segment needs a \"max\" field"))?;
+            Seg::Repeat {
+                item: Box::new(item),
+                min,
+                max,
+                sep: fields.take_str("sep")?,
+                capture: fields.take_bool("capture", false)?,
+            }
+        }
+        other => {
+            return Err(CoreError::invalid_rule(format!(
+                "segment kind must be one of ({}), not {other:?}",
+                accepted(SEGMENT_KIND_NAMES)
+            )));
+        }
+    };
+    fields.finish("a segment")?;
+    Ok(segment)
+}
+
+fn segments(value: Value) -> Result<Vec<Seg>, CoreError> {
+    let Value::Array(items) = value else {
+        return Err(CoreError::invalid_spec(format!(
+            "segments must be an array of segments, found {}",
+            describe(&value)
+        )));
+    };
+    let mut remaining = MAX_SEGMENTS;
+    items
+        .into_iter()
+        .map(|item| segment(item, &mut remaining))
+        .collect()
+}
+
+// --- rules ----------------------------------------------------------------
+
+fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> {
+    let mut fields = Fields::of(value, "a rule")?;
+    let kind_name = fields.required_str("kind", "a rule")?;
+    let name = fields.required_str("name", "a rule")?;
+    let ctx = RuleName(&name);
+    let label = fields.take_str("label")?;
+    let priority = fields.take_int_or("priority", 0)?;
+    let priority = i16::try_from(priority).map_err(|_| {
+        CoreError::invalid_spec(format!(
+            "priority must be in {}..={}, got {priority}",
+            i16::MIN,
+            i16::MAX
+        ))
+    })?;
+    let stage = fields.take_int_or("stage", 0)?;
+    let stage = u8::try_from(stage)
+        .ok()
+        .filter(|stage| *stage <= 3)
+        .ok_or_else(|| CoreError::invalid_spec(format!("stage must be in 0..=3, got {stage}")))?;
+    let validator = fields.take_opt_with("validator", validator)?;
+    let allow_prefixes = fields
+        .take_names("allow_prefixes", ctx)?
+        .unwrap_or_default();
+    let allow_exact = fields.take_names("allow_exact", ctx)?.unwrap_or_default();
+    let replace = fields
+        .take_opt_with("replace", replace)?
+        .unwrap_or_else(|| default_replace.clone());
+    let kind = match kind_name.as_str() {
+        "builtin" => {
+            let spec = fields.required_str("builtin", "a builtin rule")?;
+            let builtin = BuiltinRule::parse(&spec).ok_or_else(|| {
+                CoreError::invalid_rule(format!(
+                    "builtin must be 'log:<rule>', 'secret:<rule>' or 'pii:<rule>' naming a known rule, not {spec:?}"
+                ))
+            })?;
+            RuleSpecKind::Builtin { builtin }
+        }
+        "prefix" => RuleSpecKind::Prefix {
+            prefixes: fields.take_names("prefixes", ctx)?.unwrap_or_default(),
+            min_tail: fields.take_usize_or("min_tail", 8)?,
+            max_tail: fields.take_usize("max_tail")?,
+            maximal: fields.take_bool("maximal", true)?,
+            tail_charset: fields
+                .take_opt_with("tail_charset", charset)?
+                .unwrap_or(Charset::Token),
+            case_insensitive: fields.take_bool("case_insensitive", false)?,
+            left: fields
+                .take_opt_with("left_boundary", boundary)?
+                .unwrap_or(Boundary::Token),
+            right: fields
+                .take_opt_with("right_boundary", boundary)?
+                .unwrap_or(Boundary::None),
+            escape_carveouts: fields.take_bool("escape_carveouts", false)?,
+        },
+        "segment" => RuleSpecKind::Segment {
+            segments: fields
+                .take_opt_with("segments", segments)?
+                .unwrap_or_default(),
+            case_insensitive: fields.take_bool("case_insensitive", false)?,
+            left: fields
+                .take_opt_with("left_boundary", boundary)?
+                .unwrap_or(Boundary::Word),
+            right: fields
+                .take_opt_with("right_boundary", boundary)?
+                .unwrap_or(Boundary::Word),
+        },
+        "context" => {
+            let sep_chars = fields
+                .take_str("sep_chars")?
+                .unwrap_or_else(|| " \t:#-.".to_owned());
+            let target = match fields.take_str("redact_target")? {
+                None => RedactTarget::Value,
+                Some(name) => parse_enum(
+                    "redact_target",
+                    &name,
+                    RedactTarget::from_name,
+                    &RedactTarget::NAMES,
+                    ErrorCode::InvalidRule,
+                )?,
+            };
+            RuleSpecKind::Context {
+                phrases: fields.take_names("phrases", ctx)?.unwrap_or_default(),
+                value_segments: fields
+                    .take_opt_with("value_segments", segments)?
+                    .unwrap_or_default(),
+                sep_chars,
+                max_sep_bytes: fields.take_usize_or("max_sep_bytes", 8)?,
+                case_insensitive: fields.take_bool("case_insensitive", true)?,
+                left: fields
+                    .take_opt_with("left_boundary", boundary)?
+                    .unwrap_or(Boundary::Word),
+                right: fields
+                    .take_opt_with("right_boundary", boundary)?
+                    .unwrap_or(Boundary::Word),
+                target,
+            }
+        }
+        "kv" => {
+            let key_match = match fields.take_str("key_match")? {
+                None => KeyMatch::Exact,
+                Some(name) => parse_enum(
+                    "key_match",
+                    &name,
+                    KeyMatch::from_name,
+                    &KeyMatch::NAMES,
+                    ErrorCode::InvalidRule,
+                )?,
+            };
+            let anchors = match fields.take_names("anchors", ctx)? {
+                None => vec![Anchor::Query, Anchor::Conninfo],
+                Some(names) => {
+                    parse_enum_list("anchors entries", names, Anchor::from_name, &Anchor::NAMES)?
+                }
+            };
+            let quote_modes = match fields.take_names("quote_modes", ctx)? {
+                None => vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted],
+                Some(names) => parse_enum_list(
+                    "quote_modes entries",
+                    names,
+                    QuoteMode::from_name,
+                    &QuoteMode::NAMES,
+                )?,
+            };
+            RuleSpecKind::Kv {
+                keys: fields.take_names("keys", ctx)?.unwrap_or_default(),
+                key_match,
+                separators: fields
+                    .take_str("separators")?
+                    .unwrap_or_else(|| "._-".to_owned()),
+                anchors,
+                allow_spaces: fields.take_bool("allow_spaces", false)?,
+                quote_modes,
+                case_insensitive: fields.take_bool("case_insensitive", true)?,
+                preserve_key: fields.take_bool("preserve_key", true)?,
+            }
+        }
+        other => {
+            return Err(CoreError::invalid_rule(format!(
+                "kind must be one of ({}), not {other:?}",
+                accepted(RULE_KIND_NAMES)
+            )));
+        }
+    };
+    fields.finish(ctx)?;
+    Ok(RuleSpec {
+        name,
+        label,
+        priority,
+        stage,
+        validator,
+        allow_prefixes,
+        allow_exact,
+        replace: Some(replace),
+        kind,
+    })
+}
+
+// --- the redactor ---------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedactorSpec {
+    rules: Vec<Value>,
+    #[serde(default)]
+    default_replace: Option<Value>,
+    #[serde(default)]
+    salt: Option<String>,
+    #[serde(default)]
+    max_spans: Option<u32>,
+}
+
+/// A compiled rule set: parse once, scan many texts.
+pub struct Redactor(CompiledRedactor);
+
+impl Redactor {
+    /// Compile the JSON spec (the schema in the module docs).
+    pub fn from_json(spec_json: &str) -> Result<Self, CoreError> {
+        let value: Value = parse_json("spec_json", spec_json)?;
+        Self::from_value(value)
+    }
+
+    fn from_value(value: Value) -> Result<Self, CoreError> {
+        let spec: RedactorSpec = serde_json::from_value(value)
+            .map_err(|err| CoreError::invalid_spec(format!("the redactor spec: {err}")))?;
+        let default_replace = match spec.default_replace {
+            None => Replace::Literal("***".to_owned()),
+            Some(value) => replace(value)?,
+        };
+        if spec.rules.len() > MAX_RULES {
+            return Err(CoreError::invalid_spec(format!(
+                "rules must hold at most {MAX_RULES} entries, found {}",
+                spec.rules.len()
+            )));
+        }
+        let specs = spec
+            .rules
+            .into_iter()
+            .map(|value| rule(value, &default_replace))
+            .collect::<Result<Vec<_>, _>>()?;
+        let max_spans = spec.max_spans.map(|limit| limit as usize);
+        let compiled = CompiledRedactor::compile(specs, spec.salt, max_spans)
+            .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
+        Ok(Self(compiled))
+    }
+
+    /// The redacted text.
+    pub fn scrub(&self, text: &str) -> Result<String, CoreError> {
+        self.0
+            .scrub(text)
+            .map(|out| out.into_owned())
+            .map_err(scan_error)
+    }
+
+    /// Does at least one rule fire?
+    pub fn contains(&self, text: &str) -> bool {
+        self.0.contains(text)
+    }
+
+    /// The redaction spans as JSON, in UTF-16 code units.
+    ///
+    /// With `resolve_overlaps`, each stage's resolved spans are replayed and
+    /// overlapping candidates merge into one fail-closed union; without it,
+    /// every rule's surviving candidates are reported unresolved, so a partial
+    /// overlap shows both spans.
+    pub fn find_spans_json(&self, text: &str, resolve_overlaps: bool) -> Result<String, CoreError> {
+        let mut spans: Vec<SpanWire> = self
+            .0
+            .find_spans(text, resolve_overlaps)
+            .map_err(scan_error)?
+            .into_iter()
+            .map(SpanWire::from)
+            .collect();
+        offsets::remap_codepoint_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
+        json_of(&spans)
+    }
+
+    /// The scrubbed text, the per-rule counts, and the spans (JSON).
+    pub fn scrub_report_json(&self, text: &str) -> Result<String, CoreError> {
+        let report = self.0.scrub_report(text).map_err(scan_error)?;
+        let mut spans: Vec<SpanWire> = report.spans.into_iter().map(SpanWire::from).collect();
+        offsets::remap_codepoint_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
+        let counts: BTreeMap<String, usize> = report.counts.into_iter().collect();
+        json_of(&ReportWire {
+            text: report.text,
+            counts,
+            spans,
+        })
+    }
+
+    /// Fold the text under `mode`, redact what the folded text reveals, and
+    /// splice the ORIGINAL text, so the fold can only reveal a secret, never
+    /// rewrite unrelated bytes.
+    ///
+    /// `mode` is one of [`crate::core`]'s table fold modes; absent means
+    /// `"ascii_printable"` (the `nfkc_invisible` mode belongs to the `fold`
+    /// feature this crate's lean graph does not ship). `max_chars` caps the
+    /// folded output: a valid cap exceeded is `char_limit_exceeded`.
+    pub fn scrub_folded(
+        &self,
+        text: &str,
+        mode: Option<&str>,
+        max_chars: Option<usize>,
+    ) -> Result<String, CoreError> {
+        let mode = parse_fold_mode(mode)?;
+        self.0
+            .scrub_folded(text, mode, mode.folds_fullstop(), max_chars)
+            .map(|out| out.into_owned())
+            .map_err(scan_error)
+    }
+}
+
+/// Classify a scan refusal by the code the boundary reports.
+fn scan_error(error: RedactorError) -> CoreError {
+    match error.kind() {
+        RedactorErrorKind::SpanLimitExceeded => {
+            CoreError::span_limit_exceeded(error.message().to_owned())
+        }
+        RedactorErrorKind::CharLimitExceeded => {
+            CoreError::char_limit_exceeded(error.message().to_owned())
+        }
+        RedactorErrorKind::Refused => CoreError::invalid_spec(error.message().to_owned()),
+    }
+}
+
+/// One redaction span in the wire documents.
+#[derive(Serialize)]
+struct SpanWire {
+    start: usize,
+    end: usize,
+    rule: String,
+    label: String,
+}
+
+impl From<tors::redactor_impl::SpanInfo> for SpanWire {
+    fn from(span: tors::redactor_impl::SpanInfo) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
+            rule: span.rule,
+            label: span.label,
+        }
+    }
+}
+
+/// `scrub_report`'s document.
+#[derive(Serialize)]
+struct ReportWire {
+    text: String,
+    counts: BTreeMap<String, usize>,
+    spans: Vec<SpanWire>,
+}
+
+// --- the key matcher ------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyMatcherSpec {
+    keys: Vec<String>,
+    #[serde(default)]
+    exact_keys: Option<Vec<String>>,
+    #[serde(default = "default_key_mode")]
+    match_mode: String,
+    #[serde(default = "default_separators")]
+    separators: String,
+    #[serde(default = "default_true")]
+    case_insensitive: bool,
+}
+
+fn default_key_mode() -> String {
+    "segment".to_owned()
+}
+
+fn default_separators() -> String {
+    "._-".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A compiled sensitive-key matcher over metadata key paths.
+pub struct KeyMatcher(CompiledKeyMatcher);
+
+impl KeyMatcher {
+    /// Compile the JSON spec:
+    /// `{ keys, match_mode?, separators?, exact_keys?, case_insensitive? }`.
+    pub fn from_json(spec_json: &str) -> Result<Self, CoreError> {
+        let value: Value = parse_json("spec_json", spec_json)?;
+        let spec: KeyMatcherSpec = serde_json::from_value(value)
+            .map_err(|err| CoreError::invalid_spec(format!("the key matcher spec: {err}")))?;
+        let mode = parse_enum(
+            "match_mode",
+            &spec.match_mode,
+            KeyMode::from_name,
+            &KeyMode::NAMES,
+            ErrorCode::InvalidRule,
+        )?;
+        let compiled = CompiledKeyMatcher::compile(
+            spec.keys,
+            spec.exact_keys.unwrap_or_default(),
+            mode,
+            spec.separators,
+            spec.case_insensitive,
+        )
+        .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
+        Ok(Self(compiled))
+    }
+
+    /// Is `key` sensitive?
+    pub fn is_sensitive(&self, key: &str) -> bool {
+        self.0.is_sensitive(key)
+    }
+
+    /// The matched pattern in its registration spelling, or `None`.
+    pub fn matching_key(&self, key: &str) -> Option<String> {
+        self.0.matching_key(key).map(str::to_owned)
+    }
+}

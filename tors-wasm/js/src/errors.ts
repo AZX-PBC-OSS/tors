@@ -1,0 +1,113 @@
+/**
+ * The single error class callers catch from `@azx-pbc/tors`, plus boundary UTF-16 guards.
+ *
+ * Every crate rejection and JS-boundary failure is normalized into {@link TorsError} with
+ * a stable {@link TorsErrorCode} so callers never see raw strings or `WebAssembly` faults.
+ */
+
+/**
+ * A stable, machine-readable failure code.
+ *
+ * The current release emits the closed set of codes below; `string & {}` keeps the union
+ * open so future codes still arrive as a {@link TorsError}.
+ */
+export type TorsErrorCode =
+  | "argument_not_utf8"
+  | "char_limit_exceeded"
+  | "handle_disposed"
+  | "internal_error"
+  | "invalid_argument"
+  | "invalid_json"
+  | "invalid_mode"
+  | "invalid_rule"
+  | "invalid_spec"
+  | "span_limit_exceeded"
+  | "unsupported_runtime"
+  | "wasm_error"
+  | "wasm_unavailable"
+  | (string & {});
+
+/** A refused call: one stable code, a message naming what was refused, and the cause. */
+export class TorsError extends Error {
+  /** The stable, machine-readable code, such as `invalid_argument`. */
+  readonly code: TorsErrorCode;
+
+  /** A sentence naming the value that was refused. */
+  override readonly message: string;
+
+  constructor(code: TorsErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "TorsError";
+    this.code = code;
+    this.message = message;
+  }
+}
+
+/** The {@link TorsError} for a rejection this layer made itself. */
+export function rejection(code: TorsErrorCode, message: string, cause?: unknown): TorsError {
+  return new TorsError(code, message, cause === undefined ? undefined : { cause });
+}
+
+/** `cause` as a sentence, for a message that names what failed under it. */
+export function reason(cause: unknown): string {
+  if (cause instanceof Error) {
+    return cause.message;
+  }
+  try {
+    return String(cause);
+  } catch {
+    // `String` runs a caller's `toString`, which may throw or return nothing
+    // useful; naming the kind of value is enough for a diagnostic that is only
+    // ever read.
+    return Object.prototype.toString.call(cause);
+  }
+}
+
+/**
+ * Refuses a string with an unpaired UTF-16 surrogate in `argument`.
+ *
+ * `wasm-bindgen` encodes a JavaScript string as UTF-8, and a lone surrogate has no
+ * UTF-8 spelling: the boundary replaces it with U+FFFD, so the module would scrub
+ * and fold text that differs from what the caller passed. Refusing here is what
+ * makes the failure the caller's argument rather than a silent substitution, and it
+ * happens before anything crosses the boundary.
+ */
+export function assertValidUtf16(value: string, argument: string): void {
+  // Fast path: V8/JSC implement ES2024 `isWellFormed()` natively, avoiding a JS
+  // per-code-unit scan on the common valid-string path while keeping the exact
+  // offending index diagnostic below when a lone surrogate is present.
+  if (typeof value.isWellFormed === "function" && value.isWellFormed()) {
+    return;
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      throw rejection(
+        "argument_not_utf8",
+        `${argument} has an unpaired high surrogate at index ${index}: ` +
+          "the string is not well-formed UTF-16, and crossing the WASM boundary " +
+          "would replace it with U+FFFD",
+      );
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw rejection(
+        "argument_not_utf8",
+        `${argument} has an unpaired low surrogate at index ${index}: ` +
+          "the string is not well-formed UTF-16, and crossing the WASM boundary " +
+          "would replace it with U+FFFD",
+      );
+    }
+  }
+}
+
+/** Refuse a lone surrogate in an optional string argument when present. */
+export function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
+  if (value !== undefined) {
+    assertValidUtf16(value, argument);
+  }
+}

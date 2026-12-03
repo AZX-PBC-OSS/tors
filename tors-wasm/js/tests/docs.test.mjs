@@ -1,0 +1,103 @@
+/**
+ * Executable tests for the worked examples in `docs/wasm.md` and `tors-wasm/js/README.md`,
+ * matching the discipline of `tests/test_docs_examples.py`.
+ *
+ * Every example is executed against the built `@azx-pbc/tors` package to verify its real
+ * runtime behavior and outputs without coupling tests to markdown prose or comment spacing.
+ */
+
+import assert from "node:assert/strict";
+
+import {
+  CompiledKeyMatcher,
+  CompiledRedactor,
+  foldWithOffsets,
+  scrubLogText,
+  scrubPii,
+  scrubSecrets,
+  scrubSecretsReport,
+  stripInvisible,
+  unfoldSpans,
+} from "@azx-pbc/tors";
+import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
+
+import { refused, test } from "./support.mjs";
+
+test("docs built-in scrubbers return their documented outputs", () => {
+  assert.equal(scrubLogText("GET /login?password=hunter2"), "GET /login?password=***");
+  assert.equal(scrubSecrets("AKIAIOSFODNN7EXAMPLE"), "AKIA~d46f248e6407");
+  assert.equal(scrubPii("george@example.com"), "@example.com~3efaacf93a33");
+
+  const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
+  assert.equal(report.text, "🔐 AKIA~d46f248e6407");
+  assert.deepEqual(report.redacted, { aws_access_key: 1 });
+  assert.deepEqual(report.spans[0], { type: "aws_access_key", start: 3, end: 23 });
+  assert.equal(
+    "🔐 AKIAIOSFODNN7EXAMPLE".slice(report.spans[0].start, report.spans[0].end),
+    "AKIAIOSFODNN7EXAMPLE",
+  );
+});
+
+test("docs fold-then-detect and stripInvisible examples match runtime behavior", () => {
+  const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
+  const folded = foldWithOffsets(source, "renderless");
+  const report = scrubSecretsReport(folded.text);
+  const [span] = unfoldSpans(folded, report.spans);
+  assert.equal(source.slice(span.start, span.end), "AKIAIOSFODNN7EXAMPLE");
+
+  assert.equal(stripInvisible("a é\u200bb"), "a éb");
+  refused("invalid_mode", () => stripInvisible("a é\u200bb", "ascii_printable"));
+});
+
+test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavior", () => {
+  // Uses `try / finally` rather than `using` so the suite runs on the declared Node 22 floor.
+  const redactor = CompiledRedactor.fromRules([
+    Rule.prefix("hold_token", ["sk-"], {
+      minTail: 7,
+      tailCharset: "token_dot",
+      replace: Replace.maskCapture(),
+    }),
+    Rule.context(
+      "dob",
+      ["dob"],
+      [Seg.digits(2), Seg.literal("/"), Seg.digits(2), Seg.literal("/"), Seg.digits(4)],
+      { validator: "calendar_date" },
+    ),
+  ]);
+  const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+  try {
+    assert.equal(redactor.scrub("account=sk-abc12345"), "account=sk-***");
+    assert.equal(redactor.scrub("dob 02/29/2024"), "dob ***");
+    assert.equal(redactor.scrub("dob 02/29/2023"), "dob 02/29/2023");
+
+    const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
+    assert.equal(report.text, "account=sk-*** and sk-***");
+    assert.deepEqual(report.counts, { hold_token: 2 });
+    assert.deepEqual(redactor.findSpans("account=sk-abc12345"), [
+      { rule: "hold_token", label: "hold_token", start: 8, end: 19 },
+    ]);
+    assert.equal(redactor.contains("account=sk-abc12345"), true);
+
+    assert.equal(matcher.isSensitive("http.request.header.token"), true);
+    assert.equal(matcher.isSensitive("tokenizer.version"), false);
+    assert.equal(matcher.matchingKey("http.request.header.token"), "token");
+  } finally {
+    redactor.free();
+    matcher.free();
+  }
+
+  assert.doesNotThrow(() => redactor.free(), "double free() must be a no-op");
+  refused("handle_disposed", () => redactor.scrub("sk-abc12345"));
+});
+
+test("docs error taxonomy examples produce their documented error codes", () => {
+  refused("argument_not_utf8", () => scrubLogText("\ud800"));
+  refused("invalid_argument", () => foldWithOffsets("abc", undefined, -1));
+  refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([{ kind: "prefix", name: "x", nope: 1 }]),
+  );
+  refused("invalid_rule", () => CompiledRedactor.fromRules([{ kind: "prefx", name: "x" }]));
+  refused("invalid_json", () => scrubLogText("text", "nope"));
+  refused("invalid_mode", () => foldWithOffsets("abc", "nope"));
+});

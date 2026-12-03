@@ -1,0 +1,104 @@
+/**
+ * The values the package states without loading the compiled module.
+ *
+ * A caller reads a preset to pass it back to a scrub function, and the version to
+ * stamp a log line; none of that needs the WebAssembly module, so none of it may
+ * instantiate one. This module imports nothing, and the entry point reads its copies
+ * from here.
+ *
+ * Each list mirrors the Rust preset the module applies: the test suite proves the
+ * two select the same rules by comparing a scrub through the constant with a scrub
+ * through the module's own preset. `x-release-please-version` is the marker the
+ * release tooling bumps in lockstep with `package.json` and the crate.
+ */
+
+/** The version of the crate this package was built from, matching `package.json`. */
+export const VERSION: string = "0.19.1"; // x-release-please-version
+
+/** The log rules a scrub runs when the caller selects nothing. */
+export const LOG_RULES_DEFAULT = [
+  "pg_detail_lines",
+  "uri_userinfo",
+  "auth_headers",
+  "oauth_tokens",
+  "jwt_tokens",
+  "presigned_url_sigs",
+  "uri_query_creds",
+  "uri_query_creds_extended",
+  "libpq_conninfo_creds",
+  "secret_tokens",
+] as const;
+
+/** Every log rule: the default set plus the opt-in truncated-PEM lane. */
+export const LOG_RULES_ALL = [...LOG_RULES_DEFAULT, "pem_key_truncated"] as const;
+
+/** A log rule name. */
+export type LogRuleName = (typeof LOG_RULES_ALL)[number];
+
+/** The secret rules a scrub runs when the caller selects nothing. */
+export const SECRET_RULES_DEFAULT = [
+  "aws_access_key",
+  "slack_token",
+  "stripe_key",
+  "github_token",
+  "pem_key",
+  "github_pat",
+  "airtable_token",
+  "sendgrid_key",
+  "webhook_secret",
+  "huggingface_token",
+  "groq_key",
+  "npm_token",
+  "pypi_token",
+] as const;
+
+/** Every secret rule: adds the legacy GitHub token and the truncated-PEM lane. */
+export const SECRET_RULES_ALL = [
+  "aws_access_key",
+  "slack_token",
+  "stripe_key",
+  "github_token",
+  "pem_key",
+  "github_pat",
+  "github_legacy_token",
+  "pem_key_truncated",
+  "airtable_token",
+  "sendgrid_key",
+  "webhook_secret",
+  "huggingface_token",
+  "groq_key",
+  "npm_token",
+  "pypi_token",
+] as const;
+
+/** A secret rule name. */
+export type SecretRuleName = (typeof SECRET_RULES_ALL)[number];
+
+/** The PII rules a scrub runs when the caller selects nothing: contacts and keys. */
+export const PII_RULES_DEFAULT = ["contact_email", "contact_phone", "api_keys"] as const;
+
+/** The opt-in structured identifiers: never selected by the default preset. */
+export const PII_RULES_STRUCTURED = ["iban", "credit_card", "us_ssn", "ipv4"] as const;
+
+/** Every PII rule, in the canonical pipeline order. */
+export const PII_RULES_ALL = [
+  "api_keys",
+  "contact_email",
+  "iban",
+  "credit_card",
+  "us_ssn",
+  "ipv4",
+  "contact_phone",
+] as const;
+
+/** A PII rule name. */
+export type PiiRuleName = (typeof PII_RULES_ALL)[number];
+
+/** The digest tag a compiled redactor uses when its spec names no salt. */
+export const REDACTOR_DEFAULT_SALT: string = "tors/compiled_redactor/v1";
+
+/** The digest tag `scrubSecrets` uses when the caller passes no salt. */
+export const SECRETS_DEFAULT_SALT: string = "tors/scrub_secrets/v1";
+
+/** The digest tag `scrubPii` uses when the caller passes no salt. */
+export const PII_DEFAULT_SALT: string = "tors/scrub_pii/v1";
