@@ -289,6 +289,19 @@ pub(crate) fn convert_str_arg<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'p
     Ok(obj.cast::<PyString>()?.clone())
 }
 
+/// Render a closed name set as the error message's accepted list
+/// (`('renderless', 'default_ignorable', 'minimal')`), the
+/// `mode must be one of (...)` convention every closed-set binding's
+/// `ValueError` shares (the caller supplies the parameter name and the
+/// offending value; this spells the accepted set).
+pub(crate) fn quoted_names(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The `count >= 1` / `overlap >= 0` / `overlap < count` validation
 /// triple shared by every chunking binding's window arguments:
 /// `chunk_text`/`chunk_text_iter`/`chunk_hierarchical`'s `max_chars` and

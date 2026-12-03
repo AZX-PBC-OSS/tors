@@ -11,8 +11,9 @@
 //! opcode diffs in difflib's shape), `search_impl` (leftmost-longest
 //! multi-pattern search), `scan_impl` (escape-parity byte scan),
 //! `truncate_impl` (boundary-safe and
-//! ellipsis-marked truncation), `controls_impl` (C0/DEL control-run
-//! scrub), `charset_impl` (batch codepoint-set validation for
+//! ellipsis-marked truncation), `controls_impl` (control-run scrub in
+//! two modes: the adopted C0/DEL contract and the maximal non-printable
+//! collapse), `charset_impl` (batch codepoint-set validation for
 //! identifier-style rules), `scrub_impl` (named-rule log scrubbing),
 //! `fold_impl` (evasion-resistant character folding with an offset map
 //! back to the source text),

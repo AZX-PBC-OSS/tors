@@ -25,17 +25,7 @@ use pyo3::{Py, PyAny};
 
 use crate::detached_transform;
 use crate::fold_impl::{self, Mode, StripMode};
-
-/// Render a closed name set as the error message's accepted list
-/// (`('renderless', 'default_ignorable', 'minimal')`), the
-/// `scrub_log_text`/`boundary=` convention.
-fn quoted_names(names: &[&str]) -> String {
-    names
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
+use crate::py::_borrow::quoted_names;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
 fn parse_strip_mode(mode: &str) -> PyResult<StripMode> {

@@ -332,6 +332,17 @@ class TestApiReferenceExamples:
         # PAIR): the gate trips
         assert tors.utf16_byte_len(s) > 280
 
+    def test_strip_controls_mode_examples(self) -> None:
+        # docs/api.md's strip_controls section, one literal per mode,
+        # pinned byte-exact: the c0 example's trailing space is the
+        # no-edge-strip contract, and the nonprintable example is the
+        # ZWSP + NBSP collapse the mode exists for.
+        assert tors.strip_controls("score: 4\x00\x01great\x7f") == "score: 4 great "
+        assert (
+            tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
+            == "score : 4 great"
+        )
+
 
 class TestHashingExamples:
     """docs/api.md's hashing-section examples, pinned the same way: the

@@ -99,29 +99,51 @@ text, digest = tors.finalize("line one  \n\n\n\nline two\r\n")
 ## `tors.strip_controls`
 
 ```python
-def strip_controls(text: str) -> str: ...
+def strip_controls(
+    text: str,
+    *,
+    mode: Literal["c0", "nonprintable"] = "c0",
+) -> str: ...
 ```
 
-Replace every maximal run of C0 controls (`U+0000`–`U+001F`, tabs and newlines
-included) and DEL (`U+007F`) with a single ASCII space, one GIL-released native
-pass: byte-identical to `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
-scrub model-authored display text needs before it is stored or served (a chatty
-or injected model cannot plant terminal control sequences in a row the UI
-renders).
+Replace every maximal run of scrubbed characters with a single ASCII space,
+one GIL-released native pass. Two modes, each a pinned contract:
 
-Two scope cuts. C1 controls (`U+0080`–`U+009F`) pass through
-untouched: the adopted call-site regexes do not cover them either, so covering
-them here would silently change adopted behavior; C1 scrubbing is a follow-up
-with its own contract, not a silent extension of this one. And `\t`, `\n`,
-`\r` are scrubbed (they are C0): do not reach for this on multi-line prose you
-want to keep line-shaped. No edge strip either: a control run at either end
-becomes an edge space for the caller to `.strip()`.
+- `c0` (the default) — C0 controls (`U+0000`–`U+001F`, tabs and newlines
+  included) and DEL (`U+007F`), byte-identical to
+  `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
+  scrub model-authored display text needs before it is stored or served (a
+  chatty or injected model cannot plant terminal control sequences in a row
+  the UI renders).
 
-`tors.strip_controls(s) is s` exactly when `s` holds no C0/DEL character.
+- `nonprintable` — every maximal run of non-printable scalars, collapsed to
+  one space: C0, DEL, C1 (`U+0080`–`U+009F`), line/paragraph separators
+  (`U+2028`, `U+2029`), format/bidi controls (`U+200B`, `U+202E`,
+  `U+2066`–`U+2069`), non-ASCII spaces (`U+00A0`, `U+3000`, ...), and
+  unassigned/private-use scalars — Unicode 16.0.0 `str.isprintable()`
+  semantics, the same pinned table the folding surface reasons from. The
+  maximal scrub for text that must not carry any non-printable character
+  onto a wire or into a log. Printable but renderless scalars such as
+  `U+2800` and `U+3164` are preserved; use
+  `strip_invisible(..., mode="renderless")` when those must be removed too.
+
+Two scope cuts on the default mode. C1 controls (`U+0080`–`U+009F`) pass
+through untouched there: the adopted call-site regexes do not cover them
+either, so covering them in the default would silently change adopted
+behavior — the maximal scrub is its own pinned mode, not a silent widening.
+And `\t`, `\n`, `\r` are scrubbed (they are C0): do not reach for the default
+on multi-line prose you want to keep line-shaped. No edge strip either: a
+scrubbed run at either end becomes an edge space for the caller to
+`.strip()`.
+
+`tors.strip_controls(s, mode=m) is s` exactly when `s` holds no scrubbed
+character under `m`.
 
 ```python
 tors.strip_controls("score: 4\x00\x01great\x7f")
 # "score: 4 great "
+tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
+# "score : 4 great"
 ```
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).

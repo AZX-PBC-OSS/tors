@@ -213,17 +213,26 @@ StemmerLanguage = Literal[
 def normalize(text: str) -> str: ...
 def finalize(text: str) -> tuple[str, str]: ...
 
-# Replace every maximal run of C0 controls (U+0000-U+001F, tabs and
-# newlines included) and DEL (U+007F) with a single ASCII space:
+# Replace every maximal run of scrubbed characters with a single ASCII
+# space, under the requested mode. mode="c0" (the default) scrubs C0
+# controls (U+0000-U+001F, tabs and newlines included) and DEL (U+007F):
 # byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1
 # controls (U+0080-U+009F) pass through untouched, deliberately (the
 # adopted call-site regexes do not cover them either; covering them would
-# silently change adopted behavior). No edge strip: a control run at
+# silently change adopted behavior). mode="nonprintable" scrubs every
+# non-printable scalar (str.isprintable() semantics: C0, DEL, C1,
+# U+2028/U+2029, format/bidi controls, non-ASCII spaces,
+# unassigned/private-use) the same way. No edge strip: a scrubbed run at
 # either end becomes an edge space for the caller to strip.
-# tors.strip_controls(s) is s exactly when s holds no C0/DEL character.
+# tors.strip_controls(s, mode=m) is s exactly when s holds no scrubbed
+# character under m.
 #
 # GIL note: detached_transform's shape, the same as normalize.
-def strip_controls(text: str) -> str: ...
+def strip_controls(
+    text: str,
+    *,
+    mode: Literal["c0", "nonprintable"] = "c0",
+) -> str: ...
 
 # The `rules=` closed set: the two contact rules, the keys rule, and the
 # four opt-in structured rules.

@@ -241,6 +241,7 @@ class TestAwaitCorrectness:
             ("repair_json_loads", ('{"a": 1,}',), {}),
             ("repair_json_diagnostics", ('{"a": 1,}',), {}),
             ("strip_controls", ("a\x00b\x7fc",), {}),
+            ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
             ("strip_invisible", ("a\u200bb\u00adc",), {}),
             ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
             ("scrub_pii", ("a@b.co +1 415 555 2671",), {}),

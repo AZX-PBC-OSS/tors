@@ -1,28 +1,41 @@
-"""Contract gate for ``tors.strip_controls``: every maximal run of C0
-controls (U+0000-U+001F, tabs and newlines included) and DEL (U+007F)
-becomes a single ASCII space: the scrub model-authored display text
-needs before it is stored or served.
+"""Contract gate for ``tors.strip_controls``: every maximal run of scrubbed
+characters becomes a single ASCII space, under either mode.
 
 What this gate pins:
 
-- regex parity: byte-identical to
+- regex parity for the default ``mode="c0"``: byte-identical to
   ``re.compile(r"[\\x00-\\x1f\\x7f]+").sub(" ", text)`` over a hypothesis
   corpus spanning C0, C1, DEL, multibyte text, and emoji: the three
   ta_worker call sites (fit/enrich/derive prompts) this replaces, so
   adoption changes no stored value.
+- the ``mode="nonprintable"`` maximal scrub: every maximal run of
+  ``str.isprintable()``-false scalars (C0, DEL, C1, U+2028/U+2029,
+  format/bidi controls, non-ASCII spaces, unassigned/private-use) collapses
+  to exactly one space, oracle-pinned against a run-collapse over CPython's
+  own ``str.isprintable()`` across hypothesis Unicode text (BMP + astral;
+  surrogates excluded: the ``&str`` argument boundary refuses a lone
+  surrogate, pinned in ``TestArgumentBoundary`` below).
 - run collapse: one control or a hundred adjacent ones yield exactly one
   space, including the full C0 range plus DEL in a single run.
-- scope cuts: C1 controls (U+0080-U+009F) pass through untouched
-  (deliberate: the adopted regexes do not cover them either); tab,
-  newline, and CR are scrubbed (they are C0): pinned literally, since
-  that surprises callers reaching for this on multi-line prose.
+- scope cuts of the default mode: C1 controls (U+0080-U+009F) pass through
+  untouched there (deliberate: the adopted regexes do not cover them
+  either); tab, newline, and CR are scrubbed (they are C0): pinned
+  literally, since that surprises callers reaching for this on multi-line
+  prose.
 - no edge strip: edge runs become edge spaces; stripping is the caller's.
-- identity: no C0/DEL anywhere returns the original object (``is``).
+- identity: no scrubbed character under the requested mode returns the
+  original object (``is``), for both modes.
+- the mode boundary: unknown modes raise ``ValueError`` naming
+  ``('c0', 'nonprintable')``; a non-``str`` is the TypeError (pyo3's own
+  message), never a silent coercion; lone surrogates are refused with
+  ``UnicodeEncodeError`` at the ``&str`` argument boundary (a contract the
+  mode parameter does not change).
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import pytest
 from hypothesis import given, settings
@@ -31,6 +44,23 @@ from hypothesis import strategies as st
 from tors import strip_controls
 
 _ORACLE = re.compile(r"[\x00-\x1f\x7f]+")
+
+_TORS_UCD = (16, 0)
+_INTERPRETER_UCD = tuple(int(part) for part in unicodedata.unidata_version.split("."))[:2]
+# On an older interpreter, Cn is ambiguous between scalars unassigned in both
+# databases and assignments added by tors's pinned UCD. Keep the running-
+# interpreter oracle to assigned scalars there; literal Cn pins and test_fold's
+# cross-UCD differential cover the assignment-drift half. A newer interpreter
+# cannot distinguish its new assignments either, so those two properties skip
+# explicitly rather than comparing against the wrong Unicode version.
+_ISPRINTABLE_TEXT = (
+    st.text(max_size=300)
+    if _INTERPRETER_UCD >= _TORS_UCD
+    else st.text(
+        alphabet=st.characters(exclude_categories=("Cs", "Cn")),
+        max_size=300,
+    )
+)
 
 _TEXT = st.text(
     alphabet=st.characters(
@@ -52,6 +82,103 @@ class TestRegexParity:
     def test_identity_when_nothing_to_scrub(self, text: str) -> None:
         if _ORACLE.search(text) is None:
             assert strip_controls(text) is text
+
+    def test_explicit_c0_is_the_default(self) -> None:
+        # The named default is the same contract the bare call runs: the
+        # mode parameter widens the surface without touching adopted
+        # callers.
+        text = "score: 4\x00\x01great\x7f\u0085"
+        assert strip_controls(text, mode="c0") == strip_controls(text)
+
+    def test_explicit_c0_preserves_clean_input_identity(self) -> None:
+        text = "plain text with default-mode pass-throughs: \u0085\u00a0"
+        assert strip_controls(text, mode="c0") is text
+
+
+class TestNonprintableMode:
+    """mode="nonprintable": the maximal scrub, oracle-pinned against a
+    run-collapse over CPython's own ``str.isprintable()``."""
+
+    @staticmethod
+    def _oracle(text: str) -> str:
+        """The independent reference: every maximal run of non-printable
+        scalars becomes one ASCII space, printable scalars pass through.
+        CPython's ``str.isprintable()`` is the pinned classification, the
+        same oracle ``tests/test_fold.py`` pins the shared Rust table
+        against."""
+        out: list[str] = []
+        in_run = False
+        for ch in text:
+            if ch.isprintable():
+                out.append(ch)
+                in_run = False
+            elif not in_run:
+                out.append(" ")
+                in_run = True
+        return "".join(out)
+
+    @pytest.mark.skipif(
+        _INTERPRETER_UCD > _TORS_UCD,
+        reason="running UCD is newer than tors's table; test_fold.py owns drift parity",
+    )
+    @given(text=_ISPRINTABLE_TEXT)
+    @settings(max_examples=500)
+    def test_matches_the_isprintable_run_collapse_oracle(self, text: str) -> None:
+        # st.text() excludes surrogates by default: the argument boundary's
+        # UnicodeEncodeError refusal of a lone surrogate is the contract
+        # TestArgumentBoundary below pins.
+        assert strip_controls(text, mode="nonprintable") == self._oracle(text)
+
+    @pytest.mark.skipif(
+        _INTERPRETER_UCD > _TORS_UCD,
+        reason="running UCD is newer than tors's table; test_fold.py owns drift parity",
+    )
+    @given(text=_ISPRINTABLE_TEXT)
+    @settings(max_examples=200)
+    def test_identity_when_every_scalar_is_printable(self, text: str) -> None:
+        if all(ch.isprintable() for ch in text):
+            assert strip_controls(text, mode="nonprintable") is text
+
+    def test_each_control_class_collapses(self) -> None:
+        # DEL, C1 endpoints, Zl/Zp, Cf bidi/ZWSP, non-ASCII Zs spaces,
+        # unassigned, private-use.
+        assert strip_controls("a\x7fb", mode="nonprintable") == "a b"
+        assert strip_controls("a\u0080\u009fb", mode="nonprintable") == "a b"
+        assert strip_controls("a\u2028\u2029b", mode="nonprintable") == "a b"
+        assert strip_controls("a\u200b\u202e\u2066\u2069b", mode="nonprintable") == "a b"
+        assert strip_controls("a\u00a0\u3000b", mode="nonprintable") == "a b"
+        assert strip_controls("a\u0378\ue000b", mode="nonprintable") == "a b"
+
+    def test_ascii_space_and_printables_untouched(self) -> None:
+        text = "score: 4, caf\u00e9, \U0001f600, \u4e16"
+        assert strip_controls(text, mode="nonprintable") is text
+
+    def test_printable_default_ignorables_and_blank_fillers_are_preserved(self) -> None:
+        # Nonprintable is deliberately narrower than renderless stripping:
+        # these scalars can be invisible yet satisfy str.isprintable().
+        text = "\u034f\u115f\u1160\u2800\u3164\ufe0f\uffa0"
+        assert all(ch.isprintable() for ch in text)
+        assert strip_controls(text, mode="nonprintable") is text
+
+    def test_mixed_run_collapses_to_one_space(self) -> None:
+        run = "a\x00\x7f\u0085\u202e\u00a0b"
+        assert strip_controls(run, mode="nonprintable") == "a b"
+
+    def test_edge_runs_become_edge_spaces_without_stripping(self) -> None:
+        assert strip_controls("\u00a0abc", mode="nonprintable") == " abc"
+        assert strip_controls("abc\u2028", mode="nonprintable") == "abc "
+        assert strip_controls("\u0085", mode="nonprintable") == " "
+
+    def test_output_is_idempotent(self) -> None:
+        once = strip_controls("a\x00\u00a0\u202eb", mode="nonprintable")
+        assert strip_controls(once, mode="nonprintable") is once
+
+    def test_unknown_mode_names_the_accepted_set(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"mode must be one of \('c0', 'nonprintable'\), not .bogus.",
+        ):
+            strip_controls("a", mode="bogus")  # type: ignore[arg-type]
 
 
 class TestRunCollapse:
