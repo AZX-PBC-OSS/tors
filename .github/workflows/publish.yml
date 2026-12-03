@@ -156,53 +156,11 @@ jobs:
         with:
           lfs: true # uniform policy; see the wheels-linux checkout note.
       - name: Assert version lockstep with base tors
-        # The VERSION-LOCK rule enforced at the gate (see the documents-wheel
-        # jobs' header comment): same version, one release, two wheels. Three
-        # further couplings the version compare alone cannot see:
-        # (i) the extra's payload pin: pyproject.toml's
-        # `tors-documents==X.Y.*` must track THIS release's version or pip
-        # co-installs a stale payload (release-lock-sync.yml rewrites the
-        # pin on every bump; this catches it missing the release PR);
-        # (ii) pyo3 parity: the base and payload manifests declare pyo3
-        # independently and dependabot updates them as separate cargo
-        # directories, so without this check nothing stops two pyo3
-        # versions linking into the payload wheel's extension;
-        # (iii) the npm package's shipped version surfaces: the crate manifest,
-        # package.json, the lockfile's two fields, and the `VERSION` constant that
-        # ships inside `dist/` -- publish-npm offers the registry the tarball
-        # `npm install @azx-pbc/tors` resolves, so a version the other release
-        # artifacts do not carry would ship a second, differently-versioned
-        # artifact from one tag, and a drifted `VERSION` would have the package
-        # report a version its own manifest does not. The extraction spells mirror
-        # `make check-version` exactly -- that target is the PR-time gate for the
-        # same set, so a surface added to one and not the other shows up as drift
-        # rather than as a silent gap. Those parses use
-        # the runner image's stock `cargo` and `python3` (both ship on
-        # ubuntu-latest; `--no-deps --frozen` reads the manifest and lockfile
-        # only -- no fetch, build, or lock write).
-        run: |
-          base="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n1)"
-          payload="$(sed -n 's/^version = "\(.*\)"$/\1/p' tors-documents/pyproject.toml | head -n1)"
-          wasm_crate="$(cargo metadata --manifest-path tors-wasm/Cargo.toml --format-version 1 --no-deps --frozen | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
-          wasm_js="$(python3 -c 'import json; print(json.load(open("tors-wasm/js/package.json"))["version"])')"
-          wasm_ts="$(sed -n 's/^export const VERSION: string = "\(.*\)";.*x-release-please-version.*$/\1/p' tors-wasm/js/src/constants.ts | head -n1)"
-          npm_lock="$(python3 -c 'import json; print(json.load(open("tors-wasm/js/package-lock.json"))["version"])')"
-          npm_lock_pkg="$(python3 -c 'import json; print(json.load(open("tors-wasm/js/package-lock.json"))["packages"][""]["version"])')"
-          pin="$(sed -n 's/^documents = \["tors-documents==\(.*\)\.\*"\]$/\1/p' pyproject.toml | head -n1)"
-          pyo3_root="$(sed -n '/^name = "pyo3"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
-          pyo3_payload="$(sed -n '/^name = "pyo3"$/{n;s/^version = "\(.*\)"$/\1/p;}' tors-documents/Cargo.lock)"
-          echo "tors ${base}, tors-documents ${payload}, extra pin ${pin}.*, @azx-pbc/tors ${wasm_js} (crate ${wasm_crate}, VERSION ${wasm_ts}, lock ${npm_lock}/${npm_lock_pkg}), pyo3 root ${pyo3_root} / payload ${pyo3_payload}"
-          test "$base" = "$payload"
-          test "$base" = "$wasm_crate"
-          test "$base" = "$wasm_js"
-          test "$base" = "$wasm_ts"
-          test "$base" = "$npm_lock"
-          test "$base" = "$npm_lock_pkg"
-          test -n "$pin"
-          test "$pin" = "${base%.*}"
-          test -n "$pyo3_root"
-          test -n "$pyo3_payload"
-          test "$pyo3_root" = "$pyo3_payload"
+        # Single source of truth: `make check-version` is the same gate `ci.yml`
+        # runs on every PR, covering root + tors-documents + tors-wasm manifests,
+        # lockfiles, `VERSION` constant, payload pin, release-please manifest,
+        # and pyo3 parity.
+        run: make check-version
 
   publish:
     name: Publish to PyPI

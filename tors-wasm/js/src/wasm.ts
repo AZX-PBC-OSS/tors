@@ -1,22 +1,8 @@
 /**
- * The bridge to the `wasm-pack` Node build in `pkg/`.
+ * Lazy CommonJS bridge to the bundled `wasm-pack --target nodejs` module in `dist/pkg/`.
  *
- * The module wasm-pack writes is CommonJS, so it is loaded with `createRequire`
- * rather than a static `import`: a static import would pull a file outside the
- * compiler's `rootDir` into the program, with nothing to type it against but
- * wasm-bindgen's generated declarations. `npm run build` copies the module into
- * `dist/pkg/` under a `.cjs` name (see `bin/bundle-module.mjs`), so what this file
- * loads is part of the published tree.
- *
- * The module loads on first use, not on import: importing the package for its version
- * or a preset constant must not instantiate a WebAssembly module, and a package whose
- * module was never built must still import. The first call that needs the module loads
- * it once and keeps it.
- *
- * Everything a call can throw is translated here, once: a rejection the module
- * documented arrives as its structured `{"code","message"}` payload and is rebuilt as
- * a {@link TorsError} carrying the same code, while a throw that is not that payload is
- * reported as `wasm_error` rather than escaping as whatever type the runtime chose.
+ * Uses `createRequire` so importing constants/types loads no WebAssembly and keeps the
+ * generated CJS bundle outside `src/`. Translates every module throw into {@link TorsError}.
  */
 
 import { createRequire } from "node:module";
@@ -25,11 +11,10 @@ import { reason, rejection, TorsError } from "./errors.js";
 import { isObject } from "./json.js";
 
 /**
- * The compiled redactor handle, as the crate exports it.
+ * The compiled redactor handle exported by the crate.
  *
- * `max_chars` is declared `number` because that is what this package passes: the
- * module reads the raw JavaScript value, so an invalid limit is the module's
- * `invalid_argument` rather than a pre-coerced integer.
+ * `maxChars` stays `number` (raw JS value) so invalid limits fail in the module with
+ * `invalid_argument` rather than being pre-coerced to an integer.
  */
 export interface WasmRedactorHandle {
   scrub(text: string): string;
@@ -40,20 +25,14 @@ export interface WasmRedactorHandle {
   free(): void;
 }
 
-/** The compiled sensitive-key matcher handle, as the crate exports it. */
+/** The compiled sensitive-key matcher handle exported by the crate. */
 export interface WasmKeyMatcherHandle {
   is_sensitive(key: string): boolean;
   matching_key(key: string): string | undefined;
   free(): void;
 }
 
-/**
- * The exports this package calls, as the crate exports them.
- *
- * `max_chars` is declared `number` because that is what this package passes: the
- * module reads the raw JavaScript value, so an invalid limit is the module's
- * `invalid_argument` rather than a pre-coerced integer.
- */
+/** The crate exports this package calls. */
 interface WasmModule {
   // The two handles: a `wasm-bindgen` class is a constructor plus a `from_json`
   // factory, and the wrapper owns the disposal protocol over `free`.
@@ -217,25 +196,19 @@ function failure(thrown: unknown): TorsError {
       return translated;
     }
   }
-  return new TorsError("wasm_error", `the tors WASM module failed: ${reason(thrown)}`, {
-    cause: thrown,
-  });
+  return rejection("wasm_error", `the tors WASM module failed: ${reason(thrown)}`, thrown);
 }
 
 /**
  * The error the module's thrown payload describes, or `undefined` when the string is
- * not that payload.
- *
- * The payload is always `{"code","message"}` — the crate's `CoreError::to_json`. Text
- * that parses to anything else did not come from the module's rejection path.
+ * not that payload (`{"code","message"}` from `CoreError::to_json`).
  */
 function fromPayload(text: string): TorsError | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    // A thrown string that is not JSON did not come from the module's rejection path,
-    // so it is reported as a module failure rather than as a rejection.
+    // Non-JSON throws did not come from the module's rejection path.
     return undefined;
   }
   if (!isObject(parsed)) {
@@ -245,5 +218,5 @@ function fromPayload(text: string): TorsError | undefined {
   if (typeof code !== "string" || typeof message !== "string") {
     return undefined;
   }
-  return new TorsError(code, message, { cause: text });
+  return rejection(code, message, text);
 }

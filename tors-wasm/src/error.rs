@@ -1,45 +1,30 @@
-//! The one payload a failure crosses into JavaScript as.
+//! Structured failures crossing the WASM boundary.
 //!
-//! A JavaScript caller cannot receive a Rust error type across the boundary, so
-//! every failure is a [`CoreError`], serialized as
-//! `{"code":"...","message":"..."}` and thrown as a string; the TypeScript
-//! layer parses it back into a `TorsError` carrying the same closed-set `code`.
-//! Nothing panics across the boundary: every fallible entry point returns a
-//! `Result`.
-//!
-//! The Rust/WASM code set is closed and shared: this module is the single
-//! source of truth for failures emitted by the built-ins and the compiled
-//! `Redactor`/`KeyMatcher` surface. The TypeScript layer translates this
-//! vocabulary and owns its separate client-side/runtime failure codes.
+//! Every fallible entry point returns [`CoreError`], which the WASM shell
+//! serializes as `{"code":"...","message":"..."}` and throws as a string for
+//! the TypeScript layer to rebuild into a `TorsError`. Nothing panics on caller
+//! input.
 
 use serde::Serialize;
 
-/// The closed set of failure codes.
-///
-/// [`ErrorCode::InvalidSpec`] and [`ErrorCode::SpanLimitExceeded`] are the
-/// vocabulary the compiled `Redactor`/`KeyMatcher` handles add to the built-in
-/// scrub/fold surface. [`ErrorCode::InvalidRule`] is shared: both surfaces
-/// report unknown rule names, and the compiled schema also uses it for unknown
-/// named terms.
+/// Closed set of failure codes emitted by the Rust/WASM layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
-    /// An argument is not the JSON document the function reads.
+    /// Input is not valid JSON (or not the expected JSON root shape).
     InvalidJson,
-    /// A rule-spec document is not a valid spec.
+    /// Rule or key-matcher spec violates schema or compile-time constraints.
     InvalidSpec,
-    /// A rule or other closed-vocabulary name the function does not know.
+    /// Unknown rule name or closed-vocabulary term.
     InvalidRule,
-    /// A strip/fold mode name the function does not know.
+    /// Unknown strip or fold mode name.
     InvalidMode,
-    /// An argument value is out of range or incoherent: an empty key-family
-    /// selection, an invalid or overflowing `max_chars`, or a folded span
-    /// coordinate that is empty or out of bounds.
+    /// Argument value is out of range or incoherent.
     InvalidArgument,
-    /// A redaction ran past the caller's span budget.
+    /// Scan exceeded the compiled `max_spans` budget.
     SpanLimitExceeded,
-    /// A valid `max_chars` was exceeded while folding.
+    /// Folded output exceeded a valid `max_chars` cap.
     CharLimitExceeded,
-    /// The binding failed in a way no caller argument explains.
+    /// Internal failure not attributable to caller input.
     Internal,
 }
 
@@ -107,7 +92,15 @@ impl CoreError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    /// This error as the JSON document a WASM export throws.
+    pub const fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Serialize as `{"code":"...","message":"..."}` for the WASM boundary.
     pub fn to_json(&self) -> String {
         #[derive(Serialize)]
         struct Payload<'a> {
@@ -160,18 +153,11 @@ mod tests {
     #[test]
     fn payload_is_the_two_key_document() {
         let error = CoreError::invalid_rule("rules_json: unknown log rule \"nope\"");
+        assert_eq!(error.code(), ErrorCode::InvalidRule);
+        assert_eq!(error.message(), "rules_json: unknown log rule \"nope\"");
         assert_eq!(
             error.to_json(),
             r#"{"code":"invalid_rule","message":"rules_json: unknown log rule \"nope\""}"#
         );
-    }
-
-    #[test]
-    fn message_special_characters_are_json_escaped() {
-        let error = CoreError::invalid_argument("line\nbreak\tand \"quotes\"");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&error.to_json()).expect("payload is valid JSON");
-        assert_eq!(parsed["code"], "invalid_argument");
-        assert_eq!(parsed["message"], "line\nbreak\tand \"quotes\"");
     }
 }

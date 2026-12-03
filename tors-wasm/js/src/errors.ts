@@ -1,26 +1,15 @@
 /**
- * The one error a JavaScript caller catches.
+ * The single error class callers catch from `@azx-pbc/tors`, plus boundary UTF-16 guards.
  *
- * Every failure this package reports is a {@link TorsError}: a rejection the WASM
- * module documented, read from the structured payload it throws, or one this layer
- * makes before a call crosses the boundary — a string with no UTF-8 spelling, or a
- * runtime that cannot load the module at all. A caller's handler therefore never
- * sees a bare string from the module, a `TypeError` from `JSON.parse`, or a
- * `WebAssembly.RuntimeError`.
- *
- * The codes are the crate's closed set (`invalid_json`, `invalid_rule`,
- * `invalid_mode`, `invalid_argument`, `invalid_spec`, `span_limit_exceeded`,
- * `char_limit_exceeded`, `internal_error`) plus the failures this layer owns:
- * `argument_not_utf8`, `handle_disposed`, `wasm_unavailable`, `wasm_error` and
- * `unsupported_runtime`.
- * The union is open (`string & {}`) so a code a later release adds still arrives as
- * a `TorsError`; match on the codes you handle and treat the rest as a rejection.
+ * Every crate rejection and JS-boundary failure is normalized into {@link TorsError} with
+ * a stable {@link TorsErrorCode} so callers never see raw strings or `WebAssembly` faults.
  */
 
 /**
  * A stable, machine-readable failure code.
  *
- * The messages are prose and may be reworded, so match on the code.
+ * The current release emits the closed set of codes below; `string & {}` keeps the union
+ * open so future codes still arrive as a {@link TorsError}.
  */
 export type TorsErrorCode =
   | "argument_not_utf8"
@@ -46,8 +35,8 @@ export class TorsError extends Error {
   /** A sentence naming the value that was refused. */
   override readonly message: string;
 
-  constructor(code: TorsErrorCode, message: string, options: { cause?: unknown } = {}) {
-    super(message, { cause: options.cause });
+  constructor(code: TorsErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
     this.name = "TorsError";
     this.code = code;
     this.message = message;
@@ -56,7 +45,7 @@ export class TorsError extends Error {
 
 /** The {@link TorsError} for a rejection this layer made itself. */
 export function rejection(code: TorsErrorCode, message: string, cause?: unknown): TorsError {
-  return new TorsError(code, message, { cause });
+  return new TorsError(code, message, cause === undefined ? undefined : { cause });
 }
 
 /** `cause` as a sentence, for a message that names what failed under it. */
@@ -84,6 +73,12 @@ export function reason(cause: unknown): string {
  * happens before anything crosses the boundary.
  */
 export function assertValidUtf16(value: string, argument: string): void {
+  // Fast path: V8/JSC implement ES2024 `isWellFormed()` natively, avoiding a JS
+  // per-code-unit scan on the common valid-string path while keeping the exact
+  // offending index diagnostic below when a lone surrogate is present.
+  if (typeof value.isWellFormed === "function" && value.isWellFormed()) {
+    return;
+  }
   for (let index = 0; index < value.length; index += 1) {
     const unit = value.charCodeAt(index);
     if (unit >= 0xd800 && unit <= 0xdbff) {
@@ -107,5 +102,12 @@ export function assertValidUtf16(value: string, argument: string): void {
           "would replace it with U+FFFD",
       );
     }
+  }
+}
+
+/** Refuse a lone surrogate in an optional string argument when present. */
+export function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
+  if (value !== undefined) {
+    assertValidUtf16(value, argument);
   }
 }

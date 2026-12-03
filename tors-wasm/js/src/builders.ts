@@ -417,30 +417,23 @@ export const Replace = {
   },
 } as const;
 
-// The reported shapes and the preset constants travel with the builders too: a caller
-// assembling a spec often also names a preset or reads a constant, and neither needs
-// the compiled module.
-export * from "./constants.js";
-export type * from "./types.js";
-
-/** The `replace` and policy fields every rule kind shares. */
-function policy(options: {
-  readonly validator?: ValidatorName | null;
-  readonly allowPrefixes?: readonly string[];
-  readonly allowExact?: readonly string[];
+/** Common placement and replacement options shared by every rule builder. */
+export interface RuleBaseOptions {
   readonly label?: string | null;
   readonly priority?: number;
   readonly stage?: number;
   readonly replace?: ReplaceSpec | null;
-}): {
-  validator: ValidatorName | null;
-  allow_prefixes: readonly string[];
-  allow_exact: readonly string[];
-  label: string | null;
-  priority: number;
-  stage: number;
-  replace: ReplaceSpec | null;
-} {
+}
+
+/** Policy and allowlist options shared by engine-compiled rule builders. */
+export interface RulePolicyOptions extends RuleBaseOptions {
+  readonly validator?: ValidatorName | null;
+  readonly allowPrefixes?: readonly string[];
+  readonly allowExact?: readonly string[];
+}
+
+/** The `replace` and policy fields every engine-compiled rule kind shares. */
+function policy(options: RulePolicyOptions) {
   return {
     validator: options.validator ?? null,
     allow_prefixes: sequence(options.allowPrefixes ?? [], "allowPrefixes", "strings"),
@@ -460,16 +453,7 @@ function policy(options: {
  */
 export const Rule = {
   /** One built-in rule atomically: `log:<rule>`, `secret:<rule>` or `pii:<rule>`. */
-  builtin(
-    name: string,
-    builtin: BuiltinSpec,
-    options: {
-      readonly label?: string | null;
-      readonly priority?: number;
-      readonly stage?: number;
-      readonly replace?: ReplaceSpec | null;
-    } = {},
-  ): BuiltinRuleSpec {
+  builtin(name: string, builtin: BuiltinSpec, options: RuleBaseOptions = {}): BuiltinRuleSpec {
     // A built-in rule carries no policy of its own: the engine compiles the built-in
     // rule set, so Python's builder emits only these fields and this one matches it.
     return {
@@ -487,7 +471,7 @@ export const Rule = {
   prefix(
     name: string,
     prefixes: readonly string[],
-    options: {
+    options: RulePolicyOptions & {
       readonly minTail?: number;
       readonly maxTail?: number | null;
       readonly maximal?: boolean;
@@ -496,13 +480,6 @@ export const Rule = {
       readonly leftBoundary?: BoundarySpec;
       readonly rightBoundary?: BoundarySpec;
       readonly escapeCarveouts?: boolean;
-      readonly validator?: ValidatorName | null;
-      readonly allowPrefixes?: readonly string[];
-      readonly allowExact?: readonly string[];
-      readonly label?: string | null;
-      readonly priority?: number;
-      readonly stage?: number;
-      readonly replace?: ReplaceSpec | null;
     } = {},
   ): PrefixRuleSpec {
     return {
@@ -525,17 +502,10 @@ export const Rule = {
   segment(
     name: string,
     segments: readonly SegmentSpec[],
-    options: {
+    options: RulePolicyOptions & {
       readonly caseInsensitive?: boolean;
       readonly leftBoundary?: BoundarySpec;
       readonly rightBoundary?: BoundarySpec;
-      readonly validator?: ValidatorName | null;
-      readonly allowPrefixes?: readonly string[];
-      readonly allowExact?: readonly string[];
-      readonly label?: string | null;
-      readonly priority?: number;
-      readonly stage?: number;
-      readonly replace?: ReplaceSpec | null;
     } = {},
   ): SegmentRuleSpec {
     return {
@@ -554,20 +524,13 @@ export const Rule = {
     name: string,
     phrases: readonly string[],
     valueSegments: readonly SegmentSpec[],
-    options: {
+    options: RulePolicyOptions & {
       readonly sepChars?: string;
       readonly maxSepBytes?: number;
       readonly caseInsensitive?: boolean;
       readonly leftBoundary?: BoundarySpec;
       readonly rightBoundary?: BoundarySpec;
       readonly redactTarget?: RedactTargetName;
-      readonly validator?: ValidatorName | null;
-      readonly allowPrefixes?: readonly string[];
-      readonly allowExact?: readonly string[];
-      readonly label?: string | null;
-      readonly priority?: number;
-      readonly stage?: number;
-      readonly replace?: ReplaceSpec | null;
     } = {},
   ): ContextRuleSpec {
     return {
@@ -589,7 +552,7 @@ export const Rule = {
   kv(
     name: string,
     keys: readonly string[],
-    options: {
+    options: RulePolicyOptions & {
       readonly keyMatch?: KeyMatchName;
       readonly separators?: string;
       readonly anchors?: readonly AnchorName[];
@@ -597,13 +560,6 @@ export const Rule = {
       readonly quoteModes?: readonly QuoteModeName[];
       readonly caseInsensitive?: boolean;
       readonly preserveKey?: boolean;
-      readonly validator?: ValidatorName | null;
-      readonly allowPrefixes?: readonly string[];
-      readonly allowExact?: readonly string[];
-      readonly label?: string | null;
-      readonly priority?: number;
-      readonly stage?: number;
-      readonly replace?: ReplaceSpec | null;
     } = {},
   ): KvRuleSpec {
     return {
@@ -625,3 +581,7 @@ export const Rule = {
     };
   },
 } as const;
+
+// Re-export preset constants and report types so spec builders need no WASM import.
+export * from "./constants.js";
+export type * from "./types.js";

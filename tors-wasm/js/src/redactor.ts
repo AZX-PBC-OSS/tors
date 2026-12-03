@@ -1,30 +1,35 @@
 /**
- * The compiled redaction rule set and sensitive-key matcher: compile a portable spec
- * once, scan many texts, release the compiled WASM handle explicitly.
+ * Compiled redaction rule sets and sensitive-key matchers backed by explicit-lifetime
+ * WASM handles.
  *
  * ```ts
  * import { CompiledRedactor, CompiledKeyMatcher } from "@azx-pbc/tors";
  * import { Rule } from "@azx-pbc/tors/builders";
  *
- * using redactor = CompiledRedactor.fromRules([
+ * const redactor = CompiledRedactor.fromRules([
  *   Rule.prefix("sk", ["sk-"], { minTail: 4 }),
  * ]);
- * redactor.scrub("account=sk-abc12345"); // "account=***"
+ * try {
+ *   redactor.scrub("account=sk-abc12345"); // "account=***"
+ * } finally {
+ *   redactor.free();
+ * }
  *
- * using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
- * matcher.isSensitive("http.request.header.token"); // true
+ * const matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+ * try {
+ *   matcher.isSensitive("http.request.header.token"); // true
+ * } finally {
+ *   matcher.free();
+ * }
  * ```
  *
- * A compiled handle holds memory on the WebAssembly heap that JavaScript's garbage
- * collector cannot reclaim, so each one has to be released: `free()`, or
- * `[Symbol.dispose]()` for a `using` block, which releases it however the block
- * exits. Releasing twice is harmless — a double `free()` is a no-op, not a fault —
- * and every call on a released handle fails immediately with a `TorsError` carrying
- * `handle_disposed`, before anything reaches the freed memory.
+ * Each handle owns WASM heap memory that JS GC cannot reclaim: release it via `free()`
+ * (or `[Symbol.dispose]()` in runtimes that support `using`). Double `free()` is a
+ * no-op, and calls on a released handle fail immediately with `handle_disposed`.
  */
 
 import type { KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
-import { assertValidUtf16, rejection } from "./errors.js";
+import { assertValidOptionalUtf16, assertValidUtf16, rejection } from "./errors.js";
 import type { FoldMode } from "./functions.js";
 import {
   compiledSpanListOf,
@@ -41,6 +46,38 @@ import {
   type WasmKeyMatcherHandle,
   type WasmRedactorHandle,
 } from "./wasm.js";
+
+/** Internal lifetime guard for a WASM handle with idempotent disposal. */
+class ManagedHandle<H extends { free(): void }> {
+  readonly #handle: H;
+  readonly #owner: string;
+  readonly #disposedDetail: string;
+  #closed = false;
+
+  constructor(handle: H, owner: string, disposedDetail: string) {
+    this.#handle = handle;
+    this.#owner = owner;
+    this.#disposedDetail = disposedDetail;
+  }
+
+  live(operation: string): H {
+    if (this.#closed) {
+      throw rejection(
+        "handle_disposed",
+        `${this.#owner}.${operation} was called after ${this.#disposedDetail}`,
+      );
+    }
+    return this.#handle;
+  }
+
+  free(): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    translated(() => this.#handle.free());
+  }
+}
 
 /** What a compiled redactor's spec sets besides its rules. */
 export interface RedactorOptions {
@@ -77,11 +114,14 @@ export interface KeyMatcherOptions {
 
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
 export class CompiledRedactor implements Disposable {
-  readonly #handle: WasmRedactorHandle;
-  #closed = false;
+  readonly #managed: ManagedHandle<WasmRedactorHandle>;
 
   private constructor(handle: WasmRedactorHandle) {
-    this.#handle = handle;
+    this.#managed = new ManagedHandle(
+      handle,
+      "CompiledRedactor",
+      "the compiled redactor was disposed: a released handle holds no compiled rules, so compile a new one",
+    );
   }
 
   /**
@@ -121,14 +161,14 @@ export class CompiledRedactor implements Disposable {
 
   /** Replace every match with its rule's replacement, and return the new text. */
   scrub(text: string): string {
-    const handle = this.#live("scrub");
+    const handle = this.#managed.live("scrub");
     assertValidUtf16(text, "text");
     return translated(() => handle.scrub(text));
   }
 
   /** {@link scrub}, plus what fired and the UTF-16 spans it replaced. */
   scrubReport(text: string): RedactorReport {
-    const handle = this.#live("scrubReport");
+    const handle = this.#managed.live("scrubReport");
     assertValidUtf16(text, "text");
     const operation = "CompiledRedactor.scrubReport";
     const report = documentOf(translated(() => handle.scrub_report_json(text)), operation);
@@ -148,7 +188,7 @@ export class CompiledRedactor implements Disposable {
    * what overlapped.
    */
   findSpans(text: string, resolveOverlaps = true): readonly CompiledSpan[] {
-    const handle = this.#live("findSpans");
+    const handle = this.#managed.live("findSpans");
     assertValidUtf16(text, "text");
     return compiledSpanListOf(
       translated(() => handle.find_spans_json(text, resolveOverlaps)),
@@ -158,7 +198,7 @@ export class CompiledRedactor implements Disposable {
 
   /** Does at least one rule fire on the text? */
   contains(text: string): boolean {
-    const handle = this.#live("contains");
+    const handle = this.#managed.live("contains");
     assertValidUtf16(text, "text");
     return translated(() => handle.contains(text));
   }
@@ -173,11 +213,9 @@ export class CompiledRedactor implements Disposable {
    * `invalid_argument`.
    */
   scrubFolded(text: string, mode?: FoldMode, maxChars?: number): string {
-    const handle = this.#live("scrubFolded");
+    const handle = this.#managed.live("scrubFolded");
     assertValidUtf16(text, "text");
-    if (mode !== undefined) {
-      assertValidUtf16(mode, "mode");
-    }
+    assertValidOptionalUtf16(mode, "mode");
     return translated(() => handle.scrub_folded(text, mode ?? null, maxChars ?? null));
   }
 
@@ -188,38 +226,25 @@ export class CompiledRedactor implements Disposable {
    * lifetime by hand calls it in a `finally`.
    */
   free(): void {
-    if (this.#closed) {
-      return;
-    }
-    this.#closed = true;
-    translated(() => this.#handle.free());
+    this.#managed.free();
   }
 
   /** Release the handle when the enclosing `using` block exits. */
   [Symbol.dispose](): void {
     this.free();
   }
-
-  /** The handle `operation` runs on, or the refusal for a released one. */
-  #live(operation: string): WasmRedactorHandle {
-    if (this.#closed) {
-      throw rejection(
-        "handle_disposed",
-        `CompiledRedactor.${operation} was called after the compiled redactor was ` +
-          "disposed: a released handle holds no compiled rules, so compile a new one",
-      );
-    }
-    return this.#handle;
-  }
 }
 
 /** A compiled sensitive-key matcher, parsed once from the portable JSON spec. */
 export class CompiledKeyMatcher implements Disposable {
-  readonly #handle: WasmKeyMatcherHandle;
-  #closed = false;
+  readonly #managed: ManagedHandle<WasmKeyMatcherHandle>;
 
   private constructor(handle: WasmKeyMatcherHandle) {
-    this.#handle = handle;
+    this.#managed = new ManagedHandle(
+      handle,
+      "CompiledKeyMatcher",
+      "the compiled matcher was disposed: a released handle holds no compiled keys, so compile a new one",
+    );
   }
 
   /** Compile `keys` into a key matcher. */
@@ -253,7 +278,7 @@ export class CompiledKeyMatcher implements Disposable {
 
   /** Does the key path name a sensitive key? */
   isSensitive(key: string): boolean {
-    const handle = this.#live("isSensitive");
+    const handle = this.#managed.live("isSensitive");
     assertValidUtf16(key, "key");
     return translated(() => handle.is_sensitive(key));
   }
@@ -263,7 +288,7 @@ export class CompiledKeyMatcher implements Disposable {
    * `undefined` when the key is not sensitive.
    */
   matchingKey(key: string): string | undefined {
-    const handle = this.#live("matchingKey");
+    const handle = this.#managed.live("matchingKey");
     assertValidUtf16(key, "key");
     return translated(() => handle.matching_key(key));
   }
@@ -272,27 +297,11 @@ export class CompiledKeyMatcher implements Disposable {
    * Release the compiled handle. Idempotent: a second call does nothing.
    */
   free(): void {
-    if (this.#closed) {
-      return;
-    }
-    this.#closed = true;
-    translated(() => this.#handle.free());
+    this.#managed.free();
   }
 
   /** Release the handle when the enclosing `using` block exits. */
   [Symbol.dispose](): void {
     this.free();
-  }
-
-  /** The handle `operation` runs on, or the refusal for a released one. */
-  #live(operation: string): WasmKeyMatcherHandle {
-    if (this.#closed) {
-      throw rejection(
-        "handle_disposed",
-        `CompiledKeyMatcher.${operation} was called after the compiled matcher was ` +
-          "disposed: a released handle holds no compiled keys, so compile a new one",
-      );
-    }
-    return this.#handle;
   }
 }

@@ -1,23 +1,9 @@
 /**
- * What a browser, an Edge runtime or a browser-targeting bundler gets for
- * `@azx-pbc/tors`.
+ * Unsupported-runtime stub resolved by the `browser`, `edge-light`, and `worker` export
+ * conditions, throwing `TorsError("unsupported_runtime")` immediately at import time.
  *
- * The module is a `wasm-pack --target nodejs` build: its loader instantiates the
- * module through `node:module` and reads the `.wasm` beside it from the filesystem.
- * Neither exists in a browser, so resolving this package for one would otherwise fail
- * later, at the first call, with a bare module-resolution error several frames away
- * from the import that caused it.
- *
- * This module is that failure, moved to the import and made legible: the `browser`
- * condition of the manifest resolves here instead, and importing it raises one
- * structured `TorsError` naming the runtimes the package supports. A build that
- * resolves this module fails at build or import time, unmistakably, rather than
- * shipping a bundle that throws for its users.
- *
- * The bindings are declared so a bundler can resolve every named import this package
- * publishes: a module record built from a bare `throw` alone carries no bindings, and
- * the bundle would fail with "export not found" — a resolution error naming a symbol,
- * which says nothing about the runtime.
+ * Re-exports every public symbol so bundlers link the module and surface the runtime
+ * error instead of an opaque "export not found" resolution failure.
  */
 
 import { rejection } from "./errors.js";

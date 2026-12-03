@@ -8,7 +8,7 @@
  * numeric limit it cannot accept, a span outside the folded text.
  */
 
-import { assertValidUtf16 } from "./errors.js";
+import { assertValidOptionalUtf16, assertValidUtf16 } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 import {
   countsOf,
@@ -234,11 +234,4 @@ function listJson(names: readonly string[] | undefined, argument: string): strin
     assertValidUtf16(name, argument);
   }
   return jsonText(names, argument);
-}
-
-/** Refuse a lone surrogate in an optional string argument that is present. */
-function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
-  if (value !== undefined) {
-    assertValidUtf16(value, argument);
-  }
 }

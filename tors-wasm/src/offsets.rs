@@ -43,6 +43,28 @@ pub fn codepoints_to_utf16(text: &str, offsets: &mut [usize]) {
     convert(text, offsets, Coordinate::Codepoints);
 }
 
+/// Rewrite byte-offset spans in `text` to UTF-16 code-unit offsets in place.
+///
+/// Short-circuits on empty slices and clamps without allocating for ASCII text.
+pub fn remap_byte_spans<T>(
+    text: &str,
+    spans: &mut [T],
+    bounds: impl FnMut(&mut T) -> (&mut usize, &mut usize),
+) {
+    remap_spans(text, spans, Coordinate::Bytes, bounds);
+}
+
+/// Rewrite codepoint-offset spans in `text` to UTF-16 code-unit offsets in place.
+///
+/// Short-circuits on empty slices and clamps without allocating for ASCII text.
+pub fn remap_codepoint_spans<T>(
+    text: &str,
+    spans: &mut [T],
+    bounds: impl FnMut(&mut T) -> (&mut usize, &mut usize),
+) {
+    remap_spans(text, spans, Coordinate::Codepoints, bounds);
+}
+
 /// Expand per-scalar fold origins into per-UTF-16-code-unit origins.
 ///
 /// `origins[k]` is the source scalar index that folded scalar `k` came from
@@ -65,9 +87,36 @@ pub fn fold_origins_to_utf16(source: &str, folded: &str, origins: &[usize]) -> V
         folded.chars().count(),
         "one origin per folded scalar"
     );
+    if source.is_ascii() && folded.is_ascii() {
+        let len = source.len();
+        return origins
+            .iter()
+            .take(folded.len())
+            .map(|&origin| origin.min(len))
+            .collect();
+    }
+    let mut out = Vec::with_capacity(utf16_len(folded));
+    if origins.is_sorted() {
+        let mut source_chars = source.chars();
+        let mut scalar_index = 0usize;
+        let mut src_utf16 = 0usize;
+        for (&target, folded_char) in origins.iter().zip(folded.chars()) {
+            while scalar_index < target {
+                let Some(ch) = source_chars.next() else {
+                    break;
+                };
+                src_utf16 += ch.len_utf16();
+                scalar_index += 1;
+            }
+            out.push(src_utf16);
+            if folded_char.len_utf16() == 2 {
+                out.push(src_utf16 + 1);
+            }
+        }
+        return out;
+    }
     let mut source_offsets = origins.to_vec();
     codepoints_to_utf16(source, &mut source_offsets);
-    let mut out = Vec::with_capacity(utf16_len(folded));
     for (&origin, folded_char) in source_offsets.iter().zip(folded.chars()) {
         out.push(origin);
         if folded_char.len_utf16() == 2 {
@@ -84,26 +133,63 @@ enum Coordinate {
     Codepoints,
 }
 
+fn remap_spans<T>(
+    text: &str,
+    spans: &mut [T],
+    coordinate: Coordinate,
+    mut bounds: impl FnMut(&mut T) -> (&mut usize, &mut usize),
+) {
+    if spans.is_empty() {
+        return;
+    }
+    if text.is_ascii() {
+        let len = text.len();
+        for span in spans {
+            let (start, end) = bounds(span);
+            *start = (*start).min(len);
+            *end = (*end).min(len);
+        }
+        return;
+    }
+    let mut offsets = Vec::with_capacity(spans.len() * 2);
+    for span in spans.iter_mut() {
+        let (start, end) = bounds(span);
+        offsets.push(*start);
+        offsets.push(*end);
+    }
+    convert_non_ascii(text, &mut offsets, coordinate);
+    for (span, pair) in spans.iter_mut().zip(offsets.as_chunks::<2>().0) {
+        let (start, end) = bounds(span);
+        *start = pair[0];
+        *end = pair[1];
+    }
+}
+
 /// The one conversion walk both spaces share: advance a cursor through `text`'s
 /// scalars until it reaches each requested offset, accumulating UTF-16 code
 /// units, then record the accumulated position.
 fn convert(text: &str, offsets: &mut [usize], coordinate: Coordinate) {
+    if offsets.is_empty() {
+        return;
+    }
     // Pure ASCII: byte, scalar, and UTF-16 indices all coincide. Past-end
     // offsets still clamp to the total length, as they do in the general walk.
     if text.is_ascii() {
+        let len = text.len();
         for offset in offsets {
-            *offset = (*offset).min(text.len());
+            *offset = (*offset).min(len);
         }
         return;
     }
-    let mut order: Vec<usize> = (0..offsets.len()).collect();
-    order.sort_unstable_by_key(|&index| offsets[index]);
+    convert_non_ascii(text, offsets, coordinate);
+}
+
+fn convert_non_ascii(text: &str, offsets: &mut [usize], coordinate: Coordinate) {
     let mut scalars = text.char_indices().peekable();
     // The UTF-16 index of the next unvisited scalar, and its scalar index.
     let mut utf16 = 0usize;
     let mut scalar_index = 0usize;
-    for index in order {
-        let target = offsets[index];
+    let mut advance = |target: usize| -> usize {
         while let Some(&(byte_index, scalar)) = scalars.peek() {
             let here = match coordinate {
                 Coordinate::Bytes => byte_index,
@@ -116,7 +202,18 @@ fn convert(text: &str, offsets: &mut [usize], coordinate: Coordinate) {
             scalar_index += 1;
             scalars.next();
         }
-        offsets[index] = utf16;
+        utf16
+    };
+    if offsets.is_sorted() {
+        for offset in offsets {
+            *offset = advance(*offset);
+        }
+        return;
+    }
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&index| offsets[index]);
+    for index in order {
+        offsets[index] = advance(offsets[index]);
     }
 }
 
@@ -210,5 +307,33 @@ mod tests {
         let source = "a\u{200B}b";
         let folded = "ab";
         assert_eq!(fold_origins_to_utf16(source, folded, &[0, 2]), vec![0, 2]);
+    }
+
+    #[test]
+    fn fold_origins_cover_ascii_fast_path_and_unsorted_fallback() {
+        // Pure ASCII fast path (including past-end clamping).
+        assert_eq!(fold_origins_to_utf16("a\tb", "ab", &[0, 2]), vec![0, 2]);
+        assert_eq!(fold_origins_to_utf16("ab", "ab", &[0, 5]), vec![0, 2]);
+        // Unsorted origins fall back to codepoints_to_utf16 and preserve astral expansion.
+        assert_eq!(fold_origins_to_utf16("🔐ab", "b🔐", &[2, 0]), vec![3, 0, 1]);
+    }
+
+    #[test]
+    fn remap_spans_handles_empty_ascii_and_non_ascii() {
+        let mut empty: Vec<(usize, usize)> = Vec::new();
+        remap_byte_spans("🔐a", &mut empty, |s| (&mut s.0, &mut s.1));
+        remap_codepoint_spans("🔐a", &mut empty, |s| (&mut s.0, &mut s.1));
+
+        let mut ascii = vec![(0, 2), (1, 9)];
+        remap_byte_spans("abc", &mut ascii, |s| (&mut s.0, &mut s.1));
+        assert_eq!(ascii, vec![(0, 2), (1, 3)]);
+
+        let mut byte_spans = vec![(0, 4), (4, 5)];
+        remap_byte_spans("🔐a", &mut byte_spans, |s| (&mut s.0, &mut s.1));
+        assert_eq!(byte_spans, vec![(0, 2), (2, 3)]);
+
+        let mut cp_spans = vec![(0, 1), (1, 2)];
+        remap_codepoint_spans("🔐a", &mut cp_spans, |s| (&mut s.0, &mut s.1));
+        assert_eq!(cp_spans, vec![(0, 2), (2, 3)]);
     }
 }

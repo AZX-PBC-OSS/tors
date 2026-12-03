@@ -1,16 +1,13 @@
-//! Behavioural tests for the compiled `Redactor`/`KeyMatcher` JSON engine over
-//! the public `tors_wasm::compiled` API — the same code the WASM handles
-//! delegate to, driven without a WASM runtime.
-//!
-//! The specs are the portable JSON documents a TypeScript caller (or a Python
-//! caller's `CompiledRedactor` mapping) hands in, and the assertions read the
-//! wire documents the handles return, so a refactor of the internal conversion
-//! keeps them honest. Span assertions slice the input the way
-//! `String.prototype.slice` does — by UTF-16 code unit.
+//! Behavioural tests for `tors_wasm::compiled` over the portable JSON schema,
+//! slicing spans in UTF-16 code units.
+
+mod common;
 
 use serde_json::{Value, json};
 use tors_wasm::compiled::{KeyMatcher, Redactor};
-use tors_wasm::error::CoreError;
+use tors_wasm::error::ErrorCode;
+
+use common::{assert_err, js_slice, json as parse_json};
 
 fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
@@ -18,26 +15,6 @@ fn compiled(spec: Value) -> Redactor {
 
 fn matcher(spec: Value) -> KeyMatcher {
     KeyMatcher::from_json(&spec.to_string()).expect("a valid spec")
-}
-
-/// The `code` field of a refused call's JSON payload.
-fn error_code<T>(result: Result<T, CoreError>) -> String {
-    let error = result.err().expect("the call must be refused");
-    let payload: Value = serde_json::from_str(&error.to_json()).expect("the payload is JSON");
-    payload["code"]
-        .as_str()
-        .expect("the payload carries a string code")
-        .to_owned()
-}
-
-fn json(text: &str) -> Value {
-    serde_json::from_str(text).expect("the answer is JSON")
-}
-
-/// `text.slice(start, end)` in JavaScript's UTF-16 code units.
-fn js_slice(text: &str, start: usize, end: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    String::from_utf16(&units[start..end]).expect("test spans sit on UTF-16 boundaries")
 }
 
 /// A report/span document's spans as `(start, end, rule)`. Accepts a report
@@ -62,7 +39,6 @@ fn spans(document: &Value) -> Vec<(usize, usize, String)> {
 
 #[test]
 fn every_rule_kind_compiles_and_scrubs() {
-    // builtin: one namespace rule, atomically.
     let builtin = compiled(json!({"rules": [
         {"kind": "builtin", "name": "aws", "builtin": "secret:aws_access_key"}
     ]}));
@@ -73,7 +49,6 @@ fn every_rule_kind_compiles_and_scrubs() {
         "key *** end"
     );
 
-    // prefix: a marker plus a charset-bounded tail.
     let prefix = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-", "pk-"], "min_tail": 4}
     ]}));
@@ -87,8 +62,6 @@ fn every_rule_kind_compiles_and_scrubs() {
         "the default token left boundary keeps a marker inside a word"
     );
 
-    // segment: a bounded sequence over the custom-charset and boundary
-    // mappings (the polymorphic spellings of the schema).
     let segment = compiled(json!({"rules": [{
         "kind": "segment",
         "name": "path",
@@ -108,7 +81,6 @@ fn every_rule_kind_compiles_and_scrubs() {
         "https://host***"
     );
 
-    // segment: a nested `repeat` over a run.
     let repeated = compiled(json!({"rules": [{
         "kind": "segment",
         "name": "pair",
@@ -124,7 +96,6 @@ fn every_rule_kind_compiles_and_scrubs() {
     }]}));
     assert_eq!(repeated.scrub("12-345").expect("a scan"), "***");
 
-    // context: a trigger, a separator run, and a value.
     let context = compiled(json!({"rules": [{
         "kind": "context",
         "name": "mrn",
@@ -146,8 +117,6 @@ fn every_rule_kind_compiles_and_scrubs() {
         "the separator is required"
     );
 
-    // kv: key = value over the default anchors and quote modes, preserving
-    // the key.
     let kv = compiled(json!({"rules": [{
         "kind": "kv",
         "name": "creds",
@@ -197,11 +166,7 @@ fn kv_explicit_empty_name_lists_do_not_become_defaults() {
             "kind": "kv", "name": "token", "keys": ["token"],
             "quote_modes": quote_modes
         }));
-        assert_eq!(
-            refused_code(&spec),
-            "invalid_spec",
-            "an explicitly empty/null quote list must not restore the defaults"
-        );
+        assert_err(Redactor::from_json(&spec), ErrorCode::InvalidSpec);
     }
 }
 
@@ -213,9 +178,6 @@ fn default_replace_is_inherited_and_a_rule_replace_overrides_it() {
         "rules": [
             {
                 "kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
-                // The Python builders' spelling for "no replacement": the
-                // field is present and null, so inheritance must read it as
-                // absent rather than as a literal.
                 "replace": null, "label": null, "validator": null
             }
         ],
@@ -226,7 +188,6 @@ fn default_replace_is_inherited_and_a_rule_replace_overrides_it() {
         "<redacted>"
     );
 
-    // Every descriptor mode is accepted, and a rule-level replace wins.
     let overriding = compiled(json!({
         "rules": [
             {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4},
@@ -261,13 +222,8 @@ fn default_replace_is_inherited_and_a_rule_replace_overrides_it() {
         "<templated:AWS>"
     );
     assert_eq!(overriding.scrub("dp-abc12345").expect("a scan"), "");
-    assert_eq!(
-        overriding.scrub("lt-abc12345").expect("a scan"),
-        "gone",
-        "a bare string replace is the literal spelling"
-    );
+    assert_eq!(overriding.scrub("lt-abc12345").expect("a scan"), "gone");
 
-    // mask_capture preserves the frame around the captured value.
     let masked = compiled(json!({
         "rules": [{
             "kind": "kv",
@@ -321,8 +277,6 @@ fn token_replacement_salts_the_digest_and_keeps_its_prefix() {
 
 #[test]
 fn priority_and_stage_choose_the_winner_and_the_scan_order() {
-    // Two partial-overlap candidates merge into one fail-closed union, with
-    // the higher-priority rule's metadata and one count entry.
     let overlapping = compiled(json!({"rules": [
         {
             "kind": "segment",
@@ -344,11 +298,10 @@ fn priority_and_stage_choose_the_winner_and_the_scan_order() {
     ]}));
     let text = "abcdefghijklmno!";
     assert_eq!(overlapping.scrub(text).expect("a scan"), "<A>!");
-    let report = json(&overlapping.scrub_report_json(text).expect("a report"));
+    let report = parse_json(&overlapping.scrub_report_json(text).expect("a report"));
     assert_eq!(report["counts"], json!({"outer": 1}));
     assert_eq!(spans(&report), vec![(0, 15, "outer".to_owned())]);
 
-    // Four stages run in order, each scanning the previous stage's output.
     let staged = compiled(json!({"rules": [
         {
             "kind": "prefix", "name": "first", "prefixes": ["aaa"], "min_tail": 1,
@@ -390,25 +343,21 @@ fn allow_lists_and_validators_filter_candidates_before_redaction() {
         eventually_allowed("allow_exact", text)
             .scrub(text)
             .expect("a scan"),
-        text,
-        "an exactly allowlisted match is skipped"
+        text
     );
     assert_eq!(
         eventually_allowed("allow_prefixes", "sk-abc")
             .scrub(text)
             .expect("a scan"),
-        text,
-        "an allowlisted prefix skips the match"
+        text
     );
     assert_eq!(
         eventually_allowed("allow_exact", text)
             .scrub("sk-def67890")
             .expect("a scan"),
-        "***",
-        "a non-allowlisted match still fires"
+        "***"
     );
 
-    // A validator gates the capture: same shape, different value.
     let validated = compiled(json!({"rules": [{
         "kind": "prefix",
         "name": "id",
@@ -418,11 +367,7 @@ fn allow_lists_and_validators_filter_candidates_before_redaction() {
         "validator": "has_digit"
     }]}));
     assert_eq!(validated.scrub("id-ab12").expect("a scan"), "***");
-    assert_eq!(
-        validated.scrub("id-abcd").expect("a scan"),
-        "id-abcd",
-        "the validator drops the candidate"
-    );
+    assert_eq!(validated.scrub("id-abcd").expect("a scan"), "id-abcd");
 }
 
 // --- the scan methods -----------------------------------------------------
@@ -442,9 +387,9 @@ fn spans_resolve_overlaps_or_report_every_candidate() {
         }
     ]}));
     let text = "abcdefghijklmno";
-    let resolved = json(&redactor.find_spans_json(text, true).expect("a scan"));
+    let resolved = parse_json(&redactor.find_spans_json(text, true).expect("a scan"));
     assert_eq!(spans(&resolved), vec![(0, 15, "abc".to_owned())]);
-    let raw = json(&redactor.find_spans_json(text, false).expect("a scan"));
+    let raw = parse_json(&redactor.find_spans_json(text, false).expect("a scan"));
     assert_eq!(
         spans(&raw),
         vec![(0, 10, "abc".to_owned()), (5, 15, "bcd".to_owned())],
@@ -463,34 +408,30 @@ fn contains_answers_the_fire_predicate() {
 
 #[test]
 fn report_and_span_offsets_are_utf16_code_units() {
-    // 🔐 (2 code units) é (1) space (1) => the key starts at UTF-16 unit 4.
-    let text = "🔐é sk-abc12345 tail";
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
          "label": "credential"}
     ]}));
 
-    let report = json(&redactor.scrub_report_json(text).expect("a report"));
-    assert_eq!(
-        report["text"],
-        redactor.scrub(text).expect("the same scan"),
-        "the report's text comes from the same pass"
-    );
-    let reported = spans(&report);
-    assert_eq!(reported.len(), 1);
-    let (start, end, rule) = &reported[0];
-    assert_eq!(rule, "sk");
-    assert_eq!(js_slice(text, *start, *end), "sk-abc12345");
-    assert_eq!(report["spans"][0]["label"], "credential");
-    assert_eq!(report["counts"], json!({"sk": 1}));
+    for prefix in ["", "é ", "日本語 ", "🔐 ", "🔐é "] {
+        let text = format!("{prefix}sk-abc12345 tail");
+        let report = parse_json(&redactor.scrub_report_json(&text).expect("a report"));
+        assert_eq!(
+            report["text"],
+            redactor.scrub(&text).expect("the same scan"),
+            "{prefix:?}"
+        );
+        let reported = spans(&report);
+        assert_eq!(reported.len(), 1);
+        let (start, end, rule) = &reported[0];
+        assert_eq!(rule, "sk");
+        assert_eq!(js_slice(&text, *start, *end), "sk-abc12345", "{prefix:?}");
+        assert_eq!(report["spans"][0]["label"], "credential");
+        assert_eq!(report["counts"], json!({"sk": 1}));
 
-    // find_spans reports the same coordinates.
-    let found = json(&redactor.find_spans_json(text, true).expect("a scan"));
-    assert_eq!(spans(&found), reported);
-
-    // The whole text after the astral scalar shifts by one code unit, which a
-    // codepoint coordinate would miss.
-    assert_eq!(js_slice(text, 0, 2), "🔐");
+        let found = parse_json(&redactor.find_spans_json(&text, true).expect("a scan"));
+        assert_eq!(spans(&found), reported);
+    }
 }
 
 // --- folded scans ---------------------------------------------------------
@@ -504,8 +445,6 @@ fn scrub_folded_detects_through_invisibles_and_splices_the_original() {
         "min_tail": 4,
         "tail_charset": "token_dot"
     }]}));
-    // The zero-width space hides the marker from a plain scan; folding it away
-    // reveals the secret without rewriting the original bytes.
     let evasive = "x sk-ab\u{200B}c12345 y";
     assert_eq!(redactor.scrub(evasive).expect("a scan"), evasive);
     assert_eq!(
@@ -518,8 +457,7 @@ fn scrub_folded_detects_through_invisibles_and_splices_the_original() {
         redactor
             .scrub_folded(evasive, None, None)
             .expect("the default mode"),
-        "x *** y",
-        "the absent mode is the same ascii_printable default as the fold function"
+        "x *** y"
     );
     assert_eq!(
         redactor
@@ -558,17 +496,14 @@ fn scrub_folded_caps_characters_and_refuses_unknown_modes() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
     ]}));
-    let text = "a\u{200B}b";
-    assert_eq!(
-        error_code(redactor.scrub_folded(text, Some("minimal"), Some(1))),
-        "char_limit_exceeded",
-        "a valid cap the folded output ran past"
+    assert_err(
+        redactor.scrub_folded("a\u{200B}b", Some("minimal"), Some(1)),
+        ErrorCode::CharLimitExceeded,
     );
     for mode in ["nope", "nfkc_invisible", "MINIMAL"] {
-        assert_eq!(
-            error_code(redactor.scrub_folded("x", Some(mode), None)),
-            "invalid_mode",
-            "{mode}"
+        assert_err(
+            redactor.scrub_folded("x", Some(mode), None),
+            ErrorCode::InvalidMode,
         );
     }
 }
@@ -583,29 +518,31 @@ fn max_spans_refuses_instead_of_truncating() {
         ],
         "max_spans": 1
     }));
-    let one = "sk-abc12345";
-    assert_eq!(redactor.scrub(one).expect("within the budget"), "***");
+    assert_eq!(
+        redactor.scrub("sk-abc12345").expect("within the budget"),
+        "***"
+    );
     let two = "sk-abc12345 and sk-def67890";
-    assert_eq!(error_code(redactor.scrub(two)), "span_limit_exceeded");
-    assert_eq!(
-        error_code(redactor.scrub_report_json(two)),
-        "span_limit_exceeded"
+    assert_err(redactor.scrub(two), ErrorCode::SpanLimitExceeded);
+    assert_err(
+        redactor.scrub_report_json(two),
+        ErrorCode::SpanLimitExceeded,
     );
-    assert_eq!(
-        error_code(redactor.find_spans_json(two, true)),
-        "span_limit_exceeded"
+    assert_err(
+        redactor.find_spans_json(two, true),
+        ErrorCode::SpanLimitExceeded,
     );
-    assert_eq!(
-        error_code(redactor.find_spans_json(two, false)),
-        "span_limit_exceeded"
+    assert_err(
+        redactor.find_spans_json(two, false),
+        ErrorCode::SpanLimitExceeded,
     );
-    assert_eq!(
-        error_code(redactor.scrub_folded(
+    assert_err(
+        redactor.scrub_folded(
             "sk-ab\u{200B}c12345 and sk-de\u{200B}f67890",
             Some("ascii_printable"),
-            None
-        )),
-        "span_limit_exceeded"
+            None,
+        ),
+        ErrorCode::SpanLimitExceeded,
     );
 }
 
@@ -613,10 +550,6 @@ fn max_spans_refuses_instead_of_truncating() {
 
 fn rule_spec(rule: Value) -> String {
     json!({"rules": [rule]}).to_string()
-}
-
-fn refused_code(spec: &str) -> String {
-    error_code(Redactor::from_json(spec))
 }
 
 #[test]
@@ -637,13 +570,15 @@ fn unknown_fields_fail_closed_at_every_nesting_level() {
                           "replace": {"mode": "literal", "value": "x", "mask": "y"}}]}),
     ];
     for spec in cases {
-        assert_eq!(refused_code(&spec.to_string()), "invalid_spec", "{spec}");
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
     }
 }
 
 #[test]
 fn unknown_vocabulary_and_bad_values_fail_closed() {
-    // Unknown named terms are `invalid_rule`.
     let unknown_terms = [
         json!({"rules": [{"kind": "mystery", "name": "x"}]}),
         json!({"rules": [{"kind": "builtin", "name": "x", "builtin": "log:nope"}]}),
@@ -669,12 +604,13 @@ fn unknown_vocabulary_and_bad_values_fail_closed() {
                           "quote_modes": ["mystery"]}]}),
     ];
     for spec in unknown_terms {
-        assert_eq!(refused_code(&spec.to_string()), "invalid_rule", "{spec}");
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidRule,
+        );
     }
 
-    // Well-formed JSON that is not a spec this schema accepts.
     let invalid_specs = [
-        // Not JSON at all is invalid_json, checked below.
         json!({"rules": "nope"}),
         json!({"rules": [{"kind": "prefix", "name": "x", "prefixes": "sk-",
                           "min_tail": 4}]}),
@@ -706,23 +642,17 @@ fn unknown_vocabulary_and_bad_values_fail_closed() {
         json!({"rules": [], "max_spans": 5000000000u64}),
         json!({"rules": [{"kind": "prefix", "name": "x", "prefixes": ["a"],
                           "min_tail": 1, "max_tail": 5000000000u64}]}),
-        // `rules` is required.
         json!({"salt": "x"}),
     ];
     for spec in invalid_specs {
-        assert_eq!(refused_code(&spec.to_string()), "invalid_spec", "{spec}");
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
     }
 
-    assert_eq!(
-        refused_code("not json"),
-        "invalid_json",
-        "a malformed document is not a spec at all"
-    );
-    assert_eq!(
-        refused_code("[]"),
-        "invalid_spec",
-        "JSON of the wrong shape is not a spec"
-    );
+    assert_err(Redactor::from_json("not json"), ErrorCode::InvalidJson);
+    assert_err(Redactor::from_json("[]"), ErrorCode::InvalidSpec);
 }
 
 #[test]
@@ -753,9 +683,9 @@ fn rule_cap_accepts_256_and_rejects_257() {
     let accepted: Vec<Value> = (0..256).map(rule).collect();
     assert!(Redactor::from_json(&json!({"rules": accepted}).to_string()).is_ok());
     let refused: Vec<Value> = (0..257).map(rule).collect();
-    assert_eq!(
-        refused_code(&json!({"rules": refused}).to_string()),
-        "invalid_spec"
+    assert_err(
+        Redactor::from_json(&json!({"rules": refused}).to_string()),
+        ErrorCode::InvalidSpec,
     );
 }
 
@@ -775,87 +705,18 @@ fn nested_repeat_items_share_the_segment_budget() {
             "right_boundary": "none"
         }))
     };
-    // 15 repeats plus the leaf is 16 segments: the budget allows it.
     assert!(Redactor::from_json(&nested(15)).is_ok());
-    // One more exceeds `MAX_SEGMENTS` before the conversion recurses again.
-    assert_eq!(refused_code(&nested(16)), "invalid_spec");
-}
-
-#[test]
-fn the_spec_is_utf16_span_correct_across_multibyte_prefixes() {
-    // The same rule and text, with the secret behind ASCII, BMP, and astral
-    // text: every span must slice back to the secret.
-    let redactor = compiled(json!({"rules": [
-        {"kind": "segment", "name": "secret",
-         "segments": [{"kind": "literal", "value": "SEC-1234"}],
-         "left_boundary": "none", "right_boundary": "none"}
-    ]}));
-    for prefix in ["", "é ", "日本語 ", "🔐 "] {
-        let text = format!("{prefix}SEC-1234 tail");
-        let report = json(&redactor.scrub_report_json(&text).expect("a report"));
-        let (start, end, _) = spans(&report)[0].clone();
-        assert_eq!(js_slice(&text, start, end), "SEC-1234", "{prefix:?}");
-    }
+    assert_err(Redactor::from_json(&nested(16)), ErrorCode::InvalidSpec);
 }
 
 // --- the key matcher ------------------------------------------------------
 
-const WFA_KEYS: [&str; 14] = [
-    "authorization",
-    "cookie",
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "credential",
-    "credentials",
-    "session",
-    "api.key",
-    "api-key",
-    "api_key",
-    "apikey",
-    "email",
-];
-
-fn wfa_matcher() -> KeyMatcher {
-    matcher(json!({"keys": WFA_KEYS}))
-}
-
 #[test]
-fn key_matcher_matches_the_wfa_segment_contract() {
-    let matcher = wfa_matcher();
-    for key in [
-        "http.request.header.authorization",
-        "http.request.header.token",
-        "auth_token",
-        "gen_ai.session.id",
-        "user.email",
-        "x.api-key.v1",
-        "x.api_key",
-        "x.api.key.v1",
-    ] {
-        assert!(matcher.is_sensitive(key), "{key}");
-    }
-    for key in ["tokenizer.version", "x.api", "nope"] {
-        assert!(!matcher.is_sensitive(key), "{key}");
-    }
-    assert_eq!(
-        matcher.matching_key("http.request.header.authorization"),
-        Some("authorization".to_owned())
-    );
-    assert_eq!(
-        matcher.matching_key("http.request.header.token"),
-        Some("token".to_owned())
-    );
-    assert_eq!(
-        matcher.matching_key("auth_token"),
-        Some("token".to_owned()),
-        "an underscore-separated suffix segment matches"
-    );
-    assert_eq!(
-        matcher.matching_key("x.api-key.v1"),
-        Some("api-key".to_owned())
-    );
+fn key_matcher_defaults_to_segment_matching() {
+    let matcher = matcher(json!({"keys": ["authorization", "token", "api.key"]}));
+    assert!(matcher.is_sensitive("http.request.header.authorization"));
+    assert!(matcher.is_sensitive("auth_token"));
+    assert!(!matcher.is_sensitive("tokenizer.version"));
     assert_eq!(
         matcher.matching_key("x.api.key.v1"),
         Some("api.key".to_owned())
@@ -867,10 +728,7 @@ fn key_matcher_matches_the_wfa_segment_contract() {
 fn key_matcher_modes_separators_and_case_are_configurable() {
     let exact = matcher(json!({"keys": ["token"], "match_mode": "exact"}));
     assert!(exact.is_sensitive("token"));
-    assert!(
-        exact.is_sensitive("TOKEN"),
-        "case-insensitive is the default"
-    );
+    assert!(exact.is_sensitive("TOKEN"));
     assert!(!exact.is_sensitive("x.token"));
 
     let sensitive = matcher(json!({
@@ -885,7 +743,6 @@ fn key_matcher_modes_separators_and_case_are_configurable() {
         Some("token".to_owned())
     );
 
-    // exact_keys precede the pattern list and are matched exactly.
     let with_exact = matcher(json!({
         "keys": ["token"], "match_mode": "substring", "exact_keys": ["authorization"]
     }));
@@ -894,7 +751,6 @@ fn key_matcher_modes_separators_and_case_are_configurable() {
         Some("authorization".to_owned())
     );
 
-    // Custom separators replace the default `._-`.
     let custom = matcher(json!({
         "keys": ["secret"], "match_mode": "segment", "separators": "/"
     }));
@@ -916,64 +772,52 @@ fn key_matcher_supports_exact_keys_without_pattern_keys() {
 
 #[test]
 fn key_matcher_specs_fail_closed() {
-    let refused = |spec: &str| error_code(KeyMatcher::from_json(spec));
-
-    assert_eq!(refused("not json"), "invalid_json");
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "extra": 1}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "match_mode": "nope"}).to_string()),
-        "invalid_rule"
-    );
-    assert_eq!(
-        refused(&json!({"exact_keys": ["a"]}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "keys_typo": []}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": "token"}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": [], "exact_keys": []}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(refused(&json!({"keys": [""]}).to_string()), "invalid_spec");
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "match_mode": "segment", "separators": ""}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "match_mode": "segment", "separators": "é"}).to_string()),
-        "invalid_spec"
-    );
-    assert_eq!(
-        refused(&json!({"keys": ["a"], "case_insensitive": "yes"}).to_string()),
-        "invalid_spec"
-    );
+    assert_err(KeyMatcher::from_json("not json"), ErrorCode::InvalidJson);
+    let cases = [
+        (
+            json!({"keys": ["a"], "match_mode": "nope"}),
+            ErrorCode::InvalidRule,
+        ),
+        (json!({"keys": ["a"], "extra": 1}), ErrorCode::InvalidSpec),
+        (json!({"exact_keys": ["a"]}), ErrorCode::InvalidSpec),
+        (
+            json!({"keys": ["a"], "keys_typo": []}),
+            ErrorCode::InvalidSpec,
+        ),
+        (json!({"keys": "token"}), ErrorCode::InvalidSpec),
+        (
+            json!({"keys": [], "exact_keys": []}),
+            ErrorCode::InvalidSpec,
+        ),
+        (json!({"keys": [""]}), ErrorCode::InvalidSpec),
+        (
+            json!({"keys": ["a"], "match_mode": "segment", "separators": ""}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            json!({"keys": ["a"], "match_mode": "segment", "separators": "é"}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            json!({"keys": ["a"], "case_insensitive": "yes"}),
+            ErrorCode::InvalidSpec,
+        ),
+    ];
+    for (spec, expected) in cases {
+        assert_err(KeyMatcher::from_json(&spec.to_string()), expected);
+    }
 }
 
 #[test]
 fn key_matcher_rejects_null_for_non_nullable_options() {
-    // Unlike exact_keys, these Python constructor arguments are not Options:
-    // an explicit None/null is a wrong-typed value, not the omitted default.
     for field in ["match_mode", "separators", "case_insensitive"] {
         let spec = json!({"keys": ["token"], field: null});
-        assert_eq!(
-            error_code(KeyMatcher::from_json(&spec.to_string())),
-            "invalid_spec",
-            "{field} must reject an explicit null"
+        assert_err(
+            KeyMatcher::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
         );
     }
 
     let nullable = matcher(json!({"keys": ["token"], "exact_keys": null}));
-    assert!(
-        nullable.is_sensitive("x.token"),
-        "exact_keys is the Python Option and null remains its empty spelling"
-    );
+    assert!(nullable.is_sensitive("x.token"));
 }

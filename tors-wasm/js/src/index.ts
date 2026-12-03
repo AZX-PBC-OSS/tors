@@ -1,29 +1,8 @@
 /**
- * The public surface of `@azx-pbc/tors`, for Node and Bun.
+ * Public entry point of `@azx-pbc/tors` for Node and Bun.
  *
- * ```ts
- * import { scrubLogText, scrubSecrets } from "@azx-pbc/tors";
- *
- * scrubLogText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature");
- * // "Authorization: Bearer ***"
- * scrubSecrets("AKIAIOSFODNN7EXAMPLE"); // "AKIA~d46f248e6407"
- * ```
- *
- * `scrubLogText` is the log-line grammar (auth headers, URLs, connection strings);
- * `scrubSecrets` is the vendor-secret grammar (AWS keys, provider tokens, PEM keys).
- *
- * Importing this module loads no WebAssembly: the version and the preset constants are
- * stated in `constants.ts`, which imports nothing, and the module itself is instantiated
- * by the first call that needs it. Bigger input is scrubbed by folding it first —
- * `foldWithOffsets` then `unfoldSpans` — so detection sees through the invisible
- * characters an attacker uses to evade a pattern match.
- *
- * A consumer that wants its own rules compiles them: `Rule`/`Seg`/`Replace` build the
- * portable spec, `CompiledRedactor` compiles and scans it, and `CompiledKeyMatcher`
- * decides whether a metadata key names something sensitive. Those builders also have
- * their own `@azx-pbc/tors/builders` entry point, which loads no WebAssembly at all.
- *
- * Every failure is a {@link TorsError} carrying a stable {@link TorsErrorCode}.
+ * Constants and builders load without WebAssembly; the WASM module instantiates lazily
+ * on the first engine call, and every failure raises a {@link TorsError}.
  */
 
 export { TorsError, type TorsErrorCode } from "./errors.js";
@@ -80,6 +59,8 @@ export type {
   RedactTargetName,
   RepeatSegment,
   ReplaceSpec,
+  RuleBaseOptions,
+  RulePolicyOptions,
   RuleSpec,
   RunSegment,
   SegmentRuleSpec,

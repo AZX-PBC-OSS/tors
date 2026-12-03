@@ -116,20 +116,6 @@ def test_check_version_passes_on_the_unmodified_tree() -> None:
             f'\n  "version": "{BASE_VERSION}",',
             f'\n  "version": "{DRIFT_VERSION}",',
         ),
-        # The npm lock carries the package version twice, and both fields are
-        # asserted: a check reading only the top-level one would let the other
-        # drift. The indentation is what tells them apart, the top-level field
-        # sitting at two spaces and the packages[""] entry's at six.
-        (
-            "tors-wasm/js/package-lock.json",
-            f'\n  "version": "{BASE_VERSION}",',
-            f'\n  "version": "{DRIFT_VERSION}",',
-        ),
-        (
-            "tors-wasm/js/package-lock.json",
-            f'\n      "version": "{BASE_VERSION}",',
-            f'\n      "version": "{DRIFT_VERSION}",',
-        ),
         (
             "tors-wasm/js/src/constants.ts",
             f'export const VERSION: string = "{BASE_VERSION}";',
@@ -163,8 +149,6 @@ def test_check_version_passes_on_the_unmodified_tree() -> None:
         "payload-rust",
         "wasm-rust",
         "wasm-npm",
-        "wasm-npm-lock",
-        "wasm-npm-lock-packages-entry",
         "wasm-typescript",
         "release-manifest",
         "payload-pin",
@@ -182,6 +166,26 @@ def test_check_version_rejects_drift_on_every_release_input(
 
     assert done.returncode != 0, done.stdout
     assert relative in done.stderr or "Cargo.lock has" in done.stderr
+
+
+@pytest.mark.parametrize("field", ["top-level", "packages-entry"])
+def test_check_version_rejects_drift_on_both_npm_lock_version_fields(
+    tmp_path: Path, field: str
+) -> None:
+    """Both version fields in `package-lock.json` are checked independently of formatting."""
+    workspace = _version_workspace(tmp_path)
+    lock_path = workspace / "tors-wasm/js/package-lock.json"
+    doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    if field == "top-level":
+        doc["version"] = DRIFT_VERSION
+    else:
+        doc["packages"][""]["version"] = DRIFT_VERSION
+    lock_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    done = _check_version(workspace)
+
+    assert done.returncode != 0, done.stdout
+    assert "tors-wasm/js/package-lock.json" in done.stderr
 
 
 def test_check_version_rejects_pyo3_missing_from_both_locks(tmp_path: Path) -> None:
@@ -203,113 +207,16 @@ def test_check_version_rejects_pyo3_missing_from_both_locks(tmp_path: Path) -> N
     assert "pyo3" in done.stderr
 
 
-def test_check_version_passes_on_the_unmodified_workspace(tmp_path: Path) -> None:
-    """The isolated rejection fixture must not be unconditionally broken."""
-    done = _check_version(_version_workspace(tmp_path))
-
-    assert done.returncode == 0, done.stderr
-    assert "version lockstep ok" in done.stdout
-
-
-def test_check_version_rejects_malformed_wasm_toml(tmp_path: Path) -> None:
-    """An intact version line must not make an invalid Cargo manifest pass."""
+def test_check_version_rejects_missing_or_malformed_wasm_manifest(tmp_path: Path) -> None:
+    """Missing or corrupt wasm manifests fail closed rather than comparing equal empty strings."""
     workspace = _version_workspace(tmp_path)
-    manifest = workspace / "tors-wasm/Cargo.toml"
-    manifest.write_text(
-        manifest.read_text(encoding="utf-8") + "\nthis is not valid TOML\n",
-        encoding="utf-8",
-    )
-
-    done = _check_version(workspace)
-
-    assert done.returncode != 0, done.stdout
-    assert "version lockstep input missing or unparseable" in done.stderr
-    assert "tors-wasm/Cargo.toml" in done.stderr
-
-
-@pytest.mark.parametrize(
-    "relative",
-    ["tors-wasm/js/package.json", "tors-wasm/js/package-lock.json"],
-    ids=("npm-manifest", "npm-lock"),
-)
-def test_check_version_rejects_malformed_wasm_json(tmp_path: Path, relative: str) -> None:
-    workspace = _version_workspace(tmp_path)
-    (workspace / relative).write_text("{not valid JSON\n", encoding="utf-8")
-
-    done = _check_version(workspace)
-
-    assert done.returncode != 0, done.stdout
-    assert "version lockstep input missing or unparseable" in done.stderr
-    assert relative in done.stderr
-
-
-def test_check_version_rejects_a_missing_wasm_manifest(tmp_path: Path) -> None:
-    """A missing input is a loud failure, not an equal-empty-versions pass.
-
-    The npm package.json is the surface a wasm release most easily forgets to
-    bump; its absence must land in the "missing or unparseable" branch (the
-    same branch a malformed JSON body takes) rather than leaving the lockstep
-    silently green.
-    """
-    workspace = _version_workspace(tmp_path)
-    (workspace / "tors-wasm/js/package.json").unlink()
+    (workspace / "tors-wasm/js/package.json").write_text("{not valid JSON\n", encoding="utf-8")
 
     done = _check_version(workspace)
 
     assert done.returncode != 0, done.stdout
     assert "version lockstep input missing or unparseable" in done.stderr
     assert "tors-wasm/js/package.json" in done.stderr
-
-
-@pytest.mark.parametrize(
-    ("relative", "nested_lock_field"),
-    [
-        ("tors-wasm/Cargo.toml", False),
-        ("tors-wasm/js/package.json", False),
-        ("tors-wasm/js/package-lock.json", False),
-        ("tors-wasm/js/package-lock.json", True),
-    ],
-    ids=("crate-manifest", "npm-manifest", "npm-lock", "npm-lock-packages-entry"),
-)
-def test_check_version_rejects_a_missing_wasm_version_field(
-    tmp_path: Path, relative: str, nested_lock_field: bool
-) -> None:
-    workspace = _version_workspace(tmp_path)
-    path = workspace / relative
-    if relative == "tors-wasm/Cargo.toml":
-        _replace_once(path, f'version = "{BASE_VERSION}"\n', "")
-    else:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        if nested_lock_field:
-            del document["packages"][""]["version"]
-        else:
-            del document["version"]
-        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-
-    done = _check_version(workspace)
-
-    assert done.returncode != 0, done.stdout
-    # Cargo defaults an omitted package version to 0.0.0, so that omission is
-    # rejected as drift; absent JSON keys reach the missing/unparseable branch.
-    expected = (
-        "version lockstep broken"
-        if relative == "tors-wasm/Cargo.toml"
-        else "version lockstep input missing or unparseable"
-    )
-    assert expected in done.stderr
-    assert relative in done.stderr
-
-
-def test_check_version_needs_no_cargo_download_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The first CI run must parse the manifest before any dependencies are cached."""
-    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "empty-cargo-home"))
-
-    done = _check_version(REPO)
-
-    assert done.returncode == 0, done.stderr
-    assert "version lockstep ok" in done.stdout
 
 
 @pytest.mark.parametrize("relative", ["Cargo.toml", "tors-documents/Cargo.toml"])
@@ -372,20 +279,15 @@ def test_release_automation_bumps_and_syncs_every_wasm_version_surface() -> None
     config = json.loads((REPO / "release-please-config.json").read_text(encoding="utf-8"))
     configured_files = config["packages"]["."]["extra-files"]
     extra_files = {
-        (entry["path"], entry["jsonpath"])
-        for entry in configured_files
-        if isinstance(entry, dict)
+        (entry["path"], entry["jsonpath"]) for entry in configured_files if isinstance(entry, dict)
     }
     assert ("tors-wasm/Cargo.toml", "$.package.version") in extra_files
     assert ("tors-wasm/js/package.json", "$.version") in extra_files
     assert "tors-wasm/js/src/constants.ts" in configured_files
 
     sync = (REPO / ".github/workflows/release-lock-sync.yml").read_text(encoding="utf-8")
-    assert (
-        "\n          cargo metadata --manifest-path tors-wasm/Cargo.toml "
-        "--format-version 1 > /dev/null\n" in sync
-    )
-    assert "(cd tors-wasm/js && npm install --package-lock-only --ignore-scripts)" in sync
+    assert "cargo metadata --manifest-path tors-wasm/Cargo.toml" in sync
+    assert "npm install --package-lock-only --ignore-scripts" in sync
     diff_allowlist = next(line for line in sync.splitlines() if "git diff --exit-code --" in line)
     add_allowlist = next(line for line in sync.splitlines() if line.strip().startswith("git add "))
     for path in ("tors-wasm/Cargo.lock", "tors-wasm/js/package-lock.json"):

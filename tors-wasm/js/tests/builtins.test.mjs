@@ -33,11 +33,7 @@ import {
   unfoldSpans,
 } from "@azx-pbc/tors";
 
-import { refused } from "./support.mjs";
-
-// Bun 1.2's node:test shim throws when called. Select the built-in runner
-// without importing node:test into Bun's module graph.
-const { test } = await import(process.versions.bun === undefined ? "node:test" : "bun:test");
+import { refused, test } from "./support.mjs";
 
 /** A well-formed AWS access key: the shape the secret rules match. */
 const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";

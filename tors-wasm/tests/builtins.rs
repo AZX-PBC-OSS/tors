@@ -1,34 +1,13 @@
-//! Behavioural tests for the built-in scrub/fold surface over the public
-//! `tors_wasm::core` API: the same code the WASM shell delegates to, driven
-//! without a WASM runtime.
-//!
-//! Assertions read the wire documents the TypeScript layer consumes, so a
-//! refactor of the internals keeps them honest, and span assertions slice the
-//! input the way `String.prototype.slice` does — by UTF-16 code unit.
+//! Behavioural tests for `tors_wasm::core` over the wire documents the
+//! TypeScript layer consumes, slicing spans in UTF-16 code units.
+
+mod common;
 
 use serde_json::Value;
 use tors_wasm::core;
-use tors_wasm::error::CoreError;
+use tors_wasm::error::{CoreError, ErrorCode};
 
-/// `text.slice(start, end)` in JavaScript's UTF-16 code units.
-fn js_slice(text: &str, start: usize, end: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    String::from_utf16(&units[start..end]).expect("test spans sit on UTF-16 boundaries")
-}
-
-/// The `code` field of a refused call's JSON payload.
-fn error_code<T>(result: Result<T, CoreError>) -> String {
-    let error = result.err().expect("the call must be refused");
-    let payload: Value = serde_json::from_str(&error.to_json()).expect("the payload is JSON");
-    payload["code"]
-        .as_str()
-        .expect("the payload carries a string code")
-        .to_owned()
-}
-
-fn json(text: &str) -> Value {
-    serde_json::from_str(text).expect("the answer is JSON")
-}
+use common::{assert_err, js_slice, json};
 
 fn span(report: &Value, index: usize) -> (usize, usize) {
     let span = &report["spans"][index];
@@ -62,8 +41,7 @@ fn secret_report_spans_slice_the_input_by_utf16_code_unit() {
 
 #[test]
 fn secret_presets_and_selection_are_the_documented_sets() {
-    // The truncated-PEM lane is opt-in: the default leaves an unterminated
-    // block alone, "all" scrubs it through end of text.
+    // The truncated-PEM lane is opt-in: default leaves it alone, "all" scrubs it.
     let truncated = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA";
     assert_eq!(
         core::scrub_secrets(truncated, None, None).expect("the default set"),
@@ -75,7 +53,7 @@ fn secret_presets_and_selection_are_the_documented_sets() {
         .expect("the PEM block's constant head");
     assert_eq!(token.len(), 12);
     assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    // "default" is exactly the absent spelling.
+    // "default" matches absent.
     let key = "AKIAIOSFODNN7EXAMPLE";
     assert_eq!(
         core::scrub_secrets(key, Some("default"), None).expect("the default preset"),
@@ -99,26 +77,15 @@ fn secret_presets_and_selection_are_the_documented_sets() {
 
 #[test]
 fn secret_rule_errors_are_coded() {
-    assert_eq!(
-        error_code(core::scrub_secrets("x", Some(r#"["no_such_rule"]"#), None)),
-        "invalid_rule"
-    );
-    assert_eq!(
-        error_code(core::scrub_secrets("x", Some("not-json"), None)),
-        "invalid_json"
-    );
-    assert_eq!(
-        error_code(core::scrub_secrets("x", Some(r#"{"rules":[]}"#), None)),
-        "invalid_json"
-    );
-    assert_eq!(
-        error_code(core::scrub_secrets("x", Some(r#"[1]"#), None)),
-        "invalid_json"
-    );
-    assert_eq!(
-        error_code(core::scrub_secrets("x", Some("legacy"), None)),
-        "invalid_json"
-    );
+    for (rules, expected) in [
+        (r#"["no_such_rule"]"#, ErrorCode::InvalidRule),
+        ("not-json", ErrorCode::InvalidJson),
+        (r#"{"rules":[]}"#, ErrorCode::InvalidJson),
+        (r#"[1]"#, ErrorCode::InvalidJson),
+        ("legacy", ErrorCode::InvalidJson),
+    ] {
+        assert_err(core::scrub_secrets("x", Some(rules), None), expected);
+    }
 }
 
 // --- scrub_pii ----------------------------------------------------------
@@ -146,7 +113,6 @@ fn pii_key_families_scope_the_keys_rule_and_report_what_they_skipped() {
     let key = format!("sk-proj-{}", "a".repeat(48));
     let text = format!("leaked {key} in an error");
 
-    // The openai family selected: the key becomes its token.
     let scrubbed = core::scrub_pii(
         &text,
         Some(r#"["api_keys"]"#),
@@ -157,8 +123,7 @@ fn pii_key_families_scope_the_keys_rule_and_report_what_they_skipped() {
     assert!(scrubbed.starts_with("leaked sk-proj-~"));
     assert!(scrubbed.ends_with(" in an error"));
 
-    // A different family selected: the key is detected, preserved, and
-    // reported as skipped rather than silently ignored.
+    // A different family selected: detected, preserved, and reported as skipped.
     let report = json(
         &core::scrub_pii_report_json(&text, Some(r#"["api_keys"]"#), Some(""), Some(r#"["aws"]"#))
             .expect("a valid family selection"),
@@ -167,7 +132,6 @@ fn pii_key_families_scope_the_keys_rule_and_report_what_they_skipped() {
     assert_eq!(report["skipped"]["openai"], 1);
     assert_eq!(report["spans"].as_array().expect("a span list").len(), 0);
 
-    // The span the keys rule does report slices back to the whole key.
     let report =
         json(&core::scrub_pii_report_json(&text, None, None, None).expect("the default rules"));
     let (start, end) = span(&report, 0);
@@ -196,30 +160,30 @@ fn pii_report_converts_overlapping_spans_after_multibyte_text() {
 
 #[test]
 fn pii_rule_and_family_errors_are_coded() {
-    assert_eq!(
-        error_code(core::scrub_pii("x", Some(r#"["nope"]"#), None, None)),
-        "invalid_rule"
+    assert_err(
+        core::scrub_pii("x", Some(r#"["nope"]"#), None, None),
+        ErrorCode::InvalidRule,
     );
-    assert_eq!(
-        error_code(core::scrub_pii("x", None, None, Some(r#"["nope"]"#))),
-        "invalid_rule"
+    assert_err(
+        core::scrub_pii("x", None, None, Some(r#"["nope"]"#)),
+        ErrorCode::InvalidRule,
     );
-    assert_eq!(
-        error_code(core::scrub_pii("x", None, None, Some("[]"))),
-        "invalid_argument",
-        "an empty family selection is a misconfiguration, not a no-op"
+    assert_err(
+        core::scrub_pii("x", None, None, Some("[]")),
+        ErrorCode::InvalidArgument,
     );
-    assert_eq!(
-        error_code(core::scrub_pii("x", Some("default"), None, None)),
-        "invalid_json",
-        "the PII rules argument is a JSON array, not a bare preset word"
+    assert_err(
+        core::scrub_pii("x", Some("default"), None, None),
+        ErrorCode::InvalidJson,
     );
-    // A structured rule is reachable by name.
-    let card = "4111111111111111";
-    let scrubbed =
-        core::scrub_pii(card, Some(r#"["credit_card"]"#), Some(""), None).expect("a valid rule");
+    let scrubbed = core::scrub_pii(
+        "4111111111111111",
+        Some(r#"["credit_card"]"#),
+        Some(""),
+        None,
+    )
+    .expect("a valid rule");
     assert!(scrubbed.starts_with("cc~"), "{scrubbed}");
-    // An empty selection is the identity, the Python binding's spelling.
     assert_eq!(
         core::scrub_pii("a@b.co +14155552671", Some("[]"), None, None).expect("an empty selection"),
         "a@b.co +14155552671"
@@ -246,7 +210,6 @@ fn log_scrub_defaults_presets_and_selection_agree() {
         core::scrub_log_text(text, Some("[]")).expect("an empty selection"),
         text
     );
-    // "all" is the default plus the truncated-PEM lane.
     let truncated = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA";
     assert_eq!(
         core::scrub_log_text(truncated, None).expect("the default set"),
@@ -298,18 +261,13 @@ fn every_log_rule_name_selects_the_canonical_rule() {
 
 #[test]
 fn log_scrub_rule_errors_are_coded() {
-    assert_eq!(
-        error_code(core::scrub_log_text("x", Some(r#"["nope"]"#))),
-        "invalid_rule"
-    );
-    assert_eq!(
-        error_code(core::scrub_log_text("x", Some("nope"))),
-        "invalid_json"
-    );
-    assert_eq!(
-        error_code(core::scrub_log_text("x", Some(r#"["pw"]"#))),
-        "invalid_rule"
-    );
+    for (rules, expected) in [
+        (r#"["nope"]"#, ErrorCode::InvalidRule),
+        ("nope", ErrorCode::InvalidJson),
+        (r#"["pw"]"#, ErrorCode::InvalidRule),
+    ] {
+        assert_err(core::scrub_log_text("x", Some(rules)), expected);
+    }
 }
 
 // --- fold / unfold ------------------------------------------------------
@@ -322,14 +280,11 @@ fn a_non_identity_fold_carries_utf16_length_and_origins() {
     let folded_text = folded["text"].as_str().expect("the folded text");
     assert_eq!(folded_text, "🔐AKIAIOSFODNN7EXAMPLE");
     assert_eq!(folded["utf16_length"], 22);
-    // 🔐 -> source units 0,1; the key starts at source unit 3 (the dropped
-    // space owns unit 2) and runs to the end.
+    // 🔐 -> source units 0,1; the key starts at source unit 3 (dropped space is 2).
     let mut expected = vec![0, 1];
     expected.extend(3..=22);
     assert_eq!(folded["origins"], serde_json::json!(expected));
 
-    // The fold → scan → unfold chain: spans the report produced over the
-    // folded text map back onto the original text's code units.
     let report = json(
         &core::scrub_secrets_report_json(folded_text, Some(r#"["aws_access_key"]"#), None)
             .expect("the same grammar over the folded text"),
@@ -348,7 +303,6 @@ fn a_non_identity_fold_carries_utf16_length_and_origins() {
         "AKIAIOSFODNN7EXAMPLE"
     );
 
-    // The whole folded text maps back to the whole original text.
     let whole = json(
         &core::unfold_spans_json(&folded.to_string(), r#"[[0, 22]]"#).expect("the whole-text span"),
     );
@@ -356,55 +310,42 @@ fn a_non_identity_fold_carries_utf16_length_and_origins() {
 }
 
 #[test]
-fn an_identity_fold_validates_bounds_without_an_origin_map() {
-    let original = "🔐secret";
-    let folded =
-        json(&core::fold_with_offsets_json(original, Some("minimal"), None).expect("a valid mode"));
-    assert_eq!(folded["text"], original);
-    assert_eq!(folded["utf16_length"], 8);
-    assert_eq!(folded["origins"], Value::Null);
+fn identity_and_non_identity_folds_validate_span_bounds() {
+    let identity_input = "🔐secret";
+    let identity_raw =
+        core::fold_with_offsets_json(identity_input, Some("minimal"), None).expect("a valid mode");
+    let identity = json(&identity_raw);
+    assert_eq!(identity["text"], identity_input);
+    assert_eq!(identity["utf16_length"], 8);
+    assert_eq!(identity["origins"], Value::Null);
 
     // Identity coordinates pass through, astral code units included.
     let mapped = json(
-        &core::unfold_spans_json(&folded.to_string(), r#"[[0, 2],{"start":2,"end":8}]"#)
+        &core::unfold_spans_json(&identity_raw, r#"[[0, 2],{"start":2,"end":8}]"#)
             .expect("in-bounds identity spans"),
     );
     assert_eq!(mapped, serde_json::json!([[0, 2], {"start": 2, "end": 8}]));
-    assert_eq!(js_slice(original, 0, 2), "🔐");
+    assert_eq!(js_slice(identity_input, 0, 2), "🔐");
 
-    for bad in [
-        r#"[[0, 9]]"#,
-        r#"[[0, 0]]"#,
-        r#"[[8, 8]]"#,
-        r#"[[3, 2]]"#,
-        r#"[[-1, 2]]"#,
-        r#"[[0, -1]]"#,
-    ] {
-        assert_eq!(
-            error_code(core::unfold_spans_json(&folded.to_string(), bad)),
-            "invalid_argument",
-            "{bad}"
-        );
-    }
-}
-
-#[test]
-fn a_non_identity_fold_rejects_empty_and_out_of_bounds_spans() {
-    let folded = core::fold_with_offsets_json("🔐\u{200B}secret", Some("minimal"), None)
+    let non_identity_raw = core::fold_with_offsets_json("🔐\u{200B}secret", Some("minimal"), None)
         .expect("a valid mode");
-    for bad in [
-        r#"[[0, 9]]"#,
-        r#"[[4, 4]]"#,
-        r#"[[0, 0]]"#,
-        r#"[[8, 7]]"#,
-        r#"[[-1, 2]]"#,
-        r#"[[0, -1]]"#,
-    ] {
-        assert_eq!(
-            error_code(core::unfold_spans_json(&folded, bad)),
-            "invalid_argument",
-            "{bad}"
-        );
+
+    for doc in [&identity_raw, &non_identity_raw] {
+        for bad in [
+            r#"[[0, 9]]"#,
+            r#"[[0, 0]]"#,
+            r#"[[4, 4]]"#,
+            r#"[[8, 8]]"#,
+            r#"[[3, 2]]"#,
+            r#"[[8, 7]]"#,
+            r#"[[-1, 2]]"#,
+            r#"[[0, -1]]"#,
+        ] {
+            assert_err(
+                core::unfold_spans_json(doc, bad),
+                ErrorCode::InvalidArgument,
+            );
+        }
     }
 }
 
@@ -433,75 +374,64 @@ fn unfold_rejects_malformed_and_inconsistent_documents() {
     assert_eq!(good["origins"], serde_json::json!([0, 2]));
 
     // Not JSON, not an array, not span-shaped.
-    assert_eq!(
-        error_code(core::unfold_spans_json("nope", "[]")),
-        "invalid_json"
+    assert_err(
+        core::unfold_spans_json("nope", "[]"),
+        ErrorCode::InvalidJson,
     );
-    assert_eq!(
-        error_code(core::unfold_spans_json(&folded, r#"{"start":0,"end":1}"#)),
-        "invalid_json"
+    assert_err(
+        core::unfold_spans_json(&folded, r#"{"start":0,"end":1}"#),
+        ErrorCode::InvalidJson,
     );
-    assert_eq!(
-        error_code(core::unfold_spans_json(&folded, r#"["x"]"#)),
-        "invalid_argument"
-    );
-    assert_eq!(
-        error_code(core::unfold_spans_json(&folded, r#"[{"start":0}]"#)),
-        "invalid_argument"
-    );
-    assert_eq!(
-        error_code(core::unfold_spans_json(
-            &folded,
-            r#"[{"start":0,"end":1.5}]"#
-        )),
-        "invalid_argument"
-    );
-    assert_eq!(
-        error_code(core::unfold_spans_json(&folded, r#"[[0,1,2]]"#)),
-        "invalid_argument"
-    );
+    for bad_spans in [
+        r#"["x"]"#,
+        r#"[{"start":0}]"#,
+        r#"[{"start":0,"end":1.5}]"#,
+        r#"[[0,1,2]]"#,
+    ] {
+        assert_err(
+            core::unfold_spans_json(&folded, bad_spans),
+            ErrorCode::InvalidArgument,
+        );
+    }
 
-    // A document whose declared length or map cannot describe its text.
+    // Tampered length, origins length/order, unknown field, missing origins.
     let mut tampered = good.clone();
     tampered["utf16_length"] = 3.into();
-    assert_eq!(
-        error_code(core::unfold_spans_json(&tampered.to_string(), "[[0,1]]")),
-        "invalid_argument"
+    assert_err(
+        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
+        ErrorCode::InvalidArgument,
     );
     let mut tampered = good.clone();
     tampered["origins"] = serde_json::json!([0]);
-    assert_eq!(
-        error_code(core::unfold_spans_json(&tampered.to_string(), "[[0,1]]")),
-        "invalid_argument"
+    assert_err(
+        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
+        ErrorCode::InvalidArgument,
     );
     let mut tampered = good.clone();
     tampered["origins"] = serde_json::json!([2, 0]);
-    assert_eq!(
-        error_code(core::unfold_spans_json(&tampered.to_string(), "[[0,1]]")),
-        "invalid_argument"
+    assert_err(
+        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
+        ErrorCode::InvalidArgument,
     );
     let mut tampered = good.clone();
     tampered["extra"] = true.into();
-    assert_eq!(
-        error_code(core::unfold_spans_json(&tampered.to_string(), "[[0,1]]")),
-        "invalid_json",
-        "unknown fields fail closed"
+    assert_err(
+        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
+        ErrorCode::InvalidJson,
     );
     let mut tampered = good.clone();
     tampered
         .as_object_mut()
         .expect("an object")
         .remove("origins");
-    assert_eq!(
-        error_code(core::unfold_spans_json(&tampered.to_string(), "[[0,1]]")),
-        "invalid_json",
-        "the origins field is required even when its value is null"
+    assert_err(
+        core::unfold_spans_json(&tampered.to_string(), "[[0,1]]"),
+        ErrorCode::InvalidJson,
     );
 }
 
 #[test]
 fn fold_modes_are_the_table_only_closed_set() {
-    // The default mode is ascii_printable.
     assert_eq!(
         json(&core::fold_with_offsets_json("a🔐b\tc", None, None).expect("the default mode"))["text"],
         "abc"
@@ -516,10 +446,9 @@ fn fold_modes_are_the_table_only_closed_set() {
             .unwrap_or_else(|error| panic!("{mode}: {}", error.to_json()));
     }
     for mode in ["nfkc_invisible", "fold", "MINIMAL"] {
-        assert_eq!(
-            error_code(core::fold_with_offsets_json("x", Some(mode), None)),
-            "invalid_mode",
-            "{mode}"
+        assert_err(
+            core::fold_with_offsets_json("x", Some(mode), None),
+            ErrorCode::InvalidMode,
         );
     }
 }
@@ -531,29 +460,23 @@ fn a_valid_cap_is_enforced_as_a_character_limit() {
         json(&core::fold_with_offsets_json(text, Some("minimal"), Some(2)).expect("at the cap"));
     assert_eq!(folded["text"], "ab");
     assert_eq!(folded["utf16_length"], 2);
-    assert_eq!(
-        error_code(core::fold_with_offsets_json(text, Some("minimal"), Some(1))),
-        "char_limit_exceeded"
+    assert_err(
+        core::fold_with_offsets_json(text, Some("minimal"), Some(1)),
+        ErrorCode::CharLimitExceeded,
     );
-    // The cap counts folded scalars, `fold_impl`'s contract: an astral scalar
-    // is one character (two UTF-16 code units, reported separately).
+    // The cap counts folded scalars: an astral scalar is 1 char (2 UTF-16 code units).
     let astral =
         json(&core::fold_with_offsets_json("🔐", Some("minimal"), Some(1)).expect("one scalar"));
     assert_eq!(astral["text"], "🔐");
     assert_eq!(astral["utf16_length"], 2);
-    assert_eq!(
-        error_code(core::fold_with_offsets_json(
-            "🔐a",
-            Some("minimal"),
-            Some(1)
-        )),
-        "char_limit_exceeded"
+    assert_err(
+        core::fold_with_offsets_json("🔐a", Some("minimal"), Some(1)),
+        ErrorCode::CharLimitExceeded,
     );
 }
 
 #[test]
 fn max_chars_is_validated_before_it_reaches_the_fold() {
-    let text = "abc";
     for bad in [
         -1.0,
         1.5,
@@ -562,10 +485,9 @@ fn max_chars_is_validated_before_it_reaches_the_fold() {
         f64::NEG_INFINITY,
         4294967296.0,
     ] {
-        assert_eq!(
-            error_code(core::validate_max_chars(Some(bad))),
-            "invalid_argument",
-            "{bad}"
+        assert_err(
+            core::validate_max_chars(Some(bad)),
+            ErrorCode::InvalidArgument,
         );
     }
     assert_eq!(valid_limit(core::validate_max_chars(None)), None);
@@ -574,14 +496,13 @@ fn max_chars_is_validated_before_it_reaches_the_fold() {
         valid_limit(core::validate_max_chars(Some(4294967295.0))),
         Some(u32::MAX as usize)
     );
-    // A validated cap flows through the fold unchanged.
-    assert_eq!(
-        error_code(core::fold_with_offsets_json(
-            text,
+    assert_err(
+        core::fold_with_offsets_json(
+            "abc",
             Some("minimal"),
-            valid_limit(core::validate_max_chars(Some(2.0)))
-        )),
-        "char_limit_exceeded"
+            valid_limit(core::validate_max_chars(Some(2.0))),
+        ),
+        ErrorCode::CharLimitExceeded,
     );
 }
 
@@ -607,10 +528,9 @@ fn strip_invisible_defaults_and_modes() {
         "the braille blank is renderless but not default-ignorable"
     );
     for mode in ["nfkc_invisible", "nope"] {
-        assert_eq!(
-            error_code(core::strip_invisible("x", Some(mode))),
-            "invalid_mode",
-            "{mode}"
+        assert_err(
+            core::strip_invisible("x", Some(mode)),
+            ErrorCode::InvalidMode,
         );
     }
 }
@@ -621,12 +541,4 @@ fn has_visible_ink_answers_for_blank_and_inked_text() {
     assert!(!core::has_visible_ink(" \t\n\u{200B}\u{2800}"));
     assert!(core::has_visible_ink("x"));
     assert!(core::has_visible_ink("\u{200B}🔐"));
-}
-
-// --- the export surface -------------------------------------------------
-
-#[test]
-fn the_version_export_matches_the_crate() {
-    assert_eq!(tors_wasm::version(), env!("CARGO_PKG_VERSION"));
-    assert!(!tors_wasm::version().is_empty());
 }

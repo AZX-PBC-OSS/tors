@@ -8,7 +8,7 @@
  * mismatch means the package and the compiled module shipped out of step.
  */
 
-import { rejection, reason, type TorsError, type TorsErrorCode } from "./errors.js";
+import { rejection, reason, TorsError, type TorsErrorCode } from "./errors.js";
 import type { CompiledSpan, RedactorSpan, SpanInput } from "./types.js";
 
 /** A parsed JSON object: the shape every document this package reads has. */
@@ -28,6 +28,11 @@ export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Whether `value` is a safe integer. */
+function isSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
 /** `source` parsed as JSON, or the failure naming the operation that answered with it. */
 function parse(source: string, operation: string): unknown {
   try {
@@ -41,15 +46,10 @@ function parse(source: string, operation: string): unknown {
   }
 }
 
-/** Internal signal that keeps a spec's non-finite-number refusal out of error wrapping. */
-const NON_FINITE_NUMBER = Symbol("non-finite JSON number");
-
 /**
  * `value` as the JSON text the module reads, or the failure naming what has no JSON
  * spelling.
  *
- * `JSON.stringify` throws on a circular structure and returns `undefined` for a
- * function or a symbol, so both are a caller's argument rather than a module failure.
  * Spec callers supply `nonFiniteCode`: JSON otherwise writes NaN and infinities as
  * `null`, which the schema reads as an absent field and silently replaces with a default.
  */
@@ -59,22 +59,20 @@ export function jsonText(
   nonFiniteCode?: TorsErrorCode,
 ): string {
   let text: string | undefined;
-  let nonFiniteKey = "";
   try {
     text = JSON.stringify(value, (key, item: unknown): unknown => {
       if (nonFiniteCode !== undefined && typeof item === "number" && !Number.isFinite(item)) {
-        nonFiniteKey = key;
-        throw NON_FINITE_NUMBER;
+        const field = key === "" ? "the root value" : `field ${JSON.stringify(key)}`;
+        throw new TorsError(
+          nonFiniteCode,
+          `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
+        );
       }
       return item;
     });
   } catch (cause) {
-    if (cause === NON_FINITE_NUMBER && nonFiniteCode !== undefined) {
-      const field = nonFiniteKey === "" ? "the root value" : `field ${JSON.stringify(nonFiniteKey)}`;
-      throw rejection(
-        nonFiniteCode,
-        `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
-      );
+    if (cause instanceof TorsError) {
+      throw cause;
     }
     throw rejection("invalid_json", `${argument} has no JSON spelling: ${reason(cause)}`, cause);
   }
@@ -108,7 +106,7 @@ export function textOf(document: JsonObject, field: string, operation: string): 
 /** The non-negative integer `document` holds at `field`. */
 export function integerOf(document: JsonObject, field: string, operation: string): number {
   const value = document[field];
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+  if (!isSafeInt(value) || value < 0) {
     throw malformed(operation, `no non-negative integer \`${field}\``);
   }
   return value;
@@ -126,7 +124,7 @@ export function countsOf(
   }
   const counts: Record<string, number> = {};
   for (const [name, count] of Object.entries(value)) {
-    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+    if (!isSafeInt(count) || count < 0) {
       throw malformed(operation, `a \`${field}\` entry that is not a count: ${name}`);
     }
     // Compiled rule names are caller-controlled; define a data property so a rule
@@ -141,17 +139,24 @@ export function countsOf(
   return counts;
 }
 
+/** Decode an expected JSON array with `decode`, or fail with `expected`. */
+function arrayOf<T>(
+  value: unknown,
+  operation: string,
+  expected: string,
+  decode: (item: unknown, operation: string) => T,
+): T[] {
+  if (!Array.isArray(value)) {
+    throw malformed(operation, expected);
+  }
+  return value.map((item: unknown) => decode(item, operation));
+}
+
 /** One report span, or the failure naming the operation. */
 function spanOf(value: unknown, operation: string): RedactorSpan {
   if (isObject(value)) {
     const { type, start, end } = value;
-    if (
-      typeof type === "string" &&
-      typeof start === "number" &&
-      Number.isSafeInteger(start) &&
-      typeof end === "number" &&
-      Number.isSafeInteger(end)
-    ) {
+    if (typeof type === "string" && isSafeInt(start) && isSafeInt(end)) {
       return { type, start, end };
     }
   }
@@ -164,11 +169,7 @@ export function spansOf(
   field: string,
   operation: string,
 ): readonly RedactorSpan[] {
-  const value = document[field];
-  if (!Array.isArray(value)) {
-    throw malformed(operation, `no span list \`${field}\``);
-  }
-  return value.map((span: unknown) => spanOf(span, operation));
+  return arrayOf(document[field], operation, `no span list \`${field}\``, spanOf);
 }
 
 /** One compiled-redactor span, or the failure naming the operation. */
@@ -178,10 +179,8 @@ function compiledSpanOf(value: unknown, operation: string): CompiledSpan {
     if (
       typeof rule === "string" &&
       typeof label === "string" &&
-      typeof start === "number" &&
-      Number.isSafeInteger(start) &&
-      typeof end === "number" &&
-      Number.isSafeInteger(end)
+      isSafeInt(start) &&
+      isSafeInt(end)
     ) {
       return { rule, label, start, end };
     }
@@ -195,20 +194,17 @@ export function compiledSpansOf(
   field: string,
   operation: string,
 ): readonly CompiledSpan[] {
-  const value = document[field];
-  if (!Array.isArray(value)) {
-    throw malformed(operation, `no span list \`${field}\``);
-  }
-  return value.map((span: unknown) => compiledSpanOf(span, operation));
+  return arrayOf(document[field], operation, `no span list \`${field}\``, compiledSpanOf);
 }
 
 /** The compiled-redactor spans a bare span-list document holds. */
 export function compiledSpanListOf(source: string, operation: string): readonly CompiledSpan[] {
-  const parsed = parse(source, operation);
-  if (!Array.isArray(parsed)) {
-    throw malformed(operation, "a document that is not a span list");
-  }
-  return parsed.map((span: unknown) => compiledSpanOf(span, operation));
+  return arrayOf(
+    parse(source, operation),
+    operation,
+    "a document that is not a span list",
+    compiledSpanOf,
+  );
 }
 
 /** The fold-origin map `document` holds at `origins`: one source offset per folded unit. */
@@ -217,40 +213,32 @@ export function originsOf(document: JsonObject, operation: string): readonly num
   if (value === null) {
     return null;
   }
-  if (
-    !Array.isArray(value) ||
-    !value.every((offset: unknown) => typeof offset === "number" && Number.isSafeInteger(offset))
-  ) {
+  if (!Array.isArray(value) || !value.every(isSafeInt)) {
     throw malformed(operation, "an `origins` that is neither null nor a list of offsets");
   }
   return value;
 }
 
+/** One unfolded span, preserving either `[start, end]` pair or object shape. */
+function spanInputOf(span: unknown, operation: string): SpanInput {
+  if (Array.isArray(span) && span.length === 2 && isSafeInt(span[0]) && isSafeInt(span[1])) {
+    return [span[0], span[1]];
+  }
+  if (isObject(span)) {
+    const { start, end } = span;
+    if (isSafeInt(start) && isSafeInt(end)) {
+      return { ...span, start, end };
+    }
+  }
+  throw malformed(operation, "a span that is neither an object nor a `[start, end]` pair");
+}
+
 /** The spans `unfoldSpans` mapped, in the order they were passed: objects, or pairs. */
 export function spanListOf(source: string, operation: string): SpanInput[] {
-  const parsed = parse(source, operation);
-  if (!Array.isArray(parsed)) {
-    throw malformed(operation, "a document that is not a span list");
-  }
-  return parsed.map((span: unknown): SpanInput => {
-    if (Array.isArray(span) && span.length === 2) {
-      const start: unknown = span[0];
-      const end: unknown = span[1];
-      if (typeof start === "number" && typeof end === "number") {
-        return [start, end];
-      }
-    }
-    if (isObject(span)) {
-      const { start, end } = span;
-      if (
-        typeof start === "number" &&
-        Number.isSafeInteger(start) &&
-        typeof end === "number" &&
-        Number.isSafeInteger(end)
-      ) {
-        return { ...span, start, end };
-      }
-    }
-    throw malformed(operation, "a span that is neither an object nor a `[start, end]` pair");
-  });
+  return arrayOf(
+    parse(source, operation),
+    operation,
+    "a document that is not a span list",
+    spanInputOf,
+  );
 }

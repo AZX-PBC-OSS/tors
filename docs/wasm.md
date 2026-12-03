@@ -105,13 +105,9 @@ question, and `stripInvisible` deletes under the same tables: it takes
 
 Every span the package returns is in UTF-16 code units, matching
 `String.prototype.slice` exactly — including astral characters, which are one
-scalar but two UTF-16 code units (`"🔐".length === 2`):
-
-```ts
-const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
-"🔐 AKIAIOSFODNN7EXAMPLE".slice(report.spans[0].start, report.spans[0].end);
-// "AKIAIOSFODNN7EXAMPLE" — starts at 3, the code unit after the space
-```
+scalar but two UTF-16 code units (`"🔐".length === 2`). In the
+`scrubSecretsReport` snippet above, the secret starts at index `3` (after the
+two-unit emoji and space), so `slice(3, 23)` extracts `"AKIAIOSFODNN7EXAMPLE"`.
 
 The mirror-image guarantee: a string that cannot be spelled in UTF-8 is refused
 at the boundary instead of silently scrubbed. A lone surrogate has no UTF-8
@@ -246,7 +242,9 @@ redactor.scrub("sk-abc12345");
 ## Errors
 
 Every failure is a `TorsError` with a stable `code` — match on the code, not
-the message. The taxonomy is closed:
+the message. The current release emits the closed set of codes below;
+`TorsErrorCode` includes `string & {}` so future codes still arrive as
+`TorsError`.
 
 | code | meaning |
 |---|---|
@@ -263,9 +261,6 @@ the message. The taxonomy is closed:
 | `wasm_unavailable` | the compiled module could not be loaded (a bundled build that inlined it) |
 | `wasm_error` | the compiled module itself failed |
 | `unsupported_runtime` | a browser/worker/edge-light build resolved the stub entry point |
-
-The union is deliberately open: a code a later release adds still arrives as a
-`TorsError`, so handle the codes you know and treat the rest as a rejection.
 
 ## Bundling
 
@@ -284,6 +279,6 @@ The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
 build over `tors-core`'s `redaction,utf16` feature graph: four direct
 dependencies (tors-core, serde, serde_json, wasm-bindgen), and zero forbidden
 crates in the active normal dependency graph (`cargo tree --manifest-path
-tors-wasm/Cargo.toml -e normal`). Its fourth independent lock goes through the
+tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
 same `cargo deny` license, advisory, ban, and source gate as the rest of the
 repository. See [Dependencies and licensing](dependencies.md).

@@ -1,17 +1,9 @@
-//! WASM binding for `tors-core`'s lean `redaction,utf16` graph: log, secret, and
-//! PII scrubbing, evasion-resistant folding, and the compiled declarative
-//! `Redactor`/`KeyMatcher`, for a JavaScript or TypeScript caller in Node or
-//! Bun.
+//! WASM export shell over `tors-core`'s `redaction,utf16` graph.
 //!
-//! This module is the export surface only. The behaviour lives in [`core`] and
-//! [`compiled`], which are plain Rust and therefore drive the same code on the
-//! host target's tests; the module here marshals strings and numbers and turns
-//! every failure into the structured payload [`error`] writes — nothing panics
-//! across the boundary.
-//!
-//! Every span these exports report is a UTF-16 code-unit offset, the unit a
-//! JavaScript string indexes with, so `text.slice(span.start, span.end)` is
-//! exact for ASCII, BMP multibyte, and astral text alike.
+//! All behaviour lives in [`core`] and [`compiled`] (plain Rust, tested on the
+//! host target); this module only marshals JS arguments and serializes
+//! [`CoreError`] failures via [`error`]. Spans are UTF-16 code-unit offsets
+//! (see [`offsets`]).
 
 pub mod compiled;
 pub mod core;
@@ -23,46 +15,64 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::error::CoreError;
 
-/// The crate version, in lockstep with the npm package's `VERSION`.
+fn js<T>(result: Result<T, CoreError>) -> Result<T, String> {
+    result.map_err(|error| error.to_json())
+}
+
+fn parse_max_chars(value: Option<&JsValue>) -> Result<Option<usize>, CoreError> {
+    let raw = match value {
+        None => None,
+        Some(value) if value.is_null() || value.is_undefined() => None,
+        Some(value) => Some(value.as_f64().ok_or_else(|| {
+            // Avoid Debug-formatting an arbitrary JS value, which could run
+            // user code or recurse on a cyclic value.
+            CoreError::invalid_argument("max_chars must be a number")
+        })?),
+    };
+    core::validate_max_chars(raw)
+}
+
+/// Crate version, kept in lockstep with the npm package's `VERSION`.
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// `scrub_log_text`: the exception-text scrub grammar.
-///
-/// `rules_json` is absent, the bare word `default` or `all`, or a JSON array of
-/// rule names.
+/// Forward to [`core::scrub_log_text`].
 #[wasm_bindgen]
 pub fn scrub_log_text(text: &str, rules_json: Option<String>) -> Result<String, String> {
-    core::scrub_log_text(text, rules_json.as_deref()).map_err(|error| error.to_json())
+    js(core::scrub_log_text(text, rules_json.as_deref()))
 }
 
-/// `scrub_secrets`: vendor secret grammars replaced with correlation tokens.
+/// Forward to [`core::scrub_secrets`].
 #[wasm_bindgen]
 pub fn scrub_secrets(
     text: &str,
     rules_json: Option<String>,
     salt: Option<String>,
 ) -> Result<String, String> {
-    core::scrub_secrets(text, rules_json.as_deref(), salt.as_deref())
-        .map_err(|error| error.to_json())
+    js(core::scrub_secrets(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+    ))
 }
 
-/// `scrub_secrets_report`: the same scrub plus the per-kind counts and the
-/// redaction spans.
+/// Forward to [`core::scrub_secrets_report_json`].
 #[wasm_bindgen]
 pub fn scrub_secrets_report_json(
     text: &str,
     rules_json: Option<String>,
     salt: Option<String>,
 ) -> Result<String, String> {
-    core::scrub_secrets_report_json(text, rules_json.as_deref(), salt.as_deref())
-        .map_err(|error| error.to_json())
+    js(core::scrub_secrets_report_json(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+    ))
 }
 
-/// `scrub_pii`: contact material, credential material, and the opt-in
-/// structured identifiers replaced with correlation tokens.
+/// Forward to [`core::scrub_pii`].
 #[wasm_bindgen]
 pub fn scrub_pii(
     text: &str,
@@ -70,17 +80,15 @@ pub fn scrub_pii(
     salt: Option<String>,
     families_json: Option<String>,
 ) -> Result<String, String> {
-    core::scrub_pii(
+    js(core::scrub_pii(
         text,
         rules_json.as_deref(),
         salt.as_deref(),
         families_json.as_deref(),
-    )
-    .map_err(|error| error.to_json())
+    ))
 }
 
-/// `scrub_pii_report`: the same scrub plus the per-rule and per-family counts,
-/// the skipped families, and the redaction spans.
+/// Forward to [`core::scrub_pii_report_json`].
 #[wasm_bindgen]
 pub fn scrub_pii_report_json(
     text: &str,
@@ -88,57 +96,48 @@ pub fn scrub_pii_report_json(
     salt: Option<String>,
     families_json: Option<String>,
 ) -> Result<String, String> {
-    core::scrub_pii_report_json(
+    js(core::scrub_pii_report_json(
         text,
         rules_json.as_deref(),
         salt.as_deref(),
         families_json.as_deref(),
-    )
-    .map_err(|error| error.to_json())
+    ))
 }
 
-/// `has_visible_ink`: does the text hold a scalar that renders as something
-/// other than whitespace?
+/// Forward to [`core::has_visible_ink`].
 #[wasm_bindgen]
 pub fn has_visible_ink(text: &str) -> bool {
     core::has_visible_ink(text)
 }
 
-/// `strip_invisible`: delete every scalar the mode's table marks as invisible.
+/// Forward to [`core::strip_invisible`].
 #[wasm_bindgen]
 pub fn strip_invisible(text: &str, mode: Option<String>) -> Result<String, String> {
-    core::strip_invisible(text, mode.as_deref()).map_err(|error| error.to_json())
+    js(core::strip_invisible(text, mode.as_deref()))
 }
 
-/// `fold_with_offsets`: fold the text under a table mode and report the offset
-/// map back to the source.
-///
-/// `max_chars` is read as the raw JavaScript value: the core validates it, so a
-/// negative, fractional, non-finite, or above-`u32::MAX` limit is
-/// `invalid_argument` rather than a silently truncated cap.
+/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw JS number.
 #[wasm_bindgen]
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
 ) -> Result<String, String> {
-    let max_chars = number("max_chars", max_chars.as_ref())?;
-    let max_chars = core::validate_max_chars(max_chars).map_err(|error| error.to_json())?;
-    core::fold_with_offsets_json(text, mode.as_deref(), max_chars).map_err(|error| error.to_json())
+    let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+    js(core::fold_with_offsets_json(
+        text,
+        mode.as_deref(),
+        max_chars,
+    ))
 }
 
-/// `unfold_spans`: map spans found in a folded result's text back to the
-/// original text's coordinates.
+/// Forward to [`core::unfold_spans_json`].
 #[wasm_bindgen]
 pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, String> {
-    core::unfold_spans_json(folded_json, spans_json).map_err(|error| error.to_json())
+    js(core::unfold_spans_json(folded_json, spans_json))
 }
 
-/// A compiled redaction rule set, parsed from the portable JSON spec.
-///
-/// The handle is immutable after construction; [`Self::free`] (generated by
-/// `wasm_bindgen`) releases it. Methods keep their Rust names here — the
-/// TypeScript wrapper owns the camelCase spelling and the disposal protocol.
+/// Immutable compiled redactor handle wrapping [`compiled::Redactor`].
 #[wasm_bindgen]
 pub struct WasmRedactor {
     inner: compiled::Redactor,
@@ -146,57 +145,44 @@ pub struct WasmRedactor {
 
 #[wasm_bindgen]
 impl WasmRedactor {
-    /// `WasmRedactor.from_json(spec_json)`: compile the JSON rule spec.
+    /// Compile a redactor from JSON (`compiled::Redactor::from_json`).
     pub fn from_json(spec_json: &str) -> Result<WasmRedactor, String> {
-        compiled::Redactor::from_json(spec_json)
-            .map(|inner| WasmRedactor { inner })
-            .map_err(|error| error.to_json())
+        js(compiled::Redactor::from_json(spec_json).map(|inner| WasmRedactor { inner }))
     }
 
-    /// `scrub(text)`: the redacted text.
+    /// Forward to [`compiled::Redactor::scrub`].
     pub fn scrub(&self, text: &str) -> Result<String, String> {
-        self.inner.scrub(text).map_err(|error| error.to_json())
+        js(self.inner.scrub(text))
     }
 
-    /// `scrub_report_json(text)`: `{"text", "counts", "spans"}`, spans in
-    /// UTF-16 code units.
+    /// Forward to [`compiled::Redactor::scrub_report_json`].
     pub fn scrub_report_json(&self, text: &str) -> Result<String, String> {
-        self.inner
-            .scrub_report_json(text)
-            .map_err(|error| error.to_json())
+        js(self.inner.scrub_report_json(text))
     }
 
-    /// `find_spans_json(text, resolve_overlaps)`: the redaction spans in
-    /// UTF-16 code units.
+    /// Forward to [`compiled::Redactor::find_spans_json`].
     pub fn find_spans_json(&self, text: &str, resolve_overlaps: bool) -> Result<String, String> {
-        self.inner
-            .find_spans_json(text, resolve_overlaps)
-            .map_err(|error| error.to_json())
+        js(self.inner.find_spans_json(text, resolve_overlaps))
     }
 
-    /// `contains(text)`: does at least one rule fire?
+    /// Forward to [`compiled::Redactor::contains`].
     pub fn contains(&self, text: &str) -> bool {
         self.inner.contains(text)
     }
 
-    /// `scrub_folded(text, mode, max_chars)`: fold, detect over the folded
-    /// text, and splice the original. See [`core::fold_with_offsets_json`] for
-    /// the `max_chars` contract.
+    /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars` as a raw JS number.
     pub fn scrub_folded(
         &self,
         text: &str,
         mode: Option<String>,
         max_chars: Option<JsValue>,
     ) -> Result<String, String> {
-        let max_chars = number("max_chars", max_chars.as_ref())?;
-        let max_chars = core::validate_max_chars(max_chars).map_err(|error| error.to_json())?;
-        self.inner
-            .scrub_folded(text, mode.as_deref(), max_chars)
-            .map_err(|error| error.to_json())
+        let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+        js(self.inner.scrub_folded(text, mode.as_deref(), max_chars))
     }
 }
 
-/// A compiled sensitive-key matcher, parsed from the portable JSON spec.
+/// Immutable compiled key-matcher handle wrapping [`compiled::KeyMatcher`].
 #[wasm_bindgen]
 pub struct WasmKeyMatcher {
     inner: compiled::KeyMatcher,
@@ -204,35 +190,18 @@ pub struct WasmKeyMatcher {
 
 #[wasm_bindgen]
 impl WasmKeyMatcher {
-    /// `WasmKeyMatcher.from_json(spec_json)`: compile the JSON matcher spec.
+    /// Compile a key matcher from JSON (`compiled::KeyMatcher::from_json`).
     pub fn from_json(spec_json: &str) -> Result<WasmKeyMatcher, String> {
-        compiled::KeyMatcher::from_json(spec_json)
-            .map(|inner| WasmKeyMatcher { inner })
-            .map_err(|error| error.to_json())
+        js(compiled::KeyMatcher::from_json(spec_json).map(|inner| WasmKeyMatcher { inner }))
     }
 
-    /// `is_sensitive(key)`: is the key path sensitive?
+    /// Forward to [`compiled::KeyMatcher::is_sensitive`].
     pub fn is_sensitive(&self, key: &str) -> bool {
         self.inner.is_sensitive(key)
     }
 
-    /// `matching_key(key)`: the matched configured pattern, or `undefined`/`None`.
+    /// Forward to [`compiled::KeyMatcher::matching_key`].
     pub fn matching_key(&self, key: &str) -> Option<String> {
         self.inner.matching_key(key)
-    }
-}
-
-/// Read an optional JavaScript number argument, or refuse it in the shared
-/// payload shape. `null`/`undefined` mean "absent", the `Option` convention.
-fn number(argument: &str, value: Option<&JsValue>) -> Result<Option<f64>, String> {
-    match value {
-        None => Ok(None),
-        Some(value) if value.is_null() || value.is_undefined() => Ok(None),
-        Some(value) => value.as_f64().map(Some).ok_or_else(|| {
-            // Debug-formatting an arbitrary JS value can execute user code or
-            // recurse forever on a cyclic array, replacing this structured
-            // refusal with an untyped JS exception.
-            CoreError::invalid_argument(format!("{argument} must be a number")).to_json()
-        }),
     }
 }

@@ -1,28 +1,9 @@
-//! The pure-Rust surface of the WASM binding: the nine built-in scrub, fold,
-//! and unfold entry points over `tors-core`'s redaction and folding cores.
+//! Pure-Rust built-in scrub, fold, and unfold entry points over `tors-core`.
 //!
-//! Nothing here touches `wasm_bindgen`: the WASM shell in [`crate`] only
-//! marshals strings and numbers, so a host `cargo test` drives this whole
-//! module. Every fallible entry point either returns its answer or a
-//! [`CoreError`] with a closed-set code; nothing panics on caller input.
-//!
-//! # Offsets
-//!
-//! Every span these functions report is a **UTF-16 code-unit** offset, the unit
-//! a JavaScript string indexes with, so `text.slice(span.start, span.end)` is
-//! exact for ASCII, BMP multibyte, and astral text alike. The conversion lives
-//! in [`crate::offsets`].
-//!
-//! # The fold/unfold wire contract
-//!
-//! [`fold_with_offsets_json`] writes [`FoldedWire`]: the folded text, its UTF-16
-//! code-unit length, and — unless the fold is the identity — one source UTF-16
-//! code-unit offset per folded UTF-16 code unit. [`unfold_spans_json`] reads
-//! that document back, so it can validate span bounds on identity and
-//! non-identity folds alike (the folded length travels with the document rather
-//! than being recomputed from an origins list that an identity fold does not
-//! have) and map spans found in the folded text back to the original text's
-//! UTF-16 coordinates.
+//! Nothing here touches `wasm_bindgen`: the shell in [`crate`] only marshals
+//! strings and numbers, so host `cargo test` exercises this module directly.
+//! Spans are reported in UTF-16 code units (see [`crate::offsets`]) and
+//! failures return [`CoreError`] (see [`crate::error`]).
 
 use std::collections::BTreeMap;
 
@@ -34,13 +15,12 @@ use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use tors::scrub_impl::{self, RuleSet};
 use tors::secret_impl::{self, SecretKind, SecretRules};
 
-use crate::error::CoreError;
+use crate::error::{CoreError, ErrorCode};
 use crate::offsets;
 
 // --- argument parsing ---------------------------------------------------
 
-/// The names a closed-set argument message lists, the `boundary=` convention
-/// the pyo3 layer already uses: `('renderless', 'minimal')`.
+/// Format accepted closed-vocabulary names as `'a', 'b'`.
 pub(crate) fn accepted(names: &[&str]) -> String {
     names
         .iter()
@@ -49,8 +29,38 @@ pub(crate) fn accepted(names: &[&str]) -> String {
         .join(", ")
 }
 
-/// Parse a JSON argument, naming it in the failure so a caller knows which one
-/// to fix.
+/// Look up a closed-vocabulary term, refusing unknown spellings with `code`.
+pub(crate) fn parse_enum<T>(
+    label: &str,
+    name: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+    allowed: &[&str],
+    code: ErrorCode,
+) -> Result<T, CoreError> {
+    parse(name).ok_or_else(|| {
+        CoreError::new(
+            code,
+            format!(
+                "{label} must be one of ({}), not {name:?}",
+                accepted(allowed)
+            ),
+        )
+    })
+}
+
+/// JSON type name for error messages, avoiding echoing caller config blobs.
+pub(crate) fn describe(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a bool",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "a mapping",
+    }
+}
+
+/// Parse a JSON argument, naming it in the failure.
 pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
     argument: &str,
     json: &str,
@@ -58,32 +68,8 @@ pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(json).map_err(|err| CoreError::invalid_json(format!("{argument}: {err}")))
 }
 
-/// The failure for a `rules`/`families` argument that is not a JSON array of
-/// names.
-fn not_names(argument: &str, found: &Value) -> CoreError {
-    CoreError::invalid_json(format!(
-        "{argument}: expected an array of names, found {found}"
-    ))
-}
-
-/// Parse the array-of-rule-names spelling the three scrub entry points share.
-fn rule_names(argument: &str, json: &str) -> Result<Vec<String>, CoreError> {
-    let items = match parse_json::<Value>(argument, json)? {
-        Value::Array(items) => items,
-        other => return Err(not_names(argument, &other)),
-    };
-    items
-        .into_iter()
-        .map(|item| match item {
-            Value::String(name) => Ok(name),
-            other => Err(not_names(argument, &other)),
-        })
-        .collect()
-}
-
-/// Parse `scrub_log_text`'s `rules_json`: absent (the default set), the bare
-/// preset word `default` or `all` (not a JSON string), or a JSON array of rule
-/// names.
+/// Parse `scrub_log_text`'s `rules_json`: absent, bare `default`/`all`, or a
+/// JSON array of rule names.
 fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
     let Some(raw) = rules_json else {
         return Ok(RuleSet::DEFAULT);
@@ -94,7 +80,7 @@ fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
         _ => {}
     }
     let mut set = RuleSet::EMPTY;
-    for name in rule_names("rules_json", raw)? {
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
         let rule = match name.as_str() {
             "pg_detail_lines" => RuleSet::PG_DETAIL_LINES,
             "uri_userinfo" => RuleSet::URI_USERINFO,
@@ -119,9 +105,8 @@ fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
     Ok(set)
 }
 
-/// Parse `scrub_secrets`' `rules_json`: absent (the high-precision default
-/// set), the bare preset word `default` or `all` (not a JSON string), or a JSON
-/// array of rule names.
+/// Parse `scrub_secrets`' `rules_json`: absent, bare `default`/`all`, or a
+/// JSON array of rule names.
 fn parse_secret_rules(rules_json: Option<&str>) -> Result<SecretRules, CoreError> {
     let Some(raw) = rules_json else {
         return Ok(SecretRules::DEFAULT);
@@ -132,21 +117,20 @@ fn parse_secret_rules(rules_json: Option<&str>) -> Result<SecretRules, CoreError
         _ => {}
     }
     let mut set = SecretRules::EMPTY;
-    for name in rule_names("rules_json", raw)? {
-        let rule = SecretRules::from_name(&name).ok_or_else(|| {
-            CoreError::invalid_rule(format!(
-                "rules_json: unknown secret rule {name:?}; expected one of ({})",
-                accepted(&secret_impl::SECRET_RULE_NAMES)
-            ))
-        })?;
-        set |= rule;
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
+        set |= parse_enum(
+            "rules_json",
+            &name,
+            SecretRules::from_name,
+            &secret_impl::SECRET_RULE_NAMES,
+            ErrorCode::InvalidRule,
+        )?;
     }
     Ok(set)
 }
 
-/// Parse `scrub_pii`'s `rules_json`: absent (the contact rules plus the keys
-/// rule, no structured rule), or a JSON array of rule names. `[]` is the
-/// identity, exactly as the Python binding spells it.
+/// Parse `scrub_pii`'s `rules_json`: absent (contacts + keys) or a JSON array
+/// of rule names (`[]` is the identity).
 fn parse_pii_rules(rules_json: Option<&str>) -> Result<PiiRules, CoreError> {
     let Some(raw) = rules_json else {
         return Ok(PiiRules::BOTH);
@@ -158,7 +142,7 @@ fn parse_pii_rules(rules_json: Option<&str>) -> Result<PiiRules, CoreError> {
         key_families: pii_impl::KEY_FAMILY_MASK_ALL,
         structured: pii_impl::StructuredRules::NONE,
     };
-    for name in rule_names("rules_json", raw)? {
+    for name in parse_json::<Vec<String>>("rules_json", raw)? {
         match name.as_str() {
             "contact_email" => rules.email = true,
             "contact_phone" => rules.phone = true,
@@ -180,15 +164,13 @@ fn parse_pii_rules(rules_json: Option<&str>) -> Result<PiiRules, CoreError> {
     Ok(rules)
 }
 
-/// Parse `scrub_pii`'s `families_json`: absent (every family this version
-/// knows), or a JSON array of [`pii_impl::KEY_FAMILY_NAMES`]. An empty array is
-/// refused — a selection that redacts nothing is a misconfiguration trap, not a
-/// silent no-op.
+/// Parse `scrub_pii`'s `families_json`: absent (all families) or a non-empty
+/// JSON array of [`pii_impl::KEY_FAMILY_NAMES`].
 fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
     let Some(raw) = families_json else {
         return Ok(pii_impl::KEY_FAMILY_MASK_ALL);
     };
-    let names = rule_names("families_json", raw)?;
+    let names = parse_json::<Vec<String>>("families_json", raw)?;
     if names.is_empty() {
         return Err(CoreError::invalid_argument(
             "families_json selects no key families; omit it for all or list names",
@@ -196,7 +178,7 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
     }
     let mut mask = 0u32;
     for name in &names {
-        // Bit i is `KeyFamily::ALL[i]`, the order `KEY_FAMILY_NAMES` mirrors.
+        // Bit i is `KeyFamily::ALL[i]`, matching `KEY_FAMILY_NAMES`.
         let family = pii_impl::KEY_FAMILY_NAMES
             .iter()
             .position(|known| known == name)
@@ -211,42 +193,33 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
     Ok(mask)
 }
 
-/// The closed set of fold modes this build accepts (the table-only set: the
-/// `nfkc_invisible` mode belongs to the `fold` feature and its UCD tables,
-/// which the lean WASM graph does not ship).
+/// Parse a table-only fold mode (default: `"ascii_printable"`).
 pub(crate) fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
-    let name = mode.unwrap_or("ascii_printable");
-    Mode::from_name(name).ok_or_else(|| {
-        CoreError::invalid_mode(format!(
-            "mode: unknown fold mode {name:?}; expected one of ({})",
-            accepted(fold_impl::MODE_NAMES)
-        ))
-    })
+    parse_enum(
+        "mode",
+        mode.unwrap_or("ascii_printable"),
+        Mode::from_name,
+        fold_impl::MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
 }
 
-/// The closed set of strip modes `strip_invisible` accepts.
+/// Parse a strip mode for `strip_invisible` (default: `"renderless"`).
 fn parse_strip_mode(mode: Option<&str>) -> Result<StripMode, CoreError> {
-    let name = mode.unwrap_or("renderless");
-    StripMode::from_name(name).ok_or_else(|| {
-        CoreError::invalid_mode(format!(
-            "mode: unknown strip mode {name:?}; expected one of ({})",
-            accepted(fold_impl::STRIP_MODE_NAMES)
-        ))
-    })
+    parse_enum(
+        "mode",
+        mode.unwrap_or("renderless"),
+        StripMode::from_name,
+        fold_impl::STRIP_MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
 }
 
-/// Validate the `max_chars` argument in the shape JavaScript actually supplies
-/// it.
+/// Validate a raw JS `max_chars` number before it reaches the fold.
 ///
-/// `wasm-bindgen` coerces a JS number into an integer parameter before Rust
-/// sees it, so a negative, fractional, non-finite, or above-`u32::MAX` value
-/// would silently wrap into a different (or no) cap. Taking the raw `f64` and
-/// validating here is what turns such a value into `invalid_argument`;
-/// `char_limit_exceeded` stays reserved for a **valid** cap the folded output
-/// ran past.
-///
-/// The upper bound is `u32::MAX`, the largest `usize` a `wasm32` build can
-/// represent, so the host and the module accept exactly the same limits.
+/// Rejects negative, fractional, non-finite, or above-`u32::MAX` values as
+/// `invalid_argument` (keeping `char_limit_exceeded` for a valid cap exceeded
+/// during folding, and matching `wasm32`'s `usize` range on host targets).
 pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> {
     let Some(value) = raw else {
         return Ok(None);
@@ -262,18 +235,13 @@ pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> 
 
 // --- scrub --------------------------------------------------------------
 
-/// `scrub_log_text`: the exception-text scrub grammar over the selected rules
-/// (absent = the default high-precision set, the bare word `default` = the
-/// same, the bare word `all` = the default plus the opt-in truncated-PEM lane).
+/// Scrub exception/log text under the selected rules.
 pub fn scrub_log_text(text: &str, rules_json: Option<&str>) -> Result<String, CoreError> {
     let rules = parse_log_rules(rules_json)?;
     Ok(scrub_impl::scrub_log_text(text, rules).into_owned())
 }
 
-/// `scrub_secrets`: vendor secret grammars replaced with correlation tokens.
-///
-/// `salt` is the digest's domain-separation tag; absent means
-/// [`secret_impl::SECRETS_DEFAULT_SALT`], and `""` is the unsalted spelling.
+/// Scrub vendor secrets into correlation tokens (`salt`: absent = default, `""` = unsalted).
 pub fn scrub_secrets(
     text: &str,
     rules_json: Option<&str>,
@@ -284,8 +252,7 @@ pub fn scrub_secrets(
     Ok(secret_impl::scrub_secrets(text, rules, salt).into_owned())
 }
 
-/// `scrub_secrets_report`: [`scrub_secrets`]'s text plus the per-kind counts and
-/// the redaction spans, in UTF-16 code units.
+/// [`scrub_secrets`] plus per-kind counts and UTF-16 redaction spans.
 pub fn scrub_secrets_report_json(
     text: &str,
     rules_json: Option<&str>,
@@ -303,7 +270,7 @@ pub fn scrub_secrets_report_json(
             end: span.end,
         })
         .collect();
-    spans_to_utf16_from_bytes(text, &mut spans);
+    offsets::remap_byte_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
     let redacted: BTreeMap<&'static str, usize> = SecretKind::ALL
         .iter()
         .copied()
@@ -318,12 +285,8 @@ pub fn scrub_secrets_report_json(
     })
 }
 
-/// `scrub_pii`: contact material, credential material, and the opt-in
-/// structured identifiers replaced with correlation tokens.
-///
-/// `salt` is the digest's domain-separation tag; absent means
-/// [`pii_impl::DEFAULT_SALT`]. `families_json` scopes the keys rule; absent
-/// means every family, and an empty selection is refused.
+/// Scrub contact material, API keys (scoped by `families_json`), and opt-in
+/// structured identifiers into correlation tokens.
 pub fn scrub_pii(
     text: &str,
     rules_json: Option<&str>,
@@ -335,9 +298,7 @@ pub fn scrub_pii(
     Ok(pii_impl::scrub_pii(text, rules, salt).into_owned())
 }
 
-/// `scrub_pii_report`: [`scrub_pii`]'s text plus the per-rule and per-family
-/// counts, the families a selection skipped, and the redaction spans, in UTF-16
-/// code units.
+/// [`scrub_pii`] plus per-rule/family counts, skipped families, and UTF-16 spans.
 pub fn scrub_pii_report_json(
     text: &str,
     rules_json: Option<&str>,
@@ -356,7 +317,7 @@ pub fn scrub_pii_report_json(
             end: span.end,
         })
         .collect();
-    spans_to_utf16_from_bytes(text, &mut spans);
+    offsets::remap_byte_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
     let mut redacted: BTreeMap<&'static str, usize> = BTreeMap::new();
     if report.email_count > 0 {
         redacted.insert("contact_email", report.email_count);
@@ -419,29 +380,17 @@ fn span_kind_name(kind: SpanKind) -> String {
 
 // --- fold / unfold ------------------------------------------------------
 
-/// The folded-result document [`fold_with_offsets_json`] writes and
-/// [`unfold_spans_json`] reads.
+/// Wire document written by [`fold_with_offsets_json`] and consumed by
+/// [`unfold_spans_json`].
 ///
-/// - `text`: the folded text;
-/// - `utf16_length`: the folded text's length in UTF-16 code units, so span
-///   bounds are checked in JavaScript's coordinates on identity folds too
-///   (where `origins` is null);
-/// - `origins`: one source UTF-16 code-unit offset per folded UTF-16 code unit,
-///   or `null` when the fold is the identity (every folded unit is its own
-///   source offset, so the map would carry no information).
-///
-/// A TypeScript caller holds this object between `foldWithOffsets` and
-/// `unfoldSpans`; it is the whole fold → unfold contract. Pass it back as
-/// produced: the field set is closed, so a document with extra fields is
-/// refused instead of silently mapping from a shape this crate does not know.
+/// `origins` carries one source UTF-16 code-unit index per folded code unit, or
+/// an explicit `null` for an identity fold (required on the wire so dropping a
+/// map cannot silently turn into an identity mapping). Extra fields are refused.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FoldedWire {
     pub text: String,
     pub utf16_length: usize,
-    // Serde otherwise supplies `None` for a missing Option field. The wire
-    // requires an explicit `null` so dropping a non-identity map cannot turn
-    // into an identity mapping.
     #[serde(deserialize_with = "deserialize_origins")]
     pub origins: Option<Vec<usize>>,
 }
@@ -454,14 +403,10 @@ where
     Option::deserialize(deserializer)
 }
 
-/// `fold_with_offsets`: fold the text under a table mode and report the offset
-/// map back to the source (see [`FoldedWire`]).
+/// Fold `text` under a table mode and return a [`FoldedWire`] document.
 ///
-/// `mode` is one of [`fold_impl::MODE_NAMES`]; absent means `"ascii_printable"`.
-/// `max_chars` bounds the folded output's scalar count (`fold_impl`'s
-/// contract; the wire reports the UTF-16 code-unit length separately). It is
-/// validated from the raw JS number by [`validate_max_chars`]: exceeding a
-/// valid cap is `char_limit_exceeded`, an invalid limit `invalid_argument`.
+/// `max_chars` caps the folded scalar count; exceeding it returns
+/// `char_limit_exceeded`.
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<&str>,
@@ -470,10 +415,10 @@ pub fn fold_with_offsets_json(
     let mode = parse_fold_mode(mode)?;
     let folded =
         fold_impl::fold_with_offsets(text, mode, false, max_chars, true).map_err(fold_error)?;
-    let origins = match &folded.origins {
-        Some(origins) => Some(offsets::fold_origins_to_utf16(text, &folded.text, origins)),
-        None => None,
-    };
+    let origins = folded
+        .origins
+        .as_deref()
+        .map(|origins| offsets::fold_origins_to_utf16(text, &folded.text, origins));
     let utf16_length = offsets::utf16_len(&folded.text);
     json_of(&FoldedWire {
         text: folded.text.into_owned(),
@@ -488,63 +433,37 @@ fn fold_error(error: FoldError) -> CoreError {
         FoldError::MaxCharsExceeded { max } => {
             CoreError::char_limit_exceeded(format!("folded output exceeds max_chars ({max})"))
         }
-        // Unreachable from this surface: it never asks a table mode to fold the
-        // ideographic full stop. Mapped rather than unreachable-panicked so a
-        // future caller exposing the flag stays panic-free.
+        // Unreachable from table-only modes, but mapped to stay panic-free.
         FoldError::FullstopRequiresNfkc => CoreError::invalid_mode(error.to_string()),
     }
 }
 
-/// `strip_invisible`: delete every scalar the mode's table marks as invisible.
-///
-/// `mode` is one of [`fold_impl::STRIP_MODE_NAMES`]; absent means
-/// `"renderless"`.
+/// Delete every scalar marked invisible by `mode` (default: `"renderless"`).
 pub fn strip_invisible(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
     let mode = parse_strip_mode(mode)?;
     Ok(fold_impl::strip_invisible(text, mode).into_owned())
 }
 
-/// `has_visible_ink`: does the text hold a scalar that renders as something
-/// other than whitespace?
+/// Return whether `text` contains any non-whitespace visible scalar.
 #[must_use]
 pub fn has_visible_ink(text: &str) -> bool {
     fold_impl::has_visible_ink(text)
 }
 
-/// `unfold_spans`: map spans found in a folded result's `text` back to the
-/// original text's UTF-16 coordinates.
-///
-/// `folded_json` is the [`FoldedWire`] document [`fold_with_offsets_json`]
-/// produced (or the same object serialized back). `spans_json` is a JSON array
-/// whose entries are either `{"start": <int>, "end": <int>, ...}` objects — the
-/// report spans' shape; extra keys such as `type` are preserved — or
-/// `[<start>, <end>]` arrays, the Python binding's tuple spelling.
-///
-/// Every span must be non-empty (`start < end`) and inside the folded text;
-/// anything else is `invalid_argument`, and so is a folded document whose
-/// `utf16_length` disagrees with its `text` or whose `origins` are not one
-/// non-decreasing source offset per folded code unit.
+/// Map non-empty in-bounds spans (`{"start","end",...}` or `[start, end]`)
+/// from a [`FoldedWire`] text back to original UTF-16 coordinates.
 pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, CoreError> {
     let folded: FoldedWire = parse_json("folded_json", folded_json)?;
     validate_folded(&folded)?;
-    let items = match parse_json::<Value>("spans_json", spans_json)? {
-        Value::Array(items) => items,
-        other => {
-            return Err(CoreError::invalid_json(format!(
-                "spans_json: expected an array of spans, found {other}"
-            )));
-        }
-    };
+    let items = parse_json::<Vec<Value>>("spans_json", spans_json)?;
     let mut mapped = Vec::with_capacity(items.len());
     for item in items {
         mapped.push(map_span(&folded, item)?);
     }
-    json_of(&Value::Array(mapped))
+    json_of(&mapped)
 }
 
-/// Refuse a folded document that does not uphold [`FoldedWire`]'s invariants:
-/// this is the fail-closed gate between a caller-supplied document and the
-/// unchecked indexing the span mapping does.
+/// Verify [`FoldedWire`] invariants before indexing `origins`.
 fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
     let length = offsets::utf16_len(&folded.text);
     if length != folded.utf16_length {
@@ -561,7 +480,7 @@ fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
                 folded.utf16_length
             )));
         }
-        if origins.windows(2).any(|pair| pair[0] > pair[1]) {
+        if !origins.is_sorted() {
             return Err(CoreError::invalid_argument(
                 "folded_json: origins must be non-decreasing",
             ));
@@ -593,7 +512,8 @@ fn map_span(folded: &FoldedWire, span: Value) -> Result<Value, CoreError> {
             Ok(Value::Array(vec![Value::from(start), Value::from(end)]))
         }
         other => Err(CoreError::invalid_argument(format!(
-            "spans_json: each span must be an object or a [start, end] array, found {other}"
+            "spans_json: each span must be an object or a [start, end] array, found {}",
+            describe(&other)
         ))),
     }
 }
@@ -608,7 +528,8 @@ fn offset_of(field: &str, value: Option<&Value>) -> Result<usize, CoreError> {
         .and_then(|number| usize::try_from(number).ok())
         .ok_or_else(|| {
             CoreError::invalid_argument(format!(
-                "spans_json: {field:?} must be a non-negative integer, found {value}"
+                "spans_json: {field:?} must be a non-negative integer, found {}",
+                describe(value)
             ))
         })
 }
@@ -667,20 +588,6 @@ struct PiiReportWire {
     redacted: BTreeMap<&'static str, usize>,
     skipped: BTreeMap<&'static str, usize>,
     spans: Vec<SpanWire>,
-}
-
-/// Rewrite a byte-offset span list in place as UTF-16 code-unit offsets.
-fn spans_to_utf16_from_bytes(text: &str, spans: &mut [SpanWire]) {
-    let mut offsets = Vec::with_capacity(spans.len() * 2);
-    for span in spans.iter() {
-        offsets.push(span.start);
-        offsets.push(span.end);
-    }
-    offsets::bytes_to_utf16(text, &mut offsets);
-    for (span, pair) in spans.iter_mut().zip(offsets.as_chunks::<2>().0) {
-        span.start = pair[0];
-        span.end = pair[1];
-    }
 }
 
 /// Serialize an answer document.
