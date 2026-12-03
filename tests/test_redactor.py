@@ -495,6 +495,290 @@ def test_kv_escaped_repr_value_escape_parity_matches_python(value: str) -> None:
     assert redactor.scrub(text) == text.replace(encoded_value, "\\'***\\'")
 
 
+@pytest.mark.parametrize("key_match", ["segment", "substring"])
+@pytest.mark.parametrize(
+    ("anchor", "text", "expected", "rejected"),
+    [
+        (
+            "query",
+            "?api_key=1",
+            "?api_key=***",
+            ("foo api_key=1", "!api_key=1"),
+        ),
+        (
+            "conninfo",
+            "api_key=1",
+            "api_key=***",
+            ("?api_key=1", '{"api_key": "1"}'),
+        ),
+        (
+            "conninfo",
+            "host=db api_key=1",
+            "host=db api_key=***",
+            (),
+        ),
+        (
+            "json",
+            '{"api_key": "1"}',
+            '{"api_key": "***"}',
+            ("?api_key=1", 'api_key": "1"', '"not api_key": "1"'),
+        ),
+        (
+            "json",
+            r"\"api_key\": \"1\"",
+            r"\"api_key\": \"***\"",
+            (),
+        ),
+        (
+            "header",
+            "x-api-key: 1",
+            "x-api-key: ***",
+            ("?x-api-key=1", '"x-api-key": "1"'),
+        ),
+        (
+            "header",
+            "Host: a\nx-api-key: 1",
+            "Host: a\nx-api-key: ***",
+            (),
+        ),
+    ],
+    ids=[
+        "query",
+        "conninfo-bare",
+        "conninfo-spaced",
+        "json",
+        "json-escaped",
+        "header-bare",
+        "header-multiline",
+    ],
+)
+def test_kv_anchors_evaluate_at_enclosing_key_token_start(
+    key_match: str,
+    anchor: str,
+    text: str,
+    expected: str,
+    rejected: tuple[str, ...],
+) -> None:
+    quote_modes = ["single", "double", "json_escaped", "unquoted"]
+    anchored = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match=key_match,
+                anchors=[anchor],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+    unanchored = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match=key_match,
+                anchors=[],
+                allow_spaces=True,
+                quote_modes=quote_modes,
+            )
+        ]
+    )
+    assert anchored.scrub(text) == expected
+    assert anchored.scrub(text) == unanchored.scrub(text)
+    for bad in rejected:
+        assert anchored.scrub(bad) is bad
+
+
+def test_kv_anchors_preserve_key_match_boundary_and_span_geometry() -> None:
+    sub = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="substring", anchors=["query"], allow_spaces=True)]
+    )
+    seg = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="segment", anchors=["query"], allow_spaces=True)]
+    )
+    exact = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="exact",
+                anchors=["query", "json"],
+                allow_spaces=True,
+            )
+        ]
+    )
+    assert sub.scrub("?mykey=1") == "?mykey=***"
+    assert seg.scrub("?mykey=1") == "?mykey=1"
+    assert exact.scrub("?key=1") == "?key=***"
+    assert exact.scrub("?api_key=1") == "?api_key=1"
+    assert exact.scrub('{"key": "1"}') == '{"key": "***"}'
+    assert exact.scrub('{"api_key": "1"}') == '{"api_key": "1"}'
+
+    drop_anchored = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="substring",
+                anchors=["query"],
+                preserve_key=False,
+            )
+        ]
+    )
+    drop_unanchored = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="substring",
+                anchors=[],
+                preserve_key=False,
+            )
+        ]
+    )
+    assert drop_anchored.scrub("?api_key=1") == "?api_***"
+    assert drop_anchored.scrub("?api_key=1") == drop_unanchored.scrub("?api_key=1")
+    assert drop_anchored.find_spans("?api_key=1") == drop_unanchored.find_spans("?api_key=1")
+
+    dropped = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="substring",
+                anchors=["query"],
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert dropped.scrub("?api_key=1") == "?api_"
+
+
+def test_kv_anchor_compound_keys_honour_allowlists_and_resume() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="substring",
+                anchors=["query"],
+                allow_exact=["safe"],
+            )
+        ]
+    )
+
+    assert redactor.scrub("?api_key=safe&other_key=secret") == "?api_key=safe&other_key=***"
+    assert redactor.scrub("?api_key=secret") == "?api_key=***"
+
+
+def test_kv_anchors_cross_custom_segment_separators_but_stay_ascii_scoped() -> None:
+    """A `segment` key path joined by a custom separator is one token for
+    anchoring, while a non-ASCII prefix stays outside the ASCII token
+    contract."""
+    seg = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="segment", separators="/", anchors=["query"])]
+    )
+    seg_unanchored = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="segment", separators="/", anchors=[])]
+    )
+    assert seg.scrub("?foo/key=1") == "?foo/key=***"
+    assert seg.scrub("?foo/key=1") == seg_unanchored.scrub("?foo/key=1")
+    url = "https://host/api/key=1"
+    assert seg.scrub(url) is url
+
+    # The token walk is ASCII, so a non-ASCII prefix is outside the anchor
+    # contract: the anchored rule leaves it alone, the unanchored one masks.
+    json_anchored = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="segment", anchors=["json"], allow_spaces=True)]
+    )
+    json_unanchored = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match="segment", anchors=[], allow_spaces=True)]
+    )
+    non_ascii = '{"clé_api_key": "1"}'
+    assert json_anchored.scrub(non_ascii) is non_ascii
+    assert json_unanchored.scrub(non_ascii) == '{"clé_api_key": "***"}'
+
+
+@given(
+    key_match=st.sampled_from(["segment", "substring"]),
+    preserve_key=st.booleans(),
+    slash_sep=st.booleans(),
+    prefix=st.lists(
+        st.sampled_from("abcdefghijklmnopqrstuvwxyz0123456789"), min_size=1, max_size=6
+    ).map("".join),
+    anchor=st.sampled_from(["query", "conninfo", "json", "json_escaped", "header"]),
+)
+@settings(max_examples=200, deadline=None, derandomize=True)
+def test_kv_anchors_judge_a_constructed_framing_at_the_token_start(
+    key_match: str,
+    preserve_key: bool,
+    slash_sep: bool,
+    prefix: str,
+    anchor: str,
+) -> None:
+    """Every framing built here either must anchor the compound token or must
+    not, by construction, so the assertion needs no copy of the anchor
+    predicates or of the token walk."""
+    separators = "/" if slash_sep and key_match == "segment" else "._-"
+    compound = f"{prefix}{separators[0]}key"
+    quote_modes = (
+        ("json_escaped",) if anchor == "json_escaped" else ("single", "double", "unquoted")
+    )
+    anchor_kind, valid, invalid = {
+        "query": (
+            "query",
+            f"?{compound}=s3cr3t",
+            f"bar {compound}=s3cr3t",
+        ),
+        "conninfo": (
+            "conninfo",
+            f"x {compound}=s3cr3t",
+            f"@{compound}=s3cr3t",
+        ),
+        "json": ("json", f'{{"{compound}": "s3cr3t"}}', f'{compound}: "s3cr3t"'),
+        "json_escaped": (
+            "json",
+            f'\\"{compound}\\": \\"s3cr3t\\"',
+            f'{compound}: \\"s3cr3t\\"',
+        ),
+        "header": ("header", f"{compound}: s3cr3t", f"?{compound}: s3cr3t"),
+    }[anchor]
+    rule = {
+        "key_match": key_match,
+        "separators": separators,
+        "allow_spaces": True,
+        "quote_modes": quote_modes,
+        "preserve_key": preserve_key,
+    }
+    anchored = tors.CompiledRedactor([tors.Rule.kv("k", ["key"], anchors=[anchor_kind], **rule)])
+    unanchored = tors.CompiledRedactor([tors.Rule.kv("k", ["key"], anchors=[], **rule)])
+
+    # The construction really is a match: without anchors the value masks.
+    assert "s3cr3t" not in unanchored.scrub(valid)
+    assert anchored.scrub(valid) == unanchored.scrub(valid)
+    assert anchored.find_spans(valid) == unanchored.find_spans(valid)
+
+    # The framing is outside this anchor, so the pair stays untouched.
+    assert anchored.scrub(invalid) == invalid
+    assert anchored.find_spans(invalid) == []
+
+
+@pytest.mark.parametrize("key_match", ["segment", "substring"])
+def test_kv_anchor_matches_survive_folding_and_reporting(key_match: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.kv("k", ["key"], key_match=key_match, anchors=["query"])]
+    )
+    text = "?ａｐｉ_key=secret"
+
+    assert redactor.scrub_folded(text) == "?ａｐｉ_key=***"
+    assert redactor.contains("?api_key=secret")
+    report = redactor.scrub_report("?api_key=secret")
+    assert report["text"] == "?api_key=***"
+    assert report["counts"] == {"k": 1}
+    assert report["spans"] == [{"start": 5, "end": 15, "rule": "k", "label": "k"}]
+
+
 def test_builtin_rule_invokes_each_namespace_atomically() -> None:
     log = tors.CompiledRedactor([{"kind": "builtin", "name": "u", "builtin": "log:uri_userinfo"}])
     assert log.scrub("postgres://u:pw@h/db") == "postgres://u:***@h/db"
@@ -2556,6 +2840,17 @@ def test_adversarial_floods_preserve_near_misses_and_mask_matches() -> None:
     # quote, so only the tail after it survives (the same at 20,000 units).
     kv_rule = tors.CompiledRedactor([tors.Rule.kv("kv", ["password"])])
     assert kv_rule.scrub("password='x " * 2_000) == "***x "
+
+    # The anchored `kv` token walk reaches the enclosing key token once per
+    # matched delimiter, so a repeated long compound prefix stays linear
+    # while anchored matches resolve and near-miss framings stay untouched.
+    anchored_seg = tors.CompiledRedactor(
+        [tors.Rule.kv("kv", ["key"], key_match="segment", anchors=["query"])]
+    )
+    compound = "a" * 200 + "_key=1"
+    assert anchored_seg.scrub(("?" + compound + " ") * 2_000).count("***") == 2_000
+    near_miss = (" " + compound) * 2_000
+    assert anchored_seg.scrub(near_miss) == near_miss
 
     # The rejection-resume lane in the `kv` arm: a value its validator
     # refuses is not spent, so every delimiter inside it is examined and

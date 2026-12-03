@@ -1333,7 +1333,11 @@ impl KeyMatch {
     }
 }
 
-/// Where a `kv` key may start.
+/// Where a `kv` key may start. An anchor judges the start of the enclosing
+/// ASCII key token — the whole `separators`-joined path under `segment`
+/// (including a non-delimiter separator such as `/`), the whole run of key
+/// bytes under `substring` — not the matched key suffix, while replacement
+/// geometry still targets the suffix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor {
     /// `?`, `&`, `;`, `,`, `{`, `[`, a quote, or start of text.
@@ -1359,30 +1363,30 @@ impl Anchor {
         })
     }
 
-    fn holds(self, bytes: &[u8], key_start: usize, key_end: usize) -> bool {
+    fn holds(self, bytes: &[u8], token_start: usize, key_end: usize) -> bool {
         match self {
             Self::Query => {
-                key_start == 0
+                token_start == 0
                     || matches!(
-                        bytes[key_start - 1],
+                        bytes[token_start - 1],
                         b'?' | b'&' | b';' | b',' | b'{' | b'[' | b'"' | b'\'' | b'\\'
                     )
             }
             Self::Conninfo => {
-                key_start == 0
-                    || matches!(bytes[key_start - 1], b'&' | b';')
-                    || bytes[key_start - 1].is_ascii_whitespace()
+                token_start == 0
+                    || matches!(bytes[token_start - 1], b'&' | b';')
+                    || bytes[token_start - 1].is_ascii_whitespace()
             }
             Self::Json => {
                 let quoted_before =
-                    key_start > 0 && matches!(bytes[key_start - 1], b'"' | b'\'' | b'\\');
+                    token_start > 0 && matches!(bytes[token_start - 1], b'"' | b'\'' | b'\\');
                 let quoted_after = matches!(bytes.get(key_end), Some(b'"' | b'\'' | b'\\'));
                 quoted_before && quoted_after
             }
             Self::Header => {
-                key_start == 0
-                    || matches!(bytes[key_start - 1], b'\n' | b'\r')
-                    || bytes[key_start - 1].is_ascii_whitespace()
+                token_start == 0
+                    || matches!(bytes[token_start - 1], b'\n' | b'\r')
+                    || bytes[token_start - 1].is_ascii_whitespace()
             }
         }
     }
@@ -2818,12 +2822,18 @@ fn kv_candidates(
             }
         }
         let Some(key_start) = found else { continue };
-        if !anchors.is_empty()
-            && !anchors
+        // Anchors judge the start of the enclosing key token, not the matched
+        // suffix: `?api_key=1` under `Anchor::Query` is anchored at the `?`
+        // before `api`, not at the `_` before `key`. Replacement geometry
+        // still starts at `key_start`.
+        if !anchors.is_empty() {
+            let token_start = key_token_start(bytes, key_start, consumed, key_match, separators);
+            if !anchors
                 .iter()
-                .any(|anchor| anchor.holds(bytes, key_start, key_end))
-        {
-            continue;
+                .any(|anchor| anchor.holds(bytes, token_start, key_end))
+            {
+                continue;
+            }
         }
         let mut value_start = delim + 1;
         if allow_spaces {
@@ -2879,6 +2889,42 @@ fn kv_candidates(
 /// separator that is also a word-ish connector.
 fn is_key_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// The start of the key token enclosing a matched key suffix, which is what
+/// an anchor judges (`Candidate.start` stays at the suffix).
+///
+/// `Exact` needs no walk: its boundary already rejects a key-continuation
+/// predecessor, so the token starts at `key_start`. `Segment` also walks
+/// non-delimiter `separators` bytes, because its boundary treats them as part
+/// of the token. Both classes are ASCII — `is_key_continue` by construction,
+/// `separators` by compile-time validation — so a step back from the valid
+/// UTF-8 boundary `key_start` keeps a valid boundary, and because neither can
+/// cross a `kv` delimiter (`memchr2_iter(b'=', b':')`) a walk stays inside the
+/// pair it belongs to and each run of the text is walked at most once.
+/// Bounding at `consumed` keeps the walk out of an allowlisted value.
+fn key_token_start(
+    bytes: &[u8],
+    key_start: usize,
+    consumed: usize,
+    key_match: KeyMatch,
+    separators: &str,
+) -> usize {
+    if key_match == KeyMatch::Exact {
+        return key_start;
+    }
+    let segment = key_match == KeyMatch::Segment;
+    let mut start = key_start;
+    while start > consumed {
+        let b = bytes[start - 1];
+        let part_of_token = is_key_continue(b)
+            || (segment && !matches!(b, b'=' | b':') && separators.as_bytes().contains(&b));
+        if !part_of_token {
+            break;
+        }
+        start -= 1;
+    }
+    start
 }
 
 /// The configured keys of a `kv` rule, indexed by their final byte so a
@@ -4535,6 +4581,183 @@ mod tests {
         let spaced = compile(vec![spaced]);
         assert_eq!(scrub(&spaced, "  =x"), "  =x");
         assert_eq!(scrub(&spaced, "password = x"), "password = ***");
+    }
+
+    #[test]
+    fn kv_anchors_evaluate_at_enclosing_key_token_start() {
+        let make =
+            |key_match: KeyMatch, separators: &str, anchors: Vec<Anchor>, preserve_key: bool| {
+                compile(vec![rule(
+                    "k",
+                    RuleSpecKind::Kv {
+                        keys: vec!["key".to_owned()],
+                        key_match,
+                        separators: separators.to_owned(),
+                        anchors,
+                        allow_spaces: true,
+                        quote_modes: vec![
+                            QuoteMode::Single,
+                            QuoteMode::Double,
+                            QuoteMode::JsonEscaped,
+                            QuoteMode::Unquoted,
+                        ],
+                        case_insensitive: true,
+                        preserve_key,
+                    },
+                )])
+            };
+
+        for key_match in [KeyMatch::Segment, KeyMatch::Substring] {
+            let unanchored = make(key_match, "._-", Vec::new(), true);
+
+            let query = make(key_match, "._-", vec![Anchor::Query], true);
+            for (input, expected) in [
+                ("?api_key=1", "?api_key=***"),
+                ("&x-api-key=1", "&x-api-key=***"),
+                ("api_key=1", "api_key=***"),
+                ("?key=1", "?key=***"),
+            ] {
+                assert_eq!(
+                    scrub(&query, input),
+                    expected,
+                    "{key_match:?} query {input}"
+                );
+                assert_eq!(scrub(&query, input), scrub(&unanchored, input));
+            }
+            for rejected in ["foo api_key=1", "!api_key=1"] {
+                assert_eq!(
+                    scrub(&query, rejected),
+                    rejected,
+                    "{key_match:?} query reject {rejected}"
+                );
+            }
+
+            let conninfo = make(key_match, "._-", vec![Anchor::Conninfo], true);
+            for (input, expected) in [
+                ("api_key=1", "api_key=***"),
+                ("host=db api_key=1", "host=db api_key=***"),
+                ("a=b;api_key=1", "a=b;api_key=***"),
+            ] {
+                assert_eq!(
+                    scrub(&conninfo, input),
+                    expected,
+                    "{key_match:?} conninfo {input}"
+                );
+                assert_eq!(scrub(&conninfo, input), scrub(&unanchored, input));
+            }
+            assert_eq!(scrub(&conninfo, "?api_key=1"), "?api_key=1");
+
+            let json = make(key_match, "._-", vec![Anchor::Json], true);
+            for (input, expected) in [
+                (r#"{"api_key": "1"}"#, r#"{"api_key": "***"}"#),
+                ("{'api_key': '1'}", "{'api_key': '***'}"),
+                (r#"\"api_key\": \"1\""#, r#"\"api_key\": \"***\""#),
+                (r#"{"key": "1"}"#, r#"{"key": "***"}"#),
+            ] {
+                assert_eq!(scrub(&json, input), expected, "{key_match:?} json {input}");
+                assert_eq!(scrub(&json, input), scrub(&unanchored, input));
+            }
+            for rejected in ["?api_key=1", r#"api_key": "1""#, r#""not api_key": "1""#] {
+                assert_eq!(
+                    scrub(&json, rejected),
+                    rejected,
+                    "{key_match:?} json reject {rejected}"
+                );
+            }
+
+            let header = make(key_match, "._-", vec![Anchor::Header], true);
+            for (input, expected) in [
+                ("x-api-key: 1", "x-api-key: ***"),
+                ("Host: a\nx-api-key: 1", "Host: a\nx-api-key: ***"),
+                ("  x-api-key: 1", "  x-api-key: ***"),
+            ] {
+                assert_eq!(
+                    scrub(&header, input),
+                    expected,
+                    "{key_match:?} header {input}"
+                );
+                assert_eq!(scrub(&header, input), scrub(&unanchored, input));
+            }
+            for rejected in ["?x-api-key=1", r#""x-api-key": "1""#] {
+                assert_eq!(
+                    scrub(&header, rejected),
+                    rejected,
+                    "{key_match:?} header reject {rejected}"
+                );
+            }
+
+            // Replacement geometry keeps Candidate.start at the matched key suffix.
+            let drop_key = make(key_match, "._-", vec![Anchor::Query], false);
+            let drop_unanchored = make(key_match, "._-", Vec::new(), false);
+            assert_eq!(scrub(&drop_key, "?api_key=1"), "?api_***");
+            assert_eq!(
+                scrub(&drop_key, "?api_key=1"),
+                scrub(&drop_unanchored, "?api_key=1")
+            );
+            assert_eq!(
+                drop_key.find_spans("?api_key=1", true).expect("scan runs"),
+                drop_unanchored
+                    .find_spans("?api_key=1", true)
+                    .expect("scan runs")
+            );
+        }
+
+        // Non-separator prefix matches substring but not segment.
+        let sub_query = make(KeyMatch::Substring, "._-", vec![Anchor::Query], true);
+        let seg_query = make(KeyMatch::Segment, "._-", vec![Anchor::Query], true);
+        assert_eq!(scrub(&sub_query, "?mykey=1"), "?mykey=***");
+        assert_eq!(scrub(&seg_query, "?mykey=1"), "?mykey=1");
+
+        // Exact matching remains unchanged: whole token only.
+        let exact_query = make(KeyMatch::Exact, "._-", vec![Anchor::Query], true);
+        let exact_json = make(KeyMatch::Exact, "._-", vec![Anchor::Json], true);
+        assert_eq!(scrub(&exact_query, "?key=1"), "?key=***");
+        assert_eq!(scrub(&exact_query, "?api_key=1"), "?api_key=1");
+        assert_eq!(scrub(&exact_json, r#"{"key": "1"}"#), r#"{"key": "***"}"#);
+        assert_eq!(
+            scrub(&exact_json, r#"{"api_key": "1"}"#),
+            r#"{"api_key": "1"}"#
+        );
+
+        // A custom `segment` separator joins the key path the anchor judges,
+        // but `Exact` still sees only its own token.
+        let seg_slash_query = make(KeyMatch::Segment, "/", vec![Anchor::Query], true);
+        let seg_slash_json = make(KeyMatch::Segment, "/", vec![Anchor::Json], true);
+        let seg_slash_header = make(KeyMatch::Segment, "/", vec![Anchor::Header], true);
+        let seg_slash_unanchored = make(KeyMatch::Segment, "/", Vec::new(), true);
+        for (redactor, input, expected) in [
+            (&seg_slash_query, "?foo/key=1", "?foo/key=***"),
+            (
+                &seg_slash_json,
+                r#"{"foo/key": "1"}"#,
+                r#"{"foo/key": "***"}"#,
+            ),
+            (&seg_slash_header, "x/api/key: 1", "x/api/key: ***"),
+        ] {
+            assert_eq!(scrub(redactor, input), expected, "segment / {input}");
+            assert_eq!(scrub(redactor, input), scrub(&seg_slash_unanchored, input));
+        }
+        assert_eq!(scrub(&seg_slash_query, "bar foo/key=1"), "bar foo/key=1");
+        assert_eq!(
+            scrub(&seg_slash_query, "https://host/api/key=1"),
+            "https://host/api/key=1"
+        );
+        let exact_slash = make(KeyMatch::Exact, "/", vec![Anchor::Query], true);
+        assert_eq!(scrub(&exact_slash, "?foo/key=1"), "?foo/key=1");
+
+        // The token walk is ASCII, so a non-ASCII prefix is outside the
+        // anchor contract (`Boundary::excludes` documents the same scope):
+        // the anchored rule leaves it alone, the unanchored one masks it.
+        let json_anchored = make(KeyMatch::Segment, "._-", vec![Anchor::Json], true);
+        let json_unanchored = make(KeyMatch::Segment, "._-", Vec::new(), true);
+        assert_eq!(
+            scrub(&json_anchored, r#"{"clé_api_key": "1"}"#),
+            r#"{"clé_api_key": "1"}"#
+        );
+        assert_eq!(
+            scrub(&json_unanchored, r#"{"clé_api_key": "1"}"#),
+            r#"{"clé_api_key": "***"}"#
+        );
     }
 
     // --- the security ordering ---------------------------------------------
