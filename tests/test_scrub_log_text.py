@@ -75,7 +75,7 @@ import json
 import re
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reference import reference_scrub_log_text
@@ -1728,12 +1728,11 @@ def _legal_credential_payload(s: str) -> str:
 def _legal_conninfo_value(s: str) -> str:
     """A char run the conninfo value's UNQUOTED token class accepts: no
     Python whitespace, no ``&`` (the class stops there — ``@`` rides along
-    since #107), no backslash (the escaped-DETAIL interaction, as above),
-    and no quote (a leading ``'`` would route the value through the
-    libpq quoted leg, whose whole-run consumption is pinned literally in
-    ``TestLibpqConninfoCreds`` and differentially everywhere — the token
-    property below pins the token leg in isolation)."""
-    return "".join(ch for ch in s if not ch.isspace() and ch not in "&\\'")
+    since #107), and no backslash (the escaped-DETAIL interaction, as
+    above). Quotes ride the token leg except at position zero; the property
+    below strips a leading quote run so it exercises that leg in isolation,
+    while retaining mid-token and trailing quotes of both kinds."""
+    return "".join(ch for ch in s if not ch.isspace() and ch not in "&\\")
 
 
 class TestCredentialPayloadEquivalence:
@@ -1750,14 +1749,14 @@ class TestCredentialPayloadEquivalence:
             for cp in list(range(0x00, 0x30))
             + [0x7F, 0xA0, 0x1C, 0x1D, 0x1E, 0x1F, 0x2028, 0x2029, 0x200B, 0x3000, 0x093E, 0x24B6]
         ]
-        edge += ["&", "@", "a", ":", "/", "?", "=", "*", "p", "\\", "'"]
+        edge += ["&", "@", "a", ":", "/", "?", "=", "*", "p", "\\", "'", '"']
         for ch in edge:
             assert ch.isspace() == (pat.match(ch) is not None), repr(ch)
             assert (ch in _legal_credential_payload(ch)) == (
                 not ch.isspace() and ch not in "@\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
-                not ch.isspace() and ch not in "&\\'"
+                not ch.isspace() and ch not in "&\\"
             ), repr(ch)
 
     @given(_ANY_TEXT)
@@ -1769,7 +1768,7 @@ class TestCredentialPayloadEquivalence:
                 pat.match(ch) is None and ch not in "@\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
-                pat.match(ch) is None and ch not in "&\\'"
+                pat.match(ch) is None and ch not in "&\\"
             ), repr(ch)
 
 
@@ -1814,7 +1813,7 @@ class TestHypothesisInvariants:
         # Redaction completeness: an alnum payload planted behind each
         # extended key shape never survives the full chain (the value
         # classes accept it whole, so a survivor is unambiguously a miss).
-        payload = _legal_conninfo_value(text)
+        payload = _legal_conninfo_value(text).lstrip("'\"")
         if not payload:
             return
         for name in EXTENDED_RULE_NAMES:
@@ -1855,6 +1854,9 @@ class TestHypothesisInvariants:
         else:
             assert scrub_log_text("a://u:@h") == "a://u:@h"  # empty password: no mask
 
+    @example(text='a"b')
+    @example(text="a'b")
+    @example(text='0""')
     @given(_ANY_TEXT)
     @settings(max_examples=300)
     def test_the_param_mask_always_claims_the_whole_value(self, text: str) -> None:
@@ -1865,7 +1867,7 @@ class TestHypothesisInvariants:
         # here — is always masked whole (the quoted leg's shapes are
         # pinned literally in TestLibpqConninfoCreds and differentially
         # everywhere).
-        payload = _legal_conninfo_value(text)
+        payload = _legal_conninfo_value(text).lstrip("'\"")
         if payload:
             assert scrub_log_text(f"?password={payload}&x=1") == "?password=***&x=1"
         else:
