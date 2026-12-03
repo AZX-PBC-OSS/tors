@@ -235,7 +235,10 @@ pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> 
 
 // --- scrub --------------------------------------------------------------
 
-/// Scrub exception/log text under the selected rules.
+/// Scrub exception/log text under the selected rules. One call returns the
+/// stable, fully redacted value: the core repeats its chain to a bounded
+/// fixed point (failing closed to `***` if the value is still changing at
+/// the round cap).
 pub fn scrub_log_text(text: &str, rules_json: Option<&str>) -> Result<String, CoreError> {
     let rules = parse_log_rules(rules_json)?;
     Ok(scrub_impl::scrub_log_text(text, rules).into_owned())

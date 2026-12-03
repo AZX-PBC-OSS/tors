@@ -796,8 +796,9 @@ tors.LOG_RULES_ALL: tuple[str, ...]
 Named-rule log and exception-text scrubbing, linear scans + splice
 under one `py.detach`: the scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
-line, a span, or an exported attribute, byte-identical to the compiled
-regexes that define its grammar — pinned by a differential
+line, a span, or an exported attribute, byte-identical to the bounded fixed
+point of the compiled regexes that define its grammar — pinned by a
+differential
 harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
@@ -992,16 +993,25 @@ adds `pem_key_truncated`; `rules=[]` is the identity object.
 
 `rules=[]` is the identity; duplicates
 dedupe and caller order is irrelevant; an unknown name raises `ValueError`
-naming the accepted set. A pass never rescans its own output.
+naming the accepted set. A pass never rescans its own output; the whole
+chain, however, repeats over its own output until the value stops changing.
 
-`tors.scrub_log_text(s, rules) is s` exactly when no rule fires — including
-the `***` fixed points, where a rule fires and splices to an equal value:
-those return a fresh, equal string. The chain is convergent, not strictly
-idempotent: a password-param replacement can delete a `/` that was capping
-a userinfo user run, so a later pass finds one more redaction
-(`x://u?pwd=a/b&:pw@h` scrubs to `x://u?pwd=***&:pw@h`, and a second scrub
-claims the password too). The ported chain behaves identically. Reapply
-until the value stops changing; no fixed pass count is promised.
+`tors.scrub_log_text(s, rules) is s` exactly when no rule fires in any round —
+including the `***` fixed points, where a rule fires and splices to an equal value:
+those return a fresh, equal string.
+
+One call returns the stable, fully redacted value: the chain's rounds can arm
+one another (a password-param replacement can delete a `/` that was capping
+a userinfo user run), so the call repeats the whole chain until a round
+leaves the value unchanged. The bounded iteration is internal to the same
+single detached transform — no binding-side loop, no caller-side loop. The corner
+`x://u?pwd=a/b&:pw@h` comes back as `x://u?pwd=***&:***@h` on the first
+call, and scrubbing that result again returns it unchanged. The round count
+is capped (32 whole chains); a value still changing at the cap fails closed
+to `"***"` rather than returning an unstable, partly redacted string.
+Callers never reapply the scrub. Cost stays linear in input size for a fixed
+round count: a clean input keeps the one-round zero-copy path, while a
+firing input can cost several complete chains.
 
 ```python
 tors.scrub_log_text(
@@ -1033,6 +1043,8 @@ tors.scrub_log_text(
 # "GET https://api.internal/v1?sig=sha%3Dabc&api_key=kk123"  (the base rule
 # answers only the shared five; the extended names ride with
 # "uri_query_creds_extended")
+tors.scrub_log_text("x://u?pwd=a/b&:pw@h")
+# "x://u?pwd=***&:***@h"  (one call: the internal rounds claim the password too)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -2695,7 +2707,9 @@ rule's value):
 **Kind `builtin`** — `{"kind": "builtin", "builtin": "log:<rule>" |
 "secret:<rule>" | "pii:<rule>"}`: one of the built-in named rules of
 `scrub_log_text` / `scrub_secrets` / `scrub_pii`, invoked atomically (its
-own pass order preserved). This is how a consumer stages a built-in
+own pass order preserved). A `log:<rule>` builtin applies that rule's
+single-round span scanner; it does not run `scrub_log_text`'s outer
+fixed-point iteration. This is how a consumer stages a built-in
 scrub beside its own rules, and it also gets a built-in's span set back
 from `find_spans`.
 

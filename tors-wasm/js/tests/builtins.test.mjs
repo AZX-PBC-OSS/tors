@@ -63,6 +63,38 @@ test("scrubLogText redacts the default rules and only adds the truncated-PEM lan
   assert.doesNotMatch(all, /BEGIN RSA PRIVATE KEY/, "`all` adds the truncated-PEM lane");
 });
 
+test("scrubLogText returns the one-call fixed point", () => {
+  // A round's replacement can arm a later round's anchor, so the chain's first round is
+  // not the fixed point. The packaged call returns the stable value, and a second call is
+  // value-equal, so no caller-side retry loop is needed.
+  for (const text of [
+    // The param mask deletes the `/` that capped the userinfo user run.
+    "x://u?pwd=a/b&:pw@h",
+    // The quoted conninfo alternative leaves a tail the unquoted one consumes: three
+    // value-changing rounds.
+    "x://u?pwd='a'/b&:pw@h",
+  ]) {
+    const once = scrubLogText(text);
+    assert.equal(once, "x://u?pwd=***&:***@h", text);
+    assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
+  }
+});
+
+test("scrubLogText converges in one call for a single named rule", () => {
+  // The package parses the names into the rule set, so both a one-round lane and a lane
+  // that needs the loop are observable: `uri_userinfo` alone is a one-round fixed point,
+  // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
+  for (const [rules, text, expected] of [
+    [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
+    [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
+  ]) {
+    const name = rules.join();
+    const once = scrubLogText(text, rules);
+    assert.equal(once, expected, name);
+    assert.equal(scrubLogText(once, rules), once, `${name} is stable on a second call`);
+  }
+});
+
 test("scrubLogText takes exactly the named rules", () => {
   const both = `password=hunter2 ${AWS_KEY}`;
   assert.equal(

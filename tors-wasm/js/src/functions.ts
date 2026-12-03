@@ -45,6 +45,13 @@ export type StripMode = "default_ignorable" | "minimal" | "renderless";
  *
  * `rules` absent or `"default"` runs the high-precision default set; `"all"` adds the
  * opt-in truncated-PEM lane; an array selects exactly the named rules.
+ *
+ * One call returns the stable, fully redacted value: the core repeats the whole
+ * rule chain until a round leaves the text unchanged (at most 32 rounds), failing
+ * closed to `"***"` when the value is still changing at the cap. A cross-rule
+ * interaction (`scrubLogText("x://u?pwd=a/b&:pw@h")` returns
+ * `"x://u?pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
+ * needs reapplying.
  */
 export function scrubLogText(text: string, rules?: LogRules): string {
   assertValidUtf16(text, "text");

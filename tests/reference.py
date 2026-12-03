@@ -712,13 +712,16 @@ def reference_first_invalid_offender(
 # --- the scrub_log_text oracle (the log-scrub grammar) --------------------
 #
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
-# to the compiled regexes below (the grammar's definition, quoted in
-# this file), and the canonical rule order (pg_detail_lines' two segmenters
+# to the bounded fixed point of the compiled regex chain below (the grammar's
+# per-round definition, quoted in this file), and the canonical rule order
+# (pg_detail_lines' two segmenters
 # first, then uri_userinfo, the four protocol rules, the conninfo credential
 # pass, and the unified secret pass) is the
-# documented application order. The differential harness
-# (tests/test_scrub_log_text_parity.py) runs tors against this reference —
-# a change to any pattern or to the order is a deliberate grammar change
+# documented application order of one round; ``reference_scrub_log_text``
+# repeats that round to the same bounded fixed point. The differential
+# harness (tests/test_scrub_log_text_parity.py) runs tors against this
+# reference — a change to any pattern, to the order, or to the round budget
+# is a deliberate grammar change
 # landed in both files together, never a silent tors behavior change.
 _PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
 # The escaped twin's gutter run is the same group: a grouped exception's
@@ -1021,9 +1024,45 @@ def _auth_headers_mask(text: str) -> str:
     return "".join(out)
 
 
+#: The public call's round budget: the number of whole-chain rounds
+#: ``reference_scrub_log_text`` may run (``src/scrub_impl.rs``'s
+#: ``MAX_SCRUB_ROUNDS``).
+MAX_SCRUB_ROUNDS = 32
+
+#: The fail-closed value ``reference_scrub_log_text`` returns when the round
+#: budget is exhausted while the text is still changing (``src/scrub_impl.rs``'s
+#: ``FAIL_CLOSED_SCRUB``).
+FAIL_CLOSED_SCRUB = "***"
+
+
 def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> str:
-    """The scrub oracle: the grammar applied per rule selection. ``rules
-    is None`` runs ``LOG_RULES_DEFAULT`` in canonical order; a list/tuple
+    """The scrub oracle: the bounded fixed point of the grammar.
+
+    One round is ``reference_scrub_log_text_once``. A round's replacements
+    can arm a later round's anchor (a param mask deleting the ``/`` that
+    capped a userinfo user run; the conninfo quoted alternative leaving a
+    tail the unquoted alternative consumes), so this runs whole-chain rounds
+    until a round leaves the value unchanged, at most ``MAX_SCRUB_ROUNDS``
+    of them, then fails closed to ``FAIL_CLOSED_SCRUB``. The live
+    implementation's ``uri_userinfo``-only one-round fast path is a pure
+    optimization of the same result, so the oracle does not mirror it.
+    """
+    current = text
+    for _ in range(MAX_SCRUB_ROUNDS):
+        next_text = reference_scrub_log_text_once(current, rules)
+        if next_text == current:
+            return next_text
+        current = next_text
+    return FAIL_CLOSED_SCRUB
+
+
+def reference_scrub_log_text_once(
+    text: str, rules: Sequence[str] | None = None
+) -> str:
+    """One whole-chain round: the grammar applied per rule selection.
+
+    ``rules is None`` runs ``LOG_RULES_DEFAULT`` in canonical order; a
+    list/tuple
     selects a sub-chain (deduped, canonical order — the same contract tors
     spells); ``[]`` is the identity. The conninfo credential pass runs ONCE
     even when several of its names are selected: the pattern each ``=``
@@ -1035,7 +1074,11 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
     over the union of `secret_tokens` (the high-precision grammar set) and
     `pem_key_truncated`. The auth-header pass pairs its pinned pattern with
     the bare arm's value guards, so it is one cursor scan too (see
-    `_auth_headers_mask`)."""
+    `_auth_headers_mask`).
+
+    This is one round, not the public contract: the live
+    ``reference_scrub_log_text`` repeats it to the bounded fixed point.
+    """
     selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
     names = [name for name in SCRUB_RULES if name in selected]
     ran_conninfo = False

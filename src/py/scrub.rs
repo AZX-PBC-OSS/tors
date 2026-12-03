@@ -58,7 +58,7 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// keyword/value conninfo, case-insensitively, `[ \t]*` allowed around
 /// the `=`, quoted and unquoted values), and mask secret-token material
 /// (the `secret_impl` high-precision grammars) — byte-identical to the
-/// consumer's compiled regexes (pinned by
+/// bounded fixed point of the consumer's compiled regexes (pinned by
 /// `tests/test_scrub_log_text_parity.py`). The conninfo pass answers to
 /// three names: `uri_query_creds` selects the `[?&]` anchor over the five
 /// shared credential names, `uri_query_creds_extended` the SAME anchor
@@ -73,16 +73,21 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// duplicates dedupe and caller order is irrelevant (rule interaction is
 /// why order is a contract, not a choice).
 ///
+/// One-call contract: the chain repeats over its own output until the value
+/// stops changing (capped at the core's round budget; a value still
+/// changing at the cap fails closed to `"***"`), so the returned value is
+/// fully redacted and stable and callers never reapply the scrub.
+///
 /// Identity-return contract: `tors.scrub_log_text(s, rules) is s` exactly
-/// when no rule fires — including the `***` fixed points, where a rule
-/// fires and splices to an equal value: those return a fresh, equal
-/// string.
+/// when no rule fires in any round — including the `***` fixed points,
+/// where a rule fires and splices to an equal value: those return a fresh,
+/// equal string.
 ///
 /// GIL model: `detached_transform`'s shape. The argument borrow and the
 /// O(rules) name walk (each entry the standard str-in borrow class) run
-/// under the GIL; the whole multi-rule pass runs under one `py.detach`;
-/// the residue is the single output string's marshalling, or nothing at
-/// all on the identity lane.
+/// under the GIL; the whole bounded multi-round pass runs under one
+/// `py.detach`; the residue is the single output string's marshalling, or
+/// nothing at all on the identity lane.
 #[pyfunction(signature = (text, rules = None))]
 pub fn scrub_log_text(
     py: Python<'_>,

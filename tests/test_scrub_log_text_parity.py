@@ -50,7 +50,17 @@ extension is pinned against them exactly (
 
 (the ``\\``-doubling is this docstring's; ``tests/reference.py`` carries the
 machine-checked single-escaped spellings, and ``TestQuotedPin`` below fails
-if they ever differ from what this header means). The chain order is
+if they ever differ from what this header means). Two layers are pinned here
+and must not be conflated: the per-ROUND grammar (the chain's canonical pass
+order and each rule's exact spans, exercised as each rule's ``log:<rule>``
+builtin one shot against ``reference_scrub_log_text_once``, so a drift a
+later round would normalise still fails) and the PUBLIC call, which runs
+those rounds to a bounded value fixed point — ``reference_scrub_log_text``
+repeats ``reference_scrub_log_text_once`` until the value stops changing (cap
+32, falling back to ``***``), and the live call does the same internally — so
+a cross-rule interaction that arms a later round's anchor is part of the
+public contract, not something the caller reapplies. The chain order of one
+round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
 caller's rule order: DETAIL lines (real
 newlines, ExceptionGroup gutters included), then DETAIL runs (repr-flattened
@@ -116,6 +126,7 @@ presented as the per-PR gate: per-PR is the default selection
 
 from __future__ import annotations
 
+import functools
 import itertools
 import pathlib
 import re
@@ -143,6 +154,7 @@ from reference import (
     _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
     SCRUB_RULES,
     reference_scrub_log_text,
+    reference_scrub_log_text_once,
     scrub_corpus,
 )
 
@@ -300,6 +312,38 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
 ]
 
+#: The single-rule selections, DERIVED from the lane table above so a lane
+#: added there is per-round-pinned everywhere without a second list; the
+#: completeness pin below keeps the derivation honest against `SCRUB_RULES`.
+_SINGLE_RULE_LANES: tuple[str, ...] = tuple(
+    rules[0] for _, rules in RULE_LANES if rules is not None and len(rules) == 1
+)
+
+
+@functools.cache
+def _one_round(rule: str) -> tors.CompiledRedactor:
+    """One rule's one-SHOT redactor: its ``log:<rule>`` builtin, spliced the
+    way the chain splices (every span to ``***``, except the DETAIL lane,
+    whose lines are deleted). The public call repeats this layer, so racing
+    it against ``reference_scrub_log_text_once`` pins the per-round grammar
+    even where a later round would normalise a drift back to the same final
+    value.
+    """
+    replace = tors.Replace.drop() if rule == "pg_detail_lines" else tors.Replace.literal("***")
+    return tors.CompiledRedactor([tors.Rule.builtin("one_round", f"log:{rule}", replace=replace)])
+
+
+def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
+    """Assert the live per-ROUND value when the selection is a single rule:
+    that rule's own scanner, one shot, against the oracle's one round. Only
+    single-rule selections have a public one-shot spelling (the multi-rule
+    chain's intermediate value is the private Rust helper's, pinned there),
+    so other selections are not this layer's to check.
+    """
+    if rules is None or len(rules) != 1:
+        return
+    assert _one_round(rules[0]).scrub(text) == reference_scrub_log_text_once(text, rules), text
+
 
 class TestQuotedPin:
     @pytest.mark.parametrize("name", sorted(QUOTED_PATTERNS))
@@ -344,6 +388,12 @@ class TestQuotedPin:
             "secret_tokens",
             "pem_key_truncated",
         )
+
+    def test_every_rule_has_a_single_rule_differential_lane(self) -> None:
+        # `_SINGLE_RULE_LANES` is derived from RULE_LANES, so a rule added to
+        # the chain without a lane would silently lose its public AND
+        # per-round differential; this fails until the lane table catches up.
+        assert _SINGLE_RULE_LANES == SCRUB_RULES
 
 
 # --- classification pins: the two CPython-re-vs-Rust-std seams ----------------------
@@ -782,6 +832,12 @@ _CORPUS: list[str] = [
     "host=db pwd = ''",
     "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmN",
     "https://u:pw@h/p?access_token=a1&X-Amz-Signature=s1&password=p1",
+    # Cross-rule round interactions, i.e. inputs the public call's bounded
+    # fixed-point loop exists for: a param mask deletes the `/` capping the
+    # userinfo user run (two value-changing rounds), and the conninfo quoted
+    # alternative leaves a tail the unquoted alternative consumes (three).
+    "x://u?pwd=a/b&:pw@h",
+    "x://u?pwd='a'/b&:pw@h",
 ]
 
 # --- generated grids: the combinatorial neighborhoods of each crux -------------------
@@ -1034,6 +1090,7 @@ class TestCorpusDifferential:
     )
     def test_tors_matches_the_chain(self, text: str, lane: str, rules: list[str] | None) -> None:
         assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+        _assert_one_round_parity(text, rules)
 
     def test_empty_rules_lane_is_the_identity(self) -> None:
         for text in _CORPUS:
@@ -1111,6 +1168,7 @@ class TestHypothesisDifferential:
             ["uri_query_creds_extended"],
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
 
     @given(_UNICODE_EDGE_ALPHABET)
     @settings(max_examples=250, deadline=None)
@@ -1129,6 +1187,7 @@ class TestHypothesisDifferential:
             ["uri_query_creds_extended"],
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
 
     @given(_DETAIL_PIECES)
     @settings(max_examples=250, deadline=None)
@@ -1142,6 +1201,7 @@ class TestHypothesisDifferential:
         assert tors.scrub_log_text(text, ["pg_detail_lines"]) == (
             reference_scrub_log_text(text, ["pg_detail_lines"])
         )
+        _assert_one_round_parity(text, ["pg_detail_lines"])
 
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)
@@ -1178,6 +1238,8 @@ class TestExhaustiveSweep:
         got = tors.scrub_log_text(text)
         want = reference_scrub_log_text(text)
         assert got == want
+        for name in _SINGLE_RULE_LANES:
+            _assert_one_round_parity(text, [name])
 
 
 # The conninfo value grammar's quoted legs are one of the two places the
@@ -1207,6 +1269,8 @@ class TestQuotedValueSweep:
         got = tors.scrub_log_text(text)
         want = reference_scrub_log_text(text)
         assert got == want, text
+        for name in _SINGLE_RULE_LANES:
+            _assert_one_round_parity(text, [name])
 
 
 # The OAuth value class is the second hand-rolled state machine: the regex
@@ -1241,6 +1305,7 @@ class TestOauthEscapeSweep:
         got = tors.scrub_log_text(text, ["oauth_tokens"])
         want = reference_scrub_log_text(text, ["oauth_tokens"])
         assert got == want, text
+        _assert_one_round_parity(text, ["oauth_tokens"])
 
 
 # --- the timing-lane wall cell: the needle-chain linearity contract ---------------------
@@ -1337,8 +1402,9 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     value, an `xkey=v&` flood whose longest-first name walk fails the
     `[?&]` anchor, an unterminated PEM header) must cost one pass, not a
     rescan per candidate. Each lane scrubs 200KB and 400KB of the unit
-    under its own rule inside 60ms — the measured linear band is ~0.3-0.8ms
-    at 200KB and ~0.6-1.6ms at 400KB, a 37-250x margin only a complexity
+    under its own rule inside 60ms — the measured linear band on the dev
+    box (min-of-7, ambient load ~15) is ~0.3-1.0ms at 200KB and
+    ~0.7-2.1ms at 400KB, a 29-200x margin only a complexity
     regression can reach (a quadratic rescan-per-candidate pass on 200KB
     costs ~100-500ms on these repeated `Authorization`, `Bearer`, `eyJ`,
     `=`, `:`, `;` and unterminated-PEM shapes). No wall-clock RATIO is

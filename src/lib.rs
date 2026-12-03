@@ -394,12 +394,14 @@
 //! `detached_transform`'s shape over a multi-pass core. The argument
 //! borrow plus the O(rules) name walk (the standard str-in borrow class)
 //! and the ValueError construction on a bad name
-//! run under the GIL; then the whole canonical rule chain — DETAIL's two
+//! run under the GIL; then the whole call — DETAIL's two
 //! segmenters, userinfo, the four protocol rules, the combined conninfo
-//! pass, the unified secret pass, and the splice — runs under one
+//! pass, the unified secret pass, and the splice, repeated over bounded
+//! rounds until the value stops changing (capped, with a value still
+//! changing at the cap failing closed to `***`) — runs under one
 //! `py.detach`; the residue is the single output string's
 //! marshalling on the fired lane, and nothing at all on the identity lane
-//! (no rule fired: the original object comes back). The surface it
+//! (no rule fired in any round: the original object comes back). The surface it
 //! replaces is the worst GIL-tax offender in its consumer's error path
 //! (`re.sub` never releases the GIL; the consumer's compiled-regex chain
 //! runs once per text across `str(exc)`/`repr(exc)`/rendered

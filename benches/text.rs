@@ -49,9 +49,8 @@
 //! the DETAIL/userinfo/conninfo rules fire once per unit and the protocol
 //! and unified secret no-fire lanes execute too, so the cells measure the
 //! canonical chain plus the splice, not the whole-call identity fast path
-//! — plus the extended-key-set legs (`uri_query_creds_extended`, the
-//! wider 19-entry name table: the same chain over the same corpus, and a
-//! query-dense corpus the extended names actually fire on).
+//! — plus a query-dense corpus whose extended names actually fire (the
+//! wider 33-entry name table, with real masked-output work).
 //!
 //! These guard tors against its own regressions across versions — the
 //! cross-implementation wall-time claims are owned by tests/test_performance.py
@@ -104,8 +103,8 @@ const ENTITY_SENTENCE: &str = "The quarterly &amp; field &lt;outage&gt; interval
 // (a rendered asyncpg-style failure with a DETAIL line, a DSN carrying
 // both credential shapes, and a repr()-flattened DETAIL run whose escaped
 // newline is a literal backslash-n, spelled `\\n` here and `\\n` there):
-// the scrub_log_text corpus, every rule firing once per unit, so the
-// scrub cells measure the scan+splice, never the identity fast path.
+// the scrub_log_text corpus, the DETAIL/userinfo/conninfo rules firing once
+// per unit, so the scrub cells measure the scan+splice, never the identity fast path.
 const SCRUB_SENTENCE: &str = "Traceback (most recent call last):\n  File 'worker/run.py', line 88, in run\nJobError: duplicate key value violates unique constraint 'jobs_idempotency_key'\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.\nHINT: The SQL statement is unchanged.\nconnect dsn=postgresql://worker:S3cr3t-x9@db.internal:5432/prod?password=fallback\nJobError('duplicate key\\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.')\n";
 
 fn repeat_to(target_bytes: usize, unit: &str) -> String {
@@ -284,31 +283,21 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024, 100 * 1024 * 1024] {
         let corpus = scrub(target_bytes);
         group.throughput(Throughput::Bytes(corpus.len() as u64));
-        // The full canonical rule chain (the only spelling the Python-side
-        // cells measure), the DETAIL deletions leaving the output ~87% of
-        // the input: a linear scan+splice at every leg, so this file's
-        // default sampling convention holds.
+        // The public one-call path (the only spelling the Python-side
+        // cells measure): the canonical rule chain run to its bounded fixed
+        // point. This corpus fires DETAIL/userinfo/conninfo in round one and
+        // arms no later anchor, so it measures the two-round firing shape
+        // (the value-changing round plus the confirming round where the
+        // spliced `***` values re-match themselves); the convergence-corner
+        // leg below measures the deepest documented interaction.
+        // The DETAIL deletions leave the output ~87% of the input, a linear
+        // scan+splice at every leg, so this file's default sampling
+        // convention holds.
         group.bench_with_input(
             BenchmarkId::new("exceptions", format!("{}B", corpus.len())),
             &corpus,
             |b, text| {
                 b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL)))
-            },
-        );
-        // The extended key set under the same chain: the conninfo pass's
-        // name walk reads the 19-entry extended table instead of the
-        // five-entry one (the corpus's query params are shared-five
-        // names, so the extra names cost their scan and fire nothing).
-        group.bench_with_input(
-            BenchmarkId::new("exceptions-extended", format!("{}B", corpus.len())),
-            &corpus,
-            |b, text| {
-                b.iter(|| {
-                    scrub_impl::scrub_log_text(
-                        black_box(text),
-                        black_box(RuleSet::ALL | RuleSet::URI_QUERY_CREDS_EXTENDED),
-                    )
-                })
             },
         );
     }
@@ -321,14 +310,21 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     group.bench_with_input(
         BenchmarkId::new("query-dense-extended", format!("{}B", dense.len())),
         &dense,
-        |b, text| {
-            b.iter(|| {
-                scrub_impl::scrub_log_text(
-                    black_box(text),
-                    black_box(RuleSet::ALL | RuleSet::URI_QUERY_CREDS_EXTENDED),
-                )
-            })
-        },
+        |b, text| b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL))),
+    );
+    // The adversarial convergence corner: the quoted conninfo alternative
+    // masks the quoted span and leaves its tail, the next round's unquoted
+    // alternative consumes the tail, and only then does the userinfo rule
+    // fire — three value-changing rounds plus the confirming round, so this
+    // leg pays four whole chains per unit where the corpus above pays two.
+    // The dedicated leg exists so a round-count regression shows up as a
+    // wall movement here rather than as a hidden multiplier everywhere.
+    let adversarial = "x://u?pwd='a'/b&:pw@h\n".repeat(1024);
+    group.throughput(Throughput::Bytes(adversarial.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("convergence-corner", format!("{}B", adversarial.len())),
+        &adversarial,
+        |b, text| b.iter(|| scrub_impl::scrub_log_text(black_box(text), black_box(RuleSet::ALL))),
     );
     group.finish();
 }
