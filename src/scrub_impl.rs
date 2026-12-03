@@ -59,11 +59,13 @@
 //!   makes a naive `is_alphanumeric` check under-redact).
 //! * `auth_headers`: `Authorization` credentials — raw
 //!   (`Authorization: Bearer x`), JSON/repr quoted, or escaped — with the
-//!   schemes `Bearer`/`Token`/`Basic`, plus a standalone `Bearer <token>`.
-//!   Header name and scheme are preserved and only the value becomes `***`;
-//!   the scheme-to-value separator is horizontal whitespace only, so a mask
-//!   never crosses a line. `Basic`/`Token` mask only behind the header name
-//!   (standalone they would fire on ordinary prose). Runs BEFORE
+//!   schemes `Bearer`/`Token`/`Basic`, plus a standalone
+//!   `Bearer`/`Token`/`Basic` credential. Header name and scheme are
+//!   preserved and only the value becomes `***`; the scheme-to-value
+//!   separator is horizontal whitespace only, so a mask never crosses a
+//!   line. Behind the header name the scheme alone identifies a credential;
+//!   standalone it must also carry at least 16 bytes of value with an ASCII
+//!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
 //! * `oauth_tokens`: the RFC 6749 parameters (`access_token`,
 //!   `refresh_token`, `id_token`, and the camelCase spellings),
@@ -601,7 +603,8 @@ impl RuleSet {
     /// parameter decision).
     pub const URI_QUERY_CREDS_EXTENDED: Self = Self(32);
     /// Mask `Authorization:` credentials (raw, JSON/repr quoted, or
-    /// escaped) and standalone `Bearer` credentials.
+    /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
+    /// credentials.
     pub const AUTH_HEADERS: Self = Self(64);
     /// Mask RFC 6749 OAuth token parameters (`access_token`,
     /// `refresh_token`, `id_token` and their camelCase spellings).
@@ -1206,11 +1209,17 @@ fn value_end(text: &str, i: usize, accepts: fn(char) -> bool) -> Option<(usize, 
     (end > start).then_some((start, end))
 }
 
-/// The three schemes an `Authorization` header may carry. `Basic`/`Token`
-/// mask ONLY behind the header name: standalone, either would fire on
-/// ordinary prose ("token revocation"); standalone `Bearer` is the shape
-/// callers actually emit.
+/// The three schemes an `Authorization` header may carry, and the heads a
+/// standalone credential may open with. Behind the header name the scheme
+/// alone is enough; standalone, ordinary prose ("token revocation",
+/// "bearer of bad news") is the common case, so the value must also clear
+/// [`BARE_AUTH_MIN_VALUE_BYTES`] and carry an ASCII digit.
 const AUTH_SCHEMES: [&[u8]; 3] = [b"Bearer", b"Token", b"Basic"];
+
+/// The shortest value a bare `<scheme> <value>` run may mask: a real
+/// credential is long and carries a digit, while the words that follow a
+/// scheme word in prose are neither.
+const BARE_AUTH_MIN_VALUE_BYTES: usize = 16;
 
 /// The header's value span at `pos`, or `None`. The frame is
 /// `Authorization` (case-insensitive) + optional quote + `[ \t]*` + `:` +
@@ -1240,30 +1249,40 @@ fn auth_header_value(text: &str, pos: usize) -> Option<(usize, usize)> {
     value_end(text, skip_hspace(bytes, i), is_auth_value_byte)
 }
 
-/// A standalone `Bearer <value>` credential's value span at `pos`.
-fn bearer_value(text: &str, pos: usize) -> Option<(usize, usize)> {
-    const HEAD: &[u8] = b"Bearer";
+/// A standalone `<scheme> <value>` credential's value span at `pos`, or
+/// `None` when the value fails the bare-scheme guards: without a header
+/// frame nothing distinguishes a credential from the prose word after a
+/// scheme ("bearer of bad news"), so the value must be at least
+/// [`BARE_AUTH_MIN_VALUE_BYTES`] long AND carry an ASCII digit.
+fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let i = starts_with_re_ci(text, pos, HEAD)?;
     if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
         return None;
     }
+    let i = AUTH_SCHEMES
+        .iter()
+        .find_map(|scheme| starts_with_re_ci(text, pos, scheme))?;
     if !matches!(bytes.get(i), Some(b' ' | b'\t')) {
         return None;
     }
-    value_end(text, skip_hspace(bytes, i), is_auth_value_byte)
+    let (start, end) = value_end(text, skip_hspace(bytes, i), is_auth_value_byte)?;
+    let guarded = end - start >= BARE_AUTH_MIN_VALUE_BYTES
+        && bytes[start..end].iter().any(u8::is_ascii_digit);
+    guarded.then_some((start, end))
 }
 
-/// Mask `Authorization` header credentials and standalone `Bearer`
-/// credentials. One pass; only the value is replaced, so
-/// `Authorization: Bearer <jwt>` becomes `Authorization: Bearer ***`
-/// (which is also why this rule must run BEFORE `jwt_tokens`).
+/// Mask `Authorization` header credentials and standalone
+/// `Bearer`/`Token`/`Basic` credentials. One pass; only the value is
+/// replaced, so `Authorization: Bearer <jwt>` becomes
+/// `Authorization: Bearer ***` (which is also why this rule must run
+/// BEFORE `jwt_tokens`).
 fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let Some((start, end)) = auth_header_value(text, pos).or_else(|| bearer_value(text, pos))
+        let Some((start, end)) =
+            auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
         else {
             pos += 1;
             continue;
@@ -2743,7 +2762,7 @@ mod tests {
                 "Authorization: Basic ***",
             ),
             ("aUTHORIZATION: bEaReR abc", "aUTHORIZATION: bEaReR ***"),
-            ("sent bearer abc ok", "sent bearer *** ok"),
+            ("sent bearer a123456789012345 ok", "sent bearer *** ok"),
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
         }
@@ -2764,8 +2783,8 @@ mod tests {
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
         }
-        // Standalone `Basic`/`Token` are prose, not credentials, and the
-        // separator may not cross a newline.
+        // A bare value that fails the guards is prose, not a credential, and
+        // the separator may not cross a newline.
         for text in [
             "Basic information follows",
             "Token rotation is due",
@@ -2773,6 +2792,57 @@ mod tests {
             "Bearer",
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bare_auth_schemes_require_length_and_digit_guards() {
+        for text in [
+            "bearer bond custodian",
+            "bearer of bad news",
+            "token revocation service",
+            "token rate-limiting-algorithm",
+            "basic authentication reviewer",
+            "Bearer abcdefghijklmnop",
+            "Token abcdefghijklmnop",
+            "Basic abcdefghijklmnop",
+            "Bearer a12345678901234",
+            "Token a12345678901234",
+            "Basic a12345678901234",
+            "Bearer ***",
+            "Token ***",
+            "Basic ***",
+        ] {
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::AUTH_HEADERS),
+                    Cow::Borrowed(_)
+                ),
+                "expected identity borrow for {text:?}"
+            );
+            assert!(
+                LogRule::AuthHeaders.spans(text).is_empty(),
+                "expected no spans for {text:?}"
+            );
+        }
+        for (text, want) in [
+            ("Bearer a123456789012345", "Bearer ***"),
+            ("Token ghp_0123456789abcdef", "Token ***"),
+            ("Basic dXNlcjpwYXNzMTIzNDU2", "Basic ***"),
+            ("basic\tdXNlcjpwYXNzMTIzNDU2", "basic\t***"),
+            ("Bearer Basic dXNlcjpwYXNzMTIzNDU2", "Bearer Basic ***"),
+            (
+                "Bearer Authorization: Bearer short",
+                "Bearer Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer short", "Authorization: Bearer ***"),
+            (
+                "Authorization: Token abcdefghijklmnop",
+                "Authorization: Token ***",
+            ),
+            ("Authorization: Basic short", "Authorization: Basic ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
         }
     }
 

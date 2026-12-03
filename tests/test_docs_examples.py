@@ -120,6 +120,17 @@ class TestApiReferenceExamples:
             == "connect dsn=postgresql://worker:***@db.internal:5432/prod"
         )
 
+    def test_scrub_log_text_auth_headers_bare_scheme_examples(self) -> None:
+        # docs/api.md's auth_headers bullet, pinned byte-exact: behind the
+        # header name the scheme identifies the credential, while a bare
+        # scheme has no frame, so the value must clear 16 UTF-8 bytes and
+        # carry an ASCII digit — prose and short credentials stay.
+        assert tors.scrub_log_text("Bearer ghp_0123456789abcdef", ["auth_headers"]) == (
+            "Bearer ***"
+        )
+        for text in ["bearer of bad news", "Basic dXNlcjpwYXNz"]:
+            assert tors.scrub_log_text(text, ["auth_headers"]) is text, text
+
     def test_scrub_log_text_extended_key_set_examples(self) -> None:
         # docs/api.md's extended-key-set examples (uri_query_creds_extended,
         # the default chain's widest key set), pinned byte-exact: the

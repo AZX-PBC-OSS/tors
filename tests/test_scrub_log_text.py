@@ -596,10 +596,18 @@ class TestAuthHeaders:
             "Authorization: Basic ***"
         )
 
-    def test_standalone_bearer_masks_but_standalone_basic_and_token_do_not(self) -> None:
-        assert scrub_log_text("sent bearer abc123 ok", AUTH) == "sent bearer *** ok"
-        # Ordinary prose must survive: only `Bearer` is a standalone scheme.
-        for text in ["Basic information follows", "Token revocation is next"]:
+    def test_bare_scheme_masks_only_guarded_credentials(self) -> None:
+        assert scrub_log_text("sent bearer abc1234567890abc ok", AUTH) == (
+            "sent bearer *** ok"
+        )
+        for text in [
+            "Basic information follows",
+            "Token revocation is next",
+            # Short credentials stay: a bare scheme has no frame to tell it
+            # apart from prose, so only a long digit-bearing value masks.
+            "Basic dXNlcjpwYXNz",
+            "sent bearer abc123 ok",
+        ]:
             assert scrub_log_text(text, AUTH) is text, text
 
     def test_the_separator_never_crosses_a_newline(self) -> None:
@@ -608,16 +616,19 @@ class TestAuthHeaders:
         assert scrub_log_text("Authorization: Bearer\tabc", AUTH) == (
             "Authorization: Bearer\t***"
         )
-        assert scrub_log_text("Bearer\tabc", AUTH) == "Bearer\t***"
-        for text in ["Authorization: Bearer\nabc", "Bearer\nabc"]:
+        assert scrub_log_text("Bearer\ta123456789012345", AUTH) == "Bearer\t***"
+        for text in [
+            "Authorization: Bearer\nabc",
+            "Bearer\na123456789012345",
+        ]:
             assert scrub_log_text(text, AUTH) is text, text
 
     def test_a_missing_value_or_header_colon_is_identity(self) -> None:
         for text in ["Authorization: Bearer", "Bearer", "Bearer "]:
             assert scrub_log_text(text, AUTH) is text, text
-        # A headerless `Authorization` is not a header; the standalone
-        # `Bearer` arm still masks its credential.
-        assert scrub_log_text("Authorization Bearer abc", AUTH) == (
+        # A headerless `Authorization` is not a header; the bare-scheme arm
+        # still masks a guarded credential behind it.
+        assert scrub_log_text("Authorization Bearer a123456789012345", AUTH) == (
             "Authorization Bearer ***"
         )
 
@@ -628,6 +639,74 @@ class TestAuthHeaders:
     def test_the_masked_frame_is_a_fixed_point(self) -> None:
         once = scrub_log_text("Authorization: Bearer abc", AUTH)
         assert scrub_log_text(once, AUTH) == once
+
+    def test_bare_scheme_prose_and_unguarded_values_survive(self) -> None:
+        for text in [
+            "bearer bond custodian",
+            "bearer of bad news",
+            "token revocation service",
+            "token rate-limiting-algorithm",
+            "basic authentication reviewer",
+            # >= 16 bytes but no ASCII digit: fails the digit guard.
+            "Bearer abcdefghijklmnop",
+            "Token abcdefghijklmnop",
+            "Basic abcdefghijklmnop",
+            # Contains an ASCII digit but only 15 bytes: fails the >= 16 guard.
+            "Bearer a12345678901234",
+            "Token a12345678901234",
+            "Basic a12345678901234",
+            # Masked bare schemes are fixed-point identities (3 bytes, no digit).
+            "Bearer ***",
+            "Token ***",
+            "Basic ***",
+        ]:
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_bare_bearer_token_and_basic_credentials_mask_when_guarded(self) -> None:
+        for text, expected in [
+            ("Bearer a123456789012345", "Bearer ***"),
+            ("Token ghp_0123456789abcdef", "Token ***"),
+            ("Basic dXNlcjpwYXNzMTIzNDU2", "Basic ***"),
+            ("basic\tdXNlcjpwYXNzMTIzNDU2", "basic\t***"),
+            ("token 9944b09199c62bcf9418ad846dd0e4bb", "token ***"),
+            ("Bearer Basic dXNlcjpwYXNzMTIzNDU2", "Bearer Basic ***"),
+            ("Bearer Authorization: Bearer short", "Bearer Authorization: Bearer ***"),
+            (f"Bearer {JWT_TOKEN}", "Bearer ***"),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+        # Bare Bearer <jwt> keeps the scheme verbatim before jwt_tokens runs.
+        assert scrub_log_text(f"Bearer {JWT_TOKEN}", ["jwt_tokens", "auth_headers"]) == (
+            "Bearer ***"
+        )
+        # Framed Authorization headers remain unconditional (short or no digit).
+        for text, expected in [
+            ("Authorization: Bearer short", "Authorization: Bearer ***"),
+            ("Authorization: Token abcdefghijklmnop", "Authorization: Token ***"),
+            ("Authorization: Basic short", "Authorization: Basic ***"),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+        # Word-glued heads and newline separators never fire.
+        for text in [
+            "aBearer a123456789012345",
+            "xToken ghp_0123456789abcdef",
+            "myBasic dXNlcjpwYXNzMTIzNDU2",
+            "Token\nghp_0123456789abcdef",
+            "Basic\ndXNlcjpwYXNzMTIzNDU2",
+        ]:
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_every_credential_in_a_mixed_line_is_masked(self) -> None:
+        # An accepted value advances the cursor to its end, not past the next
+        # candidate: rendered headers can carry several credentials on one line.
+        text = (
+            "Bearer a123456789012345 "
+            "Authorization: Token short "
+            "Basic dXNlcjpwYXNzMTIzNDU2"
+        )
+        expected = "Bearer *** Authorization: Token *** Basic ***"
+
+        assert scrub_log_text(text, AUTH) == expected
+        assert reference_scrub_log_text(text, AUTH) == expected
 
 
 class TestOauthTokens:
@@ -1004,6 +1083,30 @@ class TestProtocolAdversarialDifferential:
         actual = scrub_log_text(text, rules)
         expected = reference_scrub_log_text(text, rules)
         assert actual == expected, (text, actual, expected)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The bare arm's length guard counts UTF-8 BYTES: 9 codepoints
+            # spelling 17 bytes clear it, the same shape at 15 bytes does not.
+            ("Bearer " + "é" * 8 + "0", "Bearer ***"),
+            ("Bearer " + "é" * 7 + "0", "Bearer " + "é" * 7 + "0"),
+            # The digit guard is ASCII only: Unicode digits never clear it.
+            ("Bearer " + "\u0660" * 16, "Bearer " + "\u0660" * 16),
+            ("Bearer " + "\uff15" * 16, "Bearer " + "\uff15" * 16),
+            # The bare scheme heads keep CPython IGNORECASE's Unicode folds.
+            ("Ba\u017fic dXNlcjpwYXNzMTIzNDU2", "Ba\u017fic ***"),
+            ("To\u212aen ghp_0123456789abcdef", "To\u212aen ***"),
+            ("Bas\u0130c dXNlcjpwYXNzMTIzNDU2", "Bas\u0130c ***"),
+        ],
+    )
+    def test_bare_auth_scheme_guards_pin_their_exact_spans(
+        self, text: str, expected: str
+    ) -> None:
+        # Exact outputs, not just oracle equality: a guard bug shared with
+        # the oracle would otherwise pass the differential silently.
+        assert scrub_log_text(text, AUTH) == expected, text
+        assert reference_scrub_log_text(text, AUTH) == expected, text
 
     def test_double_quoted_conninfo_runs_and_escapes(self) -> None:
         for anchor, open_run, body, close_run in itertools.product(

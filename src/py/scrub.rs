@@ -51,7 +51,8 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// linear scans + splice under one `py.detach` — drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
-/// userinfo passwords, mask `Authorization`/`Bearer` credentials, OAuth
+/// userinfo passwords, mask `Authorization` credentials and guarded
+/// standalone `Bearer`/`Token`/`Basic` credentials, OAuth
 /// token parameters, bare JWTs and presigned-URL signatures, mask
 /// credential parameters in both spellings (URI query string and libpq
 /// keyword/value conninfo, case-insensitively, `[ \t]*` allowed around

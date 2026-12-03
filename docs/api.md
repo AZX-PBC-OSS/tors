@@ -895,11 +895,14 @@ Eleven names, one closed set:
   (`Authorization: Bearer x`), JSON/repr quoted
   (`"Authorization": "Bearer x"`, `'Authorization': 'Bearer x'`) and
   escaped (`\"Authorization\": \"Bearer x\"`), with the schemes
-  `Bearer`/`Token`/`Basic`, plus a standalone `Bearer <token>`. Header
-  name and scheme are preserved and only the value becomes `***`; the
-  scheme-to-value separator is horizontal whitespace, so a mask never
-  crosses a line. `Basic`/`Token` mask only behind the header name
-  (standalone they would fire on ordinary prose).
+  `Bearer`/`Token`/`Basic`, plus a standalone `Bearer`/`Token`/`Basic`
+  credential. Header name and scheme are preserved and only the value
+  becomes `***`; the scheme-to-value separator is horizontal whitespace, so
+  a mask never crosses a line. Behind the header name the scheme alone
+  identifies the credential; standalone there is no frame to separate it
+  from prose, so the value must also be at least 16 UTF-8 bytes long and
+  contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
+  while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
 - `oauth_tokens` — the RFC 6749 parameters `access_token`,
   `refresh_token`, `id_token` and their camelCase spellings
   (`accessToken`, `refreshToken`, `idToken`), case-insensitively, behind
