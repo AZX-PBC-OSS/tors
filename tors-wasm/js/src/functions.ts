@@ -1,0 +1,252 @@
+/**
+ * The built-in scrub, fold and unfold functions, typed for Node and Bun.
+ *
+ * Each function validates the string arguments this boundary owns — a lone surrogate
+ * has no UTF-8 spelling, so it is refused here rather than silently replaced with
+ * U+FFFD on the way into the module — then delegates to the compiled module. Every
+ * other refusal is the crate's: the preset and mode names it does not know, a
+ * numeric limit it cannot accept, a span outside the folded text.
+ */
+
+import { assertValidUtf16, reason, rejection } from "./errors.js";
+import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
+import {
+  countsOf,
+  documentOf,
+  integerOf,
+  originsOf,
+  spanListOf,
+  spansOf,
+  textOf,
+} from "./json.js";
+import type { FoldedText, PiiReport, SecretReport, SpanInput } from "./types.js";
+import { translated, wasmModule } from "./wasm.js";
+
+/** Load the compiled module on the first WASM-backed call and return its version. */
+export function version(): string {
+  return translated(() => wasmModule().version());
+}
+
+/** The log rules `scrubLogText` runs: the default preset, all rules, or a selection. */
+export type LogRules = "default" | "all" | readonly LogRuleName[];
+
+/** The secret rules `scrubSecrets` runs: the default preset, all rules, or a selection. */
+export type SecretRules = "default" | "all" | readonly SecretRuleName[];
+
+/** A table mode `foldWithOffsets` folds under. */
+export type FoldMode = "ascii_printable" | "default_ignorable" | "minimal" | "renderless";
+
+/** A table mode `stripInvisible` deletes under. */
+export type StripMode = "default_ignorable" | "minimal" | "renderless";
+
+/**
+ * Scrub the credential material an exception text carries.
+ *
+ * `rules` absent or `"default"` runs the high-precision default set; `"all"` adds the
+ * opt-in truncated-PEM lane; an array selects exactly the named rules.
+ */
+export function scrubLogText(text: string, rules?: LogRules): string {
+  assertValidUtf16(text, "text");
+  return translated(() => wasmModule().scrub_log_text(text, presetOrList(rules)));
+}
+
+/**
+ * Replace each vendor secret matched by `rules` with a correlation token.
+ *
+ * The token keeps the rule's head and hashes the secret under `salt`, so the same
+ * secret scrubs to the same token across log lines.
+ */
+export function scrubSecrets(text: string, rules?: SecretRules, salt?: string): string {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(salt, "salt");
+  return translated(() => wasmModule().scrub_secrets(text, presetOrList(rules), salt ?? null));
+}
+
+/** {@link scrubSecrets}, plus what fired and the spans it replaced in the input. */
+export function scrubSecretsReport(
+  text: string,
+  rules?: SecretRules,
+  salt?: string,
+): SecretReport {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(salt, "salt");
+  const answer = translated(() =>
+    wasmModule().scrub_secrets_report_json(text, presetOrList(rules), salt ?? null),
+  );
+  const operation = "scrubSecretsReport";
+  const report = documentOf(answer, operation);
+  return {
+    text: textOf(report, "text", operation),
+    redacted: countsOf(report, "redacted", operation),
+    spans: spansOf(report, "spans", operation),
+  };
+}
+
+/**
+ * Replace the contact material, credential material and opt-in structured
+ * identifiers matched by `rules` with correlation tokens.
+ *
+ * `rules` absent runs the contact rules plus the keys rule; the structured
+ * identifiers are opt-in, so a caller redacting card or SSN text passes
+ * `PII_RULES_STRUCTURED` or `PII_RULES_ALL`. `families` narrows the keys rule to the
+ * named provider families; absent means every family, and an empty selection is
+ * refused rather than silently redacting nothing.
+ */
+export function scrubPii(
+  text: string,
+  rules?: readonly PiiRuleName[],
+  salt?: string,
+  families?: readonly string[],
+): string {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(salt, "salt");
+  return translated(() =>
+    wasmModule().scrub_pii(
+      text,
+      listJson(rules, "rules"),
+      salt ?? null,
+      listJson(families, "families"),
+    ),
+  );
+}
+
+/** {@link scrubPii}, plus what fired, what the family selection skipped, and the spans. */
+export function scrubPiiReport(
+  text: string,
+  rules?: readonly PiiRuleName[],
+  salt?: string,
+  families?: readonly string[],
+): PiiReport {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(salt, "salt");
+  const answer = translated(() =>
+    wasmModule().scrub_pii_report_json(
+      text,
+      listJson(rules, "rules"),
+      salt ?? null,
+      listJson(families, "families"),
+    ),
+  );
+  const operation = "scrubPiiReport";
+  const report = documentOf(answer, operation);
+  return {
+    text: textOf(report, "text", operation),
+    redacted: countsOf(report, "redacted", operation),
+    skipped: countsOf(report, "skipped", operation),
+    spans: spansOf(report, "spans", operation),
+  };
+}
+
+/**
+ * Does the text hold a scalar that renders as something other than whitespace?
+ *
+ * This is the "has ink" question a log line answers before it is worth shipping:
+ * whitespace and invisible formatting characters alone are not ink.
+ */
+export function hasVisibleInk(text: string): boolean {
+  assertValidUtf16(text, "text");
+  return translated(() => wasmModule().has_visible_ink(text));
+}
+
+/** Delete every scalar `mode`'s table marks as invisible; absent means `"renderless"`. */
+export function stripInvisible(text: string, mode?: StripMode): string {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(mode, "mode");
+  return translated(() => wasmModule().strip_invisible(text, mode ?? null));
+}
+
+/**
+ * Fold the text under a table `mode` — absent means `"ascii_printable"` — and report
+ * how to map a span back to the source.
+ *
+ * Folding is what defeats an attacker's evasion via invisible characters: detection
+ * runs over the folded text, and {@link unfoldSpans} maps what fired back onto the
+ * original. `maxChars` bounds the folded output; a limit that is negative, fractional,
+ * non-finite or above `u32::MAX` is `invalid_argument`, while exceeding a *valid* limit
+ * is `char_limit_exceeded`.
+ */
+export function foldWithOffsets(text: string, mode?: FoldMode, maxChars?: number): FoldedText {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(mode, "mode");
+  const answer = translated(() =>
+    wasmModule().fold_with_offsets_json(text, mode ?? null, maxChars ?? null),
+  );
+  const operation = "foldWithOffsets";
+  const folded = documentOf(answer, operation);
+  return {
+    text: textOf(folded, "text", operation),
+    utf16Length: integerOf(folded, "utf16_length", operation),
+    origins: originsOf(folded, operation),
+  };
+}
+
+/**
+ * Map spans found in a {@link foldWithOffsets} result back to the source text.
+ *
+ * Pass the object `foldWithOffsets` returned, unmodified: it carries the folded
+ * length an identity fold has no origin map to derive. Every span must be non-empty
+ * and inside the folded text, or the call is `invalid_argument`.
+ */
+export function unfoldSpans<T extends SpanInput>(
+  folded: FoldedText,
+  spans: readonly T[],
+): SpanInput[] {
+  assertValidUtf16(folded.text, "folded.text");
+  const document = JSON.stringify({
+    text: folded.text,
+    utf16_length: folded.utf16Length,
+    origins: folded.origins,
+  });
+  const spansJson = spanInputJson(spans);
+  const answer = translated(() => wasmModule().unfold_spans_json(document, spansJson));
+  return spanListOf(answer, "unfoldSpans");
+}
+
+/**
+ * The bare preset word or the JSON selection the crate's rule argument reads.
+ *
+ * The preset words are not JSON strings: the module accepts the bare word `default`
+ * or `all`, so quoting either would be `invalid_json`.
+ */
+function presetOrList(rules: "default" | "all" | readonly string[] | undefined): string | null {
+  if (rules === undefined) {
+    return null;
+  }
+  if (typeof rules === "string") {
+    assertValidUtf16(rules, "rules");
+    return rules;
+  }
+  return listJson(rules, "rules");
+}
+
+/** The span list as JSON, with serialization failures kept inside the error contract. */
+function spanInputJson(spans: readonly SpanInput[]): string {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(spans);
+  } catch (cause) {
+    throw rejection("invalid_json", `the spans have no JSON spelling: ${reason(cause)}`, cause);
+  }
+  if (text === undefined) {
+    throw rejection("invalid_json", "the spans have no JSON spelling: JSON writes no value for them");
+  }
+  return text;
+}
+
+/** A name selection as the JSON array the crate reads, or absent. */
+function listJson(names: readonly string[] | undefined, argument: string): string | null {
+  if (names === undefined) {
+    return null;
+  }
+  for (const name of names) {
+    assertValidUtf16(name, argument);
+  }
+  return JSON.stringify(names);
+}
+
+/** Refuse a lone surrogate in an optional string argument that is present. */
+function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
+  if (value !== undefined) {
+    assertValidUtf16(value, argument);
+  }
+}

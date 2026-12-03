@@ -1,0 +1,112 @@
+# `@azx-pbc/tors`
+
+Redaction, secret and PII scrubbing, and evasion-resistant folding for Node and Bun —
+the WebAssembly binding of [`tors-core`](https://github.com/AZX-PBC-OSS/tors), with the
+same rules and digests as the Python `tors` package and UTF-16 offsets for JavaScript.
+
+## Install
+
+```sh
+npm install @azx-pbc/tors
+```
+
+`engines`: Node `>=22`, Bun `>=1.2`. The package has no runtime dependencies.
+
+## Scrub
+
+```ts
+import { scrubLogText, scrubSecrets, scrubSecretsReport, scrubPii } from "@azx-pbc/tors";
+
+scrubLogText("GET /login?password=hunter2");      // "GET /login?password=***"
+scrubSecrets("AKIAIOSFODNN7EXAMPLE");             // "AKIA~d46f248e6407"
+scrubPii("george@example.com");                   // "@example.com~3efaacf93a33"
+
+const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
+report.text;             // "🔐 AKIA~d46f248e6407"
+report.redacted;         // { aws_access_key: 1 }
+report.spans[0];         // { type: "aws_access_key", start: 3, end: 23 }
+```
+
+The same secret scrubs to the same correlation token, so occurrences stay linked across
+log lines without the secret itself leaving the process. Pass `salt` to change the digest's
+domain separation; the token keeps the rule's head (`AKIA~…`) so the kind stays readable.
+
+Presets are exported as constants and run without loading WebAssembly:
+
+```ts
+import { LOG_RULES_DEFAULT, PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
+
+scrubLogText(line, "default");       // LOG_RULES_DEFAULT
+scrubLogText(line, "all");           // LOG_RULES_ALL, adds the truncated-PEM lane
+scrubLogText(line, ["uri_query_creds"]);
+scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
+```
+
+## Fold, then detect
+
+An attacker hides a credential behind invisible characters so a pattern match misses it.
+Folding deletes what a renderer never shows, detection runs over the folded text, and
+`unfoldSpans` maps what fired back onto the original:
+
+```ts
+import { foldWithOffsets, scrubSecretsReport, unfoldSpans } from "@azx-pbc/tors";
+
+const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
+const folded = foldWithOffsets(source, "renderless"); // { text, utf16Length, origins }
+const report = scrubSecretsReport(folded.text);
+const [span] = unfoldSpans(folded, report.spans);
+source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
+```
+
+Every offset is a **UTF-16 code-unit** offset — what a JavaScript string indexes with — so
+`slice` is exact for ASCII, BMP multibyte and astral text alike. Pass the object
+`foldWithOffsets` returned straight to `unfoldSpans`: it carries the folded length an
+identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?)`
+bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the "is this line
+worth shipping" question.
+
+## Errors
+
+Every failure is a `TorsError` with a stable `code`. Match on the code, not the message:
+
+```ts
+import { TorsError, foldWithOffsets, scrubLogText } from "@azx-pbc/tors";
+
+try {
+  scrubLogText("\ud800");           // an unpaired surrogate has no UTF-8 spelling
+} catch (error) {
+  if (error instanceof TorsError && error.code === "argument_not_utf8") {
+    // the string is not well-formed UTF-16
+  }
+}
+
+foldWithOffsets("abc", undefined, -1);   // invalid_argument
+foldWithOffsets("abc", undefined, 2);    // char_limit_exceeded
+```
+
+The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
+`invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
+`internal_error`, plus `wasm_unavailable`, `wasm_error` and `unsupported_runtime` for the
+binding itself.
+
+## Runtimes and bundling
+
+The module is a `wasm-pack --target nodejs` build, so it runs on Node and Bun and loads
+on the first call that needs it — importing the package and reading `VERSION` or a preset
+constant instantiates no WebAssembly. A browser, Edge or service-worker build resolves the
+manifest's `browser` condition, which throws `TorsError("unsupported_runtime", …)` at
+import.
+
+If you bundle the package, keep it external so `dist/pkg/` travels beside it:
+`serverExternalPackages: ["@azx-pbc/tors"]` in `next.config.*`, or
+`external: ["@azx-pbc/tors"]` in esbuild, Vite and Bun. A bundled build that inlined it
+fails with `wasm_unavailable` and the same instruction in its message.
+
+## Building from a source checkout
+
+```sh
+wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release
+npm --prefix tors-wasm/js ci
+npm --prefix tors-wasm/js run build
+npm --prefix tors-wasm/js test
+```
