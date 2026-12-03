@@ -156,6 +156,16 @@ test("every rule kind compiles and redacts what it declares", () => {
         "the trigger phrase and its separator are kept; only the value is redacted",
       );
       assert.equal(redactor.scrub("?password=hunter2&x=1"), "?password=***&x=1");
+      assert.equal(
+        redactor.scrub('password="hunter2"'),
+        'password="***"',
+        "quoted kv redaction preserves the surrounding quotes",
+      );
+      assert.equal(
+        redactor.scrub('password=""'),
+        'password=""',
+        "empty quoted kv values are left untouched",
+      );
     },
   );
 });

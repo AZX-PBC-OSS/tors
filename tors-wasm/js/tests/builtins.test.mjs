@@ -40,6 +40,14 @@ const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
 
 test("scrubLogText redacts the default rules and only adds the truncated-PEM lane under all", () => {
   assert.equal(scrubLogText("password=hunter2"), "password=***");
+  assert.equal(
+    scrubLogText('{"access_token": "\\u005asecret\\/123", "client_secret": "s3cr3t"}'),
+    '{"access_token": "***", "client_secret": "***"}',
+  );
+  assert.equal(
+    scrubLogText("GET /cb?aws_secret_access_key=abc123&ok=1"),
+    "GET /cb?aws_secret_access_key=***&ok=1",
+  );
 
   const line = `password=hunter2 ${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
   const byDefault = scrubLogText(line);
