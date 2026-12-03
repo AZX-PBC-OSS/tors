@@ -463,6 +463,10 @@ LOG_RULES_ALL: tuple[LogRuleName, ...]
 #   "ascii_printable"   keeps only 0x20..=0x7E.
 #   "nfkc_invisible"    drops "minimal", then per-scalar NFKC (and folds
 #                       U+3002 to "." unless fold_fullstop=False).
+#   "nfkc_renderless"   drops everything that renders nothing, then
+#                       per-scalar NFKC (dropping renderless expansions),
+#                       folds the Turkish dotted/dotless I (U+0130/U+0131)
+#                       to "i", and folds U+3002 like "nfkc_invisible".
 class FoldedText:
     """A folded text plus its offset map back to the source string.
 
@@ -492,18 +496,19 @@ def strip_invisible(
 ) -> str: ...
 # Folds text under the mode and (by default) reports each output
 # character's source index in .origins. fold_fullstop=None resolves to
-# True for "nfkc_invisible" and False for every other mode; passing True
-# explicitly with a non-NFKC mode raises ValueError. max_chars bounds the
-# folded output's character count and raises ValueError at the cap (checked
-# inside the per-scalar NFKC expansion loop, so an 18x U+FDFA expansion
-# aborts instead of being materialized). Pure-ASCII input that the mode
-# drops nothing from reuses the argument as .text (.text is text,
-# .origins is None).
+# True for the NFKC modes ("nfkc_invisible", "nfkc_renderless") and False
+# for every other mode; passing True explicitly with a non-NFKC mode raises
+# ValueError. max_chars bounds the folded output's character count and
+# raises ValueError at the cap (checked inside the per-scalar NFKC expansion
+# loop, so an 18x U+FDFA expansion aborts instead of being materialized).
+# Pure-ASCII input that the mode drops nothing from reuses the argument as
+# .text (.text is text, .origins is None).
 def fold_with_offsets(
     text: str,
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",

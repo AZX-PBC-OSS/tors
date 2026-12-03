@@ -491,9 +491,8 @@
 //!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
 //!   `cargo tree` check over the library graph.
 //! - `fold` — the `unicode-normalization` dependency the evasion-resistant
-//!   folding core's `nfkc_invisible` mode builds on (part of `full`, never
-//!   part of the lean graph; the fold core's table-only modes ride on
-//!   `redaction`).
+//!   folding core's NFKC modes build on (part of `full`, never part of the
+//!   lean graph; the fold core's table-only modes ride on `redaction`).
 //! - `documents` — the document-format extraction cores plus their engines.
 //! - `python` — the pyo3 binding layer; `extension-module` adds maturin's
 //!   extension-module build on top (the default set is
@@ -586,8 +585,8 @@ pub mod pii_impl;
 // The evasion-resistant folding core: the table-only modes (`minimal`,
 // `default_ignorable`, `renderless`, `ascii_printable`) are pure table work
 // with no dependency of their own, so they ride on `redaction` (the lean
-// WASM-safe graph must ship them); `nfkc_invisible` needs the UCD
-// normalization tables and is compiled only under `fold`.
+// WASM-safe graph must ship them); the NFKC modes need the UCD normalization
+// tables and are compiled only under `fold`.
 #[cfg(feature = "redaction")]
 pub mod fold_impl;
 // The generated Unicode 16.0.0 printable-scalar table the folding core's

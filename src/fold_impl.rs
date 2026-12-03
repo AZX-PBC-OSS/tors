@@ -17,7 +17,7 @@
 //!
 //! # Modes
 //!
-//! Five modes, each a fixed table or transformation, no configuration:
+//! Six modes, each a fixed table or transformation, no configuration:
 //!
 //! - `minimal` strips exactly eight codepoints — `U+200B..=U+200F`,
 //!   `U+2060`, `U+FEFF`, `U+00AD` — and changes nothing else.
@@ -38,6 +38,14 @@
 //!   then applies per-scalar Unicode 16.0.0 NFKC, optionally mapping the
 //!   ideographic full stop `U+3002` to `.` so a fullwidth sentence end folds
 //!   to the ASCII one a regex-shaped detector expects.
+//! - `nfkc_renderless` (behind the `fold` feature) is the combined mode: it
+//!   drops every renderless scalar, then applies per-scalar NFKC and drops
+//!   any renderless scalar an expansion produces, maps the Turkish dotted
+//!   and dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (like
+//!   `nfkc_invisible`) optionally folds the ideographic full stop. Every
+//!   non-printable separator is dropped exactly as `renderless` drops it
+//!   (`U+00A0` included), while printable NFKC expansions (`ﬁ` -> `fi`)
+//!   survive whole.
 //!
 //! # Tables
 //!
@@ -76,8 +84,8 @@
 //! The table-only modes ride on the `redaction` feature (this module's
 //! owner): they are pure table lookups with no dependency of their own, which
 //! is what lets a lean WASM-safe `redaction,utf16` build ship them without
-//! pulling `unicode-normalization`. `nfkc_invisible` needs the UCD
-//! normalization tables and is therefore behind `fold`, the feature that
+//! pulling `unicode-normalization`. The NFKC modes need the UCD
+//! normalization tables and are therefore behind `fold`, the feature that
 //! carries that dependency.
 
 use std::borrow::Cow;
@@ -128,7 +136,7 @@ const NON_DI_BLANK_FILLERS: [u32; 4] = [0x2800, 0x16FE4, 0x13441, 0x13442];
 /// Ignorable, that still render nothing on their own.
 const NON_DI_JOINERS: [u32; 7] = [0x2D7F, 0x1107F, 0x113D0, 0x11A47, 0x11A99, 0x11F42, 0x1BC9D];
 
-/// The ideographic full stop, folded to `.` by `nfkc_invisible` when
+/// The ideographic full stop, folded to `.` by the NFKC modes when
 /// `fold_fullstop` is on.
 #[cfg(feature = "fold")]
 const IDEOGRAPHIC_FULL_STOP: char = '\u{3002}';
@@ -153,7 +161,11 @@ fn is_default_ignorable(c: char) -> bool {
 
 /// Whether `c` is a Unicode 16.0.0 printable scalar (the `str.isprintable()`
 /// set: no Other or Separator category, ASCII space excepted).
-fn is_printable(c: char) -> bool {
+///
+/// Crate-visible as the crate's single printability oracle over
+/// [`PRINTABLE_RANGES`]: a surface that needs the `str.isprintable()` set
+/// shares this table instead of growing a second one.
+pub(crate) fn is_printable(c: char) -> bool {
     in_ranges(c as u32, PRINTABLE_RANGES)
 }
 
@@ -213,7 +225,7 @@ impl StripMode {
     }
 }
 
-/// The five modes `fold_with_offsets` accepts.
+/// The six modes `fold_with_offsets` accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// One of the table-only stripping rules, with offsets.
@@ -225,12 +237,19 @@ pub enum Mode {
     /// one that carries the `unicode-normalization` dependency.
     #[cfg(feature = "fold")]
     NfkcInvisible,
+    /// Drop every renderless scalar, then per-scalar NFKC (dropping any
+    /// renderless expansion), folding the Turkish dotted/dotless I to ASCII
+    /// `i` and optionally the ideographic full stop. Compiled only under the
+    /// `fold` feature, like [`Mode::NfkcInvisible`].
+    #[cfg(feature = "fold")]
+    NfkcRenderless,
 }
 
 /// The accepted `fold_with_offsets` mode names, in documentation order.
 #[cfg(feature = "fold")]
 pub const MODE_NAMES: &[&str] = &[
     "nfkc_invisible",
+    "nfkc_renderless",
     "renderless",
     "default_ignorable",
     "minimal",
@@ -238,8 +257,8 @@ pub const MODE_NAMES: &[&str] = &[
 ];
 
 /// The accepted `fold_with_offsets` mode names, in documentation order. This
-/// build carries the table-only modes: `nfkc_invisible` is compiled only
-/// under the `fold` feature.
+/// build carries the table-only modes: the NFKC modes are compiled only under
+/// the `fold` feature.
 #[cfg(not(feature = "fold"))]
 pub const MODE_NAMES: &[&str] = &[
     "renderless",
@@ -249,8 +268,7 @@ pub const MODE_NAMES: &[&str] = &[
 ];
 
 impl Mode {
-    /// Parse one of [`MODE_NAMES`] (or `nfkc_invisible` when this build
-    /// carries the `fold` feature); `None` for anything else.
+    /// Parse one of [`MODE_NAMES`]; `None` for anything else.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "renderless" => Some(Mode::Strip(StripMode::Renderless)),
@@ -259,18 +277,20 @@ impl Mode {
             "ascii_printable" => Some(Mode::AsciiPrintable),
             #[cfg(feature = "fold")]
             "nfkc_invisible" => Some(Mode::NfkcInvisible),
+            #[cfg(feature = "fold")]
+            "nfkc_renderless" => Some(Mode::NfkcRenderless),
             _ => None,
         }
     }
 
-    /// Whether `fold_fullstop` means something in this mode (`nfkc_invisible`
-    /// is the only one that folds anything to the ASCII full stop). The pyo3
-    /// layer resolves `fold_fullstop=None` from this.
+    /// Whether `fold_fullstop` means something in this mode (only the NFKC
+    /// modes fold anything to the ASCII full stop). The pyo3 layer resolves
+    /// `fold_fullstop=None` from this.
     pub fn folds_fullstop(self) -> bool {
         match self {
             Mode::Strip(_) | Mode::AsciiPrintable => false,
             #[cfg(feature = "fold")]
-            Mode::NfkcInvisible => true,
+            Mode::NfkcInvisible | Mode::NfkcRenderless => true,
         }
     }
 }
@@ -309,9 +329,10 @@ impl std::fmt::Display for FoldError {
             FoldError::MaxCharsExceeded { max } => {
                 write!(f, "folded output exceeds max_chars ({max})")
             }
-            FoldError::FullstopRequiresNfkc => {
-                write!(f, "fold_fullstop=True requires mode='nfkc_invisible'")
-            }
+            FoldError::FullstopRequiresNfkc => write!(
+                f,
+                "fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'"
+            ),
         }
     }
 }
@@ -357,7 +378,7 @@ pub fn has_visible_ink(text: &str) -> bool {
 /// `tors.fold_with_offsets`'s core: fold `text` under `mode`, reporting each
 /// output character's source index unless `with_offsets` is false.
 ///
-/// `fold_fullstop` is only meaningful for `nfkc_invisible`; passing it `true`
+/// `fold_fullstop` is only meaningful for the NFKC modes; passing it `true`
 /// for any other mode is [`FoldError::FullstopRequiresNfkc`] rather than a
 /// silently ignored argument. `max_chars` bounds the folded output's length
 /// (see the module docs' expansion-bomb section).
@@ -377,7 +398,21 @@ pub fn fold_with_offsets(
             fold_table(text, |c| !is_ascii_printable(c), max_chars, with_offsets)
         }
         #[cfg(feature = "fold")]
-        Mode::NfkcInvisible => fold_nfkc(text, fold_fullstop, max_chars, with_offsets),
+        Mode::NfkcInvisible => fold_nfkc(
+            text,
+            NfkcRules::Invisible,
+            fold_fullstop,
+            max_chars,
+            with_offsets,
+        ),
+        #[cfg(feature = "fold")]
+        Mode::NfkcRenderless => fold_nfkc(
+            text,
+            NfkcRules::Renderless,
+            fold_fullstop,
+            max_chars,
+            with_offsets,
+        ),
     }
 }
 
@@ -440,27 +475,80 @@ fn fold_table(
     })
 }
 
-/// The `nfkc_invisible` fold: drop the `minimal` set, then normalize each
-/// remaining scalar to NFKC, optionally folding `U+3002` to `.`.
+/// The per-scalar NFKC rule sets behind the two NFKC modes. The loop is
+/// shared: the modes differ only in what they drop and whether they fold the
+/// Turkish I outliers, so the offset-map, expansion-cap, and identity logic
+/// exist once.
+#[cfg(feature = "fold")]
+#[derive(Clone, Copy)]
+enum NfkcRules {
+    /// `nfkc_invisible`: drop the `minimal` set from the input only.
+    Invisible,
+    /// `nfkc_renderless`: drop every renderless scalar from the input and
+    /// from each expansion, and fold the Turkish dotted/dotless I to `i`.
+    Renderless,
+}
+
+#[cfg(feature = "fold")]
+impl NfkcRules {
+    /// Whether `text` is a pure-ASCII input this rule set folds to itself.
+    fn ascii_identity(self, text: &str) -> bool {
+        match self {
+            // No ASCII scalar is in the `minimal` set, and NFKC is the
+            // identity on ASCII.
+            NfkcRules::Invisible => text.is_ascii(),
+            // Every non-printable ASCII scalar is renderless, so only the
+            // printable ASCII range folds to itself.
+            NfkcRules::Renderless => text.bytes().all(|b| is_ascii_printable(char::from(b))),
+        }
+    }
+
+    /// Whether the mode drops `c` on input.
+    fn drops(self, c: char) -> bool {
+        match self {
+            NfkcRules::Invisible => is_minimal(c),
+            NfkcRules::Renderless => is_renderless(c),
+        }
+    }
+
+    /// Whether an expansion product that [`Self::drops`] accepts is dropped
+    /// too. `nfkc_invisible` keeps expansions whole (its NFKC output is
+    /// pinned to contain no `minimal` scalar); `nfkc_renderless` must not let
+    /// a blank expansion product leak back in.
+    fn drops_expansion_products(self) -> bool {
+        matches!(self, NfkcRules::Renderless)
+    }
+
+    /// Whether the Turkish dotted/dotless I fold to ASCII `i`.
+    fn folds_turkish_i(self) -> bool {
+        matches!(self, NfkcRules::Renderless)
+    }
+}
+
+/// The NFKC fold shared by `nfkc_invisible` and `nfkc_renderless`: drop the
+/// rule set's input scalars, normalize each remaining scalar to NFKC, and
+/// optionally fold `U+3002` to `.` (plus, for the renderless rule set, drop
+/// renderless expansion products and fold the Turkish dotted/dotless I to
+/// `i`).
 ///
 /// Per-**scalar** normalization is deliberate: it keeps the output character
 /// count predictable from the input (no cross-scalar composition can merge
 /// characters), which is what makes the offset map and the expansion cap
 /// simple to reason about. The cost is that a decomposed sequence is not
-/// recomposed across the boundary — `nfkc_invisible` is an evasion-resistant
-/// folding, not a Unicode normalization form, and `tors.nfkc` is the surface
-/// for the latter.
+/// recomposed across the boundary — these are evasion-resistant foldings, not
+/// a Unicode normalization form, and `tors.nfkc` is the surface for the
+/// latter.
 #[cfg(feature = "fold")]
 fn fold_nfkc(
     text: &str,
+    rules: NfkcRules,
     fold_fullstop: bool,
     max_chars: Option<usize>,
     with_offsets: bool,
 ) -> Result<Folded<'_>, FoldError> {
-    // Pure-ASCII input folds to itself: no ASCII scalar is in the `minimal`
-    // set, NFKC is the identity on ASCII, and the full stop this mode folds
-    // is non-ASCII. Checked first, before the early return.
-    if text.is_ascii() {
+    // Checked first, before the early return: the cap bounds the output even
+    // when the fold is the identity.
+    if rules.ascii_identity(text) {
         check_cap(text.len(), max_chars)?;
         return Ok(Folded {
             text: Cow::Borrowed(text),
@@ -478,14 +566,27 @@ fn fold_nfkc(
     let mut expansion = String::new();
     let mut chars = 0usize;
     for (index, c) in text.chars().enumerate() {
-        if is_minimal(c) {
+        if rules.drops(c) {
             continue;
         }
         expansion.clear();
         expansion.extend(std::iter::once(c).nfkc());
         for expanded in expansion.chars() {
-            let expanded = if fold_fullstop && expanded == IDEOGRAPHIC_FULL_STOP {
+            // NFKC may rewrite a scalar into a sequence: drop any expansion
+            // product the rule set removes, so a blank cannot leak back in
+            // after the input scalar was kept.
+            if rules.drops_expansion_products() && rules.drops(expanded) {
+                continue;
+            }
+            let folded = if fold_fullstop && expanded == IDEOGRAPHIC_FULL_STOP {
                 ASCII_FULL_STOP
+            } else if rules.folds_turkish_i() && matches!(expanded, '\u{0130}' | '\u{0131}') {
+                // Unicode simple case-folding outliers NFKC leaves
+                // non-ASCII: both Turkish I spellings fold to the ASCII
+                // letter, so `admİn` and `admın` both reach the `admin` a
+                // detector scans for. Every other letter keeps its case
+                // (this is a case-outlier fold, not `str.casefold`).
+                'i'
             } else {
                 expanded
             };
@@ -493,7 +594,7 @@ fn fold_nfkc(
             // output grows past it: an 18x NFKC bomb aborts at `max_chars`
             // instead of allocating its whole expansion.
             check_cap(chars + 1, max_chars)?;
-            out.push(expanded);
+            out.push(folded);
             if let Some(origins) = origins.as_mut() {
                 origins.push(index);
             }
@@ -501,10 +602,15 @@ fn fold_nfkc(
         }
     }
     if out == text {
-        // This is a true identity, not a rewrite that happens to compare
-        // equal: NFKC output is stable, no expansion produces a minimal
-        // scalar (pinned exhaustively below), and fullstop folding leaves no
-        // U+3002 behind. Hand back the input rather than an equal owned copy.
+        // A true identity, not a rewrite that happens to compare equal: NFKC
+        // expansions are never empty, `out` holds only scalars the rule set
+        // keeps, and no expansion can reintroduce a dropped scalar (the
+        // renderless lane filters expansion products; the invisible lane's
+        // NFKC output is pinned to contain no minimal scalar). The full stop
+        // and Turkish I rewrites change the text, so equality means neither
+        // fired. Hand back the input rather than an equal owned copy: folded
+        // indices are then source indices and the offset vector would carry
+        // no information.
         return Ok(Folded {
             text: Cow::Borrowed(text),
             origins: None,
@@ -788,10 +894,15 @@ mod tests {
         for name in STRIP_MODE_NAMES {
             assert!(StripMode::from_name(name).is_some(), "{name}");
         }
-        assert_eq!(MODE_NAMES.len(), if cfg!(feature = "fold") { 5 } else { 4 });
+        assert_eq!(MODE_NAMES.len(), if cfg!(feature = "fold") { 6 } else { 4 });
         for name in MODE_NAMES {
             assert!(Mode::from_name(name).is_some(), "{name}");
         }
+        #[cfg(feature = "fold")]
+        assert_eq!(
+            Mode::from_name("nfkc_renderless"),
+            Some(Mode::NfkcRenderless)
+        );
         assert_eq!(Mode::from_name("nfkc"), None);
         assert_eq!(StripMode::from_name("ascii_printable"), None);
     }
@@ -820,12 +931,14 @@ mod tests {
         }
 
         #[test]
-        fn fullstop_folding_is_opt_out_for_the_mode_that_owns_it() {
-            assert_eq!(fold("\u{3002}", Mode::NfkcInvisible), "\u{3002}");
-            let dotted = fold_with_offsets("\u{3002}x", Mode::NfkcInvisible, true, None, true)
-                .expect("uncapped fold");
-            assert_eq!(dotted.text, ".x");
-            assert_eq!(dotted.origins.expect("offsets requested"), vec![0, 1]);
+        fn fullstop_folding_is_opt_out_for_the_modes_that_own_it() {
+            for mode in [Mode::NfkcInvisible, Mode::NfkcRenderless] {
+                assert_eq!(fold("\u{3002}", mode), "\u{3002}");
+                let dotted =
+                    fold_with_offsets("\u{3002}x", mode, true, None, true).expect("uncapped fold");
+                assert_eq!(dotted.text, ".x");
+                assert_eq!(dotted.origins.expect("offsets requested"), vec![0, 1]);
+            }
         }
 
         #[test]
@@ -905,9 +1018,12 @@ mod tests {
             // `out == text` may discard the origin map only if no scalar
             // dropped before normalization can be reintroduced by another
             // scalar's expansion. Exhaustively pin that closure property
-            // against the held normalization tables. The full stop needs no
-            // analogous check: every expansion passes through its rewrite,
-            // so no U+3002 survives to reach the identity comparison.
+            // against the held normalization tables: it is the
+            // `NfkcRules::Invisible` lane's half of the shared fold's
+            // identity argument (the renderless lane filters expansion
+            // products). The full stop needs no analogous check: every
+            // expansion passes through its rewrite, so no U+3002 survives to
+            // reach the identity comparison.
             let mut normalized = String::new();
             for cp in 0..=char::MAX as u32 {
                 let Some(c) = char::from_u32(cp) else {
@@ -932,6 +1048,171 @@ mod tests {
                 .expect("uncapped fold");
             assert!(matches!(folded.text, Cow::Borrowed(_)));
             assert_eq!(folded.origins, None);
+        }
+    }
+
+    #[cfg(feature = "fold")]
+    mod nfkc_renderless {
+        use super::*;
+
+        #[test]
+        fn drops_every_renderless_class_and_keeps_printable_expansions() {
+            for c in [
+                '\u{3164}',
+                '\u{FFA0}',
+                '\u{115F}',
+                '\u{1160}', // Hangul fillers
+                '\u{2800}',
+                '\u{16FE4}',
+                '\u{13441}',
+                '\u{13442}', // blank fillers
+                '\u{200B}',
+                '\u{00AD}',
+                '\u{034F}', // minimal / DI
+                '\u{202E}',
+                '\u{2066}', // bidi format controls
+                '\t',
+                '\n',
+                '\0',
+                '\u{7F}',
+                '\u{85}', // C0 / DEL / C1
+                '\u{2028}',
+                '\u{2029}', // Zl / Zp
+            ] {
+                assert_eq!(
+                    fold(&c.to_string(), Mode::NfkcRenderless),
+                    "",
+                    "U+{:04X} renders nothing",
+                    c as u32
+                );
+            }
+            assert_eq!(
+                fold("a\u{3164}\u{2800}b\u{200B}c", Mode::NfkcRenderless),
+                "abc"
+            );
+            // A non-breaking space is renderless as an input scalar (a
+            // non-printable separator), so it is dropped the same way
+            // `renderless` drops it — not rewritten to an ASCII space.
+            assert_eq!(fold("pass\u{00A0}word", Mode::NfkcRenderless), "password");
+            // Printable NFKC expansions survive whole.
+            assert_eq!(fold("\u{FB01}", Mode::NfkcRenderless), "fi");
+            assert_eq!(fold("\u{FDFA}", Mode::NfkcRenderless).chars().count(), 18);
+        }
+
+        #[test]
+        fn folds_turkish_i_outliers_and_nfkc_lookalikes() {
+            assert_eq!(fold("\u{0130}", Mode::NfkcRenderless), "i", "İ");
+            assert_eq!(fold("\u{0131}", Mode::NfkcRenderless), "i", "ı");
+            assert_eq!(fold("\u{212A}", Mode::NfkcRenderless), "K", "K");
+            assert_eq!(fold("\u{017F}", Mode::NfkcRenderless), "s", "ſ");
+            assert_eq!(
+                fold("\u{FF21}\u{FF22}\u{FF23}", Mode::NfkcRenderless),
+                "ABC"
+            );
+            assert_eq!(fold("adm\u{0130}n", Mode::NfkcRenderless), "admin");
+            assert_eq!(fold("adm\u{0131}n", Mode::NfkcRenderless), "admin");
+            // Only the outliers are case-folded: ordinary case is preserved.
+            assert_eq!(
+                fold("Istanbul ISTANBUL", Mode::NfkcRenderless),
+                "Istanbul ISTANBUL"
+            );
+        }
+
+        #[test]
+        fn pure_ascii_printable_is_borrowed_and_ascii_controls_are_dropped() {
+            let folded =
+                fold_with_offsets("plain ascii", Mode::NfkcRenderless, true, Some(11), true)
+                    .expect("cap exactly fits");
+            assert!(matches!(folded.text, Cow::Borrowed(_)));
+            assert_eq!(folded.origins, None);
+            assert_eq!(folded.chars, 11);
+            assert_eq!(
+                fold_with_offsets("plain ascii", Mode::NfkcRenderless, true, Some(10), true)
+                    .unwrap_err(),
+                FoldError::MaxCharsExceeded { max: 10 }
+            );
+            // An ASCII control is renderless, so the fast path is skipped and
+            // the control is dropped with exact source offsets.
+            let dropped = fold_with_offsets("a\tb", Mode::NfkcRenderless, false, None, true)
+                .expect("uncapped fold");
+            assert_eq!(dropped.text, "ab");
+            assert_eq!(dropped.origins.expect("offsets requested"), vec![0, 2]);
+        }
+
+        #[test]
+        fn max_chars_aborts_inside_the_expansion_loop() {
+            assert_eq!(
+                fold_with_offsets("\u{FDFA}", Mode::NfkcRenderless, false, Some(17), true)
+                    .unwrap_err(),
+                FoldError::MaxCharsExceeded { max: 17 }
+            );
+            assert_eq!(
+                fold_with_offsets("\u{FDFA}", Mode::NfkcRenderless, false, Some(18), true)
+                    .expect("exactly at the cap")
+                    .chars,
+                18
+            );
+            assert_eq!(
+                fold_with_offsets(
+                    &"\u{FDFA}".repeat(10_000),
+                    Mode::NfkcRenderless,
+                    false,
+                    Some(64),
+                    true
+                )
+                .unwrap_err(),
+                FoldError::MaxCharsExceeded { max: 64 }
+            );
+        }
+
+        #[test]
+        fn origins_track_expansions_and_dropped_scalars() {
+            let text = "\u{FDFA}\u{3164}\u{0130}a\u{200B}";
+            let folded = fold_with_offsets(text, Mode::NfkcRenderless, false, None, true)
+                .expect("uncapped fold");
+            assert_eq!(folded.text.chars().count(), 20);
+            assert_eq!(folded.chars, 20);
+            let origins = folded.origins.expect("offsets requested");
+            assert_eq!(origins.len(), 20);
+            assert!(
+                origins[..18].iter().all(|&origin| origin == 0),
+                "the 18x expansion maps back to its one source scalar"
+            );
+            assert_eq!(&origins[18..], &[2, 3]);
+            assert!(
+                origins.windows(2).all(|pair| pair[0] <= pair[1]),
+                "origins are non-decreasing"
+            );
+        }
+
+        #[test]
+        fn empty_capped_fold_allocates_no_output_buffers() {
+            let input = "\u{200B}".repeat(1024);
+            let folded = fold_with_offsets(&input, Mode::NfkcRenderless, false, Some(0), true)
+                .expect("an entirely dropped output fits a zero cap");
+            assert_eq!(folded.chars, 0);
+            assert_eq!(folded.text.into_owned().capacity(), 0);
+            assert_eq!(folded.origins.expect("offsets requested").capacity(), 0);
+        }
+
+        #[test]
+        fn identity_folds_are_borrowed_and_report_no_origins() {
+            let text = "caf\u{e9} \u{1F600}";
+            let folded = fold_with_offsets(text, Mode::NfkcRenderless, false, None, true)
+                .expect("uncapped fold");
+            assert!(matches!(folded.text, Cow::Borrowed(_)));
+            assert_eq!(folded.origins, None);
+            assert_eq!(folded.chars, 6);
+        }
+
+        #[test]
+        fn only_the_nfkc_modes_accept_fold_fullstop() {
+            assert!(Mode::NfkcRenderless.folds_fullstop());
+            assert!(fold_with_offsets("x", Mode::NfkcRenderless, true, None, false).is_ok());
+            assert_eq!(
+                fold_with_offsets("x", Mode::AsciiPrintable, true, None, false).unwrap_err(),
+                FoldError::FullstopRequiresNfkc
+            );
         }
     }
 }

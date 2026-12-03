@@ -512,9 +512,16 @@ class TestFoldExamples:
             tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
             == "width"
         )
+        assert (
+            tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
+            == "admin."
+        )
         with pytest.raises(ValueError, match=r"folded output exceeds max_chars \(1024\)"):
             tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
-        with pytest.raises(ValueError, match="fold_fullstop=True requires mode='nfkc_invisible'"):
+        with pytest.raises(
+            ValueError,
+            match="fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'",
+        ):
             tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 
     def test_unfold_spans_example(self) -> None:

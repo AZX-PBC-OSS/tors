@@ -73,6 +73,7 @@ async def fold_with_offsets(
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",

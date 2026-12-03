@@ -1839,6 +1839,26 @@ def test_scrub_folded_detects_through_invisibles_and_splices_the_original() -> N
         redactor.scrub_folded("x", mode="ascii_printable", fold_fullstop=True)
 
 
+def test_scrub_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    # A Hangul filler splits the tail: the raw scan and nfkc_invisible both
+    # keep it, and the combined mode drops it before detection.
+    filler = "sk-\u3164abc12345"
+    assert redactor.scrub(filler) == filler
+    assert redactor.scrub_folded(filler, mode="nfkc_invisible") == filler
+    assert redactor.scrub_folded(filler, mode="nfkc_renderless") == "***"
+    # The Turkish I spellings split the tail below min_tail until the
+    # combined mode folds them onto ASCII `i`.
+    for turkish in ("sk-ab\u0130cdef", "sk-ab\u0131cdef"):
+        assert redactor.scrub_folded(turkish, mode="nfkc_invisible") == turkish
+        assert redactor.scrub_folded(turkish, mode="nfkc_renderless") == "***"
+    # A fold with no candidate still returns the original object.
+    harmless = "nothing \u3164here"
+    assert redactor.scrub_folded(harmless, mode="nfkc_renderless") is harmless
+
+
 def test_folded_kv_capture_preserves_the_original_quoted_frame() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.kv("password", ["password"], anchors=[], quote_modes=["single"])]
@@ -3586,7 +3606,14 @@ def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
         max_size=30,
     ).map("".join),
     mode=st.sampled_from(
-        ["minimal", "default_ignorable", "renderless", "ascii_printable", "nfkc_invisible"]
+        [
+            "minimal",
+            "default_ignorable",
+            "renderless",
+            "ascii_printable",
+            "nfkc_invisible",
+            "nfkc_renderless",
+        ]
     ),
 )
 @settings(max_examples=500, deadline=None, derandomize=True)

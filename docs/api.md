@@ -1399,6 +1399,7 @@ def fold_with_offsets(
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",
@@ -1420,12 +1421,21 @@ expected. A detector that scans the raw bytes is defeated by one
 no longer knows which original span to mask). `fold_with_offsets` answers
 both, and `unfold_spans` walks a folded hit back to the original.
 
-Five modes, each a fixed table or transformation, no configuration:
+Six modes, each a fixed table or transformation, no configuration:
 
 - `nfkc_invisible` (the default) — drop the `minimal` set, then apply
   per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
   ideographic full stop `U+3002` to `.`. This is the mode that folds
   widths and compatibility forms onto their canonical spellings.
+- `nfkc_renderless` — the combined mode: drop everything that renders
+  nothing (`renderless`'s set), then apply per-scalar NFKC and drop any
+  renderless scalar an expansion produces, fold the Turkish dotted and
+  dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (with `fold_fullstop`)
+  map `U+3002` to `.`. Printable NFKC expansions survive (`ﬁ` folds to
+  `fi`); a non-printable separator such as `U+00A0` is dropped exactly as
+  `renderless` drops it. This is the one mode that folds every
+  renderless evasion together with the compatibility and case-outlier
+  lookalikes in a single pass.
 - `renderless`, `default_ignorable`, `minimal` — the three
   `strip_invisible` modes, with the offset map.
 - `ascii_printable` — keep only ASCII `0x20..=0x7E`, dropping every
@@ -1443,9 +1453,10 @@ no offset vector — the fast path is taken after `max_chars` is checked.
 `text[i]`; the vector is non-decreasing because the fold is a stable
 left-to-right rewrite.
 
-`fold_fullstop=None` resolves to `True` for `nfkc_invisible` and `False`
-for every other mode; passing `True` explicitly with a non-NFKC mode is a
-`ValueError` rather than a silently ignored argument.
+`fold_fullstop=None` resolves to `True` for the NFKC modes
+(`nfkc_invisible`, `nfkc_renderless`) and `False` for every other mode;
+passing `True` explicitly with a non-NFKC mode is a `ValueError` rather
+than a silently ignored argument.
 
 `max_chars` bounds the folded output's length and raises `ValueError` at
 the cap instead of materializing past it: NFKC is not length-preserving
@@ -1467,10 +1478,12 @@ tors.fold_with_offsets("plain text", mode="ascii_printable").origins is None
 # True: that fold is the identity
 tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
 # 'width'   (ascii_printable keeps only 0x20..=0x7E)
+tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
+# 'admin.'   (Turkish dotted I, blank filler, and ZWSP all folded away)
 tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
 # ValueError: folded output exceeds max_chars (1024)
 tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
-# ValueError: fold_fullstop=True requires mode='nfkc_invisible'
+# ValueError: fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'
 ```
 
 `FoldedText` is frozen and not constructible from Python: the only

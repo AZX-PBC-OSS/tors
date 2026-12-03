@@ -366,3 +366,13 @@ class TestFoldTwins:
         folded = asyncio.run(run())
         assert folded.text is text
         assert folded.origins is None
+
+    def test_the_nfkc_renderless_mode_crosses_the_async_twin(self) -> None:
+        text = "adm\u0130n\u3164\u200b。"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text, mode="nfkc_renderless")
+
+        folded = asyncio.run(run())
+        assert folded.text == "admin."
+        assert folded.origins == [0, 1, 2, 3, 4, 7]

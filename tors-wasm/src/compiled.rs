@@ -680,9 +680,9 @@ impl Redactor {
     /// rewrite unrelated bytes.
     ///
     /// `mode` is one of [`crate::core`]'s table fold modes; absent means
-    /// `"ascii_printable"` (the `nfkc_invisible` mode belongs to the `fold`
-    /// feature this crate's lean graph does not ship). `max_chars` caps the
-    /// folded output: a valid cap exceeded is `char_limit_exceeded`.
+    /// `"ascii_printable"` (the NFKC modes belong to the `fold` feature this
+    /// crate's lean graph does not ship). `max_chars` caps the folded output:
+    /// a valid cap exceeded is `char_limit_exceeded`.
     pub fn scrub_folded(
         &self,
         text: &str,

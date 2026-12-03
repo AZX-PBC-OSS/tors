@@ -144,10 +144,11 @@ pub fn strip_invisible(
 /// fold_fullstop=None, max_chars=None, with_offsets=True)`: fold `text` under
 /// the mode and (by default) report every output character's source index.
 ///
-/// `fold_fullstop=None` resolves to the mode's own default — `True` for
-/// `'nfkc_invisible'` (the mode exists to fold the ideographic full stop to
-/// `.`), `False` for every other mode; passing `True` explicitly with a
-/// non-NFKC mode is a `ValueError` rather than an ignored argument.
+/// `fold_fullstop=None` resolves to the mode's own default — `True` for the
+/// NFKC modes (`'nfkc_invisible'`, `'nfkc_renderless'`), which exist to fold
+/// the ideographic full stop to `.`, and `False` for every other mode;
+/// passing `True` explicitly with a non-NFKC mode is a `ValueError` rather
+/// than an ignored argument.
 ///
 /// `max_chars` bounds the folded output's character count: exceeding it
 /// raises `ValueError` at the cap (checked before the pure-ASCII fast path

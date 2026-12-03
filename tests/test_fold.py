@@ -9,9 +9,11 @@ What this gate pins:
   16.0.0 Default_Ignorable_Code_Point ranges, ``renderless`` is the
   non-printable set plus those DI ranges plus the blank-width fillers and
   combining joiners that UCD calls printable (C0/C1 controls stripped, ASCII
-  space kept), ``ascii_printable`` keeps only ``0x20..=0x7E``, and
+  space kept), ``ascii_printable`` keeps only ``0x20..=0x7E``,
   ``nfkc_invisible`` drops ``minimal`` then applies per-scalar NFKC with the
-  ideographic full stop optionally folded to ``.``.
+  ideographic full stop optionally folded to ``.``, and ``nfkc_renderless``
+  drops ``renderless``'s whole set before the same per-scalar NFKC, folding
+  the Turkish dotted/dotless I to ``i`` as well.
 - ``renderless``'s printable half differentially against CPython's
   ``str.isprintable()`` across the BMP and astral samples: the crate's table
   is pinned at Unicode 16.0.0, so on an interpreter at that UCD the agreement
@@ -300,6 +302,108 @@ class TestNfkcInvisibleMode:
             ), hex(cp)
 
 
+class TestNfkcRenderlessMode:
+    def test_drops_every_renderless_class_including_controls(self) -> None:
+        for ch in [
+            "\u3164",
+            "\uffa0",
+            "\u115f",
+            "\u1160",  # Hangul fillers
+            "\u2800",
+            "\U00016fe4",
+            "\U00013441",
+            "\U00013442",  # blank fillers
+            "\u200b",
+            "\u00ad",
+            "\u034f",  # minimal / DI
+            "\u202e",
+            "\u2066",  # bidi format controls
+            "\x00",
+            "\t",
+            "\n",
+            "\x7f",
+            "\x85",  # C0 / DEL / C1
+            "\u2028",
+            "\u2029",  # Zl / Zp
+        ]:
+            assert tors.fold_with_offsets(ch, mode="nfkc_renderless").text == "", hex(ord(ch))
+        assert (
+            tors.fold_with_offsets("a\u3164\u2800b\u200bc", mode="nfkc_renderless").text == "abc"
+        )
+
+    def test_keeps_printable_nfkc_expansions_and_drops_non_printable_input(self) -> None:
+        # `ﬁ` compatibility-decomposes to the printable "fi".
+        assert tors.fold_with_offsets("\ufb01", mode="nfkc_renderless").text == "fi"
+        # U+00A0 is renderless as an input scalar (a non-printable
+        # separator), so it is dropped exactly as `renderless` drops it.
+        assert tors.fold_with_offsets("pass\u00a0word", mode="nfkc_renderless").text == "password"
+
+    def test_folds_the_turkish_i_outliers_and_case_lookalikes(self) -> None:
+        assert tors.fold_with_offsets("\u0130", mode="nfkc_renderless").text == "i"
+        assert tors.fold_with_offsets("\u0131", mode="nfkc_renderless").text == "i"
+        assert tors.fold_with_offsets("\u212a", mode="nfkc_renderless").text == "K"
+        assert tors.fold_with_offsets("\u017f", mode="nfkc_renderless").text == "s"
+        assert tors.fold_with_offsets("\uff21\uff22\uff23", mode="nfkc_renderless").text == "ABC"
+        assert tors.fold_with_offsets("adm\u0130n", mode="nfkc_renderless").text == "admin"
+        assert tors.fold_with_offsets("adm\u0131n", mode="nfkc_renderless").text == "admin"
+        # Only the outliers are case-folded: ordinary case survives.
+        assert (
+            tors.fold_with_offsets("Istanbul ISTANBUL", mode="nfkc_renderless").text
+            == "Istanbul ISTANBUL"
+        )
+
+    def test_nfkc_invisible_leaves_the_turkish_i_and_filler_evasions_intact(self) -> None:
+        # The reason the combined mode exists: nfkc_invisible alone leaves the
+        # dotted/dotless I and renderless filler material in the folded text.
+        assert tors.fold_with_offsets("adm\u0130n", mode="nfkc_invisible").text == "adm\u0130n"
+        assert tors.fold_with_offsets("adm\u0131n", mode="nfkc_invisible").text == "adm\u0131n"
+        filler = tors.fold_with_offsets("a\u3164b", mode="nfkc_invisible").text
+        assert filler != "ab"
+        assert tors.strip_invisible(filler, mode="renderless") == "ab"
+        assert tors.fold_with_offsets("a\u3164b", mode="nfkc_renderless").text == "ab"
+
+    def test_ideographic_full_stop_defaults_on_and_false_keeps_it(self) -> None:
+        folded = tors.fold_with_offsets("\u3002x", mode="nfkc_renderless")
+        assert folded.text == ".x"
+        assert folded.origins == [0, 1]
+        assert (
+            tors.fold_with_offsets("\u3002", mode="nfkc_renderless", fold_fullstop=False).text
+            == "\u3002"
+        )
+
+    def test_pure_ascii_printable_reuses_the_argument_and_controls_are_dropped(self) -> None:
+        text = "plain ascii text"
+        folded = tors.fold_with_offsets(text, mode="nfkc_renderless")
+        assert folded.text is text
+        assert folded.origins is None
+        dropped = tors.fold_with_offsets("a\tb", mode="nfkc_renderless")
+        assert dropped.text == "ab"
+        assert dropped.origins == [0, 2]
+
+    def test_expansion_bomb_aborts_at_the_cap(self) -> None:
+        with pytest.raises(ValueError, match="max_chars \\(17\\)"):
+            tors.fold_with_offsets("\ufdfa", mode="nfkc_renderless", max_chars=17)
+        assert (
+            len(tors.fold_with_offsets("\ufdfa", mode="nfkc_renderless", max_chars=18).text) == 18
+        )
+        with pytest.raises(ValueError, match="max_chars \\(64\\)"):
+            tors.fold_with_offsets("\ufdfa" * 50_000, mode="nfkc_renderless", max_chars=64)
+
+    def test_origins_are_exact_and_round_trip_through_unfold_spans(self) -> None:
+        text = "\ufdfa\u3164\u0130a\u3002"
+        folded = tors.fold_with_offsets(text, mode="nfkc_renderless")
+        assert len(folded.text) == 21
+        assert folded.origins == [0] * 18 + [2, 3, 4]
+        assert tors.unfold_spans(folded, [(0, 21)]) == [(0, 5)]
+        # A sub-span inside the expansion and the ones after it map exactly.
+        assert tors.unfold_spans(folded, [(0, 1), (18, 19), (19, 20), (20, 21)]) == [
+            (0, 1),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+        ]
+
+
 class TestHasVisibleInk:
     @pytest.mark.parametrize("blank", ["", "   \t\r\n", "\u3164\u2800\u200b\u034f", "\u00a0"])
     def test_blank_text_has_no_visible_ink(self, blank: str) -> None:
@@ -504,7 +608,7 @@ class TestExpansionBombDefence:
 
 class TestArgumentContracts:
     def test_strip_invisible_rejects_unknown_and_fold_only_modes(self) -> None:
-        for mode in ["ascii_printable", "nfkc_invisible", "", "RENDERLESS"]:
+        for mode in ["ascii_printable", "nfkc_invisible", "nfkc_renderless", "", "RENDERLESS"]:
             with pytest.raises(ValueError, match="mode must be one of"):
                 tors.strip_invisible("a", mode=mode)  # type: ignore[arg-type]
 
@@ -513,11 +617,17 @@ class TestArgumentContracts:
             tors.fold_with_offsets("a", mode="nfkc")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="nfkc_invisible"):
             tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="nfkc_renderless"):
+            tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
 
     def test_fold_fullstop_true_is_refused_on_the_non_nfkc_modes(self) -> None:
         for mode in ["renderless", "default_ignorable", "minimal", "ascii_printable"]:
             with pytest.raises(ValueError, match="nfkc_invisible"):
                 tors.fold_with_offsets("a", mode=mode, fold_fullstop=True)
+
+    def test_fold_fullstop_true_is_accepted_on_both_nfkc_modes(self) -> None:
+        for mode in ("nfkc_invisible", "nfkc_renderless"):
+            assert tors.fold_with_offsets("\u3002", mode=mode, fold_fullstop=True).text == "."
 
     def test_lone_surrogates_raise_unicode_encode_error(self) -> None:
         surrogate = "\ud800"
@@ -557,6 +667,12 @@ _ALPHABET = [
     "\u00e9",
     "\u65e5",
     "\U0001f600",
+    "\u00a0",
+    "\u0130",
+    "\u0131",
+    "\u017f",
+    "\u212a",
+    "\ufb01",
 ]
 _TEXT = st.text(alphabet=st.sampled_from(_ALPHABET), max_size=40)
 
@@ -610,6 +726,43 @@ class TestFoldConsistency:
 
         assert folded.text == expected_text
         if expected_text == text and expected_origins == list(range(len(text))):
+            assert folded.origins is None
+        else:
+            assert folded.origins == expected_origins
+        if folded.text:
+            (whole,) = tors.unfold_spans(folded, [(0, len(folded.text))])
+            assert whole == (expected_origins[0], expected_origins[-1] + 1)
+
+    @given(text=_TEXT)
+    @settings(max_examples=300)
+    def test_nfkc_renderless_offsets_match_an_independent_per_scalar_fold(
+        self, text: str
+    ) -> None:
+        """The combined mode is ``renderless``'s drop set composed with
+        ``nfkc_invisible``'s per-scalar NFKC, plus the Turkish I outliers.
+        ``renderless`` is the crate's separately pinned classification of
+        "renders nothing", so it is the oracle that keeps the two rules from
+        drifting apart."""
+        expected_text_parts: list[str] = []
+        expected_origins: list[int] = []
+        for index, ch in enumerate(text):
+            if tors.strip_invisible(ch, mode="renderless") == "":
+                continue
+            for expanded in unicodedata.normalize("NFKC", ch):
+                if tors.strip_invisible(expanded, mode="renderless") == "":
+                    continue
+                if expanded in ("\u0130", "\u0131"):
+                    expanded = "i"
+                elif expanded == "\u3002":
+                    expanded = "."
+                expected_text_parts.append(expanded)
+                expected_origins.append(index)
+        expected_text = "".join(expected_text_parts)
+
+        folded = tors.fold_with_offsets(text, mode="nfkc_renderless")
+
+        assert folded.text == expected_text
+        if expected_text == text:
             assert folded.origins is None
         else:
             assert folded.origins == expected_origins
