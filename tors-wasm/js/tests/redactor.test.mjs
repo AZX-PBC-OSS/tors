@@ -680,7 +680,8 @@ test("the compiled handles replace wfa's regex telemetry scrubber end to end", (
     assert.deepEqual(
       scrub.attributes({
         "url.full": "https://worker:hunter2@example.test/jobs/1",
-        "http.request.header.x-custom": "Bearer abc123secret",
+        "http.request.header.x-custom": "Bearer abc123secret456789",
+        "client.note": "bearer of bad news",
         "client.subject": "ada@example.test",
         "auth.raw": JWT,
         "client.pem": PEM_BLOCK,
@@ -694,6 +695,7 @@ test("the compiled handles replace wfa's regex telemetry scrubber end to end", (
         // union replaces the whole credential — no fragment of it survives in clear.
         "url.full": `https://worker:${REDACTED}/jobs/1`,
         "http.request.header.x-custom": `Bearer ${REDACTED}`,
+        "client.note": "bearer of bad news",
         "client.subject": REDACTED,
         "auth.raw": REDACTED,
         "client.pem": REDACTED,
