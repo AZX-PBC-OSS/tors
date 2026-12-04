@@ -128,6 +128,12 @@ pub fn strip_invisible(text: &str, mode: Option<String>) -> Result<String, Strin
     js(core::strip_invisible(text, mode.as_deref()))
 }
 
+/// Forward to [`core::strip_controls`].
+#[wasm_bindgen]
+pub fn strip_controls(text: &str, mode: Option<String>) -> Result<String, String> {
+    js(core::strip_controls(text, mode.as_deref()))
+}
+
 /// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
 /// JS number and `fold_fullstop` as a raw JS boolean.
 #[wasm_bindgen]

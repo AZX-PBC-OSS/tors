@@ -42,6 +42,19 @@ scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
 ```
 
+`stripControls` scrubs control runs out of a single-line log field or display
+string: every maximal run of controls becomes one ASCII space. The default
+mode `"c0"` covers C0 and DEL (`\t`, `\n`, `\r` included); `"nonprintable"`
+is the maximal scrub, collapsing C1, line/paragraph separators, bidi and
+format controls, and non-ASCII spaces too:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("render\u001b[31mred\u0000text");   // "render [31mred text"
+stripControls("log\u0085\u202e\u00a0wash", "nonprintable"); // "log wash"
+```
+
 ## Fold, then detect
 
 An attacker hides a credential behind invisible characters so a pattern match misses it.

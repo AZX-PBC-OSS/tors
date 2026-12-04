@@ -110,6 +110,36 @@ because an identity fold has no origin map to derive a folded length from.
 default), `"default_ignorable"`, or `"minimal"` — not `"ascii_printable"`,
 which is a fold mode alone.
 
+### Control scrubbing
+
+`stripControls` replaces every maximal run of control characters with one
+ASCII space — the scrub a single-line log field or display string needs
+before it is stored or served:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("render\u001b[31mred\u0000\u0000text"); // "render [31mred text"
+stripControls("line1\nline2\n\nline3");              // "line1 line2 line3"
+```
+
+`"c0"` (the default) scrubs exactly the C0 controls and DEL — `\t`, `\n` and
+`\r` included, so do not reach for it on multi-line prose you want to keep
+line-shaped — and leaves C1 (`U+0080`–`U+009F`) alone. `"nonprintable"` is
+the maximal scrub: every non-printable scalar (C0, DEL, C1, line and
+paragraph separators, bidi and format controls, non-ASCII spaces) collapses
+to one space:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("log\u0085\u2028\u202elinewash", "nonprintable"); // "log linewash"
+```
+
+Both modes share `stripInvisible`'s and `foldWithOffsets`' boundary: a lone
+surrogate is refused with `argument_not_utf8`, and an unknown mode name is
+`invalid_mode`, never silently ignored.
+
 ### The six fold modes
 
 | Mode | What it does |
@@ -303,11 +333,11 @@ the message. The current release emits the closed set of codes below;
 | code | meaning |
 |---|---|
 | `argument_not_utf8` | a string argument holds a lone surrogate and has no UTF-8 spelling |
-| `invalid_argument` | a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
+| `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
 | `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
-| `invalid_mode` | an unknown fold or strip mode name |
+| `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
 | `handle_disposed` | a compiled handle was used after `free()` |

@@ -16,6 +16,7 @@ import {
   scrubPii,
   scrubSecrets,
   scrubSecretsReport,
+  stripControls,
   stripInvisible,
   unfoldSpans,
 } from "@azx-pbc/tors";
@@ -49,6 +50,18 @@ test("docs fold-then-detect and stripInvisible examples match runtime behavior",
 
   assert.equal(stripInvisible("a é\u200bb"), "a éb");
   refused("invalid_mode", () => stripInvisible("a é\u200bb", "ascii_printable"));
+});
+
+test("docs stripControls examples match runtime behavior", () => {
+  assert.equal(stripControls("render\u001b[31mred\u0000\u0000text"), "render [31mred text");
+  assert.equal(stripControls("line1\nline2\n\nline3"), "line1 line2 line3");
+  assert.equal(
+    stripControls("log\u0085\u2028\u202elinewash", "nonprintable"),
+    "log linewash",
+  );
+  // The README's Scrub-section example, verified against the same runtime.
+  assert.equal(stripControls("log\u0085\u202e\u00a0wash", "nonprintable"), "log wash");
+  refused("invalid_mode", () => stripControls("text", "minimal"));
 });
 
 test("docs NFKC fold examples match runtime behavior", () => {

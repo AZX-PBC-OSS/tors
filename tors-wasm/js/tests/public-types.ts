@@ -2,8 +2,10 @@ import {
   CompiledKeyMatcher,
   CompiledRedactor,
   foldWithOffsets,
+  stripControls,
   unfoldSpans,
   type CompiledSpan,
+  type ControlMode,
   type FoldedText,
   type RedactorReport,
   type SpanInput,
@@ -23,6 +25,15 @@ declare const compiled: CompiledSpan;
 // and the end map is optional on a hand-built BMP result.
 const nfkcFolded: FoldedText = foldWithOffsets("ｓｋ－", "nfkc_renderless", 64, true);
 const noFullstop: FoldedText = foldWithOffsets("end。", "nfkc_invisible", undefined, false);
+
+// The control-scrub surface: the mode names are a closed pair, the mode argument is
+// optional, and anything else is refused at compile time.
+const scrubbedC0: string = stripControls("a\u0000b");
+const scrubbedNonprintable: string = stripControls("a\u00a0b", "nonprintable");
+const explicitMode: ControlMode = "c0";
+void scrubbedC0;
+void scrubbedNonprintable;
+void explicitMode;
 const handBuilt: FoldedText = { text: "ab", utf16Length: 2, origins: [0, 1] };
 unfoldSpans(nfkcFolded, [[0, 2]]);
 unfoldSpans(noFullstop, [[0, 1]]);

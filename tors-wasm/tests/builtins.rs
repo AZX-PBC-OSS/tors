@@ -829,3 +829,66 @@ fn has_visible_ink_answers_for_blank_and_inked_text() {
     assert!(core::has_visible_ink("x"));
     assert!(core::has_visible_ink("\u{200B}🔐"));
 }
+
+// --- strip_controls -------------------------------------------------------
+
+#[test]
+fn strip_controls_defaults_to_c0_and_takes_the_explicit_name() {
+    let text = "a\u{0000}\u{001f}\u{7f}b";
+    assert_eq!(
+        core::strip_controls(text, None).expect("the default mode"),
+        "a b"
+    );
+    assert_eq!(
+        core::strip_controls(text, Some("c0")).expect("the explicit default"),
+        core::strip_controls(text, None).expect("the absent spelling"),
+        "the explicit `c0` name is the absent spelling's mode",
+    );
+    // C1 is the documented scope cut of the default mode: it passes through.
+    assert_eq!(
+        core::strip_controls("a\u{0085}b", None).expect("the default mode"),
+        "a\u{0085}b",
+    );
+    // A string with nothing to scrub is the identity value at the seam.
+    assert_eq!(
+        core::strip_controls("plain café 🔐", None).expect("the default mode"),
+        "plain café 🔐",
+    );
+}
+
+#[test]
+fn strip_controls_nonprintable_scrubs_every_non_printable_class() {
+    // C0, DEL, C1 endpoints, Zl/Zp, Cf bidi/ZWSP, non-ASCII Zs, in one mixed run:
+    // one space, and adjacent runs stay separate across clean text.
+    assert_eq!(
+        core::strip_controls(
+            "a\x00\x7f\u{0080}\u{009f}\u{2028}\u{2029}\u{202e}\u{00a0}b",
+            Some("nonprintable")
+        )
+        .expect("the maximal mode"),
+        "a b",
+    );
+    assert_eq!(
+        core::strip_controls("a\u{200b}b\u{3000}c", Some("nonprintable"))
+            .expect("the maximal mode"),
+        "a b c",
+    );
+    // Printable text, including astral scalars, is the identity.
+    assert_eq!(
+        core::strip_controls("plain café 🔐 text", Some("nonprintable")).expect("the maximal mode"),
+        "plain café 🔐 text",
+    );
+}
+
+#[test]
+fn strip_controls_refuses_unknown_modes_naming_the_documented_set() {
+    let error = core::strip_controls("x", Some("nonprintable ")).expect_err("a trailing space");
+    assert_eq!(error.code(), ErrorCode::InvalidMode);
+    assert!(error.message().contains("'c0'"), "{}", error.message());
+    assert!(
+        error.message().contains("'nonprintable'"),
+        "{}",
+        error.message()
+    );
+    assert_err(core::strip_controls("x", Some("")), ErrorCode::InvalidMode);
+}

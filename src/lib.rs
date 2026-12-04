@@ -485,9 +485,11 @@
 //!   `tors-core` publishes to crates.io (`publish.yml` verifies with
 //!   `--no-default-features --features full`) and the base of the default
 //!   Python build.
-//! - `redaction` + `utf16` — the lean WASM-safe graph: the redaction family
-//!   (`pii_impl`, `secret_impl`, `scrub_impl`) and the UTF-16 interop cores
-//!   only, on `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
+//! - `redaction` + `utf16` — the lean WASM-safe graph: every module gated on
+//!   `redaction` below (the redaction family, the folding core and its
+//!   printable-scalar table, the control-run scrub, the declarative redaction
+//!   engine) plus the UTF-16 interop cores, on
+//!   `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
 //!   no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
 //!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
 //!   `cargo tree` check over the library graph.
@@ -530,8 +532,6 @@ pub mod chunk_hierarchical_impl;
 pub mod chunk_impl;
 #[cfg(feature = "full")]
 pub mod chunk_quality_impl;
-#[cfg(feature = "full")]
-pub mod controls_impl;
 #[cfg(feature = "full")]
 pub mod decode_impl;
 #[cfg(feature = "full")]
@@ -594,6 +594,12 @@ pub mod fold_impl;
 // `renderless` mode and `has_visible_ink` read.
 #[cfg(feature = "redaction")]
 pub mod fold_table;
+// Control-run scrub (`strip_controls`): needs only `std` and
+// `fold_impl::is_printable`, the printability oracle above, so it rides on
+// `redaction` and the lean WASM-safe graph ships it alongside the fold it
+// leans on (`full` implies `redaction`, so the full surface keeps it too).
+#[cfg(feature = "redaction")]
+pub mod controls_impl;
 // The documents surface is feature-gated (`documents`): its engines
 // (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs, html5ever) are
 // optional deps

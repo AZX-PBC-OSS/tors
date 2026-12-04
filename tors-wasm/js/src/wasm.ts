@@ -68,6 +68,7 @@ interface WasmModule {
   ): string;
   has_visible_ink(text: string): boolean;
   strip_invisible(text: string, mode?: string | null): string;
+  strip_controls(text: string, mode?: string | null): string;
   fold_with_offsets_json(
     text: string,
     mode?: string | null,
@@ -89,6 +90,7 @@ const EXPORTS = [
   "scrub_pii_report_json",
   "has_visible_ink",
   "strip_invisible",
+  "strip_controls",
   "fold_with_offsets_json",
   "unfold_spans_json",
 ] as const satisfies readonly (keyof WasmModule)[];

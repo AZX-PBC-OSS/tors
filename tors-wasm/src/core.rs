@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use tors::controls_impl::{self, ControlMode};
 use tors::fold_impl::{self, FoldError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use tors::scrub_impl::{self, RuleSet};
@@ -235,6 +236,17 @@ fn parse_strip_mode(mode: Option<&str>) -> Result<StripMode, CoreError> {
         mode.unwrap_or("renderless"),
         StripMode::from_name,
         fold_impl::STRIP_MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
+}
+
+/// Parse a control-scrub mode for `strip_controls` (default: `"c0"`).
+fn parse_controls_mode(mode: Option<&str>) -> Result<ControlMode, CoreError> {
+    parse_enum(
+        "mode",
+        mode.unwrap_or("c0"),
+        ControlMode::from_name,
+        controls_impl::CONTROL_MODE_NAMES,
         ErrorCode::InvalidMode,
     )
 }
@@ -483,6 +495,14 @@ fn fold_error(error: FoldError) -> CoreError {
 pub fn strip_invisible(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
     let mode = parse_strip_mode(mode)?;
     Ok(fold_impl::strip_invisible(text, mode).into_owned())
+}
+
+/// Replace every maximal control run in `text` with one ASCII space under
+/// `mode` (default: `"c0"` for the C0/DEL contract; `"nonprintable"` scrubs
+/// every non-printable scalar the crate's printability oracle marks).
+pub fn strip_controls(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
+    let mode = parse_controls_mode(mode)?;
+    Ok(controls_impl::strip_controls_mode(text, mode).into_owned())
 }
 
 /// Return whether `text` contains any non-whitespace visible scalar.

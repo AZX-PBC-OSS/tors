@@ -1,11 +1,12 @@
 /**
  * The built-in scrub, fold and unfold functions, typed for Node and Bun.
  *
- * Each function validates the string arguments this boundary owns — a lone surrogate
- * has no UTF-8 spelling, so it is refused here rather than silently replaced with
- * U+FFFD on the way into the module — then delegates to the compiled module. Every
- * other refusal is the crate's: the preset and mode names it does not know, a
- * numeric limit it cannot accept, a span outside the folded text.
+ * Each function validates the string arguments this boundary owns — a wrong-typed value
+ * is refused rather than coerced by the module, and a lone surrogate has no UTF-8
+ * spelling, so it is refused here rather than silently replaced with U+FFFD on the way
+ * into the module — then delegates to the compiled module. Every other refusal is the
+ * crate's: the preset and mode names it does not know, a numeric limit it cannot accept,
+ * a span outside the folded text.
  */
 
 import { assertValidOptionalUtf16, assertValidUtf16 } from "./errors.js";
@@ -53,6 +54,9 @@ export type FoldMode =
 
 /** A table mode `stripInvisible` deletes under. */
 export type StripMode = "default_ignorable" | "minimal" | "renderless";
+
+/** A mode `stripControls` scrubs under. */
+export type ControlMode = "c0" | "nonprintable";
 
 /**
  * Scrub the credential material an exception text carries.
@@ -178,6 +182,20 @@ export function stripInvisible(text: string, mode?: StripMode): string {
 }
 
 /**
+ * Replace every maximal run of control characters in `text` with one ASCII space.
+ *
+ * `"c0"` (the default) scrubs the C0 controls and DEL — `\t`, `\n` and `\r` included —
+ * the shape single-line display text needs before it is stored or served. `"nonprintable"`
+ * is the maximal scrub: every non-printable scalar (C0, DEL, C1, line and paragraph
+ * separators, bidi and format controls, non-ASCII spaces) collapses to one space.
+ */
+export function stripControls(text: string, mode?: ControlMode): string {
+  assertValidUtf16(text, "text");
+  assertValidOptionalUtf16(mode, "mode");
+  return translated(() => wasmModule().strip_controls(text, mode ?? null));
+}
+
+/**
  * Fold the text under `mode` — absent means `"ascii_printable"` — and report how to
  * map a span back to the source.
  *
@@ -266,7 +284,11 @@ function listJson(names: readonly string[] | undefined, argument: string): strin
     return null;
   }
   for (const name of names) {
-    assertValidUtf16(name, argument);
+    // Only a string can carry a lone surrogate. Leave other values to JSON
+    // serialization so its established `invalid_json` failure (and cause) is preserved.
+    if (typeof name === "string") {
+      assertValidUtf16(name, argument);
+    }
   }
   return jsonText(names, argument);
 }

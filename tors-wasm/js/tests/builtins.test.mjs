@@ -29,6 +29,7 @@ import {
   scrubPiiReport,
   scrubSecrets,
   scrubSecretsReport,
+  stripControls,
   stripInvisible,
   unfoldSpans,
 } from "@azx-pbc/tors";
@@ -203,6 +204,33 @@ test("stripInvisible deletes the renderless characters by default", () => {
   assert.equal(stripInvisible("a\u200bb"), "ab");
   assert.equal(stripInvisible("a\u200bb", "renderless"), "ab");
   refused("invalid_mode", () => stripInvisible("a", "nfkc_invisible"));
+});
+
+test("stripControls scrubs control runs under the c0 default and the nonprintable mode", () => {
+  // The default is the c0 contract: C0 runs and DEL collapse to one space,
+  // including tab, newline and carriage return; C1 passes through.
+  assert.equal(stripControls("a\u0000\u001f\u007fb"), "a b");
+  assert.equal(stripControls("a\tb\nc\rd"), "a b c d");
+  assert.equal(stripControls("a\u0085b"), "a\u0085b");
+  assert.equal(stripControls("a\u0000b", "c0"), "a b");
+
+  // The maximal mode additionally scrubs C1, separators, bidi/format controls
+  // and non-ASCII spaces; printable text, emoji included, is the identity.
+  assert.equal(
+    stripControls("a\u0085\u2028\u202e\u00a0b", "nonprintable"),
+    "a b",
+  );
+  assert.equal(stripControls("plain café 🔐 text", "nonprintable"), "plain café 🔐 text");
+
+  refused("invalid_mode", () => stripControls("a", "renderless"));
+  refused("invalid_mode", () => stripControls("a", "C0"));
+});
+
+test("stripControls rejects non-string text and mode arguments before the WASM boundary", () => {
+  for (const invalid of [null, 1, {}, [], true]) {
+    refused("invalid_argument", () => stripControls(invalid));
+    refused("invalid_argument", () => stripControls("text", invalid));
+  }
 });
 
 test("folding and unfolding round-trip a span onto the source through an astral character", () => {
@@ -389,6 +417,7 @@ test("a lone surrogate is refused before the boundary rather than replaced with 
     () => scrubPiiReport("ok", undefined, "\udc00"),
     () => hasVisibleInk("\ud800"),
     () => stripInvisible("\ud800"),
+    () => stripControls("\ud800"),
     () => foldWithOffsets("\udfff"),
     () => unfoldSpans({ ...foldWithOffsets("ok"), text: "\ud800" }, [[0, 1]]),
   ]) {
@@ -402,6 +431,7 @@ test("lone surrogates in direct rule and mode string arguments are refused befor
     () => scrubLogText("text", "\ud800"),
     () => scrubSecrets("text", "\ud800"),
     () => stripInvisible("text", "\ud800"),
+    () => stripControls("text", "\ud800"),
     () => foldWithOffsets("text", "\ud800"),
   ]) {
     refused("argument_not_utf8", call);
