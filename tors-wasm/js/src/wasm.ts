@@ -22,6 +22,7 @@ export interface WasmRedactorHandle {
   find_spans_json(text: string, resolveOverlaps: boolean): string;
   contains(text: string): boolean;
   scrub_folded(text: string, mode?: string | null, maxChars?: number | null): string;
+  contains_folded(text: string, mode?: string | null, maxChars?: number | null): boolean;
   free(): void;
 }
 

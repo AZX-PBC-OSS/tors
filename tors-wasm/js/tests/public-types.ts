@@ -60,10 +60,12 @@ export function scrubWithHandles(): readonly string[] {
   const report: RedactorReport = redactor.scrubReport("text");
   const matched: string | undefined = matcher.matchingKey("x.token");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
+  const foundFolded: boolean = redactor.containsFolded("text", "ascii_printable", 64);
   const count: number = prefix.min_tail ?? 0;
   return [
     ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...spans.map((span) => span.label),
     `${matched ?? ""}:${count}:${redactor.scrubFolded("text", "ascii_printable", 64)}`,
+    String(foundFolded),
   ];
 }

@@ -79,6 +79,7 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
       { rule: "hold_token", label: "hold_token", start: 8, end: 19 },
     ]);
     assert.equal(redactor.contains("account=sk-abc12345"), true);
+    assert.equal(redactor.containsFolded("sk-\u200babc12345"), true);
 
     assert.equal(matcher.isSensitive("http.request.header.token"), true);
     assert.equal(matcher.isSensitive("tokenizer.version"), false);

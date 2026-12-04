@@ -695,6 +695,25 @@ impl Redactor {
             .map(|out| out.into_owned())
             .map_err(scan_error)
     }
+
+    /// Does at least one rule fire over the folded text?
+    ///
+    /// [`Self::scrub_folded`]'s fire predicate without the splice: the same
+    /// `mode`, default and `max_chars` cap apply, so a rule that fires answers
+    /// `true` even when its replacement reproduces the match. Validators still
+    /// read the original capture, so a rejected candidate does not fire here
+    /// exactly as it does not splice there.
+    pub fn contains_folded(
+        &self,
+        text: &str,
+        mode: Option<&str>,
+        max_chars: Option<usize>,
+    ) -> Result<bool, CoreError> {
+        let mode = parse_fold_mode(mode)?;
+        self.0
+            .contains_folded(text, mode, mode.folds_fullstop(), max_chars)
+            .map_err(scan_error)
+    }
 }
 
 /// Classify a scan refusal by the code the boundary reports.

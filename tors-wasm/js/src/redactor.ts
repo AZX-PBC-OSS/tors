@@ -220,6 +220,23 @@ export class CompiledRedactor implements Disposable {
   }
 
   /**
+   * Does at least one rule fire over the folded text?
+   *
+   * {@link scrubFolded}'s detection without the splice, taking `mode` and `maxChars`
+   * exactly as it does: a rule that fires answers `true` even when its replacement
+   * reproduces the match, while a candidate a validator rejects on the original text
+   * does not fire. `maxChars` refuses the same way — a valid cap folding exceeds is
+   * `char_limit_exceeded`, a limit that is negative, fractional, non-finite or above
+   * `u32::MAX` is `invalid_argument`.
+   */
+  containsFolded(text: string, mode?: FoldMode, maxChars?: number): boolean {
+    const handle = this.#managed.live("containsFolded");
+    assertValidUtf16(text, "text");
+    assertValidOptionalUtf16(mode, "mode");
+    return translated(() => handle.contains_folded(text, mode ?? null, maxChars ?? null));
+  }
+
+  /**
    * Release the compiled handle. Idempotent: a second call does nothing.
    *
    * A `using` block calls this through `[Symbol.dispose]()`; a caller managing the

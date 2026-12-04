@@ -105,8 +105,9 @@ The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
 `@azx-pbc/tors/builders` imports the builders without loading WebAssembly.
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
-the questions short of a full scrub, and `scrubFolded` folds, detects, and
-splices the original.
+the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
+first: the scrub splices the original, the predicate only answers whether any
+rule fires.
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which

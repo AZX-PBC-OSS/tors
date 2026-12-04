@@ -176,8 +176,8 @@ Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
 and the preset constants without loading WebAssembly at all.
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
-`findSpans`, `contains`, and `scrubFolded` cover the questions short of a
-full scrub:
+`findSpans`, `contains`, `scrubFolded`, and `containsFolded` cover the
+questions short of a full scrub:
 
 ```ts
 const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
@@ -186,11 +186,18 @@ report.counts; // { hold_token: 2 }
 
 redactor.findSpans("account=sk-abc12345"); // [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }]
 redactor.contains("account=sk-abc12345");  // true
+redactor.containsFolded("sk-\u200babc12345"); // true — the fold sees past the zero-width space
 ```
 
 `scrubFolded(text, mode?, maxChars?)` folds the text, detects over the folded
 text, and splices the *original*, so a fold can only reveal a match, never
-rewrite unrelated bytes.
+rewrite unrelated bytes. `containsFolded(text, mode?, maxChars?)` is the same
+detection without the splice: it folds once and answers `true` as soon as one
+candidate survives, so it is the cheap question when a caller only needs to
+know whether the text carries anything to redact. It answers `true` for any
+rule that fires — even one whose replacement reproduces the match — and takes
+`mode` and `maxChars` exactly as `scrubFolded` does. Both take a table fold
+mode; absent means `"ascii_printable"`.
 
 ## Sensitive keys
 

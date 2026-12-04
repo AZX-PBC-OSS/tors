@@ -180,6 +180,17 @@ impl WasmRedactor {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
         js(self.inner.scrub_folded(text, mode.as_deref(), max_chars))
     }
+
+    /// Forward to [`compiled::Redactor::contains_folded`], validating `max_chars` as a raw JS number.
+    pub fn contains_folded(
+        &self,
+        text: &str,
+        mode: Option<String>,
+        max_chars: Option<JsValue>,
+    ) -> Result<bool, String> {
+        let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+        js(self.inner.contains_folded(text, mode.as_deref(), max_chars))
+    }
 }
 
 /// Immutable compiled key-matcher handle wrapping [`compiled::KeyMatcher`].

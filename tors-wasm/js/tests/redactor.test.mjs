@@ -439,6 +439,56 @@ test("scrubFolded detects through an invisible scalar and splices the original",
   });
 });
 
+test("containsFolded detects through an invisible scalar without splicing", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    assert.equal(redactor.contains("sk-\u200babc12345"), false, "the raw scan cannot see past it");
+    assert.equal(redactor.containsFolded("sk-\u200babc12345"), true);
+    assert.equal(redactor.containsFolded("sk-\u200babc12345", "ascii_printable"), true);
+    assert.equal(redactor.containsFolded("sk-\u034fabc12345", "default_ignorable"), true);
+    assert.equal(
+      redactor.containsFolded("sk-\u034fabc12345", "minimal"),
+      false,
+      "U+034F is Default Ignorable but is outside the minimal set",
+    );
+    assert.equal(redactor.containsFolded("nothing \u200bhere"), false);
+    assert.equal(redactor.containsFolded("sk-ab"), false);
+    assert.equal(redactor.containsFolded(""), false);
+  });
+
+  // The fire predicate, not a text difference: a replacement that reproduces the
+  // match leaves the text unchanged while the rule demonstrably fires.
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("same", ["sk-"], { minTail: 4, replace: Replace.literal("sk-abc12345") }),
+    ]),
+    (reproducing) => {
+      assert.equal(reproducing.scrubFolded("sk-abc12345"), "sk-abc12345");
+      assert.equal(reproducing.containsFolded("sk-abc12345"), true);
+    },
+  );
+});
+
+test("containsFolded validates the unfolded original capture", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.segment("card", [Seg.digits(16, 16)], {
+        leftBoundary: "none",
+        rightBoundary: "none",
+        validator: "luhn",
+        replace: Replace.drop(),
+      }),
+    ]),
+    (redactor) => {
+      // Folding reveals a Luhn-valid digit run, but the original capture contains
+      // U+200B and must fail validation just as it does for scrubFolded.
+      const evasive = "4111111111111\u200b111";
+      assert.equal(redactor.scrubFolded(evasive, "ascii_printable"), evasive);
+      assert.equal(redactor.containsFolded(evasive, "ascii_printable"), false);
+      assert.equal(redactor.containsFolded("4111111111111111", "ascii_printable"), true);
+    },
+  );
+});
+
 test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
   withHandle(
     CompiledRedactor.fromRules([
@@ -461,7 +511,7 @@ test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
   );
 });
 
-test("scrubFolded separates an exceeded valid limit from an invalid one", () => {
+test("folded scans separate exceeded valid limits from invalid ones", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
     refused("char_limit_exceeded", () => redactor.scrubFolded("abcdef", "ascii_printable", 2));
     refused("char_limit_exceeded", () => redactor.scrubFolded("a", "ascii_printable", 0));
@@ -478,7 +528,22 @@ test("scrubFolded separates an exceeded valid limit from an invalid one", () => 
         redactor.scrubFolded("abcdef", "ascii_printable", maxChars),
       );
     }
-    refused("invalid_mode", () => redactor.scrubFolded("abcdef", "nope"));
+    for (const mode of ["nope", "nfkc_invisible", "nfkc_renderless"]) {
+      refused("invalid_mode", () => redactor.scrubFolded("abcdef", mode));
+    }
+
+    // containsFolded takes the same mode and limit, and refuses them the same way.
+    refused("char_limit_exceeded", () => redactor.containsFolded("abcdef", "ascii_printable", 2));
+    assert.equal(redactor.containsFolded("", "ascii_printable", 0), false);
+    assert.equal(redactor.containsFolded("sk-abc12345", "ascii_printable", 64), true);
+    for (const maxChars of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, 2 ** 32]) {
+      refused("invalid_argument", () =>
+        redactor.containsFolded("abcdef", "ascii_printable", maxChars),
+      );
+    }
+    for (const mode of ["nope", "nfkc_invisible", "nfkc_renderless"]) {
+      refused("invalid_mode", () => redactor.containsFolded("abcdef", mode));
+    }
   });
 });
 
@@ -539,6 +604,9 @@ test("lone surrogates are refused on every compiled-handle string argument", () 
         () => redactor.findSpans("\ud800"),
         () => redactor.contains("\ud800"),
         () => redactor.scrubFolded("\ud800"),
+        () => redactor.scrubFolded("ok", "\ud800"),
+        () => redactor.containsFolded("\ud800"),
+        () => redactor.containsFolded("ok", "\udc00"),
         () => matcher.isSensitive("\ud800"),
         () => matcher.matchingKey("ok \udc00"),
         () => CompiledRedactor.fromJson('{"rules": [], "salt": "\ud800"}'),
@@ -702,6 +770,7 @@ test("a compiled redactor releases its handle once, and every later call refuses
     () => redactor.findSpans("sk-abc12345"),
     () => redactor.contains("sk-abc12345"),
     () => redactor.scrubFolded("sk-abc12345"),
+    () => redactor.containsFolded("sk-abc12345"),
   ]) {
     refused("handle_disposed", call);
   }

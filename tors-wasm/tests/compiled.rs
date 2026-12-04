@@ -508,6 +508,135 @@ fn scrub_folded_caps_characters_and_refuses_unknown_modes() {
     }
 }
 
+// --- the folded fire predicate -------------------------------------------
+
+/// Did a folded scan redact? The specs below replace with `drop`, so a
+/// non-empty fire is visible as a changed text.
+fn dropping(redactor: &Redactor, text: &str, mode: Option<&str>) -> bool {
+    redactor
+        .scrub_folded(text, mode, None)
+        .expect("a folded scan")
+        != text
+}
+
+#[test]
+fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
+    // Stage 0 never matches, so stage 1 must reach the SAME single fold.
+    let redactor = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
+         "replace": {"mode": "drop"}},
+        {"kind": "prefix", "name": "later", "prefixes": ["ak-"], "min_tail": 4,
+         "stage": 1, "replace": {"mode": "drop"}}
+    ]}));
+    let cases = [
+        ("sk-abc12345", None),
+        ("sk-\u{200B}abc12345", Some("ascii_printable")),
+        ("sk-\u{200B}abc12345", Some("renderless")),
+        // U+034F is Default Ignorable but outside the minimal set, so these
+        // two cases distinguish the modes rather than repeating U+200B.
+        ("sk-\u{034F}abc12345", Some("default_ignorable")),
+        ("sk-\u{034F}abc12345", Some("minimal")),
+        ("ak-\u{200B}abc12345", Some("ascii_printable")),
+        ("ak-abc12345", Some("minimal")),
+        ("nothing \u{200B}here", Some("ascii_printable")),
+        ("sk-ab", Some("ascii_printable")),
+        ("", Some("ascii_printable")),
+    ];
+    for (text, mode) in cases {
+        assert_eq!(
+            redactor.contains_folded(text, mode, None).expect("runs"),
+            dropping(&redactor, text, mode),
+            "contains_folded disagrees with scrub_folded on {text:?} in {mode:?}"
+        );
+    }
+    // The identity fold answers exactly `contains`.
+    for text in ["sk-abc12345", "ak-abc12345", "nothing here", "sk-ab", ""] {
+        assert_eq!(
+            redactor
+                .contains_folded(text, Some("ascii_printable"), None)
+                .expect("runs"),
+            redactor.contains(text),
+            "the identity fold did not answer `contains` for {text:?}"
+        );
+    }
+}
+
+#[test]
+fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
+    // The replacement reproduces the match, so the scrub returns the input
+    // unchanged while the rule demonstrably fires.
+    let redactor = compiled(json!({"rules": [{
+        "kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
+        "replace": {"mode": "literal", "value": "sk-abc12345"}
+    }]}));
+    let text = "sk-abc12345";
+    assert_eq!(
+        redactor.scrub_folded(text, None, None).expect("a scan"),
+        text
+    );
+    assert!(redactor.contains_folded(text, None, None).expect("runs"));
+    assert!(redactor.contains(text));
+}
+
+#[test]
+fn contains_folded_validates_the_unfolded_original() {
+    // Folding drops the zero-width space, so the folded text holds a Luhn-valid
+    // 16-digit run. The candidate maps back onto the original, where `luhn`
+    // rejects the non-digit bytes, so the rule must not fire — exactly as it
+    // does not splice.
+    let redactor = compiled(json!({"rules": [{
+        "kind": "segment",
+        "name": "card",
+        "segments": [{"kind": "run", "charset": "digits", "min": 16, "max": 16}],
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "validator": "luhn",
+        "replace": {"mode": "drop"}
+    }]}));
+    let evasive = "4111111111111\u{200B}111";
+    assert!(!dropping(&redactor, evasive, Some("ascii_printable")));
+    assert!(
+        !redactor
+            .contains_folded(evasive, Some("ascii_printable"), None)
+            .expect("runs")
+    );
+    // The control: the same digits as one ASCII run DO fire through the rule.
+    let ascii = "4111111111111111";
+    assert!(dropping(&redactor, ascii, Some("ascii_printable")));
+    assert!(
+        redactor
+            .contains_folded(ascii, Some("ascii_printable"), None)
+            .expect("runs")
+    );
+}
+
+#[test]
+fn contains_folded_enforces_the_fold_arguments() {
+    let redactor = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
+    ]}));
+    assert_err(
+        redactor.contains_folded("a\u{200B}b", Some("minimal"), Some(1)),
+        ErrorCode::CharLimitExceeded,
+    );
+    for mode in ["nope", "nfkc_invisible", "nfkc_renderless", "MINIMAL"] {
+        assert_err(
+            redactor.contains_folded("x", Some(mode), None),
+            ErrorCode::InvalidMode,
+        );
+    }
+    assert!(
+        redactor
+            .contains_folded("sk-abc12345", Some("ascii_printable"), Some(64))
+            .expect("a cap the fold stays within")
+    );
+    assert!(
+        !redactor
+            .contains_folded("sk-ab", Some("ascii_printable"), Some(64))
+            .expect("runs")
+    );
+}
+
 // --- the span budget ------------------------------------------------------
 
 #[test]
@@ -543,6 +672,18 @@ fn max_spans_refuses_instead_of_truncating() {
             None,
         ),
         ErrorCode::SpanLimitExceeded,
+    );
+    // The fire predicates answer at the first surviving candidate, before any
+    // budget applies: they detect, they do not splice.
+    assert!(redactor.contains(two));
+    assert!(
+        redactor
+            .contains_folded(
+                "sk-ab\u{200B}c12345 and sk-de\u{200B}f67890",
+                Some("ascii_printable"),
+                None,
+            )
+            .expect("runs")
     );
 }
 
