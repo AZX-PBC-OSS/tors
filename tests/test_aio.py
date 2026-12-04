@@ -441,3 +441,37 @@ class TestSurrogateTwins:
         (span,) = report["spans"]
         assert text[span["start"] : span["end"]] == "b@example.com"
         assert report["text"] == tors.scrub_pii(text, ["contact_email"], salt="")
+
+
+class TestSanitizeThenScrubTwins:
+    """The async facade composes the same display-sanitize-then-redact
+    pipeline as the synchronous surface: ``strip_controls(mode="nonprintable")``
+    runs under the loop's worker thread, and the scrubbers it feeds are the
+    same awaited functions consumers already call."""
+
+    def test_the_sanitize_then_scrub_pipeline_crosses_every_twin(self) -> None:
+        text = (
+            "key:\x85\u202e\u00a0\u3000\ud800AKIAIOSFODNN7EXAMPLE\udc00"
+            " reach\x85me@example.com"
+        )
+        sync_display = tors.strip_controls(text, mode="nonprintable")
+
+        async def run() -> tuple[str, str, str, str]:
+            display = await tors.aio.strip_controls(text, mode="nonprintable")
+            return (
+                display,
+                await tors.aio.scrub_log_text(display),
+                await tors.aio.scrub_secrets(display),
+                await tors.aio.scrub_pii(display, ["contact_email"], salt=""),
+            )
+
+        display, log, secrets, pii = asyncio.run(run())
+        assert display == sync_display == "key: AKIAIOSFODNN7EXAMPLE  reach me@example.com"
+        assert all(ch.isprintable() for ch in display)
+        # Valid UTF-8 out of a surrogate-bearing argument, through the thread hop.
+        assert display.encode("utf-8").decode("utf-8") == display
+        assert log == tors.scrub_log_text(sync_display)
+        assert secrets == tors.scrub_secrets(sync_display)
+        assert pii == tors.scrub_pii(sync_display, ["contact_email"], salt="")
+        assert "AKIAIOSFODNN7EXAMPLE" not in log
+        assert "me@example.com" not in pii

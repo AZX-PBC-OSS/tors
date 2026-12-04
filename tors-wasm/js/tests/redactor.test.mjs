@@ -469,6 +469,20 @@ test("containsFolded detects through an invisible scalar without splicing", () =
       assert.equal(reproducing.containsFolded("sk-abc12345"), true);
     },
   );
+
+  // The non-identity lane answers the fire predicate too: the fold reveals a
+  // candidate, then the replacement reproduces the original evasive source.
+  // An output-vs-input comparison would wrongly report no fire here.
+  const evasive = "sk-\u200babc12345";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("same", ["sk-"], { minTail: 4, replace: Replace.literal(evasive) }),
+    ]),
+    (reproducing) => {
+      assert.equal(reproducing.scrubFolded(evasive, "ascii_printable"), evasive);
+      assert.equal(reproducing.containsFolded(evasive, "ascii_printable"), true);
+    },
+  );
 });
 
 test("containsFolded validates the unfolded original capture", () => {
@@ -536,6 +550,135 @@ test("scrubFolded and containsFolded use the NFKC modes", () => {
       // Only the renderless rule set folds the Turkish dotted I.
       assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_renderless"), true);
       assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_invisible"), false);
+    },
+  );
+});
+
+// Every fold mode `scrubFolded`/`containsFolded` accept. A token split by an
+// evasion is revealed only by the modes that drop or fold that scalar.
+const FOLD_MODES = [
+  "minimal",
+  "default_ignorable",
+  "renderless",
+  "ascii_printable",
+  "nfkc_invisible",
+  "nfkc_renderless",
+];
+
+// Whether the `sk-` + six-character-tail rule fires in each mode. In UTF-16 a
+// valid high+low pair is ONE astral scalar, so only the lossy `ascii_printable`
+// skeleton drops it; a lone surrogate is non-printable and the modes that drop
+// those reveal the token.
+const FOLDED_AGREEMENT = [
+  [
+    "sk-\ud800abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-\ud800\udc00abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: false,
+    },
+  ],
+  [
+    "sk-\u3164abc12345",
+    {
+      minimal: false,
+      default_ignorable: true,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-\u2800abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-ab\u0130cdef12",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-ab\u0131cdef12",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-abc12345",
+    Object.fromEntries(FOLD_MODES.map((mode) => [mode, true])),
+  ],
+  [
+    "nothing here",
+    Object.fromEntries(FOLD_MODES.map((mode) => [mode, false])),
+  ],
+];
+
+test("containsFolded and scrubFolded agree in all six fold modes", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 6 })]), (redactor) => {
+    withHandle(CompiledRedactor.fromRules([]), (noRules) => {
+      for (const [text, firesByMode] of FOLDED_AGREEMENT) {
+        for (const mode of FOLD_MODES) {
+          const label = `${JSON.stringify(text)} in ${mode}`;
+          // The no-rule redactor's fold is the no-splice reference: the argument,
+          // or its 1:1 neutralization on the lone-surrogate lane. An output
+          // difference can therefore only be a splice.
+          const unchanged = noRules.scrubFolded(text, mode);
+          const fires = redactor.containsFolded(text, mode);
+          const scrubbed = redactor.scrubFolded(text, mode);
+          assert.equal(fires, firesByMode[mode], label);
+          assert.equal(scrubbed !== unchanged, fires, label);
+          if (fires) assert.equal(scrubbed, "***", label);
+        }
+      }
+    });
+  });
+});
+
+test("containsFolded answers a validator rejection the same way in all six fold modes", () => {
+  withHandle(
+    CompiledRedactor.fromRules(
+      [Rule.prefix("sk", ["sk-"], { minTail: 6, validator: "has_digit" })],
+    ),
+    (redactor) => {
+      for (const mode of FOLD_MODES) {
+        assert.equal(redactor.containsFolded("sk-abcdefgh", mode), false, mode);
+        assert.equal(redactor.scrubFolded("sk-abcdefgh", mode), "sk-abcdefgh", mode);
+        assert.equal(redactor.containsFolded("sk-abc12345", mode), true, mode);
+        assert.equal(redactor.scrubFolded("sk-abc12345", mode), "***", mode);
+      }
     },
   );
 });

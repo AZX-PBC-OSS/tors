@@ -425,6 +425,59 @@ class TestNfkcRenderlessMode:
         ]
 
 
+class TestAssembledEvasionRoundTrip:
+    """One untrusted line can carry every evasion class at once: an adjacent
+    high+low surrogate pair (two Python characters, never one astral scalar),
+    a lone surrogate, blank-width fillers, a bidi format control, both Turkish
+    I spellings, and the ideographic full stop. ``nfkc_renderless`` folds that
+    whole line in a single pass and keeps a 1:1 source index for every
+    character it keeps, so a detector's folded spans walk back onto the
+    argument exactly."""
+
+    _SOURCE = (
+        "\ud800\udc00"  # adjacent pair: two dropped Python characters
+        "user adm\u0130n\u0131"  # Turkish dotted I and dotless I: both -> i
+        "\u3164\u2800\u200b"  # Hangul filler, blank filler, ZWSP: all dropped
+        " AKIA"
+        "\u202e"  # bidi format control inside the split secret: dropped
+        "IOSFODNN7EXAMPLE"
+        "\u3002\ud800"  # ideographic full stop -> '.'; lone high surrogate dropped
+    )
+    # The only kept scalars whose folded spelling differs from the source.
+    _REWRITES = {"\u0130": "i", "\u0131": "i", "\u3002": "."}
+
+    def test_the_assembled_line_folds_with_exact_source_indices(self) -> None:
+        folded = tors.fold_with_offsets(self._SOURCE, mode="nfkc_renderless")
+        assert folded.original == self._SOURCE
+        assert folded.text == "user admini AKIAIOSFODNN7EXAMPLE."
+        # Each index is the argument character that produced the folded
+        # character above it. Every surrogate character occupies exactly one
+        # index (the adjacent pair is two of them), so nothing shifts after
+        # them: 10 and 12 are the Turkish dotted and dotless I, 16 the space,
+        # 21 the dropped bidi control, and 38 the ideographic full stop.
+        assert folded.origins == [
+            2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+            12, 16, 17, 18, 19, 20, 22, 23, 24, 25,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            36, 37, 38,
+        ]
+        # The caller gets valid UTF-8 even though the argument is not.
+        assert folded.text.encode("utf-8").decode("utf-8") == folded.text
+
+    def test_every_folded_character_unfolds_onto_its_source_character(self) -> None:
+        folded = tors.fold_with_offsets(self._SOURCE, mode="nfkc_renderless")
+        assert folded.origins is not None
+        spans = [(index, index + 1) for index in range(len(folded.text))]
+        unfolded = tors.unfold_spans(folded, spans)
+        assert len(unfolded) == len(folded.origins)
+        for index, ((start, end), origin) in enumerate(zip(unfolded, folded.origins, strict=True)):
+            assert (start, end) == (origin, origin + 1)
+            kept = self._SOURCE[origin]
+            assert folded.text[index] == self._REWRITES.get(kept, kept)
+        # A whole-text span covers the first and last kept characters.
+        assert tors.unfold_spans(folded, [(0, len(folded.text))]) == [(2, 39)]
+
+
 class TestHasVisibleInk:
     @pytest.mark.parametrize("blank", ["", "   \t\r\n", "\u3164\u2800\u200b\u034f", "\u00a0"])
     def test_blank_text_has_no_visible_ink(self, blank: str) -> None:

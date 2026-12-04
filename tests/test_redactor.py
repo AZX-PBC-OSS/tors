@@ -1879,6 +1879,17 @@ def test_contains_folded_answers_the_folded_fire_predicate() -> None:
     )
     assert echo.scrub_folded("sk-abc12345") == "sk-abc12345"
     assert echo.contains_folded("sk-abc12345") is True
+
+    # The non-identity lane is a fire predicate too: folding reveals the
+    # candidate, and the replacement reproduces the original evasive source.
+    # Comparing output with input would wrongly answer False here.
+    evasive = "sk-\u200babc12345"
+    evasive_echo = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=tors.Replace.literal(evasive))]
+    )
+    assert evasive_echo.scrub_folded(evasive, mode="ascii_printable") is evasive
+    assert evasive_echo.contains_folded(evasive, mode="ascii_printable") is True
+
     # The identity-fold lane answers exactly `contains`.
     assert redactor.contains_folded("x sk-abc12345 y") is True
     assert redactor.contains_folded("x y") is False
@@ -1912,6 +1923,183 @@ def test_contains_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions
         assert redactor.contains_folded(turkish, mode="nfkc_renderless") is True
     # The default mode is `nfkc_invisible`: fullwidth `ｓｋ－` folds to `sk-`.
     assert redactor.contains_folded("ｓｋ－abc12345") is True
+
+
+# Every fold mode `scrub_folded`/`contains_folded` accept. A token split by
+# an evasion is revealed only by the modes that drop or fold that scalar, so
+# the pair of answers is the mode's whole contract.
+_FOLD_MODES = (
+    "minimal",
+    "default_ignorable",
+    "renderless",
+    "ascii_printable",
+    "nfkc_invisible",
+    "nfkc_renderless",
+)
+
+# Whether the `sk-` + six-character-tail rule fires under each mode. The
+# modes that keep the evasive scalar split the token and miss it; the modes
+# that drop or fold it reveal the whole token.
+_FOLDED_AGREEMENT = [
+    pytest.param(
+        "sk-\ud800abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="lone-surrogate",
+    ),
+    pytest.param(
+        "sk-\ud800\udc00abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="adjacent-surrogate-pair",
+    ),
+    pytest.param(
+        "sk-\u3164abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": True,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="hangul-filler",
+    ),
+    pytest.param(
+        "sk-\u2800abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="blank-filler",
+    ),
+    pytest.param(
+        "sk-ab\u0130cdef12",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": False,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="turkish-dotted-i",
+    ),
+    pytest.param(
+        "sk-ab\u0131cdef12",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": False,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="turkish-dotless-i",
+    ),
+    pytest.param(
+        "sk-abc12345",
+        dict.fromkeys(_FOLD_MODES, True),
+        id="identity-fold",
+    ),
+    pytest.param(
+        "nothing here",
+        dict.fromkeys(_FOLD_MODES, False),
+        id="no-match",
+    ),
+]
+
+
+@pytest.mark.parametrize("text, fires_by_mode", _FOLDED_AGREEMENT)
+def test_contains_folded_and_scrub_folded_agree_in_every_fold_mode(
+    text: str, fires_by_mode: dict[str, bool]
+) -> None:
+    """The predicate and the splice answer the same question in every mode.
+
+    The no-rule redactor's ``scrub_folded`` is the independent no-splice
+    reference (it returns the argument, or its 1:1 neutralization on the
+    surrogate lane), so an output difference from the real redactor can only
+    be a splice."""
+    redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=6)])
+    no_rules = tors.CompiledRedactor([])
+    for mode in _FOLD_MODES:
+        unchanged = no_rules.scrub_folded(text, mode=mode)
+        fires = redactor.contains_folded(text, mode=mode)
+        assert fires is fires_by_mode[mode], mode
+        scrubbed = redactor.scrub_folded(text, mode=mode)
+        assert (scrubbed != unchanged) is fires, mode
+        if fires:
+            # The whole input is the credential, so the splice is its replacement.
+            assert scrubbed == "***", mode
+
+
+def test_contains_folded_and_scrub_folded_agree_on_a_validator_rejection() -> None:
+    """A validator that rejects the unfolded original answers ``False`` in
+    every mode, exactly as ``scrub_folded`` leaves the text unspliced."""
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=6, validator="has_digit")]
+    )
+    for mode in _FOLD_MODES:
+        assert redactor.contains_folded("sk-abcdefgh", mode=mode) is False, mode
+        assert redactor.scrub_folded("sk-abcdefgh", mode=mode) == "sk-abcdefgh", mode
+        assert redactor.contains_folded("sk-abc12345", mode=mode) is True, mode
+        assert redactor.scrub_folded("sk-abc12345", mode=mode) == "***", mode
+
+
+def test_a_folded_scan_unfolds_onto_the_evasive_argument_span() -> None:
+    """The documented fold → detect → unfold path on one assembled line.
+
+    Surrogate units, blank fillers and a bidi control are spread through the
+    source; ``nfkc_renderless`` removes them, the detector sees the contiguous
+    credential, and ``unfold_spans`` lands the hit on the evasive argument
+    span rather than on the folded text."""
+    source = (
+        "\ud800\udc00"
+        + "user adm\u0130n"
+        + "\u3164\u2800\u200b"
+        + " AKIA"
+        + "\u202e"
+        + "IOSFODNN7EXAMPLE"
+        + "\u3002\ud800"
+    )
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("aws_access_key", ["AKIA"], min_tail=12, tail_charset="upper_alnum")]
+    )
+    folded = tors.fold_with_offsets(source, mode="nfkc_renderless")
+    assert folded.text == "user admin AKIAIOSFODNN7EXAMPLE."
+
+    # The raw scan cannot span the bidi control inside the split secret.
+    assert redactor.contains(source) is False
+
+    (folded_span,) = redactor.find_spans(folded.text)
+    assert folded.text[folded_span["start"] : folded_span["end"]] == "AKIAIOSFODNN7EXAMPLE"
+    (span,) = tors.unfold_spans(folded, [folded_span])
+    assert (span["start"], span["end"]) == (16, 37)
+    assert source[span["start"] : span["end"]] == "AKIA\u202eIOSFODNN7EXAMPLE"
+
+    # The one-call spelling splices the same original span and returns valid
+    # UTF-8: each lone surrogate is the boundary's 1:1 replacement, and every
+    # non-secret evasion byte is left where the argument had it.
+    assert (
+        redactor.scrub_folded(source, mode="nfkc_renderless")
+        == "\ufffd\ufffduser adm\u0130n\u3164\u2800\u200b ***\u3002\ufffd"
+    )
 
 
 def test_contains_folded_allowlists_the_unfolded_original() -> None:

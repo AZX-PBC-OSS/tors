@@ -32,6 +32,10 @@ What this gate pins:
 - the mode boundary: unknown modes raise ``ValueError`` naming
   ``('c0', 'nonprintable')``; a non-``str`` is the TypeError (pyo3's own
   message), never a silent coercion.
+- composition: ``mode="nonprintable"`` feeds the log, secret, and PII
+  scrubbers printable, valid-UTF-8 text on inputs carrying C1 controls,
+  bidi format characters, non-ASCII spaces, and lone surrogates, and the
+  credential in it is still redacted.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from tors import strip_controls
+from tors import scrub_log_text, scrub_pii, scrub_secrets, strip_controls
 
 _ORACLE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -289,6 +293,59 @@ class TestLoneSurrogates:
     @settings(max_examples=500)
     def test_matches_the_isprintable_run_collapse_oracle(self, text: str) -> None:
         assert strip_controls(text, mode="nonprintable") == self._oracle(text)
+
+
+class TestComposesWithScrubbers:
+    """The display-sanitize-then-redact pipeline: ``mode="nonprintable"`` is
+    the first stage an untrusted log line reaches and the scrubbers are the
+    second.
+
+    Each evasion class collapses to one ASCII space, so the scrubbers receive
+    printable, valid-UTF-8 text and the credential in it is still found. (A
+    secret *split* by one of these scalars becomes two space-separated tokens
+    and is deliberately not rejoined: this mode scrubs, it does not fold.)"""
+
+    @pytest.mark.parametrize(
+        "evasion",
+        ["\x85", "\u202e", "\u2066", "\u00a0", "\u3000", "\ud800"],
+        ids=[
+            "c1",
+            "bidi-override",
+            "bidi-isolate",
+            "no-break-space",
+            "ideographic-space",
+            "lone-surrogate",
+        ],
+    )
+    def test_a_scrubbed_line_is_printable_and_loses_its_credentials(self, evasion: str) -> None:
+        text = f"password=hunter2{evasion}{evasion}AKIAIOSFODNN7EXAMPLE{evasion}"
+        display = strip_controls(text, mode="nonprintable")
+        assert display == "password=hunter2 AKIAIOSFODNN7EXAMPLE "
+        assert all(ch.isprintable() for ch in display)
+        # Valid UTF-8 even though the argument held a lone surrogate.
+        assert display.encode("utf-8").decode("utf-8") == display
+
+        scrubbed = scrub_log_text(display)
+        assert scrubbed == "password=*** *** "
+        assert scrub_secrets(display).startswith("password=hunter2 AKIA~")
+
+    def test_the_secret_scrubber_sees_a_key_past_every_non_printable_class(self) -> None:
+        text = "key:\x85\u202e\u00a0\u3000\ud800AKIAIOSFODNN7EXAMPLE\udc00"
+        display = strip_controls(text, mode="nonprintable")
+        assert display == "key: AKIAIOSFODNN7EXAMPLE "
+        scrubbed = scrub_secrets(display)
+        assert "AKIAIOSFODNN7EXAMPLE" not in scrubbed
+        assert scrubbed.startswith("key: AKIA~")
+
+    def test_the_pii_scrubber_sees_an_address_past_every_non_printable_class(self) -> None:
+        text = "reach\x85me@example.com\u202e\u00a0or\u3000call\ud800"
+        display = strip_controls(text, mode="nonprintable")
+        assert display == "reach me@example.com or call "
+        scrubbed = scrub_pii(display, ["contact_email"], salt="")
+        assert "me@example.com" not in scrubbed
+        # The correlation token keeps the domain and drops the local part.
+        assert scrubbed.startswith("reach @example.com~")
+        assert scrubbed.endswith(" or call ")
 
 
 class TestArgumentBoundary:

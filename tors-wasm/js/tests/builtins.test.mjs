@@ -233,6 +233,28 @@ test("stripControls rejects non-string text and mode arguments before the WASM b
   }
 });
 
+test("stripControls feeds printable, valid text to the scrubbers", () => {
+  // The display-sanitize-then-redact pipeline: one run of C1, a bidi override,
+  // non-ASCII spaces, and a lone surrogate collapse to a single space, so the
+  // scrubbers see printable text and still find the credentials in it.
+  const dirty = "key:\x85\u202e\u00a0\u3000\ud800AKIAIOSFODNN7EXAMPLE\udc00";
+  const display = stripControls(dirty, "nonprintable");
+  assert.equal(display, "key: AKIAIOSFODNN7EXAMPLE ");
+  assert.equal(scrubLogText(display), "key: *** ");
+  const secrets = scrubSecrets(display);
+  assert.match(secrets, /^key: AKIA~[0-9a-f]+ $/);
+  assert.ok(!secrets.includes(AWS_KEY), "the raw key never survives the scrub");
+
+  const emailDisplay = stripControls(
+    "reach\x85me@example.com\u202e\u00a0or\ud800",
+    "nonprintable",
+  );
+  assert.equal(emailDisplay, "reach me@example.com or ");
+  const pii = scrubPii(emailDisplay);
+  assert.match(pii, /^reach @example\.com~[0-9a-f]+ or $/);
+  assert.ok(!pii.includes("me@example.com"), "the local part never survives the scrub");
+});
+
 test("folding and unfolding round-trip a span onto the source through an astral character", () => {
   const source = `🔐\u200Bkey ${AWS_KEY}\u200B end`;
   const folded = foldWithOffsets(source, "renderless");
@@ -247,6 +269,39 @@ test("folding and unfolding round-trip a span onto the source through an astral 
   const [mapped] = unfoldSpans(folded, report.spans);
   assert.equal(mapped.type, "aws_access_key", "the mapped span keeps the report's type");
   assert.equal(source.slice(mapped.start, mapped.end), AWS_KEY);
+});
+
+test("a fold → detect → unfold pipeline lands on the assembled argument's real span", () => {
+  // One untrusted line carrying every evasion class at once: a VALID high+low
+  // pair (one astral scalar in UTF-16), blank fillers, a zero-width space, the
+  // Turkish dotted I, a bidi control inside the split secret, the ideographic
+  // full stop, and a trailing lone surrogate.
+  const source = `\ud800\udc00user adm\u0130n\u3164\u2800\u200b AKIA\u202eIOSFODNN7EXAMPLE\u3002\ud800`;
+  const folded = foldWithOffsets(source, "nfkc_renderless");
+
+  assert.equal(folded.text, `\u{10000}user admin ${AWS_KEY}.`);
+  assert.equal(folded.utf16Length, folded.text.length);
+  // The pair is one scalar spanning two code units; every later index is the
+  // caller's own, so the dropped surrogates and fillers take no folded slot.
+  assert.deepEqual(folded.origins?.slice(0, 3), [0, 0, 2]);
+  assert.deepEqual(folded.originEnds?.slice(0, 3), [2, 2, 3]);
+  assert.equal(folded.origins?.length, folded.text.length);
+
+  // Detection runs on the folded text; the mapped span is the argument's own,
+  // bidi control included. Refolding that slice reveals the clean key.
+  const report = scrubSecretsReport(folded.text);
+  const [span] = unfoldSpans(folded, report.spans);
+  assert.equal(span.type, "aws_access_key");
+  assert.equal(source.slice(span.start, span.end), `AKIA\u202e${AWS_KEY.slice(4)}`);
+  assert.equal(foldWithOffsets(source.slice(span.start, span.end), "nfkc_renderless").text, AWS_KEY);
+
+  // The lone-surrogate variant: a leading `\ud800` with no low unit after it is
+  // dropped, never merged, so the first kept character is still code unit 1.
+  const loneSource = `\ud800user adm\u0130n\u3164\u2800\u200b\udc00 ${AWS_KEY}\u3002\udc00`;
+  const loneFolded = foldWithOffsets(loneSource, "nfkc_renderless");
+  assert.equal(loneFolded.text, `user admin ${AWS_KEY}.`);
+  assert.equal(loneFolded.origins?.[0], 1);
+  assert.equal(loneFolded.originEnds, null, "every kept source scalar is one code unit");
 });
 
 test("NFKC folds defeat lookalike evasions with exact UTF-16 source bounds", () => {
@@ -278,6 +333,36 @@ test("an astral scalar folded to BMP unfolds to its whole UTF-16 source range", 
   const unfolded = source.slice(span[0], span[1]);
   assert.equal(unfolded, "𝐀");
   assert.equal(unfolded.isWellFormed(), true, "the unfolded bounds are not a split pair");
+});
+
+test("NFKC astral output and multi-scalar expansions unfold to whole source scalars", () => {
+  // U+FA6C is one BMP code unit but NFKC maps it to one astral scalar. Both
+  // halves of that output must unfold to the whole BMP source, and no end map
+  // is needed because the kept source scalar was one code unit wide.
+  const bmpToAstral = foldWithOffsets("\uFA6C", "nfkc_invisible");
+  assert.equal(bmpToAstral.text, "\u{242EE}");
+  assert.equal(bmpToAstral.utf16Length, 2);
+  assert.deepEqual(bmpToAstral.origins, [0, 0]);
+  assert.equal(bmpToAstral.originEnds, null);
+  assert.deepEqual(unfoldSpans(bmpToAstral, [[0, 1], [1, 2], [0, 2]]), [
+    [0, 1],
+    [0, 1],
+    [0, 1],
+  ]);
+
+  // A musical half note is one astral scalar whose NFKC expansion is two
+  // astral scalars. Every output unit, including a span crossing the two
+  // expanded scalars, maps back to both code units of the one source scalar.
+  const astralExpansion = foldWithOffsets("\u{1D15E}", "nfkc_invisible");
+  assert.equal(astralExpansion.text, "\u{1D157}\u{1D165}");
+  assert.equal(astralExpansion.utf16Length, 4);
+  assert.deepEqual(astralExpansion.origins, [0, 0, 0, 0]);
+  assert.deepEqual(astralExpansion.originEnds, [2, 2, 2, 2]);
+  assert.deepEqual(unfoldSpans(astralExpansion, [[0, 1], [1, 3], [2, 4]]), [
+    [0, 2],
+    [0, 2],
+    [0, 2],
+  ]);
 });
 
 test("foldFullstop folds the ideographic full stop only in the NFKC modes", () => {
