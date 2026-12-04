@@ -85,8 +85,9 @@
 //! `scrub_folded` runs that pipeline per stage: fold the stage input, detect
 //! over the folded text, map candidates back to the stage input's offsets,
 //! and only then filter, resolve and splice — so an evasion fold can reveal a
-//! secret but can never rewrite unrelated output. (A pure-ASCII input folds
-//! to itself, and the plain staged pipeline runs: there is nothing to unfold.)
+//! secret but can never rewrite unrelated output. An identity fold skips the
+//! offset tables, but later stages still refold: an earlier replacement can
+//! introduce a scalar the argument did not carry.
 //! `contains_folded` is the same fold-then-detect lane answering only the
 //! fire predicate: one fold serves every stage, because a stage that fires
 //! nothing splices nothing.
@@ -2242,9 +2243,6 @@ impl CompiledRedactor {
         let folded =
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
                 .map_err(RedactorError::from_fold)?;
-        if folded.text.as_ref() == text {
-            return self.scrub(text);
-        }
         let mut fired = 0usize;
         let (first, mut carried) = self.folded_stage(text, 0, folded, &mut fired, mask)?;
         let mut current = first.map_or(Cow::Borrowed(text), Cow::Owned);

@@ -2474,6 +2474,33 @@ def test_scrub_folded_preserves_stage_semantics_when_the_fold_is_not_identity() 
     assert redactor.scrub_folded("sk-abc12345 é", mode="ascii_printable") == "<two> é"
 
 
+def test_scrub_folded_folds_a_later_stage_input_created_by_a_replacement() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "plant",
+                "segments": [{"kind": "literal", "value": "plant"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("sk-\u200babc12345"),
+            },
+            {
+                "kind": "prefix",
+                "name": "secret",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "stage": 1,
+            },
+        ]
+    )
+
+    # The argument's ASCII identity fold says nothing about the stage-1 input:
+    # stage 0's replacement introduces the zero-width space that stage 1 must
+    # fold away before looking for the secret.
+    assert redactor.scrub_folded("plant", mode="ascii_printable") == "***"
+
+
 def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> None:
     redactor = tors.CompiledRedactor(
         [
