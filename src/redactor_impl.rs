@@ -2231,7 +2231,7 @@ impl CompiledRedactor {
     /// keeps its position in that stage's output, so later stages still fold
     /// it as the non-printable scalar it originally was. An ordinary
     /// surrogate-free input carries no mask and pays none of that bookkeeping.
-    pub(crate) fn scrub_folded_masked<'a>(
+    pub fn scrub_folded_masked<'a>(
         &self,
         text: &'a str,
         mode: fold_impl::Mode,
@@ -2367,7 +2367,7 @@ impl CompiledRedactor {
     /// fire predicate of [`Self::scrub_folded_masked`]. The fold runs once
     /// with the mask, so the masked positions classify as non-printable in
     /// every stage's scan.
-    pub(crate) fn contains_folded_masked(
+    pub fn contains_folded_masked(
         &self,
         text: &str,
         mode: fold_impl::Mode,

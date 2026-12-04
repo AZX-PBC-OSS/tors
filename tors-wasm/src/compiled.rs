@@ -44,6 +44,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
     KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind,
@@ -685,18 +686,21 @@ impl Redactor {
     /// `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
     /// the NFKC modes, `false` for the table modes); an explicit `true` with a
     /// table mode is refused. `max_chars` caps the folded output: a valid cap
-    /// exceeded is `char_limit_exceeded`.
+    /// exceeded is `char_limit_exceeded`. `mask` marks the scalar positions of
+    /// the caller's neutralized lone surrogates, which fold as non-printable in
+    /// every stage.
     pub fn scrub_folded(
         &self,
         text: &str,
         mode: Option<&str>,
         fold_fullstop: Option<bool>,
         max_chars: Option<usize>,
+        mask: fold_impl::PrintabilityMask<'_>,
     ) -> Result<String, CoreError> {
         let mode = parse_fold_mode(mode)?;
         let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
         self.0
-            .scrub_folded(text, mode, fold_fullstop, max_chars)
+            .scrub_folded_masked(text, mode, fold_fullstop, max_chars, mask)
             .map(|out| out.into_owned())
             .map_err(scan_error)
     }
@@ -707,18 +711,21 @@ impl Redactor {
     /// `mode`, `fold_fullstop` and `max_chars` apply, so a rule that fires
     /// answers `true` even when its replacement reproduces the match.
     /// Validators still read the original capture, so a rejected candidate does
-    /// not fire here exactly as it does not splice there.
+    /// not fire here exactly as it does not splice there. `mask` is
+    /// [`Self::scrub_folded`]'s: the caller's neutralized lone surrogates fold
+    /// as non-printable.
     pub fn contains_folded(
         &self,
         text: &str,
         mode: Option<&str>,
         fold_fullstop: Option<bool>,
         max_chars: Option<usize>,
+        mask: fold_impl::PrintabilityMask<'_>,
     ) -> Result<bool, CoreError> {
         let mode = parse_fold_mode(mode)?;
         let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
         self.0
-            .contains_folded(text, mode, fold_fullstop, max_chars)
+            .contains_folded_masked(text, mode, fold_fullstop, max_chars, mask)
             .map_err(scan_error)
     }
 }

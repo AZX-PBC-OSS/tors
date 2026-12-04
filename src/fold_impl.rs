@@ -82,11 +82,13 @@
 //! # Lone surrogates
 //!
 //! A Python `str` may hold lone surrogates (`U+D800`..=`U+DFFF`), which UTF-8
-//! cannot encode. The pyo3 boundary converts each one to a single `U+FFFD`
-//! (1:1, so Python character indices stay character indices) and hands the
-//! replacement positions in as a `PrintabilityMask`. `U+FFFD` is printable
-//! while the surrogate it replaced was not, so the `*_masked` entries classify
-//! masked positions as non-printable; plain Rust callers pass `&[]`.
+//! cannot encode; a JavaScript string may too, and `wasm-bindgen`'s encoder
+//! substitutes `U+FFFD` for each. Both boundaries therefore convert every lone
+//! surrogate to a single `U+FFFD` (1:1, so character indices stay character
+//! indices) and hand the replacement positions in as a [`PrintabilityMask`].
+//! `U+FFFD` is printable while the surrogate it replaced was not, so the
+//! `*_masked` entries classify masked positions as non-printable; plain Rust
+//! callers pass `&[]`.
 //!
 //! # Feature gating
 //!
@@ -186,13 +188,15 @@ pub(crate) fn is_printable_with(c: char, masked: bool) -> bool {
 }
 
 /// Character (not byte) indices in a UTF-8 text whose original scalar was a
-/// lone surrogate: the pyo3 boundary's 1:1 neutralization record.
+/// lone surrogate: the FFI boundaries' 1:1 neutralization record.
 ///
-/// Each lone surrogate became `U+FFFD` there, so the text is valid UTF-8 and
-/// every later character keeps its Python index. Indices are ascending and
-/// duplicate-free; the mask is empty for every caller holding a plain `&str`
-/// (the Rust API, and every surrogate-free Python input).
-pub(crate) type PrintabilityMask<'a> = &'a [usize];
+/// Each lone surrogate became `U+FFFD` at the boundary that took it in, so the
+/// text is valid UTF-8 and the mask and text share one scalar coordinate space.
+/// Callers must supply the indices ascending and duplicate-free — the
+/// classification walks forward once over them — and pass `&[]` for text with
+/// no neutralized surrogate (the Rust API, and every surrogate-free Python or
+/// JavaScript input).
+pub type PrintabilityMask<'a> = &'a [usize];
 
 /// A forward cursor over a [`PrintabilityMask`], asked once per character
 /// index in ascending order (every caller walks its text left to right).
@@ -414,7 +418,7 @@ pub fn strip_invisible(text: &str, mode: StripMode) -> Cow<'_, str> {
 
 /// [`strip_invisible`] over text carrying a [`PrintabilityMask`]: the masked
 /// positions (neutralized lone surrogates) classify as non-printable.
-pub(crate) fn strip_invisible_masked<'a>(
+pub fn strip_invisible_masked<'a>(
     text: &'a str,
     mode: StripMode,
     mask: PrintabilityMask<'_>,
@@ -449,7 +453,7 @@ pub fn has_visible_ink(text: &str) -> bool {
 
 /// [`has_visible_ink`] over text carrying a [`PrintabilityMask`]: a masked
 /// position renders nothing even though its `U+FFFD` replacement would.
-pub(crate) fn has_visible_ink_masked(text: &str, mask: PrintabilityMask<'_>) -> bool {
+pub fn has_visible_ink_masked(text: &str, mask: PrintabilityMask<'_>) -> bool {
     let mut cursor = MaskCursor::new(mask);
     text.chars()
         .enumerate()
@@ -477,7 +481,7 @@ pub fn fold_with_offsets(
 /// positions (neutralized lone surrogates) fold as non-printable, and the
 /// output is valid UTF-8 (`U+FFFD` where a mode keeps them) with exact 1:1
 /// source indices.
-pub(crate) fn fold_with_offsets_masked<'a>(
+pub fn fold_with_offsets_masked<'a>(
     text: &'a str,
     mode: Mode,
     fold_fullstop: bool,

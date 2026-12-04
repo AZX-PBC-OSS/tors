@@ -102,7 +102,7 @@ pub fn strip_controls_mode(text: &str, mode: ControlMode) -> Cow<'_, str> {
 /// masked positions (neutralized lone surrogates) join the non-printable run
 /// under `nonprintable`, while `c0` keeps them as their `U+FFFD` replacement
 /// (a surrogate is not a C0 control).
-pub(crate) fn strip_controls_mode_masked<'a>(
+pub fn strip_controls_mode_masked<'a>(
     text: &'a str,
     mode: ControlMode,
     mask: PrintabilityMask<'_>,

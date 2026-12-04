@@ -44,6 +44,19 @@ fn parse_fold_fullstop(value: &JsValue) -> Result<Option<bool>, CoreError> {
         .ok_or_else(|| CoreError::invalid_argument("fold_fullstop must be a boolean"))
 }
 
+/// The core's printability mask from the JS boundary's scalar indices.
+///
+/// The package passes the scalar indices of the lone surrogates it neutralized
+/// (`undefined` for well-formed text, the overwhelmingly common case), so a
+/// surrogate-free call allocates nothing and a masked call allocates once.
+fn printability_mask(mask: Option<Vec<u32>>) -> Vec<usize> {
+    mask.map_or_else(Vec::new, |indices| {
+        // wasm32's `usize` is `u32`, so the cast is the identity there and a
+        // widening on a 64-bit host.
+        indices.into_iter().map(|index| index as usize).collect()
+    })
+}
+
 /// Crate version, kept in lockstep with the npm package's `VERSION`.
 #[wasm_bindgen]
 pub fn version() -> String {
@@ -116,22 +129,39 @@ pub fn scrub_pii_report_json(
     ))
 }
 
-/// Forward to [`core::has_visible_ink`].
+/// Forward to [`core::has_visible_ink`]; `mask` marks the neutralized
+/// lone-surrogate positions (see [`printability_mask`]).
 #[wasm_bindgen]
-pub fn has_visible_ink(text: &str) -> bool {
-    core::has_visible_ink(text)
+pub fn has_visible_ink(text: &str, mask: Option<Vec<u32>>) -> bool {
+    core::has_visible_ink(text, &printability_mask(mask))
 }
 
 /// Forward to [`core::strip_invisible`].
 #[wasm_bindgen]
-pub fn strip_invisible(text: &str, mode: Option<String>) -> Result<String, String> {
-    js(core::strip_invisible(text, mode.as_deref()))
+pub fn strip_invisible(
+    text: &str,
+    mode: Option<String>,
+    mask: Option<Vec<u32>>,
+) -> Result<String, String> {
+    js(core::strip_invisible(
+        text,
+        mode.as_deref(),
+        &printability_mask(mask),
+    ))
 }
 
 /// Forward to [`core::strip_controls`].
 #[wasm_bindgen]
-pub fn strip_controls(text: &str, mode: Option<String>) -> Result<String, String> {
-    js(core::strip_controls(text, mode.as_deref()))
+pub fn strip_controls(
+    text: &str,
+    mode: Option<String>,
+    mask: Option<Vec<u32>>,
+) -> Result<String, String> {
+    js(core::strip_controls(
+        text,
+        mode.as_deref(),
+        &printability_mask(mask),
+    ))
 }
 
 /// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
@@ -142,6 +172,7 @@ pub fn fold_with_offsets_json(
     mode: Option<String>,
     max_chars: Option<JsValue>,
     fold_fullstop: JsValue,
+    mask: Option<Vec<u32>>,
 ) -> Result<String, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
     let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
@@ -150,6 +181,7 @@ pub fn fold_with_offsets_json(
         mode.as_deref(),
         fold_fullstop,
         max_chars,
+        &printability_mask(mask),
     ))
 }
 
@@ -200,12 +232,17 @@ impl WasmRedactor {
         mode: Option<String>,
         max_chars: Option<JsValue>,
         fold_fullstop: JsValue,
+        mask: Option<Vec<u32>>,
     ) -> Result<String, String> {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
         let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
-        js(self
-            .inner
-            .scrub_folded(text, mode.as_deref(), fold_fullstop, max_chars))
+        js(self.inner.scrub_folded(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            &printability_mask(mask),
+        ))
     }
 
     /// Forward to [`compiled::Redactor::contains_folded`], validating `max_chars`
@@ -216,12 +253,17 @@ impl WasmRedactor {
         mode: Option<String>,
         max_chars: Option<JsValue>,
         fold_fullstop: JsValue,
+        mask: Option<Vec<u32>>,
     ) -> Result<bool, String> {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
         let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
-        js(self
-            .inner
-            .contains_folded(text, mode.as_deref(), fold_fullstop, max_chars))
+        js(self.inner.contains_folded(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            &printability_mask(mask),
+        ))
     }
 }
 

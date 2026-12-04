@@ -29,8 +29,9 @@
  */
 
 import type { KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
-import { assertValidOptionalUtf16, assertValidUtf16, rejection } from "./errors.js";
+import { assertString, assertValidOptionalUtf16, assertValidUtf16, rejection } from "./errors.js";
 import type { FoldMode } from "./functions.js";
+import { loneSurrogateScalarIndices } from "./surrogates.js";
 import {
   compiledSpanListOf,
   compiledSpansOf,
@@ -135,6 +136,7 @@ export class CompiledRedactor implements Disposable {
     rules: readonly RuleSpec[],
     options: RedactorOptions = {},
   ): CompiledRedactor {
+    assertValidOptionalUtf16(options.salt, "salt");
     const spec = jsonText(
       {
         rules,
@@ -162,14 +164,14 @@ export class CompiledRedactor implements Disposable {
   /** Replace every match with its rule's replacement, and return the new text. */
   scrub(text: string): string {
     const handle = this.#managed.live("scrub");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     return translated(() => handle.scrub(text));
   }
 
   /** {@link scrub}, plus what fired and the UTF-16 spans it replaced. */
   scrubReport(text: string): RedactorReport {
     const handle = this.#managed.live("scrubReport");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     const operation = "CompiledRedactor.scrubReport";
     const report = documentOf(translated(() => handle.scrub_report_json(text)), operation);
     return {
@@ -189,7 +191,7 @@ export class CompiledRedactor implements Disposable {
    */
   findSpans(text: string, resolveOverlaps = true): readonly CompiledSpan[] {
     const handle = this.#managed.live("findSpans");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     return compiledSpanListOf(
       translated(() => handle.find_spans_json(text, resolveOverlaps)),
       "CompiledRedactor.findSpans",
@@ -199,7 +201,7 @@ export class CompiledRedactor implements Disposable {
   /** Does at least one rule fire on the text? */
   contains(text: string): boolean {
     const handle = this.#managed.live("contains");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     return translated(() => handle.contains(text));
   }
 
@@ -212,13 +214,17 @@ export class CompiledRedactor implements Disposable {
    * is negative, fractional, non-finite or above `u32::MAX` is `invalid_argument`.
    * `foldFullstop` turns `U+3002` into `.`; absent means the mode's default, and `true`
    * with a table mode is `invalid_argument` rather than a silently ignored argument.
+   *
+   * A lone surrogate is non-printable here exactly as it is in `foldWithOffsets`: the
+   * `renderless` modes drop it, so a secret it was splitting becomes visible to the rules.
    */
   scrubFolded(text: string, mode?: FoldMode, maxChars?: number, foldFullstop?: boolean): string {
     const handle = this.#managed.live("scrubFolded");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     assertValidOptionalUtf16(mode, "mode");
+    const mask = loneSurrogateScalarIndices(text);
     return translated(() =>
-      handle.scrub_folded(text, mode ?? null, maxChars ?? null, foldFullstop),
+      handle.scrub_folded(text, mode ?? null, maxChars ?? null, foldFullstop, mask),
     );
   }
 
@@ -239,10 +245,11 @@ export class CompiledRedactor implements Disposable {
     foldFullstop?: boolean,
   ): boolean {
     const handle = this.#managed.live("containsFolded");
-    assertValidUtf16(text, "text");
+    assertString(text, "text");
     assertValidOptionalUtf16(mode, "mode");
+    const mask = loneSurrogateScalarIndices(text);
     return translated(() =>
-      handle.contains_folded(text, mode ?? null, maxChars ?? null, foldFullstop),
+      handle.contains_folded(text, mode ?? null, maxChars ?? null, foldFullstop, mask),
     );
   }
 
@@ -306,7 +313,7 @@ export class CompiledKeyMatcher implements Disposable {
   /** Does the key path name a sensitive key? */
   isSensitive(key: string): boolean {
     const handle = this.#managed.live("isSensitive");
-    assertValidUtf16(key, "key");
+    assertString(key, "key");
     return translated(() => handle.is_sensitive(key));
   }
 
@@ -316,7 +323,7 @@ export class CompiledKeyMatcher implements Disposable {
    */
   matchingKey(key: string): string | undefined {
     const handle = this.#managed.live("matchingKey");
-    assertValidUtf16(key, "key");
+    assertString(key, "key");
     return translated(() => handle.matching_key(key));
   }
 

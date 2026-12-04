@@ -4,6 +4,18 @@
 //! strings and numbers, so host `cargo test` exercises this module directly.
 //! Spans are reported in UTF-16 code units (see [`crate::offsets`]) and
 //! failures return [`CoreError`] (see [`crate::error`]).
+//!
+//! # Lone surrogates
+//!
+//! A JavaScript string may hold lone surrogates, which UTF-8 cannot encode;
+//! `wasm-bindgen` neutralizes each one to a single `U+FFFD` before the text
+//! reaches this crate. Each replacement occupies one UTF-16 code unit, just as
+//! the lone surrogate did, so later span coordinates stay the caller's.
+//! `U+FFFD` is printable while the surrogate it replaced was not, so the
+//! printability-sensitive entry points take a [`fold_impl::PrintabilityMask`]
+//! — the scalar indices of those neutralized positions — and classify them as
+//! non-printable. Every other entry point needs no mask: it scans the
+//! neutralized text, and [`offsets`] recovers the caller's UTF-16 coordinates.
 
 use std::collections::BTreeMap;
 
@@ -453,16 +465,23 @@ where
 /// `fold_fullstop` turns `U+3002` into `.`; absent means the mode's default
 /// (`true` for the NFKC modes, `false` for the table modes). `max_chars` caps
 /// the folded scalar count; exceeding it returns `char_limit_exceeded`.
+///
+/// `mask` carries the scalar indices of the lone surrogates the caller's
+/// boundary neutralized to `U+FFFD` (see [`crate::core`]'s module docs); the
+/// folded output always holds valid UTF-8 and the origin map unfolds to the
+/// caller's exact UTF-16 offsets.
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<&str>,
     fold_fullstop: Option<bool>,
     max_chars: Option<usize>,
+    mask: fold_impl::PrintabilityMask<'_>,
 ) -> Result<String, CoreError> {
     let mode = parse_fold_mode(mode)?;
     let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
-    let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
-        .map_err(fold_error)?;
+    let folded =
+        fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
+            .map_err(fold_error)?;
     let utf16_length = offsets::utf16_len(&folded.text);
     let (origins, origin_ends) = match folded.origins.as_deref() {
         None => (None, None),
@@ -492,23 +511,36 @@ fn fold_error(error: FoldError) -> CoreError {
 }
 
 /// Delete every scalar marked invisible by `mode` (default: `"renderless"`).
-pub fn strip_invisible(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
+/// `mask` marks the neutralized lone-surrogate positions, which render nothing
+/// whatever printable replacement now occupies the index.
+pub fn strip_invisible(
+    text: &str,
+    mode: Option<&str>,
+    mask: fold_impl::PrintabilityMask<'_>,
+) -> Result<String, CoreError> {
     let mode = parse_strip_mode(mode)?;
-    Ok(fold_impl::strip_invisible(text, mode).into_owned())
+    Ok(fold_impl::strip_invisible_masked(text, mode, mask).into_owned())
 }
 
 /// Replace every maximal control run in `text` with one ASCII space under
 /// `mode` (default: `"c0"` for the C0/DEL contract; `"nonprintable"` scrubs
 /// every non-printable scalar the crate's printability oracle marks).
-pub fn strip_controls(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
+/// `mask` makes the neutralized lone-surrogate positions non-printable, so
+/// `"nonprintable"` collapses them like any other control.
+pub fn strip_controls(
+    text: &str,
+    mode: Option<&str>,
+    mask: fold_impl::PrintabilityMask<'_>,
+) -> Result<String, CoreError> {
     let mode = parse_controls_mode(mode)?;
-    Ok(controls_impl::strip_controls_mode(text, mode).into_owned())
+    Ok(controls_impl::strip_controls_mode_masked(text, mode, mask).into_owned())
 }
 
-/// Return whether `text` contains any non-whitespace visible scalar.
+/// Return whether `text` contains any non-whitespace visible scalar. `mask`
+/// marks the neutralized lone-surrogate positions, which carry no ink.
 #[must_use]
-pub fn has_visible_ink(text: &str) -> bool {
-    fold_impl::has_visible_ink(text)
+pub fn has_visible_ink(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> bool {
+    fold_impl::has_visible_ink_masked(text, mask)
 }
 
 /// Map non-empty in-bounds spans (`{"start","end",...}` or `[start, end]`)

@@ -47,6 +47,9 @@ const TELEMETRY_KEYS = [
   "email",
 ];
 
+/** What the boundary substitutes for each lone UTF-16 surrogate. */
+const REPLACEMENT = "\ufffd";
+
 // --- the builders ---------------------------------------------------------
 
 test("the builders emit the portable schema's snake_case document", () => {
@@ -640,24 +643,35 @@ test("a spec is validated fail-closed before any text is scanned", () => {
   );
 });
 
-test("lone surrogates are refused on every compiled-handle string argument", () => {
+test("compiled-handle text arguments are total, while spec and mode arguments stay strict", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) =>
     withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {
+      // Text is total: each lone surrogate crosses as one U+FFFD, so the 1:1
+      // neutralization is the answer where no rule fires.
       for (const call of [
         () => redactor.scrub("\ud800"),
         () => redactor.scrubReport("ok \udc00"),
         () => redactor.findSpans("\ud800"),
         () => redactor.contains("\ud800"),
         () => redactor.scrubFolded("\ud800"),
-        () => redactor.scrubFolded("ok", "\ud800"),
         () => redactor.containsFolded("\ud800"),
-        () => redactor.containsFolded("ok", "\udc00"),
         () => matcher.isSensitive("\ud800"),
         () => matcher.matchingKey("ok \udc00"),
-        () => CompiledRedactor.fromJson('{"rules": [], "salt": "\ud800"}'),
       ]) {
-        refused("argument_not_utf8", call);
+        assert.doesNotThrow(call);
       }
+      assert.equal(redactor.scrub("a\ud800b"), "a\ufffdb");
+      assert.equal(redactor.scrubFolded("a\ud800b"), "a\ufffdb");
+
+      // Config stays strict: a mode name is not scanned as text.
+      refused("argument_not_utf8", () => redactor.scrubFolded("ok", "\ud800"));
+      refused("argument_not_utf8", () => redactor.containsFolded("ok", "\udc00"));
+      refused("argument_not_utf8", () =>
+        CompiledRedactor.fromRules([], { salt: "\ud800" }),
+      );
+      refused("argument_not_utf8", () =>
+        CompiledRedactor.fromJson('{"rules": [], "salt": "\ud800"}'),
+      );
 
       // A builder spec value is serialized as JSON, so a lone surrogate crosses as an
       // escape the engine cannot decode: refused as undecodable JSON, never silently
@@ -667,6 +681,59 @@ test("lone surrogates are refused on every compiled-handle string argument", () 
       );
     }),
   );
+});
+
+test("a secret split by a lone surrogate is revealed by the folded scan", () => {
+  // The raw scan cannot span the replacement the boundary substituted, so `contains`
+  // and `scrub` miss it. The renderless folds drop it as the non-printable it was.
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    for (const unit of ["\ud800", "\udc00", "\udc00\ud800"]) {
+      const text = `sk-${unit}abc12345`;
+      const substituted = `sk-${REPLACEMENT.repeat(unit.length)}abc12345`;
+      assert.equal(redactor.contains(text), false, JSON.stringify(unit));
+      assert.equal(redactor.scrub(text), substituted);
+      for (const mode of ["renderless", "nfkc_renderless", "ascii_printable"]) {
+        assert.equal(redactor.containsFolded(text, mode), true, `${JSON.stringify(unit)} in ${mode}`);
+        assert.equal(redactor.scrubFolded(text, mode), "***", `${JSON.stringify(unit)} in ${mode}`);
+      }
+      // A mode that keeps the replacement keeps the split, exactly as a literal
+      // U+FFFD would: only the neutralized original is masked. (The output is the
+      // boundary's 1:1 neutralization, never the caller's lone surrogate.)
+      assert.equal(redactor.containsFolded(text, "minimal"), false, JSON.stringify(unit));
+      assert.equal(redactor.scrubFolded(text, "minimal"), substituted);
+    }
+
+    // The mirror case: a caller's literal U+FFFD is printable under the same modes.
+    const literal = "sk-\ufffdabc12345";
+    for (const mode of ["renderless", "nfkc_renderless"]) {
+      assert.equal(redactor.containsFolded(literal, mode), false, mode);
+      assert.equal(redactor.scrubFolded(literal, mode), literal, mode);
+    }
+  });
+});
+
+test("compiled report spans index the caller's string after lone surrogates", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    // `🔐` is one scalar in two code units, so the lone surrogate after it exercises
+    // the scalar-index mask and the UTF-16 span conversion at once.
+    const text = `🔐\ud800 sk-abc12345`;
+    const report = redactor.scrubReport(text);
+    assert.equal(report.text, `🔐\ufffd ***`);
+    const [span] = report.spans;
+    assert.deepEqual([span.start, span.end], [4, 15]);
+    assert.equal(text.slice(span.start, span.end), "sk-abc12345");
+    assert.deepEqual(redactor.findSpans(text), report.spans);
+    assert.equal(redactor.contains(text), true);
+  });
+
+  withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {
+    // A neutralized surrogate is never a separator, so it cannot close the segment…
+    assert.equal(matcher.isSensitive(`\ud800.token`), true);
+    assert.equal(matcher.matchingKey(`\ud800.token`), "token");
+    // …and the key query is total in both directions.
+    assert.equal(matcher.isSensitive(`token\ud800`), false);
+    assert.equal(matcher.matchingKey(`\udc00\ud800`), undefined);
+  });
 });
 
 // --- the key matcher ------------------------------------------------------

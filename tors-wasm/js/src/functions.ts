@@ -2,14 +2,18 @@
  * The built-in scrub, fold and unfold functions, typed for Node and Bun.
  *
  * Each function validates the string arguments this boundary owns — a wrong-typed value
- * is refused rather than coerced by the module, and a lone surrogate has no UTF-8
- * spelling, so it is refused here rather than silently replaced with U+FFFD on the way
- * into the module — then delegates to the compiled module. Every other refusal is the
- * crate's: the preset and mode names it does not know, a numeric limit it cannot accept,
- * a span outside the folded text.
+ * is refused rather than coerced by the module — then delegates to the compiled module.
+ * Text arguments are total over lone UTF-16 surrogates: the module receives each one as a
+ * single `U+FFFD`, so every UTF-16 offset stays the caller's, and the
+ * printability-sensitive functions also receive the surrogate positions so a lone
+ * surrogate keeps the non-printable classification a literal `U+FFFD` never has. Config
+ * arguments (`mode`, `salt`, `rules`, `families`, `folded.text`) stay strict and refuse a
+ * lone surrogate with `argument_not_utf8`. Every other refusal is the crate's: the preset
+ * and mode names it does not know, a numeric limit it cannot accept, a span outside the
+ * folded text.
  */
 
-import { assertValidOptionalUtf16, assertValidUtf16 } from "./errors.js";
+import { assertString, assertValidOptionalUtf16, assertValidUtf16 } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 import {
   countsOf,
@@ -22,6 +26,7 @@ import {
   spansOf,
   textOf,
 } from "./json.js";
+import { loneSurrogateScalarIndices } from "./surrogates.js";
 import type { FoldedText, PiiReport, SecretReport, SpanInput } from "./types.js";
 import { translated, wasmModule } from "./wasm.js";
 
@@ -72,7 +77,7 @@ export type ControlMode = "c0" | "nonprintable";
  * needs reapplying.
  */
 export function scrubLogText(text: string, rules?: LogRules): string {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   return translated(() => wasmModule().scrub_log_text(text, presetOrList(rules)));
 }
 
@@ -83,7 +88,7 @@ export function scrubLogText(text: string, rules?: LogRules): string {
  * secret scrubs to the same token across log lines.
  */
 export function scrubSecrets(text: string, rules?: SecretRules, salt?: string): string {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(salt, "salt");
   return translated(() => wasmModule().scrub_secrets(text, presetOrList(rules), salt ?? null));
 }
@@ -94,7 +99,7 @@ export function scrubSecretsReport(
   rules?: SecretRules,
   salt?: string,
 ): SecretReport {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(salt, "salt");
   const answer = translated(() =>
     wasmModule().scrub_secrets_report_json(text, presetOrList(rules), salt ?? null),
@@ -124,7 +129,7 @@ export function scrubPii(
   salt?: string,
   families?: readonly string[],
 ): string {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(salt, "salt");
   return translated(() =>
     wasmModule().scrub_pii(
@@ -143,7 +148,7 @@ export function scrubPiiReport(
   salt?: string,
   families?: readonly string[],
 ): PiiReport {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(salt, "salt");
   const answer = translated(() =>
     wasmModule().scrub_pii_report_json(
@@ -167,18 +172,27 @@ export function scrubPiiReport(
  * Does the text hold a scalar that renders as something other than whitespace?
  *
  * This is the "has ink" question a log line answers before it is worth shipping:
- * whitespace and invisible formatting characters alone are not ink.
+ * whitespace and invisible formatting characters alone are not ink, and neither is a
+ * lone surrogate — it is non-printable, even though the `U+FFFD` standing in for it at
+ * the boundary is printable.
  */
 export function hasVisibleInk(text: string): boolean {
-  assertValidUtf16(text, "text");
-  return translated(() => wasmModule().has_visible_ink(text));
+  assertString(text, "text");
+  const mask = loneSurrogateScalarIndices(text);
+  return translated(() => wasmModule().has_visible_ink(text, mask));
 }
 
-/** Delete every scalar `mode`'s table marks as invisible; absent means `"renderless"`. */
+/**
+ * Delete every scalar `mode`'s table marks as invisible; absent means `"renderless"`.
+ * `"renderless"` drops lone surrogates with the rest of the non-printables, while
+ * `"minimal"` and `"default_ignorable"` keep them as their `U+FFFD` replacement — the
+ * same split Python's `strip_invisible` takes.
+ */
 export function stripInvisible(text: string, mode?: StripMode): string {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(mode, "mode");
-  return translated(() => wasmModule().strip_invisible(text, mode ?? null));
+  const mask = loneSurrogateScalarIndices(text);
+  return translated(() => wasmModule().strip_invisible(text, mode ?? null, mask));
 }
 
 /**
@@ -187,12 +201,15 @@ export function stripInvisible(text: string, mode?: StripMode): string {
  * `"c0"` (the default) scrubs the C0 controls and DEL — `\t`, `\n` and `\r` included —
  * the shape single-line display text needs before it is stored or served. `"nonprintable"`
  * is the maximal scrub: every non-printable scalar (C0, DEL, C1, line and paragraph
- * separators, bidi and format controls, non-ASCII spaces) collapses to one space.
+ * separators, bidi and format controls, non-ASCII spaces) collapses to one space. A lone
+ * surrogate is non-printable, so `"nonprintable"` collapses it while `"c0"` keeps it as
+ * the `U+FFFD` the boundary substituted.
  */
 export function stripControls(text: string, mode?: ControlMode): string {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(mode, "mode");
-  return translated(() => wasmModule().strip_controls(text, mode ?? null));
+  const mask = loneSurrogateScalarIndices(text);
+  return translated(() => wasmModule().strip_controls(text, mode ?? null, mask));
 }
 
 /**
@@ -206,6 +223,11 @@ export function stripControls(text: string, mode?: ControlMode): string {
  * is `char_limit_exceeded`. `foldFullstop` turns the ideographic full stop `U+3002` into
  * `.`; absent means `true` for the NFKC modes and `false` for the table modes, and
  * `true` with a table mode is `invalid_argument` rather than a silently ignored argument.
+ *
+ * The origin map keeps exact source UTF-16 offsets even when the text holds a lone
+ * surrogate: the `renderless` modes drop it like any other non-printable, the others keep
+ * the `U+FFFD` the boundary substituted, and either way a fold that reshapes a scalar still
+ * unfolds onto that scalar's whole range.
  */
 export function foldWithOffsets(
   text: string,
@@ -213,14 +235,16 @@ export function foldWithOffsets(
   maxChars?: number,
   foldFullstop?: boolean,
 ): FoldedText {
-  assertValidUtf16(text, "text");
+  assertString(text, "text");
   assertValidOptionalUtf16(mode, "mode");
+  const mask = loneSurrogateScalarIndices(text);
   const answer = translated(() =>
     wasmModule().fold_with_offsets_json(
       text,
       mode ?? null,
       maxChars ?? null,
       foldFullstop,
+      mask,
     ),
   );
   const operation = "foldWithOffsets";

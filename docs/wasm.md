@@ -136,9 +136,9 @@ import { stripControls } from "@azx-pbc/tors";
 stripControls("log\u0085\u2028\u202elinewash", "nonprintable"); // "log linewash"
 ```
 
-Both modes share `stripInvisible`'s and `foldWithOffsets`' boundary: a lone
-surrogate is refused with `argument_not_utf8`, and an unknown mode name is
-`invalid_mode`, never silently ignored.
+Both modes are total over any string, including one holding a lone surrogate
+(see [Lone surrogates in UTF-16 strings](#lone-surrogates-in-utf-16-strings)), and an unknown
+mode name is `invalid_mode`, never silently ignored.
 
 ### The six fold modes
 
@@ -185,23 +185,77 @@ unfoldSpans(astral, [[0, 1]]); // [[0, 2]] — both source code units, not [0, 1
 `originEnds` carries those source ends; the module omits it when every kept
 source scalar is one code unit wide, where `origins[k] + 1` is already exact.
 
-The mirror-image guarantee: a string that cannot be spelled in UTF-8 is refused
-at the boundary instead of silently scrubbed. A lone surrogate has no UTF-8
-encoding, so the compiled module would replace it with U+FFFD and scrub text
-that differs from what the caller passed; the package rejects it first with
-`argument_not_utf8`:
+The mirror-image guarantee: a config argument is never scanned as text. A
+string that cannot be spelled in UTF-8 (a lone surrogate) has no place in a
+`mode`, `salt`, rule or family selection, a spec document, or `folded.text`, so
+the package refuses it there with `argument_not_utf8` rather than letting the
+module see a silently substituted `U+FFFD`. Text arguments are the opposite
+case, and are total — see below.
 
 ```ts
-import { TorsError, scrubLogText } from "@azx-pbc/tors";
+import { TorsError, stripInvisible } from "@azx-pbc/tors";
 
 try {
-  scrubLogText("\ud800"); // an unpaired surrogate has no UTF-8 spelling
+  stripInvisible("text", "\ud800"); // a lone surrogate is not a mode name
 } catch (error) {
   if (error instanceof TorsError && error.code === "argument_not_utf8") {
-    // the string is not well-formed UTF-16
+    // the mode argument is not well-formed UTF-16
   }
 }
 ```
+
+### Lone surrogates in UTF-16 strings
+
+A JavaScript string is a sequence of UTF-16 code units, so it may legally hold
+an unpaired surrogate (`"\uD800"`), which has no UTF-8 spelling. Every text
+argument is total over them. Each lone surrogate crosses into the compiled
+module as exactly one `U+FFFD`, so **every UTF-16 offset stays the caller's**,
+and the printability-sensitive functions (`hasVisibleInk`, `stripInvisible`,
+`stripControls`, `foldWithOffsets`, and `CompiledRedactor`'s
+`scrubFolded`/`containsFolded`) also receive the surrogate's position, which is
+what classifies it as non-printable:
+
+```ts
+import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible } from "@azx-pbc/tors";
+
+hasVisibleInk("\ud800");                          // false: a surrogate renders nothing
+hasVisibleInk("\ufffd");                          // true: a literal replacement is printable
+stripInvisible("a\ud800b", "renderless");         // "ab": dropped with the other non-printables
+stripInvisible("a\ud800b", "minimal");            // "a\ufffdb": kept as the replacement
+stripControls("a\ud800b", "nonprintable");        // "a b": collapsed as a non-printable run
+stripControls("a\ud800b", "c0");                  // "a\ufffdb": not a C0 control
+
+const folded = foldWithOffsets("a\ud800b", "renderless");
+folded.text;    // "ab"
+folded.origins; // [0, 2]: the `b` is still source code unit 2
+```
+
+A **valid** high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral Unicode
+scalar, not a lone surrogate: it survives as one scalar, is never masked, and its
+two code units map together — exactly as the [UTF-16 offset
+semantics](#utf-16-offset-semantics) above describe. Mask positions are
+**scalar** indices (a pair counts once), so an astral scalar before a lone
+surrogate cannot shift the mask.
+
+A raw scan sees the substituted `U+FFFD`: `CompiledRedactor.scrub`,
+`contains`, `findSpans` and `scrubReport` treat it as the printable scalar it
+is, and their spans still index the caller's string 1:1. What a lone surrogate
+must not do is hide a credential from the folded scans, so `renderless` and
+`nfkc_renderless` drop it first:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+
+const redactor = CompiledRedactor.fromRules([{ kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 }]);
+redactor.contains("sk-\ud800abc12345");                // false: the replacement blocks the run
+redactor.containsFolded("sk-\ud800abc12345", "renderless"); // true: the fold drops it
+redactor.scrubFolded("sk-\ud800abc12345", "renderless");    // "***"
+redactor.free();
+```
+
+Every string-returning function therefore returns valid UTF-8/UTF-16 — never
+a lone surrogate — and a surrogate-bearing input never returns the argument
+object itself.
 
 ## Compile your own rules
 
@@ -332,7 +386,7 @@ the message. The current release emits the closed set of codes below;
 
 | code | meaning |
 |---|---|
-| `argument_not_utf8` | a string argument holds a lone surrogate and has no UTF-8 spelling |
+| `argument_not_utf8` | a config argument (`mode`, `salt`, a selected rule or family name, `specJson`, `folded.text`) holds a lone surrogate and has no UTF-8 spelling |
 | `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
 | `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |

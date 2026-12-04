@@ -86,10 +86,16 @@ scalar). A fold re-shapes scalars in both directions, so `unfoldSpans` maps a sp
 the whole source scalar and never onto a lone surrogate:
 
 ```ts
-import { foldWithOffsets, unfoldSpans } from "@azx-pbc/tors";
+import { foldWithOffsets, hasVisibleInk, stripInvisible, unfoldSpans } from "@azx-pbc/tors";
 
 foldWithOffsets("sk－abc12345", "nfkc_invisible").text; // "sk-abc12345"
 unfoldSpans(foldWithOffsets("𝐀", "nfkc_invisible"), [[0, 1]]); // [[0, 2]]
+
+// A lone UTF-16 surrogate has no UTF-8 spelling: it crosses as one U+FFFD (so every
+// offset stays the caller's) and classifies as non-printable.
+hasVisibleInk("\ud800");                  // false
+stripInvisible("a\ud800b", "renderless"); // "ab"
+hasVisibleInk("\ufffd");                  // true: a literal replacement is printable
 ```
 
 ## Compile your own rules
@@ -162,13 +168,13 @@ try {
 Every failure is a `TorsError` with a stable `code`. Match on the code, not the message:
 
 ```ts
-import { TorsError, foldWithOffsets, scrubLogText } from "@azx-pbc/tors";
+import { TorsError, foldWithOffsets, stripInvisible } from "@azx-pbc/tors";
 
 try {
-  scrubLogText("\ud800");           // an unpaired surrogate has no UTF-8 spelling
+  stripInvisible("text", "\ud800"); // a lone surrogate is not a mode name
 } catch (error) {
   if (error instanceof TorsError && error.code === "argument_not_utf8") {
-    // the string is not well-formed UTF-16
+    // the config argument is not well-formed UTF-16
   }
 }
 
@@ -180,9 +186,12 @@ foldWithOffsets("abc", "minimal", undefined, true); // invalid_argument
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
 `invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
 `handle_disposed`, `internal_error`, plus `wasm_unavailable`, `wasm_error` and
-`unsupported_runtime` for the binding itself. See
+`unsupported_runtime` for the binding itself. `argument_not_utf8` guards config
+arguments alone — `mode`, `salt`, a selected rule or family name, a spec document, `folded.text`;
+text arguments are total over lone surrogates. See
 [`docs/wasm.md`](https://github.com/AZX-PBC-OSS/tors/blob/main/docs/wasm.md) for the
-full reference (UTF-16 offset details, error table, and dependency discipline).
+full reference (UTF-16 offset details, lone-surrogate semantics, error table, and
+dependency discipline).
 
 ## Runtimes and bundling
 
