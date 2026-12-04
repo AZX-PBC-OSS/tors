@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.22.1...v0.23.0) (2026-12-04)
+
+
+### Features
+
+* comprehensive hardening across documents, redaction, chunking, schema repair, FFI, and WASM ([#285](https://github.com/AZX-PBC-OSS/tors/issues/285)) ([f01ba34](https://github.com/AZX-PBC-OSS/tors/commit/f01ba345453c02e7e3f53f5050cff40f601cd664))
+
 ## [0.22.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.22.0...v0.22.1) (2026-12-04)
 
 
