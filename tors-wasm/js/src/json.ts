@@ -219,6 +219,22 @@ export function originsOf(document: JsonObject, operation: string): readonly num
   return value;
 }
 
+/**
+ * The fold-end map `document` holds at `origin_ends`, or `null` when the module omitted
+ * it (every kept source scalar is one UTF-16 code unit wide, so `origins[k] + 1` is the
+ * end).
+ */
+export function originEndsOf(document: JsonObject, operation: string): readonly number[] | null {
+  const value = document["origin_ends"];
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!Array.isArray(value) || !value.every(isSafeInt)) {
+    throw malformed(operation, "an `origin_ends` that is neither null nor a list of offsets");
+  }
+  return value;
+}
+
 /** One unfolded span, preserving either `[start, end]` pair or object shape. */
 function spanInputOf(span: unknown, operation: string): SpanInput {
   if (Array.isArray(span) && span.length === 2 && isSafeInt(span[0]) && isSafeInt(span[1])) {

@@ -332,6 +332,17 @@ class TestApiReferenceExamples:
         # PAIR): the gate trips
         assert tors.utf16_byte_len(s) > 280
 
+    def test_strip_controls_mode_examples(self) -> None:
+        # docs/api.md's strip_controls section, one literal per mode,
+        # pinned byte-exact: the c0 example's trailing space is the
+        # no-edge-strip contract, and the nonprintable example is the
+        # ZWSP + NBSP collapse the mode exists for.
+        assert tors.strip_controls("score: 4\x00\x01great\x7f") == "score: 4 great "
+        assert (
+            tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
+            == "score : 4 great"
+        )
+
 
 class TestHashingExamples:
     """docs/api.md's hashing-section examples, pinned the same way: the
@@ -512,9 +523,16 @@ class TestFoldExamples:
             tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
             == "width"
         )
+        assert (
+            tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
+            == "admin."
+        )
         with pytest.raises(ValueError, match=r"folded output exceeds max_chars \(1024\)"):
             tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
-        with pytest.raises(ValueError, match="fold_fullstop=True requires mode='nfkc_invisible'"):
+        with pytest.raises(
+            ValueError,
+            match="fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'",
+        ):
             tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 
     def test_unfold_spans_example(self) -> None:
@@ -643,6 +661,19 @@ class TestCompiledRedactorExamples:
             cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
             == "***"
         )
+
+    def test_cennan_contains_folded_example(self) -> None:
+        cennan = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"
+                )
+            ]
+        )
+        token = "w-\u200b" + "a" * 32
+        assert cennan.contains(token) is False
+        assert cennan.contains_folded(token, mode="ascii_printable") is True
+        assert cennan.contains_folded("nothing \u200bhere", mode="ascii_printable") is False
 
 
 class TestCompiledKeyMatcherExamples:

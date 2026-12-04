@@ -3,9 +3,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
-use crate::detached_transform;
 use crate::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
-use crate::py::_borrow::bounded_str_list;
+use crate::py::_borrow::{
+    borrow_str_surrogate_safe, bounded_str_list, detached_transform_surrogate_safe,
+};
 
 /// The `rules=`/`families=` extraction: the two list parameters are
 /// walked BY HAND through the py layer's shared bounded walk
@@ -143,9 +144,9 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u32>
 /// whole key an email local part, so the credential must be eaten before
 /// the contact passes scan), then email, then the ONE opt-in structured
 /// pass, then phone over its result (an email's local part may itself
-/// contain a `+`-led digit run); `[]` is the identity (the original
-/// object); each name restricts to that rule. The four structured rules
-/// are opt-in (`PII_RULES_STRUCTURED`, `PII_RULES_ALL`) and each
+/// contain a `+`-led digit run); `[]` applies no rules (the original object
+/// for surrogate-free input); each name restricts to that rule. The four
+/// structured rules are opt-in (`PII_RULES_STRUCTURED`, `PII_RULES_ALL`) and each
 /// validates before it fires; the structured pass runs BEFORE the phone
 /// pass, so the domestic group re-cut cannot rewrite a digit window
 /// inside a spaced candidate (a spaced IBAN is one `iban~` token, not
@@ -164,15 +165,17 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u32>
 /// to keep its token values byte-identical for every rule). An explicit
 /// `salt=` overrides that default uniformly.
 ///
-/// Identity-return contract: `tors.scrub_pii(s, ...) is s` exactly when
-/// no active rule matches. Lone surrogates are refused at the argument
-/// boundary with `UnicodeEncodeError` ("surrogates not allowed"), the
-/// same boundary every str-in function here documents — the ported
-/// chain diverges there by design (its classes never match a
-/// surrogate, so it returns such text unchanged), and the divergence is
-/// pinned in both directions.
+/// Identity-return contract: `tors.scrub_pii(s, ...) is s` exactly when `s`
+/// is surrogate-free and no active rule matches. Lone surrogates (legal in a
+/// Python `str`, unencodable as UTF-8) are neutralized 1:1 to `U+FFFD` at the
+/// argument
+/// boundary, so the scrub is total over every Python `str` and the output is
+/// always valid UTF-8, with every match around the replacement still taken.
+/// A surrogate inside a config parameter (`salt=`, `rules=`, `families=`) is
+/// still refused with `UnicodeEncodeError` — config arguments are strict,
+/// text is total.
 ///
-/// GIL model: `detached_transform`'s shape, the same as
+/// GIL model: `detached_transform_surrogate_safe`'s shape, the same as
 /// `strip_controls` — the text borrow and the rule/salt/family
 /// validation under the GIL, then the whole multi-rule pass (all four
 /// scans, every splice, every digest — the keys pass rides the same
@@ -203,7 +206,7 @@ pub fn scrub_pii(
     // salt=None is the one unified default tag; an explicit string (""
     // included) salts every rule alike.
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
-    detached_transform(py, text, |s| pii_impl::scrub_pii(s, rules, salt))
+    detached_transform_surrogate_safe(py, text, |s, _| pii_impl::scrub_pii(s, rules, salt))
 }
 
 /// `tors.scrub_pii_report`: the same scrub as `tors.scrub_pii` for the
@@ -233,7 +236,9 @@ pub fn scrub_pii(
 /// overlap exactly there — the input bytes fed two tokens, and both
 /// spans are recorded. Reconstruction from input + spans + the digest
 /// construction reproduces `"text"`, pinned in
-/// tests/test_scrub_pii.py).
+/// tests/test_scrub_pii.py). A lone surrogate is neutralized 1:1 in
+/// characters before the scan, so these indices remain exact character
+/// indices into the Python argument.
 ///
 /// GIL model: the same single detach as `scrub_pii` — the text borrow
 /// and the rule/salt/family validation under the GIL, the whole
@@ -262,10 +267,12 @@ pub fn scrub_pii_report(
     let mut rules = parse_pii_rules(rules)?;
     rules.key_families = parse_key_families(families)?;
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
-    let s = text.to_str()?;
+    let view = borrow_str_surrogate_safe(&text)?;
     // The whole recorded pipeline under one detach: the scrub, the
     // counts, and the spans with byte offsets rendered to codepoint
     // indices (one linear walk — spans are few, inputs can be MiBs).
+    // Neutralization is 1:1 in characters, so the rendered indices are
+    // exact character indices into the Python argument.
     let (
         out_text,
         email_count,
@@ -275,8 +282,8 @@ pub fn scrub_pii_report(
         skipped_counts,
         char_spans,
     ) = py.detach(|| {
-        let rep = pii_impl::scrub_pii_report(s, rules, salt);
-        let char_spans = render_char_spans(s, &rep.spans);
+        let rep = pii_impl::scrub_pii_report(view.text(), rules, salt);
+        let char_spans = render_char_spans(view.text(), &rep.spans);
         (
             rep.text,
             rep.email_count,

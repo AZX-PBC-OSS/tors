@@ -1,13 +1,15 @@
 use crate::finalize_impl;
 use std::borrow::Cow;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 
-use crate::controls_impl;
+use crate::controls_impl::{self, CONTROL_MODE_NAMES, ControlMode};
 use crate::detached_transform;
 use crate::normalize_impl;
+use crate::py::_borrow::{detached_transform_surrogate_safe, quoted_names};
 
 /// `tors.normalize` releases the GIL for the whole call via `py.detach`; see the crate
 /// GIL model above for the call's GIL-held residue.
@@ -58,20 +60,55 @@ pub fn finalize(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<(Py<PyAny
     Ok((normalized, digest))
 }
 
-/// `tors.strip_controls`: replace every maximal run of C0 controls
-/// (`U+0000`–`U+001F`, tabs and newlines included) and DEL (`U+007F`) with
-/// a single ASCII space: the scrub model-authored display text needs
-/// before it is stored or served. Byte-identical to
-/// `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`; C1 controls
-/// (`U+0080`–`U+009F`) pass through untouched (see `src/controls_impl.rs`
-/// for why that exclusion is load-bearing, not an oversight).
+/// The `mode=` parameter's closed set for `strip_controls`.
+fn parse_control_mode(mode: &str) -> PyResult<ControlMode> {
+    ControlMode::from_name(mode).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "mode must be one of ({}), not {mode:?}",
+            quoted_names(CONTROL_MODE_NAMES)
+        ))
+    })
+}
+
+/// `tors.strip_controls(text, *, mode="c0")`: replace every maximal run of
+/// scrubbed characters with a single ASCII space, one GIL-released native
+/// pass.
 ///
-/// Identity-return contract: `tors.strip_controls(s) is s` exactly when
-/// `s` holds no C0/DEL character. No strip of the edges: a control run at
-/// either end becomes an edge space for the caller to `.strip()`.
+/// Two modes, each a pinned contract:
 ///
-/// GIL model: `detached_transform`'s shape, the same as `normalize`.
-#[pyfunction]
-pub fn strip_controls(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
-    detached_transform(py, text, controls_impl::strip_controls)
+/// * `"c0"` (the default) — C0 controls (`U+0000`–`U+001F`, tabs and
+///   newlines included) and DEL (`U+007F`), byte-identical to
+///   `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`: the scrub
+///   model-authored display text needs before it is stored or served. C1
+///   controls (`U+0080`–`U+009F`) pass through untouched (see
+///   `src/controls_impl.rs` for why that exclusion is load-bearing, not an
+///   oversight).
+/// * `"nonprintable"` — every maximal run of non-printable scalars
+///   (`!is_printable`: C0, DEL, C1, line/paragraph separators, format/bidi
+///   controls, non-ASCII spaces, unassigned/private-use), collapsed to one
+///   space. The predicate is the fold core's `is_printable` oracle, the
+///   same `str.isprintable()`-pinned table `strip_invisible` reasons from.
+///
+/// Identity-return contract: `tors.strip_controls(s, mode=m) is s` exactly
+/// when `s` is surrogate-free and holds no scrubbed character under `m`. No
+/// strip of the edges: a
+/// run at either end becomes an edge space for the caller to `.strip()`.
+///
+/// A lone surrogate is neutralized to one `U+FFFD` at the FFI boundary:
+/// `nonprintable` collapses it with the surrounding non-printable run, while
+/// `c0` keeps it as that replacement (a surrogate is not a C0 control). The
+/// result is always valid UTF-8, never the surrogate-bearing argument.
+///
+/// GIL model: `detached_transform_surrogate_safe`'s shape, the same as
+/// `normalize`.
+#[pyfunction(signature = (text, *, mode = "c0"))]
+pub fn strip_controls(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    mode: &str,
+) -> PyResult<Py<PyAny>> {
+    let mode = parse_control_mode(mode)?;
+    detached_transform_surrogate_safe(py, text, move |s, nonprintable| {
+        controls_impl::strip_controls_mode_masked(s, mode, nonprintable)
+    })
 }

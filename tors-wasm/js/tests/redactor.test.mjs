@@ -47,6 +47,9 @@ const TELEMETRY_KEYS = [
   "email",
 ];
 
+/** What the boundary substitutes for each lone UTF-16 surrogate. */
+const REPLACEMENT = "\ufffd";
+
 // --- the builders ---------------------------------------------------------
 
 test("the builders emit the portable schema's snake_case document", () => {
@@ -439,6 +442,70 @@ test("scrubFolded detects through an invisible scalar and splices the original",
   });
 });
 
+test("containsFolded detects through an invisible scalar without splicing", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    assert.equal(redactor.contains("sk-\u200babc12345"), false, "the raw scan cannot see past it");
+    assert.equal(redactor.containsFolded("sk-\u200babc12345"), true);
+    assert.equal(redactor.containsFolded("sk-\u200babc12345", "ascii_printable"), true);
+    assert.equal(redactor.containsFolded("sk-\u034fabc12345", "default_ignorable"), true);
+    assert.equal(
+      redactor.containsFolded("sk-\u034fabc12345", "minimal"),
+      false,
+      "U+034F is Default Ignorable but is outside the minimal set",
+    );
+    assert.equal(redactor.containsFolded("nothing \u200bhere"), false);
+    assert.equal(redactor.containsFolded("sk-ab"), false);
+    assert.equal(redactor.containsFolded(""), false);
+  });
+
+  // The fire predicate, not a text difference: a replacement that reproduces the
+  // match leaves the text unchanged while the rule demonstrably fires.
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("same", ["sk-"], { minTail: 4, replace: Replace.literal("sk-abc12345") }),
+    ]),
+    (reproducing) => {
+      assert.equal(reproducing.scrubFolded("sk-abc12345"), "sk-abc12345");
+      assert.equal(reproducing.containsFolded("sk-abc12345"), true);
+    },
+  );
+
+  // The non-identity lane answers the fire predicate too: the fold reveals a
+  // candidate, then the replacement reproduces the original evasive source.
+  // An output-vs-input comparison would wrongly report no fire here.
+  const evasive = "sk-\u200babc12345";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("same", ["sk-"], { minTail: 4, replace: Replace.literal(evasive) }),
+    ]),
+    (reproducing) => {
+      assert.equal(reproducing.scrubFolded(evasive, "ascii_printable"), evasive);
+      assert.equal(reproducing.containsFolded(evasive, "ascii_printable"), true);
+    },
+  );
+});
+
+test("containsFolded validates the unfolded original capture", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.segment("card", [Seg.digits(16, 16)], {
+        leftBoundary: "none",
+        rightBoundary: "none",
+        validator: "luhn",
+        replace: Replace.drop(),
+      }),
+    ]),
+    (redactor) => {
+      // Folding reveals a Luhn-valid digit run, but the original capture contains
+      // U+200B and must fail validation just as it does for scrubFolded.
+      const evasive = "4111111111111\u200b111";
+      assert.equal(redactor.scrubFolded(evasive, "ascii_printable"), evasive);
+      assert.equal(redactor.containsFolded(evasive, "ascii_printable"), false);
+      assert.equal(redactor.containsFolded("4111111111111111", "ascii_printable"), true);
+    },
+  );
+});
+
 test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
   withHandle(
     CompiledRedactor.fromRules([
@@ -461,7 +528,162 @@ test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
   );
 });
 
-test("scrubFolded separates an exceeded valid limit from an invalid one", () => {
+test("scrubFolded and containsFolded use the NFKC modes", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("sk", ["sk-"], { minTail: 4, tailCharset: "token_dot" }),
+    ]),
+    (redactor) => {
+      // A fullwidth hyphen folds to the ASCII the rule's prefix scans for.
+      assert.equal(redactor.scrub("sk－abc12345"), "sk－abc12345", "the raw lookalike misses");
+      assert.equal(redactor.scrubFolded("sk－abc12345", "nfkc_invisible"), "***");
+      assert.equal(redactor.containsFolded("sk－abc12345", "nfkc_invisible"), true);
+
+      // U+3002 folds to `.` by default in the NFKC modes, so the token tail spans it.
+      assert.equal(redactor.containsFolded("sk-ab。c12345", "nfkc_invisible"), true);
+      assert.equal(
+        redactor.containsFolded("sk-ab。c12345", "nfkc_invisible", undefined, false),
+        false,
+        "without the full-stop fold the token tail stops at U+3002",
+      );
+
+      // Only the renderless rule set folds the Turkish dotted I.
+      assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_renderless"), true);
+      assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_invisible"), false);
+    },
+  );
+});
+
+// Every fold mode `scrubFolded`/`containsFolded` accept. A token split by an
+// evasion is revealed only by the modes that drop or fold that scalar.
+const FOLD_MODES = [
+  "minimal",
+  "default_ignorable",
+  "renderless",
+  "ascii_printable",
+  "nfkc_invisible",
+  "nfkc_renderless",
+];
+
+// Whether the `sk-` + six-character-tail rule fires in each mode. In UTF-16 a
+// valid high+low pair is ONE astral scalar, so only the lossy `ascii_printable`
+// skeleton drops it; a lone surrogate is non-printable and the modes that drop
+// those reveal the token.
+const FOLDED_AGREEMENT = [
+  [
+    "sk-\ud800abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-\ud800\udc00abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: false,
+    },
+  ],
+  [
+    "sk-\u3164abc12345",
+    {
+      minimal: false,
+      default_ignorable: true,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-\u2800abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-ab\u0130cdef12",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-ab\u0131cdef12",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: false,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-abc12345",
+    Object.fromEntries(FOLD_MODES.map((mode) => [mode, true])),
+  ],
+  [
+    "nothing here",
+    Object.fromEntries(FOLD_MODES.map((mode) => [mode, false])),
+  ],
+];
+
+test("containsFolded and scrubFolded agree in all six fold modes", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 6 })]), (redactor) => {
+    withHandle(CompiledRedactor.fromRules([]), (noRules) => {
+      for (const [text, firesByMode] of FOLDED_AGREEMENT) {
+        for (const mode of FOLD_MODES) {
+          const label = `${JSON.stringify(text)} in ${mode}`;
+          // The no-rule redactor's fold is the no-splice reference: the argument,
+          // or its 1:1 neutralization on the lone-surrogate lane. An output
+          // difference can therefore only be a splice.
+          const unchanged = noRules.scrubFolded(text, mode);
+          const fires = redactor.containsFolded(text, mode);
+          const scrubbed = redactor.scrubFolded(text, mode);
+          assert.equal(fires, firesByMode[mode], label);
+          assert.equal(scrubbed !== unchanged, fires, label);
+          if (fires) assert.equal(scrubbed, "***", label);
+        }
+      }
+    });
+  });
+});
+
+test("containsFolded answers a validator rejection the same way in all six fold modes", () => {
+  withHandle(
+    CompiledRedactor.fromRules(
+      [Rule.prefix("sk", ["sk-"], { minTail: 6, validator: "has_digit" })],
+    ),
+    (redactor) => {
+      for (const mode of FOLD_MODES) {
+        assert.equal(redactor.containsFolded("sk-abcdefgh", mode), false, mode);
+        assert.equal(redactor.scrubFolded("sk-abcdefgh", mode), "sk-abcdefgh", mode);
+        assert.equal(redactor.containsFolded("sk-abc12345", mode), true, mode);
+        assert.equal(redactor.scrubFolded("sk-abc12345", mode), "***", mode);
+      }
+    },
+  );
+});
+
+test("folded scans separate exceeded valid limits from invalid ones", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
     refused("char_limit_exceeded", () => redactor.scrubFolded("abcdef", "ascii_printable", 2));
     refused("char_limit_exceeded", () => redactor.scrubFolded("a", "ascii_printable", 0));
@@ -478,7 +700,41 @@ test("scrubFolded separates an exceeded valid limit from an invalid one", () => 
         redactor.scrubFolded("abcdef", "ascii_printable", maxChars),
       );
     }
-    refused("invalid_mode", () => redactor.scrubFolded("abcdef", "nope"));
+    for (const mode of ["nope", "MINIMAL"]) {
+      refused("invalid_mode", () => redactor.scrubFolded("abcdef", mode));
+    }
+    for (const mode of ["minimal", "renderless", "ascii_printable"]) {
+      refused("invalid_argument", () => redactor.scrubFolded("abcdef", mode, undefined, true));
+    }
+
+    // containsFolded takes the same mode and limit, and refuses them the same way.
+    refused("char_limit_exceeded", () => redactor.containsFolded("abcdef", "ascii_printable", 2));
+    assert.equal(redactor.containsFolded("", "ascii_printable", 0), false);
+    assert.equal(redactor.containsFolded("sk-abc12345", "ascii_printable", 64), true);
+    for (const maxChars of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, 2 ** 32]) {
+      refused("invalid_argument", () =>
+        redactor.containsFolded("abcdef", "ascii_printable", maxChars),
+      );
+    }
+    for (const mode of ["nope", "MINIMAL"]) {
+      refused("invalid_mode", () => redactor.containsFolded("abcdef", mode));
+    }
+    for (const mode of ["minimal", "renderless", "ascii_printable"]) {
+      refused("invalid_argument", () => redactor.containsFolded("abcdef", mode, undefined, true));
+    }
+  });
+});
+
+test("folded scans reject non-boolean foldFullstop, including explicit null", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    for (const invalid of [null, "yes", 1]) {
+      refused("invalid_argument", () =>
+        redactor.scrubFolded("abcdef", "nfkc_invisible", undefined, invalid),
+      );
+      refused("invalid_argument", () =>
+        redactor.containsFolded("abcdef", "nfkc_invisible", undefined, invalid),
+      );
+    }
   });
 });
 
@@ -530,21 +786,35 @@ test("a spec is validated fail-closed before any text is scanned", () => {
   );
 });
 
-test("lone surrogates are refused on every compiled-handle string argument", () => {
+test("compiled-handle text arguments are total, while spec and mode arguments stay strict", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) =>
     withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {
+      // Text is total: each lone surrogate crosses as one U+FFFD, so the 1:1
+      // neutralization is the answer where no rule fires.
       for (const call of [
         () => redactor.scrub("\ud800"),
         () => redactor.scrubReport("ok \udc00"),
         () => redactor.findSpans("\ud800"),
         () => redactor.contains("\ud800"),
         () => redactor.scrubFolded("\ud800"),
+        () => redactor.containsFolded("\ud800"),
         () => matcher.isSensitive("\ud800"),
         () => matcher.matchingKey("ok \udc00"),
-        () => CompiledRedactor.fromJson('{"rules": [], "salt": "\ud800"}'),
       ]) {
-        refused("argument_not_utf8", call);
+        assert.doesNotThrow(call);
       }
+      assert.equal(redactor.scrub("a\ud800b"), "a\ufffdb");
+      assert.equal(redactor.scrubFolded("a\ud800b"), "a\ufffdb");
+
+      // Config stays strict: a mode name is not scanned as text.
+      refused("argument_not_utf8", () => redactor.scrubFolded("ok", "\ud800"));
+      refused("argument_not_utf8", () => redactor.containsFolded("ok", "\udc00"));
+      refused("argument_not_utf8", () =>
+        CompiledRedactor.fromRules([], { salt: "\ud800" }),
+      );
+      refused("argument_not_utf8", () =>
+        CompiledRedactor.fromJson('{"rules": [], "salt": "\ud800"}'),
+      );
 
       // A builder spec value is serialized as JSON, so a lone surrogate crosses as an
       // escape the engine cannot decode: refused as undecodable JSON, never silently
@@ -554,6 +824,59 @@ test("lone surrogates are refused on every compiled-handle string argument", () 
       );
     }),
   );
+});
+
+test("a secret split by a lone surrogate is revealed by the folded scan", () => {
+  // The raw scan cannot span the replacement the boundary substituted, so `contains`
+  // and `scrub` miss it. The renderless folds drop it as the non-printable it was.
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    for (const unit of ["\ud800", "\udc00", "\udc00\ud800"]) {
+      const text = `sk-${unit}abc12345`;
+      const substituted = `sk-${REPLACEMENT.repeat(unit.length)}abc12345`;
+      assert.equal(redactor.contains(text), false, JSON.stringify(unit));
+      assert.equal(redactor.scrub(text), substituted);
+      for (const mode of ["renderless", "nfkc_renderless", "ascii_printable"]) {
+        assert.equal(redactor.containsFolded(text, mode), true, `${JSON.stringify(unit)} in ${mode}`);
+        assert.equal(redactor.scrubFolded(text, mode), "***", `${JSON.stringify(unit)} in ${mode}`);
+      }
+      // A mode that keeps the replacement keeps the split, exactly as a literal
+      // U+FFFD would: only the neutralized original is masked. (The output is the
+      // boundary's 1:1 neutralization, never the caller's lone surrogate.)
+      assert.equal(redactor.containsFolded(text, "minimal"), false, JSON.stringify(unit));
+      assert.equal(redactor.scrubFolded(text, "minimal"), substituted);
+    }
+
+    // The mirror case: a caller's literal U+FFFD is printable under the same modes.
+    const literal = "sk-\ufffdabc12345";
+    for (const mode of ["renderless", "nfkc_renderless"]) {
+      assert.equal(redactor.containsFolded(literal, mode), false, mode);
+      assert.equal(redactor.scrubFolded(literal, mode), literal, mode);
+    }
+  });
+});
+
+test("compiled report spans index the caller's string after lone surrogates", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    // `🔐` is one scalar in two code units, so the lone surrogate after it exercises
+    // the scalar-index mask and the UTF-16 span conversion at once.
+    const text = `🔐\ud800 sk-abc12345`;
+    const report = redactor.scrubReport(text);
+    assert.equal(report.text, `🔐\ufffd ***`);
+    const [span] = report.spans;
+    assert.deepEqual([span.start, span.end], [4, 15]);
+    assert.equal(text.slice(span.start, span.end), "sk-abc12345");
+    assert.deepEqual(redactor.findSpans(text), report.spans);
+    assert.equal(redactor.contains(text), true);
+  });
+
+  withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {
+    // A neutralized surrogate is never a separator, so it cannot close the segment…
+    assert.equal(matcher.isSensitive(`\ud800.token`), true);
+    assert.equal(matcher.matchingKey(`\ud800.token`), "token");
+    // …and the key query is total in both directions.
+    assert.equal(matcher.isSensitive(`token\ud800`), false);
+    assert.equal(matcher.matchingKey(`\udc00\ud800`), undefined);
+  });
 });
 
 // --- the key matcher ------------------------------------------------------
@@ -702,6 +1025,7 @@ test("a compiled redactor releases its handle once, and every later call refuses
     () => redactor.findSpans("sk-abc12345"),
     () => redactor.contains("sk-abc12345"),
     () => redactor.scrubFolded("sk-abc12345"),
+    () => redactor.containsFolded("sk-abc12345"),
   ]) {
     refused("handle_disposed", call);
   }

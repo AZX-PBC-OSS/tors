@@ -1,4 +1,4 @@
-//! WASM export shell over `tors-core`'s `redaction,utf16` graph.
+//! WASM export shell over `tors-core`'s `redaction,fold,utf16` graph.
 //!
 //! All behaviour lives in [`core`] and [`compiled`] (plain Rust, tested on the
 //! host target); this module only marshals JS arguments and serializes
@@ -30,6 +30,31 @@ fn parse_max_chars(value: Option<&JsValue>) -> Result<Option<usize>, CoreError> 
         })?),
     };
     core::validate_max_chars(raw)
+}
+
+/// The export takes `JsValue` rather than `Option<JsValue>`: the latter erases
+/// explicit `null` to `None` before this validator can reject it.
+fn parse_fold_fullstop(value: &JsValue) -> Result<Option<bool>, CoreError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| CoreError::invalid_argument("fold_fullstop must be a boolean"))
+}
+
+/// The core's printability mask from the JS boundary's scalar indices.
+///
+/// The package passes the scalar indices of the lone surrogates it neutralized
+/// (`undefined` for well-formed text, the overwhelmingly common case), so a
+/// surrogate-free call allocates nothing and a masked call allocates once.
+fn printability_mask(mask: Option<Vec<u32>>) -> Vec<usize> {
+    mask.map_or_else(Vec::new, |indices| {
+        // wasm32's `usize` is `u32`, so the cast is the identity there and a
+        // widening on a 64-bit host.
+        indices.into_iter().map(|index| index as usize).collect()
+    })
 }
 
 /// Crate version, kept in lockstep with the npm package's `VERSION`.
@@ -104,30 +129,59 @@ pub fn scrub_pii_report_json(
     ))
 }
 
-/// Forward to [`core::has_visible_ink`].
+/// Forward to [`core::has_visible_ink`]; `mask` marks the neutralized
+/// lone-surrogate positions (see [`printability_mask`]).
 #[wasm_bindgen]
-pub fn has_visible_ink(text: &str) -> bool {
-    core::has_visible_ink(text)
+pub fn has_visible_ink(text: &str, mask: Option<Vec<u32>>) -> bool {
+    core::has_visible_ink(text, &printability_mask(mask))
 }
 
 /// Forward to [`core::strip_invisible`].
 #[wasm_bindgen]
-pub fn strip_invisible(text: &str, mode: Option<String>) -> Result<String, String> {
-    js(core::strip_invisible(text, mode.as_deref()))
+pub fn strip_invisible(
+    text: &str,
+    mode: Option<String>,
+    mask: Option<Vec<u32>>,
+) -> Result<String, String> {
+    js(core::strip_invisible(
+        text,
+        mode.as_deref(),
+        &printability_mask(mask),
+    ))
 }
 
-/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw JS number.
+/// Forward to [`core::strip_controls`].
+#[wasm_bindgen]
+pub fn strip_controls(
+    text: &str,
+    mode: Option<String>,
+    mask: Option<Vec<u32>>,
+) -> Result<String, String> {
+    js(core::strip_controls(
+        text,
+        mode.as_deref(),
+        &printability_mask(mask),
+    ))
+}
+
+/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
+/// JS number and `fold_fullstop` as a raw JS boolean.
 #[wasm_bindgen]
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
+    fold_fullstop: JsValue,
+    mask: Option<Vec<u32>>,
 ) -> Result<String, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+    let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
     js(core::fold_with_offsets_json(
         text,
         mode.as_deref(),
+        fold_fullstop,
         max_chars,
+        &printability_mask(mask),
     ))
 }
 
@@ -170,15 +224,46 @@ impl WasmRedactor {
         self.inner.contains(text)
     }
 
-    /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars` as a raw JS number.
+    /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars`
+    /// as a raw JS number and `fold_fullstop` as a raw JS boolean.
     pub fn scrub_folded(
         &self,
         text: &str,
         mode: Option<String>,
         max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
+        mask: Option<Vec<u32>>,
     ) -> Result<String, String> {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
-        js(self.inner.scrub_folded(text, mode.as_deref(), max_chars))
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self.inner.scrub_folded(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            &printability_mask(mask),
+        ))
+    }
+
+    /// Forward to [`compiled::Redactor::contains_folded`], validating `max_chars`
+    /// as a raw JS number and `fold_fullstop` as a raw JS boolean.
+    pub fn contains_folded(
+        &self,
+        text: &str,
+        mode: Option<String>,
+        max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
+        mask: Option<Vec<u32>>,
+    ) -> Result<bool, String> {
+        let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self.inner.contains_folded(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            &printability_mask(mask),
+        ))
     }
 }
 

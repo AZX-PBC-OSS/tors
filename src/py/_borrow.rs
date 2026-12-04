@@ -3,8 +3,12 @@
 //! home: the GIL-held collect-handles-then-borrow walks (`&str` lists,
 //! `&[u8]` lists, `&str` dict pairs), the single-argument str-in
 //! conversion, the `[0.0, 1.0]` closed-interval check, the chunkers'
-//! count/overlap triple, and the `TimeoutError` construction. The leading
-//! underscore
+//! count/overlap triple, the `TimeoutError` construction, and the
+//! surrogate-safe str-in boundary ([`SurrogateSafeStr`],
+//! [`borrow_str_surrogate_safe`], [`detached_transform_surrogate_safe`],
+//! [`detached_try_transform_surrogate_safe`]):
+//! the one place a Python `str` holding lone surrogates is made UTF-8
+//! without breaking character indices. The leading underscore
 //! marks the module private to the py layer: nothing here is a binding,
 //! so nothing here belongs in the crate's public surface or in `lib.rs`'s
 //! cross-feature helper set.
@@ -20,9 +24,11 @@
 //! everything `run` does, any `py.detach` included, by construction
 //! rather than by call-site discipline.
 
+use std::borrow::Cow;
+
 use pyo3::exceptions::{PyTimeoutError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PySequence, PyString};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PySequence, PyString};
 
 /// The empty-entry contract of a `&str` list walk: a pattern list refuses
 /// an empty entry (`ValueError("empty pattern")`: an empty pattern would
@@ -268,6 +274,170 @@ pub(crate) fn validate_unit_interval(name: &str, value: f64, echo_value: bool) -
     Ok(())
 }
 
+/// A Python `str`'s contents as valid UTF-8, plus the character positions its
+/// lone surrogates occupied.
+///
+/// Valid UTF-8 (almost every input) borrows the object's own buffer: zero
+/// copy, and the caller keeps its `is s` identity-return contract. A string
+/// holding lone surrogates (legal in Python, unencodable as UTF-8) takes the
+/// slow path: each surrogate code point becomes exactly one `U+FFFD`, so
+/// Python character index `i` is still index `i` in the returned text, and
+/// its position is recorded in [`Self::nonprintable`] because the surrogate
+/// was not printable while the `U+FFFD` standing in for it is.
+pub(crate) struct SurrogateSafeStr<'a> {
+    text: Cow<'a, str>,
+    nonprintable: Vec<usize>,
+}
+
+impl<'a> SurrogateSafeStr<'a> {
+    /// The text as valid UTF-8: the borrowed original on the fast path, the
+    /// 1:1-neutralized copy on the slow path.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Ascending character indices whose original scalar was a lone
+    /// surrogate; empty on the fast path.
+    pub(crate) fn nonprintable(&self) -> &[usize] {
+        &self.nonprintable
+    }
+
+    /// Whether [`Self::text`] borrows the input object's own buffer, i.e. the
+    /// input was valid UTF-8 and its identity return is the argument itself.
+    pub(crate) fn is_borrowed(&self) -> bool {
+        matches!(self.text, Cow::Borrowed(_))
+    }
+
+    /// The UTF-8 text as an owned string (a copy on the fast path, the
+    /// neutralized buffer on the slow path).
+    pub(crate) fn into_owned(self) -> String {
+        self.text.into_owned()
+    }
+}
+
+/// The surrogate-safe str-in boundary shared by the folding, control, and
+/// redaction bindings: the standard `&str` borrow on the fast path, a 1:1
+/// lone-surrogate neutralization on the slow path.
+///
+/// Fast path (valid UTF-8): `str::to_str`, a zero-copy borrow with no
+/// allocation and no mask, so identity transforms still return the argument
+/// object itself.
+///
+/// Slow path (a lone surrogate somewhere): `str.encode`'s `surrogatepass`
+/// form decoded as WTF-8, which keeps every other character and every
+/// character index intact. Both halves are needed: plain UTF-8 decoding fails,
+/// and `to_string_lossy` would turn one surrogate into three `U+FFFD`s
+/// (shifting every later index and breaking `origins`/`unfold_spans`).
+pub(crate) fn borrow_str_surrogate_safe<'a>(
+    text: &'a Bound<'_, PyString>,
+) -> PyResult<SurrogateSafeStr<'a>> {
+    if let Ok(s) = text.to_str() {
+        return Ok(SurrogateSafeStr {
+            text: Cow::Borrowed(s),
+            nonprintable: Vec::new(),
+        });
+    }
+    let (text, nonprintable) = neutralize_lone_surrogates(text)?;
+    Ok(SurrogateSafeStr {
+        text: Cow::Owned(text),
+        nonprintable,
+    })
+}
+
+/// [`crate::detached_transform`]'s surrogate-safe twin: run `transform` over
+/// the text as UTF-8 (and the mask of neutralized surrogate positions) under
+/// one GIL-released pass, then return the original object when nothing
+/// changed on the fast path, or one valid UTF-8 string otherwise.
+///
+/// A neutralized input never returns the original object, even when the
+/// transform is the identity: the original still holds surrogates, and every
+/// output of this boundary is valid UTF-8.
+pub(crate) fn detached_transform_surrogate_safe(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    transform: impl for<'a> Fn(&'a str, &[usize]) -> Cow<'a, str> + Send + Sync,
+) -> PyResult<Py<PyAny>> {
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, nonprintable| Ok::<_, std::convert::Infallible>(transform(s, nonprintable)),
+        |never| match never {},
+    )
+}
+
+/// [`detached_transform_surrogate_safe`] for a transform that can fail: the
+/// redaction cores return a `Result` (a scan can exceed its span budget), and
+/// the error only becomes a `PyErr` after the GIL is reacquired, so it
+/// crosses the detached region as the core's own error type and `map_err`
+/// renders it here.
+///
+/// The identity-return contract is the infallible twin's: nothing changed and
+/// the boundary borrowed the input, so the argument object comes straight
+/// back; nothing changed on the slow path, so the neutralized copy is the
+/// output instead.
+pub(crate) fn detached_try_transform_surrogate_safe<E: Send>(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    transform: impl for<'a> Fn(&'a str, &[usize]) -> Result<Cow<'a, str>, E> + Send + Sync,
+    map_err: impl FnOnce(E) -> PyErr,
+) -> PyResult<Py<PyAny>> {
+    let view = borrow_str_surrogate_safe(&text)?;
+    let out = py.detach(|| transform(view.text(), view.nonprintable()));
+    match out {
+        Ok(Cow::Owned(out)) => Ok(out.into_pyobject(py)?.into_any().unbind()),
+        Ok(Cow::Borrowed(_)) if view.is_borrowed() => Ok(text.into_any().unbind()),
+        Ok(Cow::Borrowed(_)) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
+        Err(err) => Err(map_err(err)),
+    }
+}
+
+/// Neutralize every lone surrogate in `text` to exactly one `U+FFFD` and
+/// report the character indices they occupied.
+fn neutralize_lone_surrogates(text: &Bound<'_, PyString>) -> PyResult<(String, Vec<usize>)> {
+    // `str.encode` reached through the immutable builtin type: a `str`
+    // subclass's own `encode` override cannot intercept the boundary's
+    // extraction, because the extraction is the string's content, not caller
+    // code. `surrogatepass` is CPython's one encoder that round-trips lone
+    // surrogates; they arrive as their 3-byte WTF-8 form.
+    let encode = text.py().get_type::<PyString>().getattr("encode")?;
+    let encoded = encode.call1((text, "utf-8", "surrogatepass"))?;
+    let bytes = encoded.cast::<PyBytes>()?.as_bytes();
+    Ok(decode_wtf8(bytes))
+}
+
+/// Decode WTF-8 (`surrogatepass` UTF-8): valid UTF-8 decodes normally, and
+/// each lone surrogate's `ED A0..=BF 80..=BF` sequence becomes one `U+FFFD`
+/// at the same character index. One forward pass: the validated spans between
+/// surrogates are disjoint, so their character counts sum to O(text).
+fn decode_wtf8(mut bytes: &[u8]) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(bytes.len());
+    let mut nonprintable = Vec::new();
+    let mut chars = 0usize;
+    loop {
+        let split = match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return (out, nonprintable);
+            }
+            Err(err) => err.valid_up_to(),
+        };
+        let valid = std::str::from_utf8(&bytes[..split]).expect("valid_up_to is a char boundary");
+        out.push_str(valid);
+        chars += valid.chars().count();
+        // A WTF-8 lone surrogate is the only invalid sequence CPython's
+        // `surrogatepass` encoder emits. The fallback cannot be reached from
+        // that encoder, but consumes one byte so the walk always advances.
+        let width = match bytes[split..] {
+            [0xED, 0xA0..=0xBF, 0x80..=0xBF, ..] => 3,
+            _ => 1,
+        };
+        out.push('\u{FFFD}');
+        nonprintable.push(chars);
+        chars += 1;
+        bytes = &bytes[split + width..];
+    }
+}
+
 /// The `from_py_with` extractor that gives an argument both halves of the
 /// str-in contract at once: the `&str` conversion pyo3's wrapper would
 /// perform for a `&str`-typed parameter (the standard str-in class: a
@@ -287,6 +457,19 @@ pub(crate) fn validate_unit_interval(name: &str, value: f64, echo_value: bool) -
 pub(crate) fn convert_str_arg<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
     obj.extract::<&str>()?;
     Ok(obj.cast::<PyString>()?.clone())
+}
+
+/// Render a closed name set as the error message's accepted list
+/// (`('renderless', 'default_ignorable', 'minimal')`), the
+/// `mode must be one of (...)` convention every closed-set binding's
+/// `ValueError` shares (the caller supplies the parameter name and the
+/// offending value; this spells the accepted set).
+pub(crate) fn quoted_names(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The `count >= 1` / `overlap >= 0` / `overlap < count` validation

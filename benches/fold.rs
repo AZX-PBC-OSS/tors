@@ -7,14 +7,15 @@
 //!
 //! * plain prose (the shared deterministic corpus): every scalar is printable
 //!   and ASCII, so every mode takes the identity fast path (a borrow, no
-//!   allocation, no offset vector), `nfkc_invisible` included. The identity
+//!   allocation, no offset vector), the NFKC modes included. The identity
 //!   lane is the shape a document-scale caller hits most, so it is benched,
 //!   not assumed.
 //! * the invisible-spliced corpus: alternating zero-width spaces and soft
 //!   hyphens after the words, so the output is a fresh string and the offset
 //!   vector is allocated and filled — the fold's real output path.
 //! * the NFKC-non-ASCII corpus: fullwidth letters, which expand/rewrite per
-//!   scalar and are the input class `nfkc_invisible` exists for.
+//!   scalar and are the input class the NFKC modes exist for, on both
+//!   `nfkc_invisible` and the combined `nfkc_renderless` walk.
 //!
 //! `max_chars` is deliberately not benched as a separate cell: it is a
 //! comparison against a running count, on the same walk.
@@ -156,14 +157,21 @@ fn bench_fold_with_offsets(c: &mut Criterion) {
     group.finish();
 
     // NFKC's two cost classes: the zero-allocation identity fast path on ASCII
-    // prose, and the per-scalar walk over the fullwidth rewrite class.
+    // prose, and the per-scalar walk over the fullwidth rewrite class. The
+    // combined mode adds the renderless table checks to that same walk, so it
+    // is benched on the fullwidth corpus too.
     let mut group = c.benchmark_group("fold_with_offsets_nfkc");
     group.sample_size(10);
-    for (label, text) in [
-        ("prose_1KiB", &prose_1k),
-        ("prose_1MiB", &prose_1m),
-        ("prose_12MiB", &prose_12m),
-        ("fullwidth_1MiB", &fullwidth_1m),
+    for (label, text, mode) in [
+        ("prose_1KiB", &prose_1k, Mode::NfkcInvisible),
+        ("prose_1MiB", &prose_1m, Mode::NfkcInvisible),
+        ("prose_12MiB", &prose_12m, Mode::NfkcInvisible),
+        ("fullwidth_1MiB", &fullwidth_1m, Mode::NfkcInvisible),
+        (
+            "fullwidth_1MiB_renderless",
+            &fullwidth_1m,
+            Mode::NfkcRenderless,
+        ),
     ] {
         group.throughput(Throughput::Bytes(text.len() as u64));
         group.bench_with_input(
@@ -171,14 +179,8 @@ fn bench_fold_with_offsets(c: &mut Criterion) {
             text,
             |bench, text| {
                 bench.iter(|| {
-                    fold_impl::fold_with_offsets(
-                        black_box(text),
-                        Mode::NfkcInvisible,
-                        true,
-                        None,
-                        true,
-                    )
-                    .expect("no cap")
+                    fold_impl::fold_with_offsets(black_box(text), mode, true, None, true)
+                        .expect("no cap")
                 })
             },
         );

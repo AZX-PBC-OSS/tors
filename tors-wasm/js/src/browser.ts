@@ -44,6 +44,7 @@ export {
   unsupported as scrubPiiReport,
   unsupported as scrubSecrets,
   unsupported as scrubSecretsReport,
+  unsupported as stripControls,
   unsupported as stripInvisible,
   unsupported as unfoldSpans,
   unsupported as version,

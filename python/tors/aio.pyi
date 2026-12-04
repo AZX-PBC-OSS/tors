@@ -32,7 +32,11 @@ from tors import (
 
 async def normalize(text: str) -> str: ...
 async def finalize(text: str) -> tuple[str, str]: ...
-async def strip_controls(text: str) -> str: ...
+async def strip_controls(
+    text: str,
+    *,
+    mode: Literal["c0", "nonprintable"] = "c0",
+) -> str: ...
 async def scrub_pii(
     text: str,
     rules: Sequence[PiiRuleName] | None = None,
@@ -73,6 +77,7 @@ async def fold_with_offsets(
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",

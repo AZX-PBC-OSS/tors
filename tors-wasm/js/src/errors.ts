@@ -1,5 +1,7 @@
 /**
- * The single error class callers catch from `@azx-pbc/tors`, plus boundary UTF-16 guards.
+ * The single error class callers catch from `@azx-pbc/tors`, plus the boundary argument
+ * guards: the runtime type check every string argument passes, and the UTF-16
+ * well-formedness check the strict config arguments keep.
  *
  * Every crate rejection and JS-boundary failure is normalized into {@link TorsError} with
  * a stable {@link TorsErrorCode} so callers never see raw strings or `WebAssembly` faults.
@@ -64,7 +66,30 @@ export function reason(cause: unknown): string {
 }
 
 /**
- * Refuses a string with an unpaired UTF-16 surrogate in `argument`.
+ * Refuses an `argument` that is not a string.
+ *
+ * TypeScript types do not constrain JavaScript callers. Refuse a wrong-typed value here
+ * rather than letting wasm-bindgen coerce it (an array can otherwise become an empty
+ * string) or fail with a raw property-access / WASM error.
+ */
+export function assertString(value: string, argument: string): void {
+  if (typeof value !== "string") {
+    throw rejection(
+      "invalid_argument",
+      `${argument} must be a string, not ${value === null ? "null" : typeof value}`,
+    );
+  }
+}
+
+/**
+ * Refuses an `argument` that is not a string, or a string with an unpaired UTF-16
+ * surrogate: `invalid_argument` for the wrong type, `argument_not_utf8` for the lone
+ * surrogate.
+ *
+ * This is the strict guard for config arguments (a spec document, `mode`, `salt`,
+ * `rules`, `families`, `folded.text`): a typo or corruption there is a missing
+ * redaction, so it fails closed rather than being scanned as different text. Text
+ * inputs are total instead — see `surrogates.ts`.
  *
  * `wasm-bindgen` encodes a JavaScript string as UTF-8, and a lone surrogate has no
  * UTF-8 spelling: the boundary replaces it with U+FFFD, so the module would scrub
@@ -73,6 +98,7 @@ export function reason(cause: unknown): string {
  * happens before anything crosses the boundary.
  */
 export function assertValidUtf16(value: string, argument: string): void {
+  assertString(value, argument);
   // Fast path: V8/JSC implement ES2024 `isWellFormed()` natively, avoiding a JS
   // per-code-unit scan on the common valid-string path while keeping the exact
   // offending index diagnostic below when a lone surrogate is present.
@@ -105,7 +131,7 @@ export function assertValidUtf16(value: string, argument: string): void {
   }
 }
 
-/** Refuse a lone surrogate in an optional string argument when present. */
+/** Refuse a present optional argument that is not a string, or carries a lone surrogate. */
 export function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
   if (value !== undefined) {
     assertValidUtf16(value, argument);

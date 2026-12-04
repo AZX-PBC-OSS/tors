@@ -29,6 +29,7 @@ import {
   scrubPiiReport,
   scrubSecrets,
   scrubSecretsReport,
+  stripControls,
   stripInvisible,
   unfoldSpans,
 } from "@azx-pbc/tors";
@@ -205,6 +206,55 @@ test("stripInvisible deletes the renderless characters by default", () => {
   refused("invalid_mode", () => stripInvisible("a", "nfkc_invisible"));
 });
 
+test("stripControls scrubs control runs under the c0 default and the nonprintable mode", () => {
+  // The default is the c0 contract: C0 runs and DEL collapse to one space,
+  // including tab, newline and carriage return; C1 passes through.
+  assert.equal(stripControls("a\u0000\u001f\u007fb"), "a b");
+  assert.equal(stripControls("a\tb\nc\rd"), "a b c d");
+  assert.equal(stripControls("a\u0085b"), "a\u0085b");
+  assert.equal(stripControls("a\u0000b", "c0"), "a b");
+
+  // The maximal mode additionally scrubs C1, separators, bidi/format controls
+  // and non-ASCII spaces; printable text, emoji included, is the identity.
+  assert.equal(
+    stripControls("a\u0085\u2028\u202e\u00a0b", "nonprintable"),
+    "a b",
+  );
+  assert.equal(stripControls("plain café 🔐 text", "nonprintable"), "plain café 🔐 text");
+
+  refused("invalid_mode", () => stripControls("a", "renderless"));
+  refused("invalid_mode", () => stripControls("a", "C0"));
+});
+
+test("stripControls rejects non-string text and mode arguments before the WASM boundary", () => {
+  for (const invalid of [null, 1, {}, [], true]) {
+    refused("invalid_argument", () => stripControls(invalid));
+    refused("invalid_argument", () => stripControls("text", invalid));
+  }
+});
+
+test("stripControls feeds printable, valid text to the scrubbers", () => {
+  // The display-sanitize-then-redact pipeline: one run of C1, a bidi override,
+  // non-ASCII spaces, and a lone surrogate collapse to a single space, so the
+  // scrubbers see printable text and still find the credentials in it.
+  const dirty = "key:\x85\u202e\u00a0\u3000\ud800AKIAIOSFODNN7EXAMPLE\udc00";
+  const display = stripControls(dirty, "nonprintable");
+  assert.equal(display, "key: AKIAIOSFODNN7EXAMPLE ");
+  assert.equal(scrubLogText(display), "key: *** ");
+  const secrets = scrubSecrets(display);
+  assert.match(secrets, /^key: AKIA~[0-9a-f]+ $/);
+  assert.ok(!secrets.includes(AWS_KEY), "the raw key never survives the scrub");
+
+  const emailDisplay = stripControls(
+    "reach\x85me@example.com\u202e\u00a0or\ud800",
+    "nonprintable",
+  );
+  assert.equal(emailDisplay, "reach me@example.com or ");
+  const pii = scrubPii(emailDisplay);
+  assert.match(pii, /^reach @example\.com~[0-9a-f]+ or $/);
+  assert.ok(!pii.includes("me@example.com"), "the local part never survives the scrub");
+});
+
 test("folding and unfolding round-trip a span onto the source through an astral character", () => {
   const source = `🔐\u200Bkey ${AWS_KEY}\u200B end`;
   const folded = foldWithOffsets(source, "renderless");
@@ -219,6 +269,146 @@ test("folding and unfolding round-trip a span onto the source through an astral 
   const [mapped] = unfoldSpans(folded, report.spans);
   assert.equal(mapped.type, "aws_access_key", "the mapped span keeps the report's type");
   assert.equal(source.slice(mapped.start, mapped.end), AWS_KEY);
+});
+
+test("a fold → detect → unfold pipeline lands on the assembled argument's real span", () => {
+  // One untrusted line carrying every evasion class at once: a VALID high+low
+  // pair (one astral scalar in UTF-16), blank fillers, a zero-width space, the
+  // Turkish dotted I, a bidi control inside the split secret, the ideographic
+  // full stop, and a trailing lone surrogate.
+  const source = `\ud800\udc00user adm\u0130n\u3164\u2800\u200b AKIA\u202eIOSFODNN7EXAMPLE\u3002\ud800`;
+  const folded = foldWithOffsets(source, "nfkc_renderless");
+
+  assert.equal(folded.text, `\u{10000}user admin ${AWS_KEY}.`);
+  assert.equal(folded.utf16Length, folded.text.length);
+  // The pair is one scalar spanning two code units; every later index is the
+  // caller's own, so the dropped surrogates and fillers take no folded slot.
+  assert.deepEqual(folded.origins?.slice(0, 3), [0, 0, 2]);
+  assert.deepEqual(folded.originEnds?.slice(0, 3), [2, 2, 3]);
+  assert.equal(folded.origins?.length, folded.text.length);
+
+  // Detection runs on the folded text; the mapped span is the argument's own,
+  // bidi control included. Refolding that slice reveals the clean key.
+  const report = scrubSecretsReport(folded.text);
+  const [span] = unfoldSpans(folded, report.spans);
+  assert.equal(span.type, "aws_access_key");
+  assert.equal(source.slice(span.start, span.end), `AKIA\u202e${AWS_KEY.slice(4)}`);
+  assert.equal(foldWithOffsets(source.slice(span.start, span.end), "nfkc_renderless").text, AWS_KEY);
+
+  // The lone-surrogate variant: a leading `\ud800` with no low unit after it is
+  // dropped, never merged, so the first kept character is still code unit 1.
+  const loneSource = `\ud800user adm\u0130n\u3164\u2800\u200b\udc00 ${AWS_KEY}\u3002\udc00`;
+  const loneFolded = foldWithOffsets(loneSource, "nfkc_renderless");
+  assert.equal(loneFolded.text, `user admin ${AWS_KEY}.`);
+  assert.equal(loneFolded.origins?.[0], 1);
+  assert.equal(loneFolded.originEnds, null, "every kept source scalar is one code unit");
+});
+
+test("NFKC folds defeat lookalike evasions with exact UTF-16 source bounds", () => {
+  const cases = [
+    ["sk－abc12345", "nfkc_invisible", "sk-abc12345"], // fullwidth hyphen
+    ["ﬁle", "nfkc_invisible", "file"], // ligature
+    ["Kelvin ſun", "nfkc_invisible", "Kelvin sun"], // Kelvin sign, long s
+    ["sk\u3164abc\u280012345", "nfkc_renderless", "skabc12345"], // Hangul filler, blank
+    ["admİn admın", "nfkc_renderless", "admin admin"], // Turkish dotted/dotless I
+  ];
+  for (const [source, mode, expected] of cases) {
+    const folded = foldWithOffsets(source, mode);
+    assert.equal(folded.text, expected, `${source} in ${mode}`);
+    assert.equal(folded.utf16Length, folded.text.length);
+    const [span] = unfoldSpans(folded, [[0, folded.utf16Length]]);
+    assert.equal(source.slice(span[0], span[1]), source, `${source} in ${mode}`);
+  }
+});
+
+test("an astral scalar folded to BMP unfolds to its whole UTF-16 source range", () => {
+  // 𝐀 (U+1D400, two UTF-16 units) folds to A (one); a span on the folded letter must
+  // cover both source units, never the lone high surrogate.
+  const source = "x\u200b𝐀y";
+  const folded = foldWithOffsets(source, "nfkc_invisible");
+  assert.equal(folded.text, "xAy");
+  assert.equal(folded.origins?.[1], 2, "the folded A starts the source astral scalar");
+  const [span] = unfoldSpans(folded, [[1, 2]]);
+  assert.deepEqual(span, [2, 4]);
+  const unfolded = source.slice(span[0], span[1]);
+  assert.equal(unfolded, "𝐀");
+  assert.equal(unfolded.isWellFormed(), true, "the unfolded bounds are not a split pair");
+});
+
+test("NFKC astral output and multi-scalar expansions unfold to whole source scalars", () => {
+  // U+FA6C is one BMP code unit but NFKC maps it to one astral scalar. Both
+  // halves of that output must unfold to the whole BMP source, and no end map
+  // is needed because the kept source scalar was one code unit wide.
+  const bmpToAstral = foldWithOffsets("\uFA6C", "nfkc_invisible");
+  assert.equal(bmpToAstral.text, "\u{242EE}");
+  assert.equal(bmpToAstral.utf16Length, 2);
+  assert.deepEqual(bmpToAstral.origins, [0, 0]);
+  assert.equal(bmpToAstral.originEnds, null);
+  assert.deepEqual(unfoldSpans(bmpToAstral, [[0, 1], [1, 2], [0, 2]]), [
+    [0, 1],
+    [0, 1],
+    [0, 1],
+  ]);
+
+  // A musical half note is one astral scalar whose NFKC expansion is two
+  // astral scalars. Every output unit, including a span crossing the two
+  // expanded scalars, maps back to both code units of the one source scalar.
+  const astralExpansion = foldWithOffsets("\u{1D15E}", "nfkc_invisible");
+  assert.equal(astralExpansion.text, "\u{1D157}\u{1D165}");
+  assert.equal(astralExpansion.utf16Length, 4);
+  assert.deepEqual(astralExpansion.origins, [0, 0, 0, 0]);
+  assert.deepEqual(astralExpansion.originEnds, [2, 2, 2, 2]);
+  assert.deepEqual(unfoldSpans(astralExpansion, [[0, 1], [1, 3], [2, 4]]), [
+    [0, 2],
+    [0, 2],
+    [0, 2],
+  ]);
+});
+
+test("foldFullstop folds the ideographic full stop only in the NFKC modes", () => {
+  assert.equal(foldWithOffsets("end。", "nfkc_invisible").text, "end.");
+  assert.equal(foldWithOffsets("end。", "nfkc_renderless").text, "end.");
+  assert.equal(
+    foldWithOffsets("end。", "nfkc_invisible", undefined, false).text,
+    "end。",
+    "an explicit false keeps the ideographic full stop",
+  );
+  assert.equal(foldWithOffsets("end。", "minimal").text, "end。");
+  refused("invalid_argument", () => foldWithOffsets("end。", "minimal", undefined, true));
+});
+
+test("foldWithOffsets rejects non-boolean foldFullstop, including explicit null", () => {
+  for (const invalid of [null, "yes", 1]) {
+    refused("invalid_argument", () =>
+      foldWithOffsets("end", "nfkc_invisible", undefined, invalid),
+    );
+  }
+});
+
+test("an NFKC expansion bomb aborts at maxChars", () => {
+  const bomb = "\u{FDFA}"; // folds to 18 scalars
+  assert.equal(foldWithOffsets(bomb, "nfkc_invisible", 18).utf16Length, 18);
+  refused("char_limit_exceeded", () => foldWithOffsets(bomb, "nfkc_invisible", 17));
+  refused("char_limit_exceeded", () =>
+    foldWithOffsets(bomb.repeat(1_000), "nfkc_renderless", 64),
+  );
+});
+
+test("NFKC folding keeps mostly-ASCII multiline text intact", () => {
+  // One `\n` defeats the whole-text ASCII path, so every surviving ASCII scalar goes
+  // through the per-character path: its output and offsets must be unchanged.
+  const source = "line one\nline two\tｓｋ－ﬁ";
+  const folded = foldWithOffsets(source, "nfkc_invisible");
+  assert.equal(folded.text, "line one\nline two\tsk-fi");
+  const [span] = unfoldSpans(folded, [[18, 23]]);
+  assert.equal(source.slice(span[0], span[1]), "ｓｋ－ﬁ");
+});
+
+test("unfoldSpans accepts a hand-built BMP origin map without an end map", () => {
+  // `originEnds` is optional: with every kept source scalar one UTF-16 code unit wide,
+  // `origins[k] + 1` is the exact source end.
+  const handBuilt = { text: "ab", utf16Length: 2, origins: [0, 2] };
+  assert.deepEqual(unfoldSpans(handBuilt, [[0, 2], [1, 2]]), [[0, 3], [2, 3]]);
 });
 
 test("an identity fold reports no origins and maps spans unchanged", () => {
@@ -303,29 +493,167 @@ test("foldWithOffsets refuses a limit it cannot represent, keeping char_limit_ex
   refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
 });
 
-test("a lone surrogate is refused before the boundary rather than replaced with U+FFFD", () => {
-  for (const call of [
-    () => scrubLogText("\ud800"),
-    () => scrubSecrets("ok", undefined, "\udc00"),
-    () => scrubSecretsReport("\ud800"),
-    () => scrubPii("a\ud83d"),
-    () => scrubPiiReport("ok", undefined, "\udc00"),
-    () => hasVisibleInk("\ud800"),
-    () => stripInvisible("\ud800"),
-    () => foldWithOffsets("\udfff"),
-    () => unfoldSpans({ ...foldWithOffsets("ok"), text: "\ud800" }, [[0, 1]]),
-  ]) {
-    refused("argument_not_utf8", call);
+// --- lone surrogates ------------------------------------------------------
+
+// A JavaScript string is a sequence of UTF-16 code units and may hold an unpaired
+// surrogate. The module receives one `U+FFFD` per surrogate, so every offset stays the
+// caller's, and the printability-sensitive functions also receive the surrogate's
+// scalar position — which is what keeps it non-printable, unlike a literal `U+FFFD`.
+
+/** A lone high surrogate. */
+const LONE_HIGH = "\ud800";
+/** A lone low surrogate. */
+const LONE_LOW = "\udc00";
+/** Two lone surrogates in the order that is not a valid pair. */
+const LONE_PAIR = "\udc00\ud800";
+/** `🔐`: one astral scalar in two UTF-16 code units. */
+const ASTRAL = "\ud83d\udd10";
+/** What the boundary substitutes for one lone surrogate. */
+const REPLACEMENT = "\ufffd";
+
+/** `unit` neutralized 1:1: one `U+FFFD` per lone surrogate in it. */
+const neutralized = (unit) => REPLACEMENT.repeat(unit.length);
+
+test("lone surrogates are non-printable text, not a boundary refusal", () => {
+  for (const unit of [LONE_HIGH, LONE_LOW, LONE_PAIR]) {
+    const label = JSON.stringify(unit);
+    const split = `a${unit}b`;
+
+    // Non-printable: alone, surrounded by whitespace, and beside real ink.
+    assert.equal(hasVisibleInk(unit), false, label);
+    assert.equal(hasVisibleInk(`  ${unit}\t`), false, label);
+    assert.equal(hasVisibleInk(`${unit}a`), true, label);
+
+    // `renderless` drops it like any other non-printable; the table modes that only
+    // name specific characters keep the replacement; the control scrub collapses it.
+    assert.equal(stripInvisible(split), "ab", label);
+    assert.equal(stripInvisible(`${unit}a`), "a", label);
+    assert.equal(stripInvisible(split, "renderless"), "ab", label);
+    assert.equal(stripInvisible(split, "minimal"), `a${neutralized(unit)}b`, label);
+    assert.equal(stripInvisible(split, "default_ignorable"), `a${neutralized(unit)}b`, label);
+    assert.equal(stripControls(split, "nonprintable"), "a b", label);
+    assert.equal(stripControls(split, "c0"), `a${neutralized(unit)}b`, label);
+
+    // The raw scrubbers are total and return the 1:1 neutralization where no rule fires.
+    assert.equal(scrubLogText(split), `a${neutralized(unit)}b`, label);
+    assert.equal(scrubSecrets(split), `a${neutralized(unit)}b`, label);
+    assert.equal(scrubPii(split), `a${neutralized(unit)}b`, label);
+    assert.equal(scrubSecretsReport(split).text, `a${neutralized(unit)}b`, label);
+    assert.equal(scrubPiiReport(split).text, `a${neutralized(unit)}b`, label);
   }
-  assert.equal(hasVisibleInk("🔐"), true, "a well-formed astral pair is accepted");
+
+  assert.equal(hasVisibleInk(ASTRAL), true, "a well-formed astral pair is ink");
 });
 
-test("lone surrogates in direct rule and mode string arguments are refused before the boundary", () => {
+test("every fold mode treats a lone surrogate as non-printable and keeps UTF-16 offsets exact", () => {
+  const source = `a${LONE_HIGH}b`;
+
+  // The modes that delete non-printables drop the surrogate: "ab", with the `b`
+  // mapped to its own source code unit (index 2, after the surrogate).
+  for (const mode of ["renderless", "nfkc_renderless", "ascii_printable"]) {
+    const folded = foldWithOffsets(source, mode);
+    assert.equal(folded.text, "ab", mode);
+    assert.equal(folded.utf16Length, 2, mode);
+    assert.deepEqual(folded.origins, [0, 2], mode);
+    assert.equal(folded.originEnds, null, mode);
+    const spans = unfoldSpans(folded, [[0, 1], [1, 2]]);
+    assert.deepEqual(spans, [[0, 1], [2, 3]], mode);
+    assert.equal(source.slice(spans[1][0], spans[1][1]), "b", mode);
+  }
+
+  // The others keep the replacement, so this fold is the identity and its
+  // coordinates are the source's.
+  for (const mode of ["minimal", "default_ignorable", "nfkc_invisible"]) {
+    const folded = foldWithOffsets(source, mode);
+    assert.equal(folded.text, `a${REPLACEMENT}b`, mode);
+    assert.equal(folded.utf16Length, 3, mode);
+    assert.equal(folded.origins, null, `${mode}: the identity fold carries no map`);
+    const [[start, end]] = unfoldSpans(folded, [[2, 3]]);
+    assert.deepEqual([start, end], [2, 3], mode);
+    assert.equal(source.slice(start, end), "b", mode);
+  }
+});
+
+test("a valid surrogate pair stays one astral scalar, and mask indices count scalars", () => {
+  assert.equal(stripInvisible(`a${ASTRAL}b`), `a${ASTRAL}b`);
+  assert.equal(stripControls(`a${ASTRAL}b`, "nonprintable"), `a${ASTRAL}b`);
+
+  // The astral scalar is one scalar but two code units, so the lone surrogate after
+  // it is scalar index 1: an off-by-one would mask the emoji instead and leave the
+  // replacement printable.
+  const source = `${ASTRAL}${LONE_HIGH}b`;
+  assert.equal(stripInvisible(`${ASTRAL}${LONE_HIGH}`), ASTRAL, "the emoji is not the masked one");
+  assert.equal(hasVisibleInk(source), true);
+  assert.equal(stripInvisible(source), `${ASTRAL}b`);
+  assert.equal(stripControls(source, "nonprintable"), `${ASTRAL} b`);
+
+  const folded = foldWithOffsets(source, "renderless");
+  assert.equal(folded.text, `${ASTRAL}b`);
+  assert.equal(folded.utf16Length, 3);
+  assert.deepEqual(folded.origins, [0, 0, 3]);
+  assert.deepEqual(folded.originEnds, [2, 2, 4]);
+  const [[start, end]] = unfoldSpans(folded, [[2, 3]]);
+  assert.deepEqual([start, end], [3, 4]);
+  assert.equal(source.slice(start, end), "b", "the mapped span is the b, never a surrogate");
+});
+
+test("NFKC expansions before a lone surrogate preserve its mask and source offsets", () => {
+  for (const [prefix, foldedPrefix] of [
+    ["ﬁ", "fi"], // one BMP source scalar expands to two folded scalars
+    ["𝐀", "A"], // one astral source scalar contracts to one BMP scalar
+  ]) {
+    const source = `${prefix}${LONE_HIGH}b`;
+    const folded = foldWithOffsets(source, "nfkc_renderless");
+    assert.equal(folded.text, `${foldedPrefix}b`);
+    assert.equal(folded.utf16Length, folded.text.length);
+
+    const [span] = unfoldSpans(folded, [[foldedPrefix.length, folded.utf16Length]]);
+    assert.equal(source.slice(span[0], span[1]), "b");
+    assert.equal(span[0], prefix.length + 1, "the dropped surrogate still occupies one source unit");
+  }
+});
+
+test("a literal U+FFFD in the caller's text stays printable", () => {
+  const literal = `a${REPLACEMENT}b`;
+  assert.equal(hasVisibleInk(REPLACEMENT), true);
+  assert.equal(stripInvisible(literal), literal);
+  assert.equal(stripControls(literal, "nonprintable"), literal);
+  assert.equal(foldWithOffsets(literal, "renderless").text, literal);
+  assert.equal(foldWithOffsets(literal, "renderless").origins, null);
+  assert.equal(scrubLogText(literal), literal);
+});
+
+test("report spans index the caller's string when lone surrogates precede the match", () => {
+  const secretText = `a${LONE_PAIR} ${AWS_KEY}`;
+  const secrets = scrubSecretsReport(secretText);
+  const [secretSpan] = secrets.spans;
+  assert.equal(secretSpan.type, "aws_access_key");
+  assert.equal(secretText.slice(secretSpan.start, secretSpan.end), AWS_KEY);
+  assert.equal(secrets.text.slice(0, 4), `a${neutralized(LONE_PAIR)} `, "1:1 neutralized");
+
+  const emailText = `a${LONE_HIGH}${LONE_HIGH}b@example.com`;
+  const pii = scrubPiiReport(emailText, ["contact_email"], "");
+  const [emailSpan] = pii.spans;
+  assert.equal(emailSpan.type, "contact_email");
+  assert.equal(emailText.slice(emailSpan.start, emailSpan.end), "b@example.com");
+  assert.equal(pii.text.slice(0, 3), `a${neutralized(LONE_HIGH + LONE_HIGH)}`, "1:1 neutralized");
+});
+
+test("a lone surrogate in a salt, mode, rule list or folded document is still refused", () => {
   for (const call of [
+    // `salt` (and the rule preset word) reach the engine as config, not as text.
+    () => scrubSecrets("ok", undefined, "\udc00"),
+    () => scrubSecretsReport("ok", undefined, "\ud800"),
+    () => scrubPii("ok", undefined, "\udc00"),
+    () => scrubPiiReport("ok", undefined, "\ud800"),
     () => scrubLogText("text", "\ud800"),
     () => scrubSecrets("text", "\ud800"),
+    // `mode`, for every mode-taking function.
     () => stripInvisible("text", "\ud800"),
+    () => stripControls("text", "\ud800"),
     () => foldWithOffsets("text", "\ud800"),
+    // `folded.text` is a document the module indexes, not text it scans.
+    () => unfoldSpans({ ...foldWithOffsets("ok"), text: "\ud800" }, [[0, 1]]),
   ]) {
     refused("argument_not_utf8", call);
   }
@@ -350,5 +678,6 @@ test("an unknown rule, mode or empty family selection is refused by name", () =>
   refused("invalid_rule", () => scrubSecrets("text", ["not_a_rule"]));
   refused("invalid_rule", () => scrubPii("text", ["not_a_rule"]));
   refused("invalid_argument", () => scrubPii("text", PII_RULES_DEFAULT, undefined, []));
-  refused("invalid_mode", () => foldWithOffsets("text", "nfkc_invisible"));
+  refused("invalid_mode", () => foldWithOffsets("text", "NFKC_invisible"));
+  refused("invalid_argument", () => foldWithOffsets("text", "minimal", undefined, true));
 });

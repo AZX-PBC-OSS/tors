@@ -42,6 +42,19 @@ scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
 ```
 
+`stripControls` scrubs control runs out of a single-line log field or display
+string: every maximal run of controls becomes one ASCII space. The default
+mode `"c0"` covers C0 and DEL (`\t`, `\n`, `\r` included); `"nonprintable"`
+is the maximal scrub, collapsing C1, line/paragraph separators, bidi and
+format controls, and non-ASCII spaces too:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("render\u001b[31mred\u0000text");   // "render [31mred text"
+stripControls("log\u0085\u202e\u00a0wash", "nonprintable"); // "log wash"
+```
+
 ## Fold, then detect
 
 An attacker hides a credential behind invisible characters so a pattern match misses it.
@@ -52,7 +65,7 @@ Folding deletes what a renderer never shows, detection runs over the folded text
 import { foldWithOffsets, scrubSecretsReport, unfoldSpans } from "@azx-pbc/tors";
 
 const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
-const folded = foldWithOffsets(source, "renderless"); // { text, utf16Length, origins }
+const folded = foldWithOffsets(source, "renderless"); // { text, utf16Length, origins, originEnds }
 const report = scrubSecretsReport(folded.text);
 const [span] = unfoldSpans(folded, report.spans);
 source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
@@ -61,9 +74,29 @@ source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
 Every offset is a **UTF-16 code-unit** offset — what a JavaScript string indexes with — so
 `slice` is exact for ASCII, BMP multibyte and astral text alike. Pass the object
 `foldWithOffsets` returned straight to `unfoldSpans`: it carries the folded length an
-identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?)`
-bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the "is this line
-worth shipping" question.
+identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?,
+foldFullstop?)` bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the
+"is this line worth shipping" question.
+
+The six modes are `"ascii_printable"` (the default), `"renderless"`,
+`"default_ignorable"`, `"minimal"`, and the two NFKC modes that defeat lookalike
+evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin `K`, long-s `ſ`) and
+`"nfkc_renderless"` (the same plus Turkish dotted/dotless I and every renderless
+scalar). A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
+the whole source scalar and never onto a lone surrogate:
+
+```ts
+import { foldWithOffsets, hasVisibleInk, stripInvisible, unfoldSpans } from "@azx-pbc/tors";
+
+foldWithOffsets("sk－abc12345", "nfkc_invisible").text; // "sk-abc12345"
+unfoldSpans(foldWithOffsets("𝐀", "nfkc_invisible"), [[0, 1]]); // [[0, 2]]
+
+// A lone UTF-16 surrogate has no UTF-8 spelling: it crosses as one U+FFFD (so every
+// offset stays the caller's) and classifies as non-printable.
+hasVisibleInk("\ud800");                  // false
+stripInvisible("a\ud800b", "renderless"); // "ab"
+hasVisibleInk("\ufffd");                  // true: a literal replacement is printable
+```
 
 ## Compile your own rules
 
@@ -105,8 +138,10 @@ The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
 `@azx-pbc/tors/builders` imports the builders without loading WebAssembly.
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
-the questions short of a full scrub, and `scrubFolded` folds, detects, and
-splices the original.
+the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
+first: the scrub splices the original, the predicate only answers whether any
+rule fires. Both take the same six fold modes and `foldFullstop` as
+`foldWithOffsets`.
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which
@@ -133,26 +168,30 @@ try {
 Every failure is a `TorsError` with a stable `code`. Match on the code, not the message:
 
 ```ts
-import { TorsError, foldWithOffsets, scrubLogText } from "@azx-pbc/tors";
+import { TorsError, foldWithOffsets, stripInvisible } from "@azx-pbc/tors";
 
 try {
-  scrubLogText("\ud800");           // an unpaired surrogate has no UTF-8 spelling
+  stripInvisible("text", "\ud800"); // a lone surrogate is not a mode name
 } catch (error) {
   if (error instanceof TorsError && error.code === "argument_not_utf8") {
-    // the string is not well-formed UTF-16
+    // the config argument is not well-formed UTF-16
   }
 }
 
 foldWithOffsets("abc", undefined, -1);   // invalid_argument
 foldWithOffsets("abc", undefined, 2);    // char_limit_exceeded
+foldWithOffsets("abc", "minimal", undefined, true); // invalid_argument
 ```
 
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
 `invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
 `handle_disposed`, `internal_error`, plus `wasm_unavailable`, `wasm_error` and
-`unsupported_runtime` for the binding itself. See
+`unsupported_runtime` for the binding itself. `argument_not_utf8` guards config
+arguments alone — `mode`, `salt`, a selected rule or family name, a spec document, `folded.text`;
+text arguments are total over lone surrogates. See
 [`docs/wasm.md`](https://github.com/AZX-PBC-OSS/tors/blob/main/docs/wasm.md) for the
-full reference (UTF-16 offset details, error table, and dependency discipline).
+full reference (UTF-16 offset details, lone-surrogate semantics, error table, and
+dependency discipline).
 
 ## Runtimes and bundling
 

@@ -12,10 +12,12 @@ import {
   CompiledKeyMatcher,
   CompiledRedactor,
   foldWithOffsets,
+  hasVisibleInk,
   scrubLogText,
   scrubPii,
   scrubSecrets,
   scrubSecretsReport,
+  stripControls,
   stripInvisible,
   unfoldSpans,
 } from "@azx-pbc/tors";
@@ -49,6 +51,28 @@ test("docs fold-then-detect and stripInvisible examples match runtime behavior",
 
   assert.equal(stripInvisible("a é\u200bb"), "a éb");
   refused("invalid_mode", () => stripInvisible("a é\u200bb", "ascii_printable"));
+
+  // The README's lone-surrogate examples.
+  assert.equal(hasVisibleInk("\ud800"), false);
+  assert.equal(stripInvisible("a\ud800b", "renderless"), "ab");
+  assert.equal(hasVisibleInk("\ufffd"), true);
+});
+
+test("docs stripControls examples match runtime behavior", () => {
+  assert.equal(stripControls("render\u001b[31mred\u0000\u0000text"), "render [31mred text");
+  assert.equal(stripControls("line1\nline2\n\nline3"), "line1 line2 line3");
+  assert.equal(
+    stripControls("log\u0085\u2028\u202elinewash", "nonprintable"),
+    "log linewash",
+  );
+  // The README's Scrub-section example, verified against the same runtime.
+  assert.equal(stripControls("log\u0085\u202e\u00a0wash", "nonprintable"), "log wash");
+  refused("invalid_mode", () => stripControls("text", "minimal"));
+});
+
+test("docs NFKC fold examples match runtime behavior", () => {
+  assert.equal(foldWithOffsets("sk－abc12345", "nfkc_invisible").text, "sk-abc12345");
+  assert.deepEqual(unfoldSpans(foldWithOffsets("𝐀", "nfkc_invisible"), [[0, 1]]), [[0, 2]]);
 });
 
 test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavior", () => {
@@ -79,6 +103,7 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
       { rule: "hold_token", label: "hold_token", start: 8, end: 19 },
     ]);
     assert.equal(redactor.contains("account=sk-abc12345"), true);
+    assert.equal(redactor.containsFolded("sk-\u200babc12345"), true);
 
     assert.equal(matcher.isSensitive("http.request.header.token"), true);
     assert.equal(matcher.isSensitive("tokenizer.version"), false);
@@ -92,10 +117,35 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
   refused("handle_disposed", () => redactor.scrub("sk-abc12345"));
 });
 
+test("docs lone-surrogate examples match runtime behavior", () => {
+  assert.equal(hasVisibleInk("\ud800"), false);
+  assert.equal(hasVisibleInk("\ufffd"), true);
+  assert.equal(stripInvisible("a\ud800b", "renderless"), "ab");
+  assert.equal(stripInvisible("a\ud800b", "minimal"), "a\ufffdb");
+  assert.equal(stripControls("a\ud800b", "nonprintable"), "a b");
+  assert.equal(stripControls("a\ud800b", "c0"), "a\ufffdb");
+
+  const folded = foldWithOffsets("a\ud800b", "renderless");
+  assert.equal(folded.text, "ab");
+  assert.deepEqual(folded.origins, [0, 2]);
+
+  const redactor = CompiledRedactor.fromRules([
+    { kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 },
+  ]);
+  try {
+    assert.equal(redactor.contains("sk-\ud800abc12345"), false);
+    assert.equal(redactor.containsFolded("sk-\ud800abc12345", "renderless"), true);
+    assert.equal(redactor.scrubFolded("sk-\ud800abc12345", "renderless"), "***");
+  } finally {
+    redactor.free();
+  }
+});
+
 test("docs error taxonomy examples produce their documented error codes", () => {
-  refused("argument_not_utf8", () => scrubLogText("\ud800"));
+  refused("argument_not_utf8", () => stripInvisible("text", "\ud800"));
   refused("invalid_argument", () => foldWithOffsets("abc", undefined, -1));
   refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
+  refused("invalid_argument", () => foldWithOffsets("abc", "minimal", undefined, true));
   refused("invalid_spec", () =>
     CompiledRedactor.fromRules([{ kind: "prefix", name: "x", nope: 1 }]),
   );

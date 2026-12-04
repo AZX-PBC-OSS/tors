@@ -185,9 +185,12 @@ lint: check-version
 	# needs its own call: the crate is deliberately not a workspace member
 	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
 	# dependency edges the shipped WASM module is built from, and `cargo deny`
-	# has no crate deny-list to name-check them either.
-	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
-	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs
+	# has no crate deny-list to name-check them either. That graph ships the
+	# folding feature, so `unicode-normalization` is expected there — held at
+	# UCD 16.0.0 (`=0.1.25`, the version the other three locks resolve) — while
+	# every host-, Python-, regex-, and document-bound crate stays forbidden.
+	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
+	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs src/controls_impl.rs
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
 	# to private items, bare URLs) fail the build like any other lint.

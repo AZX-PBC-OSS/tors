@@ -177,6 +177,10 @@ folded_scrub: str = redactor.scrub_folded(
     "sk-123\u200b45678", mode="ascii_printable", max_chars=None
 )
 assert folded_scrub == "***"
+folded_fires: bool = redactor.contains_folded(
+    "sk-123\u200b45678", mode="ascii_printable", max_chars=None
+)
+assert folded_fires is True
 
 matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
     ["authorization", "session"],

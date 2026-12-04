@@ -3,8 +3,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
-use crate::detached_transform;
-use crate::py::_borrow::bounded_str_list;
+use crate::py::_borrow::{
+    borrow_str_surrogate_safe, bounded_str_list, detached_transform_surrogate_safe,
+};
 use crate::secret_impl::{self, SecretKind, SecretRules};
 
 /// The `rules=` parameter's accepted spellings, the same
@@ -19,15 +20,19 @@ fn parse_secret_rules(function: &str, rules: Option<&Bound<'_, PyAny>>) -> PyRes
     let Some(any) = rules else {
         return Ok(secret_impl::SECRET_RULES_DEFAULT);
     };
-    if let Ok(preset) = any.extract::<&str>() {
-        return match preset {
-            "default" => Ok(secret_impl::SECRET_RULES_DEFAULT),
-            "all" => Ok(secret_impl::SECRET_RULES_ALL),
-            other => Err(PyValueError::new_err(format!(
-                "{function}: rules must be 'default', 'all', a sequence of \
-                 rule names, or None, not {other:?}"
-            ))),
-        };
+    match any.extract::<&str>() {
+        Ok(preset) => {
+            return match preset {
+                "default" => Ok(secret_impl::SECRET_RULES_DEFAULT),
+                "all" => Ok(secret_impl::SECRET_RULES_ALL),
+                other => Err(PyValueError::new_err(format!(
+                    "{function}: rules must be 'default', 'all', a sequence of \
+                     rule names, or None, not {other:?}"
+                ))),
+            };
+        }
+        Err(err) if any.is_instance_of::<PyString>() => return Err(err),
+        Err(_) => {}
     }
     // The sequence param extracts through the bounded manual walk
     // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
@@ -116,15 +121,17 @@ fn fold_secret_rules(function: &str, names: &[String]) -> PyResult<SecretRules> 
 /// `"all"` adds `github_legacy_token` and `pem_key_truncated`; a
 /// sequence selects exactly the names it lists; `rules=[]` is the
 /// identity. Identity-return contract:
-/// `tors.scrub_secrets(s, rules) is s` exactly when no grammar matched
-/// (tokens are fixed points, so scrubbing twice is the identity, a
-/// stronger contract than `scrub_pii`'s single re-fire corner).
+/// `tors.scrub_secrets(s, rules) is s` exactly when `s` is surrogate-free and
+/// no grammar matched (tokens are fixed points, so scrubbing twice is the
+/// identity, a stronger contract than `scrub_pii`'s single re-fire corner).
 ///
-/// GIL model: `detached_transform`'s shape — the text borrow and the
-/// `rules=`/`salt=` validation under the GIL, the whole scan (every
-/// grammar walk, every splice, every digest) under one `py.detach`,
-/// then either the identity return or the O(output) string
-/// marshalling.
+/// GIL model: `detached_transform_surrogate_safe`'s shape — the text borrow
+/// and the `rules=`/`salt=` validation under the GIL, the whole scan (every
+/// grammar walk, every splice, every digest) under one `py.detach`, then
+/// either the identity return or the O(output) string marshalling. A lone
+/// surrogate (legal in a Python `str`, unencodable as UTF-8) is neutralized
+/// 1:1 to `U+FFFD` at that boundary, so the scan is total and its output is
+/// always valid UTF-8; a surrogate in `salt=`/`rules=` is still refused.
 #[pyfunction(signature = (text, rules = None, *, salt = None))]
 pub fn scrub_secrets(
     py: Python<'_>,
@@ -138,7 +145,7 @@ pub fn scrub_secrets(
     // same boundary every scrub here shares).
     let rules = parse_secret_rules("scrub_secrets", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
-    detached_transform(py, text, move |s| {
+    detached_transform_surrogate_safe(py, text, move |s, _| {
         secret_impl::scrub_secrets(s, rules, salt)
     })
 }
@@ -157,8 +164,10 @@ pub fn scrub_secrets(
 /// credential to rotate) and `spans`
 /// (ordered by start, codepoint indices into the INPUT text, each
 /// `{"type": ..., "start": ..., "end": ...}`). The scan is one pass, so
-/// the spans are input coordinates with no offset mapping. Empty input
-/// is the empty accounting: `{"text": "", "redacted": {}, "spans": []}`.
+/// the spans are input coordinates with no offset mapping; a lone
+/// surrogate is neutralized 1:1 in characters before the scan, so those
+/// indices remain exact character indices into the Python argument. Empty
+/// input is the empty accounting: `{"text": "", "redacted": {}, "spans": []}`.
 ///
 /// GIL model: the same single detach as `scrub_secrets` — the whole
 /// recorded pass (scan, splice, digests, the byte-to-codepoint span
@@ -176,10 +185,10 @@ pub fn scrub_secrets_report(
     // plus accounting, and its boundary must be the scrub's boundary.
     let rules = parse_secret_rules("scrub_secrets_report", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
-    let s = text.to_str()?;
+    let view = borrow_str_surrogate_safe(&text)?;
     let (out_text, kind_counts, char_spans) = py.detach(|| {
-        let rep = secret_impl::scrub_secrets_report(s, rules, salt);
-        let char_spans = render_char_spans(s, &rep.spans);
+        let rep = secret_impl::scrub_secrets_report(view.text(), rules, salt);
+        let char_spans = render_char_spans(view.text(), &rep.spans);
         (rep.text, rep.kind_counts, char_spans)
     });
     let redacted = PyDict::new(py);

@@ -11,12 +11,69 @@ utf16's twin must). The second is `unfold_spans`: it has no native pass to
 release — the call is an O(spans) walk over the argument sequence plus the
 per-span output construction, so its GIL-held residue is the whole argument
 walk plus the output marshalling (the same class the `replace_many` section
-documents), paid inline even for a very large span list (the static
-detach-routing pin in `tests/test_fold.py` holds this both ways too:
-`unfold_spans` must NOT detach, the other fold-family functions must).
+documents), paid inline even for a very large span list. The heartbeat cells
+in `tests/test_gil_release.py` cover the other fold-family functions' native
+passes behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi`, pinned to the live functions by
 `tests/test_pyi_drift.py`.
+
+## Lone surrogates
+
+A Python `str` may hold lone surrogates (`U+D800`–`U+DFFF`), which UTF-8
+cannot encode. Surfaces that re-encode or hash the text (`normalize`,
+`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
+`UnicodeEncodeError` ("surrogates not allowed").
+
+The folding, control, redaction, scrubbing, and key-matching surfaces —
+`has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
+every `CompiledRedactor` scan method,
+`CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
+`scrub_pii`/`scrub_pii_report`, and `scrub_secrets`/`scrub_secrets_report` —
+are total over every Python `str`. They neutralize each lone surrogate to
+exactly one `U+FFFD` at the same character index and remember that position
+as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
+`U+FFFD`'s is `True`), so:
+
+- `has_visible_ink` treats it as no ink;
+- `renderless` / `nfkc_renderless` / `ascii_printable` folding and
+  `strip_invisible(mode="renderless")` drop it, while `minimal`,
+  `default_ignorable`, and `nfkc_invisible` keep the replacement `U+FFFD`;
+- `strip_controls(mode="nonprintable")` collapses it into its non-printable
+  run, while `mode="c0"` keeps the replacement (a surrogate is not a C0
+  control);
+- a raw scan sees the replacement as an ordinary printable `U+FFFD`
+  character: a class wide enough to contain it (a `non_ws_delim` run, the log
+  scrub's userinfo password run) redacts it with the rest of its run, while a
+  narrow class (an ASCII token, digit, or key grammar) cannot span it. Either
+  way the scan is total, and `find_spans`, `scrub_report`, `scrub_pii_report`,
+  and `scrub_secrets_report` keep reporting exact character indices into the
+  argument (`text[span["start"]:span["end"]]` is the true match even after
+  an adjacent high+low pair);
+- a key query is the same story: the surrogate becomes one `U+FFFD` before
+  matching, and it is never a separator, so it cannot close a `token`
+  segment;
+- `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
+  `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
+  under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
+  `U+FFFD` in the text stays printable under the modes that keep it.
+
+Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
+`mode=`, or a compiled rule spec still raises `UnicodeEncodeError` before a
+single character of text is scanned.
+
+Output text is always valid UTF-8. A surrogate-bearing input never returns
+the original object (even when the transform is otherwise the identity), and,
+with offsets requested, `fold_with_offsets` reports the exact 1:1 offset map —
+an adjacent high+low pair stays two characters, never one astral scalar.
+
+Cost: a valid-UTF-8 input keeps the zero-copy borrow, adding no
+surrogate-specific work to the existing borrow, detached transform, and output
+marshalling. A surrogate-bearing input pays one O(n) GIL-held
+extraction (its `surrogatepass` UTF-8 encoding — the one residue outside the
+opening paragraph's argument-borrow-plus-marshalling bound) before the same
+detached pass; only a `str` something decoded or spliced a surrogate into
+reaches that lane.
 
 ## `tors.normalize`
 
@@ -87,7 +144,10 @@ On the identity path the digest is computed straight from the borrowed input buf
 the string element is the original object (`tors.finalize(s)[0] is s` when the pipeline
 changes nothing). A `str` holding lone surrogates is refused at the argument boundary
 with `UnicodeEncodeError` ("surrogates not allowed"): pyo3's `&str` extraction
-behavior, the same boundary every str-in function here documents.
+behavior, the same boundary `normalize` and the other re-encoding surfaces here
+share — and the opposite of the folding, control, and scrubbing surfaces,
+which neutralize lone surrogates 1:1 instead (see
+[Lone surrogates](#lone-surrogates)).
 
 ```python
 text, digest = tors.finalize("line one  \n\n\n\nline two\r\n")
@@ -99,29 +159,57 @@ text, digest = tors.finalize("line one  \n\n\n\nline two\r\n")
 ## `tors.strip_controls`
 
 ```python
-def strip_controls(text: str) -> str: ...
+def strip_controls(
+    text: str,
+    *,
+    mode: Literal["c0", "nonprintable"] = "c0",
+) -> str: ...
 ```
 
-Replace every maximal run of C0 controls (`U+0000`–`U+001F`, tabs and newlines
-included) and DEL (`U+007F`) with a single ASCII space, one GIL-released native
-pass: byte-identical to `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
-scrub model-authored display text needs before it is stored or served (a chatty
-or injected model cannot plant terminal control sequences in a row the UI
-renders).
+Replace every maximal run of scrubbed characters with a single ASCII space,
+one GIL-released native pass. Two modes, each a pinned contract:
 
-Two scope cuts. C1 controls (`U+0080`–`U+009F`) pass through
-untouched: the adopted call-site regexes do not cover them either, so covering
-them here would silently change adopted behavior; C1 scrubbing is a follow-up
-with its own contract, not a silent extension of this one. And `\t`, `\n`,
-`\r` are scrubbed (they are C0): do not reach for this on multi-line prose you
-want to keep line-shaped. No edge strip either: a control run at either end
-becomes an edge space for the caller to `.strip()`.
+- `c0` (the default) — C0 controls (`U+0000`–`U+001F`, tabs and newlines
+  included) and DEL (`U+007F`), byte-identical to
+  `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
+  scrub model-authored display text needs before it is stored or served (a
+  chatty or injected model cannot plant terminal control sequences in a row
+  the UI renders).
 
-`tors.strip_controls(s) is s` exactly when `s` holds no C0/DEL character.
+- `nonprintable` — every maximal run of non-printable scalars, collapsed to
+  one space: C0, DEL, C1 (`U+0080`–`U+009F`), line/paragraph separators
+  (`U+2028`, `U+2029`), format/bidi controls (`U+200B`, `U+202E`,
+  `U+2066`–`U+2069`), non-ASCII spaces (`U+00A0`, `U+3000`, ...), and
+  unassigned/private-use scalars — Unicode 16.0.0 `str.isprintable()`
+  semantics, the same pinned table the folding surface reasons from. The
+  maximal scrub for text that must not carry any non-printable character
+  onto a wire or into a log. Printable but renderless scalars such as
+  `U+2800` and `U+3164` are preserved; use
+  `strip_invisible(..., mode="renderless")` when those must be removed too.
+
+Two scope cuts on the default mode. C1 controls (`U+0080`–`U+009F`) pass
+through untouched there: the adopted call-site regexes do not cover them
+either, so covering them in the default would silently change adopted
+behavior — the maximal scrub is its own pinned mode, not a silent widening.
+And `\t`, `\n`, `\r` are scrubbed (they are C0): do not reach for the default
+on multi-line prose you want to keep line-shaped. No edge strip either: a
+scrubbed run at either end becomes an edge space for the caller to
+`.strip()`.
+
+`tors.strip_controls(s, mode=m) is s` exactly when `s` is surrogate-free and
+holds no scrubbed character under `m`.
+
+A lone surrogate is neutralized to `U+FFFD` at the argument boundary:
+`nonprintable` collapses it with the surrounding non-printable run
+(`strip_controls("a\ud800b", mode="nonprintable") == "a b"`), while `c0`
+keeps the replacement (`== "a\ufffdb"`). See
+[Lone surrogates](#lone-surrogates).
 
 ```python
 tors.strip_controls("score: 4\x00\x01great\x7f")
 # "score: 4 great "
+tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
+# "score : 4 great"
 ```
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -631,9 +719,9 @@ composition is documented rather than fixed: the keys pass eats a
 key-shaped local part and leaves `<family>~<digest>@domain`, whose digest
 hex is itself local-part material, so the email pass tokens
 `hex@domain` — over-redaction in the safe direction, converging on the
-second scrub. `[]` is the identity
-(the original object); duplicates dedupe and listing order is irrelevant;
-each name restricts the scrub to that rule.
+second scrub. `[]` applies no rules
+(the original object for surrogate-free input); duplicates dedupe and listing
+order is irrelevant; each name restricts the scrub to that rule.
 
 ### The report twin: `tors.scrub_pii_report`
 
@@ -747,16 +835,17 @@ hex, so the second scrub never re-fires (a key token's `~` + 12 hex is a
 breaker for the phone pass as well, so a number after it keeps its own
 clean run).
 
-`tors.scrub_pii(s, ...) is s` exactly when no active rule matches. A `str`
-holding lone surrogates is refused at the argument boundary with
-`UnicodeEncodeError` ("surrogates not allowed"), the same boundary every
-str-in function here documents — the ported chain diverges there by design:
-its classes never match a surrogate, so it returns such text with the
-matches AROUND the surrogate still scrubbed (scrub-plus-surround), while
-tors refuses the whole call at the boundary. Pin the call-site shape
-accordingly (sanitize-or-skip surrogates before scrubbing if your pipeline
-ingests lone-surrogate text), and see the parity gates which pin the
-divergence in both directions. Live re-sync cadence/owner: the quoted pin
+`tors.scrub_pii(s, ...) is s` exactly when `s` is surrogate-free and no active
+rule matches. A `str` holding lone surrogates is total input: each surrogate
+is neutralized 1:1 to `U+FFFD` at the argument boundary, so every rule still runs over the
+replacement as the printable character it is and the output is always valid
+UTF-8, with exact character span indices (see
+[Lone surrogates](#lone-surrogates)). The ported chain leaves such text
+with its surrogates intact; the parity gates never feed either side a
+surrogate, and tors's neutralization is pinned in its own right
+(`tests/test_surrogate_totality.py`). A surrogate in `salt=`, `rules=`, or
+`families=` is still refused with `UnicodeEncodeError` — config arguments are
+strict, text is total. Live re-sync cadence/owner: the quoted pin
 in `tests/reference.py` is the CI oracle; the live source module is
 re-checked manually whenever its grammar changes and at least once per
 Unicode/dependency bump (owner: the scrub_pii maintainer).
@@ -965,7 +1054,8 @@ set, `libpq_conninfo_creds` the libpq keyword lookbehind over the shared
 five); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
-adds `pem_key_truncated`; `rules=[]` is the identity object.
+adds `pem_key_truncated`; `rules=[]` applies no rules (the original object for
+surrogate-free input).
 
 > [!WARNING]
 > The default chain can leave a credential fragment by design:
@@ -996,9 +1086,15 @@ dedupe and caller order is irrelevant; an unknown name raises `ValueError`
 naming the accepted set. A pass never rescans its own output; the whole
 chain, however, repeats over its own output until the value stops changing.
 
-`tors.scrub_log_text(s, rules) is s` exactly when no rule fires in any round —
-including the `***` fixed points, where a rule fires and splices to an equal value:
+`tors.scrub_log_text(s, rules) is s` exactly when `s` is surrogate-free and no
+rule fires in any round — including the `***` fixed points, where a rule fires
+and splices to an equal value:
 those return a fresh, equal string.
+
+A lone surrogate in `text` is neutralized 1:1 to `U+FFFD` at the argument
+boundary, so the scrub is total: the rules still run over the replacement as
+the printable character it is, and the output is always valid UTF-8 (see
+[Lone surrogates](#lone-surrogates)). `rules=` entries stay strict.
 
 One call returns the stable, fully redacted value: the chain's rounds can arm
 one another (a password-param replacement can delete a `/` that was capping
@@ -1252,7 +1348,12 @@ name is a `ValueError` naming the presets (`"default"`/`"all"`; the
 `"legacy"` preset and the `github_prefixed` alias are gone from the
 sub-1.0 surface).
 
-`tors.scrub_secrets(s, rules) is s` exactly when no grammar matched.
+`tors.scrub_secrets(s, rules) is s` exactly when `s` is surrogate-free and no
+grammar matched. A lone
+surrogate in `text` is neutralized 1:1 to `U+FFFD` at the argument boundary,
+so the scan is total and its output is always valid UTF-8, with the grammars
+around the replacement still running (see
+[Lone surrogates](#lone-surrogates)); `salt=` and `rules=` stay strict.
 
 ### The report twin: `tors.scrub_secrets_report`
 
@@ -1317,8 +1418,16 @@ joiners UCD calls printable (`U+2D7F`, `U+1107F`, `U+113D0`, `U+11A47`,
 `U+11A99`, `U+11F42`, `U+1BC9D`).
 
 One detached scan that stops at the first visible scalar, so a normal
-text answers after one character and every answer allocates nothing. No
-`tors.aio` twin: the common case has no whole-text pass for a thread hop to hide.
+text answers after one character and the scan itself allocates nothing (the
+surrogate extraction cost is described above). No `tors.aio` twin: the common
+case has no whole-text pass for a thread hop to hide.
+
+A lone surrogate (a code point a Python `str` can hold but UTF-8 cannot
+encode) is not ink: the argument boundary neutralizes each one 1:1 to
+`U+FFFD` and classifies its *original* position as non-printable, so
+`has_visible_ink("\ud800")` is `False` while a literal `U+FFFD` in the same
+string stays printable. See [Lone surrogates](#lone-surrogates) for the
+shared contract.
 
 ```python
 import tors
@@ -1365,8 +1474,13 @@ pass. Three modes, each a fixed table with no configuration:
   pasted zero-width characters but whose formatting (tabs, newlines,
   variation selectors) must survive.
 
-`tors.strip_invisible(s) is s` exactly when nothing was stripped, so a
-clean string costs one borrow and no copy.
+`tors.strip_invisible(s) is s` exactly when `s` is surrogate-free and nothing
+was stripped, so a clean string costs one borrow and no copy.
+
+A lone surrogate is dropped by `renderless` (it is not printable) and kept
+as `U+FFFD` by `minimal` and `default_ignorable` (it is in neither set). An
+input holding one therefore always returns a fresh valid-UTF-8 string,
+never the surrogate-bearing original — see [Lone surrogates](#lone-surrogates).
 
 ```python
 import tors
@@ -1399,6 +1513,7 @@ def fold_with_offsets(
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",
@@ -1420,12 +1535,21 @@ expected. A detector that scans the raw bytes is defeated by one
 no longer knows which original span to mask). `fold_with_offsets` answers
 both, and `unfold_spans` walks a folded hit back to the original.
 
-Five modes, each a fixed table or transformation, no configuration:
+Six modes, each a fixed table or transformation, no configuration:
 
 - `nfkc_invisible` (the default) — drop the `minimal` set, then apply
   per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
   ideographic full stop `U+3002` to `.`. This is the mode that folds
   widths and compatibility forms onto their canonical spellings.
+- `nfkc_renderless` — the combined mode: drop everything that renders
+  nothing (`renderless`'s set), then apply per-scalar NFKC and drop any
+  renderless scalar an expansion produces, fold the Turkish dotted and
+  dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (with `fold_fullstop`)
+  map `U+3002` to `.`. Printable NFKC expansions survive (`ﬁ` folds to
+  `fi`); a non-printable separator such as `U+00A0` is dropped exactly as
+  `renderless` drops it. This is the one mode that folds every
+  renderless evasion together with the compatibility and case-outlier
+  lookalikes in a single pass.
 - `renderless`, `default_ignorable`, `minimal` — the three
   `strip_invisible` modes, with the offset map.
 - `ascii_printable` — keep only ASCII `0x20..=0x7E`, dropping every
@@ -1439,13 +1563,23 @@ the O(text) index vector would carry no information. A pure-ASCII text the
 mode drops nothing from therefore costs one borrow, no text allocation, and
 no offset vector — the fast path is taken after `max_chars` is checked.
 
+A lone surrogate is neutralized 1:1 to `U+FFFD` before the fold and its
+position classified non-printable: `renderless`, `nfkc_renderless`, and
+`ascii_printable` drop it, while `nfkc_invisible`, `minimal`, and
+`default_ignorable` keep the replacement. Such an input is never the true
+identity — `.text` is a fresh valid-UTF-8 string and, when offsets are
+requested, `origins` carries the exact 1:1 map (an adjacent high+low pair stays
+two indices) — see
+[Lone surrogates](#lone-surrogates).
+
 `origins[i]` is the index, in `original`, of the character that produced
 `text[i]`; the vector is non-decreasing because the fold is a stable
 left-to-right rewrite.
 
-`fold_fullstop=None` resolves to `True` for `nfkc_invisible` and `False`
-for every other mode; passing `True` explicitly with a non-NFKC mode is a
-`ValueError` rather than a silently ignored argument.
+`fold_fullstop=None` resolves to `True` for the NFKC modes
+(`nfkc_invisible`, `nfkc_renderless`) and `False` for every other mode;
+passing `True` explicitly with a non-NFKC mode is a `ValueError` rather
+than a silently ignored argument.
 
 `max_chars` bounds the folded output's length and raises `ValueError` at
 the cap instead of materializing past it: NFKC is not length-preserving
@@ -1467,17 +1601,21 @@ tors.fold_with_offsets("plain text", mode="ascii_printable").origins is None
 # True: that fold is the identity
 tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
 # 'width'   (ascii_printable keeps only 0x20..=0x7E)
+tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
+# 'admin.'   (Turkish dotted I, blank filler, and ZWSP all folded away)
 tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
 # ValueError: folded output exceeds max_chars (1024)
 tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
-# ValueError: fold_fullstop=True requires mode='nfkc_invisible'
+# ValueError: fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'
 ```
 
 `FoldedText` is frozen and not constructible from Python: the only
 producer is `fold_with_offsets`. `.origins` is a fresh list on every
-access (a copy of the native map), and it is `None` when the fold was the
-identity *or* `with_offsets=False` was requested — so a source-coordinate
-caller must ask for offsets.
+access (a copy of the native map), and it is `None` when the fold reused
+the argument object (`.text is .original`, so folded indices *are* source
+indices) *or* `with_offsets=False` was requested — so a source-coordinate
+caller must ask for offsets. With offsets requested, a surrogate-bearing input
+carries the 1:1 map because its text is a fresh string and not the argument.
 
 **Async**: `await tors.aio.fold_with_offsets(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
@@ -2579,6 +2717,14 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
+    def contains_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> bool: ...
 ```
 
 A declarative redaction spec compiled once, scanned in strict O(n). This
@@ -2891,7 +3037,17 @@ returns `{"text", "counts", "spans"}`, all three keys present every
 time: `text` is exactly `scrub`'s output, `counts` is the per-rule
 redaction count (absent rules omitted, only winners counted), and
 `spans` is the same list `find_spans` returns. `scrub_folded` is the
-fold-then-detect-then-splice path, below.
+fold-then-detect-then-splice path, below; `contains_folded` is its fire
+predicate, answered without building the output.
+
+A `str` holding lone surrogates is total input for every method: each
+surrogate is neutralized 1:1 to `U+FFFD` at the argument boundary, so
+`scrub`/`contains`/`find_spans`/`scrub_report` work over the replacement (an
+ordinary printable character to a raw scan — a rule class wide enough to
+contain it redacts it with the rest of its run — and its spans are exact
+argument character indices), while `scrub_folded`/`contains_folded` fold it as
+non-printable so it cannot hide a secret (see
+[Lone surrogates](#lone-surrogates)). Rule specs and `salt=` stay strict.
 
 A span names what a rule MATCHED, which is not always the byte range its
 replacement rewrote: a context rule with `redact_target="value"` whose
@@ -2997,6 +3153,39 @@ cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
 # '***'
 ```
 
+### `contains_folded`
+
+`contains_folded` takes `scrub_folded`'s arguments and answers its **fire
+predicate**: `True` as soon as one candidate survives the allowlist and
+validator filters, `False` otherwise. It folds once and answers without
+splicing, so it is the cheap question when the caller only needs to know
+whether the text carries anything to redact. Parity with `scrub_folded` is
+exact, not a text difference: a rule whose replacement reproduces its match
+still answers `True`, and a candidate whose validator rejects the
+**original** text answers `False` (the validators never see the folded
+bytes). Two consequences worth naming:
+
+- the predicate answers per the first surviving candidate, so a stage that
+  fires stops the scan before later stages run;
+- `max_chars` and `fold_fullstop` refuse exactly as they do in
+  `scrub_folded` (`ValueError`), because the fold is the same call.
+
+```python
+import tors
+from tors import Rule
+
+cennan = tors.CompiledRedactor([
+    Rule.prefix("cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"),
+])
+token = "w-\u200b" + "a" * 32
+cennan.contains(token)
+# False  (the raw bytes do not match the grammar)
+cennan.contains_folded(token, mode="ascii_printable")
+# True   (one fold, no splice: the evasion is revealed and the rule fires)
+cennan.contains_folded("nothing \u200bhere", mode="ascii_printable")
+# False
+```
+
 ## `tors.CompiledKeyMatcher`
 
 ```python
@@ -3038,7 +3227,10 @@ folded form), or `None`. Ties break deterministically: an `exact_keys`
 hit wins over any `keys` hit, with the earliest registration winning inside
 `exact_keys`; among `keys` hits the earliest start in the key wins, then the
 longest entry in bytes, then the earliest registration index.
-`is_sensitive(key)` is exactly `matching_key(key) is not None`.
+`is_sensitive(key)` is exactly `matching_key(key) is not None`. A lone
+surrogate in `key` is neutralized 1:1 to `U+FFFD` before matching, and it is
+never a separator, so it cannot close a `token` segment (see
+[Lone surrogates](#lone-surrogates)).
 
 ```python
 import tors

@@ -213,17 +213,29 @@ StemmerLanguage = Literal[
 def normalize(text: str) -> str: ...
 def finalize(text: str) -> tuple[str, str]: ...
 
-# Replace every maximal run of C0 controls (U+0000-U+001F, tabs and
-# newlines included) and DEL (U+007F) with a single ASCII space:
+# Replace every maximal run of scrubbed characters with a single ASCII
+# space, under the requested mode. mode="c0" (the default) scrubs C0
+# controls (U+0000-U+001F, tabs and newlines included) and DEL (U+007F):
 # byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1
 # controls (U+0080-U+009F) pass through untouched, deliberately (the
 # adopted call-site regexes do not cover them either; covering them would
-# silently change adopted behavior). No edge strip: a control run at
+# silently change adopted behavior). mode="nonprintable" scrubs every
+# non-printable scalar (str.isprintable() semantics: C0, DEL, C1,
+# U+2028/U+2029, format/bidi controls, non-ASCII spaces,
+# unassigned/private-use) the same way. No edge strip: a scrubbed run at
 # either end becomes an edge space for the caller to strip.
-# tors.strip_controls(s) is s exactly when s holds no C0/DEL character.
+# tors.strip_controls(s, mode=m) is s exactly when s is surrogate-free and
+# holds no scrubbed character under m. A lone surrogate is neutralized to
+# U+FFFD at the argument boundary: mode="nonprintable" collapses it with the surrounding
+# non-printable run, mode="c0" keeps the replacement (not a C0 control).
 #
-# GIL note: detached_transform's shape, the same as normalize.
-def strip_controls(text: str) -> str: ...
+# GIL note: detached_transform_surrogate_safe's shape, the same as
+# normalize.
+def strip_controls(
+    text: str,
+    *,
+    mode: Literal["c0", "nonprintable"] = "c0",
+) -> str: ...
 
 # The `rules=` closed set: the two contact rules, the keys rule, and the
 # four opt-in structured rules.
@@ -270,9 +282,9 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # rules=None applies PII_RULES_DEFAULT -- the canonical order (the keys
 # pass FIRST -- a key's tail can spell a domestic phone run and a whole
 # key an email local part -- then email, then the STRUCTURED pass, then
-# phone over its result); [] is the identity (the original object); an
-# unknown name is a ValueError naming the accepted set. The four
-# structured rules are OPT-IN (PII_RULES_STRUCTURED, PII_RULES_ALL):
+# phone over its result); [] applies no rules (the original object for
+# surrogate-free input); an unknown name is a ValueError naming the accepted
+# set. The four structured rules are OPT-IN (PII_RULES_STRUCTURED, PII_RULES_ALL):
 # each validates before it fires -- `credit_card` ISO/IEC 7812 Luhn over
 # 13-19 digits with optional single space/hyphen separators,
 # `us_ssn` the SSA assignment rules over `AAA-GG-SSSS`,
@@ -304,10 +316,14 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # names explicitly); a list selects exactly those families (order
 # irrelevant, duplicates deduped); unknown names and [] are
 # ValueErrors; the selection is ignored when api_keys is not active.
-# tors.scrub_pii(s, ...) is s exactly when no active rule matches.
+# tors.scrub_pii(s, ...) is s exactly when s is surrogate-free and no active
+# rule matches.
+# A lone surrogate in text is neutralized 1:1 to U+FFFD at the argument
+# boundary (a match AROUND it still scrubs; the output is valid UTF-8);
+# a surrogate in salt=/rules=/families= is refused.
 #
-# GIL note: detached_transform's shape, the same as
-# normalize/strip_controls -- every pass rides the same single detach.
+# GIL note: detached_transform_surrogate_safe's shape, the same as
+# strip_controls -- every pass rides the same single detach.
 def scrub_pii(
     text: str,
     rules: Sequence[PiiRuleName] | None = None,
@@ -372,11 +388,13 @@ def scrub_pii_report(
 # sequence selects exactly its names; [] is the identity. Tokens are
 # <head>~<12-hex digest> over sha256(salt + match); salt=None resolves to
 # tors's "tors/scrub_secrets/v1" tag. Strictly idempotent: tokens are
-# fixed points. tors.scrub_secrets(s, rules) is s exactly when no
-# grammar matched.
+# fixed points. tors.scrub_secrets(s, rules) is s exactly when s is
+# surrogate-free and no grammar matched. A lone surrogate in text is
+# neutralized 1:1 to U+FFFD (a match AROUND it still scrubs; the output is valid UTF-8);
+# a surrogate in salt=/rules= is refused.
 #
-# GIL note: detached_transform's shape (the rules=/salt= validation
-# under the GIL, the whole scan under one detach).
+# GIL note: detached_transform_surrogate_safe's shape (the rules=/salt=
+# validation under the GIL, the whole scan under one detach).
 def scrub_secrets(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
@@ -435,11 +453,16 @@ def scrub_secrets_report(
 # over its own output until the value stops changing (capped at 32 whole
 # rounds, with a value still changing at the cap failing closed to "***"),
 # so callers never reapply the
-# scrub. tors.scrub_log_text(s, rules) is s exactly when no rule fires in
-# any round (the *** fixed points fire and return a fresh, equal string).
+# scrub. tors.scrub_log_text(s, rules) is s exactly when s is surrogate-free
+# and no rule fires in any round (the *** fixed points fire and return a fresh,
+# equal string).
+# A lone surrogate in text is neutralized 1:1 to U+FFFD (a match AROUND
+# it still scrubs; the output is valid UTF-8); a surrogate in rules= is
+# refused.
 #
-# GIL note: detached_transform's shape (the rules= name walk under the
-# GIL, the whole bounded multi-round pass under one detach).
+# GIL note: detached_transform_surrogate_safe's shape (the rules= name
+# walk under the GIL, the whole bounded multi-round pass under one
+# detach).
 def scrub_log_text(
     text: str,
     rules: Sequence[LogRuleName] | None = None,
@@ -463,13 +486,19 @@ LOG_RULES_ALL: tuple[LogRuleName, ...]
 #   "ascii_printable"   keeps only 0x20..=0x7E.
 #   "nfkc_invisible"    drops "minimal", then per-scalar NFKC (and folds
 #                       U+3002 to "." unless fold_fullstop=False).
+#   "nfkc_renderless"   drops everything that renders nothing, then
+#                       per-scalar NFKC (dropping renderless expansions),
+#                       folds the Turkish dotted/dotless I (U+0130/U+0131)
+#                       to "i", and folds U+3002 like "nfkc_invisible".
 class FoldedText:
     """A folded text plus its offset map back to the source string.
 
     Produced by ``fold_with_offsets``; frozen and not constructible.
-    ``origins`` is a fresh list on each access, or ``None`` when the fold is
-    the identity (folded indices are then source indices) or when
-    ``with_offsets=False`` was requested.
+    ``origins`` is a fresh list on each access, or ``None`` when the fold
+    reused the argument object (``.text is .original``, so folded indices are
+    source indices) or when ``with_offsets=False`` was requested. A
+    surrogate-bearing input carries the 1:1 map when offsets are requested:
+    its text is a fresh string, never the argument.
     """
 
     @property
@@ -481,10 +510,15 @@ class FoldedText:
     def __init__(self) -> NoReturn: ...
 
 # True iff the text holds a scalar that renders as something other than
-# whitespace: empty, all-invisible, and all-space text answer False.
+# whitespace: empty, all-invisible, and all-space text answer False. A lone
+# surrogate is not ink (neutralized 1:1 to U+FFFD, position classified
+# non-printable), while a literal U+FFFD stays printable.
 def has_visible_ink(text: str) -> bool: ...
 # Deletes every scalar the mode's table marks as invisible. Identity
-# return: tors.strip_invisible(s) is s exactly when nothing was stripped.
+# return: tors.strip_invisible(s) is s exactly when s is surrogate-free and
+# nothing was stripped.
+# A lone surrogate is dropped by "renderless" and kept as U+FFFD by the
+# other two modes; such an input always returns a fresh valid-UTF-8 string.
 def strip_invisible(
     text: str,
     *,
@@ -492,18 +526,22 @@ def strip_invisible(
 ) -> str: ...
 # Folds text under the mode and (by default) reports each output
 # character's source index in .origins. fold_fullstop=None resolves to
-# True for "nfkc_invisible" and False for every other mode; passing True
-# explicitly with a non-NFKC mode raises ValueError. max_chars bounds the
-# folded output's character count and raises ValueError at the cap (checked
-# inside the per-scalar NFKC expansion loop, so an 18x U+FDFA expansion
-# aborts instead of being materialized). Pure-ASCII input that the mode
-# drops nothing from reuses the argument as .text (.text is text,
-# .origins is None).
+# True for the NFKC modes ("nfkc_invisible", "nfkc_renderless") and False
+# for every other mode; passing True explicitly with a non-NFKC mode raises
+# ValueError. max_chars bounds the folded output's character count and
+# raises ValueError at the cap (checked inside the per-scalar NFKC expansion
+# loop, so an 18x U+FDFA expansion aborts instead of being materialized).
+# Pure-ASCII input that the mode drops nothing from reuses the argument as
+# .text (.text is text, .origins is None). A lone surrogate is neutralized
+# 1:1 to U+FFFD and classified non-printable: the renderless/ascii modes drop
+# it, the remaining modes keep the replacement, .text is never the
+# surrogate-bearing argument, and requested origins carry the exact 1:1 map.
 def fold_with_offsets(
     text: str,
     *,
     mode: Literal[
         "nfkc_invisible",
+        "nfkc_renderless",
         "renderless",
         "default_ignorable",
         "minimal",
@@ -858,7 +896,9 @@ class CompiledRedactor:
     ``default_replace`` is the replacement used by rules that carry no
     ``replace`` field (``None`` means the ``"***"`` literal). ``salt=None``
     salts ``Token`` replacements with the frozen default tag; ``salt=""``
-    selects unsalted digests.
+    selects unsalted digests. ``text`` is total over any ``str``: a lone
+    surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument
+    character indices and the folded scans fold it as non-printable).
     """
 
     def __init__(
@@ -884,10 +924,21 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
+    def contains_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> bool: ...
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
-    (``http.request.header.authorization``), immutable and shareable."""
+    (``http.request.header.authorization``), immutable and shareable. ``key``
+    is total over any ``str``: a lone surrogate is neutralized 1:1 to
+    ``U+FFFD`` before matching, and it is never a separator, so it cannot
+    close a ``token`` segment."""
 
     def __init__(
         self,

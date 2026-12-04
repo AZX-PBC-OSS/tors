@@ -4,12 +4,25 @@
 //! strings and numbers, so host `cargo test` exercises this module directly.
 //! Spans are reported in UTF-16 code units (see [`crate::offsets`]) and
 //! failures return [`CoreError`] (see [`crate::error`]).
+//!
+//! # Lone surrogates
+//!
+//! A JavaScript string may hold lone surrogates, which UTF-8 cannot encode;
+//! `wasm-bindgen` neutralizes each one to a single `U+FFFD` before the text
+//! reaches this crate. Each replacement occupies one UTF-16 code unit, just as
+//! the lone surrogate did, so later span coordinates stay the caller's.
+//! `U+FFFD` is printable while the surrogate it replaced was not, so the
+//! printability-sensitive entry points take a [`fold_impl::PrintabilityMask`]
+//! — the scalar indices of those neutralized positions — and classify them as
+//! non-printable. Every other entry point needs no mask: it scans the
+//! neutralized text, and [`offsets`] recovers the caller's UTF-16 coordinates.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use tors::controls_impl::{self, ControlMode};
 use tors::fold_impl::{self, FoldError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use tors::scrub_impl::{self, RuleSet};
@@ -193,7 +206,12 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
     Ok(mask)
 }
 
-/// Parse a table-only fold mode (default: `"ascii_printable"`).
+/// Parse a fold mode (default: `"ascii_printable"`).
+///
+/// The accepted set moves with the `fold` feature: the NFKC modes are in
+/// [`fold_impl::MODE_NAMES`] exactly when `unicode-normalization` is linked,
+/// so this parser and the refusal message always name the modes that build
+/// ships.
 pub(crate) fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
     parse_enum(
         "mode",
@@ -204,6 +222,25 @@ pub(crate) fn parse_fold_mode(mode: Option<&str>) -> Result<Mode, CoreError> {
     )
 }
 
+/// Resolve `fold_fullstop` against the mode.
+///
+/// Absent means the mode's default: `true` for the NFKC modes, which fold
+/// `U+3002` to `.`, and `false` for the table modes, which never touch it. An
+/// explicit `true` with a table mode is refused rather than silently ignored —
+/// the caller asked for a fold the mode cannot perform.
+pub(crate) fn resolve_fold_fullstop(
+    mode: Mode,
+    fold_fullstop: Option<bool>,
+) -> Result<bool, CoreError> {
+    match fold_fullstop {
+        None => Ok(mode.folds_fullstop()),
+        Some(true) if !mode.folds_fullstop() => Err(CoreError::invalid_argument(
+            FoldError::FullstopRequiresNfkc.to_string(),
+        )),
+        Some(flag) => Ok(flag),
+    }
+}
+
 /// Parse a strip mode for `strip_invisible` (default: `"renderless"`).
 fn parse_strip_mode(mode: Option<&str>) -> Result<StripMode, CoreError> {
     parse_enum(
@@ -211,6 +248,17 @@ fn parse_strip_mode(mode: Option<&str>) -> Result<StripMode, CoreError> {
         mode.unwrap_or("renderless"),
         StripMode::from_name,
         fold_impl::STRIP_MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
+}
+
+/// Parse a control-scrub mode for `strip_controls` (default: `"c0"`).
+fn parse_controls_mode(mode: Option<&str>) -> Result<ControlMode, CoreError> {
+    parse_enum(
+        "mode",
+        mode.unwrap_or("c0"),
+        ControlMode::from_name,
+        controls_impl::CONTROL_MODE_NAMES,
         ErrorCode::InvalidMode,
     )
 }
@@ -388,7 +436,11 @@ fn span_kind_name(kind: SpanKind) -> String {
 ///
 /// `origins` carries one source UTF-16 code-unit index per folded code unit, or
 /// an explicit `null` for an identity fold (required on the wire so dropping a
-/// map cannot silently turn into an identity mapping). Extra fields are refused.
+/// map cannot silently turn into an identity mapping). `origin_ends` carries
+/// one past the source scalar's last code unit for the same units, and is
+/// present only when a kept source scalar is astral: with every kept scalar one
+/// code unit wide, `origins[k] + 1` is already the source end. Extra fields are
+/// refused.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FoldedWire {
@@ -396,6 +448,8 @@ pub struct FoldedWire {
     pub utf16_length: usize,
     #[serde(deserialize_with = "deserialize_origins")]
     pub origins: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_ends: Option<Vec<usize>>,
 }
 
 /// Deserialize the required `origins` field, whose value may still be null.
@@ -406,27 +460,41 @@ where
     Option::deserialize(deserializer)
 }
 
-/// Fold `text` under a table mode and return a [`FoldedWire`] document.
+/// Fold `text` under `mode` and return a [`FoldedWire`] document.
 ///
-/// `max_chars` caps the folded scalar count; exceeding it returns
-/// `char_limit_exceeded`.
+/// `fold_fullstop` turns `U+3002` into `.`; absent means the mode's default
+/// (`true` for the NFKC modes, `false` for the table modes). `max_chars` caps
+/// the folded scalar count; exceeding it returns `char_limit_exceeded`.
+///
+/// `mask` carries the scalar indices of the lone surrogates the caller's
+/// boundary neutralized to `U+FFFD` (see [`crate::core`]'s module docs); the
+/// folded output always holds valid UTF-8 and the origin map unfolds to the
+/// caller's exact UTF-16 offsets.
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<&str>,
+    fold_fullstop: Option<bool>,
     max_chars: Option<usize>,
+    mask: fold_impl::PrintabilityMask<'_>,
 ) -> Result<String, CoreError> {
     let mode = parse_fold_mode(mode)?;
+    let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
     let folded =
-        fold_impl::fold_with_offsets(text, mode, false, max_chars, true).map_err(fold_error)?;
-    let origins = folded
-        .origins
-        .as_deref()
-        .map(|origins| offsets::fold_origins_to_utf16(text, &folded.text, origins));
+        fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
+            .map_err(fold_error)?;
     let utf16_length = offsets::utf16_len(&folded.text);
+    let (origins, origin_ends) = match folded.origins.as_deref() {
+        None => (None, None),
+        Some(per_scalar) => {
+            let map = offsets::fold_origins_to_utf16(text, &folded.text, per_scalar);
+            (Some(map.starts), map.ends)
+        }
+    };
     json_of(&FoldedWire {
         text: folded.text.into_owned(),
         utf16_length,
         origins,
+        origin_ends,
     })
 }
 
@@ -436,21 +504,43 @@ fn fold_error(error: FoldError) -> CoreError {
         FoldError::MaxCharsExceeded { max } => {
             CoreError::char_limit_exceeded(format!("folded output exceeds max_chars ({max})"))
         }
-        // Unreachable from table-only modes, but mapped to stay panic-free.
-        FoldError::FullstopRequiresNfkc => CoreError::invalid_mode(error.to_string()),
+        // `resolve_fold_fullstop` refuses this combination before the fold, so
+        // no tier reaches this arm; mapping it keeps the fold panic-free.
+        FoldError::FullstopRequiresNfkc => CoreError::invalid_argument(error.to_string()),
     }
 }
 
 /// Delete every scalar marked invisible by `mode` (default: `"renderless"`).
-pub fn strip_invisible(text: &str, mode: Option<&str>) -> Result<String, CoreError> {
+/// `mask` marks the neutralized lone-surrogate positions, which render nothing
+/// whatever printable replacement now occupies the index.
+pub fn strip_invisible(
+    text: &str,
+    mode: Option<&str>,
+    mask: fold_impl::PrintabilityMask<'_>,
+) -> Result<String, CoreError> {
     let mode = parse_strip_mode(mode)?;
-    Ok(fold_impl::strip_invisible(text, mode).into_owned())
+    Ok(fold_impl::strip_invisible_masked(text, mode, mask).into_owned())
 }
 
-/// Return whether `text` contains any non-whitespace visible scalar.
+/// Replace every maximal control run in `text` with one ASCII space under
+/// `mode` (default: `"c0"` for the C0/DEL contract; `"nonprintable"` scrubs
+/// every non-printable scalar the crate's printability oracle marks).
+/// `mask` makes the neutralized lone-surrogate positions non-printable, so
+/// `"nonprintable"` collapses them like any other control.
+pub fn strip_controls(
+    text: &str,
+    mode: Option<&str>,
+    mask: fold_impl::PrintabilityMask<'_>,
+) -> Result<String, CoreError> {
+    let mode = parse_controls_mode(mode)?;
+    Ok(controls_impl::strip_controls_mode_masked(text, mode, mask).into_owned())
+}
+
+/// Return whether `text` contains any non-whitespace visible scalar. `mask`
+/// marks the neutralized lone-surrogate positions, which carry no ink.
 #[must_use]
-pub fn has_visible_ink(text: &str) -> bool {
-    fold_impl::has_visible_ink(text)
+pub fn has_visible_ink(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> bool {
+    fold_impl::has_visible_ink_masked(text, mask)
 }
 
 /// Map non-empty in-bounds spans (`{"start","end",...}` or `[start, end]`)
@@ -466,7 +556,7 @@ pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, 
     json_of(&mapped)
 }
 
-/// Verify [`FoldedWire`] invariants before indexing `origins`.
+/// Verify [`FoldedWire`] invariants before indexing the origin maps.
 fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
     let length = offsets::utf16_len(&folded.text);
     if length != folded.utf16_length {
@@ -475,19 +565,45 @@ fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
             folded.utf16_length
         )));
     }
-    if let Some(origins) = &folded.origins {
-        if origins.len() != folded.utf16_length {
-            return Err(CoreError::invalid_argument(format!(
-                "folded_json: origins has {} entries for {} UTF-16 code units",
-                origins.len(),
-                folded.utf16_length
-            )));
-        }
-        if !origins.is_sorted() {
+    let Some(origins) = &folded.origins else {
+        if folded.origin_ends.is_some() {
             return Err(CoreError::invalid_argument(
-                "folded_json: origins must be non-decreasing",
+                "folded_json: origin_ends needs an origins map",
             ));
         }
+        return Ok(());
+    };
+    if origins.len() != folded.utf16_length {
+        return Err(CoreError::invalid_argument(format!(
+            "folded_json: origins has {} entries for {} UTF-16 code units",
+            origins.len(),
+            folded.utf16_length
+        )));
+    }
+    if !origins.is_sorted() {
+        return Err(CoreError::invalid_argument(
+            "folded_json: origins must be non-decreasing",
+        ));
+    }
+    let Some(ends) = &folded.origin_ends else {
+        return Ok(());
+    };
+    if ends.len() != folded.utf16_length {
+        return Err(CoreError::invalid_argument(format!(
+            "folded_json: origin_ends has {} entries for {} UTF-16 code units",
+            ends.len(),
+            folded.utf16_length
+        )));
+    }
+    if !ends.is_sorted() {
+        return Err(CoreError::invalid_argument(
+            "folded_json: origin_ends must be non-decreasing",
+        ));
+    }
+    if origins.iter().zip(ends).any(|(&start, &end)| end <= start) {
+        return Err(CoreError::invalid_argument(
+            "folded_json: origin_ends must end after the matching origins entry",
+        ));
     }
     Ok(())
 }
@@ -554,12 +670,24 @@ fn fold_span(folded: &FoldedWire, start: usize, end: usize) -> Result<(usize, us
         // An identity fold: the folded text's coordinates are the source's.
         None => Ok((start, end)),
         Some(origins) => {
-            let source_end = origins[end - 1].checked_add(1).ok_or_else(|| {
-                CoreError::invalid_argument(
-                    "spans_json: folded_json origins hold an unrepresentable source offset",
-                )
-            })?;
-            Ok((origins[start], source_end))
+            // The span starts at its first folded unit's source scalar and ends
+            // at its last unit's source scalar: a fold that re-shaped a scalar
+            // must never unfold to a fragment of it.
+            let source_start = origins[start];
+            let source_end = match &folded.origin_ends {
+                Some(ends) => ends[end - 1],
+                None => origins[end - 1].checked_add(1).ok_or_else(|| {
+                    CoreError::invalid_argument(
+                        "spans_json: folded_json origins hold an unrepresentable source offset",
+                    )
+                })?,
+            };
+            if source_end <= source_start {
+                return Err(CoreError::invalid_argument(
+                    "spans_json: the fold's origin maps do not span the requested output",
+                ));
+            }
+            Ok((source_start, source_end))
         }
     }
 }

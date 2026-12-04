@@ -14,14 +14,29 @@ import { isObject } from "./json.js";
  * The compiled redactor handle exported by the crate.
  *
  * `maxChars` stays `number` (raw JS value) so invalid limits fail in the module with
- * `invalid_argument` rather than being pre-coerced to an integer.
+ * `invalid_argument` rather than being pre-coerced to an integer, and `foldFullstop`
+ * stays a raw boolean for the same reason. `mask` is the neutralized lone-surrogate
+ * positions (`undefined` for well-formed text); see `surrogates.ts`.
  */
 export interface WasmRedactorHandle {
   scrub(text: string): string;
   scrub_report_json(text: string): string;
   find_spans_json(text: string, resolveOverlaps: boolean): string;
   contains(text: string): boolean;
-  scrub_folded(text: string, mode?: string | null, maxChars?: number | null): string;
+  scrub_folded(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+    mask?: Uint32Array,
+  ): string;
+  contains_folded(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+    mask?: Uint32Array,
+  ): boolean;
   free(): void;
 }
 
@@ -54,9 +69,16 @@ interface WasmModule {
     salt?: string | null,
     familiesJson?: string | null,
   ): string;
-  has_visible_ink(text: string): boolean;
-  strip_invisible(text: string, mode?: string | null): string;
-  fold_with_offsets_json(text: string, mode?: string | null, maxChars?: number | null): string;
+  has_visible_ink(text: string, mask?: Uint32Array): boolean;
+  strip_invisible(text: string, mode?: string | null, mask?: Uint32Array): string;
+  strip_controls(text: string, mode?: string | null, mask?: Uint32Array): string;
+  fold_with_offsets_json(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+    mask?: Uint32Array,
+  ): string;
   unfold_spans_json(foldedJson: string, spansJson: string): string;
 }
 
@@ -72,6 +94,7 @@ const EXPORTS = [
   "scrub_pii_report_json",
   "has_visible_ink",
   "strip_invisible",
+  "strip_controls",
   "fold_with_offsets_json",
   "unfold_spans_json",
 ] as const satisfies readonly (keyof WasmModule)[];

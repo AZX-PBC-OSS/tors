@@ -241,8 +241,11 @@ class TestAwaitCorrectness:
             ("repair_json_loads", ('{"a": 1,}',), {}),
             ("repair_json_diagnostics", ('{"a": 1,}',), {}),
             ("strip_controls", ("a\x00b\x7fc",), {}),
+            ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
+            ("strip_controls", ("a\ud800b",), {"mode": "nonprintable"}),
             ("strip_invisible", ("a\u200bb\u00adc",), {}),
             ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
+            ("strip_invisible", ("a\ud800b",), {"mode": "renderless"}),
             ("scrub_pii", ("a@b.co +1 415 555 2671",), {}),
             (
                 "scrub_pii_report",
@@ -366,3 +369,109 @@ class TestFoldTwins:
         folded = asyncio.run(run())
         assert folded.text is text
         assert folded.origins is None
+
+    def test_the_nfkc_renderless_mode_crosses_the_async_twin(self) -> None:
+        text = "adm\u0130n\u3164\u200b。"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text, mode="nfkc_renderless")
+
+        folded = asyncio.run(run())
+        assert folded.text == "admin."
+        assert folded.origins == [0, 1, 2, 3, 4, 7]
+
+    def test_the_surrogate_lane_crosses_the_async_twin(self) -> None:
+        # An adjacent high+low pair is two Python characters; the twin keeps
+        # both indices even though the async hop is a plain thread hop.
+        text = "a\ud800\udc00b"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text, mode="renderless")
+
+        folded = asyncio.run(run())
+        assert folded.text == "ab"
+        assert folded.origins == [0, 3]
+        assert folded.original == text
+
+
+class TestSurrogateTwins:
+    def test_surrogate_bearing_text_crosses_every_surrogate_safe_twin(self) -> None:
+        text = "a\ud800b"
+
+        async def run() -> tuple[str, str, object]:
+            return (
+                await tors.aio.strip_invisible(text, mode="renderless"),
+                await tors.aio.strip_controls(text, mode="nonprintable"),
+                await tors.aio.fold_with_offsets(text, mode="renderless"),
+            )
+
+        stripped, scrubbed, folded = asyncio.run(run())
+        assert stripped == "ab"
+        assert scrubbed == "a b"
+        assert folded.text == "ab"
+        assert folded.origins == [0, 2]
+
+    def test_the_scrub_twins_neutralize_lone_surrogates_the_same_way(self) -> None:
+        # The scrub family's async twins are its sync spellings in a worker
+        # thread, so they inherit the boundary's 1:1 neutralization: no raise,
+        # one U+FFFD per surrogate, valid UTF-8, and report text equal to the
+        # scrub it accounts for.
+        text = "a\ud800\udc00b"
+
+        async def run() -> tuple[object, ...]:
+            pii_report = await tors.aio.scrub_pii_report(text, [])
+            secret_report = await tors.aio.scrub_secrets_report(text, [])
+            return (
+                await tors.aio.scrub_log_text(text, []),
+                await tors.aio.scrub_pii(text, []),
+                pii_report["text"],
+                await tors.aio.scrub_secrets(text, []),
+                secret_report["text"],
+            )
+
+        assert asyncio.run(run()) == ("a\ufffd\ufffdb",) * 5
+
+    def test_the_async_pii_report_keeps_exact_argument_spans(self) -> None:
+        text = "a\ud800\udc00b@example.com"
+
+        async def run() -> dict[str, object]:
+            return await tors.aio.scrub_pii_report(text, ["contact_email"], salt="")
+
+        report = asyncio.run(run())
+        (span,) = report["spans"]
+        assert text[span["start"] : span["end"]] == "b@example.com"
+        assert report["text"] == tors.scrub_pii(text, ["contact_email"], salt="")
+
+
+class TestSanitizeThenScrubTwins:
+    """The async facade composes the same display-sanitize-then-redact
+    pipeline as the synchronous surface: ``strip_controls(mode="nonprintable")``
+    runs under the loop's worker thread, and the scrubbers it feeds are the
+    same awaited functions consumers already call."""
+
+    def test_the_sanitize_then_scrub_pipeline_crosses_every_twin(self) -> None:
+        text = (
+            "key:\x85\u202e\u00a0\u3000\ud800AKIAIOSFODNN7EXAMPLE\udc00"
+            " reach\x85me@example.com"
+        )
+        sync_display = tors.strip_controls(text, mode="nonprintable")
+
+        async def run() -> tuple[str, str, str, str]:
+            display = await tors.aio.strip_controls(text, mode="nonprintable")
+            return (
+                display,
+                await tors.aio.scrub_log_text(display),
+                await tors.aio.scrub_secrets(display),
+                await tors.aio.scrub_pii(display, ["contact_email"], salt=""),
+            )
+
+        display, log, secrets, pii = asyncio.run(run())
+        assert display == sync_display == "key: AKIAIOSFODNN7EXAMPLE  reach me@example.com"
+        assert all(ch.isprintable() for ch in display)
+        # Valid UTF-8 out of a surrogate-bearing argument, through the thread hop.
+        assert display.encode("utf-8").decode("utf-8") == display
+        assert log == tors.scrub_log_text(sync_display)
+        assert secrets == tors.scrub_secrets(sync_display)
+        assert pii == tors.scrub_pii(sync_display, ["contact_email"], salt="")
+        assert "AKIAIOSFODNN7EXAMPLE" not in log
+        assert "me@example.com" not in pii

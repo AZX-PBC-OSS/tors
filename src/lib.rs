@@ -11,8 +11,9 @@
 //! opcode diffs in difflib's shape), `search_impl` (leftmost-longest
 //! multi-pattern search), `scan_impl` (escape-parity byte scan),
 //! `truncate_impl` (boundary-safe and
-//! ellipsis-marked truncation), `controls_impl` (C0/DEL control-run
-//! scrub), `charset_impl` (batch codepoint-set validation for
+//! ellipsis-marked truncation), `controls_impl` (control-run scrub in
+//! two modes: the adopted C0/DEL contract and the maximal non-printable
+//! collapse), `charset_impl` (batch codepoint-set validation for
 //! identifier-style rules), `scrub_impl` (named-rule log scrubbing),
 //! `fold_impl` (evasion-resistant character folding with an offset map
 //! back to the source text),
@@ -484,16 +485,17 @@
 //!   `tors-core` publishes to crates.io (`publish.yml` verifies with
 //!   `--no-default-features --features full`) and the base of the default
 //!   Python build.
-//! - `redaction` + `utf16` — the lean WASM-safe graph: the redaction family
-//!   (`pii_impl`, `secret_impl`, `scrub_impl`) and the UTF-16 interop cores
-//!   only, on `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
+//! - `redaction` + `utf16` — the lean WASM-safe graph: every module gated on
+//!   `redaction` below (the redaction family, the folding core and its
+//!   printable-scalar table, the control-run scrub, the declarative redaction
+//!   engine) plus the UTF-16 interop cores, on
+//!   `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
 //!   no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
 //!   no clock, and no document engine; `make lint`/`ci.yml` pin that with a
 //!   `cargo tree` check over the library graph.
 //! - `fold` — the `unicode-normalization` dependency the evasion-resistant
-//!   folding core's `nfkc_invisible` mode builds on (part of `full`, never
-//!   part of the lean graph; the fold core's table-only modes ride on
-//!   `redaction`).
+//!   folding core's NFKC modes build on (part of `full`, never part of the
+//!   lean graph; the fold core's table-only modes ride on `redaction`).
 //! - `documents` — the document-format extraction cores plus their engines.
 //! - `python` — the pyo3 binding layer; `extension-module` adds maturin's
 //!   extension-module build on top (the default set is
@@ -530,8 +532,6 @@ pub mod chunk_hierarchical_impl;
 pub mod chunk_impl;
 #[cfg(feature = "full")]
 pub mod chunk_quality_impl;
-#[cfg(feature = "full")]
-pub mod controls_impl;
 #[cfg(feature = "full")]
 pub mod decode_impl;
 #[cfg(feature = "full")]
@@ -586,14 +586,20 @@ pub mod pii_impl;
 // The evasion-resistant folding core: the table-only modes (`minimal`,
 // `default_ignorable`, `renderless`, `ascii_printable`) are pure table work
 // with no dependency of their own, so they ride on `redaction` (the lean
-// WASM-safe graph must ship them); `nfkc_invisible` needs the UCD
-// normalization tables and is compiled only under `fold`.
+// WASM-safe graph must ship them); the NFKC modes need the UCD normalization
+// tables and are compiled only under `fold`.
 #[cfg(feature = "redaction")]
 pub mod fold_impl;
 // The generated Unicode 16.0.0 printable-scalar table the folding core's
 // `renderless` mode and `has_visible_ink` read.
 #[cfg(feature = "redaction")]
 pub mod fold_table;
+// Control-run scrub (`strip_controls`): needs only `std` and
+// `fold_impl::is_printable`, the printability oracle above, so it rides on
+// `redaction` and the lean WASM-safe graph ships it alongside the fold it
+// leans on (`full` implies `redaction`, so the full surface keeps it too).
+#[cfg(feature = "redaction")]
+pub mod controls_impl;
 // The documents surface is feature-gated (`documents`): its engines
 // (pdf_oxide, anydoc, office_oxide, html-to-markdown-rs, html5ever) are
 // optional deps

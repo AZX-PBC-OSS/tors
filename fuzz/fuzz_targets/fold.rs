@@ -9,8 +9,8 @@
 //!   identity). `has_visible_ink` is invariant under the renderless strip,
 //!   because the strip removes only scalars that never counted as ink.
 //! * `fold_with_offsets` is panic-free, `fold_fullstop=True` is refused on
-//!   every non-NFKC mode (`FullstopRequiresNfkc`) and accepted on
-//!   `nfkc_invisible`, and its result is internally consistent: `chars` is the
+//!   every non-NFKC mode (`FullstopRequiresNfkc`) and accepted on the NFKC
+//!   modes, and its result is internally consistent: `chars` is the
 //!   folded text's character count, `origins` (when present) has exactly one
 //!   entry per folded character, every entry is a valid index into the
 //!   ORIGINAL character sequence, and the vector is non-decreasing — folding
@@ -52,6 +52,8 @@ const DECORATION: &[char] = &[
     '\u{feff}',  // zero-width no-break space
     '\u{ff21}',  // fullwidth A
     '\u{3002}',  // ideographic full stop
+    '\u{0130}',  // Turkish dotted capital I
+    '\u{0131}',  // Turkish dotless small i
     '\u{fdfa}',  // 18x NFKC expansion
     '\u{e0041}', // tag character
 ];
@@ -69,9 +71,9 @@ fn decorate(text: &str, bytes: &[u8]) -> String {
 }
 
 /// Every mode this build carries. The fuzz crate enables `full` on its tors
-/// dependency (fuzz/Cargo.toml), so `nfkc_invisible` is always one of them;
-/// the `redaction,utf16` lean graph — which this target is not built in —
-/// would be the only configuration without it.
+/// dependency (fuzz/Cargo.toml), so both NFKC modes are always present; the
+/// `redaction,utf16` lean graph — which this target is not built in — would
+/// be the only configuration without them.
 fn all_modes() -> Vec<Mode> {
     vec![
         Mode::Strip(StripMode::Renderless),
@@ -79,6 +81,7 @@ fn all_modes() -> Vec<Mode> {
         Mode::Strip(StripMode::Minimal),
         Mode::AsciiPrintable,
         Mode::NfkcInvisible,
+        Mode::NfkcRenderless,
     ]
 }
 

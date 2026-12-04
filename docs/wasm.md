@@ -102,14 +102,68 @@ const [span] = unfoldSpans(folded, report.spans);
 source.slice(span.start, span.end); // "AKIAIOSFODNN7EXAMPLE"
 ```
 
-`foldWithOffsets(text, mode?, maxChars?)` returns `{ text, utf16Length,
-origins }`; pass the whole object to `unfoldSpans`, because an identity fold
-has no origin map to derive a folded length from. The four fold modes are
-`"minimal"`, `"default_ignorable"`, `"renderless"`, and `"ascii_printable"`
-(the default); `hasVisibleInk` answers the "is this line worth shipping"
-question, and `stripInvisible` deletes under the same tables: it takes
-`"renderless"` (its default), `"default_ignorable"`, or `"minimal"` — not
-`"ascii_printable"`, which is a fold mode alone.
+`foldWithOffsets(text, mode?, maxChars?, foldFullstop?)` returns `{ text,
+utf16Length, origins, originEnds }`; pass the whole object to `unfoldSpans`,
+because an identity fold has no origin map to derive a folded length from.
+`hasVisibleInk` answers the "is this line worth shipping" question, and
+`stripInvisible` deletes under the table modes: it takes `"renderless"` (its
+default), `"default_ignorable"`, or `"minimal"` — not `"ascii_printable"`,
+which is a fold mode alone.
+
+### Control scrubbing
+
+`stripControls` replaces every maximal run of control characters with one
+ASCII space — the scrub a single-line log field or display string needs
+before it is stored or served:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("render\u001b[31mred\u0000\u0000text"); // "render [31mred text"
+stripControls("line1\nline2\n\nline3");              // "line1 line2 line3"
+```
+
+`"c0"` (the default) scrubs exactly the C0 controls and DEL — `\t`, `\n` and
+`\r` included, so do not reach for it on multi-line prose you want to keep
+line-shaped — and leaves C1 (`U+0080`–`U+009F`) alone. `"nonprintable"` is
+the maximal scrub: every non-printable scalar (C0, DEL, C1, line and
+paragraph separators, bidi and format controls, non-ASCII spaces) collapses
+to one space:
+
+```ts
+import { stripControls } from "@azx-pbc/tors";
+
+stripControls("log\u0085\u2028\u202elinewash", "nonprintable"); // "log linewash"
+```
+
+Both modes are total over any string, including one holding a lone surrogate
+(see [Lone surrogates in UTF-16 strings](#lone-surrogates-in-utf-16-strings)), and an unknown
+mode name is `invalid_mode`, never silently ignored.
+
+### The six fold modes
+
+| Mode | What it does |
+| --- | --- |
+| `"ascii_printable"` (default) | Keeps only `0x20..=0x7E`; every other scalar is deleted. |
+| `"renderless"` | Deletes everything that renders nothing: controls, default-ignorables, blank fillers, non-printable spaces. |
+| `"default_ignorable"` | Deletes exactly the Default Ignorable Code Points. |
+| `"minimal"` | Deletes the eight invisible characters attackers use most (zero-width space/joiners, bidi marks, word joiner, BOM, soft hyphen). |
+| `"nfkc_invisible"` | `"minimal"`, then NFKC per scalar: fullwidth ASCII, ligatures (`ﬁ`), Kelvin `K`, long-s `ſ` and other compatibility forms fold to their NFKC spellings. |
+| `"nfkc_renderless"` | `"renderless"`, then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
+
+The two NFKC modes are what defeat lookalike evasions the table modes cannot
+see:
+
+```ts
+import { foldWithOffsets, unfoldSpans } from "@azx-pbc/tors";
+
+const folded = foldWithOffsets("sk－abc12345", "nfkc_invisible");
+folded.text; // "sk-abc12345" — the fullwidth hyphen is now the real one
+```
+
+`foldFullstop` maps the ideographic full stop `U+3002` to `.`. It defaults to
+`true` for the NFKC modes and `false` for the table modes, and `true` with a
+table mode is `invalid_argument` rather than a silently ignored argument.
 
 ### UTF-16 offset semantics
 
@@ -119,23 +173,89 @@ scalar but two UTF-16 code units (`"🔐".length === 2`). In the
 `scrubSecretsReport` snippet above, the secret starts at index `3` (after the
 two-unit emoji and space), so `slice(3, 23)` extracts `"AKIAIOSFODNN7EXAMPLE"`.
 
-The mirror-image guarantee: a string that cannot be spelled in UTF-8 is refused
-at the boundary instead of silently scrubbed. A lone surrogate has no UTF-8
-encoding, so the compiled module would replace it with U+FFFD and scrub text
-that differs from what the caller passed; the package rejects it first with
-`argument_not_utf8`:
+A fold can re-shape a scalar in either direction: `𝐀` (`U+1D400`) is two UTF-16
+code units that fold to the one-unit `A`, and `ﬁ` is one unit that folds to the
+two-unit `fi`. `unfoldSpans` therefore maps a span onto the *whole* source
+scalar it came from, never onto a fragment or a lone surrogate:
 
 ```ts
-import { TorsError, scrubLogText } from "@azx-pbc/tors";
+const astral = foldWithOffsets("𝐀", "nfkc_invisible");
+unfoldSpans(astral, [[0, 1]]); // [[0, 2]] — both source code units, not [0, 1]
+```
+`originEnds` carries those source ends; the module omits it when every kept
+source scalar is one code unit wide, where `origins[k] + 1` is already exact.
+
+The mirror-image guarantee: a config argument is never scanned as text. A
+string that cannot be spelled in UTF-8 (a lone surrogate) has no place in a
+`mode`, `salt`, rule or family selection, a spec document, or `folded.text`, so
+the package refuses it there with `argument_not_utf8` rather than letting the
+module see a silently substituted `U+FFFD`. Text arguments are the opposite
+case, and are total — see below.
+
+```ts
+import { TorsError, stripInvisible } from "@azx-pbc/tors";
 
 try {
-  scrubLogText("\ud800"); // an unpaired surrogate has no UTF-8 spelling
+  stripInvisible("text", "\ud800"); // a lone surrogate is not a mode name
 } catch (error) {
   if (error instanceof TorsError && error.code === "argument_not_utf8") {
-    // the string is not well-formed UTF-16
+    // the mode argument is not well-formed UTF-16
   }
 }
 ```
+
+### Lone surrogates in UTF-16 strings
+
+A JavaScript string is a sequence of UTF-16 code units, so it may legally hold
+an unpaired surrogate (`"\uD800"`), which has no UTF-8 spelling. Every text
+argument is total over them. Each lone surrogate crosses into the compiled
+module as exactly one `U+FFFD`, so **every UTF-16 offset stays the caller's**,
+and the printability-sensitive functions (`hasVisibleInk`, `stripInvisible`,
+`stripControls`, `foldWithOffsets`, and `CompiledRedactor`'s
+`scrubFolded`/`containsFolded`) also receive the surrogate's position, which is
+what classifies it as non-printable:
+
+```ts
+import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible } from "@azx-pbc/tors";
+
+hasVisibleInk("\ud800");                          // false: a surrogate renders nothing
+hasVisibleInk("\ufffd");                          // true: a literal replacement is printable
+stripInvisible("a\ud800b", "renderless");         // "ab": dropped with the other non-printables
+stripInvisible("a\ud800b", "minimal");            // "a\ufffdb": kept as the replacement
+stripControls("a\ud800b", "nonprintable");        // "a b": collapsed as a non-printable run
+stripControls("a\ud800b", "c0");                  // "a\ufffdb": not a C0 control
+
+const folded = foldWithOffsets("a\ud800b", "renderless");
+folded.text;    // "ab"
+folded.origins; // [0, 2]: the `b` is still source code unit 2
+```
+
+A **valid** high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral Unicode
+scalar, not a lone surrogate: it survives as one scalar, is never masked, and its
+two code units map together — exactly as the [UTF-16 offset
+semantics](#utf-16-offset-semantics) above describe. Mask positions are
+**scalar** indices (a pair counts once), so an astral scalar before a lone
+surrogate cannot shift the mask.
+
+A raw scan sees the substituted `U+FFFD`: `CompiledRedactor.scrub`,
+`contains`, `findSpans` and `scrubReport` treat it as the printable scalar it
+is, and their spans still index the caller's string 1:1. What a lone surrogate
+must not do is hide a credential from the folded scans, so `renderless` and
+`nfkc_renderless` drop it first:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+
+const redactor = CompiledRedactor.fromRules([{ kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 }]);
+redactor.contains("sk-\ud800abc12345");                // false: the replacement blocks the run
+redactor.containsFolded("sk-\ud800abc12345", "renderless"); // true: the fold drops it
+redactor.scrubFolded("sk-\ud800abc12345", "renderless");    // "***"
+redactor.free();
+```
+
+Every string-returning function therefore returns valid UTF-8/UTF-16 — never
+a lone surrogate — and a surrogate-bearing input never returns the argument
+object itself.
 
 ## Compile your own rules
 
@@ -176,8 +296,8 @@ Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
 and the preset constants without loading WebAssembly at all.
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
-`findSpans`, `contains`, and `scrubFolded` cover the questions short of a
-full scrub:
+`findSpans`, `contains`, `scrubFolded`, and `containsFolded` cover the
+questions short of a full scrub:
 
 ```ts
 const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
@@ -186,11 +306,19 @@ report.counts; // { hold_token: 2 }
 
 redactor.findSpans("account=sk-abc12345"); // [{ rule: "hold_token", label: "hold_token", start: 8, end: 19 }]
 redactor.contains("account=sk-abc12345");  // true
+redactor.containsFolded("sk-\u200babc12345"); // true — the fold sees past the zero-width space
 ```
 
-`scrubFolded(text, mode?, maxChars?)` folds the text, detects over the folded
-text, and splices the *original*, so a fold can only reveal a match, never
-rewrite unrelated bytes.
+`scrubFolded(text, mode?, maxChars?, foldFullstop?)` folds the text, detects
+over the folded text, and splices the *original*, so a fold can only reveal a
+match, never rewrite unrelated bytes. `containsFolded(text, mode?, maxChars?,
+foldFullstop?)` is the same detection without the splice: it folds once and
+answers `true` as soon as one candidate survives, so it is the cheap question
+when a caller only needs to know whether the text carries anything to redact.
+It answers `true` for any rule that fires — even one whose replacement
+reproduces the match — and takes `mode`, `maxChars` and `foldFullstop` exactly
+as `scrubFolded` does. Both take the six fold modes above; absent means
+`"ascii_printable"`.
 
 ## Sensitive keys
 
@@ -258,12 +386,12 @@ the message. The current release emits the closed set of codes below;
 
 | code | meaning |
 |---|---|
-| `argument_not_utf8` | a string argument holds a lone surrogate and has no UTF-8 spelling |
-| `invalid_argument` | a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; unfold coordinates are empty or out of bounds |
+| `argument_not_utf8` | a config argument (`mode`, `salt`, a selected rule or family name, `specJson`, `folded.text`) holds a lone surrogate and has no UTF-8 spelling |
+| `invalid_argument` | a string-typed argument (`text`, `mode`, `salt`, `key`, `specJson`, `folded.text`) is not a string; a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
 | `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
-| `invalid_mode` | an unknown fold or strip mode name |
+| `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
 | `handle_disposed` | a compiled handle was used after `free()` |
@@ -286,9 +414,10 @@ resolves the manifest's `browser` condition, which throws
 ## Dependency discipline
 
 The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
-build over `tors-core`'s `redaction,utf16` feature graph: four direct
-dependencies (tors-core, serde, serde_json, wasm-bindgen), and zero forbidden
-crates in the active normal dependency graph (`cargo tree --manifest-path
-tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
+build over `tors-core`'s `redaction,fold,utf16` feature graph: four direct
+dependencies (tors-core, serde, serde_json, wasm-bindgen), plus the held
+`unicode-normalization` 0.1.25 (UCD 16.0.0) that `fold` elects, and zero other
+forbidden crates in the active normal dependency graph (`cargo tree
+--manifest-path tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
 same `cargo deny` license, advisory, ban, and source gate as the rest of the
 repository. See [Dependencies and licensing](dependencies.md).

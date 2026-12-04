@@ -1723,9 +1723,25 @@ class TestIdempotence:
 
 
 class TestArgumentBoundary:
-    def test_lone_surrogate_is_refused(self) -> None:
-        with pytest.raises(UnicodeEncodeError):
-            scrub_log_text("\ud800abc")
+    def test_lone_surrogates_are_neutralized_not_refused(self) -> None:
+        # A Python str may hold lone surrogates: the scrub is total over them
+        # and returns valid UTF-8 with one U+FFFD per surrogate, at the same
+        # character index (an adjacent high+low pair stays two characters).
+        assert scrub_log_text("\ud800abc") == "\ufffdabc"
+        assert scrub_log_text("a\ud800\udc00b") == "a\ufffd\ufffdb"
+        assert scrub_log_text("\ud800abc", []) == "\ufffdabc"
+        text = "\ud800abc"
+        assert scrub_log_text(text) is not text
+
+    def test_a_credential_around_a_surrogate_is_still_scrubbed(self) -> None:
+        # The replacement is a printable character to the raw scan: it cannot
+        # join a narrow class (here a host name), so the credential beside it
+        # keeps its own clean span, and the userinfo run simply widens when a
+        # class does accept it.
+        assert scrub_log_text("u\ud800rl: https://w:S3cr3t@h/db") == (
+            "u\ufffdrl: https://w:***@h/db"
+        )
+        assert scrub_log_text("https://u:p\ud800w@h/db") == "https://u:***@h/db"
 
     @pytest.mark.parametrize("not_str", [b"bytes", 5, None], ids=["bytes", "int", "none"])
     def test_non_str_text_raises_type_error(self, not_str: object) -> None:

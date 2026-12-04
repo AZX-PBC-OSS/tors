@@ -1610,6 +1610,7 @@ def test_folded_rejected_segment_match_does_not_hide_a_valid_overlap() -> None:
     assert redactor.scrub("1378282246310005x") == "1***"
 
     assert redactor.scrub_folded("1378282246310005ｘ") == "1***"
+    assert redactor.contains_folded("1378282246310005ｘ") is True
 
 
 def test_scrub_report_spans_are_input_coordinates_across_stages() -> None:
@@ -1837,6 +1838,387 @@ def test_scrub_folded_detects_through_invisibles_and_splices_the_original() -> N
         redactor.scrub_folded("x", mode="nope")
     with pytest.raises(ValueError, match="fold_fullstop"):
         redactor.scrub_folded("x", mode="ascii_printable", fold_fullstop=True)
+
+
+def test_scrub_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    # A Hangul filler splits the tail: the raw scan and nfkc_invisible both
+    # keep it, and the combined mode drops it before detection.
+    filler = "sk-\u3164abc12345"
+    assert redactor.scrub(filler) == filler
+    assert redactor.scrub_folded(filler, mode="nfkc_invisible") == filler
+    assert redactor.scrub_folded(filler, mode="nfkc_renderless") == "***"
+    # The Turkish I spellings split the tail below min_tail until the
+    # combined mode folds them onto ASCII `i`.
+    for turkish in ("sk-ab\u0130cdef", "sk-ab\u0131cdef"):
+        assert redactor.scrub_folded(turkish, mode="nfkc_invisible") == turkish
+        assert redactor.scrub_folded(turkish, mode="nfkc_renderless") == "***"
+    # A fold with no candidate still returns the original object.
+    harmless = "nothing \u3164here"
+    assert redactor.scrub_folded(harmless, mode="nfkc_renderless") is harmless
+
+
+def test_contains_folded_answers_the_folded_fire_predicate() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=tors.Replace.drop())]
+    )
+    token = "sk-\u200babc12345"
+    # The raw scan cannot see through the zero-width space; one fold can.
+    assert redactor.contains(token) is False
+    assert redactor.contains_folded(token, mode="ascii_printable") is True
+    # The predicate, not a text difference: a replacement that reproduces the
+    # match leaves `scrub_folded`'s output unchanged while the rule fires.
+    echo = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk", ["sk-"], min_tail=4, replace=tors.Replace.literal("sk-abc12345")
+            )
+        ]
+    )
+    assert echo.scrub_folded("sk-abc12345") == "sk-abc12345"
+    assert echo.contains_folded("sk-abc12345") is True
+
+    # The non-identity lane is a fire predicate too: folding reveals the
+    # candidate, and the replacement reproduces the original evasive source.
+    # Comparing output with input would wrongly answer False here.
+    evasive = "sk-\u200babc12345"
+    evasive_echo = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=tors.Replace.literal(evasive))]
+    )
+    assert evasive_echo.scrub_folded(evasive, mode="ascii_printable") is evasive
+    assert evasive_echo.contains_folded(evasive, mode="ascii_printable") is True
+
+    # The identity-fold lane answers exactly `contains`.
+    assert redactor.contains_folded("x sk-abc12345 y") is True
+    assert redactor.contains_folded("x y") is False
+
+
+def test_contains_folded_refuses_bad_fold_arguments() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=4)])
+    # The refusal type and text are `scrub_folded`'s, not merely the same
+    # exception family: both public entry points share one argument contract.
+    for text, kwargs in [
+        ("x", {"mode": "nope"}),
+        ("x", {"mode": "ascii_printable", "fold_fullstop": True}),
+        ("sk-abc12345", {"max_chars": 4}),
+    ]:
+        with pytest.raises(ValueError) as scrub_error:
+            redactor.scrub_folded(text, **kwargs)
+        with pytest.raises(ValueError) as contains_error:
+            redactor.contains_folded(text, **kwargs)
+        assert str(contains_error.value) == str(scrub_error.value)
+
+
+def test_contains_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
+    )
+    filler = "sk-\u3164abc12345"
+    assert redactor.contains_folded(filler, mode="nfkc_invisible") is False
+    assert redactor.contains_folded(filler, mode="nfkc_renderless") is True
+    for turkish in ("sk-ab\u0130cdef", "sk-ab\u0131cdef"):
+        assert redactor.contains_folded(turkish, mode="nfkc_invisible") is False
+        assert redactor.contains_folded(turkish, mode="nfkc_renderless") is True
+    # The default mode is `nfkc_invisible`: fullwidth `ｓｋ－` folds to `sk-`.
+    assert redactor.contains_folded("ｓｋ－abc12345") is True
+
+
+# Every fold mode `scrub_folded`/`contains_folded` accept. A token split by
+# an evasion is revealed only by the modes that drop or fold that scalar, so
+# the pair of answers is the mode's whole contract.
+_FOLD_MODES = (
+    "minimal",
+    "default_ignorable",
+    "renderless",
+    "ascii_printable",
+    "nfkc_invisible",
+    "nfkc_renderless",
+)
+
+# Whether the `sk-` + six-character-tail rule fires under each mode. The
+# modes that keep the evasive scalar split the token and miss it; the modes
+# that drop or fold it reveal the whole token.
+_FOLDED_AGREEMENT = [
+    pytest.param(
+        "sk-\ud800abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="lone-surrogate",
+    ),
+    pytest.param(
+        "sk-\ud800\udc00abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="adjacent-surrogate-pair",
+    ),
+    pytest.param(
+        "sk-\u3164abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": True,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="hangul-filler",
+    ),
+    pytest.param(
+        "sk-\u2800abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="blank-filler",
+    ),
+    pytest.param(
+        "sk-ab\u0130cdef12",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": False,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="turkish-dotted-i",
+    ),
+    pytest.param(
+        "sk-ab\u0131cdef12",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": False,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_renderless": True,
+        },
+        id="turkish-dotless-i",
+    ),
+    pytest.param(
+        "sk-abc12345",
+        dict.fromkeys(_FOLD_MODES, True),
+        id="identity-fold",
+    ),
+    pytest.param(
+        "nothing here",
+        dict.fromkeys(_FOLD_MODES, False),
+        id="no-match",
+    ),
+]
+
+
+@pytest.mark.parametrize("text, fires_by_mode", _FOLDED_AGREEMENT)
+def test_contains_folded_and_scrub_folded_agree_in_every_fold_mode(
+    text: str, fires_by_mode: dict[str, bool]
+) -> None:
+    """The predicate and the splice answer the same question in every mode.
+
+    The no-rule redactor's ``scrub_folded`` is the independent no-splice
+    reference (it returns the argument, or its 1:1 neutralization on the
+    surrogate lane), so an output difference from the real redactor can only
+    be a splice."""
+    redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=6)])
+    no_rules = tors.CompiledRedactor([])
+    for mode in _FOLD_MODES:
+        unchanged = no_rules.scrub_folded(text, mode=mode)
+        fires = redactor.contains_folded(text, mode=mode)
+        assert fires is fires_by_mode[mode], mode
+        scrubbed = redactor.scrub_folded(text, mode=mode)
+        assert (scrubbed != unchanged) is fires, mode
+        if fires:
+            # The whole input is the credential, so the splice is its replacement.
+            assert scrubbed == "***", mode
+
+
+def test_contains_folded_and_scrub_folded_agree_on_a_validator_rejection() -> None:
+    """A validator that rejects the unfolded original answers ``False`` in
+    every mode, exactly as ``scrub_folded`` leaves the text unspliced."""
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=6, validator="has_digit")]
+    )
+    for mode in _FOLD_MODES:
+        assert redactor.contains_folded("sk-abcdefgh", mode=mode) is False, mode
+        assert redactor.scrub_folded("sk-abcdefgh", mode=mode) == "sk-abcdefgh", mode
+        assert redactor.contains_folded("sk-abc12345", mode=mode) is True, mode
+        assert redactor.scrub_folded("sk-abc12345", mode=mode) == "***", mode
+
+
+def test_a_folded_scan_unfolds_onto_the_evasive_argument_span() -> None:
+    """The documented fold → detect → unfold path on one assembled line.
+
+    Surrogate units, blank fillers and a bidi control are spread through the
+    source; ``nfkc_renderless`` removes them, the detector sees the contiguous
+    credential, and ``unfold_spans`` lands the hit on the evasive argument
+    span rather than on the folded text."""
+    source = (
+        "\ud800\udc00"
+        + "user adm\u0130n"
+        + "\u3164\u2800\u200b"
+        + " AKIA"
+        + "\u202e"
+        + "IOSFODNN7EXAMPLE"
+        + "\u3002\ud800"
+    )
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("aws_access_key", ["AKIA"], min_tail=12, tail_charset="upper_alnum")]
+    )
+    folded = tors.fold_with_offsets(source, mode="nfkc_renderless")
+    assert folded.text == "user admin AKIAIOSFODNN7EXAMPLE."
+
+    # The raw scan cannot span the bidi control inside the split secret.
+    assert redactor.contains(source) is False
+
+    (folded_span,) = redactor.find_spans(folded.text)
+    assert folded.text[folded_span["start"] : folded_span["end"]] == "AKIAIOSFODNN7EXAMPLE"
+    (span,) = tors.unfold_spans(folded, [folded_span])
+    assert (span["start"], span["end"]) == (16, 37)
+    assert source[span["start"] : span["end"]] == "AKIA\u202eIOSFODNN7EXAMPLE"
+
+    # The one-call spelling splices the same original span and returns valid
+    # UTF-8: each lone surrogate is the boundary's 1:1 replacement, and every
+    # non-secret evasion byte is left where the argument had it.
+    assert (
+        redactor.scrub_folded(source, mode="nfkc_renderless")
+        == "\ufffd\ufffduser adm\u0130n\u3164\u2800\u200b ***\u3002\ufffd"
+    )
+
+
+def test_contains_folded_allowlists_the_unfolded_original() -> None:
+    text = "ｓｋ－abc12345"
+
+    # The ASCII spelling exempts the folded candidate, but not the original
+    # fullwidth span. Filtering the folded bytes would wrongly suppress it.
+    folded_allowance = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-"],
+                min_tail=4,
+                allow_exact=["sk-abc12345"],
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert folded_allowance.scrub_folded(text) == ""
+    assert folded_allowance.contains_folded(text) is True
+
+    # Conversely, an allowance for the actual source span must survive the
+    # fold; filtering the folded bytes would wrongly report a fire.
+    original_allowance = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-"],
+                min_tail=4,
+                allow_exact=[text],
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert original_allowance.scrub_folded(text) is text
+    assert original_allowance.contains_folded(text) is False
+
+
+def test_contains_folded_honours_fullstop_resolution() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-"],
+                min_tail=4,
+                tail_charset="token_dot",
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    text = "sk-ab。cdef"
+
+    assert redactor.contains_folded(text, mode="nfkc_invisible") is True
+    assert redactor.contains_folded(text, mode="nfkc_invisible", fold_fullstop=True) is True
+    assert redactor.contains_folded(text, mode="nfkc_invisible", fold_fullstop=False) is False
+
+
+def test_contains_folded_validates_the_unfolded_original() -> None:
+    card = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "card",
+                [tors.Seg.run("digits", min=16, max=16)],
+                left_boundary="none",
+                right_boundary="none",
+                validator="luhn",
+            )
+        ]
+    )
+    # Superscript digits fold to a Luhn-valid ASCII run, but the mapped
+    # original span holds no digits: `luhn` rejects it, so nothing fires —
+    # exactly as `scrub_folded` answers.
+    superscript = "\u2074" + "\u00b9" * 15
+    folded = tors.fold_with_offsets(superscript).text
+    assert folded == "4" + "1" * 15
+    # The rule itself accepts those folded bytes, so the `False` below is the
+    # validator reading the ORIGINAL capture, not a missed match.
+    assert card.contains(folded) is True
+    assert card.scrub_folded(superscript) == superscript
+    assert card.contains_folded(superscript) is False
+    # The control: the same digits as ASCII fire through the same rule.
+    assert card.contains_folded("4111111111111111") is True
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ascii_printable",
+        "renderless",
+        "minimal",
+        "default_ignorable",
+        "nfkc_invisible",
+        "nfkc_renderless",
+    ],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-abc12345",
+        "sk-\u200babc12345",
+        "sk-\u3164abc12345",
+        "sk-ab\u0130cdef",
+        "sk-ab\u0131cdef",
+        "ｓｋ－abc12345",
+        "nothing \u200bhere",
+        "sk-ab",
+        "",
+    ],
+)
+def test_contains_folded_agrees_with_scrub_folded(mode: str, text: str) -> None:
+    """The predicate is exactly `scrub_folded` firing, observed through a
+    `Drop` replacement (any fire deletes the match, so it is a text change)."""
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=tors.Replace.drop())]
+    )
+
+    assert redactor.contains_folded(text, mode=mode) is (
+        redactor.scrub_folded(text, mode=mode) != text
+    )
 
 
 def test_folded_kv_capture_preserves_the_original_quoted_frame() -> None:
@@ -2092,6 +2474,33 @@ def test_scrub_folded_preserves_stage_semantics_when_the_fold_is_not_identity() 
     assert redactor.scrub_folded("sk-abc12345 é", mode="ascii_printable") == "<two> é"
 
 
+def test_scrub_folded_folds_a_later_stage_input_created_by_a_replacement() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "plant",
+                "segments": [{"kind": "literal", "value": "plant"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "replace": tors.Replace.literal("sk-\u200babc12345"),
+            },
+            {
+                "kind": "prefix",
+                "name": "secret",
+                "prefixes": ["sk-"],
+                "min_tail": 4,
+                "stage": 1,
+            },
+        ]
+    )
+
+    # The argument's ASCII identity fold says nothing about the stage-1 input:
+    # stage 0's replacement introduces the zero-width space that stage 1 must
+    # fold away before looking for the secret.
+    assert redactor.scrub_folded("plant", mode="ascii_printable") == "***"
+
+
 def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> None:
     redactor = tors.CompiledRedactor(
         [
@@ -2237,6 +2646,48 @@ def test_non_mapping_rules_and_non_sequence_arguments_are_refused() -> None:
     with pytest.raises(TypeError):
         tors.CompiledRedactor(
             [{"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": "1"}]
+        )
+
+
+def test_surrogates_in_config_specs_are_still_refused() -> None:
+    # Text is total over lone surrogates; CONFIG is not. Every string a rule
+    # spec carries (and the constructor's own salt/default_replace) is a
+    # plain UTF-8 extraction, so a lone surrogate refuses the whole call at
+    # the argument boundary — never a silently mangled rule.
+    surrogate = "\ud800"
+    specs = [
+        {"kind": "prefix", "name": surrogate, "prefixes": ["sk-"], "min_tail": 4},
+        {"kind": "prefix", "name": "x", "prefixes": [surrogate], "min_tail": 4},
+        {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "validator": surrogate},
+        {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": surrogate}]},
+        {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "replace": surrogate},
+        {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "tail_charset": surrogate,
+        },
+        {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "left_boundary": surrogate,
+        },
+    ]
+    for spec in specs:
+        with pytest.raises(UnicodeEncodeError):
+            tors.CompiledRedactor([spec])
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor([], salt=surrogate)
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor([], default_replace=surrogate)
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledKeyMatcher([surrogate])
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor(
+            [{"kind": "prefix", "name": "x", "prefixes": ["sk-"], surrogate: "x"}]
         )
 
 
@@ -3586,7 +4037,14 @@ def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
         max_size=30,
     ).map("".join),
     mode=st.sampled_from(
-        ["minimal", "default_ignorable", "renderless", "ascii_printable", "nfkc_invisible"]
+        [
+            "minimal",
+            "default_ignorable",
+            "renderless",
+            "ascii_printable",
+            "nfkc_invisible",
+            "nfkc_renderless",
+        ]
     ),
 )
 @settings(max_examples=500, deadline=None, derandomize=True)
@@ -3634,3 +4092,4 @@ def test_folded_redaction_covers_dropped_boundary_scalars(text: str, mode: str) 
     expected_parts.append(text[cursor:])
 
     assert redactor.scrub_folded(text, mode=mode) == "".join(expected_parts)
+    assert redactor.contains_folded(text, mode=mode) is bool(original_spans)

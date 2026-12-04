@@ -24,6 +24,10 @@
 //! * `contains` is the fire predicate (`!spans.is_empty()`), `scrub_report`'s
 //!   text is `scrub`'s text with the same spans and per-rule counts, and
 //!   `len()` is the compiled rule count.
+//! * `contains_folded` is `scrub_folded`'s fire predicate: answering `false`
+//!   means `scrub_folded` returned the input unchanged, and for a one-rule
+//!   whole-span `Drop` spec the answer is exactly "the fold threw the text
+//!   away". Both run over every listed fold mode.
 //! * `CompiledKeyMatcher.is_sensitive` is exactly `matching_key(...).is_some()`,
 //!   and a returned key is one of the configured spellings.
 //!
@@ -432,6 +436,36 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
             rebuilt,
             "a one-rule Drop spec did not single-splice its spans on {text:?}"
         );
+    }
+
+    // `contains_folded` is exactly `scrub_folded`'s fire predicate, so a
+    // non-fire can never have spliced anything, and on a whole-span Drop spec
+    // the predicate is observable as a text change (dropping a non-empty span
+    // always rewrites the text). Every listed mode runs, so the mode list and
+    // the two entry points cannot drift apart.
+    for name in tors::fold_impl::MODE_NAMES {
+        let mode = tors::fold_impl::Mode::from_name(name).expect("a listed mode parses");
+        let fullstop = mode.folds_fullstop();
+        let fires = redactor
+            .contains_folded(text, mode, fullstop, None)
+            .expect("no budget set");
+        let folded = redactor
+            .scrub_folded(text, mode, fullstop, None)
+            .expect("no budget set");
+        if !fires {
+            assert!(
+                folded.as_ref() == text,
+                "contains_folded answered no fire for {name:?} but scrub_folded rewrote \
+                 {text:?} into {folded:?}"
+            );
+        }
+        if whole_span_drop {
+            assert_eq!(
+                fires,
+                folded.as_ref() != text,
+                "contains_folded disagrees with scrub_folded on {text:?} in {name:?}"
+            );
+        }
     }
 }
 
