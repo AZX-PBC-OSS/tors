@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.22.0...v0.22.1) (2026-12-04)
+
+
+### Miscellaneous Chores
+
+* **deps:** update rust, python, and github actions dependencies ([#268](https://github.com/AZX-PBC-OSS/tors/issues/268)) ([aca936d](https://github.com/AZX-PBC-OSS/tors/commit/aca936d38aef0fd6ba0b63ee893a53d98ee50472))
+
 ## [0.22.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.21.0...v0.22.0) (2026-12-04)
 
 
