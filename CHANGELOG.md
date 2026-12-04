@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.22.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.21.0...v0.22.0) (2026-12-04)
+
+
+### Features
+
+* **redaction:** surrogate-total FFI, contains_folded, nfkc_renderless, nonprintable strip_controls, and WASM parity ([#267](https://github.com/AZX-PBC-OSS/tors/issues/267)) ([d7fd734](https://github.com/AZX-PBC-OSS/tors/commit/d7fd734cf6552651b5158374136bad444f07730c))
+
+
+### Bug Fixes
+
+* **redaction:** evaluate kv anchors at the enclosing key token start ([#265](https://github.com/AZX-PBC-OSS/tors/issues/265)) ([d4779d4](https://github.com/AZX-PBC-OSS/tors/commit/d4779d4346cf13f7313515c867ce220cb10b6cb6))
+
 ## [0.21.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.20.0...v0.21.0) (2026-12-03)
 
 

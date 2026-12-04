@@ -1,6 +1,6 @@
 {
   "name": "@azx-pbc/tors",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "Redaction, secret and PII scrubbing, and evasion-resistant folding for Node and Bun: the WASM binding of tors-core.",
   "author": "AZX, PBC. <oss@azx.io>",
   "license": "MIT",
