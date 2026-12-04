@@ -1351,7 +1351,7 @@ def generate_xlsx_structure() -> bytes:
 </sheetData><mergeCells count="1"><mergeCell ref="A3:B3"/></mergeCells>
 <hyperlinks><hyperlink ref="B1" r:id="rId9" tooltip="the guide"/>
 <hyperlink ref="C1" location="Hidden!A1"/></hyperlinks></worksheet>"""
-    empty_sheet = _XML_DECL + f'<worksheet xmlns="{main}"/>'
+    empty_sheet = _XML_DECL + f'<worksheet xmlns="{main}"><sheetData/></worksheet>'
     shared = _XML_DECL + f"""<sst xmlns="{main}" count="2" uniqueCount="2">
 <si><t>unit label</t></si><si><t>second label</t></si></sst>"""
     workbook = _XML_DECL + f"""<workbook xmlns="{main}" xmlns:r="{r}"><sheets>

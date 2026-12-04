@@ -132,7 +132,7 @@ rphonetic = { version = "4.0.0", features = ["embedded_dm"], optional = true }
 # for schemas that $ref out to URLs and files; tors resolves LOCAL `#/...`
 # JSON pointers only — json_repair's SchemaRepairer raises on any other $ref
 # spelling, and tors keeps that contract — so the resolvers are pure weight.
-jsonschema = { version = "0.60", default-features = false, optional = true }
+jsonschema = { version = "0.64", default-features = false, optional = true }
 # The JSON interchange type the validator works over (and the shape the
 # schema/`Value` boundary conversions speak). Already in the tree as
 # criterion's transitive, so the direct edge adds no new package — the same
@@ -182,7 +182,7 @@ regex = { version = "1", optional = true }
 # calendar authority, its Display as the canonical output. MIT OR
 # UNLICENSE (the memchr election precedent). default-features off with
 # std only — no timezone database needed (fixed offsets + civil types).
-jiff = { version = "0.2", default-features = false, features = ["std"], optional = true }
+jiff = { version = "1.1", default-features = false, features = ["std"], optional = true }
 # minhash_signature's shingle hash: XXH64 (twox-hash 2.1). The dep survey
 # (issue #62, 2026-09) measured the three candidates over the prose corpus
 # at ~30-byte shingles: XXH64 2.1 ns/shingle vs inline FNV-1a 5.9 vs
@@ -264,14 +264,14 @@ anydoc = { version = "0.2.4", optional = true }
 # direct API edge to code already there (the same precedent as
 # aho-corasick and encoding_rs, both promoted from lock transitives). The
 # anydoc-vs-office_oxide routing default lives in documents_impl's docs.
-# EXACT pin (=`0.1.15`): a deliberate hold point, NOT a build constraint —
-# 0.1.15 compiles clean against pdf_oxide 0.3.78 (the old E0063 concern over
-# DocumentIR's `defined_names` field is stale; the caret range never broke,
-# and uv's isolated wheel builds resolve it fine). The exact pin exists only
-# to keep the engine surface from drifting under the suite's feet mid-cycle;
-# 0.1.12–0.1.15 behavior is pinned by the full test suite, which verified
-# this lift on the 2026-10 deps rev.
-office_oxide = { version = "=0.1.15", optional = true }
+# EXACT pin (=`0.1.17`): a deliberate hold point, NOT a build constraint —
+# 0.1.17 compiles clean against pdf_oxide 0.3.78 (and picks up upstream's
+# 0.1.16-0.1.17 security/DoS hardening, zip inflate-ratio & embedded-OOXML
+# recursion bounds, and boxed Cell/Arc<str> memory reductions). The exact pin
+# exists only to keep the engine surface from drifting under the suite's feet
+# mid-cycle; 0.1.17 behavior is pinned by the full test suite, which verified
+# this lift on the 2026-12 deps rev.
+office_oxide = { version = "=0.1.17", optional = true }
 # The HTML lane of the documents surface (`src/documents_impl.rs`): neither
 # anydoc nor office_oxide reads HTML, so the lane has its own engine.
 # html-to-markdown-rs (MIT, xberg-io, 1.2M downloads) is the measured pick
