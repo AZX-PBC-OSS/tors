@@ -130,7 +130,15 @@ test("scrubSecrets replaces a vendor secret with a stable token that keeps its h
 });
 
 test("the secret preset constants select what the module selects", () => {
-  const sample = `${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
+  const sample = [
+    AWS_KEY,
+    "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+    "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890",
+    "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+    "glpat-abcdefghijklmnopqrstuvwxyz",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "-----BEGIN RSA PRIVATE KEY-----",
+  ].join("\n");
   assert.equal(scrubSecrets(sample, SECRET_RULES_DEFAULT), scrubSecrets(sample));
   assert.equal(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample, "all"));
   assert.notEqual(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample));
@@ -139,6 +147,10 @@ test("the secret preset constants select what the module selects", () => {
     /BEGIN RSA PRIVATE KEY/,
     "`all` adds the truncated-PEM lane",
   );
+  // Every individual rule name in SECRET_RULES_ALL is accepted by the WASM module.
+  for (const rule of SECRET_RULES_ALL) {
+    assert.equal(scrubSecrets("clean text", [rule]), "clean text", rule);
+  }
 });
 
 test("scrubSecretsReport counts the rule that fired and slices exactly the secret, astral prefix included", () => {
@@ -423,6 +435,39 @@ test("an identity fold reports no origins and maps spans unchanged", () => {
   ]);
 });
 
+test("an identity fold widens spans that split an astral surrogate pair", () => {
+  const source = "a😀b🔐";
+  const folded = foldWithOffsets(source, "minimal");
+  assert.equal(folded.origins, null);
+
+  const mapped = unfoldSpans(folded, [
+    [1, 2],
+    [2, 3],
+    [0, 2],
+    [2, 4],
+    [2, 5],
+    { rule: "mid", start: 4, end: 5 },
+  ]);
+  assert.deepEqual(mapped, [
+    [1, 3],
+    [1, 3],
+    [0, 3],
+    [1, 4],
+    [1, 6],
+    { rule: "mid", start: 4, end: 6 },
+  ]);
+  for (const span of mapped) {
+    const [start, end] = Array.isArray(span) ? span : [span.start, span.end];
+    assert.equal(source.slice(start, end).isWellFormed(), true);
+  }
+});
+
+test("unfoldSpans refuses null, undefined, and non-object folded arguments with invalid_argument", () => {
+  for (const invalid of [null, undefined, "text", 42, []]) {
+    refused("invalid_argument", () => unfoldSpans(invalid, []));
+  }
+});
+
 test("unfoldSpans accepts span objects without a type and preserves their metadata", () => {
   const folded = foldWithOffsets("a\u200Bb", "minimal");
   const [mapped] = unfoldSpans(folded, [
@@ -680,4 +725,24 @@ test("an unknown rule, mode or empty family selection is refused by name", () =>
   refused("invalid_argument", () => scrubPii("text", PII_RULES_DEFAULT, undefined, []));
   refused("invalid_mode", () => foldWithOffsets("text", "NFKC_invisible"));
   refused("invalid_argument", () => foldWithOffsets("text", "minimal", undefined, true));
+});
+
+test("explicit null rules, families, and salt select defaults, while wrong types are invalid_argument", () => {
+  assert.equal(scrubLogText("password=hunter2", null), scrubLogText("password=hunter2"));
+  assert.equal(scrubSecrets(AWS_KEY, null, null), scrubSecrets(AWS_KEY));
+  assert.deepEqual(scrubSecretsReport(AWS_KEY, null, null), scrubSecretsReport(AWS_KEY));
+  assert.equal(scrubPii("a@b.co", null, null, null), scrubPii("a@b.co"));
+  assert.deepEqual(scrubPiiReport("a@b.co", null, null, null), scrubPiiReport("a@b.co"));
+
+  for (const invalid of [42, true, {}]) {
+    refused("invalid_argument", () => scrubLogText("text", invalid));
+    refused("invalid_argument", () => scrubSecrets("text", invalid));
+    refused("invalid_argument", () => scrubSecretsReport("text", invalid));
+    refused("invalid_argument", () => scrubPii("text", invalid));
+    refused("invalid_argument", () => scrubPii("text", undefined, undefined, invalid));
+    refused("invalid_argument", () => scrubPiiReport("text", invalid));
+    refused("invalid_argument", () => scrubPiiReport("text", undefined, undefined, invalid));
+    refused("invalid_argument", () => scrubSecrets("text", undefined, invalid));
+    refused("invalid_argument", () => scrubPii("text", undefined, invalid));
+  }
 });

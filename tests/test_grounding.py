@@ -238,6 +238,12 @@ class TestDegenerateInputs:
         with pytest.raises(ValueError):
             highlight("some", "some text", max_snippets=3, max_chars=0)
 
+    def test_negative_budgets_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_snippets"):
+            highlight("some", "some text", max_snippets=-1, max_chars=400)
+        with pytest.raises(ValueError, match="max_chars"):
+            highlight("some", "some text", max_snippets=3, max_chars=-1)
+
     @pytest.mark.parametrize(
         ("query", "text"),
         [

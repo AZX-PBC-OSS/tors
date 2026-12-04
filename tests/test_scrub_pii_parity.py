@@ -201,6 +201,59 @@ def _token_ends_at(text: str, pos: int) -> bool:
     )
 
 
+def _is_ipv4_dotted_quad(s: str) -> bool:
+    parts = s.split(".")
+    if len(parts) != 4:
+        return False
+    return all(1 <= len(p) <= 3 and p.isascii() and p.isdigit() and int(p) <= 255 for p in parts)
+
+
+def _is_iso_date_hour(s: str) -> bool:
+    if len(s) < 13 or not (s[:4].isascii() and s[:4].isdigit()):
+        return False
+    sep = s[4]
+    if sep not in "-." or s[7] != sep:
+        return False
+    if not (s[5:7].isascii() and s[5:7].isdigit() and 1 <= int(s[5:7]) <= 12):
+        return False
+    if not (s[8:10].isascii() and s[8:10].isdigit() and 1 <= int(s[8:10]) <= 31):
+        return False
+    mid = s[10:-2]
+    hour = s[-2:]
+    return (
+        bool(mid)
+        and all(ch == " " for ch in mid)
+        and hour.isascii()
+        and hour.isdigit()
+        and int(hour) <= 23
+    )
+
+
+def _is_non_phone_domestic_shape(candidate: str) -> bool:
+    """Mirror of `pii_impl::is_non_phone_domestic_shape`: reject ISO/log
+    date-hour timestamps, dotted IPv4/netmask quads, and IPv4 + port pairs."""
+    core = candidate.lstrip("-. ()")
+    if _is_iso_date_hour(core):
+        return True
+    if core.startswith("1 "):
+        if _is_iso_date_hour(core[1:].lstrip(" ")):
+            return True
+    if _is_ipv4_dotted_quad(core):
+        return True
+    if " " in core:
+        ip_part, rest = core.split(" ", 1)
+        port_part = rest.lstrip(" ")
+        if (
+            _is_ipv4_dotted_quad(ip_part)
+            and 1 <= len(port_part) <= 5
+            and port_part.isascii()
+            and port_part.isdigit()
+            and int(port_part) <= 65535
+        ):
+            return True
+    return False
+
+
 def _domestic_group_spans(
     text: str, run_start: int, run_end: int
 ) -> list[tuple[int, int]]:
@@ -257,7 +310,11 @@ def _domestic_group_spans(
                     or text[s - 1] not in _TOKEN_INTERIOR
                     or _token_ends_at(text, s)
                 )
-                if any(ch in _DOMESTIC_SEPARATORS for ch in text[s:i]) and clean:
+                if (
+                    any(ch in _DOMESTIC_SEPARATORS for ch in text[s:i])
+                    and clean
+                    and not _is_non_phone_domestic_shape(text[s:i])
+                ):
                     spans.append((s, i))
                 # Spent: the next group starts past the bridge spaces.
                 j = i
@@ -317,7 +374,7 @@ def has_domestic_shape(text: str) -> bool:
                         or text[k - 1] not in _TOKEN_INTERIOR
                         or _token_ends_at(text, k)
                     )
-                    if clean:
+                    if clean and not _is_non_phone_domestic_shape(text[k : last_digit + 1]):
                         return True
             # The width cut spent this run whole: the group re-scan —
             # space-bridged pairs each match (routed to the extension
@@ -532,14 +589,20 @@ def _slack_span_at(text: str, start: int) -> int | None:
 
 
 def _jwt_span_at(text: str, start: int) -> int | None:
-    """The JWT family at one position: the `Bearer eyJ` marker plus three
-    maximal `[A-Za-z0-9_-]+` segments, single-dot separated (the marker
-    consumed the first segment's `eyJ` head, so the grammar needs at
-    least one more charset char before the first dot — the degenerate
-    `Bearer eyJ.a.b` is a non-match). The end offset, or None."""
-    if not text.startswith(_BEARER_MARKER, start):
+    """The JWT family at one position: case-insensitive `Bearer` plus ASCII
+    whitespace `[ \\t\\r\\n]+` and `eyJ`, then three maximal `[A-Za-z0-9_-]+`
+    segments, single-dot separated (the marker consumed the first segment's
+    `eyJ` head, so the grammar needs at least one more charset char before the
+    first dot — the degenerate `Bearer eyJ.a.b` is a non-match). The end
+    offset, or None."""
+    if text[start : start + 6].lower() != "bearer":
         return None
-    i = start + len(_BEARER_MARKER)
+    i = start + 6
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    if i == start + 6 or not text.startswith("eyJ", i):
+        return None
+    i += 3
     for seg in range(3):
         run_start = i
         while i < len(text) and text[i] in _KEY_TAIL:
@@ -1267,7 +1330,7 @@ def _fuzz_domestic_match_present(text: str) -> bool:
                         or text[k - 1] not in _TOKEN_INTERIOR
                         or _token_ends_at(text, k)
                     )
-                    if clean:
+                    if clean and not _is_non_phone_domestic_shape(text[k : last_digit + 1]):
                         return True
             # The width cut's group re-scan (the same `_domestic_group_spans`
             # transcription the guard runs — the fuzz oracle's

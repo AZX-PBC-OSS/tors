@@ -538,3 +538,29 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
         assert "NotATypedDict" in str(e)
     else:
         raise AssertionError("a plain value class without __init__ was accepted")
+
+
+def test_every_stub_type_alias_and_typeddict_is_importable_at_runtime() -> None:
+    """Every public type alias and TypedDict declared in ``__init__.pyi`` must
+    also be importable from ``tors`` at runtime so ``from tors import JSONValue``
+    works without ``TYPE_CHECKING`` guards, while staying out of ``__all__``."""
+    from typing import get_args
+
+    tree = ast.parse(_PYI.read_text(encoding="utf-8"))
+    declared: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            declared.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    declared.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            declared.add(node.target.id)
+
+    type_only = sorted(name for name in declared - set(tors.__all__) if not name.startswith("_"))
+    missing = [name for name in type_only if not hasattr(tors, name)]
+    assert not missing, f"type-only stub declarations missing at runtime: {missing}"
+    assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
+    assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
+    assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)

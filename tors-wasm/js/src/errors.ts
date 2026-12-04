@@ -137,3 +137,36 @@ export function assertValidOptionalUtf16(value: string | undefined, argument: st
     assertValidUtf16(value, argument);
   }
 }
+
+/** Human-readable runtime kind for `invalid_argument` diagnostics. */
+function kindOf(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  if (Array.isArray(value)) {
+    return "an array";
+  }
+  return typeof value;
+}
+
+/** Refuses a required object argument that is missing, `null`, an array, or a primitive. */
+export function assertObject(value: unknown, argument: string): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw rejection("invalid_argument", `${argument} must be an object, not ${kindOf(value)}`);
+  }
+}
+
+/**
+ * Normalizes an optional options object: `undefined` and `null` become an empty object,
+ * while a non-object value is refused as `invalid_argument`.
+ */
+export function optionalOptions<T extends object>(
+  value: T | null | undefined,
+  argument = "options",
+): Partial<T> {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  assertObject(value, argument);
+  return value;
+}

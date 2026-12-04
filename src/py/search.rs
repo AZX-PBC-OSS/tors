@@ -5,7 +5,9 @@ use pyo3::{Py, PyAny};
 use std::borrow::Cow;
 
 use crate::EagerIter;
-use crate::py::_borrow::{EmptyPolicy, borrow_dict_pairs, borrow_str_list};
+use crate::py::_borrow::{
+    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
+};
 use crate::py::eager_iter_class;
 use crate::search_impl;
 
@@ -235,12 +237,17 @@ pub fn replace_many(
     text: Bound<'_, PyString>,
     replacements: Bound<'_, PyDict>,
 ) -> PyResult<Py<PyAny>> {
-    // The str-in boundary first (the crate's contract: the borrow's
-    // UnicodeEncodeError for lone surrogates fires before any dict walk,
-    // exactly as `find_patterns`'s `text: &str` extraction does).
-    let s = text.to_str()?;
+    // Surrogate-safe text boundary: lone surrogates in `text` neutralize 1:1
+    // to U+FFFD (valid UTF-8 returned even on empty-dict / no-match lanes),
+    // while replacement keys and values stay strict UTF-8.
+    let view = borrow_str_surrogate_safe(&text)?;
+    let s = view.text();
     if replacements.is_empty() {
-        return Ok(text.into_any().unbind());
+        return if view.is_borrowed() {
+            Ok(text.into_any().unbind())
+        } else {
+            Ok(view.into_owned().into_pyobject(py)?.into_any().unbind())
+        };
     }
     // The shared dict walk (`_borrow.rs`'s soundness story: handles alive
     // across the detach by construction), empty keys refused.
@@ -249,7 +256,8 @@ pub fn replace_many(
             .map_err(|err| PyValueError::new_err(err.to_string()))
     })?;
     match out {
-        Cow::Borrowed(_) => Ok(text.into_any().unbind()),
+        Cow::Borrowed(_) if view.is_borrowed() => Ok(text.into_any().unbind()),
+        Cow::Borrowed(_) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
         Cow::Owned(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
     }
 }
@@ -271,8 +279,10 @@ pub fn replace_many(
 /// character (`ValueError` otherwise: the length arithmetic requires it);
 /// the rest of the argument contract is `replace_many`'s exactly (exactly a
 /// `dict[str, str]`, empty key `ValueError("empty pattern")`, lone
-/// surrogates `UnicodeEncodeError`), and the identity contract holds
-/// complete: `replace_many_masked(s, m, c) is s` exactly when `== s`.
+/// surrogates in `text` neutralized 1:1 to `U+FFFD` while keys, values, and
+/// `mask` still raise `UnicodeEncodeError`), and the identity contract holds
+/// complete: `replace_many_masked(s, m, c) is s` exactly when `s` is
+/// surrogate-free and `== s`.
 ///
 /// GIL model: `replace_many`'s classes exactly, with one GIL-held dict walk
 /// (borrows of every key and value plus the one-character mask), the
@@ -285,8 +295,8 @@ pub fn replace_many_masked(
     replacements: Bound<'_, PyDict>,
     mask: &str,
 ) -> PyResult<Py<PyAny>> {
-    // The str-in boundary first (the crate's contract), then the mask check.
-    let s = text.to_str()?;
+    let view = borrow_str_surrogate_safe(&text)?;
+    let s = view.text();
     let mut mask_char = mask.chars();
     let (Some(mask_char), None) = (mask_char.next(), mask_char.next()) else {
         return Err(PyValueError::new_err(
@@ -294,7 +304,11 @@ pub fn replace_many_masked(
         ));
     };
     if replacements.is_empty() {
-        return Ok(text.into_any().unbind());
+        return if view.is_borrowed() {
+            Ok(text.into_any().unbind())
+        } else {
+            Ok(view.into_owned().into_pyobject(py)?.into_any().unbind())
+        };
     }
     // The shared dict walk as replace_many (`_borrow.rs`'s soundness
     // story: handles alive across the detach by construction, empty keys
@@ -304,7 +318,8 @@ pub fn replace_many_masked(
             .map_err(|err| PyValueError::new_err(err.to_string()))
     })?;
     match out {
-        Cow::Borrowed(_) => Ok(text.into_any().unbind()),
+        Cow::Borrowed(_) if view.is_borrowed() => Ok(text.into_any().unbind()),
+        Cow::Borrowed(_) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
         Cow::Owned(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
     }
 }

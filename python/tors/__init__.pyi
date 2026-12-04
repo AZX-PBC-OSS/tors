@@ -66,6 +66,17 @@ SecretRuleName = Literal[
     "groq_key",
     "npm_token",
     "pypi_token",
+    "openai_key",
+    "anthropic_key",
+    "google_api_key",
+    "xai_key",
+    "gcp_oauth_token",
+    "azure_account_key",
+    "gitlab_token",
+    "modal_token",
+    "fireworks_key",
+    "minted_token",
+    "jwt_token",
 ]
 SecretRulePreset = Literal["default", "all"]
 
@@ -678,11 +689,13 @@ def diff_opcodes_lines(
 # GIL note: the find_patterns argument shape over a dict: one GIL-held walk
 # borrowing each key and value, then automaton build + scan + splice with
 # the GIL released, then either the identity return (no key matched, or the
-# net effect is the identity: tors.replace_many(s, m) is s exactly when
-# tors.replace_many(s, m) == s) or the O(output) string marshalling. No
-# list-shape class: the return is one string. Leftmost-longest semantics
-# (not re.sub's leftmost-first), non-overlapping, replacements never
-# re-scanned; dict order cannot matter.
+# net effect is the identity: tors.replace_many(s, m) is s exactly when s is
+# surrogate-free and tors.replace_many(s, m) == s) or the O(output) string
+# marshalling. Lone surrogates in `text` neutralize 1:1 to U+FFFD at the
+# boundary (keys and values stay strict UTF-8). No list-shape class: the
+# return is one string. Leftmost-longest semantics (not re.sub's
+# leftmost-first), non-overlapping, replacements never re-scanned; dict order
+# cannot matter.
 def replace_many(text: str, replacements: dict[str, str]) -> str: ...
 
 # GIL note (the word_bounds list-shape precedent, again): the automaton build,
@@ -899,6 +912,9 @@ class CompiledRedactor:
     selects unsalted digests. ``text`` is total over any ``str``: a lone
     surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument
     character indices and the folded scans fold it as non-printable).
+    Scans run in a single pass without re-scanning replacements; when
+    composing built-in ``log:*`` rules and fixed-point convergence is needed,
+    use ``scrub_log_text`` directly.
     """
 
     def __init__(
@@ -1338,19 +1354,23 @@ class JsonRepairer:
 # fallback is a hard cut at the largest grapheme boundary <= max_chars
 # (still cluster-safe, so it can land short of max_chars when the budget
 # would otherwise split a cluster); the result never exceeds max_chars
-# codepoints either way. The cut point is then trimmed of trailing
-# whitespace, whole whitespace clusters only: the trim never ends the
-# result mid-cluster (a Prepend plus a no-break space is one cluster, and
-# its non-whitespace half keeps it whole). max_chars < 0 and an
-# unrecognized boundary both raise
-# ValueError. tors.truncate_to_bounds(s, n) is s exactly when s already has
+# codepoints either way. In "word" and "sentence" modes the cut point is
+# then trimmed of trailing whitespace, whole whitespace clusters only: the
+# trim never ends the result mid-cluster (a Prepend plus a no-break space is
+# one cluster, and its non-whitespace half keeps it whole). In "grapheme"
+# mode the cut is positional at the largest grapheme-cluster boundary <=
+# max_chars with no marker and no trailing-whitespace trim. max_chars < 0
+# and an unrecognized boundary both raise ValueError.
+# tors.truncate_to_bounds(s, n, boundary) is s exactly when s already has
 # <= n codepoints.
 #
-# GIL note: detached_transform's shape: the segmentation scan and cut run
-# with the GIL released, then either the original object back (zero
+# GIL note: detached_transform's shape: the prefix segmentation scan and cut
+# run with the GIL released, then either the original object back (zero
 # marshalling) or the O(output) truncated string.
 def truncate_to_bounds(
-    text: str, max_chars: int, boundary: Literal["word", "sentence"] = "word"
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
 
 # The DB-column truncation shape: hard cut to at most max_chars codepoints
@@ -1587,7 +1607,9 @@ def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: 
 # character count and every non-matching span's offsets equal the input's
 # (redaction that keeps pre-computed offsets valid). Pass "" as a value to
 # force pure masking. mask must be exactly one character (one codepoint;
-# ValueError otherwise). Identity contract: is s exactly when == s.
+# ValueError otherwise). Lone surrogates in `text` neutralize 1:1 to U+FFFD
+# (keys, values, and `mask` stay strict UTF-8). Identity contract: is s
+# exactly when s is surrogate-free and == s.
 def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*") -> str: ...
 
 # The object content hash: lowercase-hex SHA-256 of the canonical form,

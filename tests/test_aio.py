@@ -104,8 +104,13 @@ class TestCoverage:
             "repair_json",
             "repair_json_diagnostics",
             "repair_json_loads",
+            "sentence_count",
+            "simhash128",
+            "simhash64",
             "similarity_ratio",
             "truncate_to_bounds",
+            "word_count",
+            "grapheme_count",
         )
         missing = [name for name in heavy if name not in tors.aio.__all__]
         assert not missing, f"no async twin for a documented-minutes-scale function: {missing}"
@@ -207,6 +212,11 @@ class TestAwaitCorrectness:
                 ("One. Two. Three. Four.", [(0, 4), (5, 9), (10, 16), (17, 22)]),
                 {"max_tokens": 3, "overlap": 1},
             ),
+            ("word_count", ("one two three four",), {}),
+            ("sentence_count", ("One. Two. Three.",), {}),
+            ("grapheme_count", ("cafe\u0301 \U0001f468\u200d\U0001f469\u200d\U0001f467",), {}),
+            ("simhash64", ("the quick brown fox jumps over the lazy dog",), {}),
+            ("simhash128", ("the quick brown fox jumps over the lazy dog",), {}),
             (
                 "minhash_signature",
                 ("the quick brown fox jumps over the lazy dog",),

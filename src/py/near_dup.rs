@@ -15,13 +15,13 @@ use crate::py::_borrow::{extract_index, validate_unit_interval};
 /// widths at or below 1024 are width-bounded and pass through (the
 /// documented caller-size lever), and the fixed width 3 the dedup sweep
 /// rides never reaches this gate at all.
-fn gate_width(text: &str, width: i64) -> PyResult<()> {
+fn gate_width(text: &str, width: i64) -> Result<(), String> {
     if let Some(work) = minhash_impl::sweep_past_budget(text, width as usize) {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "width {width} over a stream that fills the window would sweep at least {work} \
              token-hashes, past the {} (2^26) token-hash budget; use a smaller width",
             minhash_impl::SHINGLE_SWEEP_BUDGET
-        )));
+        ));
     }
     Ok(())
 }
@@ -147,9 +147,12 @@ pub fn shingle_jaccard(
             "width must be at least 1, not {width}"
         )));
     }
-    gate_width(a, width)?;
-    gate_width(b, width)?;
-    Ok(py.detach(|| near_dup_impl::shingle_jaccard(a, b, width as usize)))
+    py.detach(|| -> Result<f64, String> {
+        gate_width(a, width)?;
+        gate_width(b, width)?;
+        Ok(near_dup_impl::shingle_jaccard(a, b, width as usize))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 /// `tors.shingle_dice(a, b, *, width=3) -> float`: the Dice coefficient
@@ -171,9 +174,12 @@ pub fn shingle_dice(
             "width must be at least 1, not {width}"
         )));
     }
-    gate_width(a, width)?;
-    gate_width(b, width)?;
-    Ok(py.detach(|| near_dup_impl::shingle_dice(a, b, width as usize)))
+    py.detach(|| -> Result<f64, String> {
+        gate_width(a, width)?;
+        gate_width(b, width)?;
+        Ok(near_dup_impl::shingle_dice(a, b, width as usize))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 /// `tors.dedup_near_dup(texts, *, threshold=0.9, method="simhash")`:

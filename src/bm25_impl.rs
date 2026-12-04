@@ -88,6 +88,22 @@ use rust_stemmers::Stemmer;
 
 use crate::tokenize_impl::normalized_word_tokens;
 
+/// Single-term Okapi BM25 contribution `idf * f * (k1 + 1) / (f + k1 * len_norm)`.
+///
+/// For very large finite `k1` (above `1e150`), multiplying by `k1` in both
+/// numerator and denominator overflows `f64` to `+inf` or `inf / inf = NaN`.
+/// Dividing numerator and denominator by `k1` evaluates the algebraically
+/// identical expression `idf * (f * (1 + 1/k1)) / (f/k1 + len_norm)`, staying
+/// finite and converging smoothly to the exact `k1 -> inf` limit
+/// `idf * f / len_norm`.
+fn bm25_term_score(idf: f64, f_td: f64, k1: f64, len_norm: f64) -> f64 {
+    if k1 > 1e150 {
+        idf * (f_td * (1.0 + 1.0 / k1)) / (f_td / k1 + len_norm)
+    } else {
+        idf * (f_td * (k1 + 1.0)) / (f_td + k1 * len_norm)
+    }
+}
+
 /// Term occurrence counts within one document: built once per document,
 /// reused for every query term looked up against it (the `O(query terms)`
 /// per-document lookup cost the module doc promises, rather than
@@ -181,7 +197,7 @@ pub fn bm25_rank(
                     if f_td == 0.0 {
                         0.0
                     } else {
-                        idf * (f_td * (k1 + 1.0)) / (f_td + k1 * len_norm)
+                        bm25_term_score(idf, f_td, k1, len_norm)
                     }
                 })
                 .sum::<f64>()
@@ -345,5 +361,34 @@ mod tests {
             by_index[&1],
             expected1
         );
+    }
+
+    #[test]
+    fn extreme_finite_k1_stays_finite_and_approaches_mathematical_limit() {
+        let long_cat = vec!["cat"; 100].join(" ");
+        let corpus = [long_cat.as_str(), "x", "x"];
+        let avgdl = 102.0 / 3.0;
+        let idf = ((3.0 - 1.0 + 0.5) / (1.0 + 0.5) + 1.0_f64).ln();
+        for b in [0.0, 0.75, 1.0] {
+            let len_norm = 1.0 - b + b * (100.0 / avgdl);
+            let limit = idf * (100.0 / len_norm);
+            for k1 in [1e150, 1e151, 1e307, 1e308, f64::MAX] {
+                let ranked = bm25_rank("cat", &corpus, k1, b, false, None, None);
+                assert_eq!(ranked[0].0, 0, "b={b} k1={k1}");
+                for &(_, score) in &ranked {
+                    assert!(
+                        score.is_finite() && score >= 0.0,
+                        "non-finite or negative score {score} for b={b} k1={k1}"
+                    );
+                }
+                assert!(
+                    (ranked[0].1 - limit).abs() <= limit * 1e-12,
+                    "b={b} k1={k1}: got {}, expected limit {limit}",
+                    ranked[0].1
+                );
+                assert_eq!(ranked[1], (1, 0.0));
+                assert_eq!(ranked[2], (2, 0.0));
+            }
+        }
     }
 }

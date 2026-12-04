@@ -655,6 +655,116 @@ def test_kv_anchors_preserve_key_match_boundary_and_span_geometry() -> None:
     assert dropped.scrub("?api_key=1") == "?api_"
 
 
+def test_kv_substring_matches_prefix_middle_and_suffix_keys() -> None:
+    keys = ["auth", "password", "key"]
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "creds",
+                keys,
+                key_match="substring",
+                anchors=["query", "conninfo", "json", "header"],
+                allow_spaces=True,
+                quote_modes=["single", "double", "json_escaped", "unquoted"],
+            )
+        ]
+    )
+    matcher = tors.CompiledKeyMatcher(keys, match_mode="substring")
+
+    # Prefix, middle, and suffix offsets inside the enclosing key token all
+    # agree with CompiledKeyMatcher(match_mode="substring").
+    for key_name in (
+        "auth_foo",
+        "password_hash",
+        "keyspace",
+        "my_auth_bar",
+        "my_password_v2",
+        "user_key",
+    ):
+        assert matcher.is_sensitive(key_name) is True
+        assert redactor.scrub(f"{key_name}=SuperSecretPw") == f"{key_name}=***"
+        assert redactor.scrub(f"?{key_name}=SuperSecretPw") == f"?{key_name}=***"
+        assert (
+            redactor.scrub(f'{{"{key_name}": "SuperSecretPw"}}')
+            == f'{{"{key_name}": "***"}}'
+        )
+        assert redactor.scrub(f"{key_name}: SuperSecretPw") == f"{key_name}: ***"
+
+    # An earlier token containing a stem must not leak into an unrelated key.
+    for untouched in (
+        "auth foo=SuperSecretPw",
+        "password other=SuperSecretPw",
+        '{"note": "keyspace", "other": "SuperSecretPw"}',
+    ):
+        assert redactor.scrub(untouched) == untouched
+
+    json_only = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "creds",
+                keys,
+                key_match="substring",
+                anchors=["json"],
+                allow_spaces=True,
+                quote_modes=["double"],
+            )
+        ]
+    )
+    assert json_only.scrub('{"not keyspace": "SuperSecretPw"}') == (
+        '{"not keyspace": "SuperSecretPw"}'
+    )
+
+    # preserve_key=False and Replace.drop() start at the earliest-longest
+    # matched stem inside the enclosing key token.
+    drop_key = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key", "api_key"],
+                key_match="substring",
+                anchors=["query"],
+                preserve_key=False,
+            )
+        ]
+    )
+    assert drop_key.scrub("?keyspace=SuperSecretPw") == "?***"
+    assert drop_key.scrub("?my_keyspace=SuperSecretPw") == "?my_***"
+    assert drop_key.scrub("?my_api_key_v2=SuperSecretPw") == "?my_***"
+
+    dropped = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["key"],
+                key_match="substring",
+                anchors=["query"],
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert dropped.scrub("?keyspace=SuperSecretPw") == "?"
+    assert dropped.scrub("?my_keyspace=SuperSecretPw") == "?my_"
+
+    # Allowlists, validators, and case sensitivity stay intact.
+    filtered = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "k",
+                ["Auth"],
+                key_match="substring",
+                anchors=["query"],
+                case_insensitive=False,
+                allow_exact=["public1"],
+                validator="has_digit",
+            )
+        ]
+    )
+    assert (
+        filtered.scrub("?auth_foo=secret9&Auth_ok=public1&Auth_plain=nodigits&Auth_bar=secret9")
+        == "?auth_foo=secret9&Auth_ok=public1&Auth_plain=nodigits&Auth_bar=***"
+    )
+
+
 def test_kv_anchor_compound_keys_honour_allowlists_and_resume() -> None:
     redactor = tors.CompiledRedactor(
         [
@@ -2902,6 +3012,57 @@ def test_key_matcher_requires_one_of_keys_or_exact_keys() -> None:
         tors.CompiledKeyMatcher([], exact_keys=[""])
 
 
+def test_key_matcher_enforces_spec_budgets() -> None:
+    with pytest.raises(ValueError, match="too many keys") as exc_count:
+        tors.CompiledKeyMatcher([f"k{i}" for i in range(4097)])
+    assert getattr(exc_count.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="budget") as exc_bytes:
+        tors.CompiledKeyMatcher(["k" * 4096 + str(i) for i in range(20)])
+    assert getattr(exc_bytes.value, "kind", None) == "refused"
+
+
+def test_redactor_budgets_and_error_kinds() -> None:
+    with pytest.raises(ValueError, match="max_spans") as exc_neg:
+        tors.CompiledRedactor([], max_spans=-1)
+    assert getattr(exc_neg.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="priority") as exc_prio:
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "prefix",
+                    "name": "p",
+                    "prefixes": ["sk-"],
+                    "min_tail": 4,
+                    "priority": 2**100,
+                }
+            ]
+        )
+    assert "must be an int, not int" not in str(exc_prio.value)
+    assert getattr(exc_prio.value, "kind", None) == "refused"
+
+    redactor = tors.CompiledRedactor(
+        [{"kind": "prefix", "name": "p", "prefixes": ["sk-"], "min_tail": 4}],
+        max_spans=0,
+    )
+    with pytest.raises(ValueError, match="max_spans") as exc_spans:
+        redactor.scrub("sk-aaaa")
+    assert getattr(exc_spans.value, "kind", None) == "span_limit_exceeded"
+
+    with pytest.raises(ValueError, match="max_chars") as exc_neg_chars:
+        redactor.scrub_folded("sk-aaaa", max_chars=-1)
+    assert getattr(exc_neg_chars.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="max_chars") as exc_huge_chars:
+        redactor.scrub_folded("sk-aaaa", max_chars=2**100)
+    assert getattr(exc_huge_chars.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="max_chars") as exc_char_limit:
+        redactor.scrub_folded("sk-aaaa", max_chars=2)
+    assert getattr(exc_char_limit.value, "kind", None) == "char_limit_exceeded"
+
+
 # --- the consumer golden oracles -------------------------------------------
 
 
@@ -3175,6 +3336,87 @@ def test_warden_golden() -> None:
     assert redactor.scrub("no number here") == "no number here"
     assert redactor.scrub("37.7749, -122.4194") == "***"
     assert redactor.scrub("95.1234, 10.1234") == "95.1234, 10.1234"
+
+
+def test_delimited_segment_and_context_rules_preserve_spans_on_long_runs() -> None:
+    fs_path = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "fs_path",
+                "stage": 1,
+                "left_boundary": {"exclude": {"chars": " :/0123456789"}},
+                "right_boundary": "none",
+                "segments": [
+                    {"kind": "literal", "value": "/"},
+                    {
+                        "kind": "delimited",
+                        "delim": "/",
+                        "charset": "path_seg",
+                        "min_parts": 1,
+                        "max_parts": None,
+                        "min_part_len": 1,
+                        "max_part_len": None,
+                        "trailing_delim": False,
+                    },
+                ],
+            }
+        ]
+    )
+    long_path = "/a" * 8000
+    assert fs_path.scrub(long_path) == "***"
+    assert fs_path.find_spans(long_path) == [
+        {"start": 0, "end": len(long_path), "rule": "fs_path", "label": "fs_path"}
+    ]
+
+    capped = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "fs_path_capped",
+                "left_boundary": {"exclude": {"chars": " :/0123456789"}},
+                "right_boundary": "none",
+                "segments": [
+                    {"kind": "literal", "value": "/"},
+                    {
+                        "kind": "delimited",
+                        "delim": "/",
+                        "charset": "path_seg",
+                        "min_parts": 1,
+                        "max_parts": 2,
+                    },
+                ],
+            }
+        ]
+    )
+    assert [
+        (s["start"], s["end"]) for s in capped.find_spans("/a/b/c/d", resolve_overlaps=False)
+    ] == [
+        (0, 4),
+        (2, 6),
+        (4, 8),
+    ]
+    assert capped.scrub("/a/b/c/d") == "***"
+
+    ctx = tors.CompiledRedactor(
+        [
+            {
+                "kind": "context",
+                "name": "ctx",
+                "phrases": ["a"],
+                "sep_chars": "/",
+                "max_sep_bytes": 1,
+                "left_boundary": "none",
+                "right_boundary": "none",
+                "value_segments": [{"kind": "delimited", "delim": "/", "charset": "path_seg"}],
+            }
+        ]
+    )
+    long_ctx = "a/" * 16000
+    assert ctx.scrub(long_ctx) == "a/***/"
+    assert ctx.find_spans(long_ctx) == [
+        {"start": 0, "end": len(long_ctx) - 1, "rule": "ctx", "label": "ctx"}
+    ]
 
 
 def test_cennan_golden() -> None:

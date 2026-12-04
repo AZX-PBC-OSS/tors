@@ -391,6 +391,194 @@ class TestStructureGates:
         assert SLIDE1_TITLE in markdown and SLIDE2_TITLE in markdown
         assert RICH_NOTES in markdown
 
+    def test_zero_slide_pptx_converts_cleanly_on_all_backends(self) -> None:
+        """Valid zero-slide PPTX decks (both empty ``<p:sldIdLst/>`` and
+        absent ``<p:sldIdLst>``, as ``python-pptx`` writes for an empty
+        ``Presentation()``) convert to ``('pptx', '')`` on default, anydoc,
+        and oxide lanes alike."""
+        import io
+
+        decks = [generate_pptx_empty()]
+        try:
+            import pptx
+
+            buf = io.BytesIO()
+            pptx.Presentation().save(buf)
+            decks.append(buf.getvalue())
+        except ImportError:
+            pass
+
+        for deck in decks:
+            for backend in ("auto", "anydoc", "oxide"):
+                assert to_markdown(data=deck, backend=backend) == ("pptx", "")
+                assert to_text(data=deck, backend=backend) == ("pptx", "")
+
+    def test_oxide_xlsx_sparse_columns_stay_compact(self) -> None:
+        """An XLSX sheet with cells only at column XFD (16,384) must not
+        amplify into tens of megabytes of empty GFM table padding on
+        ``backend='oxide'``."""
+        import io
+
+        main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        oo_ns = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+        rows = "".join(
+            f'<row r="{r}"><c r="XFD{r}" t="inlineStr"><is><t>row{r}</t></is></c></row>'
+            for r in range(1, 801)
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                f'<?xml version="1.0"?><Types xmlns="{ct_ns}">'
+                '<Default Extension="rels" '
+                'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                f'<Override PartName="/xl/workbook.xml" ContentType="{oo_ns}.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" '
+                f'ContentType="{oo_ns}.worksheet+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                f'<?xml version="1.0"?><Relationships xmlns="{rels_ns}">'
+                f'<Relationship Id="rId1" Type="{rel_ns}/officeDocument" '
+                'Target="xl/workbook.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                f'<?xml version="1.0"?><workbook xmlns="{main_ns}" xmlns:r="{rel_ns}">'
+                '<sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                f'<?xml version="1.0"?><Relationships xmlns="{rels_ns}">'
+                f'<Relationship Id="rId1" Type="{rel_ns}/worksheet" '
+                'Target="worksheets/sheet1.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                f'<?xml version="1.0"?><worksheet xmlns="{main_ns}">'
+                f"<sheetData>{rows}</sheetData></worksheet>",
+            )
+        resolved, markdown = to_markdown(data=buf.getvalue(), backend="oxide")
+        assert resolved == "xlsx"
+        assert len(markdown) < 32_768
+        assert "| row1 |" in markdown
+        assert "| row800 |" in markdown
+
+    def test_docx_structure_handles_many_section_breaks_accurately(self) -> None:
+        """A DOCX with a section break on every paragraph assigns every
+        block's section index monotonically in document order."""
+        import io
+
+        count = 2_000
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        xml_decl = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        body = "".join(
+            '<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
+            "</w:pPr><w:r><w:t>p</w:t></w:r></w:p>"
+            for _ in range(count)
+        )
+        entries = [
+            (
+                "[Content_Types].xml",
+                (
+                    xml_decl
+                    + f'<Types xmlns="{ct_ns}">'
+                    '<Default Extension="rels" ContentType='
+                    '"application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    '<Override PartName="/word/document.xml" ContentType='
+                    '"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                    "</Types>"
+                ).encode(),
+            ),
+            (
+                "_rels/.rels",
+                (
+                    xml_decl
+                    + f'<Relationships xmlns="{rel_ns}">'
+                    '<Relationship Id="rId1" Type='
+                    '"http://schemas.openxmlformats.org/officeDocument/2006/'
+                    'relationships/officeDocument" '
+                    'Target="word/document.xml"/>'
+                    "</Relationships>"
+                ).encode(),
+            ),
+            (
+                "word/document.xml",
+                (
+                    f'{xml_decl}<w:document xmlns:w="{w_ns}">'
+                    f"<w:body>{body}</w:body></w:document>"
+                ).encode(),
+            ),
+        ]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, payload in entries:
+                zf.writestr(name, payload)
+        report = document_structure(data=buf.getvalue()).payload
+        assert report.sections == count + 1
+        assert len(report.blocks) == count
+        assert [b.section for b in report.blocks] == list(range(count))
+
+    def test_sniff_rejects_oversized_zip_metadata_and_keeps_large_body_ooxml(self) -> None:
+        """ZIP sniffing must bound metadata decompression so a zip-bombed
+        ``mimetype`` or ``[Content_Types].xml`` returns ``None`` cleanly,
+        while a legitimate DOCX with a multi-MiB ``word/document.xml`` still
+        sniffs as ``'docx'``."""
+        import io
+
+        def make_zip(entries: list[tuple[str, bytes]]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, payload in entries:
+                    zf.writestr(name, payload)
+            return buf.getvalue()
+
+        assert sniff(make_zip([("mimetype", b"a" * (16 * 1024))])) is None
+
+        rels = (
+            b'<?xml version="1.0"?><Relationships xmlns='
+            b'"http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type='
+            b'"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            b'Target="word/document.xml"/></Relationships>'
+        )
+        ct_valid = (
+            b'<?xml version="1.0"?><Types xmlns='
+            b'"http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Default Extension="rels" ContentType='
+            b'"application/vnd.openxmlformats-package.relationships+xml"/>'
+            b'<Default Extension="xml" ContentType="application/xml"/>'
+            b'<Override PartName="/word/document.xml" ContentType='
+            b'"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            b"</Types>"
+        )
+        oversized_ct = make_zip(
+            [("_rels/.rels", rels), ("[Content_Types].xml", b" " * (3 * 1024 * 1024))]
+        )
+        assert sniff(oversized_ct) is None
+        assert (
+            sniff(
+                make_zip(
+                    [
+                        ("[Content_Types].xml", ct_valid),
+                        ("_rels/.rels", rels),
+                        ("word/document.xml", b"x" * (3 * 1024 * 1024)),
+                    ]
+                )
+            )
+            == "docx"
+        )
+
     def test_pdf_link_annotation_carries_the_url(self, tmp_path: Path) -> None:
         _, markdown = to_markdown(_materialize(tmp_path, "pdf_link"))
         assert PDF_LINK_URL in markdown and PDF_LINK_LABEL in markdown

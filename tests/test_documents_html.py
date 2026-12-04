@@ -298,6 +298,76 @@ class TestExclusion:
         assert "before" in markdown and "after" in markdown
         assert "kept cell" in markdown
 
+    @pytest.mark.parametrize(
+        ("tag", "payload"),
+        [
+            pytest.param("script", 'var secret = "S3CR3T";', id="script"),
+            pytest.param("style", ".S3CR3T{color:red}", id="style"),
+        ],
+    )
+    def test_unclosed_script_and_style_do_not_leak_across_html_lanes(
+        self, tag: str, payload: str
+    ) -> None:
+        """Under HTML5 raw-text rules an unterminated ``<script>`` or
+        ``<style>`` runs to EOF; its raw source must not leak into
+        ``to_markdown``, ``to_text``, ``html_extract``, or ``document_structure``
+        whether or not ``exclude_tags=`` is passed."""
+        html = (
+            "<html><head><title>Report</title></head><body>"
+            f"<p>before</p><{tag}>{payload}<p>after</p></body></html>"
+        ).encode()
+
+        md = to_markdown(data=html, format="html")[1]
+        txt = to_text(data=html, format="html")[1]
+        extracted = html_extract(data=html, exclude_tags=(tag,))
+        structure = tors_documents.document_structure(data=html, format="html").payload
+
+        assert "before" in md
+        assert "S3CR3T" not in md
+        assert "S3CR3T" not in txt
+        assert extracted.title == "Report"
+        assert "S3CR3T" not in extracted.markdown
+        assert all("S3CR3T" not in (node.text or "") for node in structure.nodes)
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param(
+                b"<html><body><!-- <script> --><p>kept</p></body></html>",
+                id="inside-comment",
+            ),
+            pytest.param(
+                b'<html><body><p title="<script>">kept</p></body></html>',
+                id="inside-attribute",
+            ),
+            pytest.param(
+                b"<html><body><textarea><script></textarea><p>kept</p></body></html>",
+                id="inside-textarea",
+            ),
+        ],
+    )
+    def test_script_tokens_in_non_markup_contexts_do_not_truncate_body(self, html: bytes) -> None:
+        """Literal ``<script>`` text inside comments, quoted attributes, or
+        RCDATA elements must not trigger raw-text EOF closure."""
+        assert "kept" in to_markdown(data=html, format="html")[1]
+
+    def test_deeply_nested_html_sets_entries_truncated_on_document_structure(self) -> None:
+        """When DOM nesting exceeds the HTML traversal depth ceiling,
+        ``document_structure`` must report ``entries_truncated=True`` instead
+        of silently dropping deep content."""
+        depth = 1100
+        html = (
+            "<html><body><p>SHALLOW</p>"
+            + "<div>" * depth
+            + "<h1>DEEPMARK</h1>"
+            + "</div>" * depth
+            + "</body></html>"
+        ).encode()
+
+        report = tors_documents.document_structure(data=html, format="html").payload
+        texts = [node.text for node in report.nodes if node.text]
+        assert any("DEEPMARK" in text for text in texts) or report.entries_truncated is True
+
 
 class TestArgumentContract:
     @pytest.mark.parametrize(
@@ -1006,6 +1076,13 @@ class TestHtmlTitle:
         page = b"<title>" + b"more text " * 200_000
 
         assert documents.html_title(data=page, max_chars=4) == "more"
+
+    def test_deeply_nested_elements_extract_title_linearly(self) -> None:
+        """Deeply nested ordinary HTML elements must not trigger quadratic
+        DOM tree-builder scans before the document title."""
+        page = (b"<div>" * 100_000) + b"<title>Deep Title</title>"
+
+        assert documents.html_title(data=page) == "Deep Title"
 
     @pytest.mark.parametrize("pad_len", [4096, 8192, 16384])
     def test_a_zwnbsp_is_title_text_at_any_feed_offset(self, pad_len: int) -> None:

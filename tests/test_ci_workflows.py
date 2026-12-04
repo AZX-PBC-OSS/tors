@@ -338,5 +338,8 @@ def test_the_fuzz_target_lists_stay_in_lockstep() -> None:
     assert makefile == weekly, (
         f"Makefile FUZZ_TARGETS and fuzz.yml diverged: {makefile} vs {weekly}"
     )
-    assert sorted(set(manifest) - set(makefile)) == ["documents_markdown"]
+    assert sorted(set(manifest) - set(makefile)) == [
+        "documents_inspect",
+        "documents_markdown",
+    ]
     assert sorted(set(makefile) - set(manifest)) == []

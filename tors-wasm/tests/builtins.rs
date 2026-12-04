@@ -255,6 +255,21 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             "postgres://u:pw@h",
             "postgres://u:***@h",
         ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user:p@ss@host/db",
+            "postgresql://user:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user:@hunter2@host/db",
+            "postgresql://user:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user:pass@host/path/alice@example.com",
+            "postgresql://user:***@host/path/alice@example.com",
+        ),
         (r#"["uri_query_creds"]"#, "?pwd='a b'c&x=1", "?pwd=***&x=1"),
     ] {
         let once = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
@@ -425,6 +440,37 @@ fn a_fold_span_covers_the_whole_source_scalar_it_touches() {
     );
     assert_eq!(mapped, serde_json::json!([[2, 4], [2, 4], [2, 4]]));
     assert_eq!(js_slice(original, 2, 4), "🔐");
+}
+
+#[test]
+fn identity_fold_widens_split_astral_spans_to_scalar_boundaries() {
+    let source = "a😀b🔐";
+    let folded_raw = core::fold_with_offsets_json(source, Some("minimal"), None, None, &[])
+        .expect("a valid identity fold");
+    let folded = json(&folded_raw);
+    assert_eq!(folded["origins"], Value::Null);
+    assert_eq!(folded["utf16_length"], 6);
+
+    let mapped = json(
+        &core::unfold_spans_json(
+            &folded_raw,
+            r#"[[1,2],[2,3],[0,2],[2,4],[2,5],{"tag":"mid","start":4,"end":5}]"#,
+        )
+        .expect("in-bounds identity spans"),
+    );
+    assert_eq!(
+        mapped,
+        serde_json::json!([
+            [1, 3],
+            [1, 3],
+            [0, 3],
+            [1, 4],
+            [1, 6],
+            {"tag": "mid", "start": 4, "end": 6}
+        ])
+    );
+    assert_eq!(js_slice(source, 1, 3), "😀");
+    assert_eq!(js_slice(source, 4, 6), "🔐");
 }
 
 #[test]

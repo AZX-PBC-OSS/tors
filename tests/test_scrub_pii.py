@@ -460,7 +460,6 @@ _KEY_NON_MATCHES: tuple[tuple[str, str], ...] = (
     ("azure-lowercase-k", "Accountkey=" + _azure_tail(44)),
     ("azure-midtoken", "xAccountKey=" + _azure_tail(40)),
     ("midtoken-prefix", "xak-" + _key_tail(48)),
-    ("bearer-lowercase", "bearer " + _JWT[len("Bearer ") :]),
     ("bare-eyJ-cursor", _JWT[len("Bearer ") :]),
     ("jwt-two-segments", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.c2ln"),
     ("jwt-degenerate-first-segment", "Bearer eyJ.a.b.c"),
@@ -1145,6 +1144,36 @@ class TestDomesticPhoneZoo:
             assert out != text, text
             assert matched not in out, text
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "2024-01-15 12:34:56",
+            "2024-01-15 12:34:56,789",
+            "2024-01-15 12:34:56.789",
+            "2024-01-15 12:34:56+00:00",
+            "2024-01-15 12:34",
+            "2024-01-15 12",
+            "2023-12-31 23:59:59",
+            "2025-06-30 00:00:00",
+            "[2024-01-15 12:34:56]",
+            "127.0.0.1 8080",
+            "INFO connect 127.0.0.1 8080 failed",
+            "255.255.255.0",
+            "config netmask=255.255.255.0 gateway=10.0.0.1",
+        ],
+    )
+    def test_timestamps_ipv4_netmasks_and_ip_port_pairs_are_not_phones(
+        self, text: str
+    ) -> None:
+        assert scrub_pii(text, ["contact_phone"]) is text
+        assert scrub_pii(text) is text
+
+    def test_realistic_log_line_preserves_timestamp_while_redacting_email(self) -> None:
+        text = "2024-01-15 12:34:56,789 INFO login user=alice@example.com ok"
+        out = scrub_pii(text, salt="")
+        assert out.startswith("2024-01-15 12:34:56,789 INFO login user=@example.com~")
+        assert "alice@example.com" not in out
+
 
 class TestApiKeyZoo:
     """The api_keys rule: the credential scrub, an extension past the
@@ -1196,6 +1225,28 @@ class TestApiKeyZoo:
         assert scrub_pii("Bearer eyJa.b.c.d.e", ["api_keys"], salt="") == (
             f"Bearer~{_hex12('Bearer eyJa.b.c')}.d.e"
         )
+
+    @pytest.mark.parametrize(
+        ("scheme", "sep"),
+        [
+            ("Bearer", " "),
+            ("bearer", " "),
+            ("BEARER", " "),
+            ("bEaReR", " "),
+            ("Bearer", "\t"),
+            ("Bearer", "  "),
+            ("Bearer", "\n"),
+            ("Bearer", "\r\n"),
+        ],
+    )
+    def test_jwt_marker_matches_case_insensitive_scheme_and_whitespace(
+        self, scheme: str, sep: str
+    ) -> None:
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc"
+        text = f"{scheme}{sep}{jwt}"
+        out = scrub_pii(text, ["api_keys"], salt="")
+        assert out == f"{scheme}~{_hex12(text)}"
+        assert scrub_pii(out, ["api_keys"], salt="") is out
 
     def test_an_empty_body_pem_is_still_both_markers(self) -> None:
         # Adjacent markers with nothing between them: both markers are

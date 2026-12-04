@@ -922,7 +922,10 @@ Eleven names, one closed set:
   > removal must outrank DETAIL parity.
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim, empty
-  username handled, password ending at the first `@`.
+  username handled, splitting userinfo at the last `@` within the authority
+  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
+  containing unencoded `@` are redacted whole without crossing into the path,
+  query, or fragment.
 - `uri_query_creds` — the URI-query anchor of the credential pass over
   the five shared credential names, the grammar shared with
   `libpq_conninfo_creds` below: `[?&]name=value` → `[?&]name=***`.
@@ -1168,6 +1171,17 @@ def scrub_secrets(
             "groq_key",
             "npm_token",
             "pypi_token",
+            "openai_key",
+            "anthropic_key",
+            "google_api_key",
+            "xai_key",
+            "gcp_oauth_token",
+            "azure_account_key",
+            "gitlab_token",
+            "modal_token",
+            "fireworks_key",
+            "minted_token",
+            "jwt_token",
         ]
     ]
     | None = None,
@@ -1307,6 +1321,19 @@ identifier).
 - `pypi_token` — `pypi-AgE[A-Za-z0-9_-]{50,}` (OBSERVED/CONSUMER over
   the PyPI macaroon shape; the shared head catches both `pypi.org` and
   `test.pypi.org`).
+- `openai_key` — `sk-`/`sk-proj-`/`sk-svcacct-` + `[A-Za-z0-9_-]{20,}`.
+- `anthropic_key` — `sk-ant-` + `[A-Za-z0-9_-]{20,}`.
+- `google_api_key` — `AIza` + `[A-Za-z0-9_-]{35,}`.
+- `xai_key` — `xai-` + `[A-Za-z0-9_-]{20,}`.
+- `gcp_oauth_token` — `ya29.` + `[A-Za-z0-9_-]{20,}`.
+- `azure_account_key` — `AccountKey=` + `[A-Za-z0-9+/=]{40,}`.
+- `gitlab_token` — GitLab prefixed tokens (`glpat-`, `glagent-`, …) +
+  `[A-Za-z0-9_-]{20,}` and `_gitlab_session=` + `[A-Za-z0-9+/=]{40,}`.
+- `modal_token` — `ak-`/`wk-` + `[A-Za-z0-9_-]{20,}`.
+- `fireworks_key` — `fw-`/`fw_` + `[A-Za-z0-9_-]{20,}`.
+- `minted_token` — `azxdev_`/`wd-`/`w-`/`cn-` vendor token grammars.
+- `jwt_token` — marker-scoped case-insensitive `Bearer` + ASCII
+  whitespace (`[ \t\r\n]+`) + `eyJ` three-segment JWT.
 - `pem_key_truncated` — the fused superset lane of `pem_key`: a
   complete block keeps its normal span, an unterminated
   `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----` redacts through end of text
@@ -1330,7 +1357,10 @@ identifier).
 tors.SECRET_RULES_DEFAULT: tuple[str, ...]
 # the high-precision lane: aws_access_key, slack_token, stripe_key,
 # github_token, pem_key, github_pat, airtable_token, sendgrid_key,
-# webhook_secret, huggingface_token, groq_key, npm_token, pypi_token
+# webhook_secret, huggingface_token, groq_key, npm_token, pypi_token,
+# openai_key, anthropic_key, google_api_key, xai_key, gcp_oauth_token,
+# azure_account_key, gitlab_token, modal_token, fireworks_key,
+# minted_token, jwt_token
 # (NO bare 40-hex, NO truncated PEM)
 tors.SECRET_RULES_ALL: tuple[str, ...]
 # every grammar: the default plus github_legacy_token and
@@ -2165,14 +2195,17 @@ CPython does not have: every occurrence of every key is replaced by its value wi
 The alternatives are all worse: chained `str.replace` calls are N whole-text
 GIL-held passes, and `re.sub` alternation is leftmost-first and rescans its own
 output. The canonical consumers are redaction and normalization maps. Identity
-contract: `replace_many(s, m) is s` exactly when `replace_many(s, m) == s` (no
-match, net-identity, or the empty dict all return the original object). Argument
-contract: `replacements` must be exactly a `dict[str, str]` (a list/tuple of pairs
-raises `TypeError`; dict order cannot matter: pinned); an empty key raises
-`ValueError("empty pattern")`; lone surrogates raise `UnicodeEncodeError` at the
-standard str-in boundary. No list-shape marshalling class: the return is one
-string; the GIL-held residue is the argument walk plus the O(output) marshalling,
-measured at the ping floor even on a 1.28M-replacement dense map.
+contract: `replace_many(s, m) is s` exactly when `s` is surrogate-free and
+`replace_many(s, m) == s` (no match, net-identity, or the empty dict all return
+the original object). Argument contract: `replacements` must be exactly a
+`dict[str, str]` (a list/tuple of pairs raises `TypeError`; dict order cannot
+matter: pinned); an empty key raises `ValueError("empty pattern")`; lone
+surrogates in `text` are neutralized 1:1 to `U+FFFD` at the boundary (so the
+result is always valid UTF-8, matching the redaction entry points), while lone
+surrogates in replacement keys or values still raise `UnicodeEncodeError`. No
+list-shape marshalling class: the return is one string; the GIL-held residue is
+the argument walk plus the O(output) marshalling, measured at the ping floor
+even on a 1.28M-replacement dense map.
 
 **Output ceiling.** The spliced output's byte size is computed before anything is
 allocated (saturating arithmetic over the match spans) and refused past **32 MiB**
@@ -2242,10 +2275,12 @@ codepoint): a multi-character or empty `mask` raises `ValueError`, including a
 visually-single grapheme built from more than one codepoint (e.g. NFD `"e" +
 COMBINING ACUTE ACCENT"`, two codepoints, is rejected). The rest of the argument
 contract is `replace_many`'s exactly: `replacements` must be a `dict[str, str]`,
-an empty key raises `ValueError("empty pattern")`, lone surrogates raise
+an empty key raises `ValueError("empty pattern")`, lone surrogates in `text`
+neutralize 1:1 to `U+FFFD` while surrogates in keys, values, or `mask` raise
 `UnicodeEncodeError`. Identity contract: `replace_many_masked(s, m, c) is s`
-exactly when `replace_many_masked(s, m, c) == s` (the empty dict, no match, or a
-net-identity mask/truncation/padding all return the original object).
+exactly when `s` is surrogate-free and `replace_many_masked(s, m, c) == s` (the
+empty dict, no match, or a net-identity mask/truncation/padding all return the
+original object).
 
 ## `tors.sentence_bounds` / `tors.sentence_bounds_iter`
 
@@ -2763,6 +2798,8 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
+**Single-pass execution (`log:*` rules).** `CompiledRedactor` runs a single scan pass and splices all resolved spans once; it does not re-scan its own output. When composing built-in `log:*` rules (`LOG_RULES_DEFAULT`) where one redaction can expose another match (for example, a credential inside a URI query string adjacent to userinfo), use `scrub_log_text` directly — it iterates to a fixed point in one call.
+
 ### The rule mapping
 
 Every rule takes the same common fields:
@@ -2889,14 +2926,18 @@ any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
 repr-escaped `\"…\"` / `\'…\'`), `"libpq_single"` (libpq `'…'` with `''`
 doubling), `"unquoted"`), `case_insensitive` (default `True`), and
 `preserve_key` (default `True`). The scanner walks the delimiters once with
-`memchr2(b'=', b':')` and resolves each key from an index bucketed by the
-key's final byte (longest first within a bucket), so scanning stays linear
-in the text however many keys are configured. An anchor judges the start of
-the enclosing ASCII key token — for `segment` the whole path joined by
-`separators`, for `substring` the whole run of key bytes — so
-`?api_key=1` is anchored at the `?`, not at the `_`. Replacement geometry
-is unaffected: `preserve_key=False` and `Replace::Drop` still start at the
-matched key suffix (`?api_***`).
+`memchr2(b'=', b':')`: `exact` and `segment` resolve keys from an index
+bucketed by the key's final byte (longest first within a bucket), while
+`substring` runs a leftmost-longest multi-pattern search across the bounded
+enclosing key token so sensitive stems match at any offset (prefix, middle, or
+suffix, matching `CompiledKeyMatcher(match_mode="substring")`) while staying
+strictly linear in the text however many keys are configured. An anchor judges
+the start of the enclosing ASCII key token — for `segment` the whole path
+joined by `separators`, for `substring` the whole run of key bytes — so
+`?api_key=1` and `?keyspace=1` are anchored at the `?`, not at an inner byte.
+Replacement geometry stays anchored to the matched key span:
+`preserve_key=False` and `Replace::Drop` start at the matched key substring
+(`?api_***`, `?***`).
 
 A `kv` value is parsed quote-preserving: the resolved span covers the whole
 `key = value` pair (so the span report still names what matched), while the

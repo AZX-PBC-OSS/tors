@@ -304,6 +304,10 @@ class TestArgumentContract:
                 weighted_minhash_signature(bad, num_perm=4)  # type: ignore[arg-type]
 
     def test_mapping_key_and_value_contract(self) -> None:
+        import collections
+        import collections.abc
+        import types
+
         with pytest.raises(TypeError, match="weight keys"):
             weighted_minhash_signature({1: 1.0}, num_perm=4)  # type: ignore[dict-item]
         with pytest.raises(TypeError, match="weight values"):
@@ -313,6 +317,33 @@ class TestArgumentContract:
         for bad_value in (-1.0, -1e-9, float("nan"), float("inf")):
             with pytest.raises(ValueError, match="finite and non-negative"):
                 weighted_minhash_signature({"a": bad_value}, num_perm=4)
+
+        class CustomMapping(collections.abc.Mapping):
+            def __init__(self, data: dict[str, float]) -> None:
+                self._data = data
+
+            def __getitem__(self, key: str) -> float:
+                return self._data[key]
+
+            def __iter__(self):
+                return iter(self._data)
+
+            def __len__(self) -> int:
+                return len(self._data)
+
+        weighted = {"a": 40.0, "b": 1.0}
+        expected = weighted_minhash_signature(weighted, num_perm=64)
+        for mapping in (
+            collections.UserDict(weighted),
+            collections.ChainMap({"a": 40.0}, {"b": 1.0}),
+            types.MappingProxyType(weighted),
+            CustomMapping(weighted),
+        ):
+            assert weighted_minhash_signature(mapping, num_perm=64) == expected
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            weighted_minhash_signature(collections.UserDict({"a": -1.0}), num_perm=4)
+        with pytest.raises(TypeError, match="weight keys"):
+            weighted_minhash_signature(collections.UserDict({1: 1.0}), num_perm=4)  # type: ignore[arg-type]
 
     def test_seed_contract(self) -> None:
         text = "pack my box with five dozen liquor jugs"

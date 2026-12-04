@@ -54,7 +54,9 @@ use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::EagerIter;
-use crate::py::_borrow::{EmptyPolicy, borrow_dict_pairs, borrow_str_list};
+use crate::py::_borrow::{
+    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
+};
 use crate::py::eager_iter_class;
 use crate::search_impl;
 
@@ -198,14 +200,15 @@ impl CompiledPatterns {
         text: Bound<'_, PyString>,
         replacements: Bound<'_, PyDict>,
     ) -> PyResult<Py<PyAny>> {
-        // The str-in boundary first (the crate's contract), then the
+        // Surrogate-safe text boundary (1:1 U+FFFD neutralization), then the
         // shared dict walk (`_borrow.rs`'s soundness story: handles alive
         // across the detach by construction), empty keys refused.
         // Validation is plain Rust (no Python API), so it runs inside the
         // detach with the scan; its failure crosses as the message string,
         // the same currency a build failure uses, and becomes the
         // ValueError after the GIL is reacquired.
-        let s = text.to_str()?;
+        let view = borrow_str_surrogate_safe(&text)?;
+        let s = view.text();
         let core = self.core.clone();
         let out = borrow_dict_pairs(&replacements, |pairs| {
             py.detach(|| match core.replace_values(pairs) {
@@ -215,7 +218,8 @@ impl CompiledPatterns {
             .map_err(PyValueError::new_err)
         })?;
         match out {
-            Cow::Borrowed(_) => Ok(text.into_any().unbind()),
+            Cow::Borrowed(_) if view.is_borrowed() => Ok(text.into_any().unbind()),
+            Cow::Borrowed(_) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
             Cow::Owned(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
         }
     }
@@ -239,10 +243,11 @@ impl CompiledPatterns {
         replacements: Bound<'_, PyDict>,
         mask: &str,
     ) -> PyResult<Py<PyAny>> {
-        // The str-in boundary first (the crate's contract), then the mask
-        // check (the free function's own order: the mask is validated
-        // before any dict handling).
-        let s = text.to_str()?;
+        // Surrogate-safe text boundary, then the mask check (the free
+        // function's own order: the mask is validated before any dict
+        // handling).
+        let view = borrow_str_surrogate_safe(&text)?;
+        let s = view.text();
         let mut mask_char = mask.chars();
         let (Some(mask_char), None) = (mask_char.next(), mask_char.next()) else {
             return Err(PyValueError::new_err(
@@ -258,7 +263,8 @@ impl CompiledPatterns {
             .map_err(PyValueError::new_err)
         })?;
         match out {
-            Cow::Borrowed(_) => Ok(text.into_any().unbind()),
+            Cow::Borrowed(_) if view.is_borrowed() => Ok(text.into_any().unbind()),
+            Cow::Borrowed(_) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
             Cow::Owned(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
         }
     }

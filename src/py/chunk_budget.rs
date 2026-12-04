@@ -144,19 +144,16 @@ fn validate_counter_return(result: &Bound<'_, PyAny>) -> Result<u64, BudgetError
 /// packing decision (O(segments) calls total, each counting at most one
 /// chunk's worth of text), so counters that merge tokens across spaces
 /// or boundaries are measured exactly as the emitted chunk will be. The
-/// counter must return an int >= 1 for every sentence, and an int at
-/// all (anything else raises `TypeError`). `0` or a negative count
-/// raises `ValueError`: a sentence measuring no tokens makes the
-/// budget contract meaningless. A word-count tokenizer
-/// (`len(text.split())`) measures zero any sentence that is a
-/// whitespace run, not only whitespace-only text: UAX #29 makes a
-/// blank line a sentence of its own (the second `\n` of `\n\n` is
-/// one), so multi-paragraph text with blank lines
-/// (`"Paragraph one.\n\nParagraph two."`, any markdown blank-line
-/// document, even a trailing blank line) raises the same error;
-/// whitespace-only text is the instance where every sentence is
-/// blank. A counter that raises propagates
-/// its exception unchanged.
+/// counter must return an int >= 1 for every non-whitespace sentence,
+/// and an int at all (anything else raises `TypeError`). `0` for a
+/// non-whitespace sentence, `0` for every sentence in a non-empty text
+/// (such as whitespace-only text under a word-count tokenizer), or any
+/// negative count raises `ValueError`: a counter measuring no tokens on
+/// real content makes the budget contract meaningless. Whitespace-only
+/// sentence segments (such as blank lines separating Markdown paragraphs)
+/// may legitimately measure `0` under word-count tokenizers
+/// (`len(text.split())`) and ride along inside adjacent chunks without
+/// failing. A counter that raises propagates its exception unchanged.
 ///
 /// `overlap` repeats trailing context into the next chunk: an int token
 /// count in `[0, max_tokens)` or a float ratio in `[0, 1)`

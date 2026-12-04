@@ -29,7 +29,13 @@
  */
 
 import type { KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
-import { assertString, assertValidOptionalUtf16, assertValidUtf16, rejection } from "./errors.js";
+import {
+  assertString,
+  assertValidOptionalUtf16,
+  assertValidUtf16,
+  optionalOptions,
+  rejection,
+} from "./errors.js";
 import type { FoldMode } from "./functions.js";
 import { loneSurrogateScalarIndices } from "./surrogates.js";
 import {
@@ -90,7 +96,7 @@ export interface RedactorOptions {
    * The digest's domain-separation tag, for `token` replacements. Absent means
    * `tors/compiled_redactor/v1`, the same tag Python's `CompiledRedactor` uses.
    */
-  readonly salt?: string;
+  readonly salt?: string | null;
   /**
    * The most redactions one scan may make; a scan that needs more is
    * `span_limit_exceeded` rather than a truncated answer. Absent means unbounded.
@@ -134,15 +140,16 @@ export class CompiledRedactor implements Disposable {
    */
   static fromRules(
     rules: readonly RuleSpec[],
-    options: RedactorOptions = {},
+    options?: RedactorOptions | null,
   ): CompiledRedactor {
-    assertValidOptionalUtf16(options.salt, "salt");
+    const resolved = optionalOptions(options);
+    assertValidOptionalUtf16(resolved.salt ?? undefined, "salt");
     const spec = jsonText(
       {
         rules,
-        default_replace: options.defaultReplace ?? null,
-        salt: options.salt ?? null,
-        max_spans: options.maxSpans ?? null,
+        default_replace: resolved.defaultReplace ?? null,
+        salt: resolved.salt ?? null,
+        max_spans: resolved.maxSpans ?? null,
       },
       "the redactor spec",
       "invalid_spec",
@@ -284,18 +291,19 @@ export class CompiledKeyMatcher implements Disposable {
   /** Compile `keys` into a key matcher. */
   static fromKeys(
     keys: readonly string[],
-    options: KeyMatcherOptions = {},
+    options?: KeyMatcherOptions | null,
   ): CompiledKeyMatcher {
+    const resolved = optionalOptions(options);
     const spec = jsonText(
       {
         keys,
         // Every optional field is omitted when unset so the engine's own default
         // applies; the engine accepts `null` for `exact_keys` alone, so a uniform
         // omission is the one spelling that is right for all four.
-        exact_keys: options.exactKeys,
-        match_mode: options.matchMode,
-        separators: options.separators,
-        case_insensitive: options.caseInsensitive,
+        exact_keys: resolved.exactKeys,
+        match_mode: resolved.matchMode,
+        separators: resolved.separators,
+        case_insensitive: resolved.caseInsensitive,
       },
       "the key matcher spec",
     );

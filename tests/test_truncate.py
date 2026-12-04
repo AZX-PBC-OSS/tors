@@ -40,12 +40,18 @@ class TestNeverExceedsBudget:
     def test_sentence_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
         assert len(truncate_to_bounds(text, max_chars, "sentence")) <= max_chars
 
+    @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
+    @settings(max_examples=300)
+    def test_grapheme_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
+        assert len(truncate_to_bounds(text, max_chars, "grapheme")) <= max_chars
+
     @given(text=_TEXT)
     @settings(max_examples=200)
     def test_identity_return_when_no_truncation_happens(self, text: str) -> None:
         # is-identity, not just equality: the zero-cost Cow::Borrowed path.
-        assert truncate_to_bounds(text, len(text)) is text
-        assert truncate_to_bounds(text, len(text) + 50) is text
+        for boundary in ("word", "sentence", "grapheme"):
+            assert truncate_to_bounds(text, len(text), boundary) is text
+            assert truncate_to_bounds(text, len(text) + 50, boundary) is text
 
 
 class TestWordBoundary:
@@ -83,6 +89,30 @@ class TestSentenceBoundary:
     def test_falls_back_to_a_hard_cut_when_no_sentence_boundary_fits(self) -> None:
         got = truncate_to_bounds("One. Two. Three.", 8, "sentence")
         assert len(got) <= 8
+
+
+class TestGraphemeBoundary:
+    def test_positional_hard_cut_without_word_snap_or_whitespace_trim(self) -> None:
+        assert truncate_to_bounds("cats are cute", 6, "grapheme") == "cats a"
+        assert truncate_to_bounds("abc   def", 5, "grapheme") == "abc  "
+        assert truncate_to_bounds("hello", 0, "grapheme") == ""
+
+    def test_never_splits_combining_marks_zwj_emoji_or_flags(self) -> None:
+        assert truncate_to_bounds("ab\u0301cd", 2, "grapheme") == "a"
+        assert truncate_to_bounds("ab\u0301cd", 3, "grapheme") == "ab\u0301"
+        assert truncate_to_bounds("0\u0e33x", 1, "grapheme") == ""
+        assert truncate_to_bounds("0\u0e33x", 2, "grapheme") == "0\u0e33"
+        woman, zwj, microscope = "\U0001f469", "\u200d", "\U0001f52c"
+        text = f"hi {woman}{zwj}{microscope} there"
+        for max_chars in range(len(text) + 1):
+            got = truncate_to_bounds(text, max_chars, "grapheme")
+            assert len(got) <= max_chars
+            assert (zwj in got) == ((woman in got) and (microscope in got)), (max_chars, got)
+        flag = "a\U0001f1fa\U0001f1f8b"
+        for max_chars in range(len(flag) + 1):
+            got = truncate_to_bounds(flag, max_chars, "grapheme")
+            assert len(got) <= max_chars
+            assert ("\U0001f1fa" in got) == ("\U0001f1f8" in got), (max_chars, got)
 
 
 class TestGraphemeSafety:
@@ -149,7 +179,7 @@ class TestGraphemeSafety:
         assert truncate_to_bounds("cats are cute", 9, "word") == "cats are"
         assert truncate_to_bounds("One. Two. Three.", 10, "sentence") == "One. Two."
 
-    @pytest.mark.parametrize("boundary", ["word", "sentence"])
+    @pytest.mark.parametrize("boundary", ["word", "sentence", "grapheme"])
     def test_every_result_is_a_concatenation_of_whole_leading_clusters(
         self, boundary: str
     ) -> None:

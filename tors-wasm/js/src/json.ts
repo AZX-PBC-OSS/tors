@@ -60,16 +60,19 @@ export function jsonText(
 ): string {
   let text: string | undefined;
   try {
-    text = JSON.stringify(value, (key, item: unknown): unknown => {
-      if (nonFiniteCode !== undefined && typeof item === "number" && !Number.isFinite(item)) {
-        const field = key === "" ? "the root value" : `field ${JSON.stringify(key)}`;
-        throw new TorsError(
-          nonFiniteCode,
-          `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
-        );
-      }
-      return item;
-    });
+    text =
+      nonFiniteCode === undefined
+        ? JSON.stringify(value)
+        : JSON.stringify(value, (key, item: unknown): unknown => {
+            if (typeof item === "number" && !Number.isFinite(item)) {
+              const field = key === "" ? "the root value" : `field ${JSON.stringify(key)}`;
+              throw new TorsError(
+                nonFiniteCode,
+                `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
+              );
+            }
+            return item;
+          });
   } catch (cause) {
     if (cause instanceof TorsError) {
       throw cause;

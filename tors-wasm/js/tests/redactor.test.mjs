@@ -292,6 +292,41 @@ test("the salt option is the digest tag token replacements use", () => {
   assert.equal(scrubbedWith("tag"), scrubbedWith("tag"), "the same secret and salt agree");
   assert.notEqual(scrubbedWith("tag"), scrubbedWith("other"), "another salt changes the digest");
   assert.notEqual(scrubbedWith("tag"), scrubbedWith(undefined), "absent takes the default tag");
+  assert.equal(scrubbedWith(null), scrubbedWith(undefined), "explicit null takes the default tag");
+});
+
+test("null options bags default cleanly and non-object options fail with invalid_argument", () => {
+  assert.deepEqual(Rule.builtin("b", "log:jwt_tokens", null), Rule.builtin("b", "log:jwt_tokens"));
+  assert.deepEqual(Rule.prefix("p", ["sk-"], null), Rule.prefix("p", ["sk-"]));
+  assert.deepEqual(Rule.segment("s", [Seg.literal("a", null)], null), Rule.segment("s", [Seg.literal("a")]));
+  assert.deepEqual(Rule.context("c", ["dob"], [Seg.digits(4, 4, null)], null), Rule.context("c", ["dob"], [Seg.digits(4, 4)]));
+  assert.deepEqual(Rule.kv("k", ["password"], null), Rule.kv("k", ["password"]));
+  assert.deepEqual(Seg.run("digits", null), Seg.run("digits"));
+  assert.deepEqual(Seg.delimited(".", "digits", null), Seg.delimited(".", "digits"));
+
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })], null), (redactor) => {
+    assert.equal(redactor.scrub("sk-abc12345"), "***");
+  });
+  withHandle(CompiledKeyMatcher.fromKeys(["token"], null), (matcher) => {
+    assert.equal(matcher.isSensitive("x.token"), true);
+  });
+
+  for (const invalid of [42, "opts", [], true]) {
+    refused("invalid_argument", () => CompiledRedactor.fromRules([], invalid));
+    refused("invalid_argument", () => CompiledKeyMatcher.fromKeys(["token"], invalid));
+    refused("invalid_argument", () => Rule.builtin("b", "log:jwt_tokens", invalid));
+    refused("invalid_argument", () => Rule.prefix("p", ["sk-"], invalid));
+    refused("invalid_argument", () => Rule.segment("s", [], invalid));
+    refused("invalid_argument", () => Rule.context("c", [], [], invalid));
+    refused("invalid_argument", () => Rule.kv("k", [], invalid));
+    refused("invalid_argument", () => Seg.literal("a", invalid));
+    refused("invalid_argument", () => Seg.run("digits", invalid));
+    refused("invalid_argument", () => Seg.digits(4, 4, invalid));
+    refused("invalid_argument", () => Seg.delimited(".", "digits", invalid));
+    refused("invalid_argument", () => Seg.repeat(Seg.literal("a"), invalid));
+  }
+  refused("invalid_argument", () => Seg.repeat(Seg.literal("a"), null));
+  refused("invalid_argument", () => Seg.repeat(Seg.literal("a"), undefined));
 });
 
 test("a built-in rule's allowlist filters its own matches", () => {

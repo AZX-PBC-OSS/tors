@@ -53,32 +53,15 @@ fn parse_secret_rules(function: &str, rules: Option<&Bound<'_, PyAny>>) -> PyRes
 fn fold_secret_rules(function: &str, names: &[String]) -> PyResult<SecretRules> {
     let mut set = SecretRules::EMPTY;
     for name in names {
-        let bit = match name.as_str() {
-            "aws_access_key" => SecretRules::AWS_ACCESS_KEY,
-            "slack_token" => SecretRules::SLACK_TOKEN,
-            "stripe_key" => SecretRules::STRIPE_KEY,
-            "github_token" => SecretRules::GITHUB_TOKEN,
-            "pem_key" => SecretRules::PEM_KEY,
-            "github_pat" => SecretRules::GITHUB_PAT,
-            "github_legacy_token" => SecretRules::GITHUB_LEGACY_TOKEN,
-            "pem_key_truncated" => SecretRules::PEM_KEY_TRUNCATED,
-            "airtable_token" => SecretRules::AIRTABLE_TOKEN,
-            "sendgrid_key" => SecretRules::SENDGRID_KEY,
-            "webhook_secret" => SecretRules::WEBHOOK_SECRET,
-            "huggingface_token" => SecretRules::HUGGINGFACE_TOKEN,
-            "groq_key" => SecretRules::GROQ_KEY,
-            "npm_token" => SecretRules::NPM_TOKEN,
-            "pypi_token" => SecretRules::PYPI_TOKEN,
-            other => {
-                let accepted = secret_impl::SECRET_RULE_NAMES
-                    .iter()
-                    .map(|n| format!("'{n}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(PyValueError::new_err(format!(
-                    "{function}: rules must be one of ({accepted}), not {other:?}"
-                )));
-            }
+        let Some(bit) = SecretRules::from_name(name) else {
+            let accepted = secret_impl::SECRET_RULE_NAMES
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PyValueError::new_err(format!(
+                "{function}: rules must be one of ({accepted}), not {name:?}"
+            )));
         };
         set |= bit;
     }

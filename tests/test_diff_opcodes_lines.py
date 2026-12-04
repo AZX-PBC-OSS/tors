@@ -229,7 +229,7 @@ _DEADLINE_MS = 50.0
 
 class TestDeadline:
     def test_a_slow_pair_exceeding_the_deadline_raises_timeout_error(self) -> None:
-        a, b = _line_shuffled_pair(10_000)
+        a, b = _line_shuffled_pair(20_000)
 
         def fire() -> None:
             with pytest.raises(TimeoutError, match="deadline") as excinfo:

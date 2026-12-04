@@ -154,6 +154,75 @@ from tors._tors import (
     word_bounds_iter,
     word_count,
 )
+from tors._types import (
+    CandidatePairs as CandidatePairs,
+)
+from tors._types import (
+    ChunkQuality as ChunkQuality,
+)
+from tors._types import (
+    DedupResult as DedupResult,
+)
+from tors._types import (
+    GroundingReport as GroundingReport,
+)
+from tors._types import (
+    GroundingReportAggregate as GroundingReportAggregate,
+)
+from tors._types import (
+    GroundingReportSentence as GroundingReportSentence,
+)
+from tors._types import (
+    GroundingResult as GroundingResult,
+)
+from tors._types import (
+    GroundingSnippet as GroundingSnippet,
+)
+from tors._types import (
+    JSONValue as JSONValue,
+)
+from tors._types import (
+    LogRuleName as LogRuleName,
+)
+from tors._types import (
+    PiiRuleName as PiiRuleName,
+)
+from tors._types import (
+    RedactorMatchMode as RedactorMatchMode,
+)
+from tors._types import (
+    RedactorReport as RedactorReport,
+)
+from tors._types import (
+    RedactorRule as RedactorRule,
+)
+from tors._types import (
+    RedactorSpan as RedactorSpan,
+)
+from tors._types import (
+    RepairAction as RepairAction,
+)
+from tors._types import (
+    ScrubPiiReport as ScrubPiiReport,
+)
+from tors._types import (
+    ScrubSecretsReport as ScrubSecretsReport,
+)
+from tors._types import (
+    SecretRuleName as SecretRuleName,
+)
+from tors._types import (
+    SecretRulePreset as SecretRulePreset,
+)
+from tors._types import (
+    SentenceGrounding as SentenceGrounding,
+)
+from tors._types import (
+    Span as Span,
+)
+from tors._types import (
+    StemmerLanguage as StemmerLanguage,
+)
 from tors.redactor import Replace, Rule, Seg
 
 __all__ = [

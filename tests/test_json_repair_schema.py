@@ -792,3 +792,44 @@ class TestConstrainedBigintRefusal:
         schema = {"properties": {"a/b": {"enum": [_BIG]}}}
         with pytest.raises(ValueError, match=r"Schema constraint at /properties/a~1b/enum/0\b"):
             repair_json_loads("5", schema=schema)
+
+
+class TestLeapSecondPreservation:
+    """RFC 3339 leap seconds (:60) must never be clamped backward to :59."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('{"d":"2016-12-31T23:59:60Z"}', {"d": "2016-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T23:59:60+00:00"}', {"d": "2024-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T18:59:60-05:00"}', {"d": "2024-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T23:59:60.5Z"}', {"d": "2024-12-31T23:59:60.5Z"}),
+            ('{"d":"2024-12-31T23:59:60-05:00"}', {"d": "2024-12-31T23:59:60-05:00"}),
+            ('{"d":"2024-12-31 23:59:60"}', {"d": "2024-12-31T23:59:60"}),
+            ('{"d":"2024-12-31T23:59:61Z"}', {"d": "2024-12-31T23:59:61Z"}),
+        ],
+    )
+    def test_datetime_leap_seconds_never_clamp_to_59(
+        self, raw: str, expected: dict[str, str]
+    ) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"d": {"type": "string", "format": "date-time"}},
+        }
+        assert repair_json_loads(raw, schema=schema) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('{"t":"23:59:60"}', {"t": "23:59:60"}),
+            ('{"t":"23:59:61"}', {"t": "23:59:61"}),
+        ],
+    )
+    def test_time_leap_seconds_never_clamp_to_59(
+        self, raw: str, expected: dict[str, str]
+    ) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"t": {"type": "string", "format": "time"}},
+        }
+        assert repair_json_loads(raw, schema=schema) == expected

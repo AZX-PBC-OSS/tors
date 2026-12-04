@@ -50,6 +50,17 @@ export const SECRET_RULES_DEFAULT = [
   "groq_key",
   "npm_token",
   "pypi_token",
+  "openai_key",
+  "anthropic_key",
+  "google_api_key",
+  "xai_key",
+  "gcp_oauth_token",
+  "azure_account_key",
+  "gitlab_token",
+  "modal_token",
+  "fireworks_key",
+  "minted_token",
+  "jwt_token",
 ] as const;
 
 /** Every secret rule: adds the legacy GitHub token and the truncated-PEM lane. */
@@ -69,6 +80,17 @@ export const SECRET_RULES_ALL = [
   "groq_key",
   "npm_token",
   "pypi_token",
+  "openai_key",
+  "anthropic_key",
+  "google_api_key",
+  "xai_key",
+  "gcp_oauth_token",
+  "azure_account_key",
+  "gitlab_token",
+  "modal_token",
+  "fireworks_key",
+  "minted_token",
+  "jwt_token",
 ] as const;
 
 /** A secret rule name. */

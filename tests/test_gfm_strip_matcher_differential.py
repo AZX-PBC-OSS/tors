@@ -552,3 +552,25 @@ class TestTheBacktickRunContract:
                 f"the lift looks superlinear again: {small}→{big} runs grew "
                 f"{ratio:.1f}x for a 2x run count:\n{times}"
             )
+
+
+class TestInlineEmphasisAndStrikethroughFlanking:
+    """CommonMark §6.2 flanking and GFM §6.5 tilde-run limits end to end
+    through ``to_text``."""
+
+    @pytest.mark.parametrize(
+        ("html", "expected"),
+        [
+            (b"<p>2 * 3 and 4 * 5</p>", "2 * 3 and 4 * 5\n"),
+            (b"<p>2 * 3 * 4</p>", "2 * 3 * 4\n"),
+            (b"<p>a * b * c</p>", "a * b * c\n"),
+            (b"<p>a ~ b and ~ c</p>", "a ~ b and ~ c\n"),
+            (b"<p>This will ~~~not~~~ strike.</p>", "This will ~~~not~~~ strike.\n"),
+            (b"<p><em>2 * 3</em> and <del>gone</del></p>", "2 * 3 and gone\n"),
+        ],
+    )
+    def test_literal_arithmetic_and_triple_tildes_survive_html_to_text(
+        self, html: bytes, expected: str
+    ) -> None:
+        _fmt, text = to_text(data=html, format="html")
+        assert text == expected

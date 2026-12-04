@@ -135,6 +135,34 @@ fn every_rule_kind_compiles_and_scrubs() {
         kv.scrub("nopassword=abc").expect("a scan"),
         "nopassword=abc"
     );
+
+    let kv_sub = compiled(json!({"rules": [{
+        "kind": "kv",
+        "name": "sub_creds",
+        "keys": ["auth", "password", "key"],
+        "key_match": "substring",
+        "anchors": ["query", "conninfo", "json"],
+        "allow_spaces": true,
+        "quote_modes": ["double", "unquoted"]
+    }]}));
+    assert_eq!(
+        kv_sub.scrub("auth_foo=SuperSecretPw").expect("a scan"),
+        "auth_foo=***"
+    );
+    assert_eq!(
+        kv_sub.scrub("password_hash=SuperSecretPw").expect("a scan"),
+        "password_hash=***"
+    );
+    assert_eq!(
+        kv_sub
+            .scrub(r#"{"keyspace": "SuperSecretPw"}"#)
+            .expect("a scan"),
+        r#"{"keyspace": "***"}"#
+    );
+    assert_eq!(
+        kv_sub.scrub("auth foo=SuperSecretPw").expect("a scan"),
+        "auth foo=SuperSecretPw"
+    );
 }
 
 #[test]

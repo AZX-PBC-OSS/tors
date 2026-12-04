@@ -1067,28 +1067,27 @@ fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
             i = next;
             continue;
         }
-        // Emphasis: `*` and `~` runs of one to three (`*x*`, `**x**`,
-        // `***x***`, `~~x~~`) open a span closed by the same run; unwrap
-        // the markers, keep the content. `_` is deliberately absent: no
-        // engine emits it as a marker, so a bare `_` is always literal
-        // text (see the module docs). Literal `*`/`~` arrive escaped from
-        // anydoc (`\*`), so a bare run in its markdown is emphasis:
-        // Except intraword runs (`3*4*5`), which this keeps literal:
-        // pdf_oxide, html-to-markdown-rs, and office_oxide emit literal
-        // text unescaped, and intraword stars in a PDF are arithmetic,
-        // not styling. The price (measured, accepted): an intraword
-        // `<em>`'s markers survive as literal `*`s. A run that does not
-        // pair (or is intraword-flanked) passes through whole:
-        // re-reading the tail of a disqualified `**` as a fresh `*` run
-        // half-stripped it (measured: anydoc/office_oxide
-        // render mid-word bold runs as `foo**bar**baz`, which stripped to
-        // `foo*bar*baz`, mangling the text twice over).
+        // Emphasis: `*` runs of 1..=3 (`*x*`, `**x**`, `***x***`) and `~`
+        // strikethrough runs of 1..=2 (`~x~`, `~~x~~`; GFM §6.5 specifies
+        // that three or more tildes do not create a strikethrough) open a
+        // span closed by a matching run; unwrap the markers, keep the
+        // content. `_` is deliberately absent: no engine emits it as a
+        // marker, so a bare `_` is always literal text (see the module docs).
+        // CommonMark §6.2 / GFM §6.5 flanking rules apply to both openers
+        // (left-flanking) and closers (right-flanking), so whitespace-flanked
+        // arithmetic (`2 * 3 and 4 * 5`, `a ~ b and ~ c`) stays literal
+        // instead of pairing across spaces. Intraword runs (`3*4*5`,
+        // `foo**bar**baz`, `H~2~O`) also stay literal because unescaped
+        // engines emit arithmetic bare, and disqualified runs pass through
+        // whole rather than half-stripping their tail.
         if matches!(c, '*' | '~') {
             let run_len = run_length(&chars, i, c);
-            if (1..=3).contains(&run_len) {
+            let max_run = if c == '~' { 2 } else { 3 };
+            if (1..=max_run).contains(&run_len) {
                 let prev_word = i > 0 && is_word_char(chars[i - 1]);
                 let next_word = i + run_len < chars.len() && is_word_char(chars[i + run_len]);
                 if !(prev_word && next_word)
+                    && is_left_flanking(&chars, i, run_len)
                     && let Some(close) =
                         find_run_at(&chars, &escaped_at, i + run_len + 1, c, run_len)
                 {
@@ -1123,10 +1122,49 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Find a closing delimiter run: a window of exactly `len` unescaped `ch`
-/// characters, itself a whole run: neither preceded nor followed by an
-/// unescaped `ch` (an adjacent escaped one is literal text and does not
-/// extend the run), and none of its characters backslash-escaped.
+/// Punctuation for CommonMark §6.2 / GFM §6.5 delimiter-run flanking rules:
+/// ASCII punctuation plus non-ASCII punctuation/symbol characters.
+fn is_flanking_punctuation(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
+}
+
+/// CommonMark §6.2 left-flanking check for `chars[pos..pos + len]`:
+/// (1) not followed by Unicode whitespace (or end of line), and
+/// (2) either not followed by punctuation, or followed by punctuation and
+///     preceded by Unicode whitespace (or start of line) or punctuation.
+fn is_left_flanking(chars: &[char], pos: usize, len: usize) -> bool {
+    let after = chars.get(pos + len).copied();
+    if after.is_none_or(char::is_whitespace) {
+        return false;
+    }
+    if !after.is_some_and(is_flanking_punctuation) {
+        return true;
+    }
+    let before = if pos > 0 { Some(chars[pos - 1]) } else { None };
+    before.is_none_or(char::is_whitespace) || before.is_some_and(is_flanking_punctuation)
+}
+
+/// CommonMark §6.2 right-flanking check for `chars[pos..pos + len]`:
+/// (1) not preceded by Unicode whitespace (or start of line), and
+/// (2) either not preceded by punctuation, or preceded by punctuation and
+///     followed by Unicode whitespace (or end of line) or punctuation.
+fn is_right_flanking(chars: &[char], pos: usize, len: usize) -> bool {
+    let before = if pos > 0 { Some(chars[pos - 1]) } else { None };
+    if before.is_none_or(char::is_whitespace) {
+        return false;
+    }
+    if !before.is_some_and(is_flanking_punctuation) {
+        return true;
+    }
+    let after = chars.get(pos + len).copied();
+    after.is_none_or(char::is_whitespace) || after.is_some_and(is_flanking_punctuation)
+}
+
+/// Find a closing delimiter run: a right-flanking window of exactly `len`
+/// unescaped `ch` characters, itself a whole run: neither preceded nor
+/// followed by an unescaped `ch` (an adjacent escaped one is literal text
+/// and does not extend the run), and none of its characters backslash-escaped.
 fn find_run_at(
     chars: &[char],
     escaped_at: &[bool],
@@ -1139,7 +1177,7 @@ fn find_run_at(
         let window = (0..len).all(|k| chars[i + k] == ch && !escaped_at[i + k]);
         let left_open = i == 0 || chars[i - 1] != ch || escaped_at[i - 1];
         let right_open = i + len == chars.len() || chars[i + len] != ch || escaped_at[i + len];
-        if window && left_open && right_open {
+        if window && left_open && right_open && is_right_flanking(chars, i, len) {
             return Some(i);
         }
         i += 1;
@@ -1775,6 +1813,40 @@ mod tests {
         // The measured, accepted price: an intraword `<em>` (html) or
         // mid-word bold run (anydoc/office_oxide) leaves its markers in
         // the text: indistinguishable in markdown from PDF literal text.
+    }
+
+    #[test]
+    fn whitespace_flanked_arithmetic_and_loose_delimiters_stay_literal() {
+        // CommonMark §6.2 flanking: a `*` or `~` run flanked by spaces is
+        // neither left- nor right-flanking, so arithmetic expressions stay
+        // verbatim instead of pairing across spaces.
+        assert_eq!(strip("2 * 3 and 4 * 5\n"), "2 * 3 and 4 * 5\n");
+        assert_eq!(strip("2 * 3 * 4\n"), "2 * 3 * 4\n");
+        assert_eq!(strip("a * b * c\n"), "a * b * c\n");
+        assert_eq!(strip("a ~ b and ~ c\n"), "a ~ b and ~ c\n");
+        assert_eq!(strip("foo* bar*\n"), "foo* bar*\n");
+        assert_eq!(strip("*foo *\n"), "*foo *\n");
+        assert_eq!(strip("x * * y\n"), "x * * y\n");
+        // Emphasis wrapping arithmetic skips the non-right-flanking interior `*`.
+        assert_eq!(strip("*2 * 3*\n"), "2 * 3\n");
+        assert_eq!(strip("a * b *c*\n"), "a * b c\n");
+        // Punctuation-flanked emphasis still unwraps per CommonMark §6.2.
+        assert_eq!(strip("*(a)* and (*b*) and *c*.\n"), "(a) and (b) and c.\n");
+    }
+
+    #[test]
+    fn three_or_more_tildes_are_not_inline_strikethrough() {
+        // GFM §6.5: one or two tildes strike through; three or more stay
+        // literal inline while block-level `~~~` fences still strip as code.
+        assert_eq!(
+            strip("This will ~~~not~~~ strike.\n"),
+            "This will ~~~not~~~ strike.\n"
+        );
+        assert_eq!(
+            strip("~one~ and ~~two~~ and ~~~three~~~ and ~~~~four~~~~\n"),
+            "one and two and ~~~three~~~ and ~~~~four~~~~\n"
+        );
+        assert_eq!(strip("~~~\n2 * 3 * 4\n~~~\n"), "2 * 3 * 4\n");
     }
 
     #[test]

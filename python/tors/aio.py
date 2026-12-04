@@ -181,6 +181,7 @@ _WRAPPED = (
     "find_patterns",
     "fold_with_offsets",
     "get_close_matches",
+    "grapheme_count",
     "ground_sentences",
     "grounding_coverage",
     "grounding_report",
@@ -209,8 +210,11 @@ _WRAPPED = (
     "scrub_secrets",
     "scrub_secrets_report",
     "sentence_bounds",
+    "sentence_count",
     "shingle_dice",
     "shingle_jaccard",
+    "simhash128",
+    "simhash64",
     "similarity_ratio",
     "strip_code_fences",
     "strip_controls",
@@ -220,6 +224,7 @@ _WRAPPED = (
     "truncate_to_bounds",
     "weighted_minhash_signature",
     "word_bounds",
+    "word_count",
 )
 
 

@@ -13,7 +13,13 @@
  * folded text.
  */
 
-import { assertString, assertValidOptionalUtf16, assertValidUtf16 } from "./errors.js";
+import {
+  assertObject,
+  assertString,
+  assertValidOptionalUtf16,
+  assertValidUtf16,
+  rejection,
+} from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 import {
   countsOf,
@@ -76,9 +82,10 @@ export type ControlMode = "c0" | "nonprintable";
  * `"x://u?pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
  * needs reapplying.
  */
-export function scrubLogText(text: string, rules?: LogRules): string {
+export function scrubLogText(text: string, rules?: LogRules | null): string {
   assertString(text, "text");
-  return translated(() => wasmModule().scrub_log_text(text, presetOrList(rules)));
+  const rulesJson = presetOrList(rules);
+  return translated(() => wasmModule().scrub_log_text(text, rulesJson));
 }
 
 /**
@@ -87,22 +94,28 @@ export function scrubLogText(text: string, rules?: LogRules): string {
  * The token keeps the rule's head and hashes the secret under `salt`, so the same
  * secret scrubs to the same token across log lines.
  */
-export function scrubSecrets(text: string, rules?: SecretRules, salt?: string): string {
+export function scrubSecrets(
+  text: string,
+  rules?: SecretRules | null,
+  salt?: string | null,
+): string {
   assertString(text, "text");
-  assertValidOptionalUtf16(salt, "salt");
-  return translated(() => wasmModule().scrub_secrets(text, presetOrList(rules), salt ?? null));
+  assertValidOptionalUtf16(salt ?? undefined, "salt");
+  const rulesJson = presetOrList(rules);
+  return translated(() => wasmModule().scrub_secrets(text, rulesJson, salt ?? null));
 }
 
 /** {@link scrubSecrets}, plus what fired and the spans it replaced in the input. */
 export function scrubSecretsReport(
   text: string,
-  rules?: SecretRules,
-  salt?: string,
+  rules?: SecretRules | null,
+  salt?: string | null,
 ): SecretReport {
   assertString(text, "text");
-  assertValidOptionalUtf16(salt, "salt");
+  assertValidOptionalUtf16(salt ?? undefined, "salt");
+  const rulesJson = presetOrList(rules);
   const answer = translated(() =>
-    wasmModule().scrub_secrets_report_json(text, presetOrList(rules), salt ?? null),
+    wasmModule().scrub_secrets_report_json(text, rulesJson, salt ?? null),
   );
   const operation = "scrubSecretsReport";
   const report = documentOf(answer, operation);
@@ -125,38 +138,30 @@ export function scrubSecretsReport(
  */
 export function scrubPii(
   text: string,
-  rules?: readonly PiiRuleName[],
-  salt?: string,
-  families?: readonly string[],
+  rules?: readonly PiiRuleName[] | null,
+  salt?: string | null,
+  families?: readonly string[] | null,
 ): string {
   assertString(text, "text");
-  assertValidOptionalUtf16(salt, "salt");
-  return translated(() =>
-    wasmModule().scrub_pii(
-      text,
-      listJson(rules, "rules"),
-      salt ?? null,
-      listJson(families, "families"),
-    ),
-  );
+  assertValidOptionalUtf16(salt ?? undefined, "salt");
+  const rulesJson = listJson(rules, "rules");
+  const familiesJson = listJson(families, "families");
+  return translated(() => wasmModule().scrub_pii(text, rulesJson, salt ?? null, familiesJson));
 }
 
 /** {@link scrubPii}, plus what fired, what the family selection skipped, and the spans. */
 export function scrubPiiReport(
   text: string,
-  rules?: readonly PiiRuleName[],
-  salt?: string,
-  families?: readonly string[],
+  rules?: readonly PiiRuleName[] | null,
+  salt?: string | null,
+  families?: readonly string[] | null,
 ): PiiReport {
   assertString(text, "text");
-  assertValidOptionalUtf16(salt, "salt");
+  assertValidOptionalUtf16(salt ?? undefined, "salt");
+  const rulesJson = listJson(rules, "rules");
+  const familiesJson = listJson(families, "families");
   const answer = translated(() =>
-    wasmModule().scrub_pii_report_json(
-      text,
-      listJson(rules, "rules"),
-      salt ?? null,
-      listJson(families, "families"),
-    ),
+    wasmModule().scrub_pii_report_json(text, rulesJson, salt ?? null, familiesJson),
   );
   const operation = "scrubPiiReport";
   const report = documentOf(answer, operation);
@@ -268,6 +273,7 @@ export function unfoldSpans<T extends SpanInput>(
   folded: FoldedText,
   spans: readonly T[],
 ): T[] {
+  assertObject(folded, "folded");
   assertValidUtf16(folded.text, "folded.text");
   const document = jsonText(
     {
@@ -291,8 +297,10 @@ export function unfoldSpans<T extends SpanInput>(
  * The preset words are not JSON strings: the module accepts the bare word `default`
  * or `all`, so quoting either would be `invalid_json`.
  */
-function presetOrList(rules: "default" | "all" | readonly string[] | undefined): string | null {
-  if (rules === undefined) {
+function presetOrList(
+  rules: "default" | "all" | readonly string[] | null | undefined,
+): string | null {
+  if (rules === undefined || rules === null) {
     return null;
   }
   if (typeof rules === "string") {
@@ -303,9 +311,15 @@ function presetOrList(rules: "default" | "all" | readonly string[] | undefined):
 }
 
 /** A name selection as the JSON array the crate reads, or absent. */
-function listJson(names: readonly string[] | undefined, argument: string): string | null {
-  if (names === undefined) {
+function listJson(names: readonly string[] | null | undefined, argument: string): string | null {
+  if (names === undefined || names === null) {
     return null;
+  }
+  if (!Array.isArray(names)) {
+    throw rejection(
+      "invalid_argument",
+      `${argument} must be an array of strings, not ${typeof names}`,
+    );
   }
   for (const name of names) {
     // Only a string can carry a lone surrogate. Leave other values to JSON

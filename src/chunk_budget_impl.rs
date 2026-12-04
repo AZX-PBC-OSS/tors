@@ -46,19 +46,22 @@
 //! across spaces; any counter may be non-monotone), and the one
 //! invariant that must hold for every counter is per-chunk: each
 //! emitted chunk measures `<= max_tokens` by the same measurement the
-//! packing used. The cost is one counter call per packing decision
-//! (O(segments) calls total: one per sentence up front plus one per
-//! greedy extension, each measuring up to one chunk's worth of text).
-//! It is the "batch several boundaries per callback" shape: a single call
-//! measures a whole candidate span, never one boundary apiece.
+//! packing used. To keep both callback invocations and measured bytes
+//! linear even under high overlap (`overlap = max_tokens - 1`) or long
+//! unterminated sentences (`overlap = 0`), extension jumps from the
+//! previous overlap measurement (or a cached/density estimate) and
+//! brackets the exact cut via exponential search plus binary search,
+//! keeping total packing work `O(segments)`.
 //!
 //! Sentence counts are measured once up front and cached (reused for
 //! the chunk's forced-first measurement and the overlap walk-back's
-//! last-segment step); sentence-level counts of 0 are rejected
-//! (`BudgetError::Invalid`): a sentence measuring zero tokens makes
-//! the budget contract meaningless (sub-sentence spans, the
-//! whitespace runs between words, may measure 0 and are tolerated:
-//! word-count tokenizers legitimately return 0 there).
+//! last-segment step). A non-whitespace sentence measuring 0 tokens is
+//! rejected (`BudgetError::Invalid`), as is a non-empty text where every
+//! sentence measures 0 tokens (such as whitespace-only text under a
+//! word-count counter). Whitespace-only sentences (such as blank lines
+//! separating Markdown paragraphs, which UAX #29 emits as standalone
+//! sentences) may legitimately measure 0 tokens under word counters and
+//! ride along inside adjacent chunks without failing.
 //!
 //! # Overlap
 //!
@@ -144,145 +147,237 @@ fn validate_grid_size(text_bytes: u64) -> Result<(), BudgetError> {
     Ok(())
 }
 
-/// One packing segment: a UAX #29 sentence that fits the budget
-/// individually (`cached` holds its phase-A count, reused for the forced
-/// first measurement of a chunk and the overlap walk-back's last step;
-/// both measure exactly this segment's span, the same measurement phase
-/// A already paid), or one of the word-boundary segments an oversized
-/// sentence was re-cut into (`cached: None`; word segments may
-/// individually exceed the budget and go out whole as oversized chunks;
-/// sentence-level ones can't, phase A replaces every one of those).
-struct Seg {
+/// Codepoint→byte slice resolver shared by both packing cores. Pure-ASCII
+/// text skips the grid entirely (bytes equal codepoints); non-ASCII text
+/// stores one `u32` byte offset per codepoint plus the trailing length.
+struct TextSlices<'a> {
+    text: &'a str,
+    grid: Option<Vec<u32>>,
+}
+
+impl<'a> TextSlices<'a> {
+    fn new(text: &'a str) -> Self {
+        let grid = if text.is_ascii() {
+            None
+        } else {
+            Some(
+                text.char_indices()
+                    .map(|(byte, _)| byte as u32)
+                    .chain([text.len() as u32])
+                    .collect(),
+            )
+        };
+        Self { text, grid }
+    }
+
+    fn slice(&self, s: usize, e: usize) -> &'a str {
+        match &self.grid {
+            None => &self.text[s..e],
+            Some(grid) => &self.text[grid[s] as usize..grid[e] as usize],
+        }
+    }
+}
+
+/// One packing segment for [`chunk_to_budget`]: a UAX #29 sentence that fits
+/// the budget individually (`cached` holds its phase-A count), or one of the
+/// word-boundary segments an oversized sentence was re-cut into (`cached: None`,
+/// with `word_density` carrying the parent sentence's `(word_count,
+/// token_count, last_seg_index)` so chunk extension can jump directly near the
+/// budget boundary in O(1) probes).
+struct BudgetSeg {
     start: usize,
     end: usize,
     cached: Option<u64>,
+    word_density: Option<(usize, u64, usize)>,
 }
 
-/// [`chunk_to_budget`]'s packing core shared with the offsets spelling:
-/// `measure` answers "how many tokens in this candidate span?" for one
-/// candidate span, given both its codepoint bounds `(start, end)` and
-/// the text it covers (`span`, resolved through the codepoint→byte grid
-/// below; offsets are codepoint indices, Rust slices are bytes).
-/// `reject_zero_sentences` is the callback spelling's contract (a
-/// sentence measuring 0 tokens is a broken counter,
-/// `BudgetError::Invalid`); the offsets spelling passes `false`
-/// (untokenized text legitimately measures 0).
-fn pack(
+/// One packing segment for [`chunk_to_offsets`] with precomputed monotonic
+/// token-span indices (`left_tok` = first token with `span.0 >= start`,
+/// `right_tok` = count of tokens with `span.1 <= end`), so any segment range
+/// `segs[a..=b]` measures its contained tokens in O(1).
+struct OffsetSeg {
+    start: usize,
+    end: usize,
+    left_tok: usize,
+    right_tok: usize,
+}
+
+/// Callback-spelling packing core: `count` measures one candidate
+/// `&str` span of `text`. Non-whitespace sentence counts of 0 (and
+/// non-empty text where every sentence measures 0) are rejected;
+/// whitespace-only blank-line sentences and sub-sentence whitespace runs
+/// may measure 0. See the module docs for the packing rule and the GIL
+/// contract the Python binding layers on top.
+pub fn chunk_to_budget(
     text: &str,
     max_tokens: u64,
     overlap_tokens: u64,
-    reject_zero_sentences: bool,
-    mut measure: impl FnMut(usize, usize, &str) -> Result<u64, BudgetError>,
+    mut count: impl FnMut(&str) -> Result<u64, BudgetError>,
 ) -> Result<Vec<(usize, usize)>, BudgetError> {
     validate_grid_size(text.len() as u64)?;
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    // The codepoint→byte grid: `grid[i]` is the byte offset of codepoint
-    // `i`, with the total byte length as the final entry, so a span's
-    // bytes are `grid[s]..grid[e]`. Pure-ASCII text (the common case)
-    // skips the grid entirely: bytes are codepoints there, the same
-    // fast path `truncate_impl::char_count` takes. Every slice the
-    // packing performs (measure spans, the word-boundary fallback's
-    // re-segmentation) resolves through this one grid, so a codepoint
-    // offset can never drift into a byte slice.
-    let grid: Option<Vec<u32>> = if text.is_ascii() {
-        None
-    } else {
-        Some(
-            text.char_indices()
-                .map(|(byte, _)| byte as u32)
-                .chain([text.len() as u32])
-                .collect(),
-        )
-    };
-    let slice = |s: usize, e: usize| -> &str {
-        match &grid {
-            None => &text[s..e],
-            Some(grid) => &text[grid[s] as usize..grid[e] as usize],
-        }
-    };
+    let slices = TextSlices::new(text);
+
     // Phase A: sentence segments with cached counts; an oversized
     // sentence is re-cut at word boundaries in place (its word
     // segments replace it in the packing list). One measurement per
     // sentence, paid exactly once.
-    let mut segs: Vec<Seg> = Vec::new();
+    let mut segs: Vec<BudgetSeg> = Vec::new();
+    let mut any_positive = false;
+    let mut first_zero_sentence: Option<(usize, usize)> = None;
     for (s, e) in segmentation_impl::sentence_bounds(text) {
-        let count = measure(s, e, slice(s, e))?;
-        if count == 0 && reject_zero_sentences {
-            return Err(BudgetError::invalid(format!(
-                "token_counter returned 0 for a non-empty sentence (codepoints {s}..{e}): \
-                 every sentence must measure at least one token"
-            )));
+        let sent = slices.slice(s, e);
+        let sent_count = count(sent)?;
+        if sent_count == 0 {
+            if !sent.chars().all(char::is_whitespace) {
+                return Err(BudgetError::invalid(format!(
+                    "token_counter returned 0 for a non-empty sentence (codepoints {s}..{e}): \
+                     every non-whitespace sentence must measure at least one token"
+                )));
+            }
+            first_zero_sentence.get_or_insert((s, e));
+        } else {
+            any_positive = true;
         }
-        if count > max_tokens {
-            // Word-boundary fallback: this sentence alone exceeds the
-            // budget, so its word segments are packed individually
-            // (whitespace runs between them are their own segments and
-            // ride along inside chunk spans, exactly as
-            // chunk_text's trim rides them onto the next chunk).
-            for (ws, we) in segmentation_impl::word_bounds(slice(s, e)) {
-                segs.push(Seg {
+        if sent_count > max_tokens {
+            let words = segmentation_impl::word_bounds(sent);
+            let word_count = words.len();
+            let sent_last_seg = segs.len() + word_count.saturating_sub(1);
+            let density = Some((word_count, sent_count, sent_last_seg));
+            for (ws, we) in words {
+                segs.push(BudgetSeg {
                     start: s + ws,
                     end: s + we,
                     cached: None,
+                    word_density: density,
                 });
             }
         } else {
-            segs.push(Seg {
+            segs.push(BudgetSeg {
                 start: s,
                 end: e,
-                cached: Some(count),
+                cached: Some(sent_count),
+                word_density: None,
             });
         }
+    }
+    if !any_positive {
+        let (s, e) = first_zero_sentence.unwrap_or((0, char_count(text)));
+        return Err(BudgetError::invalid(format!(
+            "token_counter returned 0 for a non-empty sentence (codepoints {s}..{e}): \
+             at least one sentence must measure at least one token"
+        )));
     }
 
     let total = char_count(text);
     let mut chunks: Vec<(usize, usize)> = Vec::new();
-    // The segment index the next chunk starts from; the zero-overlap
-    // fallback position for the current transition (the segment after
-    // the last one the just-closed chunk included).
     let mut si = 0usize;
     let mut fallback_si = 0usize;
     let mut prev_end = 0usize;
+    // Cached measurement from the just-completed overlap walk:
+    // `(next_si, prev_last, measured_count)` so the next chunk starts
+    // extension directly at `prev_last` with zero redundant prefix calls.
+    let mut overlap_hint: Option<(usize, usize, u64)> = None;
+
     while si < segs.len() {
         let start = segs[si].start;
-        // The first segment is forced in (a chunk is never empty);
-        // sentence-level segments reuse their phase-A count.
-        let mut last = si;
-        let mut end = segs[si].end;
-        let first_count = match segs[si].cached {
-            Some(count) => count,
-            None => measure(start, end, slice(start, end))?,
+        let mut lo = si;
+        let lo_count = if let Some((hint_si, hint_last, hint_count)) = overlap_hint.take()
+            && hint_si == si
+            && hint_last >= si
+            && hint_count <= max_tokens
+        {
+            lo = hint_last;
+            hint_count
+        } else {
+            match segs[si].cached {
+                Some(c) => c,
+                None => count(slices.slice(start, segs[si].end))?,
+            }
         };
-        if first_count <= max_tokens {
-            // Greedy extension: keep appending whole segments while the
-            // CANDIDATE CHUNK still fits the budget (measured, never
-            // summed: the emitted chunk's measurement is the packing's
-            // own).
-            while last + 1 < segs.len() {
-                let candidate = segs[last + 1].end;
-                if measure(start, candidate, slice(start, candidate))? > max_tokens {
-                    break;
+
+        if lo_count <= max_tokens && lo + 1 < segs.len() {
+            let mut hi: Option<usize> = None;
+            // Initial estimate: accumulate cached sentence counts or jump
+            // inside an oversized sentence via its measured word density so
+            // both sentence-level and word-fallback packing stay O(1) probes
+            // and O(text) bytes per chunk.
+            let est = if segs[lo].cached.is_some() {
+                let mut sum = lo_count;
+                let mut idx = lo;
+                while idx + 1 < segs.len() {
+                    match segs[idx + 1].cached {
+                        Some(c) if sum.saturating_add(c) <= max_tokens => {
+                            sum += c;
+                            idx += 1;
+                        }
+                        _ => break,
+                    }
                 }
-                last += 1;
-                end = candidate;
+                idx
+            } else if let Some((sent_words, sent_tokens, sent_last_seg)) = segs[lo].word_density {
+                let rem = max_tokens.saturating_sub(lo_count);
+                if rem > 0 && sent_tokens > 0 && lo < sent_last_seg {
+                    let jump = ((rem as u128 * sent_words as u128) / sent_tokens as u128) as usize;
+                    lo.saturating_add(jump).min(sent_last_seg)
+                } else {
+                    lo
+                }
+            } else {
+                lo
+            };
+
+            if est > lo {
+                let c = count(slices.slice(start, segs[est].end))?;
+                if c > max_tokens {
+                    hi = Some(est);
+                } else {
+                    lo = est;
+                }
+            }
+
+            // Exponential search forward from `lo` until the budget is exceeded
+            // or the final segment is reached.
+            if hi.is_none() {
+                let mut step = 1usize;
+                while lo + 1 < segs.len() {
+                    let cand = lo.saturating_add(step).min(segs.len() - 1);
+                    if count(slices.slice(start, segs[cand].end))? > max_tokens {
+                        hi = Some(cand);
+                        break;
+                    }
+                    lo = cand;
+                    if lo + 1 == segs.len() {
+                        break;
+                    }
+                    step = step.saturating_mul(2);
+                }
+            }
+
+            // Binary search inside `(lo, hi)` to pin the exact last segment
+            // whose candidate chunk fits `<= max_tokens`.
+            if let Some(mut hi) = hi {
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if count(slices.slice(start, segs[mid].end))? <= max_tokens {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
             }
         }
-        // `first_count > max_tokens` falls through with last == si: a
-        // single segment (word-level; sentence-level can't get here)
-        // wider than the whole budget goes out whole, the oversized-
-        // chunk exception documented on the module.
+
+        let last = lo;
+        let end = segs[last].end;
         if !chunks.is_empty() && end <= prev_end {
-            // The overlap walk-back chose a start whose own chunk
-            // re-embeds this predecessor's tail without advancing past
-            // it (the same-text-twice shape `chunk_text_overlapping`
-            // rejects): decline the overlap for this
-            // transition and re-cut from the zero-overlap position,
-            // which always ends strictly past `prev_end` (it starts
-            // there). Progress unconditional; at most one re-cut per
-            // transition.
+            // The overlap walk chose a start whose re-cut fails to advance
+            // past the predecessor: decline overlap for this transition and
+            // re-cut from the zero-overlap position.
             si = fallback_si;
+            overlap_hint = None;
             continue;
         }
         chunks.push((start, end));
@@ -290,30 +385,108 @@ fn pack(
         if end >= total {
             break;
         }
-        // Choose the next chunk's start: walk back from the last
-        // segment of the closed chunk to the first boundary whose
-        // cumulative span to the chunk's end measures at least
-        // `overlap_tokens` (the shortest context the counter certifies;
-        // the last segment's step reuses its cached sentence count).
-        // The walk never reaches this chunk's own start (j > si), so an
-        // accepted overlap start is strictly inside the chunk. If the
-        // reached count exceeds the budget (the overlap region alone
-        // would not fit), the overlap is declined for this transition.
+
+        // Choose the next chunk's start: the largest `j` in `si + 1..=last`
+        // whose trailing span `segs[j].start..end` measures `>= overlap_tokens`
+        // (and `<= max_tokens`). Gallop forward from `si + 1` for high overlap
+        // (distance equals stride, telescoping to O(segments) across the call)
+        // and backward from `last` for low/medium overlap.
         let mut next = last + 1;
-        if overlap_tokens > 0 {
-            for j in (si + 1..=last).rev() {
-                let count = match j == last {
-                    true => match segs[j].cached {
-                        Some(count) => count,
-                        None => measure(segs[j].start, end, slice(segs[j].start, end))?,
-                    },
-                    false => measure(segs[j].start, end, slice(segs[j].start, end))?,
-                };
-                if count >= overlap_tokens {
-                    if count <= max_tokens {
-                        next = j;
+        if overlap_tokens > 0 && last > si {
+            let mut measure_suffix = |j: usize| -> Result<u64, BudgetError> {
+                if j == last
+                    && let Some(c) = segs[j].cached
+                {
+                    return Ok(c);
+                }
+                count(slices.slice(segs[j].start, end))
+            };
+            if overlap_tokens.saturating_mul(2) > max_tokens {
+                if let Some(c) = segs[last].cached
+                    && c >= overlap_tokens
+                {
+                    if c <= max_tokens {
+                        next = last;
+                        overlap_hint = Some((last, last, c));
                     }
-                    break;
+                } else {
+                    let mut lo_j = si + 1;
+                    let mut lo_c = measure_suffix(lo_j)?;
+                    if lo_c >= overlap_tokens {
+                        let mut hi_j: Option<usize> = None;
+                        let mut step = 1usize;
+                        while lo_j < last {
+                            let cand = lo_j.saturating_add(step).min(last);
+                            let c = measure_suffix(cand)?;
+                            if c < overlap_tokens {
+                                hi_j = Some(cand);
+                                break;
+                            }
+                            lo_j = cand;
+                            lo_c = c;
+                            if lo_j == last {
+                                break;
+                            }
+                            step = step.saturating_mul(2);
+                        }
+                        if let Some(mut hi_j) = hi_j {
+                            while lo_j + 1 < hi_j {
+                                let mid = lo_j + (hi_j - lo_j) / 2;
+                                let c = measure_suffix(mid)?;
+                                if c >= overlap_tokens {
+                                    lo_j = mid;
+                                    lo_c = c;
+                                } else {
+                                    hi_j = mid;
+                                }
+                            }
+                        }
+                        if lo_c <= max_tokens {
+                            next = lo_j;
+                            overlap_hint = Some((lo_j, last, lo_c));
+                        }
+                    }
+                }
+            } else {
+                let last_c = measure_suffix(last)?;
+                if last_c >= overlap_tokens {
+                    if last_c <= max_tokens {
+                        next = last;
+                        overlap_hint = Some((last, last, last_c));
+                    }
+                } else if si + 1 < last {
+                    let mut hi_j = last;
+                    let mut lo_pair: Option<(usize, u64)> = None;
+                    let mut step = 1usize;
+                    loop {
+                        let cand = hi_j.saturating_sub(step).max(si + 1);
+                        let c = measure_suffix(cand)?;
+                        if c >= overlap_tokens {
+                            lo_pair = Some((cand, c));
+                            break;
+                        }
+                        hi_j = cand;
+                        if cand == si + 1 {
+                            break;
+                        }
+                        step = step.saturating_mul(2);
+                    }
+                    if let Some((mut lo_j, mut lo_c)) = lo_pair {
+                        while lo_j + 1 < hi_j {
+                            let mid = lo_j + (hi_j - lo_j) / 2;
+                            let c = measure_suffix(mid)?;
+                            if c >= overlap_tokens {
+                                lo_j = mid;
+                                lo_c = c;
+                            } else {
+                                hi_j = mid;
+                            }
+                        }
+                        if lo_c <= max_tokens {
+                            next = lo_j;
+                            overlap_hint = Some((lo_j, last, lo_c));
+                        }
+                    }
                 }
             }
         }
@@ -323,49 +496,136 @@ fn pack(
     Ok(chunks)
 }
 
-/// Callback-spelling packing core: `count` measures one candidate
-/// `&str` span of `text`. Sentence counts of 0 are rejected (a sentence
-/// measuring no tokens is a broken counter); sub-sentence spans may
-/// measure 0. See the module docs for the packing rule and the GIL
-/// contract the Python binding layers on top.
-pub fn chunk_to_budget(
-    text: &str,
-    max_tokens: u64,
-    overlap_tokens: u64,
-    mut count: impl FnMut(&str) -> Result<u64, BudgetError>,
-) -> Result<Vec<(usize, usize)>, BudgetError> {
-    pack(
-        text,
-        max_tokens,
-        overlap_tokens,
-        true,
-        |_start, _end, span| count(span),
-    )
-}
-
 /// Precomputed-offsets packing core: `token_spans` are the tokens'
 /// `(start, end)` codepoint spans in `text`, sorted and non-overlapping
 /// (gaps allowed); a span's token count is the number of token spans
-/// fully contained in it (two binary searches, no allocation, no
-/// callback, the GIL-free spelling's whole point). Infallible for
-/// sorted input; the binding validates sortedness before detaching.
+/// fully contained in it. Precomputes monotonic segment token indices in
+/// one linear sweep and packs with two monotonic pointers, keeping the
+/// entire pass strictly O(text + tokens) even under maximal overlap.
+/// Infallible for sorted input; the binding validates sortedness before
+/// detaching.
 pub fn chunk_to_offsets(
     text: &str,
     token_spans: &[(usize, usize)],
     max_tokens: u64,
     overlap_tokens: u64,
 ) -> Result<Vec<(usize, usize)>, BudgetError> {
-    pack(
-        text,
-        max_tokens,
-        overlap_tokens,
-        false,
-        |start, end, _span| {
-            let base = token_spans.partition_point(|&span| span.0 < start);
-            let top = token_spans.partition_point(|&span| span.1 <= end);
-            Ok(top.saturating_sub(base) as u64)
-        },
-    )
+    validate_grid_size(text.len() as u64)?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slices = TextSlices::new(text);
+
+    // Phase A: linear sweep assigning each sentence (or word-fallback segment)
+    // its exact `(left_tok, right_tok)` indices into `token_spans`.
+    let mut segs: Vec<OffsetSeg> = Vec::new();
+    let mut l_idx = 0usize;
+    let mut r_at_s = 0usize;
+    for (s, e) in segmentation_impl::sentence_bounds(text) {
+        while l_idx < token_spans.len() && token_spans[l_idx].0 < s {
+            l_idx += 1;
+        }
+        let mut r_at_e = r_at_s;
+        while r_at_e < token_spans.len() && token_spans[r_at_e].1 <= e {
+            r_at_e += 1;
+        }
+        let count = r_at_e.saturating_sub(l_idx) as u64;
+        if count > max_tokens {
+            let mut wl = l_idx;
+            let mut wr = r_at_s;
+            for (ws, we) in segmentation_impl::word_bounds(slices.slice(s, e)) {
+                let seg_s = s + ws;
+                let seg_e = s + we;
+                while wl < token_spans.len() && token_spans[wl].0 < seg_s {
+                    wl += 1;
+                }
+                while wr < token_spans.len() && token_spans[wr].1 <= seg_e {
+                    wr += 1;
+                }
+                debug_assert_eq!(wl, token_spans.partition_point(|span| span.0 < seg_s));
+                debug_assert_eq!(wr, token_spans.partition_point(|span| span.1 <= seg_e));
+                segs.push(OffsetSeg {
+                    start: seg_s,
+                    end: seg_e,
+                    left_tok: wl,
+                    right_tok: wr,
+                });
+            }
+            l_idx = wl;
+        } else {
+            debug_assert_eq!(l_idx, token_spans.partition_point(|span| span.0 < s));
+            debug_assert_eq!(r_at_e, token_spans.partition_point(|span| span.1 <= e));
+            segs.push(OffsetSeg {
+                start: s,
+                end: e,
+                left_tok: l_idx,
+                right_tok: r_at_e,
+            });
+        }
+        r_at_s = r_at_e;
+    }
+
+    // Phase B: strictly linear two-pointer packing. Both `last_ptr` (chunk end)
+    // and `overlap_ptr` (overlap start) advance monotonically across all chunks.
+    let total = char_count(text);
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    let mut si = 0usize;
+    let mut fallback_si = 0usize;
+    let mut prev_end = 0usize;
+    let mut last_ptr = 0usize;
+    let mut overlap_ptr = 0usize;
+
+    while si < segs.len() {
+        let start = segs[si].start;
+        let base = segs[si].left_tok;
+        let first_count = segs[si].right_tok.saturating_sub(base) as u64;
+        let last = if first_count <= max_tokens {
+            if last_ptr < si {
+                last_ptr = si;
+            }
+            while last_ptr + 1 < segs.len()
+                && (segs[last_ptr + 1].right_tok.saturating_sub(base) as u64) <= max_tokens
+            {
+                last_ptr += 1;
+            }
+            last_ptr
+        } else {
+            si
+        };
+        let end = segs[last].end;
+        if !chunks.is_empty() && end <= prev_end {
+            si = fallback_si;
+            continue;
+        }
+        chunks.push((start, end));
+        prev_end = end;
+        if end >= total {
+            break;
+        }
+
+        let mut next = last + 1;
+        if overlap_tokens > 0 && last > si {
+            let top = segs[last].right_tok as u64;
+            if top >= overlap_tokens {
+                let target = (top - overlap_tokens) as usize;
+                while overlap_ptr < last && segs[overlap_ptr + 1].left_tok <= target {
+                    overlap_ptr += 1;
+                }
+                if overlap_ptr > si {
+                    let count = segs[last]
+                        .right_tok
+                        .saturating_sub(segs[overlap_ptr].left_tok)
+                        as u64;
+                    if count <= max_tokens {
+                        next = overlap_ptr;
+                    }
+                }
+            }
+        }
+        fallback_si = last + 1;
+        si = next;
+    }
+    Ok(chunks)
 }
 
 #[cfg(test)]
@@ -765,6 +1025,161 @@ mod tests {
                     for &(a, b) in &chunks {
                         assert!(!slice_cp(case, a, b).is_empty());
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_overlap_callback_count_scales_linearly() {
+        let measure_calls = |n: usize, unit: &str| -> (usize, usize) {
+            let text = vec![unit; n].join(" ");
+            let budget = (n / 2).max(2) as u64;
+            let overlap = budget - 1;
+            let mut calls = 0usize;
+            let chunks = chunk_to_budget(&text, budget, overlap, |span| {
+                calls += 1;
+                words(span)
+            })
+            .unwrap();
+            assert!(!chunks.is_empty());
+            assert_eq!(chunks[0].0, 0);
+            assert_eq!(chunks.last().unwrap().1, text.chars().count());
+            for window in chunks.windows(2) {
+                assert!(window[1].0 > window[0].0);
+                assert!(window[1].1 > window[0].1);
+            }
+            (chunks.len(), calls)
+        };
+
+        // Both word-fallback ("s." lowercase stays one UAX #29 sentence) and
+        // sentence-level ("One." breaks per sentence) stay O(segments).
+        for unit in ["s.", "One."] {
+            let (_chunks_small, calls_small) = measure_calls(100, unit);
+            let (_chunks_large, calls_large) = measure_calls(400, unit);
+            let ratio = calls_large as f64 / calls_small as f64;
+            assert!(
+                calls_large <= 8 * 400,
+                "unit={unit:?}: {calls_large} calls for 400 units exceeds linear bound"
+            );
+            assert!(
+                ratio <= 6.0,
+                "unit={unit:?}: 4x text grew calls {ratio:.2}x ({calls_small} -> {calls_large})"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_overlap_long_sentence_callback_payload_scales_linearly() {
+        let measure_payload = |n: usize| -> (usize, usize, usize) {
+            let text = vec!["w"; n].join(" ");
+            let budget = (n - 1) as u64;
+            let mut payload_bytes = 0usize;
+            let chunks = chunk_to_budget(&text, budget, 0, |span| {
+                payload_bytes += span.len();
+                words(span)
+            })
+            .unwrap();
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|&(a, b)| &text[a..b])
+                    .collect::<Vec<_>>()
+                    .join(""),
+                text
+            );
+            (text.len(), chunks.len(), payload_bytes)
+        };
+
+        let (len_small, _, payload_small) = measure_payload(400);
+        let (len_large, _, payload_large) = measure_payload(1600);
+        assert!(
+            payload_small <= 12 * len_small,
+            "n=400 measured {payload_small} bytes for {len_small}-byte text"
+        );
+        assert!(
+            payload_large <= 12 * len_large,
+            "n=1600 measured {payload_large} bytes for {len_large}-byte text"
+        );
+        let ratio = payload_large as f64 / payload_small as f64;
+        assert!(
+            ratio <= 6.0,
+            "4x text grew callback payload {ratio:.2}x ({payload_small} -> {payload_large})"
+        );
+    }
+
+    #[test]
+    fn multi_paragraph_blank_lines_pack_with_word_counter_while_all_zero_still_rejects() {
+        let cases = [
+            "Paragraph one.\n\nParagraph two.",
+            "Paragraph one. Paragraph two.\n\n",
+            "\n\n# Heading\n\nFirst paragraph.\n\n\nSecond paragraph.\n\n",
+            "a.  \n\n b. \tc.",
+        ];
+        for text in cases {
+            for budget in [1u64, 2, 4, 10] {
+                for overlap in 0..budget {
+                    assert_contract(text, budget, overlap, |span| {
+                        span.split_whitespace().count() as u64
+                    });
+                    let chunks = chunk_to_budget(text, budget, overlap, words).unwrap();
+                    assert!(!chunks.is_empty());
+                }
+            }
+        }
+        // Whitespace-only text (no sentence has positive tokens) and a counter
+        // returning 0 on real text must still be rejected.
+        for rejected in ["   ", "\n\n", "  \t\n\n  "] {
+            let err = chunk_to_budget(rejected, 5, 0, words).unwrap_err();
+            assert!(
+                matches!(err, BudgetError::Invalid(ref m) if m.contains("returned 0")),
+                "expected zero-token error for {rejected:?}, got {err:?}"
+            );
+        }
+        let err = chunk_to_budget("Paragraph one.\n\nParagraph two.", 5, 0, |_| Ok(0)).unwrap_err();
+        assert!(
+            matches!(err, BudgetError::Invalid(ref m) if m.contains("returned 0")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn offsets_two_pointer_matches_callback_oracle_across_overlaps() {
+        let texts = [
+            "One. Two. Three. Four. Five.",
+            "Paragraph one.\n\nParagraph two.\n\nParagraph three.",
+            "a b c d e f g h i j k l",
+            "caf\u{e9} \u{6771}\u{4eac}\u{3002}\n\n\u{5927}\u{962a}\u{3002}",
+            &vec!["s."; 60].join(" "),
+        ];
+        for text in texts {
+            let slices = TextSlices::new(text);
+            let spans: Vec<(usize, usize)> = segmentation_impl::word_bounds(text)
+                .into_iter()
+                .filter(|&(a, b)| !slices.slice(a, b).trim().is_empty())
+                .collect();
+            for budget in [1u64, 2, 5, 20, 30] {
+                for overlap in [0, 1, budget / 2, budget - 1] {
+                    if overlap >= budget {
+                        continue;
+                    }
+                    let via_offsets = chunk_to_offsets(text, &spans, budget, overlap).unwrap();
+                    let via_budget = chunk_to_budget(text, budget, overlap, |span| {
+                        Ok(segmentation_impl::word_bounds(span)
+                            .into_iter()
+                            .filter(|&(a, b)| {
+                                let s = span.char_indices().nth(a).map_or(span.len(), |(i, _)| i);
+                                let e = span.char_indices().nth(b).map_or(span.len(), |(i, _)| i);
+                                !span[s..e].trim().is_empty()
+                            })
+                            .count() as u64)
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        via_offsets, via_budget,
+                        "mismatch on {text:?} budget={budget} overlap={overlap}"
+                    );
                 }
             }
         }

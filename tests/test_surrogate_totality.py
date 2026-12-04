@@ -91,6 +91,8 @@ class TestNeutralization:
         expected = _neutralize(text)
         assert len(expected) == len(text)
         redactor = _redactor()
+        compiled_patterns = tors.CompiledPatterns(["__never_matches__"])
+        empty_patterns = tors.CompiledPatterns([])
         probes = {
             "CompiledRedactor.scrub": lambda s: redactor.scrub(s),
             "CompiledRedactor.scrub_report": lambda s: redactor.scrub_report(s)["text"],
@@ -100,6 +102,22 @@ class TestNeutralization:
             "scrub_pii_report": lambda s: tors.scrub_pii_report(s, [])["text"],
             "scrub_secrets": lambda s: tors.scrub_secrets(s, []),
             "scrub_secrets_report": lambda s: tors.scrub_secrets_report(s, [])["text"],
+            "replace_many": lambda s: tors.replace_many(s, {"__never_matches__": "*"}),
+            "replace_many (empty)": lambda s: tors.replace_many(s, {}),
+            "replace_many_masked": lambda s: tors.replace_many_masked(
+                s, {"__never_matches__": "*"}
+            ),
+            "replace_many_masked (empty)": lambda s: tors.replace_many_masked(s, {}),
+            "CompiledPatterns.replace_many": lambda s: compiled_patterns.replace_many(
+                s, {"__never_matches__": "*"}
+            ),
+            "CompiledPatterns.replace_many (empty)": lambda s: empty_patterns.replace_many(s, {}),
+            "CompiledPatterns.replace_many_masked": lambda s: compiled_patterns.replace_many_masked(
+                s, {"__never_matches__": "*"}
+            ),
+            "CompiledPatterns.replace_many_masked (empty)": lambda s: (
+                empty_patterns.replace_many_masked(s, {})
+            ),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),
         }
@@ -114,11 +132,19 @@ class TestNeutralization:
         assert tors.scrub_pii(text, []) is not text
         assert tors.scrub_secrets(text, []) is not text
         assert tors.scrub_log_text(text, []) is not text
+        assert tors.replace_many(text, {}) is not text
+        assert tors.replace_many_masked(text, {}) is not text
+        assert tors.CompiledPatterns([]).replace_many(text, {}) is not text
+        assert tors.CompiledPatterns([]).replace_many_masked(text, {}) is not text
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
         # The identity lane still shares the object for valid UTF-8.
         clean = "a b"
         assert tors.scrub_pii(clean, []) is clean
+        assert tors.replace_many(clean, {}) is clean
+        assert tors.replace_many_masked(clean, {}) is clean
+        assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
+        assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
         assert _redactor().scrub(clean) is clean
 
 

@@ -65,8 +65,8 @@ Adversarial coverage beyond the base contract:
   cells are env-gated: ``TORS_REDTEAM_4G=1``);
 - sentence-boundary shapes: no terminators at all, CJK terminators,
   abbreviation-heavy text, sentences differing only by trailing
-  whitespace runs, and the whitespace-only SENTENCE trigger (a blank
-  line) that makes the canonical word-count counter raise;
+  whitespace runs, and multi-paragraph blank-line text under the
+  canonical word-count counter;
 - the offsets twin over realistic HuggingFace-style spans: whitespace
   and newline gaps, whitespace-only spans, zero-width special-token
   offsets (rejected), and the unspanned-tail policy;
@@ -896,15 +896,14 @@ class TestAdversarialCounters:
                 assert len(chunks) == 1, (text, chunks)
 
     def test_whitespace_only_text_under_the_word_counter_is_a_value_error(self) -> None:
-        """The zero-sentence contract: whitespace-only text is one sentence
-        that IS a whitespace run, it measures 0 tokens under a word-count
-        tokenizer, and the call raises the documented ValueError. The
-        trigger is any zero-measure sentence, not just whitespace-only
-        text: the blank-line shapes that put a whitespace-only sentence
-        inside ordinary multi-paragraph text are pinned in
+        """The zero-sentence contract: whitespace-only text has no sentence
+        measuring positive tokens under a word-count tokenizer, so the call
+        raises the documented ValueError. Standalone blank lines separating
+        real paragraphs are tolerated and pinned in
         test_sentences_differing_only_by_trailing_whitespace_runs."""
-        with pytest.raises(ValueError, match="returned 0"):
-            tors.chunk_to_budget("   ", word_counter, max_tokens=5)
+        for ws_only in ("   ", "\n\n", "  \t\n\n "):
+            with pytest.raises(ValueError, match="returned 0"):
+                tors.chunk_to_budget(ws_only, word_counter, max_tokens=5)
 
     def test_liveness_under_an_all_max_counter(self) -> None:
         # Every measurement returns a huge-but-legal count: every chunk
@@ -1387,35 +1386,105 @@ def test_abbreviation_heavy_cuts_match_sentence_bounds_exactly(abbrev_text: str)
 
 
 def test_sentences_differing_only_by_trailing_whitespace_runs() -> None:
-    """ATTACK: whitespace runs between sentences ride the preceding
-    sentence ('a. \\n' ends the sentence) UNTIL a run is long enough to
-    become its OWN sentence (a blank line: the second \\n of '\\n\\n').
-    Pin both shapes. The own-sentence run makes the CANONICAL word-count
-    counter raise ValueError on perfectly ordinary multi-paragraph text:
-    'Paragraph one.\\n\\nParagraph two.' and even a trailing blank line
-    raise, because UAX #29 makes the whitespace run a sentence of its own
-    and a sentence measuring no tokens makes the budget contract
-    meaningless. The trigger is the zero-measure sentence, not
-    whitespace-only text; the offsets twin is unaffected (it tolerates
-    0-measure sentences) and is pinned below."""
-    # single trailing whitespace ride along: fine
-    for ok_text in ("a. \n b.", "Paragraph one. Paragraph two.\n", "a.  b.  c."):
-        chunks = tors.chunk_to_budget(ok_text, word_counter, max_tokens=1)
-        assert_full_contract(ok_text, chunks, 1, word_counter)
-        assert "".join(ok_text[s:e] for s, e in chunks) == ok_text
-    # a whitespace-only SENTENCE (blank line / double newline / trailing
-    # blank) trips the zero-sentence contract under the word counter
-    for raises_text in (
+    """Whitespace runs and blank lines between or around paragraphs ride
+    along inside adjacent chunks under a word-count counter (UAX #29 emits
+    blank lines as standalone whitespace-only sentences, which measure 0
+    tokens and are tolerated as long as every non-whitespace sentence
+    measures at least one token). Whitespace-only text (no positive
+    sentence anywhere) and a counter returning 0 on non-whitespace text
+    still raise ValueError."""
+    for ok_text in (
+        "a. \n b.",
+        "Paragraph one. Paragraph two.\n",
+        "a.  b.  c.",
         "Paragraph one.\n\nParagraph two.",
         "Paragraph one. Paragraph two.\n\n",
         "a.  \n\n b. \tc.",
+        "\n\n# Heading\n\nParagraph one.\n\n\nParagraph two.\n\n",
     ):
-        with pytest.raises(ValueError, match="returned 0"):
-            tors.chunk_to_budget(raises_text, word_counter, max_tokens=8)
-    # the offsets twin is unaffected (it tolerates 0-measure sentences)
-    spans = word_offsets("Paragraph one.\n\nParagraph two.")
-    chunks = tors.chunk_to_offsets("Paragraph one.\n\nParagraph two.", spans, max_tokens=8)
-    assert_full_contract("Paragraph one.\n\nParagraph two.", chunks, 8, word_counter, spans=spans)
+        for budget in (1, 2, 8):
+            chunks = tors.chunk_to_budget(ok_text, word_counter, max_tokens=budget)
+            assert_full_contract(ok_text, chunks, budget, word_counter)
+            assert "".join(ok_text[s:e] for s, e in chunks) == ok_text
+    # The callback and offsets twins agree on multi-paragraph blank-line text
+    # when both measure the UAX #29 word model.
+    multi = "Paragraph one.\n\nParagraph two.\n\nParagraph three."
+    spans = word_offsets(multi)
+    for budget in (2, 4, 8):
+        for overlap in range(budget):
+            a = tors.chunk_to_offsets(multi, spans, max_tokens=budget, overlap=overlap)
+            b = tors.chunk_to_budget(multi, uax_counter, max_tokens=budget, overlap=overlap)
+            assert a == b
+            assert_full_contract(multi, a, budget, uax_counter, spans=spans)
+    # Pathological zero-returning counter on real text still fails loudly.
+    with pytest.raises(ValueError, match="returned 0"):
+        tors.chunk_to_budget(multi, lambda _: 0, max_tokens=8)
+
+
+def test_high_overlap_callback_count_scales_linearly() -> None:
+    """High overlap (overlap = max_tokens - 1) keeps counter invocations
+    O(segments) rather than Theta(n^2) on both word-fallback and
+    sentence-level inputs."""
+
+    def count_calls(n: int, unit: str) -> tuple[int, int]:
+        text = " ".join(unit for _ in range(n))
+        budget = max(2, n // 2)
+        overlap = budget - 1
+        calls = 0
+
+        def counter(span: str) -> int:
+            nonlocal calls
+            calls += 1
+            return len(span.split())
+
+        chunks = tors.chunk_to_budget(text, counter, max_tokens=budget, overlap=overlap)
+        assert_full_contract(text, chunks, budget, word_counter)
+        return len(chunks), calls
+
+    for unit in ("s.", "One."):
+        _, calls_small = count_calls(100, unit)
+        _, calls_large = count_calls(400, unit)
+        assert calls_large <= 8 * 400, (unit, calls_large)
+        assert calls_large / calls_small <= 6.0, (unit, calls_small, calls_large)
+
+
+def test_zero_overlap_unterminated_sentence_callback_payload_scales_linearly() -> None:
+    """A single long unterminated sentence with overlap=0 keeps total
+    bytes passed to the counter O(len(text)) rather than Theta(n^2)."""
+
+    def measure_payload(n_words: int) -> tuple[int, int]:
+        text = " ".join(["w"] * n_words)
+        budget = n_words - 1
+        payload = 0
+
+        def counter(span: str) -> int:
+            nonlocal payload
+            payload += len(span)
+            return len(span.split())
+
+        chunks = tors.chunk_to_budget(text, counter, max_tokens=budget, overlap=0)
+        assert_full_contract(text, chunks, budget, word_counter)
+        assert "".join(text[s:e] for s, e in chunks) == text
+        return len(text), payload
+
+    len_small, payload_small = measure_payload(400)
+    len_large, payload_large = measure_payload(1600)
+    assert payload_small <= 12 * len_small, (payload_small, len_small)
+    assert payload_large <= 12 * len_large, (payload_large, len_large)
+    assert payload_large / payload_small <= 6.0, (payload_small, payload_large)
+
+
+def test_offsets_high_overlap_matches_callback_twin() -> None:
+    """The two-pointer offsets packer matches the callback twin verbatim
+    under maximal overlap on both sentence and word-fallback inputs."""
+    for text in (" ".join("s." for _ in range(80)), " ".join("One." for _ in range(80))):
+        spans = word_offsets(text)
+        budget = 40
+        overlap = budget - 1
+        via_offsets = tors.chunk_to_offsets(text, spans, max_tokens=budget, overlap=overlap)
+        via_budget = tors.chunk_to_budget(text, uax_counter, max_tokens=budget, overlap=overlap)
+        assert via_offsets == via_budget
+        assert_full_contract(text, via_offsets, budget, uax_counter, spans=spans)
 
 
 # ---- the offsets twin: realistic HuggingFace-style shapes ------------------------
@@ -1441,9 +1510,7 @@ def test_realistic_hf_offsets_with_whitespace_and_newline_gaps() -> None:
     tokens. Packing + full contract must hold, and the offsets spelling
     must agree with the counter spelling when BOTH measure the same
     model (the UAX #29 span model: uax_counter is word_offsets as a
-    callable) -- the docs' 'same contract' claim. The text uses single
-    newlines: the blank-line shape that makes the counter twin raise is
-    pinned in test_sentences_differing_only_by_trailing_whitespace_runs."""
+    callable) -- the docs' 'same contract' claim."""
     text = "Hello world!\nThe quick brown fox jumps over the lazy dog."
     spans = word_offsets(text)  # whitespace untokenized: gaps, incl. newlines
     for budget in (2, 3, 5, 8):

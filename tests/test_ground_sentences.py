@@ -207,11 +207,13 @@ class TestMaxChars:
         with pytest.raises(ValueError):
             ground_sentences("some text here.", "text", max_chars=0)
 
-    def test_negative_max_chars_is_rejected(self) -> None:
-        # A negative budget fails the usize conversion, the same behavior
-        # highlight's max_chars int parameter shows (the family shape).
-        with pytest.raises((ValueError, OverflowError)):
+    def test_negative_and_oversized_max_chars_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_chars"):
             ground_sentences("some text here.", "text", max_chars=-1)
+        with pytest.raises(ValueError, match="max_chars"):
+            ground_sentences("some text here.", "text", max_chars=2**100)
+        with pytest.raises(TypeError):
+            ground_sentences("some text here.", "text", max_chars=True)  # type: ignore[arg-type]
 
 
 class TestDegenerateInputs:

@@ -730,7 +730,7 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
     r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@")
+_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@")
 
 #: The password-family parameter names, from the live module's
 #: ``_CRED_PARAM_NAMES`` (``sslpassword`` is the client-TLS key's
@@ -1147,22 +1147,53 @@ def reference_scrub_log_text_once(
 
 _SECRET_VENDOR_ROWS: tuple[tuple[str, tuple[object, ...]], ...] = (
     ("github_pat_", ("run", "key", 22)),
-    ("AKIA", ("run", "aws", 16)),
-    ("ASIA", ("run", "aws", 16)),
-    ("pat", ("split", 14, ".", 64, "alnum", "hex")),
-    ("SG.", ("split", 22, ".", 43, "key", "key")),
-    ("whsec_", ("run", "whsec", 24)),
-    ("whsk_", ("run", "whsk", 24)),
-    ("hf_", ("run", "alnum", 20)),
+    ("glagent-", ("run", "key", 20)),
+    ("glsoat-", ("run", "key", 20)),
+    ("glffct-", ("run", "key", 20)),
+    ("glpat-", ("run", "key", 20)),
+    ("glrtr-", ("run", "key", 20)),
+    ("glcbt-", ("run", "key", 20)),
+    ("glptt-", ("run", "key", 20)),
+    ("glimt-", ("run", "key", 20)),
+    ("gloas-", ("run", "key", 20)),
+    ("glft-", ("run", "key", 20)),
+    ("gldt-", ("run", "key", 20)),
+    ("glrt-", ("run", "key", 20)),
+    ("glwt-", ("run", "key", 20)),
     ("gsk_", ("run", "alnum", 20)),
-    ("npm_", ("run", "alnum", 36)),
-    ("pypi-AgE", ("run", "key", 50)),
+    ("sk-svcacct-", ("run", "key", 20)),
+    ("sk-proj-", ("run", "key", 20)),
     ("sk_live_", ("run", "alnum", 24)),
     ("sk_test_", ("run", "alnum", 24)),
-    ("rk_live_", ("run", "alnum", 24)),
-    ("rk_test_", ("run", "alnum", 24)),
+    ("sk-ant-", ("run", "key", 20)),
+    ("sk-", ("run", "key", 20)),
+    ("pypi-AgE", ("run", "key", 50)),
     ("pk_live_", ("run", "alnum", 24)),
     ("pk_test_", ("run", "alnum", 24)),
+    ("pat", ("split", 14, ".", 64, "alnum", "hex")),
+    ("AccountKey=", ("run", "whsk", 40)),
+    ("AIza", ("run", "key", 35)),
+    ("AKIA", ("run", "aws", 16)),
+    ("ASIA", ("run", "aws", 16)),
+    ("azxdev_", ("run", "key", 20)),
+    ("ak-", ("run", "key", 20)),
+    ("fw-", ("run", "key", 20)),
+    ("fw_", ("run", "key", 20)),
+    ("whsec_", ("run", "whsec", 24)),
+    ("whsk_", ("run", "whsk", 24)),
+    ("wk-", ("run", "key", 20)),
+    ("wd-", ("run", "key", 43)),
+    ("w-", ("run", "key", 43)),
+    ("cn-", ("split", 12, ".", 43, "key", "key")),
+    ("cn-", ("run", "key", 20)),
+    ("xai-", ("run", "key", 20)),
+    ("ya29.", ("run", "key", 20)),
+    ("npm_", ("run", "alnum", 36)),
+    ("hf_", ("run", "alnum", 20)),
+    ("SG.", ("split", 22, ".", 43, "key", "key")),
+    ("rk_live_", ("run", "alnum", 24)),
+    ("rk_test_", ("run", "alnum", 24)),
+    ("_gitlab_session=", ("run", "whsk", 40)),
 )
 
 def _secret_class(name: str) -> frozenset[str]:
@@ -1236,6 +1267,28 @@ def _secret_match_end_at(
                 tail = _secret_run_end(s, i + 4, _SECRET_B62)
                 if tail - (i + 4) >= 36:
                     return tail
+        # jwt_token: case-insensitive `Bearer` + ASCII whitespace + `eyJ`
+        # followed by three dot-separated key-tail segments.
+        if s[i : i + 6].lower() == "bearer":
+            j = i + 6
+            while j < len(s) and s[j] in " \t\r\n":
+                j += 1
+            if j > i + 6 and s.startswith("eyJ", j):
+                k = j + 3
+                ok = True
+                for seg in range(3):
+                    seg_end = _secret_run_end(s, k, _SECRET_KEY_TAIL)
+                    if seg_end == k:
+                        ok = False
+                        break
+                    k = seg_end
+                    if seg < 2:
+                        if k >= len(s) or s[k] != ".":
+                            ok = False
+                            break
+                        k += 1
+                if ok:
+                    return k
     if defaults:
         # slack_token: case-insensitive xox[abprso]- (digit-run + -)+ alnum+.
         # The dash at +4 opens the arm; a non-xox head there (PEM's own dash

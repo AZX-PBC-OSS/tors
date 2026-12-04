@@ -703,6 +703,21 @@ class TestArgumentContracts:
         for mode in ("nfkc_invisible", "nfkc_renderless"):
             assert tors.fold_with_offsets("\u3002", mode=mode, fold_fullstop=True).text == "."
 
+    def test_negative_and_oversized_max_chars_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_chars"):
+            tors.fold_with_offsets("abc", max_chars=-1)
+        with pytest.raises(ValueError, match="max_chars"):
+            tors.fold_with_offsets("abc", max_chars=2**100)
+        with pytest.raises(TypeError):
+            tors.fold_with_offsets("abc", max_chars=True)  # type: ignore[arg-type]
+
+    def test_unfold_spans_refuses_unbounded_iterators(self) -> None:
+        import itertools
+
+        folded = tors.fold_with_offsets("a\u200bb", mode="minimal")
+        with pytest.raises(ValueError, match="too many items"):
+            tors.unfold_spans(folded, itertools.repeat((0, 1)))
+
 
 # A lone surrogate is a code point no UTF-8 view can encode; ``\ud800`` (high)
 # and ``\udc00`` (low) are the two halves of the range.
