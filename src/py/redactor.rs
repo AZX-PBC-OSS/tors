@@ -10,7 +10,7 @@
 //! `PyString` back on the identity lane), `contains`'s is a single `bool`,
 //! `find_spans`/`scrub_report` marshal O(spans) small dicts, and
 //! `scrub_folded` marshals one string (the fold itself runs detached,
-//! `fold_impl`).
+//! `fold_impl`) while `contains_folded`'s answer is a single `bool`.
 //!
 //! The spec parsers below are strict: an unknown rule field, an unknown
 //! charset/boundary/replacement spelling, a non-sequence list parameter, or
@@ -28,7 +28,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyMapping, PyString};
 
 use crate::fold_impl;
-use crate::py::_borrow::bounded_str_list;
+use crate::py::_borrow::{bounded_str_list, quoted_names};
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, KeyMatch, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode,
@@ -156,7 +156,7 @@ fn parse_charset(obj: &Bound<'_, PyAny>) -> PyResult<Charset> {
         return Charset::from_name(&name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "charset must be one of ({}), not {name:?}",
-                quoted(&Charset::NAMES)
+                quoted_names(&Charset::NAMES)
             ))
         });
     }
@@ -172,7 +172,7 @@ fn parse_boundary(obj: &Bound<'_, PyAny>) -> PyResult<Boundary> {
         return Boundary::from_name(&name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "boundary must be one of ({}), not {name:?}",
-                quoted(&Boundary::NAMES)
+                quoted_names(&Boundary::NAMES)
             ))
         });
     }
@@ -328,17 +328,9 @@ fn parse_validator(obj: &Bound<'_, PyAny>) -> PyResult<Validator> {
     Validator::from_name(&name).ok_or_else(|| {
         PyValueError::new_err(format!(
             "validator must be one of ({}), not {name:?}",
-            quoted(&Validator::NAMES)
+            quoted_names(&Validator::NAMES)
         ))
     })
-}
-
-fn quoted(names: &[&str]) -> String {
-    names
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 // --- one rule --------------------------------------------------------------
@@ -427,7 +419,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                 Some(name) => RedactTarget::from_name(&name).ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "redact_target must be one of ({}), not {name:?}",
-                        quoted(&RedactTarget::NAMES)
+                        quoted_names(&RedactTarget::NAMES)
                     ))
                 })?,
             };
@@ -463,7 +455,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                 Some(name) => KeyMatch::from_name(&name).ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "key_match must be one of ({}), not {name:?}",
-                        quoted(&KeyMatch::NAMES)
+                        quoted_names(&KeyMatch::NAMES)
                     ))
                 })?,
             };
@@ -479,7 +471,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                             Anchor::from_name(&name).ok_or_else(|| {
                                 PyValueError::new_err(format!(
                                     "anchors entries must be one of ({}), not {name:?}",
-                                    quoted(&Anchor::NAMES)
+                                    quoted_names(&Anchor::NAMES)
                                 ))
                             })
                         })
@@ -498,7 +490,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                             QuoteMode::from_name(&name).ok_or_else(|| {
                                 PyValueError::new_err(format!(
                                     "quote_modes entries must be one of ({}), not {name:?}",
-                                    quoted(&QuoteMode::NAMES)
+                                    quoted_names(&QuoteMode::NAMES)
                                 ))
                             })
                         })
@@ -679,13 +671,7 @@ impl CompiledRedactor {
         fold_fullstop: Option<bool>,
         max_chars: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let mode = fold_impl::Mode::from_name(mode).ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "mode must be one of ({}), not {mode:?}",
-                quoted(fold_impl::MODE_NAMES)
-            ))
-        })?;
-        let fold_fullstop = fold_fullstop.unwrap_or_else(|| mode.folds_fullstop());
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
         let s = text.to_str()?;
         let result = py.detach(|| {
             self.core
@@ -702,6 +688,42 @@ impl CompiledRedactor {
             Ok(out.into_pyobject(py)?.into_any().unbind())
         }
     }
+
+    /// `contains_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
+    /// max_chars=None)`: does any rule fire over the folded text? The fire
+    /// predicate behind `scrub_folded`, answered at the first surviving
+    /// candidate instead of splicing.
+    #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
+    fn contains_folded(
+        &self,
+        py: Python<'_>,
+        text: Bound<'_, PyString>,
+        mode: &str,
+        fold_fullstop: Option<bool>,
+        max_chars: Option<usize>,
+    ) -> PyResult<bool> {
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
+        let s = text.to_str()?;
+        py.detach(|| self.core.contains_folded(s, mode, fold_fullstop, max_chars))
+            .map_err(value_error)
+    }
+}
+
+/// The `mode`/`fold_fullstop` pair a folded scan runs under: `None`
+/// `fold_fullstop` means the mode's own default, and an unknown mode refuses
+/// with the fold surface's name list. Both folded entry points parse through
+/// here so their signatures and refusals cannot drift apart.
+fn fold_options(mode: &str, fold_fullstop: Option<bool>) -> PyResult<(fold_impl::Mode, bool)> {
+    let parsed = fold_impl::Mode::from_name(mode).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "mode must be one of ({}), not {mode:?}",
+            quoted_names(fold_impl::MODE_NAMES)
+        ))
+    })?;
+    Ok((
+        parsed,
+        fold_fullstop.unwrap_or_else(|| parsed.folds_fullstop()),
+    ))
 }
 
 fn render_span(py: Python<'_>, span: redactor_impl::SpanInfo) -> PyResult<Py<PyAny>> {
@@ -735,7 +757,7 @@ impl CompiledKeyMatcher {
         let mode = KeyMode::from_name(match_mode).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "match_mode must be one of ({}), not {match_mode:?}",
-                quoted(&KeyMode::NAMES)
+                quoted_names(&KeyMode::NAMES)
             ))
         })?;
         let keys = str_sequence("CompiledKeyMatcher", "keys", keys)?;

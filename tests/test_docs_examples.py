@@ -662,6 +662,19 @@ class TestCompiledRedactorExamples:
             == "***"
         )
 
+    def test_cennan_contains_folded_example(self) -> None:
+        cennan = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"
+                )
+            ]
+        )
+        token = "w-\u200b" + "a" * 32
+        assert cennan.contains(token) is False
+        assert cennan.contains_folded(token, mode="ascii_printable") is True
+        assert cennan.contains_folded("nothing \u200bhere", mode="ascii_printable") is False
+
 
 class TestCompiledKeyMatcherExamples:
     """docs/api.md's CompiledKeyMatcher section, pinned literal by literal."""

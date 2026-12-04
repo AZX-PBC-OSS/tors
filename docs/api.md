@@ -2614,6 +2614,14 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
+    def contains_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> bool: ...
 ```
 
 A declarative redaction spec compiled once, scanned in strict O(n). This
@@ -2926,7 +2934,8 @@ returns `{"text", "counts", "spans"}`, all three keys present every
 time: `text` is exactly `scrub`'s output, `counts` is the per-rule
 redaction count (absent rules omitted, only winners counted), and
 `spans` is the same list `find_spans` returns. `scrub_folded` is the
-fold-then-detect-then-splice path, below.
+fold-then-detect-then-splice path, below; `contains_folded` is its fire
+predicate, answered without building the output.
 
 A span names what a rule MATCHED, which is not always the byte range its
 replacement rewrote: a context rule with `redact_target="value"` whose
@@ -3030,6 +3039,39 @@ cennan.scrub_folded(token, mode="ascii_printable")
 # '***'  (folded, detected, and the ORIGINAL span spliced)
 cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
 # '***'
+```
+
+### `contains_folded`
+
+`contains_folded` takes `scrub_folded`'s arguments and answers its **fire
+predicate**: `True` as soon as one candidate survives the allowlist and
+validator filters, `False` otherwise. It folds once and answers without
+splicing, so it is the cheap question when the caller only needs to know
+whether the text carries anything to redact. Parity with `scrub_folded` is
+exact, not a text difference: a rule whose replacement reproduces its match
+still answers `True`, and a candidate whose validator rejects the
+**original** text answers `False` (the validators never see the folded
+bytes). Two consequences worth naming:
+
+- the predicate answers per the first surviving candidate, so a stage that
+  fires stops the scan before later stages run;
+- `max_chars` and `fold_fullstop` refuse exactly as they do in
+  `scrub_folded` (`ValueError`), because the fold is the same call.
+
+```python
+import tors
+from tors import Rule
+
+cennan = tors.CompiledRedactor([
+    Rule.prefix("cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"),
+])
+token = "w-\u200b" + "a" * 32
+cennan.contains(token)
+# False  (the raw bytes do not match the grammar)
+cennan.contains_folded(token, mode="ascii_printable")
+# True   (one fold, no splice: the evasion is revealed and the rule fires)
+cennan.contains_folded("nothing \u200bhere", mode="ascii_printable")
+# False
 ```
 
 ## `tors.CompiledKeyMatcher`

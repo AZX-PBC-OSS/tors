@@ -87,6 +87,9 @@
 //! and only then filter, resolve and splice — so an evasion fold can reveal a
 //! secret but can never rewrite unrelated output. (A pure-ASCII input folds
 //! to itself, and the plain staged pipeline runs: there is nothing to unfold.)
+//! `contains_folded` is the same fold-then-detect lane answering only the
+//! fire predicate: one fold serves every stage, because a stage that fires
+//! nothing splices nothing.
 //!
 //! # Caps
 //!
@@ -2229,6 +2232,55 @@ impl CompiledRedactor {
         }
         out.push_str(&text[cursor..]);
         Ok(Some(out))
+    }
+
+    /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
+    /// fire predicate without the splice: `fold_fullstop` and `max_chars` are
+    /// enforced exactly as there, and the first surviving candidate answers.
+    ///
+    /// The fold runs once for stages `0..=3`: no surviving candidate means no
+    /// stage spliced, so every later stage would fold the same bytes. The
+    /// offset map is built on the first candidate only, and that candidate is
+    /// mapped back onto the ORIGINAL `text` before its allowlist/validator
+    /// filter runs, so a validator that rejects on the original capture
+    /// answers `false` here exactly as it does in `scrub_folded`.
+    pub fn contains_folded(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+    ) -> Result<bool> {
+        let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
+            .map_err(RedactorError::from_fold)?;
+        if folded.text.as_ref() == text {
+            // The identity fold: folded and original coordinates coincide, so
+            // the direct fire predicate answers with no offset tables.
+            return Ok(self.contains(text));
+        }
+        let folded_text = folded.text.as_ref();
+        let mut mapper = None;
+        let mut scan = ValidatorScan::default();
+        for stage in 0..=3u8 {
+            for (index, rule) in self.rules.iter().enumerate() {
+                if rule.stage != stage {
+                    continue;
+                }
+                let mut keep = |candidate: &Candidate| {
+                    let mapped = mapper
+                        .get_or_insert_with(|| FoldedMapper::new(text, &folded))
+                        .map(candidate);
+                    match self.filter(&mapped, text, &mut scan) {
+                        Verdict::Keep => Verdict::Stop,
+                        verdict => verdict,
+                    }
+                };
+                if !rule_candidates(rule, index, folded_text, &self.salt, &mut keep).is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The surviving candidates of one stage, filters applied.
@@ -5470,6 +5522,189 @@ mod tests {
                 .scrub_folded("nothing here", fold_impl::Mode::NfkcInvisible, true, None)
                 .expect("runs"),
             "nothing here"
+        );
+    }
+
+    // --- folded fire predicate ----------------------------------------------
+
+    /// Did `scrub_folded` fire? Observable because the spec's replacement is
+    /// `Drop`: dropping a non-empty match always changes the text.
+    fn dropping(redactor: &CompiledRedactor, text: &str, mode: fold_impl::Mode) -> bool {
+        redactor
+            .scrub_folded(text, mode, false, None)
+            .expect("runs")
+            != text
+    }
+
+    #[test]
+    fn contains_folded_matches_scrub_folded_across_modes_and_stages() {
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.replace = Some(Replace::Drop);
+        // Stage 0 never matches, so stage 1 must reach the SAME single fold.
+        let mut later = prefix("later", &["ak-"], 4);
+        later.stage = 1;
+        later.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk, later]);
+
+        let cases = [
+            ("sk-abc12345", fold_impl::Mode::AsciiPrintable),
+            ("sk-\u{200b}abc12345", fold_impl::Mode::AsciiPrintable),
+            (
+                "sk-\u{200b}abc12345",
+                fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+            ),
+            ("ak-\u{200b}abc12345", fold_impl::Mode::AsciiPrintable),
+            (
+                "ak-abc12345",
+                fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+            ),
+            ("nothing \u{200b}here", fold_impl::Mode::AsciiPrintable),
+            ("sk-ab", fold_impl::Mode::AsciiPrintable),
+            ("", fold_impl::Mode::AsciiPrintable),
+        ];
+        for (text, mode) in cases {
+            assert_eq!(
+                redactor
+                    .contains_folded(text, mode, false, None)
+                    .expect("runs"),
+                dropping(&redactor, text, mode),
+                "contains_folded disagrees with scrub_folded on {text:?} in {mode:?}"
+            );
+        }
+        // The identity-fold lane answers exactly `contains`.
+        for text in ["sk-abc12345", "ak-abc12345", "nothing here", "sk-ab"] {
+            assert_eq!(
+                redactor
+                    .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                    .expect("runs"),
+                redactor.contains(text),
+                "the identity fold did not delegate to contains for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
+        // The replacement reproduces the match, so `scrub_folded` returns the
+        // input unchanged while the rule demonstrably fires.
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.replace = Some(Replace::Literal("sk-abc12345".to_owned()));
+        let redactor = compile(vec![sk]);
+        let text = "sk-abc12345";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs"),
+            text
+        );
+        assert!(
+            redactor
+                .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs")
+        );
+        assert!(redactor.contains(text));
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn contains_folded_validates_the_unfolded_original() {
+        // Superscript digits fold to ASCII under NFKC, so the folded text
+        // holds a Luhn-valid 16-digit run. The candidate maps back to the
+        // superscript span, where `luhn` rejects the non-digit bytes, so the
+        // rule must not fire — exactly as in `scrub_folded`.
+        let mut card = rule(
+            "card",
+            RuleSpecKind::Segment {
+                segments: vec![run(Charset::Digits, 16, Some(16))],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        card.validator = Some(Validator::Luhn);
+        card.replace = Some(Replace::Drop);
+        let redactor = compile(vec![card]);
+        let text = format!("\u{2074}{}", "\u{b9}".repeat(15));
+        assert!(!dropping(&redactor, &text, fold_impl::Mode::NfkcInvisible));
+        assert!(
+            !redactor
+                .contains_folded(&text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+        // The control: the same digits as ASCII DO fire through the same rule.
+        let ascii = "4111111111111111";
+        assert!(dropping(&redactor, ascii, fold_impl::Mode::NfkcInvisible));
+        assert!(
+            redactor
+                .contains_folded(ascii, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+    }
+
+    #[test]
+    fn contains_folded_enforces_the_fold_arguments() {
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        let tight = redactor
+            .contains_folded(
+                "sk-abc12345",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                Some(4),
+            )
+            .expect_err("max_chars refuses");
+        assert!(tight.message().contains("max_chars"), "{}", tight.message());
+        let fullstop = redactor
+            .contains_folded("x", fold_impl::Mode::AsciiPrintable, true, None)
+            .expect_err("fold_fullstop refuses");
+        assert!(
+            fullstop.message().contains("fold_fullstop"),
+            "{}",
+            fullstop.message()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn contains_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() {
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk]);
+        for text in [
+            "sk-\u{3164}abc12345",
+            "sk-ab\u{130}cdef",
+            "sk-ab\u{131}cdef",
+        ] {
+            for mode in [
+                fold_impl::Mode::NfkcInvisible,
+                fold_impl::Mode::NfkcRenderless,
+            ] {
+                assert_eq!(
+                    redactor
+                        .contains_folded(text, mode, true, None)
+                        .expect("runs"),
+                    dropping(&redactor, text, mode),
+                    "contains_folded disagrees with scrub_folded on {text:?} in {mode:?}"
+                );
+            }
+            assert!(
+                !redactor
+                    .contains_folded(text, fold_impl::Mode::NfkcInvisible, true, None)
+                    .expect("runs"),
+                "nfkc_invisible must not see through {text:?}"
+            );
+            assert!(
+                redactor
+                    .contains_folded(text, fold_impl::Mode::NfkcRenderless, true, None)
+                    .expect("runs"),
+                "nfkc_renderless must see through {text:?}"
+            );
+        }
+        // Fullwidth `ｓｋ－` is `sk-` only after NFKC.
+        let fullwidth = "ｓｋ\u{ff0d}abc12345";
+        assert!(
+            redactor
+                .contains_folded(fullwidth, fold_impl::Mode::NfkcInvisible, true, None)
+                .expect("runs")
         );
     }
 

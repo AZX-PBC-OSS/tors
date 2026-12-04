@@ -898,6 +898,14 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
+    def contains_folded(
+        self,
+        text: str,
+        *,
+        mode: str = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> bool: ...
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
