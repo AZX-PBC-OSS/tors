@@ -79,6 +79,15 @@
 //! past it. Exceeding the cap is a `FoldError::MaxCharsExceeded`, which the
 //! pyo3 layer surfaces as `ValueError`.
 //!
+//! # Lone surrogates
+//!
+//! A Python `str` may hold lone surrogates (`U+D800`..=`U+DFFF`), which UTF-8
+//! cannot encode. The pyo3 boundary converts each one to a single `U+FFFD`
+//! (1:1, so Python character indices stay character indices) and hands the
+//! replacement positions in as a `PrintabilityMask`. `U+FFFD` is printable
+//! while the surrogate it replaced was not, so the `*_masked` entries classify
+//! masked positions as non-printable; plain Rust callers pass `&[]`.
+//!
 //! # Feature gating
 //!
 //! The table-only modes ride on the `redaction` feature (this module's
@@ -169,11 +178,56 @@ pub(crate) fn is_printable(c: char) -> bool {
     in_ranges(c as u32, PRINTABLE_RANGES)
 }
 
+/// [`is_printable`] over a position whose original scalar may have been a lone
+/// surrogate (`masked`): a surrogate is never printable, while the `U+FFFD`
+/// standing in for it is, so the mask must win over the replacement scalar.
+pub(crate) fn is_printable_with(c: char, masked: bool) -> bool {
+    !masked && is_printable(c)
+}
+
+/// Character (not byte) indices in a UTF-8 text whose original scalar was a
+/// lone surrogate: the pyo3 boundary's 1:1 neutralization record.
+///
+/// Each lone surrogate became `U+FFFD` there, so the text is valid UTF-8 and
+/// every later character keeps its Python index. Indices are ascending and
+/// duplicate-free; the mask is empty for every caller holding a plain `&str`
+/// (the Rust API, and every surrogate-free Python input).
+pub(crate) type PrintabilityMask<'a> = &'a [usize];
+
+/// A forward cursor over a [`PrintabilityMask`], asked once per character
+/// index in ascending order (every caller walks its text left to right).
+/// Sorted indices keep the mask's cost proportional to the number of
+/// surrogates rather than to the text, and the ordinary empty mask is one
+/// pointer comparison per character.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskCursor<'a> {
+    mask: PrintabilityMask<'a>,
+    next: usize,
+}
+
+impl<'a> MaskCursor<'a> {
+    pub(crate) fn new(mask: PrintabilityMask<'a>) -> Self {
+        Self { mask, next: 0 }
+    }
+
+    /// Whether the character at `index` is masked. Callers visit indices in
+    /// ascending order; an index a walk skipped past is stepped over rather
+    /// than reported on a later character.
+    pub(crate) fn masked(&mut self, index: usize) -> bool {
+        while self.next < self.mask.len() && self.mask[self.next] < index {
+            self.next += 1;
+        }
+        self.next < self.mask.len() && self.mask[self.next] == index
+    }
+}
+
 /// Whether `c` renders nothing: non-printable, default-ignorable, or one of
-/// the printable-but-blank fillers and combining joiners.
-fn is_renderless(c: char) -> bool {
+/// the printable-but-blank fillers and combining joiners. `masked` marks a
+/// position whose original scalar was a lone surrogate, which renders nothing
+/// whatever printable replacement now occupies the index.
+fn is_renderless(c: char, masked: bool) -> bool {
     let cp = c as u32;
-    !is_printable(c)
+    !is_printable_with(c, masked)
         || is_default_ignorable(c)
         || NON_DI_BLANK_FILLERS.contains(&cp)
         || NON_DI_JOINERS.contains(&cp)
@@ -215,12 +269,16 @@ impl StripMode {
         }
     }
 
-    /// Whether the mode drops `c`.
-    fn strips(self, c: char) -> bool {
+    /// Whether the mode drops `c` at a position whose original scalar may have
+    /// been a lone surrogate (`masked`). Only `renderless` reasons from
+    /// printability, so only it consults the mask: a surrogate is not in the
+    /// `minimal` or `default_ignorable` sets, and those modes keep it as its
+    /// `U+FFFD` replacement.
+    fn strips(self, c: char, masked: bool) -> bool {
         match self {
             StripMode::Minimal => is_minimal(c),
             StripMode::DefaultIgnorable => is_default_ignorable(c),
-            StripMode::Renderless => is_renderless(c),
+            StripMode::Renderless => is_renderless(c, masked),
         }
     }
 }
@@ -351,15 +409,30 @@ fn check_cap(count: usize, max_chars: Option<usize>) -> Result<(), FoldError> {
 /// crate's `Cow` identity convention (`Cow::Borrowed` exactly when nothing
 /// was dropped, so the pyo3 layer returns the original `str` object).
 pub fn strip_invisible(text: &str, mode: StripMode) -> Cow<'_, str> {
-    let drops = |c: char| mode.strips(c);
-    let Some((first, _)) = text.char_indices().find(|&(_, c)| drops(c)) else {
+    strip_invisible_masked(text, mode, &[])
+}
+
+/// [`strip_invisible`] over text carrying a [`PrintabilityMask`]: the masked
+/// positions (neutralized lone surrogates) classify as non-printable.
+pub(crate) fn strip_invisible_masked<'a>(
+    text: &'a str,
+    mode: StripMode,
+    mask: PrintabilityMask<'_>,
+) -> Cow<'a, str> {
+    let mut cursor = MaskCursor::new(mask);
+    let mut drops = |index: usize, c: char| mode.strips(c, cursor.masked(index));
+    let Some((first_index, (first, _))) = text
+        .char_indices()
+        .enumerate()
+        .find(|&(index, (_, c))| drops(index, c))
+    else {
         return Cow::Borrowed(text);
     };
     // `first` is a `char_indices` offset: a char boundary by construction.
     let mut out = String::with_capacity(text.len());
     out.push_str(&text[..first]);
-    for c in text[first..].chars() {
-        if !drops(c) {
+    for (index, c) in text[first..].chars().enumerate() {
+        if !drops(first_index + index, c) {
             out.push(c);
         }
     }
@@ -371,8 +444,16 @@ pub fn strip_invisible(text: &str, mode: StripMode) -> Cow<'_, str> {
 /// !c.is_whitespace()`? Empty and all-invisible/all-space text answers
 /// `false`.
 pub fn has_visible_ink(text: &str) -> bool {
+    has_visible_ink_masked(text, &[])
+}
+
+/// [`has_visible_ink`] over text carrying a [`PrintabilityMask`]: a masked
+/// position renders nothing even though its `U+FFFD` replacement would.
+pub(crate) fn has_visible_ink_masked(text: &str, mask: PrintabilityMask<'_>) -> bool {
+    let mut cursor = MaskCursor::new(mask);
     text.chars()
-        .any(|c| !is_renderless(c) && !c.is_whitespace())
+        .enumerate()
+        .any(|(index, c)| !is_renderless(c, cursor.masked(index)) && !c.is_whitespace())
 }
 
 /// `tors.fold_with_offsets`'s core: fold `text` under `mode`, reporting each
@@ -389,13 +470,42 @@ pub fn fold_with_offsets(
     max_chars: Option<usize>,
     with_offsets: bool,
 ) -> Result<Folded<'_>, FoldError> {
+    fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, with_offsets, &[])
+}
+
+/// [`fold_with_offsets`] over text carrying a [`PrintabilityMask`]: the masked
+/// positions (neutralized lone surrogates) fold as non-printable, and the
+/// output is valid UTF-8 (`U+FFFD` where a mode keeps them) with exact 1:1
+/// source indices.
+pub(crate) fn fold_with_offsets_masked<'a>(
+    text: &'a str,
+    mode: Mode,
+    fold_fullstop: bool,
+    max_chars: Option<usize>,
+    with_offsets: bool,
+    mask: PrintabilityMask<'_>,
+) -> Result<Folded<'a>, FoldError> {
     if fold_fullstop && !mode.folds_fullstop() {
         return Err(FoldError::FullstopRequiresNfkc);
     }
     match mode {
-        Mode::Strip(strip) => fold_table(text, |c| strip.strips(c), max_chars, with_offsets),
+        Mode::Strip(strip) => fold_table(
+            text,
+            mask,
+            |c, masked| strip.strips(c, masked),
+            max_chars,
+            with_offsets,
+        ),
         Mode::AsciiPrintable => {
-            fold_table(text, |c| !is_ascii_printable(c), max_chars, with_offsets)
+            // A neutralized surrogate is `U+FFFD`, which this mode drops as
+            // any other non-ASCII scalar: the mask cannot change the answer.
+            fold_table(
+                text,
+                &[],
+                |c, _| !is_ascii_printable(c),
+                max_chars,
+                with_offsets,
+            )
         }
         #[cfg(feature = "fold")]
         Mode::NfkcInvisible => fold_nfkc(
@@ -404,6 +514,9 @@ pub fn fold_with_offsets(
             fold_fullstop,
             max_chars,
             with_offsets,
+            // `nfkc_invisible` never reasons from printability, so it never
+            // consults the mask (a surrogate is not a minimal scalar).
+            &[],
         ),
         #[cfg(feature = "fold")]
         Mode::NfkcRenderless => fold_nfkc(
@@ -412,34 +525,52 @@ pub fn fold_with_offsets(
             fold_fullstop,
             max_chars,
             with_offsets,
+            mask,
         ),
     }
 }
 
 /// The table modes' fold: drop every scalar `drops` accepts, mapping each
-/// kept output character back to its input index.
-fn fold_table(
-    text: &str,
-    drops: impl Fn(char) -> bool,
+/// kept output character back to its input index. `drops` takes the mask's
+/// answer for the character's index so a [`PrintabilityMask`] can override
+/// classification.
+fn fold_table<'a>(
+    text: &'a str,
+    mask: PrintabilityMask<'_>,
+    drops: impl Fn(char, bool) -> bool,
     max_chars: Option<usize>,
     with_offsets: bool,
-) -> Result<Folded<'_>, FoldError> {
+) -> Result<Folded<'a>, FoldError> {
     // The pure-ASCII fast path: no table mode rewrites an ASCII scalar, so
     // pure-ASCII input that drops nothing folds to itself — the input is
     // returned borrowed with no allocation and no offset vector. The cap is
     // checked first, before this early return, per the expansion contract.
-    if text.is_ascii() && !text.bytes().any(|b| drops(char::from(b))) {
-        check_cap(text.len(), max_chars)?;
-        return Ok(Folded {
-            text: Cow::Borrowed(text),
-            origins: None,
-            chars: text.len(),
-        });
+    // Its own cursor keeps the classification walk below starting from the
+    // first character.
+    if text.is_ascii() {
+        let mut cursor = MaskCursor::new(mask);
+        if !text
+            .bytes()
+            .enumerate()
+            .any(|(index, b)| drops(char::from(b), cursor.masked(index)))
+        {
+            check_cap(text.len(), max_chars)?;
+            return Ok(Folded {
+                text: Cow::Borrowed(text),
+                origins: None,
+                chars: text.len(),
+            });
+        }
     }
     // Locating the first dropped scalar first keeps the identity case
     // allocation-free for non-ASCII input too: nothing dropped means the
     // fold is the identity, and only the cap has to be measured.
-    let Some((first, _)) = text.char_indices().find(|&(_, c)| drops(c)) else {
+    let mut cursor = MaskCursor::new(mask);
+    let Some((first_index, (first, _))) = text
+        .char_indices()
+        .enumerate()
+        .find(|&(index, (_, c))| drops(c, cursor.masked(index)))
+    else {
         let chars = text.chars().count();
         check_cap(chars, max_chars)?;
         return Ok(Folded {
@@ -449,7 +580,7 @@ fn fold_table(
         });
     };
     let prefix = &text[..first];
-    let prefix_chars = prefix.chars().count();
+    let prefix_chars = first_index;
     check_cap(prefix_chars, max_chars)?;
     // Output-sensitive storage keeps a tiny max_chars cap ahead of allocation,
     // including when every input scalar is dropped.
@@ -458,7 +589,7 @@ fn fold_table(
     let mut origins = with_offsets.then(|| (0..prefix_chars).collect::<Vec<_>>());
     let mut kept = prefix_chars;
     for (offset, c) in text[first..].chars().enumerate() {
-        if drops(c) {
+        if drops(c, cursor.masked(prefix_chars + offset)) {
             continue;
         }
         check_cap(kept + 1, max_chars)?;
@@ -503,11 +634,13 @@ impl NfkcRules {
         }
     }
 
-    /// Whether the mode drops `c` on input.
-    fn drops(self, c: char) -> bool {
+    /// Whether the mode drops `c` on input. `masked` marks a position whose
+    /// original scalar was a lone surrogate; only the renderless rule set
+    /// reasons from printability and so consults it.
+    fn drops(self, c: char, masked: bool) -> bool {
         match self {
             NfkcRules::Invisible => is_minimal(c),
-            NfkcRules::Renderless => is_renderless(c),
+            NfkcRules::Renderless => is_renderless(c, masked),
         }
     }
 
@@ -539,13 +672,14 @@ impl NfkcRules {
 /// a Unicode normalization form, and `tors.nfkc` is the surface for the
 /// latter.
 #[cfg(feature = "fold")]
-fn fold_nfkc(
-    text: &str,
+fn fold_nfkc<'a>(
+    text: &'a str,
     rules: NfkcRules,
     fold_fullstop: bool,
     max_chars: Option<usize>,
     with_offsets: bool,
-) -> Result<Folded<'_>, FoldError> {
+    mask: PrintabilityMask<'_>,
+) -> Result<Folded<'a>, FoldError> {
     // Checked first, before the early return: the cap bounds the output even
     // when the fold is the identity.
     if rules.ascii_identity(text) {
@@ -564,9 +698,10 @@ fn fold_nfkc(
     // One reused buffer holds each scalar's expansion (at most 18 scalars in
     // UCD 16.0.0): no per-character allocation in the loop.
     let mut expansion = String::new();
+    let mut cursor = MaskCursor::new(mask);
     let mut chars = 0usize;
     for (index, c) in text.chars().enumerate() {
-        if rules.drops(c) {
+        if rules.drops(c, cursor.masked(index)) {
             continue;
         }
         expansion.clear();
@@ -574,8 +709,9 @@ fn fold_nfkc(
         for expanded in expansion.chars() {
             // NFKC may rewrite a scalar into a sequence: drop any expansion
             // product the rule set removes, so a blank cannot leak back in
-            // after the input scalar was kept.
-            if rules.drops_expansion_products() && rules.drops(expanded) {
+            // after the input scalar was kept. An expansion product is never a
+            // neutralized surrogate position, so it is unmasked.
+            if rules.drops_expansion_products() && rules.drops(expanded, false) {
                 continue;
             }
             let folded = if fold_fullstop && expanded == IDEOGRAPHIC_FULL_STOP {
@@ -1213,6 +1349,139 @@ mod tests {
                 fold_with_offsets("x", Mode::AsciiPrintable, true, None, false).unwrap_err(),
                 FoldError::FullstopRequiresNfkc
             );
+        }
+    }
+
+    /// The masked entries: a text where `U+FFFD` stands in for a neutralized
+    /// lone surrogate, so the mask (not the printable replacement) decides
+    /// classification. The pyo3 boundary builds this exact shape; these tests
+    /// pin the core half without Python.
+    mod masked {
+        use super::*;
+
+        #[test]
+        fn the_cursor_answers_only_the_masked_indices() {
+            let mut cursor = MaskCursor::new(&[1, 3]);
+            assert!(!cursor.masked(0));
+            assert!(cursor.masked(1));
+            assert!(cursor.masked(3));
+            assert!(!cursor.masked(4));
+            // An index the walk skipped past cannot resurface on a later one.
+            let mut cursor = MaskCursor::new(&[1]);
+            assert!(!cursor.masked(2));
+            assert!(!MaskCursor::new(&[]).masked(0));
+        }
+
+        #[test]
+        fn has_visible_ink_treats_masked_positions_as_invisible() {
+            assert!(!has_visible_ink_masked("\u{FFFD}", &[0]));
+            assert!(!has_visible_ink_masked("  \u{FFFD}\t", &[2]));
+            assert!(has_visible_ink_masked("\u{FFFD}a", &[0]));
+            // The literal scalar stays printable: the mask is positional.
+            assert!(has_visible_ink_masked("\u{FFFD}", &[]));
+            assert!(has_visible_ink_masked("\u{FFFD}\u{FFFD}", &[0]));
+        }
+
+        #[test]
+        fn strip_invisible_drops_masked_positions_only_where_printability_decides() {
+            assert_eq!(
+                strip_invisible_masked("a\u{FFFD}b", StripMode::Renderless, &[1]),
+                "ab"
+            );
+            assert_eq!(
+                strip_invisible_masked("a\u{FFFD}b", StripMode::Minimal, &[1]),
+                "a\u{FFFD}b"
+            );
+            assert_eq!(
+                strip_invisible_masked("a\u{FFFD}b", StripMode::DefaultIgnorable, &[1]),
+                "a\u{FFFD}b"
+            );
+            // Unmasked text keeps the literal scalar under every mode.
+            assert!(matches!(
+                strip_invisible_masked("plain", StripMode::Renderless, &[]),
+                Cow::Borrowed(_)
+            ));
+        }
+
+        #[test]
+        fn the_table_fold_drops_masked_positions_and_keeps_source_indices() {
+            let folded = fold_with_offsets_masked(
+                "a\u{FFFD}\u{FFFD}b",
+                Mode::Strip(StripMode::Renderless),
+                false,
+                None,
+                true,
+                &[1, 2],
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "ab");
+            assert_eq!(folded.origins.expect("offsets requested"), vec![0, 3]);
+            assert_eq!(folded.chars, 2);
+
+            // ascii_printable reaches the same answer without the mask.
+            let folded = fold_with_offsets_masked(
+                "a\u{FFFD}b",
+                Mode::AsciiPrintable,
+                false,
+                None,
+                true,
+                &[1],
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "ab");
+            assert_eq!(folded.origins.expect("offsets requested"), vec![0, 2]);
+        }
+
+        #[cfg(feature = "fold")]
+        #[test]
+        fn the_nfkc_folds_consult_the_mask_only_where_printability_decides() {
+            // nfkc_invisible drops the minimal set: a masked position is not
+            // minimal, so the core folds the neutralized text to itself. At
+            // this level the text *is* the input, so the identity lane returns
+            // it borrowed with no map; the pyo3 layer, which knows the original
+            // object still holds the surrogate, synthesizes the 1:1 map its
+            // source-coordinate callers need.
+            let folded = fold_with_offsets_masked(
+                "a\u{FFFD}b",
+                Mode::NfkcInvisible,
+                false,
+                None,
+                true,
+                &[1],
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "a\u{FFFD}b");
+            assert!(matches!(folded.text, Cow::Borrowed(_)));
+            assert_eq!(folded.origins, None);
+            assert_eq!(folded.chars, 3);
+
+            // nfkc_renderless drops every renderless position: the mask makes
+            // the replacement renderless, so it is dropped.
+            let folded = fold_with_offsets_masked(
+                "a\u{FFFD}b",
+                Mode::NfkcRenderless,
+                false,
+                None,
+                true,
+                &[1],
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "ab");
+            assert_eq!(folded.origins.expect("offsets requested"), vec![0, 2]);
+
+            // Unmasked, the literal replacement is printable and survives.
+            let folded = fold_with_offsets_masked(
+                "a\u{FFFD}b",
+                Mode::NfkcRenderless,
+                false,
+                None,
+                true,
+                &[],
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "a\u{FFFD}b");
+            assert!(matches!(folded.text, Cow::Borrowed(_)));
+            assert_eq!(folded.origins, None);
         }
     }
 }

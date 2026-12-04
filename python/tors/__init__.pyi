@@ -225,9 +225,12 @@ def finalize(text: str) -> tuple[str, str]: ...
 # unassigned/private-use) the same way. No edge strip: a scrubbed run at
 # either end becomes an edge space for the caller to strip.
 # tors.strip_controls(s, mode=m) is s exactly when s holds no scrubbed
-# character under m.
+# character under m. A lone surrogate is neutralized to U+FFFD at the
+# argument boundary: mode="nonprintable" collapses it with the surrounding
+# non-printable run, mode="c0" keeps the replacement (not a C0 control).
 #
-# GIL note: detached_transform's shape, the same as normalize.
+# GIL note: detached_transform_surrogate_safe's shape, the same as
+# normalize.
 def strip_controls(
     text: str,
     *,
@@ -480,9 +483,11 @@ class FoldedText:
     """A folded text plus its offset map back to the source string.
 
     Produced by ``fold_with_offsets``; frozen and not constructible.
-    ``origins`` is a fresh list on each access, or ``None`` when the fold is
-    the identity (folded indices are then source indices) or when
-    ``with_offsets=False`` was requested.
+    ``origins`` is a fresh list on each access, or ``None`` when the fold
+    reused the argument object (``.text is .original``, so folded indices are
+    source indices) or when ``with_offsets=False`` was requested. A
+    surrogate-bearing input carries the 1:1 map when offsets are requested:
+    its text is a fresh string, never the argument.
     """
 
     @property
@@ -494,10 +499,14 @@ class FoldedText:
     def __init__(self) -> NoReturn: ...
 
 # True iff the text holds a scalar that renders as something other than
-# whitespace: empty, all-invisible, and all-space text answer False.
+# whitespace: empty, all-invisible, and all-space text answer False. A lone
+# surrogate is not ink (neutralized 1:1 to U+FFFD, position classified
+# non-printable), while a literal U+FFFD stays printable.
 def has_visible_ink(text: str) -> bool: ...
 # Deletes every scalar the mode's table marks as invisible. Identity
 # return: tors.strip_invisible(s) is s exactly when nothing was stripped.
+# A lone surrogate is dropped by "renderless" and kept as U+FFFD by the
+# other two modes; such an input always returns a fresh valid-UTF-8 string.
 def strip_invisible(
     text: str,
     *,
@@ -511,7 +520,10 @@ def strip_invisible(
 # raises ValueError at the cap (checked inside the per-scalar NFKC expansion
 # loop, so an 18x U+FDFA expansion aborts instead of being materialized).
 # Pure-ASCII input that the mode drops nothing from reuses the argument as
-# .text (.text is text, .origins is None).
+# .text (.text is text, .origins is None). A lone surrogate is neutralized
+# 1:1 to U+FFFD and classified non-printable: the renderless/ascii modes drop
+# it, the remaining modes keep the replacement, .text is never the
+# surrogate-bearing argument, and requested origins carry the exact 1:1 map.
 def fold_with_offsets(
     text: str,
     *,

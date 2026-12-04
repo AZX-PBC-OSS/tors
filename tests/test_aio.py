@@ -242,8 +242,10 @@ class TestAwaitCorrectness:
             ("repair_json_diagnostics", ('{"a": 1,}',), {}),
             ("strip_controls", ("a\x00b\x7fc",), {}),
             ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
+            ("strip_controls", ("a\ud800b",), {"mode": "nonprintable"}),
             ("strip_invisible", ("a\u200bb\u00adc",), {}),
             ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
+            ("strip_invisible", ("a\ud800b",), {"mode": "renderless"}),
             ("scrub_pii", ("a@b.co +1 415 555 2671",), {}),
             (
                 "scrub_pii_report",
@@ -377,3 +379,34 @@ class TestFoldTwins:
         folded = asyncio.run(run())
         assert folded.text == "admin."
         assert folded.origins == [0, 1, 2, 3, 4, 7]
+
+    def test_the_surrogate_lane_crosses_the_async_twin(self) -> None:
+        # An adjacent high+low pair is two Python characters; the twin keeps
+        # both indices even though the async hop is a plain thread hop.
+        text = "a\ud800\udc00b"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(text, mode="renderless")
+
+        folded = asyncio.run(run())
+        assert folded.text == "ab"
+        assert folded.origins == [0, 3]
+        assert folded.original == text
+
+
+class TestSurrogateTwins:
+    def test_surrogate_bearing_text_crosses_every_surrogate_safe_twin(self) -> None:
+        text = "a\ud800b"
+
+        async def run() -> tuple[str, str, object]:
+            return (
+                await tors.aio.strip_invisible(text, mode="renderless"),
+                await tors.aio.strip_controls(text, mode="nonprintable"),
+                await tors.aio.fold_with_offsets(text, mode="renderless"),
+            )
+
+        stripped, scrubbed, folded = asyncio.run(run())
+        assert stripped == "ab"
+        assert scrubbed == "a b"
+        assert folded.text == "ab"
+        assert folded.origins == [0, 2]

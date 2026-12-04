@@ -34,6 +34,8 @@
 
 use std::borrow::Cow;
 
+use crate::fold_impl::{MaskCursor, PrintabilityMask, is_printable_with};
+
 /// The scrub modes `strip_controls` accepts.
 ///
 /// A separate closed type (the [`CONTROL_MODE_NAMES`] spelled alongside it)
@@ -72,11 +74,13 @@ impl ControlMode {
         }
     }
 
-    /// Whether `c` is in this mode's scrub set.
-    fn is_scrubbed(self, c: char) -> bool {
+    /// Whether `c` is in this mode's scrub set. `masked` marks a position
+    /// whose original scalar was a lone surrogate: it is not printable, while
+    /// the `U+FFFD` replacement now standing there is.
+    fn is_scrubbed(self, c: char, masked: bool) -> bool {
         match self {
             ControlMode::C0 => matches!(c, '\0'..='\x1f' | '\x7f'),
-            ControlMode::Nonprintable => !crate::fold_impl::is_printable(c),
+            ControlMode::Nonprintable => !is_printable_with(c, masked),
         }
     }
 }
@@ -91,16 +95,33 @@ impl ControlMode {
 ///   strip: `"a\x00"` becomes `"a "`, and edge whitespace is the caller's
 ///   `.strip()` to own, the way the three adopted call sites already do).
 pub fn strip_controls_mode(text: &str, mode: ControlMode) -> Cow<'_, str> {
-    let first = match text.char_indices().find(|&(_, c)| mode.is_scrubbed(c)) {
-        None => return Cow::Borrowed(text),
-        Some((byte_idx, _)) => byte_idx,
+    strip_controls_mode_masked(text, mode, &[])
+}
+
+/// [`strip_controls_mode`] over text carrying a [`PrintabilityMask`]: the
+/// masked positions (neutralized lone surrogates) join the non-printable run
+/// under `nonprintable`, while `c0` keeps them as their `U+FFFD` replacement
+/// (a surrogate is not a C0 control).
+pub(crate) fn strip_controls_mode_masked<'a>(
+    text: &'a str,
+    mode: ControlMode,
+    mask: PrintabilityMask<'_>,
+) -> Cow<'a, str> {
+    let mut cursor = MaskCursor::new(mask);
+    let mut scrubbed = |index: usize, c: char| mode.is_scrubbed(c, cursor.masked(index));
+    let Some((first_index, (first, _))) = text
+        .char_indices()
+        .enumerate()
+        .find(|&(index, (_, c))| scrubbed(index, c))
+    else {
+        return Cow::Borrowed(text);
     };
     // `first` is a `char_indices` offset: a char boundary by construction.
     let mut out = String::with_capacity(text.len());
     out.push_str(&text[..first]);
     let mut in_run = false;
-    for c in text[first..].chars() {
-        if mode.is_scrubbed(c) {
+    for (index, c) in text[first..].chars().enumerate() {
+        if scrubbed(first_index + index, c) {
             if !in_run {
                 out.push(' ');
                 in_run = true;
@@ -314,8 +335,34 @@ mod tests {
             0x09u32, 0x1f, 0x20, 0x7f, 0x85, 0xa0, 0x2028, 0x202e, 0x3000, 0x1f600,
         ] {
             let c = char::from_u32(cp).unwrap();
-            let scrubbed = ControlMode::Nonprintable.is_scrubbed(c);
+            let scrubbed = ControlMode::Nonprintable.is_scrubbed(c, false);
             assert_eq!(scrubbed, !crate::fold_impl::is_printable(c), "U+{cp:04X}");
         }
+    }
+
+    #[test]
+    fn masked_nonprintable_joins_the_run_while_c0_keeps_the_replacement() {
+        // A neutralized lone surrogate is `U+FFFD` at a masked position: not a
+        // C0 control, so `c0` keeps it; not printable, so `nonprintable`
+        // collapses it with the surrounding run.
+        assert_eq!(
+            strip_controls_mode_masked("a\u{FFFD}b", ControlMode::Nonprintable, &[1]),
+            "a b"
+        );
+        assert_eq!(
+            strip_controls_mode_masked("a\u{FFFD}b", ControlMode::C0, &[1]),
+            "a\u{FFFD}b"
+        );
+        // Adjacent masked positions join one run; a literal `U+FFFD` between
+        // them would have split it.
+        assert_eq!(
+            strip_controls_mode_masked("a\u{FFFD}\u{FFFD}b", ControlMode::Nonprintable, &[1, 2]),
+            "a b"
+        );
+        // Unmasked, the same scalar is printable: identity, borrowed.
+        assert!(matches!(
+            strip_controls_mode_masked("a\u{FFFD}b", ControlMode::Nonprintable, &[]),
+            Cow::Borrowed(_)
+        ));
     }
 }

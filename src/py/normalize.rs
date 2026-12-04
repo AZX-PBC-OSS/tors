@@ -9,7 +9,7 @@ use pyo3::{Py, PyAny};
 use crate::controls_impl::{self, CONTROL_MODE_NAMES, ControlMode};
 use crate::detached_transform;
 use crate::normalize_impl;
-use crate::py::_borrow::quoted_names;
+use crate::py::_borrow::{detached_transform_surrogate_safe, quoted_names};
 
 /// `tors.normalize` releases the GIL for the whole call via `py.detach`; see the crate
 /// GIL model above for the call's GIL-held residue.
@@ -93,7 +93,13 @@ fn parse_control_mode(mode: &str) -> PyResult<ControlMode> {
 /// when `s` holds no scrubbed character under `m`. No strip of the edges: a
 /// run at either end becomes an edge space for the caller to `.strip()`.
 ///
-/// GIL model: `detached_transform`'s shape, the same as `normalize`.
+/// A lone surrogate is neutralized to one `U+FFFD` at the FFI boundary:
+/// `nonprintable` collapses it with the surrounding non-printable run, while
+/// `c0` keeps it as that replacement (a surrogate is not a C0 control). The
+/// result is always valid UTF-8, never the surrogate-bearing argument.
+///
+/// GIL model: `detached_transform_surrogate_safe`'s shape, the same as
+/// `normalize`.
 #[pyfunction(signature = (text, *, mode = "c0"))]
 pub fn strip_controls(
     py: Python<'_>,
@@ -101,7 +107,7 @@ pub fn strip_controls(
     mode: &str,
 ) -> PyResult<Py<PyAny>> {
     let mode = parse_control_mode(mode)?;
-    detached_transform(py, text, move |s| {
-        controls_impl::strip_controls_mode(s, mode)
+    detached_transform_surrogate_safe(py, text, move |s, nonprintable| {
+        controls_impl::strip_controls_mode_masked(s, mode, nonprintable)
     })
 }

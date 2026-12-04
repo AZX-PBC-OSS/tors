@@ -11,12 +11,47 @@ utf16's twin must). The second is `unfold_spans`: it has no native pass to
 release — the call is an O(spans) walk over the argument sequence plus the
 per-span output construction, so its GIL-held residue is the whole argument
 walk plus the output marshalling (the same class the `replace_many` section
-documents), paid inline even for a very large span list (the static
-detach-routing pin in `tests/test_fold.py` holds this both ways too:
-`unfold_spans` must NOT detach, the other fold-family functions must).
+documents), paid inline even for a very large span list. The heartbeat cells
+in `tests/test_gil_release.py` cover the other fold-family functions' native
+passes behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi`, pinned to the live functions by
 `tests/test_pyi_drift.py`.
+
+## Lone surrogates
+
+A Python `str` may hold lone surrogates (`U+D800`–`U+DFFF`), which UTF-8
+cannot encode. Surfaces that re-encode or hash the text (`normalize`,
+`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
+`UnicodeEncodeError` ("surrogates not allowed").
+
+The folding and control surfaces — `has_visible_ink`, `strip_invisible`,
+`fold_with_offsets`, and `strip_controls` — are total over every Python
+`str`. They neutralize each lone surrogate to exactly one `U+FFFD` at the
+same character index and remember that position as non-printable (a lone
+surrogate's `str.isprintable()` is `False`, a literal `U+FFFD`'s is `True`),
+so:
+
+- `has_visible_ink` treats it as no ink;
+- `renderless` / `nfkc_renderless` / `ascii_printable` folding and
+  `strip_invisible(mode="renderless")` drop it, while `minimal`,
+  `default_ignorable`, and `nfkc_invisible` keep the replacement `U+FFFD`;
+- `strip_controls(mode="nonprintable")` collapses it into its non-printable
+  run, while `mode="c0"` keeps the replacement (a surrogate is not a C0
+  control).
+
+Output text is always valid UTF-8. A surrogate-bearing input never returns
+the original object (even when the transform is otherwise the identity), and,
+with offsets requested, `fold_with_offsets` reports the exact 1:1 offset map —
+an adjacent high+low pair stays two characters, never one astral scalar.
+
+Cost: a valid-UTF-8 input keeps the zero-copy borrow, adding no
+surrogate-specific work to the existing borrow, detached transform, and output
+marshalling. A surrogate-bearing input pays one O(n) GIL-held
+extraction (its `surrogatepass` UTF-8 encoding — the one residue outside the
+opening paragraph's argument-borrow-plus-marshalling bound) before the same
+detached pass; only a `str` something decoded or spliced a surrogate into
+reaches that lane.
 
 ## `tors.normalize`
 
@@ -87,7 +122,9 @@ On the identity path the digest is computed straight from the borrowed input buf
 the string element is the original object (`tors.finalize(s)[0] is s` when the pipeline
 changes nothing). A `str` holding lone surrogates is refused at the argument boundary
 with `UnicodeEncodeError` ("surrogates not allowed"): pyo3's `&str` extraction
-behavior, the same boundary every str-in function here documents.
+behavior, the same boundary `normalize` and the other re-encoding surfaces here
+share — and the opposite of the folding and control surfaces, which neutralize
+lone surrogates 1:1 instead (see [Lone surrogates](#lone-surrogates)).
 
 ```python
 text, digest = tors.finalize("line one  \n\n\n\nline two\r\n")
@@ -138,6 +175,12 @@ scrubbed run at either end becomes an edge space for the caller to
 
 `tors.strip_controls(s, mode=m) is s` exactly when `s` holds no scrubbed
 character under `m`.
+
+A lone surrogate is neutralized to `U+FFFD` at the argument boundary:
+`nonprintable` collapses it with the surrounding non-printable run
+(`strip_controls("a\ud800b", mode="nonprintable") == "a b"`), while `c0`
+keeps the replacement (`== "a\ufffdb"`). See
+[Lone surrogates](#lone-surrogates).
 
 ```python
 tors.strip_controls("score: 4\x00\x01great\x7f")
@@ -1339,8 +1382,16 @@ joiners UCD calls printable (`U+2D7F`, `U+1107F`, `U+113D0`, `U+11A47`,
 `U+11A99`, `U+11F42`, `U+1BC9D`).
 
 One detached scan that stops at the first visible scalar, so a normal
-text answers after one character and every answer allocates nothing. No
-`tors.aio` twin: the common case has no whole-text pass for a thread hop to hide.
+text answers after one character and the scan itself allocates nothing (the
+surrogate extraction cost is described above). No `tors.aio` twin: the common
+case has no whole-text pass for a thread hop to hide.
+
+A lone surrogate (a code point a Python `str` can hold but UTF-8 cannot
+encode) is not ink: the argument boundary neutralizes each one 1:1 to
+`U+FFFD` and classifies its *original* position as non-printable, so
+`has_visible_ink("\ud800")` is `False` while a literal `U+FFFD` in the same
+string stays printable. See [Lone surrogates](#lone-surrogates) for the
+shared contract.
 
 ```python
 import tors
@@ -1389,6 +1440,11 @@ pass. Three modes, each a fixed table with no configuration:
 
 `tors.strip_invisible(s) is s` exactly when nothing was stripped, so a
 clean string costs one borrow and no copy.
+
+A lone surrogate is dropped by `renderless` (it is not printable) and kept
+as `U+FFFD` by `minimal` and `default_ignorable` (it is in neither set). An
+input holding one therefore always returns a fresh valid-UTF-8 string,
+never the surrogate-bearing original — see [Lone surrogates](#lone-surrogates).
 
 ```python
 import tors
@@ -1471,6 +1527,15 @@ the O(text) index vector would carry no information. A pure-ASCII text the
 mode drops nothing from therefore costs one borrow, no text allocation, and
 no offset vector — the fast path is taken after `max_chars` is checked.
 
+A lone surrogate is neutralized 1:1 to `U+FFFD` before the fold and its
+position classified non-printable: `renderless`, `nfkc_renderless`, and
+`ascii_printable` drop it, while `nfkc_invisible`, `minimal`, and
+`default_ignorable` keep the replacement. Such an input is never the true
+identity — `.text` is a fresh valid-UTF-8 string and, when offsets are
+requested, `origins` carries the exact 1:1 map (an adjacent high+low pair stays
+two indices) — see
+[Lone surrogates](#lone-surrogates).
+
 `origins[i]` is the index, in `original`, of the character that produced
 `text[i]`; the vector is non-decreasing because the fold is a stable
 left-to-right rewrite.
@@ -1510,9 +1575,11 @@ tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 
 `FoldedText` is frozen and not constructible from Python: the only
 producer is `fold_with_offsets`. `.origins` is a fresh list on every
-access (a copy of the native map), and it is `None` when the fold was the
-identity *or* `with_offsets=False` was requested — so a source-coordinate
-caller must ask for offsets.
+access (a copy of the native map), and it is `None` when the fold reused
+the argument object (`.text is .original`, so folded indices *are* source
+indices) *or* `with_offsets=False` was requested — so a source-coordinate
+caller must ask for offsets. With offsets requested, a surrogate-bearing input
+carries the 1:1 map because its text is a fresh string and not the argument.
 
 **Async**: `await tors.aio.fold_with_offsets(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 

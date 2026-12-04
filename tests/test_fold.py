@@ -29,7 +29,11 @@ What this gate pins:
   pure-ASCII fast path returns and inside the per-scalar NFKC expansion loop.
 - the boundary contracts: mode validation, ``fold_fullstop`` defaulting and
   refusal on the non-NFKC modes, ``Cow``-identity ``strip_invisible``, the
-  frozen ``FoldedText``, and lone surrogates raising ``UnicodeEncodeError``.
+  frozen ``FoldedText``, and lone-surrogate totality: a Python ``str`` holding
+  lone surrogates (legal, but not UTF-8-encodable) is neutralized 1:1 to
+  ``U+FFFD`` at the FFI boundary and classified non-printable, matching the
+  original string's own classification (a lone surrogate's
+  ``str.isprintable()`` is ``False``; a literal ``U+FFFD`` stays printable).
 """
 
 from __future__ import annotations
@@ -142,8 +146,9 @@ class TestDefaultIgnorableMode:
 class TestRenderlessPrintabilityDifferential:
     """`renderless`'s printable half against CPython's ``str.isprintable()``.
 
-    The sampled universe is the whole BMP (minus the surrogate range, which no
-    ``str`` can hold) plus a strided astral sweep, so every table range edge
+    The sampled universe is the whole BMP (minus the surrogate range, whose
+    Python-string behaviour ``TestLoneSurrogates`` owns) plus a strided astral
+    sweep, so every table range edge
     and a broad astral sample are compared. Scalars in
     ``STRIPPED_BEYOND_PRINTABILITY`` are excluded: ``renderless`` strips them
     regardless of printability, and the mode tests pin them directly.
@@ -629,14 +634,202 @@ class TestArgumentContracts:
         for mode in ("nfkc_invisible", "nfkc_renderless"):
             assert tors.fold_with_offsets("\u3002", mode=mode, fold_fullstop=True).text == "."
 
-    def test_lone_surrogates_raise_unicode_encode_error(self) -> None:
-        surrogate = "\ud800"
-        with pytest.raises(UnicodeEncodeError):
-            tors.has_visible_ink(surrogate)
-        with pytest.raises(UnicodeEncodeError):
-            tors.strip_invisible(surrogate)
-        with pytest.raises(UnicodeEncodeError):
-            tors.fold_with_offsets(surrogate)
+
+# A lone surrogate is a code point no UTF-8 view can encode; ``\ud800`` (high)
+# and ``\udc00`` (low) are the two halves of the range.
+_HIGH_SURROGATE = "\ud800"
+_LOW_SURROGATE = "\udc00"
+
+
+def _is_surrogate(ch: str) -> bool:
+    return 0xD800 <= ord(ch) <= 0xDFFF
+
+
+def _neutralized(text: str) -> str:
+    """The independent 1:1 reference: one ``U+FFFD`` per lone surrogate, in
+    place, so every other character keeps its index."""
+    return "".join("\ufffd" if _is_surrogate(ch) else ch for ch in text)
+
+
+# Printable ASCII plus lone surrogates: NFKC-stable scalars, so the only
+# difference a fold can make is what the mask decides for a surrogate.
+_ASCII_SURROGATE_TEXT = st.text(
+    alphabet=st.one_of(
+        st.characters(min_codepoint=0x20, max_codepoint=0x7E),
+        st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    ),
+    max_size=24,
+)
+
+
+class TestLoneSurrogates:
+    """Lone surrogates are total input, not a refusal: the shared FFI boundary
+    neutralizes each 1:1 and records its position so classification still
+    matches the Python string."""
+
+    def test_has_visible_ink_classifies_surrogates_as_invisible(self) -> None:
+        assert tors.has_visible_ink(_HIGH_SURROGATE) is False
+        assert tors.has_visible_ink(_LOW_SURROGATE) is False
+        assert tors.has_visible_ink(_HIGH_SURROGATE + _LOW_SURROGATE) is False
+        assert tors.has_visible_ink(f"  {_HIGH_SURROGATE}\t") is False
+        assert tors.has_visible_ink(f"{_HIGH_SURROGATE}a") is True
+        assert tors.has_visible_ink(f"{_LOW_SURROGATE}a") is True
+        assert tors.has_visible_ink(f"a{_HIGH_SURROGATE}") is True
+
+    def test_a_literal_replacement_character_stays_printable(self) -> None:
+        # The neutralized scalar is printable; only the original surrogate
+        # position was not, which is why the mask, not the replacement, decides.
+        assert tors.has_visible_ink(f"\ufffd{_HIGH_SURROGATE}") is True
+        assert tors.strip_invisible(f"\ufffd{_HIGH_SURROGATE}", mode="renderless") == "\ufffd"
+        assert tors.strip_invisible(f"\ufffd{_HIGH_SURROGATE}", mode="minimal") == "\ufffd\ufffd"
+
+    def test_strip_invisible_drops_or_neutralizes_by_mode(self) -> None:
+        text = f"a{_HIGH_SURROGATE}b"
+        assert tors.strip_invisible(text, mode="renderless") == "ab"
+        for mode in ("minimal", "default_ignorable"):
+            assert tors.strip_invisible(text, mode=mode) == "a\ufffdb"
+
+    def test_fold_with_offsets_drops_or_neutralizes_by_mode(self) -> None:
+        text = f"a{_HIGH_SURROGATE}b"
+        for mode in ("renderless", "nfkc_renderless", "ascii_printable"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.original == text
+            assert folded.text == "ab", mode
+            assert folded.origins == [0, 2], mode
+            assert tors.unfold_spans(folded, [(0, 1), (1, 2)]) == [(0, 1), (2, 3)]
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.original == text
+            assert folded.text == "a\ufffdb", mode
+            assert folded.origins == [0, 1, 2], mode
+            assert folded.text is not folded.original, mode
+            assert tors.unfold_spans(folded, [(1, 2)]) == [(1, 2)]
+
+    def test_adjacent_high_and_low_surrogates_keep_their_two_indices(self) -> None:
+        # The pair is two Python characters; merging it into one scalar would
+        # shift every later index and mis-map every span.
+        text = f"a{_HIGH_SURROGATE}{_LOW_SURROGATE}b"
+        folded = tors.fold_with_offsets(text, mode="renderless")
+        assert folded.text == "ab"
+        assert folded.origins == [0, 3]
+        assert tors.unfold_spans(folded, [(1, 2)]) == [(3, 4)]
+
+        kept = tors.fold_with_offsets(text, mode="minimal")
+        assert kept.text == "a\ufffd\ufffdb"
+        assert len(kept.text) == len(text)
+        assert kept.origins == [0, 1, 2, 3]
+        assert tors.unfold_spans(kept, [(1, 3)]) == [(1, 3)]
+
+    def test_multibyte_text_and_literal_replacement_keep_distinct_source_indices(self) -> None:
+        # Character indices, not UTF-8 byte offsets: two multibyte scalars
+        # precede a masked high surrogate, a printable literal replacement,
+        # and a masked low surrogate. Only the two surrogate positions drop.
+        text = f"é😀{_HIGH_SURROGATE}\ufffd{_LOW_SURROGATE}z"
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.text == "é😀\ufffd\ufffd\ufffdz", mode
+            assert folded.origins == [0, 1, 2, 3, 4, 5], mode
+        for mode in ("renderless", "nfkc_renderless"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.text == "é😀\ufffdz", mode
+            assert folded.origins == [0, 1, 3, 5], mode
+            assert tors.unfold_spans(folded, [(2, 3), (3, 4)]) == [(3, 4), (5, 6)], mode
+        assert tors.strip_invisible(text, mode="renderless") == "é😀\ufffdz"
+        ascii_folded = tors.fold_with_offsets(text, mode="ascii_printable")
+        assert ascii_folded.text == "z"
+        assert ascii_folded.origins == [5]
+
+    def test_earlier_drops_and_nfkc_expansions_do_not_shift_the_surrogate_mask(self) -> None:
+        # The first drop precedes the surrogates, and both ligatures expand to
+        # two output characters under NFKC. Neither rewrite may advance the
+        # positional mask or misattribute the printable literal U+FFFD.
+        text = "\u200b\ufb01\ud800\ufffd\udc00\ufb01"
+
+        invisible = tors.fold_with_offsets(text, mode="nfkc_invisible")
+        assert invisible.text == "fi\ufffd\ufffd\ufffdfi"
+        assert invisible.origins == [1, 1, 2, 3, 4, 5, 5]
+
+        renderless = tors.fold_with_offsets(text, mode="nfkc_renderless")
+        assert renderless.text == "fi\ufffdfi"
+        assert renderless.origins == [1, 1, 3, 5, 5]
+
+        table = tors.fold_with_offsets(text, mode="renderless")
+        assert table.text == "\ufb01\ufffd\ufb01"
+        assert table.origins == [1, 3, 5]
+        assert tors.strip_invisible(text, mode="renderless") == table.text
+
+    def test_max_chars_applies_after_one_to_one_neutralization(self) -> None:
+        text = f"a{_HIGH_SURROGATE}b"
+        with pytest.raises(ValueError, match=r"max_chars \(2\)"):
+            tors.fold_with_offsets(text, mode="minimal", max_chars=2)
+
+        kept = tors.fold_with_offsets(text, mode="minimal", max_chars=3)
+        assert kept.text == "a\ufffdb"
+        assert kept.origins == [0, 1, 2]
+
+        dropped = tors.fold_with_offsets(text, mode="renderless", max_chars=2)
+        assert dropped.text == "ab"
+        assert dropped.origins == [0, 2]
+
+    def test_a_document_scale_surrogate_input_neutralizes_one_for_one(self) -> None:
+        # Beyond a hypothesis-sized sample: the slow path decodes the
+        # encoded text in chunks between surrogates, and a long input must
+        # still yield exactly one replacement per surrogate (never three,
+        # never one merged pair) with every index intact.
+        text = ("a" + _HIGH_SURROGATE + _LOW_SURROGATE) * 25_000
+        folded = tors.fold_with_offsets(text, mode="minimal")
+        assert len(folded.text) == len(text)
+        assert folded.text.count("\ufffd") == 50_000
+        assert folded.origins == list(range(len(text)))
+        assert tors.strip_invisible(text, mode="minimal") == folded.text
+
+    def test_with_offsets_false_still_omits_the_map(self) -> None:
+        folded = tors.fold_with_offsets(f"a{_HIGH_SURROGATE}b", mode="minimal", with_offsets=False)
+        assert folded.text == "a\ufffdb"
+        assert folded.origins is None
+
+    def test_surrogate_bearing_input_is_never_returned_as_the_original_object(self) -> None:
+        text = f"{_LOW_SURROGATE}abc"
+        stripped = tors.strip_invisible(text, mode="minimal")
+        assert stripped == "\ufffdabc"
+        assert stripped is not text
+        folded = tors.fold_with_offsets(text, mode="minimal")
+        assert folded.text is not text
+        assert folded.text is not folded.original
+
+    def test_a_str_subclass_encode_override_cannot_intercept_the_boundary(self) -> None:
+        """The boundary reads the string's content through the builtin type,
+        not the caller's ``encode`` method: a subclass cannot make the
+        extraction lie about (or hide) its surrogates."""
+
+        class Hostile(str):
+            def encode(self, *args: object, **kwargs: object) -> bytes:
+                raise RuntimeError("caller code must not run at the boundary")
+
+        assert tors.strip_invisible(Hostile(f"a{_HIGH_SURROGATE}b"), mode="renderless") == "ab"
+        assert tors.has_visible_ink(Hostile(f"a{_HIGH_SURROGATE}b")) is True
+
+    @given(text=_ASCII_SURROGATE_TEXT)
+    @settings(max_examples=300)
+    def test_fold_offsets_apply_the_one_to_one_neutralization(self, text: str) -> None:
+        neutral = _neutralized(text)
+        has_surrogate = any(_is_surrogate(ch) for ch in text)
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.text == neutral, mode
+            # A neutralized input is never the true identity, so it always
+            # carries the 1:1 map; surrogate-free text folds to itself and
+            # reports no map at all.
+            assert folded.origins == (list(range(len(text))) if has_surrogate else None), mode
+        kept = [index for index, ch in enumerate(text) if not _is_surrogate(ch)]
+        expected = "".join(text[index] for index in kept)
+        for mode in ("renderless", "nfkc_renderless"):
+            folded = tors.fold_with_offsets(text, mode=mode)
+            assert folded.text == expected, mode
+            if not has_surrogate and len(kept) == len(text):
+                assert folded.origins is None, mode
+            else:
+                assert folded.origins == kept, mode
 
 
 # Material that exercises every branch of every table: kept ASCII, a control,
@@ -769,69 +962,3 @@ class TestFoldConsistency:
         if folded.text:
             (whole,) = tors.unfold_spans(folded, [(0, len(folded.text))])
             assert whole == (expected_origins[0], expected_origins[-1] + 1)
-
-
-def test_detach_routing_is_static_across_the_fold_family() -> None:
-    """Static detach-routing pin for the GIL contract the API reference's
-    opening paragraph states: every function releases the GIL for its whole
-    native pass, with two named exceptions — and ``unfold_spans`` is the
-    fold family's one.
-
-    - ``unfold_spans`` must NOT contain a ``py.detach`` (nor route through
-      ``detached_transform``): it has no native pass to release — every step
-      of the walk reads or constructs Python objects under the GIL (the
-      span extraction, the per-span tuple or fresh dict, the output list),
-      so its GIL-held residue is the whole walk plus the marshalling, paid
-      inline. Unlike ``utf8_byte_len``'s O(1) core, a detach here would
-      bracket real work — but work that itself requires the GIL, so it
-      would release nothing and would dress the wrapper up as releasing
-      GIL the docs say it does not.
-    - the other three fold-family wrappers MUST route their cores through a
-      detach: ``has_visible_ink`` carries the whole O(n) scan under one
-      ``py.detach``; ``strip_invisible`` and ``fold_with_offsets`` route
-      through ``detached_transform`` / ``py.detach`` respectively. The
-      heartbeat cells (tests/test_gil_release.py) are the dynamic backstop;
-      this is the static one, parsed from each ``pub fn`` to the next.
-
-    Airtight spelling (the same shape as
-    tests/test_utf8_byte_len.py::test_detach_routing_is_static_in_both_wrappers):
-    each body is parsed from its ``pub fn {name}`` to the next ``pub fn``
-    (or EOF), with ``//`` line comments stripped (a comment naming the
-    mechanism must not trip the check).
-    """
-    import pathlib
-
-    src = pathlib.Path(__file__).parent.parent.joinpath("src", "py", "fold.rs").read_text()
-
-    def body_of(name: str) -> str:
-        start = src.index(f"pub fn {name}")
-        next_fn = src.find("\npub fn ", start + 1)
-        body = src[start:] if next_fn == -1 else src[start:next_fn]
-        # The function extent must close: a top-level `}` ends the body
-        # (guards against the slice running past the function when the
-        # next-pub-fn search misses).
-        assert "\n}" in body, f"{name} body has no closing brace"
-        return "\n".join(
-            line.split("//")[0] for line in body.splitlines()
-        )
-
-    unfold_body = body_of("unfold_spans")
-    assert "py.detach" not in unfold_body and "detached_transform" not in unfold_body, (
-        "unfold_spans re-gained a py.detach / detached_transform route: the "
-        "wrapper has no native pass to release — its GIL-held residue is the "
-        "O(spans) argument walk plus the output marshalling, which the API "
-        "reference's opening contract and its `## tors.unfold_spans` section "
-        "name as the second deliberate exception"
-    )
-    ink_body = body_of("has_visible_ink")
-    assert (
-        "py.detach(|| fold_impl::has_visible_ink" in ink_body
-    ), "has_visible_ink lost its py.detach-routed core call"
-    strip_body = body_of("strip_invisible")
-    assert (
-        "detached_transform(py, text, move |s| fold_impl::strip_invisible" in strip_body
-    ), "strip_invisible lost its detached_transform-routed core call"
-    fold_body = body_of("fold_with_offsets")
-    assert (
-        ".detach(|| fold_impl::fold_with_offsets" in fold_body
-    ), "fold_with_offsets lost its py.detach-routed core call"

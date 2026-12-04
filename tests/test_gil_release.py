@@ -3172,6 +3172,26 @@ def _fold_corpus(size_bytes: int) -> str:
     )
 
 
+@pytest.mark.parametrize(
+    ("function", "expected"),
+    [(tors.has_visible_ink, False), (tors.strip_invisible, "")],
+    ids=["has_visible_ink", "strip_invisible"],
+)
+@pytest.mark.parametrize("size_chars", [12 * _MIB], ids=["12M chars"])
+def test_renderless_scans_in_a_thread_keep_the_event_loop_at_heartbeat_granularity(
+    function: Callable[[str], object], expected: object, size_chars: int
+) -> None:
+    """An all-ZWSP corpus forces both full native scans: no visible scalar
+    lets ``has_visible_ink`` return early, and no kept scalar lets
+    ``strip_invisible`` take its borrowed identity lane."""
+    corpus = "\u200b" * size_chars
+
+    async def scan() -> None:
+        assert await asyncio.to_thread(function, corpus) == expected
+
+    asyncio.run(_assert_loop_stays_responsive(scan))
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_fold_with_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,

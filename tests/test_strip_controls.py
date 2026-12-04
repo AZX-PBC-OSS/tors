@@ -13,8 +13,12 @@ What this gate pins:
   format/bidi controls, non-ASCII spaces, unassigned/private-use) collapses
   to exactly one space, oracle-pinned against a run-collapse over CPython's
   own ``str.isprintable()`` across hypothesis Unicode text (BMP + astral;
-  surrogates excluded: the ``&str`` argument boundary refuses a lone
-  surrogate, pinned in ``TestArgumentBoundary`` below).
+  surrogate-free, the same pinned-table drift caveat the oracle documents),
+  and the lone-surrogate lane below treats each surrogate as non-printable
+  while the literal ``U+FFFD`` standing in for it stays printable.
+- the ``mode="c0"`` lane neutralizes a lone surrogate to ``U+FFFD`` in place
+  (not a C0 control, so not scrubbed) while ``mode="nonprintable"`` collapses
+  it with its surrounding non-printable run.
 - run collapse: one control or a hundred adjacent ones yield exactly one
   space, including the full C0 range plus DEL in a single run.
 - scope cuts of the default mode: C1 controls (U+0080-U+009F) pass through
@@ -27,9 +31,7 @@ What this gate pins:
   original object (``is``), for both modes.
 - the mode boundary: unknown modes raise ``ValueError`` naming
   ``('c0', 'nonprintable')``; a non-``str`` is the TypeError (pyo3's own
-  message), never a silent coercion; lone surrogates are refused with
-  ``UnicodeEncodeError`` at the ``&str`` argument boundary (a contract the
-  mode parameter does not change).
+  message), never a silent coercion.
 """
 
 from __future__ import annotations
@@ -124,9 +126,8 @@ class TestNonprintableMode:
     @given(text=_ISPRINTABLE_TEXT)
     @settings(max_examples=500)
     def test_matches_the_isprintable_run_collapse_oracle(self, text: str) -> None:
-        # st.text() excludes surrogates by default: the argument boundary's
-        # UnicodeEncodeError refusal of a lone surrogate is the contract
-        # TestArgumentBoundary below pins.
+        # st.text() excludes surrogates by default: the lone-surrogate lane is
+        # TestLoneSurrogates below, which adds them to the alphabet.
         assert strip_controls(text, mode="nonprintable") == self._oracle(text)
 
     @pytest.mark.skipif(
@@ -224,13 +225,75 @@ class TestEdges:
         assert strip_controls("\x00") == " "
 
 
+class TestLoneSurrogates:
+    """Lone surrogates are total input: the FFI boundary neutralizes each to one
+    ``U+FFFD`` (index-preserving) and records the position as non-printable."""
+
+    _TEXT = st.text(
+        alphabet=st.one_of(
+            st.characters(blacklist_categories=("Cs",), max_codepoint=0x2FFF),
+            st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+        ),
+        max_size=100,
+    )
+
+    @staticmethod
+    def _is_surrogate(ch: str) -> bool:
+        return 0xD800 <= ord(ch) <= 0xDFFF
+
+    @classmethod
+    def _oracle(cls, text: str) -> str:
+        out: list[str] = []
+        in_run = False
+        for ch in text:
+            if not cls._is_surrogate(ch) and ch.isprintable():
+                out.append(ch)
+                in_run = False
+            elif not in_run:
+                out.append(" ")
+                in_run = True
+        return "".join(out)
+
+    def test_nonprintable_collapses_a_surrogate_with_its_run(self) -> None:
+        assert strip_controls("a\ud800b", mode="nonprintable") == "a b"
+        assert strip_controls("a\ud800\udc00b", mode="nonprintable") == "a b"
+        assert strip_controls("\ud800a", mode="nonprintable") == " a"
+        assert strip_controls("a\udc00", mode="nonprintable") == "a "
+
+    def test_c0_neutralizes_a_surrogate_in_place(self) -> None:
+        assert strip_controls("a\ud800b") == "a\ufffdb"
+        assert strip_controls("a\ud800\udc00b") == "a\ufffd\ufffdb"
+        # A surrogate is not C0, so clean C0 text around one keeps its shape.
+        assert strip_controls("a\ud800\x00b") == "a\ufffd b"
+
+    def test_a_literal_replacement_character_stays_printable(self) -> None:
+        assert strip_controls("\ufffd\ud800", mode="nonprintable") == "\ufffd "
+        assert strip_controls("\ufffd\ud800", mode="c0") == "\ufffd\ufffd"
+        assert strip_controls("\ufffd", mode="nonprintable") == "\ufffd"
+
+        # The literal replacement splits the two surrogate positions into
+        # separate runs; multibyte text around them passes through unchanged.
+        text = "é😀\ud800\ufffd\udc00z"
+        assert strip_controls(text, mode="nonprintable") == "é😀 \ufffd z"
+
+    def test_surrogate_bearing_input_is_never_returned_as_the_original_object(self) -> None:
+        text = "\ud800abc"
+        assert strip_controls(text) is not text
+        assert strip_controls(text) == "\ufffdabc"
+
+    @pytest.mark.skipif(
+        _INTERPRETER_UCD > _TORS_UCD,
+        reason="running UCD is newer than tors's table; test_fold.py owns drift parity",
+    )
+    @given(text=_TEXT)
+    @settings(max_examples=500)
+    def test_matches_the_isprintable_run_collapse_oracle(self, text: str) -> None:
+        assert strip_controls(text, mode="nonprintable") == self._oracle(text)
+
+
 class TestArgumentBoundary:
     def test_non_str_argument_is_refused(self) -> None:
         """The boundary every sibling surface pins: a non-``str`` is the
         TypeError (pyo3's own message), never a silent coercion."""
         with pytest.raises(TypeError):
             strip_controls(123)  # type: ignore[arg-type]
-
-    def test_lone_surrogate_is_refused(self) -> None:
-        with pytest.raises(UnicodeEncodeError):
-            strip_controls("\ud800abc")
