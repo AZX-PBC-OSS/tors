@@ -1494,6 +1494,11 @@ class TestSecretRulePresets:
         with pytest.raises(TypeError):
             tors.scrub_secrets("x", tuple(range(3)))  # type: ignore[arg-type]
 
+    def test_a_surrogate_in_a_string_preset_is_refused_as_config(self) -> None:
+        for function in (tors.scrub_secrets, tors.scrub_secrets_report):
+            with pytest.raises(UnicodeEncodeError):
+                function("x", "\ud800")
+
     def test_a_lying_len_sequence_is_walked_not_reserved(self) -> None:
         # The #112 class: pyo3's `Option<Vec<String>>` sized the Vec from
         # `__len__` (2**62) and died as an UNCAUGHT `PanicException`

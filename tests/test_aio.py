@@ -410,3 +410,34 @@ class TestSurrogateTwins:
         assert scrubbed == "a b"
         assert folded.text == "ab"
         assert folded.origins == [0, 2]
+
+    def test_the_scrub_twins_neutralize_lone_surrogates_the_same_way(self) -> None:
+        # The scrub family's async twins are its sync spellings in a worker
+        # thread, so they inherit the boundary's 1:1 neutralization: no raise,
+        # one U+FFFD per surrogate, valid UTF-8, and report text equal to the
+        # scrub it accounts for.
+        text = "a\ud800\udc00b"
+
+        async def run() -> tuple[object, ...]:
+            pii_report = await tors.aio.scrub_pii_report(text, [])
+            secret_report = await tors.aio.scrub_secrets_report(text, [])
+            return (
+                await tors.aio.scrub_log_text(text, []),
+                await tors.aio.scrub_pii(text, []),
+                pii_report["text"],
+                await tors.aio.scrub_secrets(text, []),
+                secret_report["text"],
+            )
+
+        assert asyncio.run(run()) == ("a\ufffd\ufffdb",) * 5
+
+    def test_the_async_pii_report_keeps_exact_argument_spans(self) -> None:
+        text = "a\ud800\udc00b@example.com"
+
+        async def run() -> dict[str, object]:
+            return await tors.aio.scrub_pii_report(text, ["contact_email"], salt="")
+
+        report = asyncio.run(run())
+        (span,) = report["spans"]
+        assert text[span["start"] : span["end"]] == "b@example.com"
+        assert report["text"] == tors.scrub_pii(text, ["contact_email"], salt="")

@@ -96,11 +96,14 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   their own; in the full pipeline the domestic group re-cut can expose
   one further candidate on the second scrub (pinned in
   ``src/pii_impl.rs``), and it converges there too.
-- the argument boundary: lone surrogates are refused with
-  ``UnicodeEncodeError`` (the crate-wide str contract). The source chain
-  diverges there — its classes never match a surrogate, so it returns
-  such text unchanged — and this gate pins tors's divergence from it
-  deliberately.
+- the argument boundary: lone surrogates in ``text`` are neutralized 1:1
+  to ``U+FFFD`` (the crate-wide total str contract for scrubbing), so a
+  surrogate-bearing input returns valid UTF-8 with every match around it
+  still scrubbed; a surrogate in a CONFIG parameter (``salt=``,
+  ``rules=``, ``families=``) is still refused with
+  ``UnicodeEncodeError``. The source chain leaves surrogate text
+  untouched; tors's neutralization is pinned in its own right, not as a
+  divergence from the reference.
 """
 
 from __future__ import annotations
@@ -919,22 +922,27 @@ class TestIdempotence:
 
 
 class TestArgumentBoundary:
-    def test_lone_surrogates_are_refused(self) -> None:
-        # The crate-wide str contract: the UTF-8 borrow refuses a str
-        # holding lone surrogates with UnicodeEncodeError before any Rust
-        # code runs. The source chain diverges here (its classes never
-        # contain a surrogate, so it returns such text unchanged); tors
-        # pins the crate contract, divergence and all.
-        with pytest.raises(UnicodeEncodeError):
-            scrub_pii("a\ud800b")
+    def test_lone_surrogates_are_neutralized_not_refused(self) -> None:
+        # A Python str may hold lone surrogates: the scrub is total over them
+        # and returns valid UTF-8 with one U+FFFD per surrogate, at the same
+        # character index (an adjacent high+low pair stays two characters).
+        text = "a\ud800b"
+        assert scrub_pii(text) == "a\ufffdb"
+        assert scrub_pii("a\ud800\udc00b") == "a\ufffd\ufffdb"
+        assert scrub_pii(text) is not text
 
-    def test_surrogates_are_refused_even_when_no_rule_could_match(self) -> None:
-        with pytest.raises(UnicodeEncodeError):
-            scrub_pii("a\ud800b@x.co")
+    def test_surrogates_are_total_even_when_no_rule_could_match(self) -> None:
+        assert scrub_pii("a\ud800b@x.co", []) == "a\ufffdb@x.co"
 
-    def test_surrogates_are_refused_for_subset_rules_too(self) -> None:
-        with pytest.raises(UnicodeEncodeError):
-            scrub_pii("a\ud800b", ["contact_phone"])
+    def test_a_match_around_a_surrogate_keeps_its_own_span(self) -> None:
+        # The email to the right of the surrogate still scrubs, and the
+        # replacement stays at its own index (no class contains it).
+        scrubbed = scrub_pii("a\ud800b@x.co", salt="")
+        assert scrubbed.startswith("a\ufffd@x.co~")
+        assert scrubbed.encode("utf-8")
+
+    def test_surrogates_are_total_for_subset_rules_too(self) -> None:
+        assert scrub_pii("a\ud800b", ["contact_phone"]) == "a\ufffdb"
 
     def test_a_surrogate_in_the_salt_is_refused(self) -> None:
         with pytest.raises(UnicodeEncodeError):

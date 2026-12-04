@@ -25,10 +25,11 @@ semantics apply — and ``TestDomesticExtension`` / ``TestApiKeyExtension``
 pin the other side in both directions (the reference must leave the
 shape, tors must scrub exactly the span), so a regression on either
 side of an extension fails loudly instead of surfacing as a parity
-mystery. tors's argument-boundary contract (a str holding lone
-surrogates raises ``UnicodeEncodeError``) is pinned in
-``tests/test_scrub_pii.py`` and is tors's own, not a divergence from
-anything external.
+mystery. tors's argument-boundary contract for a str holding lone
+surrogates (neutralized 1:1 to ``U+FFFD``, so the scrub is total) is
+pinned in ``tests/test_surrogate_totality.py`` and ``tests/test_scrub_pii.py``;
+the quoted grammar has no surrogate class, so the reference leaves such
+text untouched and the lanes below never feed it one.
 """
 
 from __future__ import annotations
@@ -154,11 +155,10 @@ def _tors_is_nd_codepoint(cp: int) -> bool:
     interpreter. ASCII answers directly (the crate's fast path)."""
     if cp < 128:
         return chr(cp).isdigit()
-    probe = "+" + chr(cp) * 8
-    try:
-        return tors.scrub_pii(probe, ["contact_phone"], salt="") != probe
-    except UnicodeEncodeError:
+    if 0xD800 <= cp <= 0xDFFF:
         return False  # lone surrogates: no class contains them (pinned)
+    probe = "+" + chr(cp) * 8
+    return tors.scrub_pii(probe, ["contact_phone"], salt="") != probe
 
 
 def _is_nd(c: str) -> bool:

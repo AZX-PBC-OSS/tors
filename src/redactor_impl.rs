@@ -105,7 +105,7 @@ use std::fmt;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::{memchr2_iter, memmem};
 
-use crate::fold_impl;
+use crate::fold_impl::{self, PrintabilityMask};
 use crate::pii_impl::{self, PiiRules};
 use crate::scrub_impl::{LogRule, is_python_space};
 use crate::secret_impl::SecretRules;
@@ -1861,6 +1861,71 @@ impl FoldedMapper {
     }
 }
 
+/// Carry a [`PrintabilityMask`] across one folded stage's splice: every masked
+/// source character outside a replaced window keeps its index in the spliced
+/// output, so later stages fold it as the non-printable scalar it originally
+/// was. A masked character inside a replaced window leaves with the secret it
+/// hid. The windows can be narrower than the resolved spans: a context or KV
+/// replacement preserves its frame, including any masked characters there.
+/// `replacement_chars[k]` is the k-th window's replacement length in
+/// characters, so the output index is tracked without re-measuring the splice.
+/// Runs only on the surrogate lane; an ordinary input's empty mask returns
+/// immediately.
+fn carried_mask(
+    text: &str,
+    replaced_windows: &[(usize, usize)],
+    replacement_chars: &[usize],
+    mask: PrintabilityMask<'_>,
+) -> Vec<usize> {
+    debug_assert_eq!(
+        replacement_chars.len(),
+        replaced_windows.len(),
+        "one replacement length per replaced window"
+    );
+    let mut carried = Vec::with_capacity(mask.len());
+    let mut masked = mask.iter().peekable();
+    let mut cursor = 0usize;
+    let mut text_chars = 0usize;
+    let mut out_chars = 0usize;
+    for (index, &(start, end)) in replaced_windows.iter().enumerate() {
+        let run = &text[cursor..start];
+        let kept = carry_run(run, text_chars, out_chars, &mut masked, &mut carried);
+        text_chars += kept + text[start..end].chars().count();
+        out_chars += kept + replacement_chars[index];
+        cursor = end;
+    }
+    carry_run(
+        &text[cursor..],
+        text_chars,
+        out_chars,
+        &mut masked,
+        &mut carried,
+    );
+    carried
+}
+
+/// One untouched run of [`carried_mask`]'s walk: each masked source character
+/// in `run` (whose first character is source index `run_start`) lands at
+/// `out_start + offset`. Returns the run's character count.
+fn carry_run(
+    run: &str,
+    run_start: usize,
+    out_start: usize,
+    masked: &mut std::iter::Peekable<std::slice::Iter<'_, usize>>,
+    carried: &mut Vec<usize>,
+) -> usize {
+    let mut chars = 0usize;
+    for (offset, _) in run.chars().enumerate() {
+        let source = run_start + offset;
+        while masked.next_if(|&&next| next < source).is_some() {}
+        if masked.next_if(|&&next| next == source).is_some() {
+            carried.push(out_start + offset);
+        }
+        chars = offset + 1;
+    }
+    chars
+}
+
 /// One resolved span mapped back to the input text's byte coordinates, with
 /// the index of the rule that owns its metadata.
 #[derive(Clone, Copy, Debug)]
@@ -2154,28 +2219,51 @@ impl CompiledRedactor {
         fold_fullstop: bool,
         max_chars: Option<usize>,
     ) -> Result<Cow<'a, str>> {
-        let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
-            .map_err(RedactorError::from_fold)?;
+        self.scrub_folded_masked(text, mode, fold_fullstop, max_chars, &[])
+    }
+
+    /// [`Self::scrub_folded`] over text carrying a [`PrintabilityMask`]: the
+    /// masked positions (neutralized lone surrogates) fold as non-printable in
+    /// every stage, so a secret hidden behind one is revealed exactly as it is
+    /// by `fold_with_offsets`.
+    ///
+    /// The mask follows the splice: a masked character outside a redacted span
+    /// keeps its position in that stage's output, so later stages still fold
+    /// it as the non-printable scalar it originally was. An ordinary
+    /// surrogate-free input carries no mask and pays none of that bookkeeping.
+    pub(crate) fn scrub_folded_masked<'a>(
+        &self,
+        text: &'a str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<Cow<'a, str>> {
+        let folded =
+            fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
+                .map_err(RedactorError::from_fold)?;
         if folded.text.as_ref() == text {
             return self.scrub(text);
         }
         let mut fired = 0usize;
-        let first = self.folded_stage(text, 0, folded, &mut fired)?;
+        let (first, mut carried) = self.folded_stage(text, 0, folded, &mut fired, mask)?;
         let mut current = first.map_or(Cow::Borrowed(text), Cow::Owned);
         for stage in 1..=3u8 {
-            let next = {
-                let folded = fold_impl::fold_with_offsets(
+            let (next, next_mask) = {
+                let folded = fold_impl::fold_with_offsets_masked(
                     current.as_ref(),
                     mode,
                     fold_fullstop,
                     max_chars,
                     true,
+                    &carried,
                 )
                 .map_err(RedactorError::from_fold)?;
-                self.folded_stage(current.as_ref(), stage, folded, &mut fired)?
+                self.folded_stage(current.as_ref(), stage, folded, &mut fired, &carried)?
             };
             if let Some(next) = next {
                 current = Cow::Owned(next);
+                carried = next_mask;
             }
         }
         match current {
@@ -2185,14 +2273,17 @@ impl CompiledRedactor {
     }
 
     /// One folded stage. `None` means no surviving candidate, so the caller
-    /// can retain its current borrow; `Some` is the single stage splice.
+    /// can retain its current borrow; `Some` is the single stage splice. The
+    /// second element is that splice's [`PrintabilityMask`], non-empty only
+    /// when the stage input carried one.
     fn folded_stage(
         &self,
         text: &str,
         stage: u8,
         folded: fold_impl::Folded<'_>,
         fired: &mut usize,
-    ) -> Result<Option<String>> {
+        mask: PrintabilityMask<'_>,
+    ) -> Result<(Option<String>, Vec<usize>)> {
         let folded_text = folded.text.as_ref();
         // Validators read the ORIGINAL capture. Build the offset tables on
         // the first candidate, then map and filter during enumeration so a
@@ -2218,20 +2309,38 @@ impl CompiledRedactor {
             let _ = rule_candidates(rule, index, folded_text, &self.salt, &mut keep);
         }
         if surviving.is_empty() {
-            return Ok(None);
+            // No splice means the next stage sees the same text AND the same
+            // mask; dropping it here would make a later-stage secret visible
+            // to contains_folded but invisible to this splice.
+            return Ok((None, mask.to_vec()));
         }
         let resolved = resolve(surviving, &self.rules);
         *fired += resolved.len();
         self.check_spans(*fired)?;
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
+        let mut replaced_windows = Vec::new();
+        let mut replacement_chars = Vec::new();
         for span in &resolved {
             out.push_str(&text[cursor..span.start]);
-            self.render(span, text, &mut out);
+            let rendered = out.len();
+            let window = self.render(span, text, &mut out);
+            if !mask.is_empty() {
+                replaced_windows.push(window);
+                let rendered_chars = out[rendered..].chars().count();
+                let preserved_chars = text[span.start..window.0].chars().count()
+                    + text[window.1..span.end].chars().count();
+                replacement_chars.push(rendered_chars - preserved_chars);
+            }
             cursor = span.end;
         }
         out.push_str(&text[cursor..]);
-        Ok(Some(out))
+        let carried = if mask.is_empty() {
+            Vec::new()
+        } else {
+            carried_mask(text, &replaced_windows, &replacement_chars, mask)
+        };
+        Ok((Some(out), carried))
     }
 
     /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
@@ -2251,8 +2360,24 @@ impl CompiledRedactor {
         fold_fullstop: bool,
         max_chars: Option<usize>,
     ) -> Result<bool> {
-        let folded = fold_impl::fold_with_offsets(text, mode, fold_fullstop, max_chars, true)
-            .map_err(RedactorError::from_fold)?;
+        self.contains_folded_masked(text, mode, fold_fullstop, max_chars, &[])
+    }
+
+    /// [`Self::contains_folded`] over text carrying a [`PrintabilityMask`], the
+    /// fire predicate of [`Self::scrub_folded_masked`]. The fold runs once
+    /// with the mask, so the masked positions classify as non-printable in
+    /// every stage's scan.
+    pub(crate) fn contains_folded_masked(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<bool> {
+        let folded =
+            fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
+                .map_err(RedactorError::from_fold)?;
         if folded.text.as_ref() == text {
             // The identity fold: folded and original coordinates coincide, so
             // the direct fire predicate answers with no offset tables.
@@ -2354,28 +2479,39 @@ impl CompiledRedactor {
         self.check_spans(spans.len())
     }
 
-    /// Append one resolved span's replacement for the current stage text.
-    fn render(&self, span: &Resolved, text: &str, out: &mut String) {
-        render_span(&self.rules, &self.salt, span, text, out);
+    /// Append one resolved span's replacement for the current stage text,
+    /// returning the source window actually replaced. Frame-preserving rules
+    /// replace only their capture, not the whole resolved span.
+    fn render(&self, span: &Resolved, text: &str, out: &mut String) -> (usize, usize) {
+        render_span(&self.rules, &self.salt, span, text, out)
     }
 }
 
-fn render_span(rules: &[CompiledRule], salt: &str, span: &Resolved, text: &str, out: &mut String) {
+fn render_span(
+    rules: &[CompiledRule],
+    salt: &str,
+    span: &Resolved,
+    text: &str,
+    out: &mut String,
+) -> (usize, usize) {
     let winner = span.winner;
     let rule = &rules[winner.rule];
     let expanded = span.start != winner.start || span.end != winner.end;
     if let Replace::MaskCapture(mask) = &rule.replace {
-        match winner.cap {
+        return match winner.cap {
             Some(cap) if !expanded => {
                 out.push_str(&text[span.start..cap.0]);
                 out.push_str(mask);
                 out.push_str(&text[cap.1..span.end]);
+                cap
             }
             // A fail-closed merge grew past the winning rule's own bounds,
             // so the capture frame no longer describes the union: mask it.
-            _ => out.push_str(mask),
-        }
-        return;
+            _ => {
+                out.push_str(mask);
+                (span.start, span.end)
+            }
+        };
     }
     // The slice the replacement targets: the capture for a frame-preserving
     // rule (`context` redact_target="value", `kv` preserve_key), the whole
@@ -2406,6 +2542,7 @@ fn render_span(rules: &[CompiledRule], salt: &str, span: &Resolved, text: &str, 
     out.push_str(&text[span.start..window_start]);
     out.push_str(&value);
     out.push_str(&text[window_end..span.end]);
+    (window_start, window_end)
 }
 
 /// Render placeholders recognized in the template itself. Metadata is copied
@@ -5704,6 +5841,137 @@ mod tests {
         assert!(
             redactor
                 .contains_folded(fullwidth, fold_impl::Mode::NfkcInvisible, true, None)
+                .expect("runs")
+        );
+    }
+
+    // --- neutralized lone surrogates (the FFI's printability mask) ----------
+
+    /// The renderless mode this build compiles: the rule the FFI's
+    /// `mode="renderless"` and `mode="nfkc_renderless"` both reach, and the
+    /// one that consults the mask.
+    #[cfg(feature = "fold")]
+    const RENDERLESS: fold_impl::Mode = fold_impl::Mode::NfkcRenderless;
+    #[cfg(not(feature = "fold"))]
+    const RENDERLESS: fold_impl::Mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+
+    #[test]
+    fn masked_fold_reveals_a_secret_split_by_a_neutralized_surrogate() {
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        // The surrogate sat at character 3; without its mask the printable
+        // U+FFFD breaks the tail charset just as the surrogate itself would.
+        let text = "sk-\u{fffd}abc12345";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, RENDERLESS, false, None)
+                .expect("runs"),
+            text
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &[3])
+                .expect("runs"),
+            "***"
+        );
+        assert!(
+            redactor
+                .contains_folded_masked(text, RENDERLESS, false, None, &[3])
+                .expect("runs")
+        );
+        assert!(
+            !redactor
+                .contains_folded(text, RENDERLESS, false, None)
+                .expect("runs")
+        );
+        // A literal U+FFFD in the same position is printable and stays a
+        // breaker: the mask, not the replacement scalar, is the signal.
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &[])
+                .expect("runs"),
+            text
+        );
+    }
+
+    #[test]
+    fn masked_fold_carries_the_mask_through_a_stage_splice() {
+        // Stage 0 redacts the prefix, shifting the surviving surrogate into a
+        // later stage's fold. The mask must follow it: a stage-1 freeze over
+        // the spliced text that treated U+FFFD as printable would miss this.
+        let mut first = prefix("zz", &["zz-"], 4);
+        first.replace = Some(Replace::Drop);
+        let mut second = prefix("ak", &["ak-"], 4);
+        second.stage = 1;
+        let redactor = compile(vec![first, second]);
+        let text = "zz-0000 ak-\u{fffd}abc12345";
+        let mask = [11];
+        // Without the mask the stage-1 scan sees a printable U+FFFD and the
+        // secret stays hidden; stage 0's Drop still applies.
+        assert_eq!(
+            redactor
+                .scrub_folded(text, RENDERLESS, false, None)
+                .expect("runs"),
+            " ak-\u{fffd}abc12345"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &mask)
+                .expect("runs"),
+            " ***"
+        );
+        assert!(
+            redactor
+                .contains_folded_masked(text, RENDERLESS, false, None, &mask)
+                .expect("runs")
+        );
+    }
+
+    #[test]
+    fn masked_fold_carries_the_mask_past_a_growing_replacement() {
+        // The stage-0 replacement is a token, longer than the match it
+        // replaced, so the carried index must track the output length rather
+        // than the input's: the stage-1 rule behind it still sees the
+        // surrogate as non-printable.
+        let mut first = prefix("zz", &["zz-"], 4);
+        first.replace = Some(Replace::Token(None));
+        let mut second = prefix("ak", &["ak-"], 4);
+        second.stage = 1;
+        let redactor = compile(vec![first, second]);
+        let text = "zz-0000 ak-\u{fffd}abc12345";
+        let masked = redactor
+            .scrub_folded_masked(text, RENDERLESS, false, None, &[11])
+            .expect("runs");
+        assert!(masked.ends_with(" ***"), "{masked:?}");
+        assert!(!masked.contains('\u{fffd}'), "{masked:?}");
+        // Without the mask the stage-1 rule cannot span the replacement.
+        let unmasked = redactor
+            .scrub_folded(text, RENDERLESS, false, None)
+            .expect("runs");
+        assert!(unmasked.ends_with(" ak-\u{fffd}abc12345"), "{unmasked:?}");
+    }
+
+    #[test]
+    fn masked_fold_leaves_the_ascii_printable_lane_unchanged() {
+        // `ascii_printable` drops every non-ASCII scalar, so the surrogate's
+        // replacement is gone before the mask could matter: both spellings
+        // agree on the fold and the fire predicate.
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        let text = "sk-\u{fffd}abc12345";
+        let mode = fold_impl::Mode::AsciiPrintable;
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, mode, false, None, &[3])
+                .expect("runs"),
+            redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .contains_folded_masked(text, mode, false, None, &[3])
+                .expect("runs"),
+            redactor
+                .contains_folded(text, mode, false, None)
                 .expect("runs")
         );
     }

@@ -1,0 +1,414 @@
+"""Cross-entry-point lone-surrogate totality: every Python entry point that
+takes text is total over any ``str``, including one holding lone surrogates.
+
+A Python ``str`` may hold lone surrogates (``U+D800``-``U+DFFF``), which UTF-8
+cannot encode. The redaction, scrubbing, folding, and key-matching entry
+points share one FFI boundary (``src/py/_borrow.rs``) that neutralizes each
+surrogate to exactly one ``U+FFFD`` at the same character index and remembers
+the position as non-printable. This gate pins the observable consequences
+across that whole surface:
+
+- totality: no entry point raises ``UnicodeEncodeError`` for a lone high
+  surrogate, a lone low surrogate, or an adjacent high+low pair (a pair stays
+  two Python characters, never one astral scalar);
+- 1:1 neutralization: where the probe's rules cannot match, the output is the
+  input with each surrogate replaced by one ``U+FFFD`` — same length, same
+  indices, and always valid UTF-8;
+- exact spans: ``find_spans``/``scrub_report``/``scrub_pii_report``/
+  ``scrub_secrets_report`` report character indices into the ARGUMENT, so
+  ``text[start:end]`` is the true match even after a pair shifted the bytes
+  (a wide rule class may contain the printable replacement; a narrow one
+  cannot span it);
+- folded detection: ``scrub_folded``/``contains_folded`` fold a neutralized
+  surrogate as non-printable under ``renderless``/``nfkc_renderless``/
+  ``ascii_printable``, so a secret split by one is revealed — while a literal
+  ``U+FFFD`` stays printable under the modes that keep it;
+- key matching: ``CompiledKeyMatcher.{matching_key,is_sensitive}`` are total;
+  the surrogate is neutralized before matching and is never a separator, so it
+  cannot close a ``token`` segment.
+
+Config parameters stay strict: a surrogate in ``salt=``/``rules=``/
+``families=`` still raises ``UnicodeEncodeError`` (pinned in the owning
+``tests/test_scrub_pii.py`` boundary cells).
+"""
+
+from __future__ import annotations
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import tors
+
+_HIGH = "\ud800"
+_LOW = "\udc00"
+_PAIR = _HIGH + _LOW
+
+# The AWS access-key-ID shape the reference redactor looks for.
+_KEY = "AKIAIOSFODNN7EXAMPLE"
+
+_MODES = ["renderless", "nfkc_renderless", "ascii_printable"]
+
+
+def _neutralize(text: str) -> str:
+    """The independent 1:1 reference: one ``U+FFFD`` per surrogate, in place."""
+    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
+def _refuses_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _redactor() -> tors.CompiledRedactor:
+    return tors.CompiledRedactor(
+        [tors.Rule.prefix("aws_access_key", ["AKIA"], min_tail=12, tail_charset="upper_alnum")]
+    )
+
+
+def _surrogate_at(position: str, surrogate: str) -> str:
+    body = "abc"
+    return {"start": surrogate + body, "middle": "a" + surrogate + "b", "end": body + surrogate}[
+        position
+    ]
+
+
+class TestNeutralization:
+    """No-rule-matches lane: the boundary's 1:1 neutralization is visible as
+    the output itself, for every string-returning entry point."""
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    @pytest.mark.parametrize("position", ["start", "middle", "end"])
+    def test_every_string_entry_point_neutralizes_one_for_one(
+        self, surrogate: str, position: str
+    ) -> None:
+        text = _surrogate_at(position, surrogate)
+        assert _refuses_utf8(text), "the fixture must hold a real lone surrogate"
+        expected = _neutralize(text)
+        assert len(expected) == len(text)
+        redactor = _redactor()
+        probes = {
+            "CompiledRedactor.scrub": lambda s: redactor.scrub(s),
+            "CompiledRedactor.scrub_report": lambda s: redactor.scrub_report(s)["text"],
+            "CompiledRedactor.scrub_folded": lambda s: redactor.scrub_folded(s),
+            "scrub_log_text": lambda s: tors.scrub_log_text(s, []),
+            "scrub_pii": lambda s: tors.scrub_pii(s, []),
+            "scrub_pii_report": lambda s: tors.scrub_pii_report(s, [])["text"],
+            "scrub_secrets": lambda s: tors.scrub_secrets(s, []),
+            "scrub_secrets_report": lambda s: tors.scrub_secrets_report(s, [])["text"],
+            "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
+            "strip_controls": lambda s: tors.strip_controls(s),
+        }
+        for name, probe in probes.items():
+            out = probe(text)
+            assert isinstance(out, str), name
+            assert out == expected, name
+            assert not _refuses_utf8(out), f"{name} returned invalid UTF-8"
+
+    def test_a_surrogate_bearing_input_never_returns_the_argument_object(self) -> None:
+        text = "a\ud800b"
+        assert tors.scrub_pii(text, []) is not text
+        assert tors.scrub_secrets(text, []) is not text
+        assert tors.scrub_log_text(text, []) is not text
+        assert _redactor().scrub(text) is not text
+        assert _redactor().scrub_folded(text) is not text
+        # The identity lane still shares the object for valid UTF-8.
+        clean = "a b"
+        assert tors.scrub_pii(clean, []) is clean
+        assert _redactor().scrub(clean) is clean
+
+
+class TestRedactionSpans:
+    """``find_spans``/``scrub_report`` report character indices into the
+    argument, so slicing the argument reproduces the match."""
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["", "x ", _HIGH, _PAIR, "a" + _PAIR + " b ", "\ufffd"],
+        ids=["start", "ascii", "high", "pair", "pair-inside", "literal-replacement"],
+    )
+    def test_find_spans_and_scrub_report_index_the_argument(self, prefix: str) -> None:
+        redactor = _redactor()
+        text = prefix + _KEY + " tail"
+        (span,) = redactor.find_spans(text)
+        assert text[span["start"] : span["end"]] == _KEY
+        assert span["rule"] == "aws_access_key"
+        report = redactor.scrub_report(text)
+        assert report["text"] == redactor.scrub(text)
+        (report_span,) = report["spans"]
+        assert report_span == span
+        assert text[report_span["start"] : report_span["end"]] == _KEY
+        assert redactor.scrub(text) == _neutralize(prefix) + "***" + " tail"
+        assert redactor.contains(text) is True
+
+    def test_a_wide_class_redacts_the_neutralized_replacement(self) -> None:
+        # A raw scan sees the printable replacement as an ordinary character:
+        # a class that accepts any non-whitespace scalar contains it, so the
+        # run redacts with it — and the span still indexes the argument.
+        # (Narrow ASCII classes cannot span it; the folded scans below are
+        # what reveal a secret split by one.)
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "bare_auth",
+                    ["bearer"],
+                    [tors.Seg.run("non_ws_delim", min=8)],
+                    sep_chars=" \t",
+                    max_sep_bytes=2,
+                )
+            ]
+        )
+        text = "Bearer \ud800tok1234567890"
+        (span,) = redactor.find_spans(text)
+        assert text[span["start"] : span["end"]] == text
+        # The context rule rewrites only its value, as always.
+        assert redactor.scrub(text) == "Bearer ***"
+
+    @pytest.mark.parametrize("resolve_overlaps", [True, False])
+    def test_unresolved_spans_are_argument_indices_too(self, resolve_overlaps: bool) -> None:
+        redactor = _redactor()
+        text = _PAIR + " " + _KEY
+        (span,) = redactor.find_spans(text, resolve_overlaps=resolve_overlaps)
+        assert text[span["start"] : span["end"]] == _KEY
+
+    def test_scrub_pii_report_spans_pass_a_surrogate(self) -> None:
+        text = "a\ud800\udc00b@example.com"
+        report = tors.scrub_pii_report(text, ["contact_email"], salt="")
+        (span,) = report["spans"]
+        assert text[span["start"] : span["end"]] == "b@example.com"
+        assert report["text"] == tors.scrub_pii(text, ["contact_email"], salt="")
+        assert _neutralize(text).startswith("a\ufffd\ufffd")
+
+    def test_scrub_secrets_report_indexes_the_argument_after_a_pair(self) -> None:
+        text = f"{_PAIR} key {_KEY}"
+        report = tors.scrub_secrets_report(text)
+        (span,) = report["spans"]
+        assert text[span["start"] : span["end"]] == _KEY
+        assert report["text"] == tors.scrub_secrets(text)
+
+
+class TestFoldedRedaction:
+    """``scrub_folded``/``contains_folded`` fold a neutralized surrogate as
+    non-printable, so the evasion they exist for cannot hide behind one."""
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_a_secret_split_by_a_surrogate_is_revealed(self, mode: str, surrogate: str) -> None:
+        redactor = _redactor()
+        text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
+        # The raw scan cannot span the surrogate: the fold is what reveals it.
+        assert redactor.contains(text) is False
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.scrub_folded(text, mode=mode) == "***"
+
+    @pytest.mark.parametrize("mode", ["renderless", "nfkc_renderless"])
+    def test_a_literal_replacement_stays_printable(self, mode: str) -> None:
+        # The modes that keep a kept scalar treat a literal U+FFFD as the
+        # printable scalar it is; only the neutralized original is masked.
+        # (`ascii_printable` drops every non-ASCII scalar, literal included —
+        # fold_with_offsets' own contract, not a masking decision.)
+        redactor = _redactor()
+        text = "AKIA\ufffdIOSFODNN7EXAMPLE"
+        assert redactor.contains_folded(text, mode=mode) is False
+        assert redactor.scrub_folded(text, mode=mode) is text
+
+    @pytest.mark.parametrize("stage", [1, 3])
+    def test_a_surrogate_stays_masked_when_no_earlier_stage_fires(self, stage: int) -> None:
+        # A miss in stage 0 is not a splice: the original mask must reach the
+        # later rule rather than silently becoming an empty mask.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "aws_access_key",
+                    ["AKIA"],
+                    min_tail=12,
+                    tail_charset="upper_alnum",
+                    stage=stage,
+                )
+            ]
+        )
+        text = "AKIA" + _HIGH + "IOSFODNN7EXAMPLE"
+        assert redactor.contains_folded(text, mode="renderless") is True
+        assert redactor.scrub_folded(text, mode="renderless") == "***"
+
+    def test_a_frame_preserving_splice_carries_a_surrogate_it_keeps(self) -> None:
+        # Stage 0 redacts only the context value, preserving the trigger and
+        # separator (including the surrogate). Stage 1 needs two spaces after
+        # the trigger, which exist only if that retained surrogate still folds
+        # as non-printable.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "value",
+                    ["key"],
+                    [tors.Seg.run("token")],
+                    sep_chars=" ",
+                    max_sep_bytes=2,
+                    left_boundary="none",
+                    right_boundary="none",
+                ),
+                tors.Rule.prefix(
+                    "frame",
+                    ["key"],
+                    min_tail=2,
+                    tail_charset={"chars": " "},
+                    left_boundary="none",
+                    stage=1,
+                ),
+            ]
+        )
+        text = "key \ud800 value"
+        assert redactor.scrub_folded(text, mode="renderless") == "******"
+
+    def test_a_frame_preserving_splice_keeps_later_mask_indices_aligned(self) -> None:
+        # The rendered stage-0 span includes its preserved "key " frame, but
+        # only "***" replaces source characters. Counting the frame as part of
+        # the replacement would shift the later surrogate's carried index.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.context(
+                    "value",
+                    ["key"],
+                    [tors.Seg.run("token")],
+                    sep_chars=" ",
+                    left_boundary="none",
+                    right_boundary="none",
+                ),
+                tors.Rule.prefix(
+                    "aws_access_key",
+                    ["AKIA"],
+                    min_tail=12,
+                    tail_charset="upper_alnum",
+                    stage=1,
+                ),
+            ]
+        )
+        text = "key value AKIA\ud800IOSFODNN7EXAMPLE"
+        assert redactor.scrub_folded(text, mode="renderless") == "key *** ***"
+
+    def test_a_surrogate_in_the_fold_gap_is_consumed_with_the_match(self) -> None:
+        # FoldedMapper's deletion-gap rule (what keeps an invisibly-spliced
+        # secret from surviving as a gap) extends the redaction through a
+        # surrogate the fold dropped beside the match, so the output is the
+        # replacement rather than a dangling U+FFFD.
+        redactor = _redactor()
+        text = "AKIA" + _PAIR + "IOSFODNN7EXAMPLE" + _HIGH
+        assert redactor.scrub_folded(text, mode="renderless") == "***"
+        assert redactor.scrub_folded(text + " x", mode="renderless") == "*** x"
+        # A kept scalar between the match and the surrogate leaves the
+        # surrogate outside the span; it survives as valid UTF-8.
+        kept = "AKIA" + _PAIR + "IOSFODNN7EXAMPLE \ud800"
+        assert redactor.scrub_folded(kept, mode="renderless") == "*** \ufffd"
+        assert redactor.scrub_folded(kept, mode="nfkc_renderless") == "*** \ufffd"
+
+
+class TestKeyMatcher:
+    """The compiled sensitive-key matcher's two query methods are total over
+    ``str``."""
+
+    def test_matching_key_is_total_and_the_surrogate_is_a_boundary(self) -> None:
+        matcher = tors.CompiledKeyMatcher(["token"])
+        for surrogate in (_HIGH, _LOW, _PAIR):
+            key = surrogate + ".token"
+            assert matcher.is_sensitive(key) is True
+            assert matcher.matching_key(key) == "token"
+            # The surrogate is neutralized before matching and is never a
+            # separator, so it cannot close the `token` segment.
+            assert matcher.is_sensitive("token" + surrogate) is False
+            assert matcher.matching_key("token" + surrogate) is None
+
+
+class TestFoldAndControlTotality:
+    """The folding and control surfaces (the boundary's first consumers)."""
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_the_fold_family_is_total(self, surrogate: str) -> None:
+        text = "a" + surrogate + "b"
+        assert tors.has_visible_ink(surrogate) is False
+        assert tors.has_visible_ink(text) is True
+        assert tors.strip_invisible(text, mode="renderless") == "ab"
+        assert tors.strip_invisible(text, mode="minimal") == _neutralize(text)
+        folded = tors.fold_with_offsets(text, mode="renderless")
+        assert folded.text == "ab"
+        assert folded.origins == [0, len(text) - 1]
+        assert tors.strip_controls(text, mode="nonprintable") == "a b"
+        assert tors.strip_controls(text) == _neutralize(text)
+
+
+# Printable ASCII plus the three surrogate units. The no-rule probes below
+# are rule-free (or seeded by rules that cannot match), so any difference from
+# the 1:1 reference IS the boundary's work.
+_SURROGATE_UNIT = st.sampled_from([_HIGH, _LOW, _PAIR])
+_ASCII_UNIT = st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint=0x7E), max_size=1)
+# Lists of units, not `st.text` alphabets: an alphabet element must be one
+# character, and the adjacent pair is deliberately two.
+_ARBITRARY_TEXT = st.lists(st.one_of(_ASCII_UNIT, _SURROGATE_UNIT), max_size=24).map("".join)
+# Lowercase letters and surrogates: cannot spell the planted key's uppercase
+# prefix, so the key occurrence in the composed text is unambiguous.
+_LOWER_UNIT = st.text(alphabet=st.characters(min_codepoint=0x61, max_codepoint=0x7A), max_size=1)
+_LOWER_OR_SURROGATE = st.lists(st.one_of(_LOWER_UNIT, _SURROGATE_UNIT), max_size=12).map("".join)
+
+
+class TestNeutralizationProperties:
+    @given(text=_ARBITRARY_TEXT)
+    @settings(max_examples=60, deadline=None)
+    def test_no_rule_lane_is_exact_one_for_one_neutralization(self, text: str) -> None:
+        expected = _neutralize(text)
+        assert len(expected) == len(text)
+        identity = tors.CompiledRedactor([])
+        for out in (
+            tors.scrub_pii(text, []),
+            tors.scrub_secrets(text, []),
+            tors.scrub_log_text(text, []),
+            tors.strip_invisible(text, mode="minimal"),
+            tors.strip_controls(text),
+            identity.scrub(text),
+            identity.scrub_folded(text),
+        ):
+            assert not _refuses_utf8(out), out
+            assert len(out) == len(text), out
+        # The string-producing entry points agree exactly on the map.
+        assert tors.scrub_pii(text, []) == expected
+        assert tors.strip_invisible(text, mode="minimal") == expected
+
+    @given(before=_LOWER_OR_SURROGATE, after=_LOWER_OR_SURROGATE)
+    @settings(max_examples=60, deadline=None)
+    def test_redaction_spans_are_exact_argument_indices(self, before: str, after: str) -> None:
+        text = before + " " + _KEY + " " + after
+        redactor = _redactor()
+        (span,) = redactor.find_spans(text)
+        assert text[span["start"] : span["end"]] == _KEY
+        assert redactor.scrub(text) == _neutralize(before) + " *** " + _neutralize(after)
+        report = redactor.scrub_report(text)
+        assert report["text"] == redactor.scrub(text)
+        assert report["spans"] == [span]
+
+    @given(
+        before=_LOWER_OR_SURROGATE,
+        after=_LOWER_OR_SURROGATE,
+        mode=st.sampled_from(_MODES),
+    )
+    @settings(max_examples=60, deadline=None)
+    def test_folded_predicate_agrees_with_the_folded_splice(
+        self, before: str, after: str, mode: str
+    ) -> None:
+        # The separators keep the surrogates out of the match's fold-deletion
+        # gap; that gap's own consumption is pinned in
+        # `TestFoldedRedaction.test_a_surrogate_in_the_fold_gap_is_consumed_with_the_match`.
+        text = before + " ping AKIA" + _PAIR + "IOSFODNN7EXAMPLE ok " + after
+        redactor = _redactor()
+        scrubbed = redactor.scrub_folded(text, mode=mode)
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert scrubbed == _neutralize(before) + " ping *** ok " + _neutralize(after)
+
+    @given(before=_LOWER_OR_SURROGATE)
+    @settings(max_examples=60, deadline=None)
+    def test_scrub_pii_report_span_round_trips_from_the_argument(self, before: str) -> None:
+        text = before + " ping user@example.com"
+        report = tors.scrub_pii_report(text, ["contact_email"], salt="")
+        (span,) = report["spans"]
+        assert text[span["start"] : span["end"]] == "user@example.com"
+        assert report["text"] == tors.scrub_pii(text, ["contact_email"], salt="")

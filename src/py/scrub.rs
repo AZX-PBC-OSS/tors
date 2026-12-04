@@ -3,8 +3,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 
-use crate::detached_transform;
-use crate::py::_borrow::bounded_str_list;
+use crate::py::_borrow::{bounded_str_list, detached_transform_surrogate_safe};
 use crate::scrub_impl::{self, RuleSet};
 
 /// The `rules=` parameter's accepted spellings, the same
@@ -79,14 +78,22 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// fully redacted and stable and callers never reapply the scrub.
 ///
 /// Identity-return contract: `tors.scrub_log_text(s, rules) is s` exactly
-/// when no rule fires in any round — including the `***` fixed points,
+/// when `s` is surrogate-free and no rule fires in any round — including the
+/// `***` fixed points,
 /// where a rule fires and splices to an equal value: those return a fresh,
 /// equal string.
 ///
-/// GIL model: `detached_transform`'s shape. The argument borrow and the
-/// O(rules) name walk (each entry the standard str-in borrow class) run
-/// under the GIL; the whole bounded multi-round pass runs under one
-/// `py.detach`; the residue is the single output string's marshalling, or
+/// Lone surrogates (legal in a Python `str`, unencodable as UTF-8) are
+/// neutralized 1:1 to `U+FFFD` at the argument boundary, so the scrub is total
+/// over every Python `str`: the rules still run over the replacement as the
+/// printable character it is, and the output is always valid UTF-8 (a
+/// surrogate-bearing input never returns the original object, even when no
+/// rule fires).
+///
+/// GIL model: `detached_transform_surrogate_safe`'s shape. The argument
+/// borrow and the O(rules) name walk (each entry the standard str-in borrow
+/// class) run under the GIL; the whole bounded multi-round pass runs under
+/// one `py.detach`; the residue is the single output string's marshalling, or
 /// nothing at all on the identity lane.
 #[pyfunction(signature = (text, rules = None))]
 pub fn scrub_log_text(
@@ -113,5 +120,5 @@ pub fn scrub_log_text(
         }
     };
     let rules = parse_rules(rules)?;
-    detached_transform(py, text, move |s| scrub_impl::scrub_log_text(s, rules))
+    detached_transform_surrogate_safe(py, text, move |s, _| scrub_impl::scrub_log_text(s, rules))
 }

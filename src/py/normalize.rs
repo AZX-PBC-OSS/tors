@@ -90,7 +90,8 @@ fn parse_control_mode(mode: &str) -> PyResult<ControlMode> {
 ///   same `str.isprintable()`-pinned table `strip_invisible` reasons from.
 ///
 /// Identity-return contract: `tors.strip_controls(s, mode=m) is s` exactly
-/// when `s` holds no scrubbed character under `m`. No strip of the edges: a
+/// when `s` is surrogate-free and holds no scrubbed character under `m`. No
+/// strip of the edges: a
 /// run at either end becomes an edge space for the caller to `.strip()`.
 ///
 /// A lone surrogate is neutralized to one `U+FFFD` at the FFI boundary:

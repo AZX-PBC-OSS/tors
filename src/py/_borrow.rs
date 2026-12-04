@@ -5,7 +5,8 @@
 //! conversion, the `[0.0, 1.0]` closed-interval check, the chunkers'
 //! count/overlap triple, the `TimeoutError` construction, and the
 //! surrogate-safe str-in boundary ([`SurrogateSafeStr`],
-//! [`borrow_str_surrogate_safe`], [`detached_transform_surrogate_safe`]):
+//! [`borrow_str_surrogate_safe`], [`detached_transform_surrogate_safe`],
+//! [`detached_try_transform_surrogate_safe`]):
 //! the one place a Python `str` holding lone surrogates is made UTF-8
 //! without breaking character indices. The leading underscore
 //! marks the module private to the py layer: nothing here is a binding,
@@ -356,15 +357,37 @@ pub(crate) fn detached_transform_surrogate_safe(
     text: Bound<'_, PyString>,
     transform: impl for<'a> Fn(&'a str, &[usize]) -> Cow<'a, str> + Send + Sync,
 ) -> PyResult<Py<PyAny>> {
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, nonprintable| Ok::<_, std::convert::Infallible>(transform(s, nonprintable)),
+        |never| match never {},
+    )
+}
+
+/// [`detached_transform_surrogate_safe`] for a transform that can fail: the
+/// redaction cores return a `Result` (a scan can exceed its span budget), and
+/// the error only becomes a `PyErr` after the GIL is reacquired, so it
+/// crosses the detached region as the core's own error type and `map_err`
+/// renders it here.
+///
+/// The identity-return contract is the infallible twin's: nothing changed and
+/// the boundary borrowed the input, so the argument object comes straight
+/// back; nothing changed on the slow path, so the neutralized copy is the
+/// output instead.
+pub(crate) fn detached_try_transform_surrogate_safe<E: Send>(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    transform: impl for<'a> Fn(&'a str, &[usize]) -> Result<Cow<'a, str>, E> + Send + Sync,
+    map_err: impl FnOnce(E) -> PyErr,
+) -> PyResult<Py<PyAny>> {
     let view = borrow_str_surrogate_safe(&text)?;
-    let out = py.detach(|| match transform(view.text(), view.nonprintable()) {
-        Cow::Owned(out) => Some(out),
-        Cow::Borrowed(_) => None,
-    });
+    let out = py.detach(|| transform(view.text(), view.nonprintable()));
     match out {
-        Some(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
-        None if view.is_borrowed() => Ok(text.into_any().unbind()),
-        None => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
+        Ok(Cow::Owned(out)) => Ok(out.into_pyobject(py)?.into_any().unbind()),
+        Ok(Cow::Borrowed(_)) if view.is_borrowed() => Ok(text.into_any().unbind()),
+        Ok(Cow::Borrowed(_)) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
+        Err(err) => Err(map_err(err)),
     }
 }
 

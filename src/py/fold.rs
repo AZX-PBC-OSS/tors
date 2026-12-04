@@ -120,9 +120,10 @@ pub fn has_visible_ink(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<bo
 /// `tors.strip_invisible(text, *, mode="renderless")`: delete every scalar
 /// the mode's table marks as invisible.
 ///
-/// Identity-return contract: `tors.strip_invisible(s) is s` exactly when
-/// nothing was stripped (the `detached_transform_surrogate_safe` shape), so a
-/// clean string costs one borrow and no copy. `mode` is one of `'renderless'`,
+/// Identity-return contract: `tors.strip_invisible(s) is s` exactly when `s`
+/// is surrogate-free and nothing was stripped (the
+/// `detached_transform_surrogate_safe` shape), so a clean string costs one
+/// borrow and no copy. `mode` is one of `'renderless'`,
 /// `'default_ignorable'`, `'minimal'`; anything else is a `ValueError`
 /// naming the accepted set. A lone surrogate is dropped by `renderless` (it
 /// is not printable) and kept as `U+FFFD` by the other two modes; either way

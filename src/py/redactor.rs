@@ -12,6 +12,12 @@
 //! `scrub_folded` marshals one string (the fold itself runs detached,
 //! `fold_impl`) while `contains_folded`'s answer is a single `bool`.
 //!
+//! Text arguments route through the shared surrogate-safe boundary
+//! (`src/py/_borrow.rs`), so every method is total over Python `str` values
+//! holding lone surrogates: the replacement keeps character indices, spans
+//! stay exact argument indices, and the folded scans fold the surrogate as
+//! non-printable. Config arguments stay strict.
+//!
 //! The spec parsers below are strict: an unknown rule field, an unknown
 //! charset/boundary/replacement spelling, a non-sequence list parameter, or
 //! a lying `__len__` sequence all fail closed with `ValueError`/`TypeError`
@@ -19,7 +25,6 @@
 //! is a missing redaction, so silence is the one answer this boundary never
 //! gives.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -28,7 +33,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyMapping, PyString};
 
 use crate::fold_impl;
-use crate::py::_borrow::{bounded_str_list, quoted_names};
+use crate::py::_borrow::{
+    borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
+    quoted_names,
+};
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, KeyMatch, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode,
@@ -50,8 +58,12 @@ fn fields<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Fields<'py>> {
     let mut out = Fields::new();
     for key in mapping.keys()?.try_iter()? {
         let key = key?;
-        let name: String = key.extract().map_err(|_| {
-            PyTypeError::new_err(format!("{what} keys must be str, not {}", type_name(&key)))
+        let name: String = key.extract().map_err(|err| {
+            str_field_error(
+                err,
+                &key,
+                format!("{what} keys must be str, not {}", type_name(&key)),
+            )
         })?;
         let value = mapping.get_item(&name)?;
         out.insert(name, value);
@@ -78,20 +90,38 @@ fn take_str(fields: &mut Fields<'_>, key: &str) -> PyResult<Option<String>> {
     match take(fields, key) {
         None => Ok(None),
         Some(value) if value.is_none() => Ok(None),
-        Some(value) => Ok(Some(value.extract::<String>().map_err(|_| {
-            PyTypeError::new_err(format!("{key} must be a str, not {}", type_name(&value)))
+        Some(value) => Ok(Some(value.extract::<String>().map_err(|err| {
+            str_field_error(
+                err,
+                &value,
+                format!("{key} must be a str, not {}", type_name(&value)),
+            )
         })?)),
     }
 }
 
 fn required_str(fields: &mut Fields<'_>, key: &str, what: &str) -> PyResult<String> {
     let value = required(fields, key, what)?;
-    value.extract::<String>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{what} {key} must be a str, not {}",
-            type_name(&value)
-        ))
+    value.extract::<String>().map_err(|err| {
+        str_field_error(
+            err,
+            &value,
+            format!("{what} {key} must be a str, not {}", type_name(&value)),
+        )
     })
+}
+
+/// The refusal for a `str`-typed rule field: a non-`str` value is the field's
+/// `TypeError`, while a `str` that failed the UTF-8 extraction (it holds lone
+/// surrogates) keeps pyo3's own `UnicodeEncodeError` — the strict config
+/// contract every other text parameter here observes. Reporting it as
+/// "must be a str, not str" would be both misleading and a weaker signal.
+fn str_field_error(err: PyErr, value: &Bound<'_, PyAny>, message: String) -> PyErr {
+    if value.is_instance_of::<PyString>() {
+        err
+    } else {
+        PyTypeError::new_err(message)
+    }
 }
 
 fn take_bool(fields: &mut Fields<'_>, key: &str, default: bool) -> PyResult<bool> {
@@ -151,8 +181,22 @@ fn finish(fields: Fields<'_>, what: &str) -> PyResult<()> {
 
 // --- nested spec parsers ---------------------------------------------------
 
+/// The `str`-or-mapping dispatch every spec field with two accepted
+/// spellings uses (`charset`, `boundary`, `replace`): the string spelling when
+/// `obj` is a `str`, `None` when it is any other object (the caller parses the
+/// mapping), and the extraction error when it is a `str` that failed the UTF-8
+/// borrow because it holds lone surrogates — the strict config contract, not a
+/// misleading mapping fall-through.
+fn optional_str(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    match obj.extract::<String>() {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if obj.is_instance_of::<PyString>() => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
 fn parse_charset(obj: &Bound<'_, PyAny>) -> PyResult<Charset> {
-    if let Ok(name) = obj.extract::<String>() {
+    if let Some(name) = optional_str(obj)? {
         return Charset::from_name(&name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "charset must be one of ({}), not {name:?}",
@@ -168,7 +212,7 @@ fn parse_charset(obj: &Bound<'_, PyAny>) -> PyResult<Charset> {
 }
 
 fn parse_boundary(obj: &Bound<'_, PyAny>) -> PyResult<Boundary> {
-    if let Ok(name) = obj.extract::<String>() {
+    if let Some(name) = optional_str(obj)? {
         return Boundary::from_name(&name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "boundary must be one of ({}), not {name:?}",
@@ -296,7 +340,7 @@ fn parse_segments(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Seg>> {
 }
 
 fn parse_replace(obj: &Bound<'_, PyAny>) -> PyResult<Replace> {
-    if let Ok(value) = obj.extract::<String>() {
+    if let Some(value) = optional_str(obj)? {
         return Ok(Replace::Literal(value));
     }
     let mut fields = fields(obj, "replace")?;
@@ -324,7 +368,7 @@ fn parse_replace(obj: &Bound<'_, PyAny>) -> PyResult<Replace> {
 fn parse_validator(obj: &Bound<'_, PyAny>) -> PyResult<Validator> {
     let name = obj
         .extract::<String>()
-        .map_err(|_| PyTypeError::new_err("validator must be a str or None"))?;
+        .map_err(|err| str_field_error(err, obj, "validator must be a str or None".to_owned()))?;
     Validator::from_name(&name).ok_or_else(|| {
         PyValueError::new_err(format!(
             "validator must be one of ({}), not {name:?}",
@@ -594,30 +638,24 @@ impl CompiledRedactor {
 
     /// `scrub(text)`: the redacted text, and the original `str` object
     /// itself whenever the final output equals the input.
+    ///
+    /// A lone surrogate is neutralized 1:1 to `U+FFFD` at the argument
+    /// boundary, so the scan is total over every Python `str` and the output
+    /// is always valid UTF-8 (never the surrogate-bearing argument).
     fn scrub(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
-        let s = text.to_str()?;
-        let result = py.detach(|| {
-            self.core.scrub(s).map(|out| match out {
-                Cow::Owned(out) => (false, out),
-                Cow::Borrowed(_) => (true, String::new()),
-            })
-        });
-        let (identity, out) = result.map_err(value_error)?;
-        if identity {
-            Ok(text.into_any().unbind())
-        } else {
-            Ok(out.into_pyobject(py)?.into_any().unbind())
-        }
+        detached_try_transform_surrogate_safe(py, text, |s, _| self.core.scrub(s), value_error)
     }
 
     /// `contains(text)`: does any rule fire?
     fn contains(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<bool> {
-        let s = text.to_str()?;
-        Ok(py.detach(|| self.core.contains(s)))
+        let view = borrow_str_surrogate_safe(&text)?;
+        Ok(py.detach(|| self.core.contains(view.text())))
     }
 
     /// `find_spans(text, *, resolve_overlaps=True)`: the redaction spans as
-    /// dicts of codepoint bounds plus the rule and label names.
+    /// dicts of codepoint bounds plus the rule and label names. Neutralization
+    /// is 1:1 in characters, so a surrogate-bearing input's spans are still
+    /// exact Python character indices into the argument.
     #[pyo3(signature = (text, *, resolve_overlaps = true))]
     fn find_spans(
         &self,
@@ -625,9 +663,9 @@ impl CompiledRedactor {
         text: Bound<'_, PyString>,
         resolve_overlaps: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let s = text.to_str()?;
+        let view = borrow_str_surrogate_safe(&text)?;
         let spans = py
-            .detach(|| self.core.find_spans(s, resolve_overlaps))
+            .detach(|| self.core.find_spans(view.text(), resolve_overlaps))
             .map_err(value_error)?;
         spans
             .into_iter()
@@ -638,9 +676,9 @@ impl CompiledRedactor {
     /// `scrub_report(text)`: `{"text", "counts", "spans"}`, byte-identical
     /// to `scrub(text)` plus the per-rule counts and the spans.
     fn scrub_report(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
-        let s = text.to_str()?;
+        let view = borrow_str_surrogate_safe(&text)?;
         let report = py
-            .detach(|| self.core.scrub_report(s))
+            .detach(|| self.core.scrub_report(view.text()))
             .map_err(value_error)?;
         let out = PyDict::new(py);
         out.set_item("text", report.text)?;
@@ -661,7 +699,8 @@ impl CompiledRedactor {
     /// `scrub_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
     /// max_chars=None)`: fold the text, detect over the folded text, and
     /// splice the ORIGINAL text (so the fold can only reveal a secret, never
-    /// rewrite the output).
+    /// rewrite the output). A lone surrogate folds as the non-printable
+    /// scalar it was (see [`Self::scrub`]), in every stage.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
     fn scrub_folded(
         &self,
@@ -672,21 +711,15 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
-        let s = text.to_str()?;
-        let result = py.detach(|| {
-            self.core
-                .scrub_folded(s, mode, fold_fullstop, max_chars)
-                .map(|out| match out {
-                    Cow::Owned(out) => (false, out),
-                    Cow::Borrowed(_) => (true, String::new()),
-                })
-        });
-        let (identity, out) = result.map_err(value_error)?;
-        if identity {
-            Ok(text.into_any().unbind())
-        } else {
-            Ok(out.into_pyobject(py)?.into_any().unbind())
-        }
+        detached_try_transform_surrogate_safe(
+            py,
+            text,
+            move |s, nonprintable| {
+                self.core
+                    .scrub_folded_masked(s, mode, fold_fullstop, max_chars, nonprintable)
+            },
+            value_error,
+        )
     }
 
     /// `contains_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
@@ -703,9 +736,17 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
     ) -> PyResult<bool> {
         let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
-        let s = text.to_str()?;
-        py.detach(|| self.core.contains_folded(s, mode, fold_fullstop, max_chars))
-            .map_err(value_error)
+        let view = borrow_str_surrogate_safe(&text)?;
+        py.detach(|| {
+            self.core.contains_folded_masked(
+                view.text(),
+                mode,
+                fold_fullstop,
+                max_chars,
+                view.nonprintable(),
+            )
+        })
+        .map_err(value_error)
     }
 }
 
@@ -777,14 +818,18 @@ impl CompiledKeyMatcher {
     }
 
     /// The matched configured pattern in its original registration
-    /// spelling, or `None`.
-    fn matching_key(&self, py: Python<'_>, key: &str) -> Option<String> {
-        py.detach(|| self.core.matching_key(key).map(str::to_owned))
+    /// spelling, or `None`. A lone surrogate in `key` is neutralized 1:1, so
+    /// the query is total; a configured pattern never holds one (config
+    /// arguments stay strict).
+    fn matching_key(&self, py: Python<'_>, key: Bound<'_, PyString>) -> PyResult<Option<String>> {
+        let view = borrow_str_surrogate_safe(&key)?;
+        Ok(py.detach(|| self.core.matching_key(view.text()).map(str::to_owned)))
     }
 
     /// Is `key` sensitive? Exactly `matching_key(key) is not None`.
-    fn is_sensitive(&self, py: Python<'_>, key: &str) -> bool {
-        py.detach(|| self.core.is_sensitive(key))
+    fn is_sensitive(&self, py: Python<'_>, key: Bound<'_, PyString>) -> PyResult<bool> {
+        let view = borrow_str_surrogate_safe(&key)?;
+        Ok(py.detach(|| self.core.is_sensitive(view.text())))
     }
 }
 

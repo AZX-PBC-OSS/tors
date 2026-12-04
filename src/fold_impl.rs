@@ -699,9 +699,42 @@ fn fold_nfkc<'a>(
     // UCD 16.0.0): no per-character allocation in the loop.
     let mut expansion = String::new();
     let mut cursor = MaskCursor::new(mask);
+    // One place enforces the cap and records the origin, so the ASCII fast
+    // path and the expansion loop cannot drift apart.
+    fn push_scalar(
+        out: &mut String,
+        origins: &mut Option<Vec<usize>>,
+        folded: char,
+        index: usize,
+        chars: &mut usize,
+        max_chars: Option<usize>,
+    ) -> Result<(), FoldError> {
+        // The cap is enforced before the output grows past it: an 18x NFKC
+        // bomb aborts at `max_chars` instead of allocating its whole
+        // expansion.
+        check_cap(*chars + 1, max_chars)?;
+        out.push(folded);
+        if let Some(origins) = origins.as_mut() {
+            origins.push(index);
+        }
+        *chars += 1;
+        Ok(())
+    }
     let mut chars = 0usize;
     for (index, c) in text.chars().enumerate() {
-        if rules.drops(c, cursor.masked(index)) {
+        let masked = cursor.masked(index);
+        if rules.drops(c, masked) {
+            continue;
+        }
+        if c.is_ascii() {
+            // NFKC is the identity on every ASCII scalar, and a scalar that
+            // survived `drops` cannot be dropped as its own expansion product
+            // (`masked` only adds droppability), so the folded scalar is the
+            // character itself. Skipping the normalization iterator keeps a
+            // mostly-ASCII log cheap: one `\n` (or any non-ASCII scalar)
+            // already defeats the whole-text fast path above, and a
+            // per-character `nfkc()` would otherwise dominate the fold.
+            push_scalar(&mut out, &mut origins, c, index, &mut chars, max_chars)?;
             continue;
         }
         expansion.clear();
@@ -726,15 +759,7 @@ fn fold_nfkc<'a>(
             } else {
                 expanded
             };
-            // The cap is enforced inside the expansion loop, before the
-            // output grows past it: an 18x NFKC bomb aborts at `max_chars`
-            // instead of allocating its whole expansion.
-            check_cap(chars + 1, max_chars)?;
-            out.push(folded);
-            if let Some(origins) = origins.as_mut() {
-                origins.push(index);
-            }
-            chars += 1;
+            push_scalar(&mut out, &mut origins, folded, index, &mut chars, max_chars)?;
         }
     }
     if out == text {

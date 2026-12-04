@@ -2434,6 +2434,48 @@ def test_non_mapping_rules_and_non_sequence_arguments_are_refused() -> None:
         )
 
 
+def test_surrogates_in_config_specs_are_still_refused() -> None:
+    # Text is total over lone surrogates; CONFIG is not. Every string a rule
+    # spec carries (and the constructor's own salt/default_replace) is a
+    # plain UTF-8 extraction, so a lone surrogate refuses the whole call at
+    # the argument boundary — never a silently mangled rule.
+    surrogate = "\ud800"
+    specs = [
+        {"kind": "prefix", "name": surrogate, "prefixes": ["sk-"], "min_tail": 4},
+        {"kind": "prefix", "name": "x", "prefixes": [surrogate], "min_tail": 4},
+        {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "validator": surrogate},
+        {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": surrogate}]},
+        {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "replace": surrogate},
+        {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "tail_charset": surrogate,
+        },
+        {
+            "kind": "prefix",
+            "name": "x",
+            "prefixes": ["sk-"],
+            "min_tail": 4,
+            "left_boundary": surrogate,
+        },
+    ]
+    for spec in specs:
+        with pytest.raises(UnicodeEncodeError):
+            tors.CompiledRedactor([spec])
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor([], salt=surrogate)
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor([], default_replace=surrogate)
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledKeyMatcher([surrogate])
+    with pytest.raises(UnicodeEncodeError):
+        tors.CompiledRedactor(
+            [{"kind": "prefix", "name": "x", "prefixes": ["sk-"], surrogate: "x"}]
+        )
+
+
 def test_compile_budgets_are_enforced() -> None:
     def prefix(index: int, **extra: object) -> dict[str, object]:
         rule: dict[str, object] = {

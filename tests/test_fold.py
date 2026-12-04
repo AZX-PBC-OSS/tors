@@ -258,6 +258,14 @@ class TestNfkcInvisibleMode:
         # U+FDFA's NFKC expands to 18 scalars: the pinned expansion size.
         assert len(tors.fold_with_offsets("\ufdfa", mode="nfkc_invisible").text) == 18
 
+    def test_ascii_scalars_inside_a_rewritten_input_fold_to_themselves(self) -> None:
+        # A single compatibility form puts the whole text on the per-scalar
+        # path: every printable ASCII scalar around it passes through
+        # unchanged and keeps its own origin.
+        folded = tors.fold_with_offsets("a\nb\uff21c", mode="nfkc_invisible")
+        assert folded.text == "a\nbAc"
+        assert folded.origins == [0, 1, 2, 3, 4]
+
     def test_normalization_is_per_scalar(self) -> None:
         # A combining mark does not recompose with the base that precedes it:
         # nfkc_invisible is a folding, not a normalization form.
@@ -384,6 +392,14 @@ class TestNfkcRenderlessMode:
         dropped = tors.fold_with_offsets("a\tb", mode="nfkc_renderless")
         assert dropped.text == "ab"
         assert dropped.origins == [0, 2]
+
+    def test_ascii_scalars_inside_a_rewritten_input_fold_to_themselves(self) -> None:
+        # `\n` and `\u3164` are dropped and `\uff21` is rewritten, so the text
+        # takes the per-scalar path: the surviving ASCII scalars pass through
+        # unchanged with their own origins.
+        folded = tors.fold_with_offsets("a\nb\u3164\uff21c", mode="nfkc_renderless")
+        assert folded.text == "abAc"
+        assert folded.origins == [0, 2, 4, 5]
 
     def test_expansion_bomb_aborts_at_the_cap(self) -> None:
         with pytest.raises(ValueError, match="max_chars \\(17\\)"):
