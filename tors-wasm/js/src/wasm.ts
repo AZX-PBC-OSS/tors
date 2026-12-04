@@ -14,15 +14,26 @@ import { isObject } from "./json.js";
  * The compiled redactor handle exported by the crate.
  *
  * `maxChars` stays `number` (raw JS value) so invalid limits fail in the module with
- * `invalid_argument` rather than being pre-coerced to an integer.
+ * `invalid_argument` rather than being pre-coerced to an integer, and `foldFullstop`
+ * stays a raw boolean for the same reason.
  */
 export interface WasmRedactorHandle {
   scrub(text: string): string;
   scrub_report_json(text: string): string;
   find_spans_json(text: string, resolveOverlaps: boolean): string;
   contains(text: string): boolean;
-  scrub_folded(text: string, mode?: string | null, maxChars?: number | null): string;
-  contains_folded(text: string, mode?: string | null, maxChars?: number | null): boolean;
+  scrub_folded(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+  ): string;
+  contains_folded(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+  ): boolean;
   free(): void;
 }
 
@@ -57,7 +68,12 @@ interface WasmModule {
   ): string;
   has_visible_ink(text: string): boolean;
   strip_invisible(text: string, mode?: string | null): string;
-  fold_with_offsets_json(text: string, mode?: string | null, maxChars?: number | null): string;
+  fold_with_offsets_json(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+  ): string;
   unfold_spans_json(foldedJson: string, spansJson: string): string;
 }
 

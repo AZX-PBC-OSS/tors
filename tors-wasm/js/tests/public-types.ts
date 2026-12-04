@@ -1,6 +1,7 @@
 import {
   CompiledKeyMatcher,
   CompiledRedactor,
+  foldWithOffsets,
   unfoldSpans,
   type CompiledSpan,
   type FoldedText,
@@ -17,6 +18,17 @@ import {
 
 declare const folded: FoldedText;
 declare const compiled: CompiledSpan;
+
+// The NFKC modes and the ideographic-full-stop flag are part of the public fold surface,
+// and the end map is optional on a hand-built BMP result.
+const nfkcFolded: FoldedText = foldWithOffsets("ｓｋ－", "nfkc_renderless", 64, true);
+const noFullstop: FoldedText = foldWithOffsets("end。", "nfkc_invisible", undefined, false);
+const handBuilt: FoldedText = { text: "ab", utf16Length: 2, origins: [0, 1] };
+unfoldSpans(nfkcFolded, [[0, 2]]);
+unfoldSpans(noFullstop, [[0, 1]]);
+unfoldSpans(handBuilt, [[0, 2]]);
+const endMap: readonly number[] | null | undefined = nfkcFolded.originEnds;
+void endMap;
 
 // External interfaces and inline metadata-bearing objects are both valid inputs.
 const input: SpanInput = compiled;
@@ -60,12 +72,13 @@ export function scrubWithHandles(): readonly string[] {
   const report: RedactorReport = redactor.scrubReport("text");
   const matched: string | undefined = matcher.matchingKey("x.token");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
-  const foundFolded: boolean = redactor.containsFolded("text", "ascii_printable", 64);
+  const foundFolded: boolean = redactor.containsFolded("text", "nfkc_renderless", 64, true);
+  const foldedText: string = redactor.scrubFolded("text", "nfkc_invisible", 64, false);
   const count: number = prefix.min_tail ?? 0;
   return [
     ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...spans.map((span) => span.label),
-    `${matched ?? ""}:${count}:${redactor.scrubFolded("text", "ascii_printable", 64)}`,
+    `${matched ?? ""}:${count}:${foldedText}`,
     String(foundFolded),
   ];
 }

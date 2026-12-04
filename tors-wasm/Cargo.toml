@@ -1,4 +1,4 @@
-# The Node/Bun WASM binding for `tors-core`'s lean `redaction,utf16` graph:
+# The Node/Bun WASM binding for `tors-core`'s `redaction,fold,utf16` graph:
 # the built-in scrub/fold surface as plain Rust cores (`src/core.rs`) with a
 # thin `wasm-bindgen` shell (`src/lib.rs`), so a host `cargo test` exercises the
 # whole surface without a WASM runtime.
@@ -6,8 +6,8 @@
 # Not a cargo workspace member, the same way `tors-documents/` and `fuzz/` are
 # not (see tors-documents/Cargo.toml's header): a workspace build would unify
 # features across members and silently enable the root crate's default
-# `full`/`extension-module` set, which is exactly the lean graph this crate
-# exists to ship. It builds through its own manifest and owns its own lockfile.
+# `full`/`extension-module` set, which is exactly the graph this crate exists to
+# ship. It builds through its own manifest and owns its own lockfile.
 #
 # Version lockstep: this crate and the `@azx-pbc/tors` npm package carry the
 # same version as the root crate; release-please bumps them together.
@@ -27,10 +27,14 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The lean WASM-safe half of tors-core: the redaction family and the UTF-16
-# interop cores, on memchr/sha2/const-hex/aho-corasick and std. No pyo3, no OS
-# randomness, no regex engine, no unicode-normalization, no clock.
-tors-core = { path = "..", default-features = false, features = ["redaction", "utf16"] }
+# The WASM-safe half of tors-core: the redaction family, the UTF-16 interop
+# cores, and the folding surface — the NFKC modes are what give Node/Bun the
+# same evasion resistance Python and Rust ship. On memchr/sha2/const-hex/
+# aho-corasick, unicode-normalization, and std. No pyo3, no OS randomness, no
+# regex engine, no clock. `unicode-normalization` is held at UCD 16.0.0
+# (`=0.1.25`) in this crate's lockfile, the same version the root,
+# tors-documents, and fuzz locks resolve.
+tors-core = { path = "..", default-features = false, features = ["redaction", "fold", "utf16"] }
 # The structured error payload and the fold/unfold wire document cross the
 # boundary as JSON, so the format lives in one place rather than in a
 # hand-written conversion.

@@ -102,14 +102,38 @@ const [span] = unfoldSpans(folded, report.spans);
 source.slice(span.start, span.end); // "AKIAIOSFODNN7EXAMPLE"
 ```
 
-`foldWithOffsets(text, mode?, maxChars?)` returns `{ text, utf16Length,
-origins }`; pass the whole object to `unfoldSpans`, because an identity fold
-has no origin map to derive a folded length from. The four fold modes are
-`"minimal"`, `"default_ignorable"`, `"renderless"`, and `"ascii_printable"`
-(the default); `hasVisibleInk` answers the "is this line worth shipping"
-question, and `stripInvisible` deletes under the same tables: it takes
-`"renderless"` (its default), `"default_ignorable"`, or `"minimal"` — not
-`"ascii_printable"`, which is a fold mode alone.
+`foldWithOffsets(text, mode?, maxChars?, foldFullstop?)` returns `{ text,
+utf16Length, origins, originEnds }`; pass the whole object to `unfoldSpans`,
+because an identity fold has no origin map to derive a folded length from.
+`hasVisibleInk` answers the "is this line worth shipping" question, and
+`stripInvisible` deletes under the table modes: it takes `"renderless"` (its
+default), `"default_ignorable"`, or `"minimal"` — not `"ascii_printable"`,
+which is a fold mode alone.
+
+### The six fold modes
+
+| Mode | What it does |
+| --- | --- |
+| `"ascii_printable"` (default) | Keeps only `0x20..=0x7E`; every other scalar is deleted. |
+| `"renderless"` | Deletes everything that renders nothing: controls, default-ignorables, blank fillers, non-printable spaces. |
+| `"default_ignorable"` | Deletes exactly the Default Ignorable Code Points. |
+| `"minimal"` | Deletes the eight invisible characters attackers use most (zero-width space/joiners, bidi marks, word joiner, BOM, soft hyphen). |
+| `"nfkc_invisible"` | `"minimal"`, then NFKC per scalar: fullwidth ASCII, ligatures (`ﬁ`), Kelvin `K`, long-s `ſ` and other compatibility forms fold to their NFKC spellings. |
+| `"nfkc_renderless"` | `"renderless"`, then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
+
+The two NFKC modes are what defeat lookalike evasions the table modes cannot
+see:
+
+```ts
+import { foldWithOffsets, unfoldSpans } from "@azx-pbc/tors";
+
+const folded = foldWithOffsets("sk－abc12345", "nfkc_invisible");
+folded.text; // "sk-abc12345" — the fullwidth hyphen is now the real one
+```
+
+`foldFullstop` maps the ideographic full stop `U+3002` to `.`. It defaults to
+`true` for the NFKC modes and `false` for the table modes, and `true` with a
+table mode is `invalid_argument` rather than a silently ignored argument.
 
 ### UTF-16 offset semantics
 
@@ -118,6 +142,18 @@ Every span the package returns is in UTF-16 code units, matching
 scalar but two UTF-16 code units (`"🔐".length === 2`). In the
 `scrubSecretsReport` snippet above, the secret starts at index `3` (after the
 two-unit emoji and space), so `slice(3, 23)` extracts `"AKIAIOSFODNN7EXAMPLE"`.
+
+A fold can re-shape a scalar in either direction: `𝐀` (`U+1D400`) is two UTF-16
+code units that fold to the one-unit `A`, and `ﬁ` is one unit that folds to the
+two-unit `fi`. `unfoldSpans` therefore maps a span onto the *whole* source
+scalar it came from, never onto a fragment or a lone surrogate:
+
+```ts
+const astral = foldWithOffsets("𝐀", "nfkc_invisible");
+unfoldSpans(astral, [[0, 1]]); // [[0, 2]] — both source code units, not [0, 1]
+```
+`originEnds` carries those source ends; the module omits it when every kept
+source scalar is one code unit wide, where `origins[k] + 1` is already exact.
 
 The mirror-image guarantee: a string that cannot be spelled in UTF-8 is refused
 at the boundary instead of silently scrubbed. A lone surrogate has no UTF-8
@@ -189,15 +225,16 @@ redactor.contains("account=sk-abc12345");  // true
 redactor.containsFolded("sk-\u200babc12345"); // true — the fold sees past the zero-width space
 ```
 
-`scrubFolded(text, mode?, maxChars?)` folds the text, detects over the folded
-text, and splices the *original*, so a fold can only reveal a match, never
-rewrite unrelated bytes. `containsFolded(text, mode?, maxChars?)` is the same
-detection without the splice: it folds once and answers `true` as soon as one
-candidate survives, so it is the cheap question when a caller only needs to
-know whether the text carries anything to redact. It answers `true` for any
-rule that fires — even one whose replacement reproduces the match — and takes
-`mode` and `maxChars` exactly as `scrubFolded` does. Both take a table fold
-mode; absent means `"ascii_printable"`.
+`scrubFolded(text, mode?, maxChars?, foldFullstop?)` folds the text, detects
+over the folded text, and splices the *original*, so a fold can only reveal a
+match, never rewrite unrelated bytes. `containsFolded(text, mode?, maxChars?,
+foldFullstop?)` is the same detection without the splice: it folds once and
+answers `true` as soon as one candidate survives, so it is the cheap question
+when a caller only needs to know whether the text carries anything to redact.
+It answers `true` for any rule that fires — even one whose replacement
+reproduces the match — and takes `mode`, `maxChars` and `foldFullstop` exactly
+as `scrubFolded` does. Both take the six fold modes above; absent means
+`"ascii_printable"`.
 
 ## Sensitive keys
 
@@ -266,7 +303,7 @@ the message. The current release emits the closed set of codes below;
 | code | meaning |
 |---|---|
 | `argument_not_utf8` | a string argument holds a lone surrogate and has no UTF-8 spelling |
-| `invalid_argument` | a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; unfold coordinates are empty or out of bounds |
+| `invalid_argument` | a numeric limit is negative, fractional, non-finite, or above `u32::MAX`; `foldFullstop` is non-boolean or `true` for a table mode; unfold coordinates are empty or out of bounds |
 | `invalid_json` | a JSON argument does not parse: a spec document, a rule-name selection, or a preset word other than `"default"`/`"all"` |
 | `invalid_spec` | a spec document parses but is not a valid spec (unknown field, missing name, …) |
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
@@ -293,9 +330,10 @@ resolves the manifest's `browser` condition, which throws
 ## Dependency discipline
 
 The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
-build over `tors-core`'s `redaction,utf16` feature graph: four direct
-dependencies (tors-core, serde, serde_json, wasm-bindgen), and zero forbidden
-crates in the active normal dependency graph (`cargo tree --manifest-path
-tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
+build over `tors-core`'s `redaction,fold,utf16` feature graph: four direct
+dependencies (tors-core, serde, serde_json, wasm-bindgen), plus the held
+`unicode-normalization` 0.1.25 (UCD 16.0.0) that `fold` elects, and zero other
+forbidden crates in the active normal dependency graph (`cargo tree
+--manifest-path tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
 same `cargo deny` license, advisory, ban, and source gate as the rest of the
 repository. See [Dependencies and licensing](dependencies.md).

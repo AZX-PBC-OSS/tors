@@ -15,6 +15,7 @@ import {
   documentOf,
   integerOf,
   jsonText,
+  originEndsOf,
   originsOf,
   spanListOf,
   spansOf,
@@ -34,8 +35,21 @@ export type LogRules = "default" | "all" | readonly LogRuleName[];
 /** The secret rules `scrubSecrets` runs: the default preset, all rules, or a selection. */
 export type SecretRules = "default" | "all" | readonly SecretRuleName[];
 
-/** A table mode `foldWithOffsets` folds under. */
-export type FoldMode = "ascii_printable" | "default_ignorable" | "minimal" | "renderless";
+/**
+ * A mode `foldWithOffsets` folds under.
+ *
+ * `nfkc_invisible` and `nfkc_renderless` normalize each scalar to NFKC (the latter also
+ * drops everything that renders nothing and folds the Turkish dotted/dotless I to `i`),
+ * which is what defeats fullwidth, ligature, Kelvin, long-s and Turkish-I evasions. The
+ * four table modes only delete scalars.
+ */
+export type FoldMode =
+  | "nfkc_invisible"
+  | "nfkc_renderless"
+  | "ascii_printable"
+  | "default_ignorable"
+  | "minimal"
+  | "renderless";
 
 /** A table mode `stripInvisible` deletes under. */
 export type StripMode = "default_ignorable" | "minimal" | "renderless";
@@ -164,20 +178,32 @@ export function stripInvisible(text: string, mode?: StripMode): string {
 }
 
 /**
- * Fold the text under a table `mode` — absent means `"ascii_printable"` — and report
- * how to map a span back to the source.
+ * Fold the text under `mode` — absent means `"ascii_printable"` — and report how to
+ * map a span back to the source.
  *
  * Folding is what defeats an attacker's evasion via invisible characters: detection
  * runs over the folded text, and {@link unfoldSpans} maps what fired back onto the
  * original. `maxChars` bounds the folded output; a limit that is negative, fractional,
  * non-finite or above `u32::MAX` is `invalid_argument`, while exceeding a *valid* limit
- * is `char_limit_exceeded`.
+ * is `char_limit_exceeded`. `foldFullstop` turns the ideographic full stop `U+3002` into
+ * `.`; absent means `true` for the NFKC modes and `false` for the table modes, and
+ * `true` with a table mode is `invalid_argument` rather than a silently ignored argument.
  */
-export function foldWithOffsets(text: string, mode?: FoldMode, maxChars?: number): FoldedText {
+export function foldWithOffsets(
+  text: string,
+  mode?: FoldMode,
+  maxChars?: number,
+  foldFullstop?: boolean,
+): FoldedText {
   assertValidUtf16(text, "text");
   assertValidOptionalUtf16(mode, "mode");
   const answer = translated(() =>
-    wasmModule().fold_with_offsets_json(text, mode ?? null, maxChars ?? null),
+    wasmModule().fold_with_offsets_json(
+      text,
+      mode ?? null,
+      maxChars ?? null,
+      foldFullstop,
+    ),
   );
   const operation = "foldWithOffsets";
   const folded = documentOf(answer, operation);
@@ -185,6 +211,7 @@ export function foldWithOffsets(text: string, mode?: FoldMode, maxChars?: number
     text: textOf(folded, "text", operation),
     utf16Length: integerOf(folded, "utf16_length", operation),
     origins: originsOf(folded, operation),
+    originEnds: originEndsOf(folded, operation),
   };
 }
 
@@ -205,6 +232,7 @@ export function unfoldSpans<T extends SpanInput>(
       text: folded.text,
       utf16_length: folded.utf16Length,
       origins: folded.origins,
+      origin_ends: folded.originEnds ?? null,
     },
     "the folded result",
   );

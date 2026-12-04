@@ -22,8 +22,9 @@ updates:
     groups:
       rust-minor-patch:
         update-types: ["minor", "patch"]
-    # unicode-normalization is HELD at 0.1.25 --precise in all three locks
-    # (root Cargo.toml's seal comment, #215): 0.1.26 ships UCD 17.0, which
+    # unicode-normalization is HELD at 0.1.25 --precise in every cargo lock
+    # (root Cargo.toml's seal comment, #215), here and in the two lanes below:
+    # 0.1.26 ships UCD 17.0, which
     # breaks tests/test_parity.py's residual budget until _TORS_UCD_MAJOR
     # moves with it. Without the ignore, any rust-minor-patch PR
     # re-resolves the caret "0.1" to 0.1.26+ and silently lifts the hold.

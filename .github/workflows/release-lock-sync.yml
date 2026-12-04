@@ -1,6 +1,6 @@
 # Keeps release-please PRs shippable: release-please bumps versions in
 # pyproject.toml/Cargo.toml (root, tors-documents/ and tors-wasm/) without
-# refreshing uv.lock or any of the three Cargo.locks, and it bumps
+# refreshing uv.lock or any of the four Cargo.locks, and it bumps
 # tors-wasm/js/package.json and src/constants.ts without touching
 # package-lock.json, so every release tag ships stale locks, which breaks docs CI (`uv sync --locked`) on
 # the merge commit and trips `cargo publish`'s clean-tree gate in publish.yml.

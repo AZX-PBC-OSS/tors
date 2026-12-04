@@ -1,5 +1,6 @@
-"""Cross-entry-point lone-surrogate totality: every Python entry point that
-takes text is total over any ``str``, including one holding lone surrogates.
+"""Cross-entry-point lone-surrogate totality: every redaction, folding,
+control-scrub, and key-matching Python entry point that takes text is total
+over any ``str``, including one holding lone surrogates.
 
 A Python ``str`` may hold lone surrogates (``U+D800``-``U+DFFF``), which UTF-8
 cannot encode. The redaction, scrubbing, folding, and key-matching entry
@@ -309,7 +310,7 @@ class TestKeyMatcher:
     """The compiled sensitive-key matcher's two query methods are total over
     ``str``."""
 
-    def test_matching_key_is_total_and_the_surrogate_is_a_boundary(self) -> None:
+    def test_matching_key_is_total_and_the_surrogate_is_not_a_separator(self) -> None:
         matcher = tors.CompiledKeyMatcher(["token"])
         for surrogate in (_HIGH, _LOW, _PAIR):
             key = surrogate + ".token"

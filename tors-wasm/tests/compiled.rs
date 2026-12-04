@@ -449,19 +449,19 @@ fn scrub_folded_detects_through_invisibles_and_splices_the_original() {
     assert_eq!(redactor.scrub(evasive).expect("a scan"), evasive);
     assert_eq!(
         redactor
-            .scrub_folded(evasive, Some("minimal"), None)
+            .scrub_folded(evasive, Some("minimal"), None, None)
             .expect("a folded scan"),
         "x *** y"
     );
     assert_eq!(
         redactor
-            .scrub_folded(evasive, None, None)
+            .scrub_folded(evasive, None, None, None)
             .expect("the default mode"),
         "x *** y"
     );
     assert_eq!(
         redactor
-            .scrub_folded("plain text", Some("ascii_printable"), None)
+            .scrub_folded("plain text", Some("ascii_printable"), None, None)
             .expect("an identity fold"),
         "plain text"
     );
@@ -483,10 +483,76 @@ fn scrub_folded_covers_non_ascii_fragments_at_credential_boundaries() {
         assert_eq!(redactor.scrub(&text).expect("a plain scan"), "Bearer ***");
         assert_eq!(
             redactor
-                .scrub_folded(&text, Some("ascii_printable"), None)
+                .scrub_folded(&text, Some("ascii_printable"), None, None)
                 .expect("a folded scan"),
             "Bearer ***",
             "the lossy fold left a fragment of {value:?}"
+        );
+    }
+}
+
+#[test]
+fn scrub_folded_detects_nfkc_lookalikes_and_folds_the_ideographic_full_stop() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
+        "tail_charset": "token_dot", "replace": {"mode": "drop"}
+    }]}));
+    // A fullwidth hyphen folds to the ASCII byte the rule's prefix scans for.
+    assert_eq!(
+        redactor
+            .scrub_folded("sk\u{FF0D}abc12345", Some("nfkc_invisible"), None, None)
+            .expect("a folded scan"),
+        ""
+    );
+    assert_eq!(
+        redactor.scrub("sk\u{FF0D}abc12345").expect("a plain scan"),
+        "sk\u{FF0D}abc12345",
+        "the raw lookalike does not match"
+    );
+    // Only the renderless rule set folds the Turkish dotted I to ASCII `i`.
+    assert_eq!(
+        redactor
+            .scrub_folded("sk-İbc12345", Some("nfkc_renderless"), None, None)
+            .expect("a folded scan"),
+        ""
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded("sk-İbc12345", Some("nfkc_invisible"), None, None)
+            .expect("a folded scan"),
+        "sk-İbc12345",
+        "nfkc_invisible keeps the Turkish dotted I, so the tail never reaches the rule"
+    );
+    // U+3002 folds to `.` by default in the NFKC modes, which lets the token
+    // tail span it; an explicit `false` keeps the ideographic full stop.
+    assert_eq!(
+        redactor
+            .scrub_folded("sk-ab\u{3002}c12345", Some("nfkc_invisible"), None, None)
+            .expect("the NFKC default"),
+        ""
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(
+                "sk-ab\u{3002}c12345",
+                Some("nfkc_invisible"),
+                Some(false),
+                None
+            )
+            .expect("an explicit opt-out"),
+        "sk-ab\u{3002}c12345"
+    );
+    // `fold_fullstop` is a NFKC-mode argument: asking a table mode for it is
+    // refused rather than silently ignored.
+    for mode in [
+        "minimal",
+        "renderless",
+        "default_ignorable",
+        "ascii_printable",
+    ] {
+        assert_err(
+            redactor.scrub_folded("sk-abc12345", Some(mode), Some(true), None),
+            ErrorCode::InvalidArgument,
         );
     }
 }
@@ -497,12 +563,16 @@ fn scrub_folded_caps_characters_and_refuses_unknown_modes() {
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
     ]}));
     assert_err(
-        redactor.scrub_folded("a\u{200B}b", Some("minimal"), Some(1)),
+        redactor.scrub_folded("a\u{200B}b", Some("minimal"), None, Some(1)),
         ErrorCode::CharLimitExceeded,
     );
-    for mode in ["nope", "nfkc_invisible", "MINIMAL"] {
+    assert_err(
+        redactor.scrub_folded("\u{FDFA}", Some("nfkc_invisible"), None, Some(17)),
+        ErrorCode::CharLimitExceeded,
+    );
+    for mode in ["nope", "MINIMAL", "NFKC_invisible"] {
         assert_err(
-            redactor.scrub_folded("x", Some(mode), None),
+            redactor.scrub_folded("x", Some(mode), None, None),
             ErrorCode::InvalidMode,
         );
     }
@@ -514,7 +584,7 @@ fn scrub_folded_caps_characters_and_refuses_unknown_modes() {
 /// non-empty fire is visible as a changed text.
 fn dropping(redactor: &Redactor, text: &str, mode: Option<&str>) -> bool {
     redactor
-        .scrub_folded(text, mode, None)
+        .scrub_folded(text, mode, None, None)
         .expect("a folded scan")
         != text
 }
@@ -541,10 +611,19 @@ fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
         ("nothing \u{200B}here", Some("ascii_printable")),
         ("sk-ab", Some("ascii_printable")),
         ("", Some("ascii_printable")),
+        // The NFKC modes reach the same fire predicate: a fullwidth hyphen and
+        // (for the renderless rule set) the Turkish dotted I.
+        ("sk\u{FF0D}abc12345", Some("nfkc_invisible")),
+        ("sk-İbc12345", Some("nfkc_renderless")),
+        ("sk-İbc12345", Some("nfkc_invisible")),
+        ("sk-\u{3164}abc12345", Some("nfkc_renderless")),
+        ("sk-\u{3164}abc12345", Some("nfkc_invisible")),
     ];
     for (text, mode) in cases {
         assert_eq!(
-            redactor.contains_folded(text, mode, None).expect("runs"),
+            redactor
+                .contains_folded(text, mode, None, None)
+                .expect("runs"),
             dropping(&redactor, text, mode),
             "contains_folded disagrees with scrub_folded on {text:?} in {mode:?}"
         );
@@ -553,7 +632,7 @@ fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
     for text in ["sk-abc12345", "ak-abc12345", "nothing here", "sk-ab", ""] {
         assert_eq!(
             redactor
-                .contains_folded(text, Some("ascii_printable"), None)
+                .contains_folded(text, Some("ascii_printable"), None, None)
                 .expect("runs"),
             redactor.contains(text),
             "the identity fold did not answer `contains` for {text:?}"
@@ -571,10 +650,16 @@ fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
     }]}));
     let text = "sk-abc12345";
     assert_eq!(
-        redactor.scrub_folded(text, None, None).expect("a scan"),
+        redactor
+            .scrub_folded(text, None, None, None)
+            .expect("a scan"),
         text
     );
-    assert!(redactor.contains_folded(text, None, None).expect("runs"));
+    assert!(
+        redactor
+            .contains_folded(text, None, None, None)
+            .expect("runs")
+    );
     assert!(redactor.contains(text));
 }
 
@@ -597,7 +682,7 @@ fn contains_folded_validates_the_unfolded_original() {
     assert!(!dropping(&redactor, evasive, Some("ascii_printable")));
     assert!(
         !redactor
-            .contains_folded(evasive, Some("ascii_printable"), None)
+            .contains_folded(evasive, Some("ascii_printable"), None, None)
             .expect("runs")
     );
     // The control: the same digits as one ASCII run DO fire through the rule.
@@ -605,7 +690,7 @@ fn contains_folded_validates_the_unfolded_original() {
     assert!(dropping(&redactor, ascii, Some("ascii_printable")));
     assert!(
         redactor
-            .contains_folded(ascii, Some("ascii_printable"), None)
+            .contains_folded(ascii, Some("ascii_printable"), None, None)
             .expect("runs")
     );
 }
@@ -616,23 +701,29 @@ fn contains_folded_enforces_the_fold_arguments() {
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
     ]}));
     assert_err(
-        redactor.contains_folded("a\u{200B}b", Some("minimal"), Some(1)),
+        redactor.contains_folded("a\u{200B}b", Some("minimal"), None, Some(1)),
         ErrorCode::CharLimitExceeded,
     );
-    for mode in ["nope", "nfkc_invisible", "nfkc_renderless", "MINIMAL"] {
+    for mode in ["nope", "MINIMAL", "NFKC_invisible"] {
         assert_err(
-            redactor.contains_folded("x", Some(mode), None),
+            redactor.contains_folded("x", Some(mode), None, None),
             ErrorCode::InvalidMode,
+        );
+    }
+    for mode in ["minimal", "renderless", "ascii_printable"] {
+        assert_err(
+            redactor.contains_folded("x", Some(mode), Some(true), None),
+            ErrorCode::InvalidArgument,
         );
     }
     assert!(
         redactor
-            .contains_folded("sk-abc12345", Some("ascii_printable"), Some(64))
+            .contains_folded("sk-abc12345", Some("ascii_printable"), None, Some(64))
             .expect("a cap the fold stays within")
     );
     assert!(
         !redactor
-            .contains_folded("sk-ab", Some("ascii_printable"), Some(64))
+            .contains_folded("sk-ab", Some("ascii_printable"), None, Some(64))
             .expect("runs")
     );
 }
@@ -670,6 +761,7 @@ fn max_spans_refuses_instead_of_truncating() {
             "sk-ab\u{200B}c12345 and sk-de\u{200B}f67890",
             Some("ascii_printable"),
             None,
+            None,
         ),
         ErrorCode::SpanLimitExceeded,
     );
@@ -681,6 +773,7 @@ fn max_spans_refuses_instead_of_truncating() {
             .contains_folded(
                 "sk-ab\u{200B}c12345 and sk-de\u{200B}f67890",
                 Some("ascii_printable"),
+                None,
                 None,
             )
             .expect("runs")

@@ -207,33 +207,43 @@ export class CompiledRedactor implements Disposable {
    * Fold the text, detect over the folded text, and splice the ORIGINAL text, so the
    * fold can only reveal a match, never rewrite unrelated bytes.
    *
-   * `mode` is a table fold mode; absent means `"ascii_printable"`. `maxChars` caps the
-   * folded text: a valid cap that folding exceeds is `char_limit_exceeded`, while a
-   * limit that is negative, fractional, non-finite or above `u32::MAX` is
-   * `invalid_argument`.
+   * `mode` is a fold mode; absent means `"ascii_printable"`. `maxChars` caps the folded
+   * text: a valid cap that folding exceeds is `char_limit_exceeded`, while a limit that
+   * is negative, fractional, non-finite or above `u32::MAX` is `invalid_argument`.
+   * `foldFullstop` turns `U+3002` into `.`; absent means the mode's default, and `true`
+   * with a table mode is `invalid_argument` rather than a silently ignored argument.
    */
-  scrubFolded(text: string, mode?: FoldMode, maxChars?: number): string {
+  scrubFolded(text: string, mode?: FoldMode, maxChars?: number, foldFullstop?: boolean): string {
     const handle = this.#managed.live("scrubFolded");
     assertValidUtf16(text, "text");
     assertValidOptionalUtf16(mode, "mode");
-    return translated(() => handle.scrub_folded(text, mode ?? null, maxChars ?? null));
+    return translated(() =>
+      handle.scrub_folded(text, mode ?? null, maxChars ?? null, foldFullstop),
+    );
   }
 
   /**
    * Does at least one rule fire over the folded text?
    *
-   * {@link scrubFolded}'s detection without the splice, taking `mode` and `maxChars`
-   * exactly as it does: a rule that fires answers `true` even when its replacement
-   * reproduces the match, while a candidate a validator rejects on the original text
-   * does not fire. `maxChars` refuses the same way — a valid cap folding exceeds is
-   * `char_limit_exceeded`, a limit that is negative, fractional, non-finite or above
-   * `u32::MAX` is `invalid_argument`.
+   * {@link scrubFolded}'s detection without the splice, taking `mode`, `maxChars` and
+   * `foldFullstop` exactly as it does: a rule that fires answers `true` even when its
+   * replacement reproduces the match, while a candidate a validator rejects on the
+   * original text does not fire. `maxChars` refuses the same way — a valid cap folding
+   * exceeds is `char_limit_exceeded`, a limit that is negative, fractional, non-finite or
+   * above `u32::MAX` is `invalid_argument`.
    */
-  containsFolded(text: string, mode?: FoldMode, maxChars?: number): boolean {
+  containsFolded(
+    text: string,
+    mode?: FoldMode,
+    maxChars?: number,
+    foldFullstop?: boolean,
+  ): boolean {
     const handle = this.#managed.live("containsFolded");
     assertValidUtf16(text, "text");
     assertValidOptionalUtf16(mode, "mode");
-    return translated(() => handle.contains_folded(text, mode ?? null, maxChars ?? null));
+    return translated(() =>
+      handle.contains_folded(text, mode ?? null, maxChars ?? null, foldFullstop),
+    );
   }
 
   /**

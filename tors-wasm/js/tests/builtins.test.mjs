@@ -221,6 +221,83 @@ test("folding and unfolding round-trip a span onto the source through an astral 
   assert.equal(source.slice(mapped.start, mapped.end), AWS_KEY);
 });
 
+test("NFKC folds defeat lookalike evasions with exact UTF-16 source bounds", () => {
+  const cases = [
+    ["sk－abc12345", "nfkc_invisible", "sk-abc12345"], // fullwidth hyphen
+    ["ﬁle", "nfkc_invisible", "file"], // ligature
+    ["Kelvin ſun", "nfkc_invisible", "Kelvin sun"], // Kelvin sign, long s
+    ["sk\u3164abc\u280012345", "nfkc_renderless", "skabc12345"], // Hangul filler, blank
+    ["admİn admın", "nfkc_renderless", "admin admin"], // Turkish dotted/dotless I
+  ];
+  for (const [source, mode, expected] of cases) {
+    const folded = foldWithOffsets(source, mode);
+    assert.equal(folded.text, expected, `${source} in ${mode}`);
+    assert.equal(folded.utf16Length, folded.text.length);
+    const [span] = unfoldSpans(folded, [[0, folded.utf16Length]]);
+    assert.equal(source.slice(span[0], span[1]), source, `${source} in ${mode}`);
+  }
+});
+
+test("an astral scalar folded to BMP unfolds to its whole UTF-16 source range", () => {
+  // 𝐀 (U+1D400, two UTF-16 units) folds to A (one); a span on the folded letter must
+  // cover both source units, never the lone high surrogate.
+  const source = "x\u200b𝐀y";
+  const folded = foldWithOffsets(source, "nfkc_invisible");
+  assert.equal(folded.text, "xAy");
+  assert.equal(folded.origins?.[1], 2, "the folded A starts the source astral scalar");
+  const [span] = unfoldSpans(folded, [[1, 2]]);
+  assert.deepEqual(span, [2, 4]);
+  const unfolded = source.slice(span[0], span[1]);
+  assert.equal(unfolded, "𝐀");
+  assert.equal(unfolded.isWellFormed(), true, "the unfolded bounds are not a split pair");
+});
+
+test("foldFullstop folds the ideographic full stop only in the NFKC modes", () => {
+  assert.equal(foldWithOffsets("end。", "nfkc_invisible").text, "end.");
+  assert.equal(foldWithOffsets("end。", "nfkc_renderless").text, "end.");
+  assert.equal(
+    foldWithOffsets("end。", "nfkc_invisible", undefined, false).text,
+    "end。",
+    "an explicit false keeps the ideographic full stop",
+  );
+  assert.equal(foldWithOffsets("end。", "minimal").text, "end。");
+  refused("invalid_argument", () => foldWithOffsets("end。", "minimal", undefined, true));
+});
+
+test("foldWithOffsets rejects non-boolean foldFullstop, including explicit null", () => {
+  for (const invalid of [null, "yes", 1]) {
+    refused("invalid_argument", () =>
+      foldWithOffsets("end", "nfkc_invisible", undefined, invalid),
+    );
+  }
+});
+
+test("an NFKC expansion bomb aborts at maxChars", () => {
+  const bomb = "\u{FDFA}"; // folds to 18 scalars
+  assert.equal(foldWithOffsets(bomb, "nfkc_invisible", 18).utf16Length, 18);
+  refused("char_limit_exceeded", () => foldWithOffsets(bomb, "nfkc_invisible", 17));
+  refused("char_limit_exceeded", () =>
+    foldWithOffsets(bomb.repeat(1_000), "nfkc_renderless", 64),
+  );
+});
+
+test("NFKC folding keeps mostly-ASCII multiline text intact", () => {
+  // One `\n` defeats the whole-text ASCII path, so every surviving ASCII scalar goes
+  // through the per-character path: its output and offsets must be unchanged.
+  const source = "line one\nline two\tｓｋ－ﬁ";
+  const folded = foldWithOffsets(source, "nfkc_invisible");
+  assert.equal(folded.text, "line one\nline two\tsk-fi");
+  const [span] = unfoldSpans(folded, [[18, 23]]);
+  assert.equal(source.slice(span[0], span[1]), "ｓｋ－ﬁ");
+});
+
+test("unfoldSpans accepts a hand-built BMP origin map without an end map", () => {
+  // `originEnds` is optional: with every kept source scalar one UTF-16 code unit wide,
+  // `origins[k] + 1` is the exact source end.
+  const handBuilt = { text: "ab", utf16Length: 2, origins: [0, 2] };
+  assert.deepEqual(unfoldSpans(handBuilt, [[0, 2], [1, 2]]), [[0, 3], [2, 3]]);
+});
+
 test("an identity fold reports no origins and maps spans unchanged", () => {
   const folded = foldWithOffsets("prefix secret suffix");
   assert.equal(folded.text, "prefix secret suffix");
@@ -350,5 +427,6 @@ test("an unknown rule, mode or empty family selection is refused by name", () =>
   refused("invalid_rule", () => scrubSecrets("text", ["not_a_rule"]));
   refused("invalid_rule", () => scrubPii("text", ["not_a_rule"]));
   refused("invalid_argument", () => scrubPii("text", PII_RULES_DEFAULT, undefined, []));
-  refused("invalid_mode", () => foldWithOffsets("text", "nfkc_invisible"));
+  refused("invalid_mode", () => foldWithOffsets("text", "NFKC_invisible"));
+  refused("invalid_argument", () => foldWithOffsets("text", "minimal", undefined, true));
 });

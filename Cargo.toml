@@ -25,9 +25,10 @@ crate-type = ["cdylib", "rlib"]
 # interpreter rather than needing a wheel built per minor version, and requires-python
 # gates installation on the older ABI-compatible releases.
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
-# HELD pin (=`0.1.25`, via --precise in all three locks — root,
-# tors-documents/, fuzz/ — by the 2026 deps rev, #215): a deliberate hold
-# point, NOT a build constraint. 0.1.26 ships UCD 17.0.0's tables, and the
+# HELD pin (=`0.1.25`, via --precise in all four locks — root,
+# tors-documents/, fuzz/, tors-wasm/ — by the 2026 deps rev, #215): a
+# deliberate hold point, NOT a build constraint. 0.1.26 ships UCD 17.0.0's
+# tables, and the
 # jump breaks tests/test_parity.py's residual budget: the test's
 # _TORS_UCD_MAJOR (currently 16, this crate's tables' UCD major) calibrates
 # the per-leg residual bound against the running interpreter's UCD, so a

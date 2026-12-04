@@ -97,6 +97,19 @@ export interface FoldedText {
   /**
    * One source UTF-16 offset per folded UTF-16 code unit, or `null` for an identity
    * fold, where the folded coordinates are the source's.
+   *
+   * Every code unit of a folded scalar carries the start offset of the source scalar it
+   * came from, so a fold that re-shaped a scalar (`ﬁ` -> `fi`, astral `𝐀` -> `A`) never
+   * maps a span onto a fragment of it.
    */
   readonly origins: readonly number[] | null;
+  /**
+   * One past the source scalar's last UTF-16 code unit for each folded code unit, or
+   * `null` (or absent) when every kept source scalar is one code unit wide and
+   * `origins[k] + 1` is already exact.
+   *
+   * Present only for folds that kept an astral source scalar: there, the origin map
+   * alone would end an unfolded span one unit too early and slice a lone surrogate.
+   */
+  readonly originEnds?: readonly number[] | null;
 }

@@ -1,4 +1,4 @@
-//! WASM export shell over `tors-core`'s `redaction,utf16` graph.
+//! WASM export shell over `tors-core`'s `redaction,fold,utf16` graph.
 //!
 //! All behaviour lives in [`core`] and [`compiled`] (plain Rust, tested on the
 //! host target); this module only marshals JS arguments and serializes
@@ -30,6 +30,18 @@ fn parse_max_chars(value: Option<&JsValue>) -> Result<Option<usize>, CoreError> 
         })?),
     };
     core::validate_max_chars(raw)
+}
+
+/// The export takes `JsValue` rather than `Option<JsValue>`: the latter erases
+/// explicit `null` to `None` before this validator can reject it.
+fn parse_fold_fullstop(value: &JsValue) -> Result<Option<bool>, CoreError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| CoreError::invalid_argument("fold_fullstop must be a boolean"))
 }
 
 /// Crate version, kept in lockstep with the npm package's `VERSION`.
@@ -116,17 +128,21 @@ pub fn strip_invisible(text: &str, mode: Option<String>) -> Result<String, Strin
     js(core::strip_invisible(text, mode.as_deref()))
 }
 
-/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw JS number.
+/// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
+/// JS number and `fold_fullstop` as a raw JS boolean.
 #[wasm_bindgen]
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
+    fold_fullstop: JsValue,
 ) -> Result<String, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+    let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
     js(core::fold_with_offsets_json(
         text,
         mode.as_deref(),
+        fold_fullstop,
         max_chars,
     ))
 }
@@ -170,26 +186,36 @@ impl WasmRedactor {
         self.inner.contains(text)
     }
 
-    /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars` as a raw JS number.
+    /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars`
+    /// as a raw JS number and `fold_fullstop` as a raw JS boolean.
     pub fn scrub_folded(
         &self,
         text: &str,
         mode: Option<String>,
         max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
     ) -> Result<String, String> {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
-        js(self.inner.scrub_folded(text, mode.as_deref(), max_chars))
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self
+            .inner
+            .scrub_folded(text, mode.as_deref(), fold_fullstop, max_chars))
     }
 
-    /// Forward to [`compiled::Redactor::contains_folded`], validating `max_chars` as a raw JS number.
+    /// Forward to [`compiled::Redactor::contains_folded`], validating `max_chars`
+    /// as a raw JS number and `fold_fullstop` as a raw JS boolean.
     pub fn contains_folded(
         &self,
         text: &str,
         mode: Option<String>,
         max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
     ) -> Result<bool, String> {
         let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
-        js(self.inner.contains_folded(text, mode.as_deref(), max_chars))
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self
+            .inner
+            .contains_folded(text, mode.as_deref(), fold_fullstop, max_chars))
     }
 }
 

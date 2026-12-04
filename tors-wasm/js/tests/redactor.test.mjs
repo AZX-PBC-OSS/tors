@@ -511,6 +511,32 @@ test("scrubFolded covers non-ASCII fragments at credential boundaries", () => {
   );
 });
 
+test("scrubFolded and containsFolded use the NFKC modes", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("sk", ["sk-"], { minTail: 4, tailCharset: "token_dot" }),
+    ]),
+    (redactor) => {
+      // A fullwidth hyphen folds to the ASCII the rule's prefix scans for.
+      assert.equal(redactor.scrub("sk－abc12345"), "sk－abc12345", "the raw lookalike misses");
+      assert.equal(redactor.scrubFolded("sk－abc12345", "nfkc_invisible"), "***");
+      assert.equal(redactor.containsFolded("sk－abc12345", "nfkc_invisible"), true);
+
+      // U+3002 folds to `.` by default in the NFKC modes, so the token tail spans it.
+      assert.equal(redactor.containsFolded("sk-ab。c12345", "nfkc_invisible"), true);
+      assert.equal(
+        redactor.containsFolded("sk-ab。c12345", "nfkc_invisible", undefined, false),
+        false,
+        "without the full-stop fold the token tail stops at U+3002",
+      );
+
+      // Only the renderless rule set folds the Turkish dotted I.
+      assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_renderless"), true);
+      assert.equal(redactor.containsFolded("sk-İbc12345", "nfkc_invisible"), false);
+    },
+  );
+});
+
 test("folded scans separate exceeded valid limits from invalid ones", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
     refused("char_limit_exceeded", () => redactor.scrubFolded("abcdef", "ascii_printable", 2));
@@ -528,8 +554,11 @@ test("folded scans separate exceeded valid limits from invalid ones", () => {
         redactor.scrubFolded("abcdef", "ascii_printable", maxChars),
       );
     }
-    for (const mode of ["nope", "nfkc_invisible", "nfkc_renderless"]) {
+    for (const mode of ["nope", "MINIMAL"]) {
       refused("invalid_mode", () => redactor.scrubFolded("abcdef", mode));
+    }
+    for (const mode of ["minimal", "renderless", "ascii_printable"]) {
+      refused("invalid_argument", () => redactor.scrubFolded("abcdef", mode, undefined, true));
     }
 
     // containsFolded takes the same mode and limit, and refuses them the same way.
@@ -541,8 +570,24 @@ test("folded scans separate exceeded valid limits from invalid ones", () => {
         redactor.containsFolded("abcdef", "ascii_printable", maxChars),
       );
     }
-    for (const mode of ["nope", "nfkc_invisible", "nfkc_renderless"]) {
+    for (const mode of ["nope", "MINIMAL"]) {
       refused("invalid_mode", () => redactor.containsFolded("abcdef", mode));
+    }
+    for (const mode of ["minimal", "renderless", "ascii_printable"]) {
+      refused("invalid_argument", () => redactor.containsFolded("abcdef", mode, undefined, true));
+    }
+  });
+});
+
+test("folded scans reject non-boolean foldFullstop, including explicit null", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    for (const invalid of [null, "yes", 1]) {
+      refused("invalid_argument", () =>
+        redactor.scrubFolded("abcdef", "nfkc_invisible", undefined, invalid),
+      );
+      refused("invalid_argument", () =>
+        redactor.containsFolded("abcdef", "nfkc_invisible", undefined, invalid),
+      );
     }
   });
 });

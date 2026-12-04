@@ -50,7 +50,9 @@ use tors::redactor_impl::{
     Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
-use crate::core::{accepted, describe, json_of, parse_enum, parse_fold_mode, parse_json};
+use crate::core::{
+    accepted, describe, json_of, parse_enum, parse_fold_mode, parse_json, resolve_fold_fullstop,
+};
 use crate::error::{CoreError, ErrorCode};
 use crate::offsets;
 
@@ -679,19 +681,22 @@ impl Redactor {
     /// splice the ORIGINAL text, so the fold can only reveal a secret, never
     /// rewrite unrelated bytes.
     ///
-    /// `mode` is one of [`crate::core`]'s table fold modes; absent means
-    /// `"ascii_printable"` (the NFKC modes belong to the `fold` feature this
-    /// crate's lean graph does not ship). `max_chars` caps the folded output:
-    /// a valid cap exceeded is `char_limit_exceeded`.
+    /// `mode` is one of the six fold modes; absent means `"ascii_printable"`.
+    /// `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
+    /// the NFKC modes, `false` for the table modes); an explicit `true` with a
+    /// table mode is refused. `max_chars` caps the folded output: a valid cap
+    /// exceeded is `char_limit_exceeded`.
     pub fn scrub_folded(
         &self,
         text: &str,
         mode: Option<&str>,
+        fold_fullstop: Option<bool>,
         max_chars: Option<usize>,
     ) -> Result<String, CoreError> {
         let mode = parse_fold_mode(mode)?;
+        let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
         self.0
-            .scrub_folded(text, mode, mode.folds_fullstop(), max_chars)
+            .scrub_folded(text, mode, fold_fullstop, max_chars)
             .map(|out| out.into_owned())
             .map_err(scan_error)
     }
@@ -699,19 +704,21 @@ impl Redactor {
     /// Does at least one rule fire over the folded text?
     ///
     /// [`Self::scrub_folded`]'s fire predicate without the splice: the same
-    /// `mode`, default and `max_chars` cap apply, so a rule that fires answers
-    /// `true` even when its replacement reproduces the match. Validators still
-    /// read the original capture, so a rejected candidate does not fire here
-    /// exactly as it does not splice there.
+    /// `mode`, `fold_fullstop` and `max_chars` apply, so a rule that fires
+    /// answers `true` even when its replacement reproduces the match.
+    /// Validators still read the original capture, so a rejected candidate does
+    /// not fire here exactly as it does not splice there.
     pub fn contains_folded(
         &self,
         text: &str,
         mode: Option<&str>,
+        fold_fullstop: Option<bool>,
         max_chars: Option<usize>,
     ) -> Result<bool, CoreError> {
         let mode = parse_fold_mode(mode)?;
+        let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
         self.0
-            .contains_folded(text, mode, mode.folds_fullstop(), max_chars)
+            .contains_folded(text, mode, fold_fullstop, max_chars)
             .map_err(scan_error)
     }
 }

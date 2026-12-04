@@ -51,6 +51,11 @@ test("docs fold-then-detect and stripInvisible examples match runtime behavior",
   refused("invalid_mode", () => stripInvisible("a é\u200bb", "ascii_printable"));
 });
 
+test("docs NFKC fold examples match runtime behavior", () => {
+  assert.equal(foldWithOffsets("sk－abc12345", "nfkc_invisible").text, "sk-abc12345");
+  assert.deepEqual(unfoldSpans(foldWithOffsets("𝐀", "nfkc_invisible"), [[0, 1]]), [[0, 2]]);
+});
+
 test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavior", () => {
   // Uses `try / finally` rather than `using` so the suite runs on the declared Node 22 floor.
   const redactor = CompiledRedactor.fromRules([
@@ -97,6 +102,7 @@ test("docs error taxonomy examples produce their documented error codes", () => 
   refused("argument_not_utf8", () => scrubLogText("\ud800"));
   refused("invalid_argument", () => foldWithOffsets("abc", undefined, -1));
   refused("char_limit_exceeded", () => foldWithOffsets("abc", undefined, 2));
+  refused("invalid_argument", () => foldWithOffsets("abc", "minimal", undefined, true));
   refused("invalid_spec", () =>
     CompiledRedactor.fromRules([{ kind: "prefix", name: "x", nope: 1 }]),
   );

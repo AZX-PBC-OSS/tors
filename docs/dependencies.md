@@ -40,7 +40,8 @@ Every base crate below is an optional dependency owned by a cargo feature
 `redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four engines
 (plus memchr), and `full` owns the rest of the base set. That split is what
-makes `redaction,utf16` a WASM-safe pure-Rust graph. Only the engines' rows
+makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
+binding ships) a WASM-safe pure-Rust graph. Only the engines' rows
 name their feature (the `*(optional, ...)*` marks); every normal-dependency
 row is optional today, and the mapping above names its owner. The `*(dev)*`
 rows remain non-optional within the host-only test/bench dependency table.
@@ -48,7 +49,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | crate | version | license | role |
 |---|---|---|---|
 | pyo3 | 0.30.1 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
-| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 16.0.0); HELD at 0.1.25 `--precise` in all three locks (#215): 0.1.26 ships UCD 17.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
+| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 16.0.0); HELD at 0.1.25 `--precise` in all four locks (#215): 0.1.26 ships UCD 17.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | UAX #29 grapheme/word tables (Unicode 17.0.0) |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, and (with the rest of the RustCrypto family below) the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash |
 | const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8`, `merkle_root`/`merkle_diff`); no longer in the random family — `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
@@ -233,14 +234,16 @@ field (now `MIT`, the repo's own).
 
 The WASM crate resolves a FOURTH independent lock (`tors-wasm/Cargo.lock`,
 tors-wasm/Cargo.toml's header), gated by its own pass in the same lint job
-and in `make deny`: it resolves the lean `redaction,utf16` graph the
+and in `make deny`: it resolves the `redaction,fold,utf16` graph the
 `@azx-pbc/tors` binding ships, and release-lock-sync.yml keeps its version
 field fresh. That shipped graph is four direct dependencies — `tors-core`
-(path dependency, `default-features = false`, features `redaction,utf16`),
+(path dependency, `default-features = false`, features `redaction,fold,utf16`),
 `serde`, `serde_json`, and `wasm-bindgen` — and the active normal dependency
 tree (`cargo tree --manifest-path tors-wasm/Cargo.toml -e normal`) resolves
-zero forbidden crates: no pyo3, rand, getrandom, regex, unicode-normalization,
-jiff, jsonschema, or document engines ride along. (The committed lock does
+`unicode-normalization` 0.1.25 (the held UCD 16.0.0 pin, elected by `fold`)
+and its `tinyvec` dependency, and zero forbidden crates: no pyo3, rand,
+getrandom, regex, jiff, jsonschema, or document engines ride along. (The
+committed lock does
 carry `proptest`, `rand`, and `getrandom`: Cargo records a resolved package's
 optional dependencies whether or not an enabled feature elects them, and
 `const-hex` — a `tors-core` normal dependency — declares `proptest` optional

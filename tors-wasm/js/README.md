@@ -52,7 +52,7 @@ Folding deletes what a renderer never shows, detection runs over the folded text
 import { foldWithOffsets, scrubSecretsReport, unfoldSpans } from "@azx-pbc/tors";
 
 const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
-const folded = foldWithOffsets(source, "renderless"); // { text, utf16Length, origins }
+const folded = foldWithOffsets(source, "renderless"); // { text, utf16Length, origins, originEnds }
 const report = scrubSecretsReport(folded.text);
 const [span] = unfoldSpans(folded, report.spans);
 source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
@@ -61,9 +61,23 @@ source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
 Every offset is a **UTF-16 code-unit** offset — what a JavaScript string indexes with — so
 `slice` is exact for ASCII, BMP multibyte and astral text alike. Pass the object
 `foldWithOffsets` returned straight to `unfoldSpans`: it carries the folded length an
-identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?)`
-bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the "is this line
-worth shipping" question.
+identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?,
+foldFullstop?)` bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the
+"is this line worth shipping" question.
+
+The six modes are `"ascii_printable"` (the default), `"renderless"`,
+`"default_ignorable"`, `"minimal"`, and the two NFKC modes that defeat lookalike
+evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin `K`, long-s `ſ`) and
+`"nfkc_renderless"` (the same plus Turkish dotted/dotless I and every renderless
+scalar). A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
+the whole source scalar and never onto a lone surrogate:
+
+```ts
+import { foldWithOffsets, unfoldSpans } from "@azx-pbc/tors";
+
+foldWithOffsets("sk－abc12345", "nfkc_invisible").text; // "sk-abc12345"
+unfoldSpans(foldWithOffsets("𝐀", "nfkc_invisible"), [[0, 1]]); // [[0, 2]]
+```
 
 ## Compile your own rules
 
@@ -107,7 +121,8 @@ the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, a
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
 the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any
-rule fires.
+rule fires. Both take the same six fold modes and `foldFullstop` as
+`foldWithOffsets`.
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which
@@ -146,6 +161,7 @@ try {
 
 foldWithOffsets("abc", undefined, -1);   // invalid_argument
 foldWithOffsets("abc", undefined, 2);    // char_limit_exceeded
+foldWithOffsets("abc", "minimal", undefined, true); // invalid_argument
 ```
 
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,

@@ -1115,6 +1115,23 @@ mod tests {
         }
 
         #[test]
+        fn a_mixed_ascii_line_keeps_every_ascii_scalar_on_the_per_scalar_path() {
+            // A single `\n` defeats the whole-text ASCII fast path, so this line
+            // takes the per-character one: every surviving ASCII scalar must
+            // still fold to itself, with exact origins, alongside the NFKC
+            // expansion. A multiline log is the common case this path exists
+            // for, and a regression here would silently rewrite its bytes.
+            let text = "GET /a\nｓｅｔ－ｃｏｏｋｉｅ\tﬁle";
+            let folded = fold_with_offsets(text, Mode::NfkcInvisible, true, None, true)
+                .expect("uncapped fold");
+            assert_eq!(folded.text, "GET /a\nset-cookie\tfile");
+            let mut expected = (0..=17).collect::<Vec<_>>();
+            // `ﬁ` is source scalar 18 and expands to two folded scalars.
+            expected.extend([18, 18, 19, 20]);
+            assert_eq!(folded.origins.expect("offsets requested"), expected);
+        }
+
+        #[test]
         fn empty_capped_nfkc_fold_allocates_no_output_buffers() {
             let input = "\u{200B}".repeat(1024);
             let folded = fold_with_offsets(&input, Mode::NfkcInvisible, false, Some(0), true)
