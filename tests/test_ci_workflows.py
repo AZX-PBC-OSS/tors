@@ -87,20 +87,41 @@ def _run_lean_graph_script(
 
 
 def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
-    clean = _run_lean_graph_script(tmp_path / "clean", "memchr v2.8.3")
-    assert clean.returncode == 0, clean.stderr
+    clean_wasm = "memchr v2.8.3\nunicode-normalization v0.1.25"
+    clean = _run_lean_graph_script(tmp_path / "clean", "memchr v2.8.3", wasm_tree=clean_wasm)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
 
-    forbidden = _run_lean_graph_script(tmp_path / "forbidden", "pyo3 v0.30.1")
+    forbidden = _run_lean_graph_script(tmp_path / "forbidden", "pyo3 v0.30.1", wasm_tree=clean_wasm)
     assert forbidden.returncode != 0, (
         "the forbidden-crate grep failed, but the following clean clock grep "
         "masked it and the workflow step exited zero"
     )
 
+    lean_nfkc = _run_lean_graph_script(
+        tmp_path / "lean-nfkc",
+        "memchr v2.8.3\nunicode-normalization v0.1.25",
+        wasm_tree=clean_wasm,
+    )
+    assert lean_nfkc.returncode != 0, (
+        "unicode-normalization in the lean redaction,utf16 graph passed the lean-graph step"
+    )
+
     wasm_forbidden = _run_lean_graph_script(
-        tmp_path / "wasm-forbidden", "memchr v2.8.3", wasm_tree="regex v1.11.1"
+        tmp_path / "wasm-forbidden",
+        "memchr v2.8.3",
+        wasm_tree="unicode-normalization v0.1.25\nregex v1.11.1",
     )
     assert wasm_forbidden.returncode != 0, (
         "a forbidden crate in tors-wasm's normal graph passed the lean-graph step"
+    )
+
+    wasm_pin_drift = _run_lean_graph_script(
+        tmp_path / "wasm-pin-drift",
+        "memchr v2.8.3",
+        wasm_tree="memchr v2.8.3\nunicode-normalization v0.1.26",
+    )
+    assert wasm_pin_drift.returncode != 0, (
+        "a drifted unicode-normalization version in tors-wasm passed the lean-graph step"
     )
 
 
