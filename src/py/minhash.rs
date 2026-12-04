@@ -1,6 +1,6 @@
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyString};
+use pyo3::types::{PyBool, PyDict, PyMapping, PyString};
 
 use crate::minhash_impl;
 use crate::py::_borrow::extract_index;
@@ -63,10 +63,8 @@ use crate::py::_borrow::extract_index;
 /// runs; a stream that fills a window wider than 1024 tokens also raises
 /// `ValueError` when the sweep it would cost -- `(tokens - shingle_size
 /// + 1) × shingle_size` token-hashes, the whole live window re-hashed
-/// per step -- exceeds the 2^26 budget (that middle range is otherwise
-/// unbounded; the count deciding it is retention-free, capped at
-/// `floor(2^26 / shingle_size) + shingle_size` tokens regardless of
-/// stream length, under the GIL, and short streams still answer the
+/// per step -- exceeds the 2^26 budget (checked retention-free under
+/// `py.detach` alongside the sweep, and short streams still answer the
 /// sentinel as before). `seed` is any int, reduced mod 2^64 (two's
 /// complement for
 /// negatives: `seed=-1` is `seed=2**64-1`). All three are accepted through
@@ -78,12 +76,12 @@ use crate::py::_borrow::extract_index;
 /// text bearing lone surrogates raises `UnicodeEncodeError` (the
 /// crate-wide str-borrow contract).
 ///
-/// GIL model: the text borrow, the bounds, and the budget gate under the
-/// GIL, then the whole tokenize + shingle + hash + min-sweep under one
-/// `py.detach`, then the `num_perm`-element int-list marshalling (O(k),
-/// k <= 1024; the b-bit mask rides the marshalled rows, O(k) integer ANDs).
-/// The `aio` twin (`tors.aio.minhash_signature`) is the same call under
-/// `asyncio.to_thread`.
+/// GIL model: the text borrow and scalar bounds under the GIL, then the
+/// wide-window budget gate and whole tokenize + shingle + hash + min-sweep
+/// under one `py.detach`, then the `num_perm`-element int-list marshalling
+/// (O(k), k <= 1024; the b-bit mask rides the marshalled rows, O(k) integer
+/// ANDs). The `aio` twin (`tors.aio.minhash_signature`) is the same call
+/// under `asyncio.to_thread`.
 #[pyfunction(signature = (text, *, num_perm = 128, shingle_size = 3, seed = 0, method = "xxh", bits = None))]
 pub fn minhash_signature(
     py: Python<'_>,
@@ -92,7 +90,7 @@ pub fn minhash_signature(
     #[pyo3(from_py_with = extract_shingle_size)] shingle_size: i64,
     #[pyo3(from_py_with = normalize_seed)] seed: u64,
     #[pyo3(from_py_with = extract_method)] method: &str,
-    #[pyo3(from_py_with = extract_bits)] bits: Option<u32>,
+    #[pyo3(from_py_with = extract_bits)] bits: Option<i64>,
 ) -> PyResult<Vec<u64>> {
     if !(1..=1024).contains(&num_perm) {
         return Err(PyValueError::new_err(format!(
@@ -109,27 +107,7 @@ pub fn minhash_signature(
             "method must be \"xxh\" or \"superminhash\", not {method:?}"
         )));
     }
-    validate_bits(bits)?;
-    // The wide-window sweep budget: past WIDE_WINDOW_COUNT_FIRST a stream
-    // that fills the window re-hashes the whole live window per token, so
-    // the pass is (tokens - shingle_size + 1) * shingle_size token-hashes
-    // -- unbounded in exactly the middle range the sentinel short-circuit
-    // cannot decide. Shapes past the budget raise here, under the GIL,
-    // before the detached pass; the short-stream case (the short-circuit's
-    // own, answered by the sentinel) and the width-bounded range at or
-    // below 1024 pass through untouched. The gate's own count walk is
-    // capped at floor(budget/shingle_size) + shingle_size tokens, so even
-    // a many-gigabyte stream is rejected without a GIL-held walk of the
-    // whole input, and the reported work is the minimum that shape would
-    // spend ("at least" -- the exact count is never walked past the cap).
-    if let Some(work) = minhash_impl::sweep_past_budget(text, shingle_size as usize) {
-        return Err(PyValueError::new_err(format!(
-            "shingle_size {shingle_size} over a stream that fills the window would sweep \
-             at least {work} token-hashes, past the {} (2^26) token-hash budget; use a \
-             smaller shingle_size",
-            minhash_impl::SHINGLE_SWEEP_BUDGET
-        )));
-    }
+    let bits = validate_bits(bits)?;
     if method == "superminhash" && bits.is_some() {
         return Err(PyValueError::new_err(
             "bits= is defined only over the classic engine's rows (uniform integers, \
@@ -137,8 +115,10 @@ pub fn minhash_signature(
              f64 bit patterns, so method=\"superminhash\" requires bits=None",
         ));
     }
-    let mut rows = py.detach(|| match method {
-        "superminhash" => minhash_impl::superminhash_signature(
+    // Wide-window budget gate + sweep run together under one `py.detach` so
+    // wide `shingle_size` inputs never hold the GIL for a full tokenization.
+    let result = py.detach(|| match method {
+        "superminhash" => minhash_impl::checked_superminhash_signature(
             text,
             num_perm as usize,
             shingle_size as usize,
@@ -146,8 +126,16 @@ pub fn minhash_signature(
         ),
         // The default: the classic k-permutation sweep, byte-identical
         // for every caller that does not name a method.
-        _ => minhash_impl::signature(text, num_perm as usize, shingle_size as usize, seed),
+        _ => minhash_impl::checked_signature(text, num_perm as usize, shingle_size as usize, seed),
     });
+    let mut rows = result.map_err(|work| {
+        PyValueError::new_err(format!(
+            "shingle_size {shingle_size} over a stream that fills the window would sweep \
+             at least {work} token-hashes, past the {} (2^26) token-hash budget; use a \
+             smaller shingle_size",
+            minhash_impl::SHINGLE_SWEEP_BUDGET
+        ))
+    })?;
     if let Some(bits) = bits {
         let mask = (1u64 << bits) - 1;
         for row in &mut rows {
@@ -228,27 +216,26 @@ fn extract_method<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a str> {
     })
 }
 
-/// `bits`' extraction: `None` (the full-row default) or an int in [1, 63]
-/// through the `__index__` protocol (`bool` rejected in every position,
-/// including as an `__index__` result); the range check stays a
-/// `ValueError` in the body.
-fn extract_bits(obj: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
+/// `bits`' extraction: `None` (the full-row default) or an `i64` through the
+/// `__index__` protocol (`bool` rejected in every position, including as an
+/// `__index__` result). Kept at full `i64` width until [`validate_bits`]
+/// checks `[1, 63]` so values like `2**32 + 5` never silently wrap mod 2^32.
+fn extract_bits(obj: &Bound<'_, PyAny>) -> PyResult<Option<i64>> {
     if obj.is_none() {
         return Ok(None);
     }
     let index = extract_index(obj, "bits")?;
-    let bits: i64 = index.extract::<i64>()?;
-    Ok(Some(bits as u32))
+    Ok(Some(index.extract::<i64>()?))
 }
 
 /// The shared `bits` range validation: an int in [1, 63] (63 keeps the
 /// u64 range's low 63 bits; the full row is `bits=None`, not 64, so the
 /// mask can never be the identity and silently cost the caller its
 /// compression for nothing).
-fn validate_bits(bits: Option<u32>) -> PyResult<()> {
+fn validate_bits(bits: Option<i64>) -> PyResult<Option<u32>> {
     match bits {
-        None => Ok(()),
-        Some(bits) if (1..=63).contains(&bits) => Ok(()),
+        None => Ok(None),
+        Some(bits) if (1..=63).contains(&bits) => Ok(Some(bits as u32)),
         Some(bits) => Err(PyValueError::new_err(format!(
             "bits must be between 1 and 63, or None for full rows, not {bits}"
         ))),
@@ -339,9 +326,9 @@ fn row_element_error(item: &Bound<'_, PyAny>, name: &str) -> PyErr {
 pub fn minhash_jaccard(
     sig_a: Bound<'_, PyAny>,
     sig_b: Bound<'_, PyAny>,
-    #[pyo3(from_py_with = extract_bits)] bits: Option<u32>,
+    #[pyo3(from_py_with = extract_bits)] bits: Option<i64>,
 ) -> PyResult<f64> {
-    validate_bits(bits)?;
+    let bits = validate_bits(bits)?;
     let a = extract_rows(&sig_a, "sig_a")?;
     let b = extract_rows(&sig_b, "sig_b")?;
     if a.len() != b.len() {
@@ -359,6 +346,43 @@ pub fn minhash_jaccard(
         ));
     }
     Ok(minhash_impl::jaccard_estimate(&a, &b, bits))
+}
+
+/// Extract and validate one `(token, weight)` pair from a `dict` or any
+/// `collections.abc.Mapping` passed to `weighted_minhash_signature`.
+fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<(u64, f64)> {
+    let token: String = if key.is_instance_of::<PyString>() {
+        key.extract()?
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "weight keys must be str (the token), not {}",
+            key.get_type()
+                .qualname()
+                .map(|q| q.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "object".into())
+        )));
+    };
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "weight values must be numbers, not bool",
+        ));
+    }
+    let weight: f64 = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "weight values must be numbers, not {}",
+            value
+                .get_type()
+                .qualname()
+                .map(|q| q.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "object".into())
+        ))
+    })?;
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "weight values must be finite and non-negative, not {weight}"
+        )));
+    }
+    Ok((minhash_impl::token_hash(&token), weight))
 }
 
 /// `tors.weighted_minhash_signature(text_or_tokens, *, num_perm, seed=None)
@@ -445,39 +469,20 @@ pub fn weighted_minhash_signature(
         // fall-through.
         Weights::Text(text_or_tokens.extract::<String>()?)
     } else if let Ok(dict) = text_or_tokens.cast::<PyDict>() {
-        let mut items: Vec<(u64, f64)> = Vec::new();
+        let mut items: Vec<(u64, f64)> = Vec::with_capacity(dict.len());
         for (key, value) in dict.iter() {
-            let token: String = key.extract().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "weight keys must be str (the token), not {}",
-                    key.get_type()
-                        .qualname()
-                        .map(|q| q.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "object".into())
-                ))
-            })?;
-            if value.is_instance_of::<PyBool>() {
-                return Err(PyTypeError::new_err(
-                    "weight values must be numbers, not bool",
-                ));
-            }
-            let weight: f64 = value.extract().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "weight values must be numbers, not {}",
-                    value
-                        .get_type()
-                        .qualname()
-                        .map(|q| q.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "object".into())
-                ))
-            })?;
-            if !weight.is_finite() || weight < 0.0 {
-                return Err(PyValueError::new_err(format!(
-                    "weight values must be finite and non-negative, not {weight}"
-                )));
-            }
-            let hash = minhash_impl::token_hash(&token);
-            items.push((hash, weight));
+            items.push(extract_weight_entry(&key, &value)?);
+        }
+        Weights::Explicit(items)
+    } else if let Ok(mapping) = text_or_tokens.cast::<PyMapping>() {
+        // Any `collections.abc.Mapping` (UserDict, ChainMap, MappingProxyType,
+        // custom Mapping subclasses) must be handled before `Vec<String>`,
+        // otherwise iterating the mapping would read its keys as unit-weight
+        // tokens and silently discard every weight.
+        let mut items: Vec<(u64, f64)> = Vec::new();
+        for pair in mapping.items()?.try_iter()? {
+            let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair?.extract()?;
+            items.push(extract_weight_entry(&key, &value)?);
         }
         Weights::Explicit(items)
     } else if let Ok(tokens) = text_or_tokens.extract::<Vec<String>>() {

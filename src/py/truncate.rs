@@ -3,42 +3,53 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 
-use crate::parse_boundary;
 use crate::truncate_impl;
 
+#[derive(Clone, Copy)]
+enum TruncateBoundary {
+    Word,
+    Sentence,
+    Grapheme,
+}
+
+fn parse_truncate_boundary(boundary: &str) -> PyResult<TruncateBoundary> {
+    match boundary {
+        "word" => Ok(TruncateBoundary::Word),
+        "sentence" => Ok(TruncateBoundary::Sentence),
+        "grapheme" => Ok(TruncateBoundary::Grapheme),
+        _ => Err(PyValueError::new_err(format!(
+            "boundary must be one of ('word', 'sentence', 'grapheme'), not {boundary:?}"
+        ))),
+    }
+}
+
 /// `tors.truncate_to_bounds(text, max_chars, boundary="word")`: truncate to
-/// at most `max_chars` codepoints, cutting at the last word (or, with
-/// `boundary="sentence"`, sentence) boundary at or before `max_chars`
-/// instead of mid-word/mid-sentence. Composes the crate's own
-/// `word_bounds`/`sentence_bounds` segmentation (`src/truncate_impl.rs`), no
-/// new dependency. The cut is also never mid-grapheme-cluster: a
-/// word/sentence boundary that would split a cluster (e.g. Thai SARA AM,
-/// combining accents, ZWJ emoji sequences, regional-indicator flag pairs;
-/// `word_bounds` can score a combining mark as its own word-segment even
-/// though it renders as one unit with the preceding character) is not a
-/// valid cut point, so the result never separates a combining mark from its
-/// base. If no boundary fits at or before `max_chars` (a single
-/// word/sentence longer than the budget, or `max_chars == 0`), the fallback
-/// is a hard cut at the largest grapheme boundary `<= max_chars`, still
-/// documented, not a surprise, and still cluster-safe. The result never
-/// exceeds `max_chars` codepoints either way, though it can fall short of
-/// the budget when respecting a cluster boundary requires backing off
-/// further. The cut point is then trimmed of trailing whitespace
-/// (whole whitespace grapheme clusters only; the stdlib `str::trim_end`'s
-/// codepoint strip can split a whitespace-carrying cluster like a Prepend
-/// plus a no-break space; this trim never ends the result mid-cluster),
-/// since cutting right after a word/sentence boundary can otherwise leave
-/// a dangling separator space.
+/// at most `max_chars` codepoints, cutting at the last word (default),
+/// sentence (`boundary="sentence"`), or extended grapheme-cluster
+/// (`boundary="grapheme"`) boundary at or before `max_chars`.
 ///
-/// Identity-return contract: `tors.truncate_to_bounds(s, n) is s` exactly
-/// when `s` already has `<= n` codepoints (no truncation happens at all).
+/// * `"word"` and `"sentence"` cut at the largest cluster-safe UAX #29
+///   word/sentence boundary `<= max_chars` (falling back to the largest
+///   grapheme-cluster boundary `<= max_chars` when no word/sentence boundary
+///   fits), then trim trailing pure-whitespace grapheme clusters so cutting
+///   after a boundary never leaves a dangling separator space.
+/// * `"grapheme"` is a positional, cluster-safe hard cut at the largest
+///   extended grapheme-cluster boundary `<= max_chars` (no marker, no
+///   trailing-whitespace trim), so combining accents, Thai SARA AM, ZWJ emoji
+///   sequences, and regional-indicator flag pairs are never split mid-cluster.
+///
+/// All three modes walk only the prefix up to `max_chars` (stopping once the
+/// budget is exceeded) and never exceed `max_chars` codepoints.
+///
+/// Identity-return contract: `tors.truncate_to_bounds(s, n, boundary) is s`
+/// exactly when `s` already has `<= n` codepoints (no truncation happens).
 ///
 /// `max_chars < 0` and an unrecognized `boundary` both raise `ValueError`
 /// before any work runs.
 ///
 /// GIL model: `detached_transform`'s shape. The str-in argument borrow, the
-/// segmentation scan and cut under `py.detach`, then either the original
-/// object back (zero marshalling) or the O(output) truncated string.
+/// prefix segmentation scan and cut under `py.detach`, then either the
+/// original object back (zero marshalling) or the O(output) truncated string.
 #[pyfunction(signature = (text, max_chars, boundary = "word"))]
 pub fn truncate_to_bounds(
     py: Python<'_>,
@@ -49,10 +60,16 @@ pub fn truncate_to_bounds(
     if max_chars < 0 {
         return Err(PyValueError::new_err("max_chars must be >= 0"));
     }
-    let boundary = parse_boundary(boundary)?;
+    let boundary = parse_truncate_boundary(boundary)?;
     let max_chars = max_chars as usize;
-    detached_transform(py, text, move |s| {
-        truncate_impl::truncate_to_bounds(s, max_chars, boundary)
+    detached_transform(py, text, move |s| match boundary {
+        TruncateBoundary::Word => {
+            truncate_impl::truncate_to_bounds(s, max_chars, truncate_impl::Boundary::Word)
+        }
+        TruncateBoundary::Sentence => {
+            truncate_impl::truncate_to_bounds(s, max_chars, truncate_impl::Boundary::Sentence)
+        }
+        TruncateBoundary::Grapheme => truncate_impl::truncate_to_grapheme_bounds(s, max_chars),
     })
 }
 

@@ -30,21 +30,51 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyMapping, PyString};
+use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyMapping, PyString};
 
 use crate::fold_impl;
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
-    quoted_names,
+    UsizeFloor, borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
+    extract_optional_usize, quoted_names,
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, KeyMatch, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode,
-    RedactTarget, RedactorError, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg,
+    Validator,
 };
 
-fn value_error(err: RedactorError) -> PyErr {
-    PyValueError::new_err(err.message().to_owned())
+fn value_error(py: Python<'_>, err: RedactorError) -> PyErr {
+    let py_err = PyValueError::new_err(err.message().to_owned());
+    let _ = py_err.value(py).setattr("kind", err.kind().as_str());
+    py_err
+}
+
+/// Ensure any `ValueError` raised during spec/option parsing carries
+/// `.kind = "refused"`, matching `RedactorErrorKind::Refused`.
+fn with_refused_kind(py: Python<'_>, err: PyErr) -> PyErr {
+    if err.is_instance_of::<PyValueError>(py) {
+        let value = err.value(py);
+        if value.getattr("kind").is_err() {
+            let _ = value.setattr("kind", RedactorErrorKind::Refused.as_str());
+        }
+    }
+    err
+}
+
+fn extract_i64(value: &Bound<'_, PyAny>, key: &str, what: Option<&str>) -> PyResult<i64> {
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(match what {
+            Some(what) => PyTypeError::new_err(format!(
+                "{what} {key} must be an int, not {}",
+                type_name(value)
+            )),
+            None => PyTypeError::new_err(format!("{key} must be an int, not {}", type_name(value))),
+        });
+    }
+    value
+        .extract::<i64>()
+        .map_err(|_| PyValueError::new_err(format!("{key} is out of range")))
 }
 
 /// A Python mapping's entries as owned key handles, so the spec parsers can
@@ -134,21 +164,16 @@ fn take_bool(fields: &mut Fields<'_>, key: &str, default: bool) -> PyResult<bool
     }
 }
 
-fn take_int<T>(fields: &mut Fields<'_>, key: &str) -> PyResult<Option<T>>
-where
-    T: for<'a, 'py> FromPyObject<'a, 'py>,
-{
+fn take_int(fields: &mut Fields<'_>, key: &str) -> PyResult<Option<i64>> {
     match take(fields, key) {
         None => Ok(None),
         Some(value) if value.is_none() => Ok(None),
-        Some(value) => Ok(Some(value.extract::<T>().map_err(|_| {
-            PyTypeError::new_err(format!("{key} must be an int, not {}", type_name(&value)))
-        })?)),
+        Some(value) => Ok(Some(extract_i64(&value, key, None)?)),
     }
 }
 
 fn take_int_or(fields: &mut Fields<'_>, key: &str, default: i64) -> PyResult<i64> {
-    Ok(take_int::<i64>(fields, key)?.unwrap_or(default))
+    Ok(take_int(fields, key)?.unwrap_or(default))
 }
 
 /// A `Sequence[str]` field: walked through the shared bounded walk (never
@@ -247,7 +272,7 @@ fn parse_seg(obj: &Bound<'_, PyAny>, remaining: &mut usize) -> PyResult<Seg> {
         "run" => {
             let charset = parse_charset(&required(&mut fields, "charset", "a run segment")?)?;
             let min = take_int_or(&mut fields, "min", 1)?;
-            let max = take_int::<i64>(&mut fields, "max")?;
+            let max = take_int(&mut fields, "max")?;
             Seg::Run {
                 charset,
                 min: to_usize(min, "min")?,
@@ -268,16 +293,13 @@ fn parse_seg(obj: &Bound<'_, PyAny>, remaining: &mut usize) -> PyResult<Seg> {
                 delim: delim.as_bytes()[0],
                 charset,
                 min_parts: to_usize(take_int_or(&mut fields, "min_parts", 1)?, "min_parts")?,
-                max_parts: to_optional_usize(
-                    take_int::<i64>(&mut fields, "max_parts")?,
-                    "max_parts",
-                )?,
+                max_parts: to_optional_usize(take_int(&mut fields, "max_parts")?, "max_parts")?,
                 min_part_len: to_usize(
                     take_int_or(&mut fields, "min_part_len", 1)?,
                     "min_part_len",
                 )?,
                 max_part_len: to_optional_usize(
-                    take_int::<i64>(&mut fields, "max_part_len")?,
+                    take_int(&mut fields, "max_part_len")?,
                     "max_part_len",
                 )?,
                 trailing_delim: take_bool(&mut fields, "trailing_delim", false)?,
@@ -312,9 +334,7 @@ fn parse_seg(obj: &Bound<'_, PyAny>, remaining: &mut usize) -> PyResult<Seg> {
 
 fn required_int(fields: &mut Fields<'_>, key: &str, what: &str) -> PyResult<i64> {
     let value = required(fields, key, what)?;
-    value
-        .extract::<i64>()
-        .map_err(|_| PyTypeError::new_err(format!("{what} {key} must be an int")))
+    extract_i64(&value, key, Some(what))
 }
 
 fn to_usize(value: i64, key: &str) -> PyResult<usize> {
@@ -417,7 +437,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
         "prefix" => RuleSpecKind::Prefix {
             prefixes: take_str_list(&mut fields, "prefixes")?,
             min_tail: to_usize(take_int_or(&mut fields, "min_tail", 8)?, "min_tail")?,
-            max_tail: to_optional_usize(take_int::<i64>(&mut fields, "max_tail")?, "max_tail")?,
+            max_tail: to_optional_usize(take_int(&mut fields, "max_tail")?, "max_tail")?,
             maximal: take_bool(&mut fields, "maximal", true)?,
             tail_charset: match take(&mut fields, "tail_charset") {
                 None => Charset::Token,
@@ -611,17 +631,20 @@ impl CompiledRedactor {
         rules: &Bound<'_, PyAny>,
         default_replace: Option<Bound<'_, PyAny>>,
         salt: Option<&str>,
-        max_spans: Option<usize>,
+        max_spans: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let max_spans = extract_optional_usize(max_spans, "max_spans", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
         let default_replace = match default_replace {
             None => Replace::Literal("***".to_owned()),
-            Some(value) => parse_replace(&value)?,
+            Some(value) => parse_replace(&value).map_err(|err| with_refused_kind(py, err))?,
         };
-        let specs = parse_rules(rules, &default_replace)?;
+        let specs =
+            parse_rules(rules, &default_replace).map_err(|err| with_refused_kind(py, err))?;
         let salt = salt.map(str::to_owned);
         let core = py
             .detach(|| CoreRedactor::compile(specs, salt, max_spans))
-            .map_err(value_error)?;
+            .map_err(|err| value_error(py, err))?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -643,7 +666,12 @@ impl CompiledRedactor {
     /// boundary, so the scan is total over every Python `str` and the output
     /// is always valid UTF-8 (never the surrogate-bearing argument).
     fn scrub(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
-        detached_try_transform_surrogate_safe(py, text, |s, _| self.core.scrub(s), value_error)
+        detached_try_transform_surrogate_safe(
+            py,
+            text,
+            |s, _| self.core.scrub(s),
+            |err| value_error(py, err),
+        )
     }
 
     /// `contains(text)`: does any rule fire?
@@ -666,7 +694,7 @@ impl CompiledRedactor {
         let view = borrow_str_surrogate_safe(&text)?;
         let spans = py
             .detach(|| self.core.find_spans(view.text(), resolve_overlaps))
-            .map_err(value_error)?;
+            .map_err(|err| value_error(py, err))?;
         spans
             .into_iter()
             .map(|span| render_span(py, span))
@@ -679,7 +707,7 @@ impl CompiledRedactor {
         let view = borrow_str_surrogate_safe(&text)?;
         let report = py
             .detach(|| self.core.scrub_report(view.text()))
-            .map_err(value_error)?;
+            .map_err(|err| value_error(py, err))?;
         let out = PyDict::new(py);
         out.set_item("text", report.text)?;
         let counts = PyDict::new(py);
@@ -708,9 +736,12 @@ impl CompiledRedactor {
         text: Bound<'_, PyString>,
         mode: &str,
         fold_fullstop: Option<bool>,
-        max_chars: Option<usize>,
+        max_chars: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
+        let (mode, fold_fullstop) =
+            fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
         detached_try_transform_surrogate_safe(
             py,
             text,
@@ -718,7 +749,7 @@ impl CompiledRedactor {
                 self.core
                     .scrub_folded_masked(s, mode, fold_fullstop, max_chars, nonprintable)
             },
-            value_error,
+            |err| value_error(py, err),
         )
     }
 
@@ -733,9 +764,12 @@ impl CompiledRedactor {
         text: Bound<'_, PyString>,
         mode: &str,
         fold_fullstop: Option<bool>,
-        max_chars: Option<usize>,
+        max_chars: Option<Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
+        let (mode, fold_fullstop) =
+            fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| {
             self.core.contains_folded_masked(
@@ -746,7 +780,7 @@ impl CompiledRedactor {
                 view.nonprintable(),
             )
         })
-        .map_err(value_error)
+        .map_err(|err| value_error(py, err))
     }
 }
 
@@ -789,6 +823,7 @@ impl CompiledKeyMatcher {
     #[new]
     #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true))]
     fn new(
+        py: Python<'_>,
         keys: &Bound<'_, PyAny>,
         match_mode: &str,
         separators: &str,
@@ -796,15 +831,20 @@ impl CompiledKeyMatcher {
         case_insensitive: bool,
     ) -> PyResult<Self> {
         let mode = KeyMode::from_name(match_mode).ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "match_mode must be one of ({}), not {match_mode:?}",
-                quoted_names(&KeyMode::NAMES)
-            ))
+            with_refused_kind(
+                py,
+                PyValueError::new_err(format!(
+                    "match_mode must be one of ({}), not {match_mode:?}",
+                    quoted_names(&KeyMode::NAMES)
+                )),
+            )
         })?;
-        let keys = str_sequence("CompiledKeyMatcher", "keys", keys)?;
+        let keys = str_sequence("CompiledKeyMatcher", "keys", keys)
+            .map_err(|err| with_refused_kind(py, err))?;
         let exact_keys = match exact_keys {
             None => Vec::new(),
-            Some(items) => str_sequence("CompiledKeyMatcher", "exact_keys", &items)?,
+            Some(items) => str_sequence("CompiledKeyMatcher", "exact_keys", &items)
+                .map_err(|err| with_refused_kind(py, err))?,
         };
         let core = CoreKeyMatcher::compile(
             keys,
@@ -813,7 +853,7 @@ impl CompiledKeyMatcher {
             separators.to_owned(),
             case_insensitive,
         )
-        .map_err(value_error)?;
+        .map_err(|err| value_error(py, err))?;
         Ok(Self { core })
     }
 

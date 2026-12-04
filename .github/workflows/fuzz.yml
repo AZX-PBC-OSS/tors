@@ -56,21 +56,21 @@ jobs:
         # first-invalid-charset, grounding, ground_sentences,
         # grounding_coverage, near_dup, uuid-text) joined 2026-10-29 —
         # see the Makefile's FUZZ_TARGETS comment.
-        # documents_markdown stays deliberately absent: it SIGSEGVs on a
-        # KNOWN upstream bug (pdf_oxide 0.3.78 parse_object/parse_array
-        # recursion, no depth cap); the Makefile's FUZZ_TARGETS comment
-        # carries the repro. It stays built and committed as the repro
-        # harness, joining the run lists when pdf_oxide ships a cap. The
-        # eight newer documents surfaces (page_images, page_text_chars,
-        # document_structure, page_geometry, page_layout, page_tables,
-        # pdf_page_labels, pdf_security) have no targets either, parked
-        # on the same recorded decision (seven of them parse PDF bytes
-        # through the same uncapped parser; none gets one until
-        # pdf_oxide ships the cap).
+        # documents_markdown and documents_inspect stay deliberately
+        # absent: both SIGSEGV on a KNOWN upstream bug (pdf_oxide 0.3.78
+        # parse_object/parse_array recursion, no depth cap; the
+        # Makefile's FUZZ_TARGETS comment carries the repro).
+        # documents_inspect covers the inspection surfaces (html_title,
+        # html_extract, document_structure, page_geometry, page_layout,
+        # page_tables, page_images, page_text_chars, pdf_page_labels,
+        # pdf_security), seven of which parse PDF bytes through that same
+        # uncapped parser. Both targets stay built and committed as repro
+        # harnesses and join the run lists when pdf_oxide ships a
+        # recursion cap.
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms; do
             echo "=== $t ==="
             cargo +nightly fuzz run "$t" -- -max_total_time=30 -close_fd_mask=3
           done

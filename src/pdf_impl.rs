@@ -250,15 +250,31 @@ pub struct Classification {
 /// defense-in-depth either way.
 const MAX_OBJECT_NESTING: usize = 100;
 
-/// The hard ceiling on inflating one compressed stream for the scan (a
-/// `/Type /ObjStm` or `/Type /XRef` payload). Object streams hold only
-/// non-stream objects (dictionaries, page trees: the spec forbids streams
-/// inside them), so a legitimate one inflating past this implies a file far
-/// beyond the 512 MiB input backstop; the breach is refused catchably (the
-/// same `InvalidPdf` shape as every other scan refusal) so the depth
-/// defense cannot itself be turned into a decompression bomb: the scan
-/// never holds more than this many bytes per stream.
+/// The hard cumulative ceiling on inflating compressed streams during the
+/// pre-scan (all `/Type /ObjStm` and `/Type /XRef` streams and filter chain
+/// stages combined for one document). Object streams hold only non-stream
+/// objects (dictionaries, page trees: the spec forbids streams inside them),
+/// so a legitimate document inflating past this implies a file far beyond the
+/// 512 MiB input backstop; the breach is refused catchably so the depth
+/// defense cannot itself be turned into a decompression bomb.
 const MAX_INFLATED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of `/ObjStm` or `/XRef` streams inspected by the pre-scan in
+/// one document, bounding per-stream scan work on pathological inputs.
+const MAX_SCAN_OBJECT_STREAMS: usize = 8_192;
+
+/// Maximum number of filters allowed in a single `/ObjStm` or `/XRef` filter
+/// chain (e.g. repeated `/FlateDecode` layers).
+const MAX_FILTER_CHAIN_LEN: usize = 8;
+
+/// Maximum number of pages accepted per PDF document across all PDF surfaces.
+/// Checked before allocating per-page vectors so a tiny document with a
+/// pathological page tree cannot drive unbounded allocations or quadratic work.
+pub const MAX_PAGES: usize = 50_000;
+
+/// Maximum `/Pages` intermediate-node depth in a PDF page tree, matching
+/// pdf_oxide's own tree-walk depth cap.
+const MAX_PAGE_TREE_DEPTH: usize = 50;
 
 /// The stack pdf_oxide's parser runs on: 256 MiB, virtual and lazily paged
 /// (the resident cost is what a parse actually touches). The recursion that
@@ -280,52 +296,396 @@ fn nesting_refusal() -> PdfError {
     ))
 }
 
-/// The walks' one refusal for a compressed stream that inflates past
-/// [`MAX_INFLATED_BYTES`].
+/// The walks' one refusal when compressed object/xref stream inflation
+/// exceeds [`MAX_INFLATED_BYTES`] in total.
 fn inflated_size_refusal() -> PdfError {
     PdfError::InvalidPdf(format!(
-        "a compressed object stream inflates past the {MAX_INFLATED_BYTES}-byte scan ceiling: \
-         refused before parsing (the ceiling bounds the scan's own memory, so the nesting \
+        "compressed object streams inflate past the {MAX_INFLATED_BYTES}-byte total scan ceiling: \
+         refused before parsing (the ceiling bounds the scan's own work and memory, so the nesting \
          defense cannot be turned into a decompression bomb)"
     ))
 }
 
-/// Does `haystack` contain `needle`? (The dict slices are short; `windows`
-/// on an empty haystack is empty, so a malformed empty dict never matches.)
-fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn stream_count_refusal() -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "this document contains more than {MAX_SCAN_OBJECT_STREAMS} object/xref streams: \
+         refused before parsing to bound pre-scan work"
+    ))
 }
 
-/// The `stream` keyword, only where a reader can mean it: the bytes
-/// `stream`, preceded over whitespace by a `>` (the dictionary close a
-/// stream object's dict always ends with). This is what keeps the word
-/// inside `endstream` (preceded by `d`), inside a name (`/stream`), or
-/// inside ordinary content from ever triggering the payload skip; a false
-/// trigger would swallow real structure and hide a bomb from the scan.
-/// Returns the position of that `>` and the payload start. The payload
-/// start mirrors pdf_oxide's own reader field for field (its parser.rs
-/// parse_stream_data): a CRLF or LF is skipped, a lone CR is skipped
-/// ("SPEC VIOLATION ... Accepting in lenient mode", its words), and NO
-/// end-of-line at all leaves the payload starting right after the keyword;
-/// the last two were measured as SIGSEGV bypasses of this scan before
-/// the mirror existed (an ObjStm bomb behind a CR-only or missing EOL
-/// sailed past the collection into the uncapped parse). Only a reader
-/// that puts whitespace BEFORE the end-of-line refuses on its own (its
-/// decompressor chokes on the space, catchably), so that one shape stays
-/// uncollected here and dies the same catchable death there.
-fn stream_keyword_extent(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    if !bytes[i..].starts_with(b"stream") {
+fn filter_chain_refusal(count: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "an object stream declares a {count}-stage filter chain exceeding the \
+         {MAX_FILTER_CHAIN_LEN}-stage scan limit: refused as malformed"
+    ))
+}
+
+fn undecodable_filter_refusal(filter: &str) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "this document's object stream declares the {filter} filter: this pre-scan \
+         inflates FlateDecode and unfiltered object streams only, because the engine \
+         behind it parses their contents with an uncapped recursive object parser and \
+         this scan must bound what reaches it: refused as malformed"
+    ))
+}
+
+fn undecodable_flate_refusal() -> PdfError {
+    PdfError::InvalidPdf(
+        "an object/xref stream declared FlateDecode but its payload could not be cleanly \
+         inflated for pre-scan: refused fail-closed because pdf_oxide's FlateDecoder runs \
+         heuristic recovery strategies whose output cannot be left unscanned before its \
+         uncapped recursive object parser"
+            .into(),
+    )
+}
+
+fn max_pages_refusal(count: usize, limit: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "PDF page count {count} exceeds the max_pages ceiling of {limit}"
+    ))
+}
+
+/// Cumulative resource budget shared across all `/ObjStm` and `/XRef` streams
+/// inspected during one [`scan_document`] pass.
+struct ScanBudget {
+    inflated_bytes_remaining: u64,
+    streams_remaining: usize,
+}
+
+impl ScanBudget {
+    fn new() -> Self {
+        Self {
+            inflated_bytes_remaining: MAX_INFLATED_BYTES,
+            streams_remaining: MAX_SCAN_OBJECT_STREAMS,
+        }
+    }
+}
+
+#[inline]
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+#[inline]
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+#[inline]
+fn is_pdf_name_terminator(b: u8) -> bool {
+    is_pdf_whitespace(b) || is_pdf_delimiter(b)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode ISO 32000-1 §7.3.5 `#XX` hex escapes in a PDF name token (without
+/// the leading `/`). Mirrors `pdf_oxide::lexer::decode_name_escapes`: valid
+/// two-hex-digit sequences decode to their byte; incomplete or non-hex `#`
+/// sequences stay literal.
+fn decode_pdf_name(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !raw.contains(&b'#') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let n = bytes.len();
+    while i < n {
+        if is_pdf_whitespace(bytes[i]) {
+            i += 1;
+        } else if bytes[i] == b'%' {
+            i += 1;
+            while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_literal_string(bytes: &[u8], mut i: usize) -> usize {
+    let n = bytes.len();
+    i += 1;
+    let mut parens = 1usize;
+    while i < n && parens > 0 {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i.min(n)
+}
+
+fn skip_hex_string(bytes: &[u8], mut i: usize) -> usize {
+    let n = bytes.len();
+    i += 1;
+    while i < n && bytes[i] != b'>' {
+        i += 1;
+    }
+    (i + 1).min(n)
+}
+
+fn scan_token_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !is_pdf_name_terminator(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn check_objstm_name(decoded_name: &[u8], found: &mut bool) {
+    if decoded_name == b"ObjStm" || decoded_name == b"XRef" {
+        *found = true;
+    }
+}
+
+/// Skip one PDF value starting at `start` (already past whitespace/comments),
+/// recording any decoded `/ObjStm` or `/XRef` name encountered inside nested
+/// dictionaries or arrays. Always advances by at least one byte when
+/// `start < bytes.len()`.
+fn skip_pdf_value(bytes: &[u8], start: usize, has_objstm_or_xref: &mut bool) -> usize {
+    let n = bytes.len();
+    if start >= n {
+        return n;
+    }
+    match bytes[start] {
+        b'(' => skip_literal_string(bytes, start),
+        b'<' if bytes.get(start + 1) == Some(&b'<') => {
+            let mut i = start + 2;
+            let mut nest = 1usize;
+            while i < n && nest > 0 {
+                match bytes[i] {
+                    b'%' => {
+                        i += 1;
+                        while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                            i += 1;
+                        }
+                    }
+                    b'(' => i = skip_literal_string(bytes, i),
+                    b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                        nest += 1;
+                        i += 2;
+                    }
+                    b'<' => i = skip_hex_string(bytes, i),
+                    b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                        nest -= 1;
+                        i += 2;
+                    }
+                    b'[' => {
+                        nest += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        nest = nest.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'/' => {
+                        let end = scan_token_end(bytes, i + 1);
+                        let decoded = decode_pdf_name(&bytes[i + 1..end]);
+                        check_objstm_name(&decoded, has_objstm_or_xref);
+                        i = end;
+                    }
+                    _ => i += 1,
+                }
+            }
+            i
+        }
+        b'<' => skip_hex_string(bytes, start),
+        b'[' => {
+            let mut i = start + 1;
+            let mut nest = 1usize;
+            while i < n && nest > 0 {
+                match bytes[i] {
+                    b'%' => {
+                        i += 1;
+                        while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                            i += 1;
+                        }
+                    }
+                    b'(' => i = skip_literal_string(bytes, i),
+                    b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                        nest += 1;
+                        i += 2;
+                    }
+                    b'<' => i = skip_hex_string(bytes, i),
+                    b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                        nest = nest.saturating_sub(1);
+                        i += 2;
+                    }
+                    b'[' => {
+                        nest += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        nest -= 1;
+                        i += 1;
+                    }
+                    b'/' => {
+                        let end = scan_token_end(bytes, i + 1);
+                        let decoded = decode_pdf_name(&bytes[i + 1..end]);
+                        check_objstm_name(&decoded, has_objstm_or_xref);
+                        i = end;
+                    }
+                    _ => i += 1,
+                }
+            }
+            i
+        }
+        b'/' => {
+            let end = scan_token_end(bytes, start + 1);
+            let decoded = decode_pdf_name(&bytes[start + 1..end]);
+            check_objstm_name(&decoded, has_objstm_or_xref);
+            end
+        }
+        b')' | b'>' | b']' | b'{' | b'}' => start + 1,
+        _ => {
+            let end1 = scan_token_end(bytes, start);
+            if end1 == start {
+                return start + 1;
+            }
+            // Indirect object reference (`N G R`) is a single value.
+            if bytes[start..end1].iter().all(u8::is_ascii_digit) {
+                let g_start = skip_ws_and_comments(bytes, end1);
+                let g_end = scan_token_end(bytes, g_start);
+                if g_end > g_start && bytes[g_start..g_end].iter().all(u8::is_ascii_digit) {
+                    let r_start = skip_ws_and_comments(bytes, g_end);
+                    let r_end = scan_token_end(bytes, r_start);
+                    if &bytes[r_start..r_end] == b"R" {
+                        return r_end;
+                    }
+                }
+            }
+            end1
+        }
+    }
+}
+
+/// Metadata extracted from a stream's dictionary slice (`<< ... >>`) in one
+/// linear pass with ISO 32000 `#XX` name escapes decoded.
+struct StreamDictMeta<'a> {
+    is_objstm_or_xref: bool,
+    length: Option<usize>,
+    filter_bytes: Option<&'a [u8]>,
+}
+
+fn parse_direct_length(val: &[u8]) -> Option<usize> {
+    let digits = val.strip_prefix(b"+").unwrap_or(val);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let mut j = i;
-    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t' | b'\r' | b'\n' | b'\0' | b'\x0c') {
-        j -= 1;
+    std::str::from_utf8(digits).ok()?.parse::<usize>().ok()
+}
+
+fn parse_stream_dict_meta(dict: &[u8]) -> StreamDictMeta<'_> {
+    if dict.len() < 4 || !dict.starts_with(b"<<") || !dict.ends_with(b">>") {
+        return StreamDictMeta {
+            is_objstm_or_xref: false,
+            length: None,
+            filter_bytes: None,
+        };
     }
-    if j == 0 || bytes[j - 1] != b'>' {
-        return None;
+    let inner = &dict[2..dict.len() - 2];
+    let mut saw_objstm_or_xref_name = false;
+    let mut has_n = false;
+    let mut has_first = false;
+    let mut saw_non_name_type = false;
+    let mut type_is_other_name = false;
+    let mut length = None;
+    let mut filter_bytes = None;
+
+    let mut i = 0usize;
+    while i < inner.len() {
+        i = skip_ws_and_comments(inner, i);
+        if i >= inner.len() {
+            break;
+        }
+        if inner[i] == b'/' {
+            let name_end = scan_token_end(inner, i + 1);
+            let key = decode_pdf_name(&inner[i + 1..name_end]);
+            check_objstm_name(&key, &mut saw_objstm_or_xref_name);
+
+            let val_start = skip_ws_and_comments(inner, name_end);
+            if val_start >= inner.len() {
+                break;
+            }
+            let val_end = skip_pdf_value(inner, val_start, &mut saw_objstm_or_xref_name);
+            let val = &inner[val_start..val_end];
+            match key.as_ref() {
+                b"Type" => {
+                    if let Some(raw_name) = val.strip_prefix(b"/") {
+                        let decoded = decode_pdf_name(raw_name);
+                        check_objstm_name(&decoded, &mut saw_objstm_or_xref_name);
+                        type_is_other_name =
+                            decoded.as_ref() != b"ObjStm" && decoded.as_ref() != b"XRef";
+                    } else {
+                        saw_non_name_type = true;
+                        type_is_other_name = false;
+                    }
+                }
+                b"N" => has_n = true,
+                b"First" => has_first = true,
+                b"Length" => length = parse_direct_length(val),
+                b"Filter" => filter_bytes = Some(val),
+                _ => {}
+            }
+            i = val_end;
+        } else {
+            let next = skip_pdf_value(inner, i, &mut saw_objstm_or_xref_name);
+            i = next.max(i + 1);
+        }
     }
+
+    // `pdf_oxide::objstm::parse_object_stream_with_decryption` only rejects
+    // `/Type` when `type_obj.as_name()` yields a name other than `ObjStm`; an
+    // absent `/Type` or a non-name `/Type` (such as `(ObjStm)`) is accepted as
+    // long as `/N` and `/First` are present. Treat all such candidate streams
+    // as object/xref streams so they are always inflated and scanned, while
+    // leaving streams with only `/N` (e.g. ICCBased color profiles) untouched.
+    let is_objstm_or_xref = saw_objstm_or_xref_name
+        || (has_n && has_first && !type_is_other_name)
+        || (saw_non_name_type && (has_n || has_first));
+
+    StreamDictMeta {
+        is_objstm_or_xref,
+        length,
+        filter_bytes,
+    }
+}
+
+/// Payload start after the `stream` keyword at `i`, mirroring pdf_oxide's
+/// `parse_stream_data`: CRLF, LF, or lone CR is skipped, and a missing EOL
+/// starts the payload immediately after `stream`.
+fn stream_payload_start(bytes: &[u8], i: usize) -> usize {
     let after = i + b"stream".len();
     let skip = match bytes.get(after) {
         Some(b'\n') => 1,
@@ -333,12 +693,12 @@ fn stream_keyword_extent(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         Some(b'\r') => 1,
         _ => 0,
     };
-    Some((j - 1, after + skip))
+    after + skip
 }
 
-/// The `endstream` that terminates a payload (pdf_oxide reads `/Length`,
-/// the scan does not need it: both stop here). Never found (a liar
-/// document): the payload runs to EOF and the walk ends.
+/// The `endstream` that terminates a payload when `/Length` is absent,
+/// indirect, out-of-bounds, or disagrees with the stream terminator. Never
+/// found: the payload runs to EOF and the walk ends.
 fn endstream_at(bytes: &[u8], from: usize) -> usize {
     let mut k = from;
     while k + b"endstream".len() <= bytes.len() {
@@ -350,64 +710,38 @@ fn endstream_at(bytes: &[u8], from: usize) -> usize {
     bytes.len()
 }
 
-/// Layer 2: one stream object the walk collected, `/Type /ObjStm` or
-/// `/Type /XRef` in its dict (an object stream's contents parse with the
-/// same uncapped `parse_object` as raw bytes (pdf_oxide's objstm.rs:168),
-/// which is where the bomb class hides from a raw scan; a compressed xref
-/// stream's data is read as packed binary rows and never recurses, so its
-/// scan is containment for attacker-shaped junk). FlateDecode payloads:
-/// under pdf_oxide's full spelling vocabulary ([`dict_declares_flate`]),
-/// are inflated under [`MAX_INFLATED_BYTES`] first; a dict declaring a
-/// filter pdf_oxide can decode but this scan cannot is REFUSED (the
-/// engine would inflate what the scan cannot see into, and the uncapped
-/// parser behind it is what this layer guards: the fail-closed posture
-/// the office zip audit takes); unfiltered payloads are scanned as-is (an
-/// object stream needs no filter). The nested walk collects no streams of
-/// its own: the spec forbids streams inside object streams, and unbounded
-/// nesting of the scan itself would be the bug it exists to close.
-fn scan_stream_object(dict: &[u8], payload: &[u8]) -> Result<(), PdfError> {
-    if !bytes_contain(dict, b"/ObjStm") && !bytes_contain(dict, b"/XRef") {
-        return Ok(());
+/// Resolve a stream's `(payload_end, resume_pos)`: honors direct `/Length`
+/// when it lands before `endstream` (over optional whitespace/comments), so
+/// valid streams containing literal `endstream` bytes are never split early
+/// and fake object markers inside stream data are skipped; falls back to
+/// [`endstream_at`] when `/Length` is absent, indirect, or invalid.
+fn stream_payload_extent(
+    bytes: &[u8],
+    payload_start: usize,
+    declared_length: Option<usize>,
+) -> (usize, usize) {
+    if let Some(len) = declared_length
+        && let Some(end) = payload_start.checked_add(len)
+        && end <= bytes.len()
+    {
+        let after_ws = skip_ws_and_comments(bytes, end);
+        if bytes[after_ws..].starts_with(b"endstream") {
+            return (end, after_ws + b"endstream".len());
+        }
     }
-    if let Some(filter) = dict_declares_undecodable_filter(dict) {
-        return Err(PdfError::InvalidPdf(format!(
-            "this document's object stream declares the {filter} filter: this pre-scan \
-             inflates FlateDecode and unfiltered object streams only, because the engine \
-             behind it parses their contents with an uncapped recursive object parser and \
-             this scan must bound what reaches it: refused as malformed"
-        )));
-    }
-    let inflated;
-    let scanned: &[u8] = if dict_declares_flate(dict) {
-        inflated = inflate_capped(payload)?;
-        &inflated
+    let pos = endstream_at(bytes, payload_start);
+    let next_i = if pos < bytes.len() {
+        pos + b"endstream".len()
     } else {
-        payload
+        bytes.len()
     };
-    scan_walk(scanned, false)
-}
-
-/// Whether a stream's dict declares the FlateDecode filter under
-/// pdf_oxide's full resolution vocabulary (its decoders/mod.rs
-/// `normalize_filter_name`): the exact or any-cased full name (its
-/// case-insensitive fallback), or the spec's Table 6 abbreviation `Fl`
-/// spelled exactly and standing as a whole name (a `/Fl` inside an array
-/// of filters qualifies; a longer name that merely begins with `Fl`
-/// (`/Flags`, `/Filter`) does not: the byte after the abbreviation must
-/// be a delimiter or whitespace, which is where a PDF name ends).
-/// Measured before this vocabulary existed: `/Fl` and `/flatedecode`
-/// object-stream bombs passed this scan un-inflated and died as SIGSEGV
-/// in the engine's parser.
-fn dict_declares_flate(dict: &[u8]) -> bool {
-    bytes_contain_ignore_ascii_case(dict, b"flatedecode") || name_declared(dict, b"Fl")
+    (pos, next_i)
 }
 
 /// The filter names pdf_oxide resolves and decodes (its decoders/mod.rs:
 /// the exact names, the Table 6 abbreviations, the case-insensitive
 /// fallback) that this scan has no decoder for. A dict declaring one of
-/// these on an ObjStm/XRef stream is refused: the engine would hand the
-/// inflated bytes to the same uncapped `parse_object` this layer exists
-/// to guard, and the scan cannot bound bytes it cannot inflate.
+/// these on an ObjStm/XRef stream is refused fail-closed.
 const UNDECODABLE_FILTERS: &[&str] = &[
     "ASCIIHexDecode",
     "ASCII85Decode",
@@ -420,125 +754,192 @@ const UNDECODABLE_FILTERS: &[&str] = &[
     "BrotliDecode",
 ];
 
-/// The Table 6 abbreviations of [`UNDECODABLE_FILTERS`], each paired with
-/// the full name the refusal message names: exact-case, whole-name tokens
-/// (`/LZW` inside a filter array qualifies; `/LZWDecode` is the full name
-/// above).
-const UNDECODABLE_ABBREVIATIONS: &[(&[u8], &str)] = &[
-    (b"AHx", "ASCIIHexDecode"),
-    (b"A85", "ASCII85Decode"),
-    (b"LZW", "LZWDecode"),
-    (b"RL", "RunLengthDecode"),
-    (b"CCF", "CCITTFaxDecode"),
-    (b"DCT", "DCTDecode"),
-];
-
-/// The first undecodable filter a dict declares, if any: full names
-/// case-insensitively (pdf_oxide's fallback resolves every casing), and
-/// the abbreviations as whole names. Returns the declared spelling for
-/// the refusal message (the full name, whichever spelling declared it).
-fn dict_declares_undecodable_filter(dict: &[u8]) -> Option<&'static str> {
-    for name in UNDECODABLE_FILTERS {
-        if bytes_contain_ignore_ascii_case(dict, name.as_bytes()) {
-            return Some(name);
-        }
-    }
-    UNDECODABLE_ABBREVIATIONS
-        .iter()
-        .find(|(abbr, _)| name_declared(dict, abbr))
-        .map(|(_, full)| *full)
+enum ScanFilter {
+    Flate,
+    Unsupported(String),
 }
 
-/// Whether `name` (all ASCII, exact case) appears in the dict as a whole
-/// PDF name: a `/` immediately before it, and a byte after it that ends a
-/// name (whitespace or a delimiter; anything else continues the name,
-/// so `/Flags` never declares `/Fl`).
-fn name_declared(dict: &[u8], name: &[u8]) -> bool {
-    let mut probe = 0;
-    while let Some(hit) = dict[probe..]
-        .windows(name.len() + 1)
-        .position(|window| &window[..1] == b"/" && &window[1..] == name)
-    {
-        let at = probe + hit;
-        probe = at + 1;
-        let after = at + 1 + name.len();
-        let ends_name = match dict.get(after) {
-            None => true,
-            Some(&b) => {
-                matches!(
-                    b,
-                    b'\0'
-                        | b'\t'
-                        | b'\n'
-                        | b'\x0c'
-                        | b'\r'
-                        | b' '
-                        | b'('
-                        | b')'
-                        | b'<'
-                        | b'>'
-                        | b'['
-                        | b']'
-                        | b'{'
-                        | b'}'
-                        | b'/'
-                        | b'%'
-                )
-            }
+/// Classify a decoded PDF filter name under pdf_oxide's exact resolution
+/// vocabulary (`decoders/mod.rs::normalize_filter_name`): exact Table 6
+/// abbreviations, case-insensitive full names, and fail-closed on any
+/// unknown filter name.
+fn classify_filter_name(decoded: &[u8]) -> ScanFilter {
+    match decoded {
+        b"Fl" => return ScanFilter::Flate,
+        b"AHx" => return ScanFilter::Unsupported("ASCIIHexDecode".into()),
+        b"A85" => return ScanFilter::Unsupported("ASCII85Decode".into()),
+        b"LZW" => return ScanFilter::Unsupported("LZWDecode".into()),
+        b"RL" => return ScanFilter::Unsupported("RunLengthDecode".into()),
+        b"CCF" => return ScanFilter::Unsupported("CCITTFaxDecode".into()),
+        b"DCT" => return ScanFilter::Unsupported("DCTDecode".into()),
+        _ => {}
+    }
+    if decoded.eq_ignore_ascii_case(b"FlateDecode") {
+        return ScanFilter::Flate;
+    }
+    for &known in UNDECODABLE_FILTERS {
+        if decoded.eq_ignore_ascii_case(known.as_bytes()) {
+            return ScanFilter::Unsupported(known.into());
+        }
+    }
+    ScanFilter::Unsupported(String::from_utf8_lossy(decoded).into_owned())
+}
+
+/// Parse an `/ObjStm` or `/XRef` stream's `/Filter` value (single name, array
+/// of names, or `null`), decoding `#XX` escapes and counting repeated
+/// FlateDecode stages. Fails closed on unsupported filters, non-name/indirect
+/// entries, or chains longer than [`MAX_FILTER_CHAIN_LEN`].
+fn parse_filter_value(val: &[u8]) -> Result<usize, PdfError> {
+    if val == b"null" {
+        return Ok(0);
+    }
+    if let Some(raw_name) = val.strip_prefix(b"/") {
+        let decoded = decode_pdf_name(raw_name);
+        return match classify_filter_name(&decoded) {
+            ScanFilter::Flate => Ok(1),
+            ScanFilter::Unsupported(name) => Err(undecodable_filter_refusal(&name)),
         };
-        if ends_name {
-            return true;
+    }
+    if let Some(inner) = val.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]")) {
+        let mut flate_layers = 0usize;
+        let mut i = 0usize;
+        while i < inner.len() {
+            i = skip_ws_and_comments(inner, i);
+            if i >= inner.len() {
+                break;
+            }
+            if inner[i] != b'/' {
+                return Err(undecodable_filter_refusal("non-name"));
+            }
+            let end = scan_token_end(inner, i + 1);
+            let decoded = decode_pdf_name(&inner[i + 1..end]);
+            match classify_filter_name(&decoded) {
+                ScanFilter::Flate => {
+                    flate_layers += 1;
+                    if flate_layers > MAX_FILTER_CHAIN_LEN {
+                        return Err(filter_chain_refusal(flate_layers));
+                    }
+                }
+                ScanFilter::Unsupported(name) => return Err(undecodable_filter_refusal(&name)),
+            }
+            i = end;
         }
+        return Ok(flate_layers);
     }
-    false
+    Err(undecodable_filter_refusal("indirect or non-name"))
 }
 
-/// `bytes_contain`, case-insensitive over ASCII (pdf_oxide resolves
-/// filter names through a lowercase fallback, so `/FLATEDECODE` and
-/// `/flatedecode` are the same filter to it).
-fn bytes_contain_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+/// Layer 2: one stream object the walk collected, `/Type /ObjStm` or
+/// `/Type /XRef` in its dict (decoded with `#XX` name escapes). Applies the
+/// full declared FlateDecode filter chain (including repeated layers like
+/// `[/FlateDecode /FlateDecode]`) under the shared [`ScanBudget`], failing
+/// closed on unsupported, indirect, or over-budget filter chains, and runs
+/// the nesting walk over the resulting bytes.
+fn scan_stream_object(
+    meta: &StreamDictMeta<'_>,
+    payload: &[u8],
+    budget: &mut ScanBudget,
+) -> Result<(), PdfError> {
+    if !meta.is_objstm_or_xref {
+        return Ok(());
+    }
+    if budget.streams_remaining == 0 {
+        return Err(stream_count_refusal());
+    }
+    budget.streams_remaining -= 1;
+
+    let flate_layers = match meta.filter_bytes {
+        None => 0,
+        Some(val) => parse_filter_value(val)?,
+    };
+    if flate_layers == 0 {
+        return scan_walk(payload, None);
+    }
+    let mut inflated = inflate_capped(payload, budget)?;
+    for _ in 1..flate_layers {
+        inflated = inflate_capped(&inflated, budget)?;
+    }
+    scan_walk(&inflated, None)
 }
 
-/// Inflate one zlib flow under the hard ceiling: `take(ceiling + 1)` stops
-/// the read one byte past the limit, so the breach is visible as a length
-/// without ever holding more than ceiling + 1 bytes. A corrupt flow returns
-/// an empty buffer rather than an error: pdf_oxide's own inflate fails the
-/// same way (its FlateDecode path is capped too, its flate.rs:155) and its
-/// error is already the catchable shape.
-fn inflate_capped(payload: &[u8]) -> Result<Vec<u8>, PdfError> {
+fn is_flate_truncation(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("incomplete deflate stream") || msg.contains("unexpected end")
+}
+
+fn try_inflate_reader(
+    reader: impl std::io::Read,
+    budget: &mut ScanBudget,
+) -> Result<(Vec<u8>, std::io::Result<()>), PdfError> {
     use std::io::Read;
+    let remaining = budget.inflated_bytes_remaining;
     let mut inflated = Vec::new();
-    let mut decoder = flate2::read::ZlibDecoder::new(payload).take(MAX_INFLATED_BYTES + 1);
-    if decoder.read_to_end(&mut inflated).is_err() {
-        return Ok(Vec::new());
-    }
-    if inflated.len() as u64 > MAX_INFLATED_BYTES {
+    let res = reader
+        .take(remaining.saturating_add(1))
+        .read_to_end(&mut inflated)
+        .map(|_| ());
+    if inflated.len() as u64 > remaining {
         return Err(inflated_size_refusal());
     }
-    Ok(inflated)
+    budget.inflated_bytes_remaining -= inflated.len() as u64;
+    Ok((inflated, res))
 }
 
-/// The walk itself. `collect_streams` marks the top-level pass (layers 1+2
-/// together); the nested pass over an inflated payload is depth-only.
-fn scan_walk(bytes: &[u8], collect_streams: bool) -> Result<(), PdfError> {
+/// Inflate one FlateDecode stage under the shared cumulative [`ScanBudget`].
+///
+/// Accepts only the shapes whose decoded bytes match `pdf_oxide`'s
+/// `FlateDecoder::decode` without triggering further heuristic recovery:
+/// standard zlib (complete, or cleanly truncated at EOF where `pdf_oxide`
+/// always returns Strategy 1's output) and complete raw deflate when standard
+/// zlib produced no bytes (where `pdf_oxide` always returns Strategy 2's
+/// output). Any other non-empty payload (such as a corrupt zlib header,
+/// junk-prefixed deflate data that `pdf_oxide` could recover via header
+/// correction or brute-force offset scanning, or partial misaligned garbage)
+/// fails closed with `PdfError::InvalidPdf` rather than returning an empty
+/// buffer and skipping the nesting scan.
+fn inflate_capped(payload: &[u8], budget: &mut ScanBudget) -> Result<Vec<u8>, PdfError> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (out, res) = try_inflate_reader(flate2::read::ZlibDecoder::new(payload), budget)?;
+    match res {
+        Ok(()) => return Ok(out),
+        Err(err) if !out.is_empty() && is_flate_truncation(&err) => return Ok(out),
+        Err(_) if !out.is_empty() => return Err(undecodable_flate_refusal()),
+        Err(_) => {}
+    }
+    let (out, res) = try_inflate_reader(flate2::read::DeflateDecoder::new(payload), budget)?;
+    if res.is_ok() {
+        return Ok(out);
+    }
+    Err(undecodable_flate_refusal())
+}
+
+/// The walk itself. `budget = Some(...)` marks the top-level pass (layers 1+2
+/// together); the nested pass over an inflated payload is depth-only (`None`).
+fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), PdfError> {
     let n = bytes.len();
     let mut i = 0usize;
     let mut depth = 0usize;
-    // The outermost `<<` since its last close: (start, end-after->>), so a
-    // `stream` keyword can look up the dict it belongs to. The extent check
-    // at the keyword (dict end == the guard's `>` + 1) is what discards a
-    // stale dict: the one recorded must be the dict that closed immediately
-    // before the keyword, or the stream is not scanned here (a stream
-    // without its dict is invalid PDF that pdf_oxide refuses
-    // catchably on its own).
-    let mut dict_open_at = 0usize;
-    let mut dict: Option<(usize, usize)> = None;
+    // Stack of open `<<` offsets so a matching `>>` always pairs with its own
+    // dictionary open even if unreferenced bytes earlier in the file contained
+    // unmatched `[` or `<<` tokens.
+    let mut dict_opens: Vec<usize> = Vec::new();
+    // Set when a `>>` closes a dictionary; preserved across PDF whitespace and
+    // `%` comments (pdf_oxide's lexer skips both before `stream`), cleared on
+    // any other token.
+    let mut pending_stream_dict: Option<(usize, usize)> = None;
     while i < n {
         match bytes[i] {
-            // A comment runs to EOL: pdf_oxide's lexer drops it too.
+            // PDF whitespace: preserve `pending_stream_dict`.
+            b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' => {
+                i += 1;
+            }
+            // A comment runs to EOL: pdf_oxide's lexer treats it as whitespace
+            // between `>>` and `stream`, so preserve `pending_stream_dict`.
             b'%' => {
                 i += 1;
                 while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -548,47 +949,36 @@ fn scan_walk(bytes: &[u8], collect_streams: bool) -> Result<(), PdfError> {
             // A literal string: balanced parens, backslash escapes the next
             // byte. pdf_oxide never recurses into one; neither does this.
             b'(' => {
-                i += 1;
-                let mut parens = 1usize;
-                while i < n && parens > 0 {
-                    match bytes[i] {
-                        b'\\' => i += 1,
-                        b'(' => parens += 1,
-                        b')' => parens -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                }
+                pending_stream_dict = None;
+                i = skip_literal_string(bytes, i);
             }
             // A dictionary open (`<<`, two bytes: a lone `<` is a hex string).
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                pending_stream_dict = None;
                 depth += 1;
                 if depth > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
                 }
-                if depth == 1 {
-                    dict_open_at = i;
-                }
+                dict_opens.push(i);
                 i += 2;
             }
             // A hex string `<…>`: a token, not nesting; skip to its close.
             b'<' => {
-                i += 1;
-                while i < n && bytes[i] != b'>' {
-                    i += 1;
-                }
-                i += 1;
+                pending_stream_dict = None;
+                i = skip_hex_string(bytes, i);
             }
             b'>' if bytes.get(i + 1) == Some(&b'>') => {
-                if depth == 1 {
-                    dict = Some((dict_open_at, i + 2));
-                }
+                pending_stream_dict = dict_opens.pop().map(|open| (open, i + 2));
                 depth = depth.saturating_sub(1);
                 i += 2;
             }
             // A lone `>` (a hex close handled at its `<`, or stray junk).
-            b'>' => i += 1,
+            b'>' => {
+                pending_stream_dict = None;
+                i += 1;
+            }
             b'[' => {
+                pending_stream_dict = None;
                 depth += 1;
                 if depth > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
@@ -598,27 +988,29 @@ fn scan_walk(bytes: &[u8], collect_streams: bool) -> Result<(), PdfError> {
             // A close below zero floors there: junk in a binary region
             // (xref gaps, comment tails) can never manufacture depth.
             b']' => {
+                pending_stream_dict = None;
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            b's' if bytes[i..].starts_with(b"stream") => {
-                let Some((close_end, payload_start)) = stream_keyword_extent(bytes, i) else {
+            b's' if pending_stream_dict.is_some() && bytes[i..].starts_with(b"stream") => {
+                if let Some((dict_start, dict_end)) = pending_stream_dict.take() {
+                    let dict = &bytes[dict_start..dict_end];
+                    let payload_start = stream_payload_start(bytes, i);
+                    let meta = parse_stream_dict_meta(dict);
+                    let (payload_end, next_i) =
+                        stream_payload_extent(bytes, payload_start, meta.length);
+                    if let Some(scan_budget) = budget.as_deref_mut() {
+                        scan_stream_object(&meta, &bytes[payload_start..payload_end], scan_budget)?;
+                    }
+                    i = next_i;
+                } else {
                     i += 1;
-                    continue;
-                };
-                let payload_end = endstream_at(bytes, payload_start);
-                if collect_streams
-                    && let Some((dict_start, dict_end)) =
-                        dict.filter(|&(_, end)| end == close_end + 1)
-                {
-                    scan_stream_object(
-                        &bytes[dict_start..dict_end],
-                        &bytes[payload_start..payload_end],
-                    )?;
                 }
-                i = payload_end;
             }
-            _ => i += 1,
+            _ => {
+                pending_stream_dict = None;
+                i += 1;
+            }
         }
     }
     Ok(())
@@ -632,7 +1024,127 @@ fn scan_walk(bytes: &[u8], collect_streams: bool) -> Result<(), PdfError> {
 /// (`pdf_error` in the payload crate) as the malformed-document
 /// `ValueError`.
 fn scan_document(bytes: &[u8]) -> Result<(), PdfError> {
-    scan_walk(bytes, true)
+    let mut budget = ScanBudget::new();
+    scan_walk(bytes, Some(&mut budget))
+}
+
+/// Validate the document's `/Pages` tree before any per-page work or
+/// allocation: refuses cyclic `/Kids` edges, duplicate page or node
+/// references (which violate ISO 32000 §7.7.3 and trigger quadratic O(n^2)
+/// traversal and silent empty pages in pdf_oxide), excessive tree depth, and
+/// trees exceeding `max_pages` leaf pages.
+///
+/// Runs iteratively (no call-stack recursion) and visits each distinct object
+/// reference at most once. Missing or unparseable catalog/kid objects are
+/// deferred to the engine's own error/partial-read paths so truncated-document
+/// recovery behavior is preserved.
+fn validate_page_tree(doc: &PdfDocument, max_pages: usize) -> Result<(), PdfError> {
+    let Ok(catalog) = doc.catalog() else {
+        return Ok(());
+    };
+    let Some(catalog_dict) = catalog.as_dict() else {
+        return Ok(());
+    };
+    let Some(pages_entry) = catalog_dict.get("Pages") else {
+        return Ok(());
+    };
+
+    let max_nodes = max_pages.saturating_mul(2).saturating_add(1024);
+    let mut seen: std::collections::HashSet<pdf_oxide::object::ObjectRef> =
+        std::collections::HashSet::new();
+    let mut stack: Vec<(pdf_oxide::object::Object, usize)> = Vec::new();
+
+    if let Some(pages_ref) = pages_entry.as_reference() {
+        seen.insert(pages_ref);
+        let Ok(root_node) = doc.load_object(pages_ref) else {
+            return Ok(());
+        };
+        stack.push((root_node, 0));
+    } else if pages_entry.as_dict().is_some() {
+        stack.push((pages_entry.clone(), 0));
+    } else {
+        return Ok(());
+    }
+
+    let mut leaf_pages = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        let Some(node_dict) = node.as_dict() else {
+            continue;
+        };
+        let node_type = node_dict.get("Type").and_then(|obj| obj.as_name());
+        if node_type == Some("Page") {
+            leaf_pages += 1;
+            if leaf_pages > max_pages {
+                return Err(max_pages_refusal(leaf_pages, max_pages));
+            }
+            continue;
+        }
+        let Some(kids_entry) = node_dict.get("Kids") else {
+            continue;
+        };
+        let kids_resolved;
+        let kids_obj = if let Some(kids_ref) = kids_entry.as_reference() {
+            match doc.load_object(kids_ref) {
+                Ok(obj) => {
+                    kids_resolved = obj;
+                    &kids_resolved
+                }
+                Err(_) => continue,
+            }
+        } else {
+            kids_entry
+        };
+        let Some(kids) = kids_obj.as_array() else {
+            continue;
+        };
+        if !kids.is_empty() && depth >= MAX_PAGE_TREE_DEPTH {
+            return Err(PdfError::InvalidPdf(format!(
+                "malformed PDF page tree: nesting depth exceeds {MAX_PAGE_TREE_DEPTH} levels"
+            )));
+        }
+        seen.reserve(kids.len().min(max_nodes.saturating_sub(seen.len())));
+        for kid in kids {
+            let Some(kid_ref) = kid.as_reference() else {
+                continue;
+            };
+            if !seen.insert(kid_ref) {
+                return Err(PdfError::InvalidPdf(format!(
+                    "malformed PDF page tree: duplicate or cyclic node reference {} {} R",
+                    kid_ref.id, kid_ref.r#gen
+                )));
+            }
+            if seen.len() > max_nodes {
+                return Err(max_pages_refusal(seen.len(), max_pages));
+            }
+            let Ok(child) = doc.load_object(kid_ref) else {
+                continue;
+            };
+            let child_is_page = child
+                .as_dict()
+                .and_then(|d| d.get("Type"))
+                .and_then(|t| t.as_name())
+                == Some("Page");
+            if child_is_page {
+                leaf_pages += 1;
+                if leaf_pages > max_pages {
+                    return Err(max_pages_refusal(leaf_pages, max_pages));
+                }
+            } else {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read the document's page count and enforce `max_pages` immediately before
+/// any caller allocates per-page vectors.
+fn checked_page_count(doc: &PdfDocument, max_pages: usize) -> Result<usize, PdfError> {
+    let count = doc.page_count()?;
+    if count > max_pages {
+        return Err(max_pages_refusal(count, max_pages));
+    }
+    Ok(count)
 }
 
 /// The parser containment layer: run one entry point's whole native pass on
@@ -723,6 +1235,7 @@ fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfDocument, PdfError>
         // here, before any content pass, and every entry shares it.
         return Err(PdfError::EncryptedPdf);
     }
+    validate_page_tree(&doc, MAX_PAGES)?;
     Ok(doc)
 }
 
@@ -736,10 +1249,11 @@ pub fn extract(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfExtract, Pdf
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            let pages = doc
-                .page_indices()
-                .map(|page| doc.extract_text(page))
-                .collect::<Result<Vec<String>, PdfError>>()?;
+            let count = checked_page_count(&doc, MAX_PAGES)?;
+            let mut pages = Vec::with_capacity(count);
+            for page in 0..count {
+                pages.push(doc.extract_text(page)?);
+            }
             let markdown = doc.to_markdown_all(&ConversionOptions::default())?;
             Ok(PdfExtract { pages, markdown })
         },
@@ -756,7 +1270,7 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            doc.page_count()
+            checked_page_count(&doc, MAX_PAGES)
         },
         pdf_error_identity,
     )
@@ -850,7 +1364,7 @@ pub fn page_labels(
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            let count = doc.page_count()?;
+            let count = checked_page_count(&doc, MAX_PAGES)?;
             // The door comment (spec R7): this extractor is NOT
             // auth-gated engine-side and returns ciphertext prefixes on
             // locked files — `open()` above is the ONLY gate. An extract
@@ -996,7 +1510,7 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            let page_count = doc.page_count()?;
+            let page_count = checked_page_count(&doc, MAX_PAGES)?;
             let classification = doc.classify_document()?;
             Ok(Classification {
                 page_count,
@@ -1182,6 +1696,9 @@ pub fn security(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfSecurity, P
                 };
             }
             let owner_password_only = encrypted && empty_unlocks;
+            if !encrypted || unlocked || owner_password_only {
+                validate_page_tree(&doc, MAX_PAGES)?;
+            }
             // Pre-auth this is the raw /P off the parsed dict (measured
             // `Some(-4)` on a locked fixture): only handler
             // CONSTRUCTION is gated, and its failure is the None above.
@@ -1303,7 +1820,7 @@ pub fn page_geometry(
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            let count = doc.page_count()?;
+            let count = checked_page_count(&doc, MAX_PAGES)?;
             let mut out = Vec::with_capacity(count);
             for page in 0..count {
                 out.push(page_box(&doc, page).unwrap_or(None));
@@ -1642,7 +2159,7 @@ fn page_layout_pass(
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = doc.page_count().map_err(PagesError::Pdf)?;
+    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     let selected = match pages {
         None => (0..count).collect::<Vec<usize>>(),
         Some(pages) => {
@@ -2086,7 +2603,7 @@ fn page_tables_pass(
     format: &'static str,
 ) -> Result<Vec<PageTablesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = doc.page_count().map_err(PagesError::Pdf)?;
+    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     let selected = match pages {
         None => (0..count).collect::<Vec<usize>>(),
         Some(pages) => {
@@ -2997,7 +3514,7 @@ fn page_images_pass(
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<PageImagesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = doc.page_count().map_err(PagesError::Pdf)?;
+    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     let selected = match pages {
         None => (0..count).collect::<Vec<usize>>(),
         Some(pages) => {
@@ -3298,7 +3815,7 @@ fn page_text_chars_pass(
     format: &'static str,
 ) -> Result<Vec<PageCharsData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = doc.page_count().map_err(PagesError::Pdf)?;
+    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     let selected = match pages {
         None => (0..count).collect::<Vec<usize>>(),
         Some(pages) => {
@@ -3434,9 +3951,9 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
-            let count = doc.page_count()?;
+            let count = checked_page_count(&doc, MAX_PAGES)?;
             let mut out = Vec::with_capacity(count);
-            for page in doc.page_indices() {
+            for page in 0..count {
                 let mut uris = Vec::new();
                 for annotation in doc.get_annotations(page)? {
                     if annotation.subtype_enum != AnnotationSubtype::Link {
@@ -3554,10 +4071,12 @@ fn markdown_pages_pass(
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let options = ConversionOptions::default();
     let Some(selected) = pages else {
+        let _ = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
     let selected = normalize_selection(selected)?;
-    validate_selection_range(&selected, doc.page_count().map_err(PagesError::Pdf)?)?;
+    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    validate_selection_range(&selected, count)?;
     let mut out = String::new();
     for (position, page) in selected.iter().enumerate() {
         if position > 0 {
@@ -3866,36 +4385,36 @@ mod tests {
     /// binary region cannot manufacture depth below it.
     #[test]
     fn depth_counting_is_exact() {
-        assert!(scan_walk(&b"[".repeat(100), false).is_ok());
-        assert!(scan_walk(&b"[".repeat(101), false).is_err());
+        assert!(scan_walk(&b"[".repeat(100), None).is_ok());
+        assert!(scan_walk(&b"[".repeat(101), None).is_err());
         let open_dict = b"<< /K ".repeat(100);
-        assert!(scan_walk(&open_dict, false).is_ok());
+        assert!(scan_walk(&open_dict, None).is_ok());
         let open_dict_over = b"<< /K ".repeat(101);
-        assert!(scan_walk(&open_dict_over, false).is_err());
+        assert!(scan_walk(&open_dict_over, None).is_err());
         // Mixed: each (array + keyed dict) pair is two levels.
         let mut mixed = Vec::new();
         for _ in 0..50 {
             mixed.extend_from_slice(b"[ << /K ");
         }
-        assert!(scan_walk(&mixed, false).is_ok());
+        assert!(scan_walk(&mixed, None).is_ok());
         mixed.extend_from_slice(b"[ << /K ");
-        assert!(scan_walk(&mixed, false).is_err());
+        assert!(scan_walk(&mixed, None).is_err());
         // Floor: a pile of stray closes cannot go negative, so what
         // follows is judged at its own depth, not an inherited one:
         // 101 opens after 200 junk closes still refuse, 100 still pass.
         let mut floored = b"]]] ".repeat(200);
         floored.extend_from_slice(&b"[".repeat(101));
-        assert!(scan_walk(&floored, false).is_err());
+        assert!(scan_walk(&floored, None).is_err());
         let mut shallow = b"]]] ".repeat(200);
         shallow.extend_from_slice(&b"[".repeat(100));
-        assert!(scan_walk(&shallow, false).is_ok());
+        assert!(scan_walk(&shallow, None).is_ok());
     }
 
     /// The refusal's message names the ceiling and the why (the same text
     /// the Python probes surface as their ValueError).
     #[test]
     fn over_depth_refusal_names_the_ceiling_and_the_reason() {
-        let err = scan_walk(&b"[".repeat(101), false).unwrap_err();
+        let err = scan_walk(&b"[".repeat(101), None).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("100"), "{message}");
         assert!(message.contains("depth cap"), "{message}");
@@ -9527,5 +10046,475 @@ mod tests {
         // a non-finite offset is unmeasured
         span.char_x_offsets = vec![span.bbox.x, f32::NAN];
         assert!(!span_x_measured(&span));
+    }
+
+    /// Helper: build a valid PDF 1.7 document whose `/Root` catalog lives inside
+    /// an object stream (object 3), parameterized over the `/Type` spelling,
+    /// `/Filter` spelling, dictionary-to-`stream` separator, and compression
+    /// layer count.
+    fn custom_objstm_pdf(
+        catalog_body: &[u8],
+        type_bytes: &[u8],
+        filter_bytes: Option<&[u8]>,
+        separator: &[u8],
+        flate_layers: usize,
+    ) -> Vec<u8> {
+        let pairs = b"1 0\n";
+        let mut payload = Vec::with_capacity(pairs.len() + catalog_body.len());
+        payload.extend_from_slice(pairs);
+        payload.extend_from_slice(catalog_body);
+        for _ in 0..flate_layers {
+            payload = zlib_flow(&payload);
+        }
+
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let off2 = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< /Type ");
+        out.extend_from_slice(type_bytes);
+        out.extend_from_slice(format!(" /N 1 /First {}", pairs.len()).as_bytes());
+        if let Some(filter) = filter_bytes {
+            out.extend_from_slice(b" /Filter ");
+            out.extend_from_slice(filter);
+        }
+        out.extend_from_slice(format!(" /Length {}", payload.len()).as_bytes());
+        out.extend_from_slice(separator);
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let row = |kind: u8, a: usize, b: u16| -> [u8; 7] {
+            let a = (a as u32).to_be_bytes();
+            let b = b.to_be_bytes();
+            [kind, a[0], a[1], a[2], a[3], b[0], b[1]]
+        };
+        let xref_at = out.len();
+        let mut rows = Vec::new();
+        rows.extend_from_slice(&row(0, 0, 65535));
+        rows.extend_from_slice(&row(2, 3, 0));
+        rows.extend_from_slice(&row(1, off2, 0));
+        rows.extend_from_slice(&row(1, off3, 0));
+        rows.extend_from_slice(&row(1, xref_at, 0));
+        let xref_data = zlib_flow(&rows);
+
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R \
+                 /Filter /FlateDecode /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn prescan_decodes_hex_name_escapes_comments_and_chained_flate_filters() {
+        let mut bomb = b"<< /Type /Catalog /X ".to_vec();
+        bomb.extend_from_slice(&b"[".repeat(200));
+        bomb.extend_from_slice(&b"]".repeat(200));
+        bomb.extend_from_slice(b" >>");
+
+        // Escaped /ObjStm type name.
+        let escaped_type = custom_objstm_pdf(
+            &bomb,
+            b"/Obj#53tm",
+            Some(b"/FlateDecode"),
+            b" >>\nstream\n",
+            1,
+        );
+        assert!(scan_document(&escaped_type).is_err());
+
+        // Escaped /FlateDecode and /Fl filter names.
+        for filter in [
+            &b"/Flate#44ecode"[..],
+            &b"/F#6c"[..],
+            &b"/flate#64ecode"[..],
+        ] {
+            let doc = custom_objstm_pdf(&bomb, b"/ObjStm", Some(filter), b" >>\nstream\n", 1);
+            assert!(
+                scan_document(&doc).is_err(),
+                "escaped filter {:?} must be inflated and rejected",
+                std::str::from_utf8(filter)
+            );
+        }
+
+        // Comment between `>>` and `stream`.
+        let commented = custom_objstm_pdf(
+            &bomb,
+            b"/ObjStm",
+            Some(b"/FlateDecode"),
+            b" >> %comment\nstream\n",
+            1,
+        );
+        assert!(scan_document(&commented).is_err());
+
+        // Repeated/chained FlateDecode filters (2 layers).
+        let double_flate = custom_objstm_pdf(
+            &bomb,
+            b"/ObjStm",
+            Some(b"[/FlateDecode /FlateDecode]"),
+            b" >>\nstream\n",
+            2,
+        );
+        assert!(scan_document(&double_flate).is_err());
+
+        // Mixed abbreviation + escaped filter chain.
+        let mixed_chain = custom_objstm_pdf(
+            &bomb,
+            b"/Obj#53tm",
+            Some(b"[/F#6c /Flate#44ecode]"),
+            b" >> %c\r\nstream\n",
+            2,
+        );
+        assert!(scan_document(&mixed_chain).is_err());
+
+        // Escaped undecodable filters fail closed naming the canonical filter.
+        for (filter, expected) in [
+            (&b"/ASCII#48exDecode"[..], "ASCIIHexDecode"),
+            (&b"/A#48x"[..], "ASCIIHexDecode"),
+            (&b"[/FlateDecode /L#5aW]"[..], "LZWDecode"),
+        ] {
+            let doc = custom_objstm_pdf(&bomb, b"/ObjStm", Some(filter), b" >>\nstream\n", 0);
+            let err = scan_document(&doc).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+
+        // Over-long filter chain fails closed before inflating.
+        let over_chain = custom_objstm_pdf(
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"/ObjStm",
+            Some(b"[/Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl]"),
+            b" >>\nstream\n",
+            0,
+        );
+        assert!(scan_document(&over_chain).is_err());
+
+        // Benign documents with escaped names, comments before `stream`, and
+        // double FlateDecode still open and parse cleanly.
+        let benign_catalog = b"<< /Type /Catalog /Pages 2 0 R >>";
+        for (ty, flt, sep, layers) in [
+            (
+                &b"/Obj#53tm"[..],
+                &b"/Flate#44ecode"[..],
+                &b" >>\nstream\n"[..],
+                1,
+            ),
+            (&b"/ObjStm"[..], &b"/F#6c"[..], &b" >> %ok\nstream\n"[..], 1),
+            (
+                &b"/ObjStm"[..],
+                &b"[/FlateDecode /FlateDecode]"[..],
+                &b" >>\nstream\n"[..],
+                2,
+            ),
+        ] {
+            let doc = custom_objstm_pdf(benign_catalog, ty, Some(flt), sep, layers);
+            assert_eq!(page_count(doc, None).unwrap(), 0);
+        }
+    }
+
+    /// Helper: build a valid PDF 1.7 document whose `/Root` catalog lives inside
+    /// object 3's stream with an optional `/Type` entry and caller-supplied raw
+    /// stream payload bytes (allowing malformed Flate payloads and untyped or
+    /// non-name-typed object streams).
+    fn raw_objstm_pdf(type_entry: Option<&[u8]>, payload: &[u8]) -> Vec<u8> {
+        let pairs = b"1 0\n";
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let off2 = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< ");
+        if let Some(ty) = type_entry {
+            out.extend_from_slice(b"/Type ");
+            out.extend_from_slice(ty);
+            out.push(b' ');
+        }
+        out.extend_from_slice(format!("/N 1 /First {}", pairs.len()).as_bytes());
+        out.extend_from_slice(b" /Filter /FlateDecode");
+        out.extend_from_slice(format!(" /Length {}", payload.len()).as_bytes());
+        out.extend_from_slice(b" >>\nstream\n");
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let row = |kind: u8, a: usize, b: u16| -> [u8; 7] {
+            let a = (a as u32).to_be_bytes();
+            let b = b.to_be_bytes();
+            [kind, a[0], a[1], a[2], a[3], b[0], b[1]]
+        };
+        let xref_at = out.len();
+        let mut rows = Vec::new();
+        rows.extend_from_slice(&row(0, 0, 65535));
+        rows.extend_from_slice(&row(2, 3, 0));
+        rows.extend_from_slice(&row(1, off2, 0));
+        rows.extend_from_slice(&row(1, off3, 0));
+        rows.extend_from_slice(&row(1, xref_at, 0));
+        let xref_data = zlib_flow(&rows);
+
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R \
+                 /Filter /FlateDecode /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn prescan_catches_string_typed_untyped_and_undecodable_flate_object_streams() {
+        // Catalog body with 200 nested arrays (above MAX_OBJECT_NESTING = 100)
+        // plus a `/M (BT)` marker so pdf_oxide's brute-force deflate recovery
+        // would accept a junk-prefixed stream if the pre-scan failed open.
+        let mut bomb_catalog = b"1 0\n<< /Type /Catalog /Pages 2 0 R /M (BT) /X ".to_vec();
+        bomb_catalog.extend_from_slice(&b"[".repeat(200));
+        bomb_catalog.extend_from_slice(&b"]".repeat(200));
+        bomb_catalog.extend_from_slice(b" >>");
+        let compressed_bomb = zlib_flow(&bomb_catalog);
+
+        // Control: standard `/Type /ObjStm` is refused.
+        let typed = raw_objstm_pdf(Some(b"/ObjStm"), &compressed_bomb);
+        assert!(
+            page_count(typed, None).is_err(),
+            "typed /ObjStm nesting bomb must be refused"
+        );
+
+        // String-typed `/Type (ObjStm)`: pdf_oxide only checks `/Type` when
+        // `as_name()` succeeds, so the pre-scan must still inflate and refuse.
+        let string_typed = raw_objstm_pdf(Some(b"(ObjStm)"), &compressed_bomb);
+        assert!(
+            page_count(string_typed, None).is_err(),
+            "string-typed /Type (ObjStm) nesting bomb must be refused"
+        );
+
+        // Untyped object stream (absent `/Type`, carrying `/N` and `/First`):
+        // pdf_oxide parses it as an object stream, so the pre-scan must too.
+        let untyped = raw_objstm_pdf(None, &compressed_bomb);
+        assert!(
+            page_count(untyped, None).is_err(),
+            "untyped /N + /First object stream nesting bomb must be refused"
+        );
+
+        // Undecodable Flate payloads must fail closed rather than returning an
+        // empty buffer and skipping the nesting scan:
+        // 1) Three junk prefix bytes before raw deflate data (recoverable by
+        //    pdf_oxide's brute-force offset scan).
+        let mut prefixed = vec![0u8, 0, 0];
+        prefixed.extend_from_slice(&compressed_bomb[2..]);
+        let junk_prefixed = raw_objstm_pdf(Some(b"/ObjStm"), &prefixed);
+        assert!(
+            page_count(junk_prefixed, None).is_err(),
+            "3-byte-prefixed Flate object stream must fail closed"
+        );
+
+        // 2) Corrupt zlib compression-method nibble (recoverable by pdf_oxide's
+        //    header-byte correction strategy).
+        let mut bad_header = compressed_bomb.clone();
+        bad_header[0] = (bad_header[0] & 0xF0) | 0x07;
+        let header_corrupt = raw_objstm_pdf(Some(b"/ObjStm"), &bad_header);
+        assert!(
+            page_count(header_corrupt, None).is_err(),
+            "corrupt-header Flate object stream must fail closed"
+        );
+
+        // Benign controls: valid untyped and string-typed object streams still
+        // scan and parse cleanly, and a non-object stream carrying only `/N`
+        // (such as an ICCBased color profile) is not misclassified as an ObjStm.
+        let benign_payload = zlib_flow(b"1 0\n<< /Type /Catalog /Pages 2 0 R >>");
+        assert_eq!(
+            page_count(raw_objstm_pdf(None, &benign_payload), None).unwrap(),
+            0
+        );
+        assert_eq!(
+            page_count(raw_objstm_pdf(Some(b"(ObjStm)"), &benign_payload), None).unwrap(),
+            0
+        );
+
+        let icc_like = stream_object(
+            b"/N 3 /Alternate /DeviceRGB /Filter /FlateDecode",
+            b"not-zlib",
+        );
+        scan_document(&icc_like).unwrap();
+    }
+
+    #[test]
+    fn prescan_honors_stream_length_for_literal_endstream_and_fake_markers() {
+        // Valid content stream containing literal `endstream` followed by 200 `[`
+        // bytes and a fake ObjStm marker: honoring `/Length` skips the whole
+        // payload cleanly, so extraction succeeds with no false rejection and no
+        // fake-stream inflation.
+        let mut content = b"BT /F1 12 Tf 50 700 Td (Hello world) Tj ET\nendstream".to_vec();
+        content.extend_from_slice(&b"[".repeat(200));
+        content.extend_from_slice(
+            b"\n10 0 obj\n<< /Type /ObjStm /Filter /ASCIIHexDecode /Length 4 >>\nstream\nAAAA\nendstream\n",
+        );
+        let stream_obj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        let mut full_stream = stream_obj;
+        full_stream.extend_from_slice(&content);
+        full_stream.extend_from_slice(b"\nendstream");
+
+        let pdf = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+               /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &full_stream,
+        ]);
+        let extracted = extract(pdf, None).unwrap();
+        assert_eq!(extracted.pages, vec!["Hello world".to_string()]);
+        assert!(extracted.markdown.contains("Hello world"));
+    }
+
+    #[test]
+    fn prescan_enforces_cumulative_inflation_and_stream_count_budgets() {
+        let compressed = zlib_flow(&vec![b' '; 4096]);
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        for idx in 1..=4 {
+            doc.extend_from_slice(
+                format!(
+                    "{idx} 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length {} >>\nstream\n",
+                    compressed.len()
+                )
+                .as_bytes(),
+            );
+            doc.extend_from_slice(&compressed);
+            doc.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+
+        // Tight total inflated-byte budget: 3 streams fit (12 KiB), 4th exceeds 14 KiB.
+        let mut byte_budget = ScanBudget {
+            inflated_bytes_remaining: 14_000,
+            streams_remaining: 100,
+        };
+        let err = scan_walk(&doc, Some(&mut byte_budget)).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+
+        // Tight stream-count budget: 3 allowed, 4th refused before inflation.
+        let mut count_budget = ScanBudget {
+            inflated_bytes_remaining: MAX_INFLATED_BYTES,
+            streams_remaining: 3,
+        };
+        let err = scan_walk(&doc, Some(&mut count_budget)).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+
+        // Sufficient budget succeeds.
+        let mut ok_budget = ScanBudget {
+            inflated_bytes_remaining: 32_768,
+            streams_remaining: 4,
+        };
+        scan_walk(&doc, Some(&mut ok_budget)).unwrap();
+    }
+
+    #[test]
+    fn malformed_cyclic_and_duplicate_page_trees_fail_consistently_across_all_surfaces() {
+        let cyclic_self = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>",
+        ]);
+        let cyclic_two_hop = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>",
+        ]);
+        let duplicate_two = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        let duplicate_many = {
+            let kids = vec!["3 0 R"; 10_000].join(" ");
+            let pages_node = format!("<< /Type /Pages /Kids [{kids}] /Count 10000 >>");
+            objects_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                pages_node.as_bytes(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            ])
+        };
+
+        for (label, pdf) in [
+            ("self-cycle", cyclic_self),
+            ("two-hop-cycle", cyclic_two_hop),
+            ("duplicate-two", duplicate_two),
+            ("duplicate-10k", duplicate_many),
+        ] {
+            assert!(
+                page_count(pdf.clone(), None).is_err(),
+                "{label}: page_count"
+            );
+            assert!(extract(pdf.clone(), None).is_err(), "{label}: extract");
+            assert!(classify(pdf.clone(), None).is_err(), "{label}: classify");
+            assert!(
+                page_labels(pdf.clone(), None).is_err(),
+                "{label}: page_labels"
+            );
+            assert!(security(pdf.clone(), None).is_err(), "{label}: security");
+            assert!(
+                page_geometry(pdf.clone(), None).is_err(),
+                "{label}: page_geometry"
+            );
+            assert!(
+                page_layout(pdf.clone(), None, None, "pdf").is_err(),
+                "{label}: page_layout"
+            );
+            assert!(
+                page_tables(pdf.clone(), None, None, "pdf").is_err(),
+                "{label}: page_tables"
+            );
+            assert!(
+                page_images(pdf.clone(), None, None, "pdf", ImageDecode::None, None).is_err(),
+                "{label}: page_images"
+            );
+            assert!(
+                page_text_chars(pdf.clone(), None, None, "pdf").is_err(),
+                "{label}: page_text_chars"
+            );
+            assert!(link_uris(pdf.clone(), None).is_err(), "{label}: link_uris");
+            assert!(
+                markdown_pages(pdf, None, None).is_err(),
+                "{label}: markdown_pages"
+            );
+        }
+    }
+
+    #[test]
+    fn page_tree_depth_and_max_pages_caps_are_enforced() {
+        // 5 distinct pages: accepted at limit 5, refused at limit 4.
+        let five_pages = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        let doc = PdfDocument::from_bytes(five_pages).unwrap();
+        validate_page_tree(&doc, 5).unwrap();
+        assert_eq!(checked_page_count(&doc, 5).unwrap(), 5);
+        let err = validate_page_tree(&doc, 4).unwrap_err().to_string();
+        assert!(err.contains("max_pages"), "{err}");
+        let err = checked_page_count(&doc, 4).unwrap_err().to_string();
+        assert!(err.contains("max_pages"), "{err}");
+
+        // Over-deep `/Pages` chain (> MAX_PAGE_TREE_DEPTH = 50): refused.
+        let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+        let depth = MAX_PAGE_TREE_DEPTH + 2;
+        for idx in 0..depth {
+            let next = idx + 3;
+            objs.push(format!("<< /Type /Pages /Kids [{next} 0 R] /Count 1 >>").into_bytes());
+        }
+        objs.push(b"<< /Type /Page /MediaBox [0 0 612 792] >>".to_vec());
+        let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
+        let deep_pdf = objects_pdf(&refs);
+        assert!(page_count(deep_pdf, None).is_err());
     }
 }

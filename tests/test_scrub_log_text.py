@@ -22,9 +22,11 @@ What this gate pins, oracle-derived literal by literal:
   less of the secret. The two shapes 0.7.0 pinned as left-alone non-matches
   are subsumed by that leg and are pinned here scrubbing.
 - uri_userinfo: ``scheme://user:password@host`` -> ``scheme://user:***@host``
-  (empty username handled, password ends at the first ``@``, ``\\b`` word
-  boundary before the scheme — including the Unicode cases where CPython's
-  ``\\w`` and a naive Rust alphanumeric check disagree).
+  (empty username handled, password ends at the last ``@`` within the
+  authority component — before ``/``, ``?``, ``#``, whitespace, or EOF, per
+  RFC 3986 §3.2.1 — ``\\b`` word boundary before the scheme — including the
+  Unicode cases where CPython's ``\\w`` and a naive Rust alphanumeric check
+  disagree).
 - auth_headers / oauth_tokens / jwt_tokens / presigned_url_sigs: the
   protocol credential shapes. Each preserves the non-secret frame (header
   name, scheme, key, delimiter) and masks only the value; ``auth_headers``
@@ -266,8 +268,40 @@ class TestUriUserinfo:
         text = "postgresql://user:@host/db"
         assert scrub_log_text(text) is text
 
-    def test_password_ends_at_the_first_at(self) -> None:
-        assert scrub_log_text("a://u:p@ss@h") == "a://u:***@ss@h"
+    def test_password_ends_at_the_last_at_in_authority(self) -> None:
+        # RFC 3986 §3.2.1: split authority userinfo at the last `@` before
+        # `/`, `?`, `#`, whitespace, or EOF so passwords containing unencoded
+        # `@` (including leading `@`) are redacted whole without crossing into
+        # path, query, or fragment components.
+        assert scrub_log_text("a://u:p@ss@h") == "a://u:***@h"
+        assert (
+            scrub_log_text("postgresql://user:p@ss@host/db")
+            == "postgresql://user:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://user:@hunter2@host/db")
+            == "postgresql://user:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://user:@@host/db")
+            == "postgresql://user:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://:@SECRET@host/db")
+            == "postgresql://:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://user:pass@host/path/alice@example.com")
+            == "postgresql://user:***@host/path/alice@example.com"
+        )
+        assert (
+            scrub_log_text("postgresql://user:pass@host?email=alice@example.com")
+            == "postgresql://user:***@host?email=alice@example.com"
+        )
+        assert (
+            scrub_log_text("postgresql://user:pass@host#section@2")
+            == "postgresql://user:***@host#section@2"
+        )
 
     def test_colons_inside_the_password_stay_inside_the_mask(self) -> None:
         assert scrub_log_text("a://u:p:q@h") == "a://u:***@h"
@@ -312,8 +346,14 @@ class TestUriUserinfo:
         for text in ("a://u:p\x1cq@h", "a://u:p\u00a0q@h"):
             assert scrub_log_text(text) is text, text
 
-    def test_a_scheme_inside_the_password_is_masked_with_it(self) -> None:
-        assert scrub_log_text("a://u:p://q@h") == "a://u:***@h"
+    def test_authority_terminators_stop_before_a_later_at(self) -> None:
+        # `/`, `?`, and `#` end the authority component per RFC 3986 §3.2, so
+        # an `@` in a path, query, or fragment cannot anchor userinfo; a second
+        # valid URI later in the text still masks cleanly.
+        for text in ("a://u:p://q@h", "a://u:p/q@h", "a://u:p?q@h", "a://u:p#q@h"):
+            assert scrub_log_text(text) is text, text
+        assert scrub_log_text("a://u:p@h://u2:p2@h2") == "a://u:***@h://u2:***@h2"
+        assert scrub_log_text("a://u:abc://u2:p2@h2") == "a://u:abc://u2:***@h2"
 
     def test_no_at_after_the_password_means_no_mask(self) -> None:
         text = "a://u:pw host"
@@ -1447,11 +1487,14 @@ class TestCanonicalOrder:
             "postgresql://worker:***@db/prod?password=***"
         )
 
-    def test_userinfo_claims_a_password_that_embeds_a_query_param(self) -> None:
-        # The userinfo password class stops only at whitespace/`@`, so the
-        # embedded `?password=` is inside the mask; the param rule then has
-        # nothing left to find.
-        assert scrub_log_text("scheme://user:pa?password=zz@host") == "scheme://user:***@host"
+    def test_authority_query_delimiter_hands_query_param_to_param_rule(self) -> None:
+        # `?` terminates the authority component before the `@`, so the
+        # userinfo pass leaves `scheme://user:pa` alone and the param rule
+        # masks `?password=zz@host` whole.
+        assert (
+            scrub_log_text("scheme://user:pa?password=zz@host")
+            == "scheme://user:pa?password=***"
+        )
 
     def test_param_only_leaves_the_embedded_param_visible_masked(self) -> None:
         # #107: the value runs through the `@` now (a password may legally
@@ -1760,12 +1803,13 @@ def _legal_credential_payload(s: str) -> str:
     (``str.isspace`` is exactly ``re.``'s ``\\s`` set — pinned by
     ``TestCredentialPayloadEquivalence`` below and exhaustively by
     ``test_space_table_exhaustive`` in test_scrub_log_text_parity.py),
-    no ``@`` (the class stops there), and no backslash — a payload
-    carrying ``\\n``-shaped text belongs to the escaped-DETAIL interaction
-    (the fail-closed deletion eats it, differentially pinned), excluded
-    here so the template properties below pin the VALUE classes in
-    isolation."""
-    return "".join(ch for ch in s if not ch.isspace() and ch not in "@\\")
+    no authority terminators (``/``, ``?``, ``#``; ``@`` IS legal inside a
+    password since userinfo splits at the last ``@`` in the authority), and
+    no backslash — a payload carrying ``\\n``-shaped text belongs to the
+    escaped-DETAIL interaction (the fail-closed deletion eats it,
+    differentially pinned), excluded here so the template properties below
+    pin the VALUE classes in isolation."""
+    return "".join(ch for ch in s if not ch.isspace() and ch not in "/?#\\")
 
 
 def _legal_conninfo_value(s: str) -> str:
@@ -1785,18 +1829,18 @@ class TestCredentialPayloadEquivalence:
         whitespace, the U+001C..U+001F seam, NBSP/U+2028/ZWSP, and the
         credential delimiters, ``ch.isspace()`` agrees with ``re \\s`` and
         the helpers keep a char exactly when the class they model would
-        accept it (userinfo: ``[^\\s@]``; conninfo token: ``[^\\s&]``)."""
+        accept it (userinfo: ``[^\\s/?#]``; conninfo token: ``[^\\s&]``)."""
         pat = re.compile(r"\s")
         edge = [
             chr(cp)
             for cp in list(range(0x00, 0x30))
             + [0x7F, 0xA0, 0x1C, 0x1D, 0x1E, 0x1F, 0x2028, 0x2029, 0x200B, 0x3000, 0x093E, 0x24B6]
         ]
-        edge += ["&", "@", "a", ":", "/", "?", "=", "*", "p", "\\", "'", '"']
+        edge += ["&", "@", "a", ":", "/", "?", "#", "=", "*", "p", "\\", "'", '"']
         for ch in edge:
             assert ch.isspace() == (pat.match(ch) is not None), repr(ch)
             assert (ch in _legal_credential_payload(ch)) == (
-                not ch.isspace() and ch not in "@\\"
+                not ch.isspace() and ch not in "/?#\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
                 not ch.isspace() and ch not in "&\\"
@@ -1808,7 +1852,7 @@ class TestCredentialPayloadEquivalence:
         pat = re.compile(r"\s")
         for ch in text:
             assert (ch in _legal_credential_payload(ch)) == (
-                pat.match(ch) is None and ch not in "@\\"
+                pat.match(ch) is None and ch not in "/?#\\"
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
                 pat.match(ch) is None and ch not in "&\\"

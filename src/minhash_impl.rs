@@ -124,18 +124,14 @@
 //! # GIL model
 //!
 //! The pyo3 wrapper (src/py/minhash.rs) borrows the text and validates
-//! the bounds under the GIL, then runs the whole tokenize + shingle +
-//! hash + min-sweep under one `py.detach`, and marshals the
-//! `Vec<u64>` to a `num_perm`-element int list after (O(k), k <= 1024 —
-//! the `diff_opcodes` list-marshalling class at a far smaller count).
-//! The sweep-budget gate also runs under the GIL before the detach, and
-//! is itself bounded: its retention-free count walk stops at
-//! ⌊budget/shingle_size⌋ + shingle_size tokens (see `sweep_past_budget`),
-//! so even a G many-token stream is rejected without a GIL-held walk of
-//! the whole input. The `aio` twin (`tors.aio.minhash_signature`) is the
-//! same call dispatched through `asyncio.to_thread` — mechanically the
-//! hop the GIL-heartbeat cell pins — for callers that want the wait off
-//! the event loop entirely.
+//! the scalar bounds under the GIL, then runs the wide-window budget gate
+//! and the whole tokenize + shingle + hash + min-sweep under one
+//! `py.detach`, and marshals the `Vec<u64>` to a `num_perm`-element int
+//! list after (O(k), k <= 1024 — the `diff_opcodes` list-marshalling class
+//! at a far smaller count). The `aio` twin (`tors.aio.minhash_signature`)
+//! is the same call dispatched through `asyncio.to_thread` — mechanically
+//! the hop the GIL-heartbeat cell pins — for callers that want the wait
+//! off the event loop entirely.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hasher as _;
@@ -353,69 +349,103 @@ fn distinct_capacity_guess(text: &str) -> usize {
     (text.len() / 6).clamp(64, 8192)
 }
 
-/// The sweep-budget probe both validation layers ride: `Some(work)` -- a
-/// token-hash count the pass would spend, proven past
-/// [`SHINGLE_SWEEP_BUDGET`] -- when the shape sweeps over budget, `None`
-/// when the call may proceed. The None cases: any width at or below
-/// `WIDE_WINDOW_COUNT_FIRST` (the per-token cost is width-bounded there,
-/// and no count walk is spent on the default path), and a stream whose
-/// sweep cannot exceed the budget. The probe is retention-free and bounded
-/// -- O(min(tokens, ⌊budget/shingle_size⌋ + shingle_size)) tokens walked,
-/// never the O(tokens × shingle_size) pass it gates, and (the same bug
-/// class one level up) never O(tokens) either: the walk stops at the cap,
-/// so a huge stream is rejected without walking all of it.
-///
-/// `work` is the exact spend only when the stream ends at or under the
-/// cap (where the over-budget case is impossible, so `None`); past the
-/// cap the exact count is never walked and `work` is the MINIMUM any
-/// shape that deep would spend -- `(⌊budget/s⌋ + 1) × s` at the cap --
-/// which is all the reject decision needs (the pyo3 binding reports it
-/// as "at least {work}").
-pub(crate) fn sweep_past_budget(text: &str, shingle_size: usize) -> Option<u128> {
-    if shingle_size <= WIDE_WINDOW_COUNT_FIRST {
-        return None;
-    }
-    let s = shingle_size as u128;
-    // The first token count whose sweep must exceed the budget:
-    // `(tokens - s + 1) × s > B` has its first integer solution at
-    // `tokens = ⌊B/s⌋ + s` (one token earlier the work is at most
-    // `⌊B/s⌋ × s <= B` -- the exactly-at-budget boundary included), so a
-    // walk ending short of that cap proves the within-budget case
-    // outright, and reaching it proves the reject without walking on.
-    // The cap is the whole gate's cost bound: at most ⌊B/1025⌋ + 1025 ≈
-    // 66.5k tokens for every admissible width, usize::MAX tokens included.
-    let cap = SHINGLE_SWEEP_BUDGET / s + s;
-    // cap <= usize::MAX on every target, so the try_from cannot fail: for
-    // s > B the sum is s itself; for 1025 <= s <= B it is at most
-    // B/1025 + B < 2^27. (A saturated fallback here would silently disarm
-    // the gate -- the walk would never reach it -- hence the named panic.)
-    let cap = usize::try_from(cap)
-        .expect("budget/shingle_size + shingle_size fits usize for every admissible width");
-    if token_count_up_to(text, cap) < cap {
-        // The stream ended short of the cap: the count is exact and the
-        // inequality above puts its sweep at or under the budget -- the
-        // within-budget case, the exactly-at-budget boundary included.
-        return None;
-    }
-    // The walk reached the cap: tokens >= cap, so the sweep spends at
-    // least `(cap - s + 1) × s` token-hashes, which exceeds the budget
-    // by construction. Reported at the cap: the minimum provable work.
-    Some((cap as u128 - s + 1) * s)
+/// Outcome of the retention-free wide-window token-count gate.
+enum WideWindowCheck {
+    Proceed,
+    Empty,
+    OverBudget(u128),
 }
 
-/// The core half of the two-sided sweep-budget validation (the pyo3
-/// binding's `ValueError` is the other half): a fillable wide window whose
-/// sweep would run past the budget is a caller-shape bug, named in the
-/// panic (the num_perm ceiling's spelling) instead of silently grinding
-/// through the O(tokens × shingle_size) pass. Unreachable from the pyo3
-/// surface, which raises the `ValueError` before the detached pass.
-fn assert_sweep_within_budget(text: &str, shingle_size: usize) {
-    assert!(
-        sweep_past_budget(text, shingle_size).is_none(),
+/// One retention-free pass for `shingle_size > WIDE_WINDOW_COUNT_FIRST`:
+/// decides simultaneously whether the stream ends short of a full window
+/// (`Empty`), would exceed [`SHINGLE_SWEEP_BUDGET`] (`OverBudget(min_work)`),
+/// or fits within budget (`Proceed`).
+///
+/// The first token count whose sweep must exceed the budget
+/// `(tokens - s + 1) × s > B` is `cap = ⌊B/s⌋ + s`. Because `cap >= s`,
+/// counting up to `cap` once answers both the short-stream sentinel check
+/// and the budget check without walking the stream twice.
+fn check_wide_window(text: &str, shingle_size: usize) -> WideWindowCheck {
+    if shingle_size <= WIDE_WINDOW_COUNT_FIRST {
+        return WideWindowCheck::Proceed;
+    }
+    let s = shingle_size as u128;
+    let cap = SHINGLE_SWEEP_BUDGET / s + s;
+    let cap = usize::try_from(cap)
+        .expect("budget/shingle_size + shingle_size fits usize for every admissible width");
+    let count = token_count_up_to(text, cap);
+    if count < shingle_size {
+        WideWindowCheck::Empty
+    } else if count >= cap {
+        WideWindowCheck::OverBudget((cap as u128 - s + 1) * s)
+    } else {
+        WideWindowCheck::Proceed
+    }
+}
+
+/// The sweep-budget probe: `Some(work)` -- a minimum provable token-hash count
+/// past [`SHINGLE_SWEEP_BUDGET`] -- when the shape sweeps over budget, `None`
+/// when the call may proceed (including width `<= WIDE_WINDOW_COUNT_FIRST` and
+/// short streams that cannot fill the window).
+#[cfg(any(feature = "python", test))]
+pub(crate) fn sweep_past_budget(text: &str, shingle_size: usize) -> Option<u128> {
+    match check_wide_window(text, shingle_size) {
+        WideWindowCheck::OverBudget(work) => Some(work),
+        WideWindowCheck::Proceed | WideWindowCheck::Empty => None,
+    }
+}
+
+fn panic_over_budget(shingle_size: usize) -> ! {
+    panic!(
         "shingle_size {shingle_size} over a fillable stream would sweep past the \
          {SHINGLE_SWEEP_BUDGET}-token-hash core sanity budget (the pyo3 binding rejects \
          this shape with a ValueError)"
     );
+}
+
+/// Checked classic MinHash signature: runs the wide-window sentinel and budget
+/// checks in a single retention-free pass so callers (in particular the pyo3
+/// binding) can execute the entire gate and sweep inside one `py.detach`.
+pub(crate) fn checked_signature(
+    text: &str,
+    num_perm: usize,
+    shingle_size: usize,
+    seed: u64,
+) -> Result<Vec<u64>, u128> {
+    assert!(
+        num_perm <= 1 << 20,
+        "num_perm {num_perm} exceeds the core sanity ceiling (2^20; the binding caps at 1024)"
+    );
+    let mut sig = vec![u64::MAX; num_perm];
+    if num_perm == 0 || shingle_size == 0 {
+        return Ok(sig);
+    }
+    match check_wide_window(text, shingle_size) {
+        WideWindowCheck::Empty => return Ok(sig),
+        WideWindowCheck::OverBudget(work) => return Err(work),
+        WideWindowCheck::Proceed => {}
+    }
+    let coefficients = coefficients(num_perm, seed);
+    let mut window: VecDeque<String> = VecDeque::new();
+    let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
+    for token in normalized_word_tokens_stream(text) {
+        window.push_back(token);
+        if window.len() > shingle_size {
+            window.pop_front();
+        }
+        if window.len() == shingle_size {
+            distinct.insert(hash_live_window(&window));
+        }
+    }
+    for x in &distinct {
+        for (element, &(a, b)) in sig.iter_mut().zip(&coefficients) {
+            let h = mersenne_mod(u128::from(a) * u128::from(*x) + u128::from(b));
+            if h < *element {
+                *element = h;
+            }
+        }
+    }
+    Ok(sig)
 }
 
 /// The signature: `num_perm` min-hashes of the document's
@@ -445,13 +475,13 @@ fn assert_sweep_within_budget(text: &str, shingle_size: usize) {
 /// window is budget-bounded: shapes whose `(tokens - shingle_size + 1) ×
 /// shingle_size` token-hash cost exceeds `SHINGLE_SWEEP_BUDGET` are a
 /// caller-shape bug -- the pyo3 binding rejects them with a `ValueError`
-/// and `assert_sweep_within_budget` names them for direct Rust callers --
-/// so the middle range the sentinel short-circuit cannot decide cannot
-/// sweep unbounded. Note on the `HashSet`: it rides the std `RandomState`
-/// hasher, whose per-process seed would matter if iteration order
-/// escaped — it cannot here (only the per-position minima and the set
-/// cardinality escape, both order-independent), so the signature stays
-/// fixture-grade deterministic; see also `distinct_shingle_count`.
+/// and this core panics for direct Rust callers -- so the middle range the
+/// sentinel short-circuit cannot decide cannot sweep unbounded. Note on the
+/// `HashSet`: it rides the std `RandomState` hasher, whose per-process seed
+/// would matter if iteration order escaped — it cannot here (only the
+/// per-position minima and the set cardinality escape, both
+/// order-independent), so the signature stays fixture-grade deterministic;
+/// see also `distinct_shingle_count`.
 ///
 /// `num_perm` carries a core-side sanity ceiling (1M elements, 8 MiB) so a
 /// direct Rust caller cannot spell `vec![u64::MAX; usize::MAX]` past the
@@ -459,52 +489,8 @@ fn assert_sweep_within_budget(text: &str, shingle_size: usize) {
 /// target ranges `num_perm` over 0..=1024 to keep the `num_perm == 0`
 /// empty-signature guard exercised.
 pub fn signature(text: &str, num_perm: usize, shingle_size: usize, seed: u64) -> Vec<u64> {
-    assert!(
-        num_perm <= 1 << 20,
-        "num_perm {num_perm} exceeds the core sanity ceiling (2^20; the binding caps at 1024)"
-    );
-    let mut sig = vec![u64::MAX; num_perm];
-    // shingle_size == 0 is unreachable from the pyo3 surface (the binding
-    // validates >= 1) and nonsensical as a window width; the sentinel
-    // answer keeps the core total for direct Rust callers rather than
-    // panicking on a malformed width.
-    if num_perm == 0 || shingle_size == 0 {
-        return sig;
-    }
-    // Wide-window short-circuit: fewer tokens than the width means the
-    // empty set, decided here by a retention-free count so the deque below
-    // never grows to the token count for an answer fixed in advance. When
-    // the count reaches the width the stream CAN fill a window and the
-    // sweep runs as usual.
-    if shingle_size > WIDE_WINDOW_COUNT_FIRST
-        && token_count_up_to(text, shingle_size) < shingle_size
-    {
-        return sig;
-    }
-    assert_sweep_within_budget(text, shingle_size);
-    let coefficients = coefficients(num_perm, seed);
-    let mut window: VecDeque<String> = VecDeque::new();
-    let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
-    for token in normalized_word_tokens_stream(text) {
-        window.push_back(token);
-        if window.len() > shingle_size {
-            window.pop_front();
-        }
-        if window.len() == shingle_size {
-            distinct.insert(hash_live_window(&window));
-        }
-    }
-    // No full window ever formed: fewer tokens than shingle_size, the
-    // empty-shingle-set convention (the sentinel survives untouched).
-    for x in &distinct {
-        for (element, &(a, b)) in sig.iter_mut().zip(&coefficients) {
-            let h = mersenne_mod(u128::from(a) * u128::from(*x) + u128::from(b));
-            if h < *element {
-                *element = h;
-            }
-        }
-    }
-    sig
+    checked_signature(text, num_perm, shingle_size, seed)
+        .unwrap_or_else(|_| panic_over_budget(shingle_size))
 }
 
 /// The number of distinct shingle hashes in `text` at `shingle_size`: the
@@ -524,14 +510,11 @@ pub fn distinct_shingle_count(text: &str, shingle_size: usize) -> usize {
     if shingle_size == 0 {
         return 0;
     }
-    // The same wide-window short-circuit as `signature`: a stream ending
-    // short of a full wide window is the empty set, decided retention-free.
-    if shingle_size > WIDE_WINDOW_COUNT_FIRST
-        && token_count_up_to(text, shingle_size) < shingle_size
-    {
-        return 0;
+    match check_wide_window(text, shingle_size) {
+        WideWindowCheck::Empty => return 0,
+        WideWindowCheck::OverBudget(_) => panic_over_budget(shingle_size),
+        WideWindowCheck::Proceed => {}
     }
-    assert_sweep_within_budget(text, shingle_size);
     let mut window: VecDeque<String> = VecDeque::new();
     let mut seen: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
     for token in normalized_word_tokens_stream(text) {
@@ -685,31 +668,26 @@ fn superminhash_rows(shingles: &[u64], num_perm: usize, seed: u64) -> Vec<u64> {
         .collect()
 }
 
-/// The SuperMinHash surface twin of [`signature`]: the same shingle
-/// collection (the streamed window, the dedup-first distinct set, the
-/// same budget gates) with the sweep swapped for Ertl's Algorithm 4. The
-/// distinct hashes are sorted ascending before the sweep -- the pinned
-/// deterministic order the order-sensitive algorithm needs (see
-/// `superminhash_rows`).
-pub fn superminhash_signature(
+/// Checked SuperMinHash signature: single-pass wide-window gate so callers can
+/// run the gate and sweep together under one `py.detach`.
+pub(crate) fn checked_superminhash_signature(
     text: &str,
     num_perm: usize,
     shingle_size: usize,
     seed: u64,
-) -> Vec<u64> {
+) -> Result<Vec<u64>, u128> {
     assert!(
         num_perm <= 1 << 20,
         "num_perm {num_perm} exceeds the core sanity ceiling (2^20; the binding caps at 1024)"
     );
     if num_perm == 0 || shingle_size == 0 {
-        return vec![u64::MAX; num_perm];
+        return Ok(vec![u64::MAX; num_perm]);
     }
-    if shingle_size > WIDE_WINDOW_COUNT_FIRST
-        && token_count_up_to(text, shingle_size) < shingle_size
-    {
-        return vec![u64::MAX; num_perm];
+    match check_wide_window(text, shingle_size) {
+        WideWindowCheck::Empty => return Ok(vec![u64::MAX; num_perm]),
+        WideWindowCheck::OverBudget(work) => return Err(work),
+        WideWindowCheck::Proceed => {}
     }
-    assert_sweep_within_budget(text, shingle_size);
     let mut window: VecDeque<String> = VecDeque::new();
     let mut distinct: HashSet<u64> = HashSet::with_capacity(distinct_capacity_guess(text));
     for token in normalized_word_tokens_stream(text) {
@@ -723,7 +701,23 @@ pub fn superminhash_signature(
     }
     let mut shingles: Vec<u64> = distinct.into_iter().collect();
     shingles.sort_unstable();
-    superminhash_rows(&shingles, num_perm, seed)
+    Ok(superminhash_rows(&shingles, num_perm, seed))
+}
+
+/// The SuperMinHash surface twin of [`signature`]: the same shingle
+/// collection (the streamed window, the dedup-first distinct set, the
+/// same budget gates) with the sweep swapped for Ertl's Algorithm 4. The
+/// distinct hashes are sorted ascending before the sweep -- the pinned
+/// deterministic order the order-sensitive algorithm needs (see
+/// `superminhash_rows`).
+pub fn superminhash_signature(
+    text: &str,
+    num_perm: usize,
+    shingle_size: usize,
+    seed: u64,
+) -> Vec<u64> {
+    checked_superminhash_signature(text, num_perm, shingle_size, seed)
+        .unwrap_or_else(|_| panic_over_budget(shingle_size))
 }
 
 /// The b-bit Jaccard estimator over two signatures of equal length: the

@@ -87,27 +87,26 @@
 //!
 //! # HTML titles
 //!
-//! [`html_title`] parses via `html5ever` (the WHATWG HTML5
-//! tree-construction algorithm, driven as a zero-DOM [`TitleSink`]): a
-//! page's own `<title>` text, sanitized for a database column (no NUL,
-//! and no C0/DEL control, ever survives). Markup structure alone decides
-//! what a title is, and the parser reads foreign content the way a
-//! browser's parser does: a `<title>` spelling is the document's title
-//! only as an HTML-namespace `<title>` element in the document tree —
-//! never from a comment, a bogus comment, a raw-text element, a
-//! `<template>` fragment, or an SVG/MathML-namespace `<title>` element.
-//! An HTML integration point's children are HTML again, so a `<title>`
-//! under `<foreignObject>`/`<mtext>`/`text/html` `annotation-xml` IS an
-//! HTML title (and, being first, the answer); a `<title>` token a
-//! frameset document's rules drop opens no element. The extracted
-//! text is RCDATA's content, not a DOM: nested markup is stripped,
-//! controls become spaces, whitespace collapses, and the result truncates
-//! at a caller-supplied codepoint budget.
+//! [`html_title`] parses via `html5ever`'s streaming tokenizer driven by a
+//! zero-DOM [`TitleTokenSink`]: a page's own `<title>` text, sanitized for a
+//! database column (no NUL, and no C0/DEL control, ever survives). Markup
+//! structure alone decides what a title is, and the scanner tracks foreign
+//! content, integration points, `<template>` fragments, and frameset
+//! eligibility in strictly O(n) time without building a DOM tree: a `<title>`
+//! spelling is the document's title only as an HTML-namespace `<title>`
+//! element in the document tree — never from a comment, a bogus comment, a
+//! raw-text element, a `<template>` fragment, or an SVG/MathML-namespace
+//! `<title>` element. An HTML integration point's children are HTML again, so
+//! a `<title>` under `<foreignObject>`/`<mtext>`/`text/html` `annotation-xml`
+//! IS an HTML title (and, being first, the answer); a `<title>` token a
+//! frameset document's rules drop opens no element. The extracted text is
+//! RCDATA's content, not a DOM: nested markup is stripped, controls become
+//! spaces, whitespace collapses, and the result truncates at a caller-supplied
+//! codepoint budget.
 
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::cell::Ref;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use anydoc::ConvertError as AnydocError;
@@ -118,14 +117,14 @@ use crate::documents_impl::DocumentError::{Convert, Io};
 use crate::gfm_strip_impl;
 use crate::pdf_impl;
 
+use html5ever::LocalName;
 use html5ever::buffer_queue::BufferQueue;
-use html5ever::interface::{
-    Attribute, ElementFlags, NodeOrText, QualName, QuirksMode, TokenizerResult, TreeSink,
-};
+use html5ever::interface::TokenizerResult;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{Tokenizer, TokenizerOpts};
-use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
-use html5ever::{local_name, ns};
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{
+    Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 
 /// Which engine a conversion runs on. `Auto` follows the routing table in
 /// the module docs; the explicit variants force one engine and error on
@@ -951,11 +950,54 @@ fn render(
             pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password).map_err(pages_error)
         }
         Engine::OfficeOxide => office_markdown(bytes, kind),
-        Engine::Anydoc => {
-            anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())).map_err(anydoc_error)
-        }
+        Engine::Anydoc => match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
+            Ok(markdown) => Ok(markdown),
+            Err(AnydocError::Malformed { ref detail, .. })
+                if kind == Kind::Pptx
+                    && detail == "presentation has no slide list"
+                    && is_valid_empty_pptx(&bytes) =>
+            {
+                Ok(String::new())
+            }
+            Err(err) => Err(anydoc_error(err)),
+        },
         Engine::Html2Md => html_markdown(&bytes, options.exclude_tags.unwrap_or_default()),
     }
+}
+
+/// Confirm that a PPTX container rejected by anydoc for having no slide list
+/// is actually a valid zero-slide PresentationML package (`<p:sldIdLst>`
+/// absent or empty), never a corrupt presentation with dangling slide
+/// relationships. Audits the container before opening it with office_oxide.
+fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
+    if audit_oxide_container(bytes).is_err() {
+        return false;
+    }
+    let Ok(doc) = office_oxide::pptx::PptxDocument::from_reader(Cursor::new(bytes)) else {
+        return false;
+    };
+    if !doc.presentation.slides.is_empty()
+        || !doc.slides.is_empty()
+        || !doc.unreadable_parts.is_empty()
+    {
+        return false;
+    }
+    // Audit the presentation part's relationships (`ppt/_rels/presentation.xml.rels`):
+    // a genuinely empty deck has no slide relationships at all, whereas a corrupt
+    // or partially written presentation carrying dangling/orphaned slide
+    // relationships must fail closed rather than returning empty output.
+    let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    let Ok(main_part) = opc.main_document_part() else {
+        return false;
+    };
+    let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
+        return false;
+    };
+    pres_rels
+        .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
+        .is_none()
 }
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
@@ -1189,11 +1231,14 @@ fn resolve(
     Err(DocumentError::UnknownFormat(what))
 }
 
-/// The content-marker sniffer: anydoc's `from_bytes` first (its markers are
-/// unambiguous binary signatures), then the HTML document marker: an HTML
-/// page is text, so it can only be decided after the binary formats had
-/// their chance.
+/// The content-marker sniffer: binary signatures first (with ZIP packages
+/// inspected through a bounded metadata-only preflight so sniffing can never
+/// materialize unbounded archive entries or inflate large payloads), then the
+/// HTML document marker, then the CSV delimiter heuristic.
 fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return sniff_zip_bounded(bytes);
+    }
     if let Some(format) = Format::from_bytes(bytes) {
         return Some(Kind::from_anydoc(format));
     }
@@ -1201,6 +1246,32 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
         return Some(Kind::Html);
     }
     looks_like_csv(bytes).then_some(Kind::Csv)
+}
+
+/// Skip leading UTF-8 whitespace without allocating or scanning past the first
+/// non-whitespace codepoint (invalid UTF-8 bytes decode as U+FFFD under lossy
+/// conversion and terminate leading whitespace immediately).
+fn skip_leading_utf8_whitespace(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        let ascii_skip = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(bytes.len());
+        bytes = &bytes[ascii_skip..];
+        let Some(chunk) = bytes.utf8_chunks().next() else {
+            return bytes;
+        };
+        let valid = chunk.valid();
+        if valid.is_empty() {
+            return bytes;
+        }
+        let trimmed = valid.trim_start();
+        let consumed = valid.len() - trimmed.len();
+        bytes = &bytes[consumed..];
+        if !trimmed.is_empty() {
+            return bytes;
+        }
+    }
 }
 
 /// The HTML document marker: after a UTF-8 BOM, whitespace, and one
@@ -1221,13 +1292,12 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     let head = bytes
         .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
         .unwrap_or(bytes);
-    let text = String::from_utf8_lossy(head);
-    let mut probe = text.trim_start();
-    if probe.starts_with("<?xml") {
+    let mut probe = skip_leading_utf8_whitespace(head);
+    if probe.starts_with(b"<?xml") {
         // `?>` is ASCII, so the byte-level search cannot land mid-codepoint;
         // the 1 KiB bound keeps the skip constant-time against adversarial
         // input (a real declaration is a few dozen bytes by spec).
-        let Some(end) = probe.as_bytes()[..probe.len().min(1024)]
+        let Some(end) = probe[..probe.len().min(1024)]
             .windows(2)
             .position(|w| w == b"?>")
         else {
@@ -1235,14 +1305,14 @@ fn looks_like_html(bytes: &[u8]) -> bool {
             // the extension fallback decides.
             return false;
         };
-        probe = probe[end + 2..].trim_start();
+        probe = skip_leading_utf8_whitespace(&probe[end + 2..]);
     }
-    let window: String = probe
-        .chars()
-        .take(14)
-        .flat_map(char::to_lowercase)
-        .collect();
-    window.starts_with("<!doctype html") || window.starts_with("<html")
+    probe
+        .get(..14)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"<!doctype html"))
+        || probe
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<html"))
 }
 
 /// The CSV heuristic: the last resort of content resolution, after every
@@ -1372,7 +1442,10 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
                  bytes ({} across all parts), over this lane's {}-byte ceiling across all parts \
                  of one container (office_oxide's own cap bounds each part separately and cannot \
                  see the sum)",
-                part.name, part.uncompressed_size, declared_total, OXIDE_MAX_TOTAL_DECOMPRESSED,
+                String::from_utf8_lossy(part.name),
+                part.uncompressed_size,
+                declared_total,
+                OXIDE_MAX_TOTAL_DECOMPRESSED,
             )));
         }
     }
@@ -1393,11 +1466,12 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
     Ok(())
 }
 
-/// One central-directory entry, the fields the audit consumes. The name is
-/// message-furniture only (lossy-decoded); `header_start` is the LOCAL
-/// header's position after the prepend rebase.
-struct ZipPart {
-    name: String,
+/// One central-directory entry, the fields the audit and bounded sniffer
+/// consume. `name` borrows directly from the archive bytes (decoded lossily
+/// only on error paths); `header_start` is the LOCAL header's position after
+/// the prepend rebase.
+struct ZipPart<'a> {
+    name: &'a [u8],
     method: u16,
     encrypted: bool,
     compressed_size: u64,
@@ -1405,8 +1479,29 @@ struct ZipPart {
     header_start: u64,
 }
 
-/// Every central-directory entry the reader could resolve, or `None` when
-/// the bytes carry no end-of-central-directory signature at all (not a
+/// Per-`(base, delta)` memo for EOCD resolution: remembers the largest record
+/// count already fully parsed (so duplicate/subsumed EOCD records skip in
+/// O(1) without re-walking or amplifying memory) and the earliest 1-based
+/// record index where parsing failed (so identical failing candidates skip in
+/// O(1)).
+#[derive(Default)]
+struct DirState {
+    parsed_max: u64,
+    failed_at: Option<u64>,
+}
+
+/// Cumulative central-directory record walk ceiling across distinct EOCD
+/// candidates: every physical record occupies at least 46 bytes, so legitimate
+/// containers (even with embedded archives stored inside them) fit within
+/// 1x `bytes.len() / 46`; 2x with a 1,024-record floor leaves headroom for a
+/// genuine fallback candidate while refusing O(K × R) overlapping or
+/// varying-delta amplification fail-closed.
+fn max_audited_cd_records(len: usize) -> u64 {
+    ((len / 46) as u64).saturating_mul(2).max(1024)
+}
+
+/// Every distinct central-directory entry the reader could resolve, or `None`
+/// when the bytes carry no end-of-central-directory signature at all (not a
 /// zip: office_oxide's own error paths stand, and they cannot inflate
 /// anything). Zip signatures that never resolve to a valid directory are
 /// an `Err`: the reader's directory search (its retry ladder, prepend
@@ -1415,28 +1510,27 @@ struct ZipPart {
 /// evasion shape. Candidates are tried last-first, the reader's own
 /// backward order, but not first-wins: the records of EVERY candidate
 /// that resolves (under [`resolve_eocd`], the reader's own acceptance
-/// rules) are unioned. The reader itself stops at the first candidate it
-/// accepts and only walks backwards again when one rejects, so the union
-/// is a superset of the records it can ever materialize, which is the
-/// point: a reader that rejects a candidate for a reason this mirror
-/// does not reproduce (a known extra field whose content parser errors
-/// is the residual family) falls back to an earlier signature whose
-/// records are already in the union, already bounded. A record walk is
-/// bounded by the end of file, not by the candidate's own position: the
-/// reader's records are read sequentially off the whole-file cursor and
-/// only the file's end stops them, so a directory planted after the end
-/// record (the total-entries-is-zero shape) is walked here exactly as
-/// the reader walks it.
-fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart>>, DocumentError> {
+/// rules) are unioned and deduplicated by `(cd_record_offset, delta)` so
+/// duplicated EOCD records cannot amplify memory (`O(K × R)`) or re-inflate
+/// the same central-directory record twice, while two distinct records in one
+/// directory sharing a single local header keep distinct offsets and are both
+/// audited. Cumulative record walks across non-subsumed candidates are bounded
+/// by [`max_audited_cd_records`] and fail closed if exceeded.
+fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
     let unauditable = |why: &str| {
         Convert(format!(
             "office_oxide: the container's zip directory did not parse under this lane's \
              decompression audit: {why}"
         ))
     };
+    let max_total_records = max_audited_cd_records(bytes.len());
+    let mut walked_records: u64 = 0;
     let mut saw_signature = false;
     let mut resolved_any = false;
-    let mut union: Vec<ZipPart> = Vec::new();
+    let mut union: Vec<ZipPart<'_>> = Vec::new();
+    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
+    let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
+    let mut scratch: Vec<(usize, ZipPart<'_>)> = Vec::new();
     // Candidates by backward scan on the signature's last byte (the rare
     // one: memchr's search over the reader's own whole-file range);
     // `probe` shrinks past each hit so earlier signatures surface next.
@@ -1478,30 +1572,51 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart>>, DocumentError> {
         if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
             continue;
         }
-        let mut parts = Vec::new();
+        if let Some(state) = seen_dirs.get(&(base, delta)) {
+            if records <= state.parsed_max {
+                resolved_any = true;
+                continue;
+            }
+            if state.failed_at.is_some_and(|at| records >= at) {
+                continue;
+            }
+        }
+        scratch.clear();
         let mut at = base;
-        let mut parsed = true;
-        for _ in 0..records {
+        let mut failed_at: Option<u64> = None;
+        for idx in 0..records {
+            walked_records = walked_records.saturating_add(1);
+            if walked_records > max_total_records {
+                return Err(unauditable(
+                    "end-of-directory candidates exceed this lane's central-directory audit budget",
+                ));
+            }
             match parse_cd_record(bytes, at, bytes.len(), delta) {
                 Some((next, part)) => {
-                    parts.push(part);
+                    scratch.push((at, part));
                     at = next;
                 }
                 None => {
-                    parsed = false;
+                    failed_at = Some(idx + 1);
                     break;
                 }
             }
         }
-        if parsed {
-            // Only a candidate whose records fully parse counts as
-            // resolved: one whose walk dies mid-record is a candidate the
-            // reader's own walk rejects the same way, so neither side
-            // ever reads a partial take, and the audit says so in its
-            // own refusal voice instead of handing the engine a silently
-            // emptier directory than any candidate declared.
-            resolved_any = true;
-            union.extend(parts);
+        let state = seen_dirs.entry((base, delta)).or_default();
+        if let Some(at_idx) = failed_at {
+            state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
+            continue;
+        }
+        // Only a candidate whose records fully parse counts as resolved:
+        // one whose walk dies mid-record is a candidate the reader's own
+        // walk rejects the same way, so neither side ever reads a partial
+        // take.
+        state.parsed_max = state.parsed_max.max(records);
+        resolved_any = true;
+        for (record_offset, part) in scratch.drain(..) {
+            if seen_parts.insert((record_offset, delta)) {
+                union.push(part);
+            }
         }
     }
     if !saw_signature {
@@ -1514,6 +1629,278 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart>>, DocumentError> {
             "no end-of-directory candidate resolved to a central directory",
         ))
     }
+}
+
+/// Match `zip::ZipArchive`'s first-accepting EOCD resolution under strict
+/// entry-count and record-walk bounds so sniffing never materializes an
+/// unbounded directory table.
+fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
+    const SNIFF_MAX_ZIP_ENTRIES: u64 = 100_000;
+    let max_total_records = max_audited_cd_records(bytes.len());
+    let mut walked_records: u64 = 0;
+    let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
+    let mut scratch: Vec<ZipPart<'_>> = Vec::new();
+    let mut probe = bytes.len();
+    while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
+        probe = hit;
+        let Some(pos) = hit.checked_sub(3) else { break };
+        if !bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
+            continue;
+        }
+        let Some(ResolvedEocd {
+            records,
+            base,
+            delta,
+        }) = resolve_eocd(bytes, pos)
+        else {
+            continue;
+        };
+        if records == 0 {
+            return Some(Vec::new());
+        }
+        if records > SNIFF_MAX_ZIP_ENTRIES {
+            return None;
+        }
+        let Some(base) = usize::try_from(base).ok() else {
+            continue;
+        };
+        if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
+            continue;
+        }
+        if seen_dirs
+            .get(&(base, delta))
+            .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
+        {
+            continue;
+        }
+        scratch.clear();
+        let mut at = base;
+        let mut failed_at: Option<u64> = None;
+        for idx in 0..records {
+            walked_records = walked_records.saturating_add(1);
+            if walked_records > max_total_records {
+                return None;
+            }
+            match parse_cd_record(bytes, at, bytes.len(), delta) {
+                Some((next, part)) => {
+                    scratch.push(part);
+                    at = next;
+                }
+                None => {
+                    failed_at = Some(idx + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(at_idx) = failed_at {
+            let state = seen_dirs.entry((base, delta)).or_default();
+            state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
+            continue;
+        }
+        return Some(scratch);
+    }
+    None
+}
+
+/// Bounded ZIP format sniffer: inspects only the small package metadata
+/// entries (`mimetype`, `_rels/.rels`, `[Content_Types].xml`,
+/// `META-INF/manifest.xml`) under tight per-part decompression caps, assembles
+/// a minimal stored-only ZIP from those bounded bytes plus zero-byte
+/// conventional-path presence markers, and delegates classification to
+/// `anydoc::Format::from_bytes`. Guarantees sniffing never inflates large
+/// document payloads or zip bombs into memory while preserving anydoc's full
+/// OPC/ODF/EPUB classification rules.
+fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
+    const SNIFF_MIMETYPE_CAP: usize = 4 * 1024;
+    const SNIFF_RELS_CAP: usize = 512 * 1024;
+    const SNIFF_XML_CAP: usize = 2 * 1024 * 1024;
+    const SNIFF_FALLBACK_PART_CAP: usize = 256 * 1024;
+    const SNIFF_FALLBACK_MAX_PARTS: usize = 8;
+    const SNIFF_FALLBACK_TOTAL_CAP: usize = 2 * 1024 * 1024;
+    const CONVENTIONAL_PATHS: [&[u8]; 5] = [
+        b"word/document.xml",
+        b"ppt/presentation.xml",
+        b"xl/workbook.xml",
+        b"xl/workbook.bin",
+        b"META-INF/container.xml",
+    ];
+
+    let parts = first_eocd_zip_parts(bytes)?;
+    // Match `zip::ZipArchive::index_for_name`'s last-entry-wins HashMap order.
+    let find_part = |name: &[u8]| parts.iter().rev().find(|part| part.name == name);
+
+    if let Some(mime_part) = find_part(b"mimetype") {
+        match read_zip_part_bounded(bytes, mime_part, SNIFF_MIMETYPE_CAP) {
+            BoundedPart::Ok(data) => {
+                let mini = build_stored_zip(&[(b"mimetype", data.as_slice())]);
+                return Format::from_bytes(&mini).map(Kind::from_anydoc);
+            }
+            BoundedPart::ExceedsCap => return None,
+            BoundedPart::Unreadable => {}
+        }
+    }
+
+    let mut owned_entries: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    let mut has_rels = false;
+    for &(name, cap) in &[
+        (b"_rels/.rels".as_slice(), SNIFF_RELS_CAP),
+        (b"[Content_Types].xml".as_slice(), SNIFF_XML_CAP),
+        (b"META-INF/manifest.xml".as_slice(), SNIFF_XML_CAP),
+    ] {
+        if let Some(part) = find_part(name) {
+            match read_zip_part_bounded(bytes, part, cap) {
+                BoundedPart::Ok(data) => {
+                    if name == b"_rels/.rels" {
+                        has_rels = true;
+                    }
+                    owned_entries.push((name, data));
+                }
+                BoundedPart::ExceedsCap => return None,
+                BoundedPart::Unreadable => {}
+            }
+        }
+    }
+
+    let mut presence_entries: Vec<&[u8]> = Vec::new();
+    for &path in &CONVENTIONAL_PATHS {
+        if find_part(path).is_some() {
+            presence_entries.push(path);
+        }
+    }
+
+    let build_and_sniff = |owned: &[(&[u8], Vec<u8>)], present: &[&[u8]]| -> Option<Kind> {
+        let mut refs: Vec<(&[u8], &[u8])> = Vec::with_capacity(owned.len() + present.len());
+        for (name, data) in owned {
+            refs.push((name, data.as_slice()));
+        }
+        for &name in present {
+            refs.push((name, &[]));
+        }
+        if refs.is_empty() {
+            return None;
+        }
+        let mini = build_stored_zip(&refs);
+        Format::from_bytes(&mini).map(Kind::from_anydoc)
+    };
+
+    if let Some(kind) = build_and_sniff(&owned_entries, &presence_entries) {
+        return Some(kind);
+    }
+
+    // Rare fallback: `_rels/.rels` pointed at a non-conventional main part
+    // path whose `[Content_Types].xml` was absent or generic, so anydoc needs
+    // the main part's root XML element. Include only small XML parts under a
+    // tight cumulative cap so a large/hostile XML part can never amplify RSS.
+    if !has_rels {
+        return None;
+    }
+    let mut fallback_total = 0usize;
+    let mut fallback_count = 0usize;
+    let mut seen_names: HashSet<&[u8]> = owned_entries.iter().map(|(n, _)| *n).collect();
+    for part in parts.iter().rev() {
+        if fallback_count >= SNIFF_FALLBACK_MAX_PARTS || fallback_total >= SNIFF_FALLBACK_TOTAL_CAP
+        {
+            break;
+        }
+        let name = part.name;
+        if name.len() > u16::MAX as usize
+            || !seen_names.insert(name)
+            || name.len() < 4
+            || !name[name.len() - 4..].eq_ignore_ascii_case(b".xml")
+        {
+            continue;
+        }
+        let remaining = SNIFF_FALLBACK_TOTAL_CAP.saturating_sub(fallback_total);
+        let cap = SNIFF_FALLBACK_PART_CAP.min(remaining);
+        if let BoundedPart::Ok(data) = read_zip_part_bounded(bytes, part, cap) {
+            fallback_total += data.len();
+            fallback_count += 1;
+            owned_entries.push((name, data));
+        }
+    }
+    if fallback_count == 0 {
+        return None;
+    }
+    // Drop zero-byte placeholders for any conventional path whose real bounded
+    // XML body was added above so the real entry wins cleanly.
+    presence_entries.retain(|path| !owned_entries.iter().any(|(name, _)| name == path));
+    build_and_sniff(&owned_entries, &presence_entries)
+}
+
+/// Assemble a minimal valid stored-only ZIP archive from bounded in-memory
+/// `(name, body)` entries for `anydoc::Format::from_bytes`.
+fn build_stored_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let mut count: u16 = 0;
+    for &(name, body) in entries {
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            continue;
+        };
+        let Ok(body_len) = u32::try_from(body.len()) else {
+            continue;
+        };
+        let Ok(local_offset) = u32::try_from(out.len()) else {
+            break;
+        };
+        let Some(next_count) = count.checked_add(1) else {
+            break;
+        };
+        count = next_count;
+
+        let mut crc = flate2::Crc::new();
+        crc.update(body);
+        let checksum = crc.sum();
+
+        // Local file header (30 bytes + name + stored body).
+        out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG);
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&body_len.to_le_bytes()); // compressed size
+        out.extend_from_slice(&body_len.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name);
+        out.extend_from_slice(body);
+
+        // Central directory record (46 bytes + name).
+        central.extend_from_slice(&ZIP_CENTRAL_SIG);
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&checksum.to_le_bytes());
+        central.extend_from_slice(&body_len.to_le_bytes());
+        central.extend_from_slice(&body_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (22 bytes).
+    out.extend_from_slice(&ZIP_EOCD_SIG);
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk with cd
+    out.extend_from_slice(&count.to_le_bytes()); // entries on this disk
+    out.extend_from_slice(&count.to_le_bytes()); // total entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
 }
 
 /// One end-of-directory candidate, resolved the way the reader resolves
@@ -1777,7 +2164,12 @@ fn locate_cd_base(bytes: &[u8], cd_offset: u64, limit: usize) -> Option<usize> {
 /// reader's parse would reject rejects the RECORD, which rejects the
 /// whole candidate, never a silent fall-back to the fixed values over
 /// bytes the reader would have refused.
-fn parse_cd_record(bytes: &[u8], at: usize, limit: usize, delta: u64) -> Option<(usize, ZipPart)> {
+fn parse_cd_record<'a>(
+    bytes: &'a [u8],
+    at: usize,
+    limit: usize,
+    delta: u64,
+) -> Option<(usize, ZipPart<'a>)> {
     let fixed_end = at.checked_add(46)?;
     if fixed_end > limit || !bytes[at..at + 4].starts_with(&ZIP_CENTRAL_SIG) {
         return None;
@@ -1814,7 +2206,7 @@ fn parse_cd_record(bytes: &[u8], at: usize, limit: usize, delta: u64) -> Option<
             Zip64Extra::Malformed => return None,
         }
     }
-    let name = String::from_utf8_lossy(bytes.get(fixed_end..name_end)?).into_owned();
+    let name = bytes.get(fixed_end..name_end)?;
     Some((
         record_end,
         ZipPart {
@@ -1934,27 +2326,22 @@ fn zip64_extra(extra: &[u8], uncompressed: u64, compressed: u64, header_start: u
     }
 }
 
-/// The bytes one part inflates to, counted (never materialized: the only
-/// buffer is a 64 KiB scratch) under a hard per-part
-/// `take(ceiling + 1)`. The span is the reader's own: data located
-/// through the LOCAL header (its name/extra lengths are the ones that
-/// matter and can differ from the central record's), sized by the
-/// central directory's compressed size, which is what the reader's
-/// `find_content` takes its compressed stream to. An entry the audit
-/// cannot bound (encrypted, an unsupported compression method: both are
-/// reader errors today) is refused here, before it can reach the engine.
-fn part_inflated_bytes(bytes: &[u8], part: &ZipPart) -> Result<u64, DocumentError> {
+/// Locate a ZIP part's compressed byte span through its local file header.
+fn part_compressed_span<'a>(
+    bytes: &'a [u8],
+    part: &ZipPart<'_>,
+) -> Result<&'a [u8], DocumentError> {
     if part.encrypted {
         return Err(Convert(format!(
             "office_oxide: part '{}' is encrypted: this lane audits the bytes it inflates and \
              cannot bound encrypted ones",
-            part.name,
+            String::from_utf8_lossy(part.name),
         )));
     }
     let header = usize::try_from(part.header_start).map_err(|_| {
         Convert(format!(
             "office_oxide: part '{}' names a local header this audit cannot address",
-            part.name,
+            String::from_utf8_lossy(part.name),
         ))
     })?;
     let data_start = (|| {
@@ -1973,14 +2360,29 @@ fn part_inflated_bytes(bytes: &[u8], part: &ZipPart) -> Result<u64, DocumentErro
         Convert(format!(
             "office_oxide: part '{}' has an unreadable local header: the audit cannot locate \
              the bytes the reader will inflate",
-            part.name,
+            String::from_utf8_lossy(part.name),
         ))
     })?;
     let compressed = usize::try_from(part.compressed_size).unwrap_or(usize::MAX);
     let span_end = data_start.saturating_add(compressed).min(bytes.len());
-    let Some(span) = (data_start <= span_end).then(|| &bytes[data_start..span_end]) else {
-        return Ok(0);
-    };
+    Ok(if data_start <= span_end {
+        &bytes[data_start..span_end]
+    } else {
+        &[]
+    })
+}
+
+/// The bytes one part inflates to, counted (never materialized: the only
+/// buffer is a 64 KiB scratch) under a hard per-part
+/// `take(ceiling + 1)`. The span is the reader's own: data located
+/// through the LOCAL header (its name/extra lengths are the ones that
+/// matter and can differ from the central record's), sized by the
+/// central directory's compressed size, which is what the reader's
+/// `find_content` takes its compressed stream to. An entry the audit
+/// cannot bound (encrypted, an unsupported compression method: both are
+/// reader errors today) is refused here, before it can reach the engine.
+fn part_inflated_bytes(bytes: &[u8], part: &ZipPart<'_>) -> Result<u64, DocumentError> {
+    let span = part_compressed_span(bytes, part)?;
     match part.method {
         // Stored: the inflated bytes are the span.
         0 => Ok(span.len() as u64),
@@ -2007,8 +2409,54 @@ fn part_inflated_bytes(bytes: &[u8], part: &ZipPart) -> Result<u64, DocumentErro
         _ => Err(Convert(format!(
             "office_oxide: part '{}' names compression method {}: this lane audits stored and \
              deflated parts only, so the container is refused before it can inflate",
-            part.name, part.method,
+            String::from_utf8_lossy(part.name),
+            part.method,
         ))),
+    }
+}
+
+/// Outcome of reading a single ZIP metadata part for bounded sniffing.
+enum BoundedPart {
+    Ok(Vec<u8>),
+    ExceedsCap,
+    Unreadable,
+}
+
+/// Read one stored or deflated ZIP part into memory up to `cap` bytes,
+/// stopping at `cap + 1` without trusting declared sizes.
+fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> BoundedPart {
+    let Ok(span) = part_compressed_span(bytes, part) else {
+        return BoundedPart::Unreadable;
+    };
+    match part.method {
+        0 => {
+            if span.len() > cap {
+                BoundedPart::ExceedsCap
+            } else {
+                BoundedPart::Ok(span.to_vec())
+            }
+        }
+        8 => {
+            use std::io::Read as _;
+            let decoder = flate2::read::DeflateDecoder::new(span);
+            let mut capped = decoder.take((cap as u64).saturating_add(1));
+            let mut out = Vec::new();
+            let mut scratch = [0u8; 8 * 1024];
+            loop {
+                match capped.read(&mut scratch) {
+                    Ok(0) => return BoundedPart::Ok(out),
+                    Ok(n) => {
+                        if out.len().saturating_add(n) > cap {
+                            return BoundedPart::ExceedsCap;
+                        }
+                        out.extend_from_slice(&scratch[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return BoundedPart::Unreadable,
+                }
+            }
+        }
+        _ => BoundedPart::Unreadable,
     }
 }
 
@@ -2024,6 +2472,72 @@ fn part_inflated_bytes(bytes: &[u8], part: &ZipPart) -> Result<u64, DocumentErro
 /// the bytes). Before any of that, the decompression audit
 /// ([`audit_oxide_container`]): office_oxide bounds each part at 512 MiB
 /// and nothing else, so the total across parts is refused here.
+/// Maximum empty columns in an XLSX worksheet left uncompacted on
+/// `backend="oxide"`. Normal spreadsheets with a handful of leading or visual
+/// spacer columns keep their exact layout without cloning, while sparse sheets
+/// (such as cells placed in column `XFD`, index 16,383) compact away all-empty
+/// columns so GFM table rendering does not emit tens of megabytes of empty
+/// `| |` padding.
+const OXIDE_XLSX_MAX_EMPTY_COLS: usize = 16;
+
+fn xlsx_cell_has_content(cell: &office_oxide::xlsx::Cell) -> bool {
+    !matches!(cell.value, office_oxide::xlsx::CellValue::Empty) || cell.formula().is_some()
+}
+
+/// Collect the raw column span and sorted, deduplicated non-empty column
+/// indices of one worksheet.
+fn xlsx_sheet_column_profile(ws: &office_oxide::xlsx::Worksheet) -> (usize, Vec<u32>) {
+    let mut raw_width = 0usize;
+    let mut populated = Vec::new();
+    for row in &ws.rows {
+        for cell in &row.cells {
+            raw_width = raw_width.max(cell.reference.col as usize + 1);
+            if xlsx_cell_has_content(cell) {
+                populated.push(cell.reference.col);
+            }
+        }
+    }
+    populated.sort_unstable();
+    populated.dedup();
+    (raw_width, populated)
+}
+
+fn xlsx_has_sparse_empty_columns(doc: &office_oxide::xlsx::XlsxDocument) -> bool {
+    doc.worksheets.iter().any(|ws| {
+        if ws.rows.is_empty() {
+            return false;
+        }
+        let (raw_width, populated) = xlsx_sheet_column_profile(ws);
+        raw_width.saturating_sub(populated.len()) > OXIDE_XLSX_MAX_EMPTY_COLS
+    })
+}
+
+/// Compact all-empty columns in sparse worksheets to dense 0-based indices so
+/// `office_oxide`'s GFM table renderer only pads populated columns.
+fn compact_sparse_xlsx_columns(doc: &mut office_oxide::xlsx::XlsxDocument) {
+    for ws in &mut doc.worksheets {
+        if ws.rows.is_empty() {
+            continue;
+        }
+        let (raw_width, populated) = xlsx_sheet_column_profile(ws);
+        if raw_width.saturating_sub(populated.len()) <= OXIDE_XLSX_MAX_EMPTY_COLS {
+            continue;
+        }
+        if populated.is_empty() {
+            ws.rows.clear();
+            continue;
+        }
+        for row in &mut ws.rows {
+            row.cells.retain(xlsx_cell_has_content);
+            for cell in &mut row.cells {
+                if let Ok(dense_col) = populated.binary_search(&cell.reference.col) {
+                    cell.reference.col = dense_col as u32;
+                }
+            }
+        }
+    }
+}
+
 fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> {
     audit_oxide_container(&bytes)?;
     let format = match kind {
@@ -2046,9 +2560,16 @@ fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> 
             ));
         }
     };
-    office_oxide::Document::from_reader(Cursor::new(bytes), format)
-        .map_err(|e| Convert(format!("office_oxide: {e}")))
-        .map(|doc| doc.to_markdown())
+    let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+        .map_err(|e| Convert(format!("office_oxide: {e}")))?;
+    if let Some(xlsx) = doc.as_xlsx()
+        && xlsx_has_sparse_empty_columns(xlsx)
+    {
+        let mut compacted = xlsx.clone();
+        compact_sparse_xlsx_columns(&mut compacted);
+        return Ok(compacted.to_markdown());
+    }
+    Ok(doc.to_markdown())
 }
 
 /// The multi-format `page_geometry` probe: one entry per unit of the
@@ -3642,11 +4163,7 @@ pub fn document_structure(
 /// html_markdown lane's `.content.ok_or("no content")` is the wrong copy
 /// here: an all-style document can have structure and no markdown).
 fn structure_html(bytes: &[u8]) -> Result<HtmlStructure, DocumentError> {
-    let html = String::from_utf8_lossy(
-        bytes
-            .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-            .unwrap_or(bytes),
-    );
+    let html = html_prepared(bytes);
     let options = html_to_markdown_rs::ConversionOptions {
         extract_metadata: false,
         include_document_structure: true,
@@ -3654,6 +4171,13 @@ fn structure_html(bytes: &[u8]) -> Result<HtmlStructure, DocumentError> {
     };
     let result = html_to_markdown_rs::convert(&html, options)
         .map_err(|e| Convert(format!("html-to-markdown-rs: {e}")))?;
+    let depth_truncated = result.warnings.iter().any(|warning| {
+        matches!(
+            warning.kind,
+            html_to_markdown_rs::WarningKind::DepthLimitExceeded
+                | html_to_markdown_rs::WarningKind::TruncatedInput
+        )
+    });
     let document = result.document.ok_or_else(|| {
         Convert("html-to-markdown-rs: the structure collector returned no document".into())
     })?;
@@ -3666,7 +4190,7 @@ fn structure_html(bytes: &[u8]) -> Result<HtmlStructure, DocumentError> {
     // a stopped table drop with the table.
     let mut budget = MAX_STRUCTURE_ENTRIES;
     let mut truncated = false;
-    let mut nodes = Vec::with_capacity(document.nodes.len());
+    let mut nodes = Vec::with_capacity(document.nodes.len().min(MAX_STRUCTURE_ENTRIES));
     for node in &document.nodes {
         if budget == 0 {
             truncated = true;
@@ -3686,7 +4210,7 @@ fn structure_html(bytes: &[u8]) -> Result<HtmlStructure, DocumentError> {
     }
     Ok(HtmlStructure {
         nodes,
-        entries_truncated: truncated,
+        entries_truncated: truncated || depth_truncated,
     })
 }
 
@@ -3897,9 +4421,19 @@ fn html_grid(
 /// anything was dropped.
 fn structure_docx(raw: &office_oxide::docx::DocxDocument) -> DocxStructure {
     let styles = raw.styles.as_ref();
-    let mut blocks = Vec::with_capacity(raw.body.elements.len());
+    let mut blocks = Vec::with_capacity(raw.body.elements.len().min(MAX_STRUCTURE_ENTRIES));
     let mut budget = MAX_STRUCTURE_ENTRIES;
     let mut truncated = false;
+    // `section_breaks` is monotonically non-decreasing in document order;
+    // advance one cursor so assigning every block's section is O(blocks + breaks).
+    let sorted_breaks: Cow<'_, [usize]> = if raw.body.section_breaks.is_sorted() {
+        Cow::Borrowed(&raw.body.section_breaks)
+    } else {
+        let mut copy = raw.body.section_breaks.clone();
+        copy.sort_unstable();
+        Cow::Owned(copy)
+    };
+    let mut section = 0usize;
     for (index, element) in raw.body.elements.iter().enumerate() {
         // Stop building at zero remaining: the kept prefix is in document
         // order, the marker set.
@@ -3908,12 +4442,12 @@ fn structure_docx(raw: &office_oxide::docx::DocxDocument) -> DocxStructure {
             break;
         }
         budget -= 1;
-        let section = raw
-            .body
-            .section_breaks
-            .iter()
-            .filter(|&&count| count <= index)
-            .count();
+        while sorted_breaks
+            .get(section)
+            .is_some_and(|&count| count <= index)
+        {
+            section += 1;
+        }
         let block = match element {
             office_oxide::docx::BlockElement::Paragraph(p) => {
                 let outline = docx_prose::outline_level(p, styles);
@@ -4635,7 +5169,7 @@ mod docx_prose {
 /// an unparseable selector as matching nothing, which is why the names are
 /// validated at the boundary rather than passed through.
 fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, DocumentError> {
-    let html = html_text(bytes);
+    let html = html_prepared(bytes);
     let options = html_to_markdown_rs::ConversionOptions {
         extract_metadata: false,
         exclude_selectors: exclude_tags.to_vec(),
@@ -4648,6 +5182,169 @@ fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, Docume
                 .content
                 .ok_or_else(|| Convert("html-to-markdown-rs: no content".into()))
         })
+}
+
+/// The HTML lane's decoded text, with any unterminated HTML-namespace
+/// `<script>` or `<style>` raw-text block closed at EOF so the converter
+/// drops its body under WHATWG raw-text rules instead of leaking raw JS/CSS
+/// source as document text.
+fn html_prepared(bytes: &[u8]) -> Cow<'_, str> {
+    match html_text(bytes) {
+        Cow::Borrowed(text) => close_unterminated_script_or_style(text),
+        Cow::Owned(text) => match close_unterminated_script_or_style(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(closed) => Cow::Owned(closed),
+        },
+    }
+}
+
+/// Fast pre-filter: skip HTML5 tokenization altogether on pages that contain
+/// no `<script` or `<style` tag prefix.
+fn may_contain_script_or_style(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut at = 0;
+    while let Some(offset) = memchr(b'<', &bytes[at..]) {
+        let start = at + offset + 1;
+        if let Some(rest) = bytes.get(start..)
+            && ((rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"script"))
+                || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"style")))
+        {
+            return true;
+        }
+        at = start;
+    }
+    false
+}
+
+#[derive(Default)]
+struct UnclosedScriptStyleState {
+    context: HtmlContextStack,
+    in_rawtext: bool,
+    open_rawtext: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct UnclosedScriptStyleSink {
+    state: RefCell<UnclosedScriptStyleState>,
+}
+
+impl TokenSink for UnclosedScriptStyleSink {
+    type Handle = ();
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.state.borrow().context.in_foreign_namespace()
+    }
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        let mut state = self.state.borrow_mut();
+        if state.in_rawtext {
+            if matches!(
+                token,
+                Token::TagToken(Tag {
+                    kind: TagKind::EndTag,
+                    ..
+                })
+            ) {
+                state.in_rawtext = false;
+                state.open_rawtext = None;
+            }
+            return TokenSinkResult::Continue;
+        }
+        let foreign = state.context.is_foreign_token(&token);
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        let html_tag = if foreign {
+            state.context.process_foreign_tag(tag)
+        } else {
+            Some(tag)
+        };
+        let Some(tag) = html_tag else {
+            return TokenSinkResult::Continue;
+        };
+        if tag.kind == TagKind::EndTag {
+            state.context.process_html_end_tag(&tag.name);
+            return TokenSinkResult::Continue;
+        }
+        match &*tag.name {
+            "template" => {
+                state.context.push_template();
+                TokenSinkResult::Continue
+            }
+            "svg" | "math" => {
+                if !tag.self_closing {
+                    let ns = if &*tag.name == "svg" {
+                        ForeignNs::Svg
+                    } else {
+                        ForeignNs::MathMl
+                    };
+                    state.context.push_foreign_root(ns, tag.name);
+                }
+                TokenSinkResult::Continue
+            }
+            "script" => {
+                state.in_rawtext = true;
+                state.open_rawtext = Some("script");
+                TokenSinkResult::RawData(RawKind::ScriptData)
+            }
+            "style" => {
+                state.in_rawtext = true;
+                state.open_rawtext = Some("style");
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            }
+            "title" | "textarea" => {
+                state.in_rawtext = true;
+                TokenSinkResult::RawData(RawKind::Rcdata)
+            }
+            "xmp" | "iframe" | "noembed" | "noframes" => {
+                state.in_rawtext = true;
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            }
+            "plaintext" => TokenSinkResult::Plaintext,
+            _ => {
+                state.context.push_html_element_if_in_foreign(tag.name);
+                TokenSinkResult::Continue
+            }
+        }
+    }
+}
+
+/// If `html` reaches EOF inside an HTML-namespace `<script>` or `<style>`
+/// raw-text element (according to WHATWG HTML5 tokenization), close that
+/// element at EOF so downstream conversion strips its body instead of
+/// emitting raw script/stylesheet text. Runs the zero-DOM `html5ever`
+/// tokenizer (strictly linear in input length, immune to nesting depth).
+fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
+    if !may_contain_script_or_style(html) {
+        return Cow::Borrowed(html);
+    }
+    let tokenizer = Tokenizer::new(
+        UnclosedScriptStyleSink::default(),
+        TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
+    );
+    let queue = BufferQueue::default();
+    queue.push_back(StrTendril::from(html));
+    loop {
+        match tokenizer.feed(&queue) {
+            TokenizerResult::Done => break,
+            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
+        }
+    }
+    tokenizer.end();
+    match tokenizer.sink.state.into_inner().open_rawtext {
+        Some(tag) => {
+            let mut closed = String::with_capacity(html.len() + tag.len() + 3);
+            closed.push_str(html);
+            closed.push_str("</");
+            closed.push_str(tag);
+            closed.push('>');
+            Cow::Owned(closed)
+        }
+        None => Cow::Borrowed(html),
+    }
 }
 
 /// The HTML lane's text: the input decoded lossily as UTF-8 (invalid
@@ -4701,24 +5398,19 @@ pub fn html_extract(
 /// validates it as a positive int before this runs; `Some(0)` degenerates
 /// to `None`, the only answer zero codepoints admit).
 ///
-/// Markup structure decides what is a title, and [`html5ever`] decides
-/// that: the WHATWG HTML5 tree-construction algorithm, driven here as a
-/// zero-DOM [`TitleSink`]. A `<title>` spelling is the document's title
-/// only as an HTML-namespace `<title>` element in the document tree —
-/// never from a comment, a raw-text element, a `<template>` fragment, or
-/// an SVG/MathML-namespace `<title>` element. An HTML integration point's
-/// children are HTML again, so a `<title>` under `<foreignObject>`
-/// (SVG) or `<mtext>`/`text/html` `annotation-xml` (MathML) IS an HTML
-/// title, and being first, the answer. The parser runs to the end of the
-/// chunk that closes the title and stops there, so a multi-MiB document
-/// with the title in its head never reads the body.
-///
-/// The heap buffers are the decoded input copy, the bounded escaped feed
-/// chunk, the captured raw title text (before `max_chars` truncation), and
-/// the sink's one small arena entry per node the parser creates before the
-/// early exit:
-/// linear in that prefix, never quadratic, and no DOM tree survives the
-/// call.
+/// Markup structure decides what is a title, driven directly on
+/// [`html5ever::tokenizer::Tokenizer`] via a zero-DOM [`TitleTokenSink`].
+/// A `<title>` spelling is the document's title only as an HTML-namespace
+/// `<title>` element in the document tree — never from a comment, a raw-text
+/// element, a `<template>` fragment, a frameset document, or an
+/// SVG/MathML-namespace `<title>` element. An HTML integration point's
+/// children are HTML again, so a `<title>` under `<foreignObject>` (SVG) or
+/// `<mtext>`/`text/html` `annotation-xml` (MathML) IS an HTML title, and
+/// being first, the answer. Because ordinary HTML elements outside foreign
+/// subtrees are never pushed onto a tree-builder stack and all foreign /
+/// template stack lookups are indexed in O(1), scanning runs in strictly
+/// O(n) time regardless of nesting depth, stopping immediately at the chunk
+/// that closes the first `<title>` (or enters a frameset / `<plaintext>`).
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
     let html = html_text(bytes);
     let raw = title_text(&html)?;
@@ -4732,27 +5424,24 @@ pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
 }
 
 /// The first HTML-namespace `<title>` element's text, captured by
-/// [`TitleSink`] through the WHATWG HTML5 tree-construction algorithm —
-/// spelled as the source spells it. A pre-capture feed ends at the next
-/// `>`, committing any title start token before its RCDATA; once captured,
-/// every `&` in a title-text feed is escaped to `&amp;`, so html5ever's
-/// character-reference decode runs on only the injected references and
-/// hands the sink the raw RCDATA back verbatim. Attribute references keep
-/// their normal parser semantics because pre-capture feeds are not
-/// rewritten. Decoding to the caller's semantics (Python's
-/// `html.unescape`, legacy no-semicolon references included) happens once,
-/// in [`html_title`], after markup stripping. `None` when the parse yields
-/// no such element.
+/// [`TitleTokenSink`] through [`html5ever::tokenizer::Tokenizer`] — spelled as
+/// the source spells it. A pre-capture feed ends at the next `>`, committing
+/// any title start token before its RCDATA; once captured, every `&` in a
+/// title-text feed is escaped to `&amp;`, so html5ever's character-reference
+/// decode runs on only the injected references and hands the sink the raw
+/// RCDATA back verbatim. Attribute references keep their normal parser
+/// semantics because pre-capture feeds are not rewritten. Decoding to the
+/// caller's semantics (Python's `html.unescape`, legacy no-semicolon
+/// references included) happens once, in [`html_title`], after markup
+/// stripping. `None` when the scan yields no such element.
 ///
-/// The input is fed in bounded [`FEED_CHUNK`] chunks and the feed stops at
-/// the first chunk boundary after the captured title closes, so the parse
-/// reads only the document's prefix up to the title — the granularity is
-/// the chunk, not the token, because `Tokenizer::feed` consumes a whole
-/// [`BufferQueue`] before returning.
+/// The input is fed in bounded [`FEED_CHUNK`] chunks and stops immediately
+/// once the captured title closes (or a frameset / `<plaintext>` rules out
+/// any title), so a multi-MiB document with the title in its head never reads
+/// the body.
 fn title_text(html: &str) -> Option<String> {
-    let sink = TitleSink::default();
     let tokenizer = Tokenizer::new(
-        TreeBuilder::new(sink, TreeBuilderOpts::default()),
+        TitleTokenSink::default(),
         // `discard_bom` is a stream-once rule the tokenizer re-applies at
         // the head of every `BufferQueue` it is handed, and each bounded
         // feed below is a fresh queue: left on, it would silently drop a
@@ -4767,7 +5456,7 @@ fn title_text(html: &str) -> Option<String> {
     );
     let mut rest = html;
     while !rest.is_empty() {
-        let capturing = tokenizer.sink.sink.title.get().is_some();
+        let capturing = tokenizer.sink.capturing.get();
         let mut end = FEED_CHUNK.min(rest.len());
         // A chunk is a `&str` slice, so it ends on a character boundary
         // (the tokenizer reads characters, not bytes).
@@ -4794,290 +5483,637 @@ fn title_text(html: &str) -> Option<String> {
         };
         let queue = BufferQueue::default();
         queue.push_back(StrTendril::from(chunk.as_ref()));
-        // One `feed` is not one parse: a `</script>` token suspends the
-        // tokenizer (`Script`), and the tree builder must be fed again to
-        // resume past it — html5ever's own driver loops until `Done`.
         loop {
             match tokenizer.feed(&queue) {
                 TokenizerResult::Done => break,
                 TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
             }
         }
-        if tokenizer.sink.sink.closed.get() {
+        if tokenizer.sink.done.get() {
             break;
         }
         rest = tail;
     }
-    tokenizer.end();
-    let builder = tokenizer.sink;
-    builder.sink.finish()
+    if !tokenizer.sink.done.get() {
+        tokenizer.end();
+    }
+    tokenizer.sink.state.into_inner().title
 }
 
 /// The feed chunk size for [`title_text`]: an 8 KiB [`BufferQueue`] bounds
 /// the parser's working window.
 const FEED_CHUNK: usize = 8 * 1024;
 
-/// A [`TreeSink`] that captures the first HTML-namespace `<title>`
-/// element's text and nothing else — no DOM tree, no retained document.
-///
-/// The handle is an arena index (not a name), because the tree builder
-/// finds nodes by `same_node` on the open-elements stack: a handle that
-/// compared by element name would make a second `<title>` the same node
-/// as the first. Each arena entry records exactly what title capture
-/// needs: the parent (for the template-fragment walk), the element's
-/// expanded name (for the HTML-namespace test), the two integration-point
-/// flags, and a template's content-fragment handle. Non-element nodes
-/// (document, comments, PIs) exist only so every handle resolves; their
-/// name is never read (`TreeSink::elem_name` is documented to be called
-/// on elements only).
-impl Default for TitleSink {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignNs {
+    Svg,
+    MathMl,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegrationPoint {
+    None,
+    SvgHtml,
+    MathMlText,
+    MathMlHtmlXml,
+    MathMlOtherXml,
+}
+
+enum HtmlContextFrame {
+    HtmlTemplate,
+    Foreign {
+        ns: ForeignNs,
+        name: LocalName,
+        integration: IntegrationPoint,
+    },
+    HtmlInForeign(LocalName),
+}
+
+/// Shared O(1)-indexed HTML5 foreign-content, integration-point, and
+/// `<template>` context stack used by both [`TitleTokenSink`] and
+/// [`UnclosedScriptStyleSink`] so their namespace/integration tracking cannot
+/// diverge.
+#[derive(Default)]
+struct HtmlContextStack {
+    stack: Vec<HtmlContextFrame>,
+    template_indices: Vec<usize>,
+    html_indices: Vec<usize>,
+    foreign_indices: Vec<usize>,
+    foreign_positions: HashMap<LocalName, Vec<usize>>,
+    html_in_foreign_positions: HashMap<LocalName, Vec<usize>>,
+}
+
+struct TitleScanState {
+    context: HtmlContextStack,
+    in_rawtext: bool,
+    in_body: bool,
+    frameset_ok: bool,
+    title: Option<String>,
+}
+
+impl Default for TitleScanState {
     fn default() -> Self {
-        // The document node is arena index 0; every other handle must not
-        // alias it.
         Self {
-            nodes: RefCell::new(vec![Node {
-                parent: None,
-                name: Self::unnamed(),
-                fragment: false,
-                template_contents: Cell::new(None),
-                mathml_integration_point: false,
-            }]),
-            title: Cell::new(None),
-            text: RefCell::new(None),
-            closed: Cell::new(false),
+            context: HtmlContextStack::default(),
+            in_rawtext: false,
+            in_body: false,
+            frameset_ok: true,
+            title: None,
         }
     }
 }
 
-struct TitleSink {
-    /// Arena of parsed nodes; index 0 is the document node.
-    nodes: RefCell<Vec<Node>>,
-    /// The first HTML `<title>` element inserted outside a template
-    /// fragment, if any.
-    title: Cell<Option<usize>>,
-    /// That element's text, accumulated as it is appended under it.
-    /// `None` while no title has been captured.
-    text: RefCell<Option<String>>,
-    /// Set when the captured title is popped: the signal for [`title_text`]
-    /// to stop feeding.
-    closed: Cell<bool>,
+/// A streaming [`TokenSink`] that captures the first HTML-namespace `<title>`
+/// element's text in strictly O(n) time without building a DOM tree.
+#[derive(Default)]
+struct TitleTokenSink {
+    state: RefCell<TitleScanState>,
+    capturing: Cell<bool>,
+    done: Cell<bool>,
 }
 
-/// A zero-DOM handle: an arena index. The tree builder finds nodes by
-/// `same_node` on the open-elements stack, so identity must be per node —
-/// a handle that compared by element name would make a second `<title>`
-/// the same node as the first.
-#[derive(Clone, PartialEq)]
-struct TitleHandle(usize);
-
-struct Node {
-    parent: Option<usize>,
-    name: QualName,
-    /// Whether this node is in a template's inert content fragment (the
-    /// fragment root included), propagated at insertion so classifying a
-    /// title does not walk its ancestry. Such content never supplies the
-    /// document's title.
-    fragment: bool,
-    /// On a `template` element: the fragment handle
-    /// `get_template_contents` returns (lazily created).
-    template_contents: Cell<Option<usize>>,
-    /// An `annotation-xml` element's encoding-derived flag, computed by
-    /// the tree builder into [`ElementFlags`] and reported back here.
-    mathml_integration_point: bool,
+fn any_not_html_whitespace(text: &str) -> bool {
+    text.bytes()
+        .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
 }
 
-impl TitleSink {
-    /// A stand-in name for the non-element nodes every handle must be able
-    /// to resolve to; never inspected (`elem_name` is element-only).
-    fn unnamed() -> QualName {
-        QualName::new(None, ns!(html), local_name!(""))
-    }
-
-    fn push(&self, node: Node) -> TitleHandle {
-        let mut nodes = self.nodes.borrow_mut();
-        nodes.push(node);
-        TitleHandle(nodes.len() - 1)
-    }
-
-    fn is_html_title(name: &QualName) -> bool {
-        name.ns == ns!(html) && name.local == local_name!("title")
-    }
-
-    /// The tree builder appends an element: the first HTML `<title>`
-    /// outside a template fragment becomes the capture target. Fragment
-    /// membership is fixed at insertion time, when the parent chain is the
-    /// parse's own.
-    fn register(&self, handle: TitleHandle) {
-        if self.title.get().is_some() {
-            return;
-        }
-        let nodes = self.nodes.borrow();
-        let node = &nodes[handle.0];
-        if Self::is_html_title(&node.name) && !node.fragment {
-            self.title.set(Some(handle.0));
-            self.text.replace(Some(String::new()));
-        }
-    }
-
-    fn append_node(&self, parent: TitleHandle, child: TitleHandle) {
-        let fragment = self.nodes.borrow()[parent.0].fragment;
-        let mut nodes = self.nodes.borrow_mut();
-        nodes[child.0].parent = Some(parent.0);
-        nodes[child.0].fragment = fragment;
-        drop(nodes);
-        self.register(child);
-    }
+fn is_hidden_input(tag: &Tag) -> bool {
+    tag.attrs
+        .iter()
+        .find(|attr| attr.name.ns.is_empty() && &*attr.name.local == "type")
+        .is_some_and(|attr| attr.value.eq_ignore_ascii_case("hidden"))
 }
 
-impl TreeSink for TitleSink {
-    type Handle = TitleHandle;
-    type Output = Option<String>;
-    type ElemName<'a> = Ref<'a, QualName>;
-
-    fn finish(self) -> Option<String> {
-        self.text.into_inner()
-    }
-
-    fn parse_error(&self, _msg: Cow<'static, str>) {}
-
-    fn get_document(&self) -> TitleHandle {
-        TitleHandle(0)
-    }
-
-    fn elem_name<'a>(&'a self, target: &'a TitleHandle) -> Ref<'a, QualName> {
-        Ref::map(self.nodes.borrow(), |nodes| &nodes[target.0].name)
-    }
-
-    fn create_element(
-        &self,
-        name: QualName,
-        _attrs: Vec<Attribute>,
-        flags: ElementFlags,
-    ) -> TitleHandle {
-        self.push(Node {
-            parent: None,
-            name,
-            fragment: false,
-            template_contents: Cell::new(None),
-            mathml_integration_point: flags.mathml_annotation_xml_integration_point,
+fn is_mathml_html_annotation_xml(tag: &Tag) -> bool {
+    tag.attrs
+        .iter()
+        .find(|attr| attr.name.ns.is_empty() && &*attr.name.local == "encoding")
+        .is_some_and(|attr| {
+            attr.value.eq_ignore_ascii_case("text/html")
+                || attr.value.eq_ignore_ascii_case("application/xhtml+xml")
         })
-    }
+}
 
-    fn create_comment(&self, _text: StrTendril) -> TitleHandle {
-        self.push(Node {
-            parent: None,
-            name: Self::unnamed(),
-            fragment: false,
-            template_contents: Cell::new(None),
-            mathml_integration_point: false,
-        })
-    }
-
-    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> TitleHandle {
-        self.push(Node {
-            parent: None,
-            name: Self::unnamed(),
-            fragment: false,
-            template_contents: Cell::new(None),
-            mathml_integration_point: false,
-        })
-    }
-
-    fn append(&self, parent: &TitleHandle, child: NodeOrText<TitleHandle>) {
-        match child {
-            NodeOrText::AppendText(t) => {
-                // Only the captured title's text is ever read: RCDATA
-                // keeps every other spelling as a child of its element.
-                if self.title.get() == Some(parent.0)
-                    && let Some(text) = self.text.borrow_mut().as_mut()
-                {
-                    text.push_str(&t);
+fn foreign_integration_point(ns: ForeignNs, tag: &Tag) -> IntegrationPoint {
+    match ns {
+        ForeignNs::Svg => match &*tag.name {
+            "foreignobject" | "desc" | "title" => IntegrationPoint::SvgHtml,
+            _ => IntegrationPoint::None,
+        },
+        ForeignNs::MathMl => match &*tag.name {
+            "mi" | "mo" | "mn" | "ms" | "mtext" => IntegrationPoint::MathMlText,
+            "annotation-xml" => {
+                if is_mathml_html_annotation_xml(tag) {
+                    IntegrationPoint::MathMlHtmlXml
+                } else {
+                    IntegrationPoint::MathMlOtherXml
                 }
             }
-            NodeOrText::AppendNode(handle) => self.append_node(parent.clone(), handle),
-        }
+            _ => IntegrationPoint::None,
+        },
+    }
+}
+
+fn is_foreign_breakout_start_tag(tag: &Tag) -> bool {
+    matches!(
+        &*tag.name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    ) || (&*tag.name == "font"
+        && tag.attrs.iter().any(|attr| {
+            attr.name.ns.is_empty() && matches!(&*attr.name.local, "color" | "face" | "size")
+        }))
+}
+
+fn is_html_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "col"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn clears_frameset_ok(name: &str) -> bool {
+    matches!(
+        name,
+        "applet"
+            | "area"
+            | "body"
+            | "br"
+            | "button"
+            | "dd"
+            | "dt"
+            | "embed"
+            | "hr"
+            | "iframe"
+            | "image"
+            | "img"
+            | "keygen"
+            | "li"
+            | "listing"
+            | "marquee"
+            | "object"
+            | "pre"
+            | "select"
+            | "table"
+            | "textarea"
+            | "wbr"
+            | "xmp"
+    )
+}
+
+impl HtmlContextStack {
+    fn in_foreign_namespace(&self) -> bool {
+        matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
     }
 
-    fn append_based_on_parent_node(
-        &self,
-        element: &TitleHandle,
-        prev_element: &TitleHandle,
-        child: NodeOrText<TitleHandle>,
-    ) {
-        let has_parent = self.nodes.borrow()[element.0].parent.is_some();
-        if has_parent {
-            self.append(element, child);
-        } else {
-            self.append(prev_element, child);
-        }
+    fn in_template(&self) -> bool {
+        !self.template_indices.is_empty()
     }
 
-    fn append_doctype_to_document(
-        &self,
-        _name: StrTendril,
-        _public_id: StrTendril,
-        _system_id: StrTendril,
-    ) {
-    }
-
-    fn get_template_contents(&self, target: &TitleHandle) -> TitleHandle {
-        if let Some(existing) = self.nodes.borrow()[target.0].template_contents.get() {
-            return TitleHandle(existing);
-        }
-        let fragment = self.push(Node {
-            parent: Some(target.0),
-            name: Self::unnamed(),
-            fragment: true,
-            template_contents: Cell::new(None),
-            mathml_integration_point: false,
-        });
-        self.nodes.borrow_mut()[target.0]
-            .template_contents
-            .set(Some(fragment.0));
-        fragment
-    }
-
-    fn same_node(&self, x: &TitleHandle, y: &TitleHandle) -> bool {
-        x.0 == y.0
-    }
-
-    fn set_quirks_mode(&self, _mode: QuirksMode) {}
-
-    fn append_before_sibling(&self, sibling: &TitleHandle, new_node: NodeOrText<TitleHandle>) {
-        // The insertion point is the sibling's parent. A text node there
-        // is title text exactly when `append` would call it one.
-        let parent = self.nodes.borrow()[sibling.0].parent;
-        let Some(parent) = parent else { return };
-        match new_node {
-            NodeOrText::AppendText(t) => {
-                self.append(&TitleHandle(parent), NodeOrText::AppendText(t))
+    fn push_frame(&mut self, frame: HtmlContextFrame) {
+        let idx = self.stack.len();
+        match &frame {
+            HtmlContextFrame::HtmlTemplate => {
+                self.template_indices.push(idx);
+                self.html_indices.push(idx);
             }
-            NodeOrText::AppendNode(handle) => self.append_node(TitleHandle(parent), handle),
+            HtmlContextFrame::Foreign { name, .. } => {
+                self.foreign_indices.push(idx);
+                self.foreign_positions
+                    .entry(name.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            HtmlContextFrame::HtmlInForeign(name) => {
+                self.html_indices.push(idx);
+                self.html_in_foreign_positions
+                    .entry(name.clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        self.stack.push(frame);
+    }
+
+    fn pop_frame(&mut self) {
+        let Some(frame) = self.stack.pop() else {
+            return;
+        };
+        match frame {
+            HtmlContextFrame::HtmlTemplate => {
+                self.template_indices.pop();
+                self.html_indices.pop();
+            }
+            HtmlContextFrame::Foreign { name, .. } => {
+                self.foreign_indices.pop();
+                if let Some(positions) = self.foreign_positions.get_mut(&name) {
+                    positions.pop();
+                    if positions.is_empty() {
+                        self.foreign_positions.remove(&name);
+                    }
+                }
+            }
+            HtmlContextFrame::HtmlInForeign(name) => {
+                self.html_indices.pop();
+                if let Some(positions) = self.html_in_foreign_positions.get_mut(&name) {
+                    positions.pop();
+                    if positions.is_empty() {
+                        self.html_in_foreign_positions.remove(&name);
+                    }
+                }
+            }
         }
     }
 
-    fn add_attrs_if_missing(&self, _target: &TitleHandle, _attrs: Vec<Attribute>) {}
-
-    fn remove_from_parent(&self, target: &TitleHandle) {
-        let mut nodes = self.nodes.borrow_mut();
-        nodes[target.0].parent = None;
-        nodes[target.0].fragment = false;
+    fn pop_to(&mut self, len: usize) {
+        while self.stack.len() > len {
+            self.pop_frame();
+        }
     }
 
-    fn reparent_children(&self, _node: &TitleHandle, _new_parent: &TitleHandle) {
-        // The sink keeps no child lists — the only capture state is the
-        // title's text buffer and its fragment ancestry, both fixed at
-        // append time — so a structural move of an element's children has
-        // nothing to update.
+    fn push_template(&mut self) {
+        self.push_frame(HtmlContextFrame::HtmlTemplate);
     }
 
-    fn is_mathml_annotation_xml_integration_point(&self, handle: &TitleHandle) -> bool {
-        self.nodes.borrow()[handle.0].mathml_integration_point
+    fn push_foreign_root(&mut self, ns: ForeignNs, name: LocalName) {
+        self.push_frame(HtmlContextFrame::Foreign {
+            ns,
+            name,
+            integration: IntegrationPoint::None,
+        });
     }
 
-    fn pop(&self, node: &TitleHandle) {
-        if self.title.get() == Some(node.0) {
-            self.closed.set(true);
+    fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
+        if !self.foreign_indices.is_empty() && !is_html_void_tag(&name) {
+            self.push_frame(HtmlContextFrame::HtmlInForeign(name));
+        }
+    }
+
+    fn is_foreign_token(&self, token: &Token) -> bool {
+        let Some(HtmlContextFrame::Foreign { integration, .. }) = self.stack.last() else {
+            return false;
+        };
+        match integration {
+            IntegrationPoint::None => true,
+            IntegrationPoint::SvgHtml | IntegrationPoint::MathMlHtmlXml => !matches!(
+                token,
+                Token::CharacterTokens(_)
+                    | Token::NullCharacterToken
+                    | Token::TagToken(Tag {
+                        kind: TagKind::StartTag,
+                        ..
+                    })
+            ),
+            IntegrationPoint::MathMlText => match token {
+                Token::CharacterTokens(_) | Token::NullCharacterToken => false,
+                Token::TagToken(Tag {
+                    kind: TagKind::StartTag,
+                    name,
+                    ..
+                }) => matches!(&**name, "mglyph" | "malignmark"),
+                _ => true,
+            },
+            IntegrationPoint::MathMlOtherXml => !matches!(
+                token,
+                Token::TagToken(Tag {
+                    kind: TagKind::StartTag,
+                    name,
+                    ..
+                }) if &**name == "svg"
+            ),
+        }
+    }
+
+    fn breakout_foreign(&mut self) {
+        while matches!(
+            self.stack.last(),
+            Some(HtmlContextFrame::Foreign {
+                integration: IntegrationPoint::None
+                    | IntegrationPoint::MathMlHtmlXml
+                    | IntegrationPoint::MathMlOtherXml,
+                ..
+            })
+        ) {
+            self.pop_frame();
+        }
+    }
+
+    /// Process a tag when [`Self::is_foreign_token`] returned `true`.
+    /// Returns `None` if consumed in foreign content, or `Some(tag)` when HTML5
+    /// rules break out of foreign content or reprocess the tag in HTML.
+    fn process_foreign_tag(&mut self, tag: Tag) -> Option<Tag> {
+        if tag.kind == TagKind::StartTag {
+            if is_foreign_breakout_start_tag(&tag) {
+                self.breakout_foreign();
+                return Some(tag);
+            }
+            if !tag.self_closing
+                && let Some(&HtmlContextFrame::Foreign { ns, .. }) = self.stack.last()
+            {
+                let integration = foreign_integration_point(ns, &tag);
+                self.push_frame(HtmlContextFrame::Foreign {
+                    ns,
+                    name: tag.name,
+                    integration,
+                });
+            }
+            return None;
+        }
+
+        if matches!(&*tag.name, "br" | "p") {
+            self.breakout_foreign();
+            return Some(tag);
+        }
+
+        let top_html = self.html_indices.last().copied();
+        if let Some(idx) = self
+            .foreign_positions
+            .get(&tag.name)
+            .and_then(|v| v.last())
+            .copied()
+            && top_html.is_none_or(|h| idx > h)
+        {
+            self.pop_to(idx);
+            return None;
+        }
+        // Unmatched foreign end tag: walk reached an HTML element (either an
+        // explicit frame or the implicit document `body`), so reprocess in HTML.
+        Some(tag)
+    }
+
+    fn process_html_end_tag(&mut self, name: &LocalName) {
+        if &**name == "template" {
+            if let Some(&idx) = self.template_indices.last() {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if !self.foreign_indices.is_empty() {
+            let barrier = self
+                .foreign_indices
+                .last()
+                .copied()
+                .into_iter()
+                .chain(self.template_indices.last().copied())
+                .max();
+            if let Some(idx) = self
+                .html_in_foreign_positions
+                .get(name)
+                .and_then(|v| v.last())
+                .copied()
+                && barrier.is_none_or(|b| idx > b)
+            {
+                self.pop_to(idx);
+            }
+        }
+    }
+}
+
+impl TitleScanState {
+    fn process_html_tag(
+        &mut self,
+        tag: Tag,
+        capturing: &Cell<bool>,
+        done: &Cell<bool>,
+    ) -> TokenSinkResult<()> {
+        if tag.kind == TagKind::EndTag {
+            match &*tag.name {
+                "br" => {
+                    if !self.context.in_template() {
+                        self.in_body = true;
+                        self.frameset_ok = false;
+                    }
+                }
+                "head" => {}
+                _ => self.context.process_html_end_tag(&tag.name),
+            }
+            return TokenSinkResult::Continue;
+        }
+
+        let in_template = self.context.in_template();
+        let name = &*tag.name;
+        match name {
+            "frameset" => {
+                if !in_template && (!self.in_body || self.frameset_ok) {
+                    done.set(true);
+                }
+                return TokenSinkResult::Continue;
+            }
+            "template" => {
+                self.frameset_ok = false;
+                self.context.push_template();
+                return TokenSinkResult::Continue;
+            }
+            "title" => {
+                if !in_template && self.title.is_none() {
+                    self.title = Some(String::new());
+                    capturing.set(true);
+                }
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::Rcdata);
+            }
+            "script" => {
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::ScriptData);
+            }
+            "style" | "noscript" | "noframes" => {
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::Rawtext);
+            }
+            "noembed" => {
+                if !in_template {
+                    self.in_body = true;
+                }
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::Rawtext);
+            }
+            "iframe" | "xmp" => {
+                if !in_template {
+                    self.in_body = true;
+                    self.frameset_ok = false;
+                }
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::Rawtext);
+            }
+            "textarea" => {
+                if !in_template {
+                    self.in_body = true;
+                    self.frameset_ok = false;
+                }
+                self.in_rawtext = true;
+                return TokenSinkResult::RawData(RawKind::Rcdata);
+            }
+            "plaintext" => {
+                done.set(true);
+                return TokenSinkResult::Plaintext;
+            }
+            "svg" | "math" => {
+                if !in_template {
+                    self.in_body = true;
+                }
+                if !tag.self_closing {
+                    let ns = if name == "svg" {
+                        ForeignNs::Svg
+                    } else {
+                        ForeignNs::MathMl
+                    };
+                    self.context.push_foreign_root(ns, tag.name);
+                }
+                return TokenSinkResult::Continue;
+            }
+            _ => {}
+        }
+
+        if !in_template
+            && !matches!(
+                name,
+                "html" | "head" | "base" | "basefont" | "bgsound" | "link" | "meta"
+            )
+        {
+            self.in_body = true;
+            if name == "input" {
+                if !is_hidden_input(&tag) {
+                    self.frameset_ok = false;
+                }
+            } else if clears_frameset_ok(name) {
+                self.frameset_ok = false;
+            }
+        }
+
+        self.context.push_html_element_if_in_foreign(tag.name);
+
+        TokenSinkResult::Continue
+    }
+}
+
+impl TokenSink for TitleTokenSink {
+    type Handle = ();
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.state.borrow().context.in_foreign_namespace()
+    }
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        if self.done.get() {
+            return TokenSinkResult::Continue;
+        }
+        let mut state = self.state.borrow_mut();
+        if state.in_rawtext {
+            match token {
+                Token::CharacterTokens(text) => {
+                    if self.capturing.get()
+                        && let Some(buf) = state.title.as_mut()
+                    {
+                        buf.push_str(&text);
+                    }
+                }
+                Token::NullCharacterToken => {
+                    if self.capturing.get()
+                        && let Some(buf) = state.title.as_mut()
+                    {
+                        buf.push('\u{fffd}');
+                    }
+                }
+                Token::TagToken(Tag {
+                    kind: TagKind::EndTag,
+                    ..
+                }) => {
+                    state.in_rawtext = false;
+                    if self.capturing.get() {
+                        self.capturing.set(false);
+                        self.done.set(true);
+                    }
+                }
+                _ => {}
+            }
+            return TokenSinkResult::Continue;
+        }
+
+        let foreign = state.context.is_foreign_token(&token);
+        match token {
+            Token::CharacterTokens(text) => {
+                if !state.context.in_template() && any_not_html_whitespace(&text) {
+                    if !foreign {
+                        state.in_body = true;
+                    }
+                    state.frameset_ok = false;
+                }
+                TokenSinkResult::Continue
+            }
+            Token::TagToken(tag) => {
+                let html_tag = if foreign {
+                    state.context.process_foreign_tag(tag)
+                } else {
+                    Some(tag)
+                };
+                match html_tag {
+                    Some(tag) => state.process_html_tag(tag, &self.capturing, &self.done),
+                    None => TokenSinkResult::Continue,
+                }
+            }
+            Token::CommentToken(_)
+            | Token::DoctypeToken(_)
+            | Token::NullCharacterToken
+            | Token::EOFToken
+            | Token::ParseError(_) => TokenSinkResult::Continue,
         }
     }
 }
@@ -9666,5 +10702,504 @@ mod tests {
             err.to_string().contains("decompression limit exceeded"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn zip_parts_deduplicates_repeated_eocd_candidates_and_caps_amplification() {
+        // Build a valid minimal DOCX with 50 entries and append 200 valid
+        // duplicate EOCD records whose comments swallow later records.
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            (
+                "[Content_Types].xml".into(),
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_vec(),
+            ),
+            (
+                "_rels/.rels".into(),
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_vec(),
+            ),
+            (
+                "word/document.xml".into(),
+                br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#.to_vec(),
+            ),
+        ];
+        for i in 0..47 {
+            entries.push((format!("junk/{i}.bin"), vec![b'x']));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let base_zip = zip_of(&refs);
+        let cd_offset = base_zip
+            .windows(4)
+            .position(|w| w == ZIP_CENTRAL_SIG)
+            .expect("central directory signature present");
+        let records = entries.len() as u16;
+        let mut tail = Vec::new();
+        for _ in 0..200 {
+            let mut rec = Vec::with_capacity(22 + tail.len());
+            rec.extend_from_slice(&ZIP_EOCD_SIG);
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(&records.to_le_bytes());
+            rec.extend_from_slice(&records.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+            rec.extend_from_slice(&(tail.len() as u16).to_le_bytes());
+            rec.extend_from_slice(&tail);
+            tail = rec;
+        }
+        let mut duplicated = base_zip.clone();
+        duplicated.extend_from_slice(&tail);
+
+        // Deduplication yields exactly the 50 unique entries, not 201 * 50.
+        let parts = zip_parts(&duplicated).unwrap().unwrap();
+        assert_eq!(parts.len(), entries.len());
+        let converted = to_markdown(duplicated, None, Some("docx"), Backend::Oxide, None).unwrap();
+        assert!(converted.output.contains("hello"), "{}", converted.output);
+
+        // Varying-delta EOCD records targeting the same CD with distinct
+        // prepend offsets cannot amplify past the cumulative record budget.
+        let mut varying_tail = Vec::new();
+        for delta in 1u32..=120 {
+            let stated_offset = (cd_offset as u32).saturating_sub(delta);
+            let mut rec = Vec::with_capacity(22 + varying_tail.len());
+            rec.extend_from_slice(&ZIP_EOCD_SIG);
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(&records.to_le_bytes());
+            rec.extend_from_slice(&records.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&stated_offset.to_le_bytes());
+            rec.extend_from_slice(&(varying_tail.len() as u16).to_le_bytes());
+            rec.extend_from_slice(&varying_tail);
+            varying_tail = rec;
+        }
+        let mut hostile = base_zip;
+        hostile.extend_from_slice(&varying_tail);
+        let err = zip_parts(&hostile)
+            .err()
+            .expect("excessive varying-delta EOCDs must fail closed");
+        assert!(
+            err.to_string().contains("central-directory audit budget"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sniff_bounds_zip_metadata_decompression_while_preserving_large_body_ooxml() {
+        // Oversized deflated `mimetype` (> 4 KiB cap, even when declaring a
+        // tiny uncompressed size): sniff returns None without inflating the
+        // full payload.
+        let big_mime = vec![b'a'; 16 * 1024];
+        let mime_bomb = zip_container(&[("mimetype", 8, &big_mime, Some(100))]);
+        assert_eq!(sniff(&mime_bomb), None);
+
+        // Oversized deflated `[Content_Types].xml` (> 2 MiB cap, even when
+        // declaring a tiny uncompressed size): sniff returns None without
+        // inflating past the sniff cap.
+        let big_ct = vec![b' '; 3 * 1024 * 1024];
+        let ct_bomb = zip_container(&[
+            (
+                "_rels/.rels",
+                0,
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                None,
+            ),
+            ("[Content_Types].xml", 8, &big_ct, Some(100)),
+        ]);
+        assert_eq!(sniff(&ct_bomb), None);
+
+        // Legitimate DOCX with a > 3 MiB deflated `word/document.xml` body
+        // still sniffs as "docx" because metadata resolves it without
+        // inflating the document body.
+        let big_body = vec![b'x'; 3 * 1024 * 1024];
+        let large_docx = zip_container(&[
+            (
+                "[Content_Types].xml",
+                0,
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+                None,
+            ),
+            (
+                "_rels/.rels",
+                0,
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                None,
+            ),
+            ("word/document.xml", 8, &big_body, Some(3 * 1024 * 1024)),
+        ]);
+        assert_eq!(sniff(&large_docx), Some("docx"));
+    }
+
+    #[test]
+    fn structure_docx_assigns_section_indices_monotonically_across_many_breaks() {
+        let count = 2_000usize;
+        let mut body = String::from(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        for _ in 0..count {
+            body.push_str(
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>p</w:t></w:r></w:p>"#,
+            );
+        }
+        body.push_str("</w:body></w:document>");
+        let docx = zip_of(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            ("word/document.xml", body.as_bytes()),
+        ]);
+        let report = structure_of("sections.docx", &docx);
+        let StructurePayload::Docx(payload) = report.payload else {
+            panic!("docx payload expected");
+        };
+        assert_eq!(payload.sections, count + 1);
+        assert_eq!(payload.section_breaks.len(), count);
+        assert_eq!(payload.blocks.len(), count);
+        for (idx, block) in payload.blocks.iter().enumerate() {
+            assert_eq!(block.index, idx);
+            assert_eq!(block.section, idx);
+        }
+    }
+
+    #[test]
+    fn structure_html_flags_entries_truncated_when_dom_depth_exceeds_limit() {
+        let deep_html = format!(
+            "<html><body><p>SHALLOW</p>{}<h1>DEEPMARK</h1>{}</body></html>",
+            "<div>".repeat(1100),
+            "</div>".repeat(1100)
+        );
+        let report = structure_of("deep.html", deep_html.as_bytes());
+        let StructurePayload::Html(payload) = report.payload else {
+            panic!("html payload expected");
+        };
+        assert!(
+            payload.entries_truncated,
+            "content dropped past depth 1024 must set entries_truncated=true"
+        );
+
+        let shallow_html = format!(
+            "<html><body><p>SHALLOW</p>{}<h1>DEEPMARK</h1>{}</body></html>",
+            "<div>".repeat(10),
+            "</div>".repeat(10)
+        );
+        let shallow = structure_of("shallow.html", shallow_html.as_bytes());
+        let StructurePayload::Html(shallow_payload) = shallow.payload else {
+            panic!("html payload expected");
+        };
+        assert!(!shallow_payload.entries_truncated);
+        assert!(
+            shallow_payload
+                .nodes
+                .iter()
+                .any(|n| n.text.as_deref() == Some("DEEPMARK"))
+        );
+    }
+
+    #[test]
+    fn unclosed_script_and_style_never_leak_and_non_html_contexts_stay_intact() {
+        let cases = [
+            ("script", "<script>", r#"var secret = "S3CR3T";"#),
+            (
+                "script",
+                "<SCRIPT type=\"module\">",
+                r#"var secret = "S3CR3T";"#,
+            ),
+            ("script", "<script/>", r#"var secret = "S3CR3T";"#),
+            ("style", "<style>", ".S3CR3T{color:red}"),
+            ("style", "<STYLE media=\"screen\">", ".S3CR3T{color:red}"),
+            ("script", "<math><mtext><script>", "var S3CR3T = 1;"),
+            ("style", "<math><mtext><style>", ".S3CR3T{color:red}"),
+            (
+                "script",
+                r#"<math><annotation-xml encoding="text/html"><script>"#,
+                "var S3CR3T = 1;",
+            ),
+            (
+                "style",
+                r#"<math><annotation-xml encoding="text/html"><style>"#,
+                ".S3CR3T{color:red}",
+            ),
+            ("script", "<svg><foreignObject><script>", "var S3CR3T = 1;"),
+            ("style", "<svg><foreignObject><style>", ".S3CR3T{color:red}"),
+        ];
+        for (tag, open, payload) in cases {
+            let html = format!(
+                "<html><head><title>T</title></head><body><p>before</p>{open}{payload}<p>after</p></body></html>"
+            );
+            let md = to_markdown(
+                html.as_bytes().to_vec(),
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+            )
+            .unwrap()
+            .output;
+            assert!(
+                !md.contains("S3CR3T"),
+                "{open}: leaked into to_markdown: {md:?}"
+            );
+            assert!(
+                md.contains("before"),
+                "{open}: dropped preceding content: {md:?}"
+            );
+
+            let txt = to_text(
+                html.as_bytes().to_vec(),
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+            )
+            .unwrap()
+            .output;
+            assert!(
+                !txt.contains("S3CR3T"),
+                "{open}: leaked into to_text: {txt:?}"
+            );
+
+            let excl = [tag.to_string()];
+            let extracted = html_extract(
+                html.as_bytes().to_vec(),
+                None,
+                ConvertOptions {
+                    exclude_tags: Some(&excl),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(extracted.title.as_deref(), Some("T"));
+            assert!(
+                !extracted.markdown.contains("S3CR3T"),
+                "{open}: leaked into html_extract: {:?}",
+                extracted.markdown
+            );
+
+            let structure = structure_of("page.html", html.as_bytes());
+            let StructurePayload::Html(doc) = structure.payload else {
+                panic!("html payload expected");
+            };
+            assert!(
+                !doc.nodes
+                    .iter()
+                    .filter_map(|n| n.text.as_deref())
+                    .any(|t| t.contains("S3CR3T")),
+                "{open}: leaked into document_structure"
+            );
+        }
+
+        // Non-rawtext contexts containing literal `<script>` must not close or
+        // drop subsequent body content.
+        for benign in [
+            "<html><body><!-- <script> --><p>kept</p></body></html>",
+            "<html><body><p title=\"<script>\">kept</p></body></html>",
+            "<html><body><textarea><script></textarea><p>kept</p></body></html>",
+        ] {
+            let md = to_markdown(
+                benign.as_bytes().to_vec(),
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+            )
+            .unwrap()
+            .output;
+            assert!(md.contains("kept"), "{benign}: lost body content: {md:?}");
+        }
+    }
+
+    #[test]
+    fn valid_zero_slide_pptx_converts_on_all_backends_while_dangling_slides_refuse() {
+        let make_pptx = |pres_xml: &[u8]| -> Vec<u8> {
+            zip_of(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                ("ppt/presentation.xml", pres_xml),
+            ])
+        };
+
+        let absent_list = make_pptx(
+            br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+        );
+        let empty_list = make_pptx(
+            br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst/></p:presentation>"#,
+        );
+
+        for deck in [&absent_list, &empty_list] {
+            for backend in [Backend::Auto, Backend::Anydoc, Backend::Oxide] {
+                let md = to_markdown(deck.clone(), None, None, backend, None).unwrap();
+                assert_eq!((md.format, md.output.as_str()), ("pptx", ""));
+                let txt = to_text(deck.clone(), None, None, backend, None).unwrap();
+                assert_eq!((txt.format, txt.output.as_str()), ("pptx", ""));
+            }
+        }
+
+        // A deck whose slide list references a missing relationship is
+        // genuinely malformed and must still be refused on the default lane.
+        let dangling = make_pptx(
+            br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId999"/></p:sldIdLst></p:presentation>"#,
+        );
+        assert!(to_markdown(dangling, None, None, Backend::Auto, None).is_err());
+
+        // A deck with an absent/empty slide list whose
+        // `ppt/_rels/presentation.xml.rels` still carries a dangling slide
+        // relationship (Transitional or Strict) is corrupt and must be refused
+        // instead of silently returning empty output.
+        let make_pptx_with_rels = |pres_xml: &[u8], pres_rels: &[u8]| -> Vec<u8> {
+            zip_of(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                ("ppt/presentation.xml", pres_xml),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+            ])
+        };
+
+        let empty_pres = br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#;
+
+        for (label, slide_rel_type) in [
+            (
+                "transitional",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+            ),
+            (
+                "strict",
+                "http://purl.oclc.org/ooxml/officeDocument/relationships/slide",
+            ),
+        ] {
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{slide_rel_type}" Target="slides/slide1.xml"/></Relationships>"#
+            );
+            let corrupt = make_pptx_with_rels(empty_pres, rels.as_bytes());
+            for backend in [Backend::Auto, Backend::Anydoc] {
+                assert!(
+                    to_markdown(corrupt.clone(), None, None, backend, None).is_err(),
+                    "{label}: dangling slide relationship must refuse on {backend:?}"
+                );
+                assert!(
+                    to_text(corrupt.clone(), None, None, backend, None).is_err(),
+                    "{label}: dangling slide relationship must refuse to_text on {backend:?}"
+                );
+            }
+        }
+
+        // Valid empty presentation carrying only non-slide relationships
+        // (such as a theme or presentation properties) still converts cleanly.
+        let non_slide_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/></Relationships>"#;
+        let valid_with_rels = make_pptx_with_rels(empty_pres, non_slide_rels);
+        for backend in [Backend::Auto, Backend::Anydoc, Backend::Oxide] {
+            let md = to_markdown(valid_with_rels.clone(), None, None, backend, None).unwrap();
+            assert_eq!((md.format, md.output.as_str()), ("pptx", ""));
+        }
+    }
+
+    #[test]
+    fn html_title_handles_deeply_nested_elements_in_linear_time() {
+        let deep = format!("{}<title>Deep Title</title>", "<div>".repeat(100_000));
+        assert_eq!(title_of(&deep), Some("Deep Title".to_string()));
+
+        // Mismatched end tags beneath deeply nested HTML inside a foreign
+        // integration point also stay strictly linear.
+        let deep_foreign = format!(
+            "<math><mtext>{}{}</mtext></math><title>After Foreign</title>",
+            "<div>".repeat(20_000),
+            "</span>".repeat(20_000),
+        );
+        assert_eq!(title_of(&deep_foreign), Some("After Foreign".to_string()));
+    }
+
+    #[test]
+    fn oxide_xlsx_compacts_sparse_empty_columns_without_altering_dense_sheets() {
+        let build_xlsx = |sheet_rows: &str| -> Vec<u8> {
+            let main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+            let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            let ct = "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
+            let root_rels = format!(
+                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+            );
+            let wb = format!(
+                "<?xml version=\"1.0\"?><workbook xmlns=\"{main_ns}\" xmlns:r=\"{rel_ns}\"><sheets><sheet name=\"Sparse\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+            );
+            let wb_rels = format!(
+                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{rel_ns}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+            );
+            let sheet = format!(
+                "<?xml version=\"1.0\"?><worksheet xmlns=\"{main_ns}\"><sheetData>{sheet_rows}</sheetData></worksheet>"
+            );
+            zip_of(&[
+                ("[Content_Types].xml", ct.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("xl/workbook.xml", wb.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+            ])
+        };
+
+        // 800 rows whose only populated cell sits in column XFD (column 16,384).
+        let mut xfd_only_rows = String::new();
+        for r in 1..=800 {
+            xfd_only_rows.push_str(&format!(
+                "<row r=\"{r}\"><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>v{r}</t></is></c></row>"
+            ));
+        }
+        let xfd_only = build_xlsx(&xfd_only_rows);
+        let md = to_markdown(xfd_only, None, Some("xlsx"), Backend::Oxide, None)
+            .unwrap()
+            .output;
+        assert!(
+            md.len() < 32_768,
+            "sparse XFD sheet expanded unexpectedly to {} bytes",
+            md.len()
+        );
+        assert!(md.contains("| v1 |"));
+        assert!(md.contains("| v800 |"));
+
+        // Sparse interior gap: column A and column XFD populated across 800 rows.
+        let mut gap_rows = String::new();
+        for r in 1..=800 {
+            gap_rows.push_str(&format!(
+                "<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>left{r}</t></is></c><c r=\"XFD{r}\" t=\"inlineStr\"><is><t>right{r}</t></is></c></row>"
+            ));
+        }
+        let gap_xlsx = build_xlsx(&gap_rows);
+        let gap_md = to_markdown(gap_xlsx, None, Some("xlsx"), Backend::Oxide, None)
+            .unwrap()
+            .output;
+        assert!(
+            gap_md.len() < 65_536,
+            "sparse A+XFD sheet expanded unexpectedly to {} bytes",
+            gap_md.len()
+        );
+        assert!(gap_md.contains("| left1 | right1 |"));
+        assert!(gap_md.contains("| left800 | right800 |"));
+
+        // Normal dense sheet with a single empty spacer column B stays intact.
+        let dense_xlsx = build_xlsx(
+            "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H1</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>H3</t></is></c></row>\
+             <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>c</t></is></c></row>",
+        );
+        let dense_md = to_markdown(dense_xlsx, None, Some("xlsx"), Backend::Oxide, None)
+            .unwrap()
+            .output;
+        assert!(dense_md.contains("| H1 |  | H3 |"), "{dense_md:?}");
+        assert!(dense_md.contains("| a |  | c |"), "{dense_md:?}");
     }
 }

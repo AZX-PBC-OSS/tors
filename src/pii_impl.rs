@@ -837,6 +837,94 @@ fn has_separator_in(text: &str, start: usize, end: usize) -> bool {
     text[start..end].chars().any(is_phone_separator)
 }
 
+/// Parse a two-digit ASCII slice into its decimal value.
+#[inline]
+fn parse_two_ascii_digits(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() == 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() {
+        Some((bytes[0] - b'0') * 10 + (bytes[1] - b'0'))
+    } else {
+        None
+    }
+}
+
+/// Whether `s` spells an ISO/log calendar date + hour prefix (`YYYY-MM-DD HH`
+/// or `YYYY.MM.DD HH`, with one or more spaces before the two-digit hour):
+/// ten digits with valid month (`01..=12`), day (`01..=31`), and hour
+/// (`00..=23`). No NANP phone number groups as 4-2-2-2.
+fn is_iso_date_hour(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 13 || !b[0..4].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let sep = b[4];
+    if sep != b'-' && sep != b'.' {
+        return false;
+    }
+    let Some(month) = parse_two_ascii_digits(&b[5..7]) else {
+        return false;
+    };
+    if b[7] != sep || !(1..=12).contains(&month) {
+        return false;
+    }
+    let Some(day) = parse_two_ascii_digits(&b[8..10]) else {
+        return false;
+    };
+    if !(1..=31).contains(&day) {
+        return false;
+    }
+    let hour_start = b.len() - 2;
+    if hour_start <= 10 || !b[10..hour_start].iter().all(|&c| c == b' ') {
+        return false;
+    }
+    parse_two_ascii_digits(&b[hour_start..]).is_some_and(|hour| hour <= 23)
+}
+
+/// Whether `s` is an ASCII TCP/UDP port number (`0..=65535`, 1..=5 digits).
+fn is_ascii_port(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 5 || !b.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut value = 0u32;
+    for &c in b {
+        value = value * 10 + u32::from(c - b'0');
+    }
+    value <= 65_535
+}
+
+/// Whether a domestic phone candidate is actually a non-phone technical shape
+/// that carries ten (or eleven `1`-led) digits with separators:
+/// - an ISO/log timestamp prefix (`YYYY-MM-DD HH`, optionally preceded by a
+///   single `1 ` line/count prefix),
+/// - a dotted-quad IPv4 address or netmask (`255.255.255.0`), or
+/// - a dotted-quad IPv4 address followed by space(s) and a port (`127.0.0.1 8080`).
+///
+/// Leading absorbed structural separators (`-`, `.`, `(`, `)`) are trimmed
+/// before inspection so parenthesised timestamps and netmasks are excluded too.
+fn is_non_phone_domestic_shape(candidate: &str) -> bool {
+    let core = candidate.trim_start_matches(['-', '.', '(', ')', ' ']);
+    if is_iso_date_hour(core) {
+        return true;
+    }
+    if let Some(rest) = core.strip_prefix('1') {
+        let trimmed = rest.trim_start_matches(' ');
+        if trimmed.len() < rest.len() && is_iso_date_hour(trimmed) {
+            return true;
+        }
+    }
+    if ipv4(core) {
+        return true;
+    }
+    if let Some(sp) = core.find(' ') {
+        let ip_part = &core[..sp];
+        let port_part = core[sp..].trim_start_matches(' ');
+        if ipv4(ip_part) && is_ascii_port(port_part) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The width cut's group re-scan: a maximal un-plussed run wider than
 /// the NANP shapes may be several numbers BRIDGED by a space
 /// (`415-555-2671 415-555-2672`) — the single-run width test spends
@@ -917,7 +1005,10 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                 }
                 let clean_start =
                     s == 0 || !matches!(bytes[s - 1], b'~' | b'a'..=b'f') || token_ends_at(text, s);
-                if has_separator_in(text, s, i) && clean_start {
+                if has_separator_in(text, s, i)
+                    && clean_start
+                    && !is_non_phone_domestic_shape(&text[s..i])
+                {
                     spans.push((s, i));
                 }
                 // Spent: the next group starts past the bridge spaces.
@@ -1093,7 +1184,10 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
             let clean_start = match_start == 0
                 || !matches!(bytes[match_start - 1], b'~' | b'a'..=b'f')
                 || token_ends_at(text, match_start);
-            if nanp_shape && clean_start && has_separator_in(text, match_start, run.last_digit_end)
+            if nanp_shape
+                && clean_start
+                && has_separator_in(text, match_start, run.last_digit_end)
+                && !is_non_phone_domestic_shape(&text[match_start..run.last_digit_end])
             {
                 Some((match_start, run.last_digit_end))
             } else {
@@ -2289,6 +2383,7 @@ fn is_key_anchor(b: u8) -> bool {
             | b'h'
             | b'S'
             | b'B'
+            | b'b'
             | b'x'
             | b'X'
             | b'y'
@@ -2297,23 +2392,34 @@ fn is_key_anchor(b: u8) -> bool {
     )
 }
 
-/// The JWT family at one position: the literal marker `Bearer eyJ`,
-/// then the segment grammar — three MAXIMAL `[A-Za-z0-9_-]+` runs
-/// separated by single dots, the marker having consumed the first
-/// segment's `eyJ` head (so the grammar's one-or-more needs at least one
-/// more charset char before the first dot: the degenerate
+/// The JWT family at one position: the HTTP `Bearer` auth-scheme
+/// (case-insensitive per RFC 7235) followed by one or more ASCII whitespace
+/// bytes (`[ \t\r\n]+`) and `eyJ`, then the segment grammar — three MAXIMAL
+/// `[A-Za-z0-9_-]+` runs separated by single dots, the marker having consumed
+/// the first segment's `eyJ` head (so the grammar's one-or-more needs at least
+/// one more charset char before the first dot: the degenerate
 /// `Bearer eyJ.a.b` is a non-match, and a second dot after a segment
 /// ends the match attempt — an empty segment never matches). A bare
 /// `eyJ` never matches anywhere: the family is MARKER-SCOPED because one
 /// consumer's API legitimately carries eyJ-shaped non-secret cursors,
 /// and redacting those would destroy the diagnostic this scrubber
 /// exists to preserve. Returns the match END on success.
-fn jwt_match_at(bytes: &[u8], start: usize) -> Option<usize> {
-    const MARKER: &[u8] = b"Bearer eyJ";
-    if !bytes[start..].starts_with(MARKER) {
+pub(crate) fn jwt_match_at(bytes: &[u8], start: usize) -> Option<usize> {
+    const SCHEME: &[u8] = b"Bearer";
+    const HEADER: &[u8] = b"eyJ";
+    let scheme_end = start.checked_add(SCHEME.len())?;
+    let scheme = bytes.get(start..scheme_end)?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
         return None;
     }
-    let mut i = start + MARKER.len();
+    let mut i = scheme_end;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i == scheme_end || !bytes[i..].starts_with(HEADER) {
+        return None;
+    }
+    i += HEADER.len();
     for seg in 0..3 {
         let run_start = i;
         while i < bytes.len() && is_key_tail_byte(bytes[i]) {
@@ -2858,7 +2964,7 @@ fn keys_pass_impl<'a>(
             }
             // A too-short tail falls through to the shorter heads.
         }
-        if hit.is_none() && b == b'B' {
+        if hit.is_none() && matches!(b, b'B' | b'b') {
             hit = jwt_match_at(bytes, pos).map(|end| (KeyFamily::Jwt, b"Bearer".len(), end));
         }
         if hit.is_none() && matches!(b, b'x' | b'X') {
@@ -6558,6 +6664,104 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 matches!(scrub_pii(&flood, rules, ""), Cow::Borrowed(_)),
                 "a hard-negative flood matched: {:?}",
                 &flood[..flood.len().min(48)]
+            );
+        }
+    }
+
+    #[test]
+    fn domestic_phone_preserves_timestamps_ipv4_netmasks_and_ip_port_pairs() {
+        let phone_only = PiiRules {
+            email: false,
+            phone: true,
+            keys: false,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
+        };
+        let cases = [
+            "2024-01-15 12:34:56",
+            "2024-01-15 12:34:56,789",
+            "2024-01-15 12:34:56.789",
+            "2024-01-15 12:34:56+00:00",
+            "2024-01-15 12:34",
+            "2024-01-15 12",
+            "2023-12-31 23:59:59",
+            "2025-06-30 00:00:00",
+            "[2024-01-15 12:34:56]",
+            "(2024-01-15 12:34:56)",
+            "1 2024-01-15 12:34:56",
+            "127.0.0.1 8080",
+            "INFO connect 127.0.0.1 8080 failed",
+            "192.168.1.1 443",
+            "255.255.255.0",
+            "config netmask=255.255.255.0 gateway=10.0.0.1",
+            "192.168.100.10",
+        ];
+        for text in cases {
+            assert!(
+                matches!(scrub_pii(text, phone_only, ""), Cow::Borrowed(_)),
+                "phone-only misclassified {text:?}"
+            );
+            assert!(
+                matches!(scrub_pii(text, PiiRules::BOTH, ""), Cow::Borrowed(_)),
+                "default rules misclassified {text:?}"
+            );
+        }
+        // A real phone adjacent to a timestamp still redacts while the
+        // technical prefix survives byte-for-byte.
+        let bridged = "2024-01-15 12 415-555-2671";
+        let out = scrub(bridged, phone_only, "");
+        assert_eq!(
+            out,
+            format!("2024-01-15 12 ~{}", token_digest("", "415-555-2671"))
+        );
+        assert!(matches!(scrub_pii(&out, phone_only, ""), Cow::Borrowed(_)));
+
+        let log_line = "2024-01-15 12:34:56,789 INFO login user=alice@example.com ok";
+        let scrubbed_log = scrub(log_line, PiiRules::BOTH, "");
+        assert!(scrubbed_log.starts_with("2024-01-15 12:34:56,789 INFO login user=@example.com~"));
+    }
+
+    #[test]
+    fn jwt_marker_accepts_case_insensitive_bearer_and_whitespace() {
+        let keys_only = PiiRules {
+            email: false,
+            phone: false,
+            keys: true,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc";
+        let cases = [
+            ("Bearer", format!("Bearer {jwt}")),
+            ("bearer", format!("bearer {jwt}")),
+            ("BEARER", format!("BEARER {jwt}")),
+            ("bEaReR", format!("bEaReR {jwt}")),
+            ("Bearer", format!("Bearer\t{jwt}")),
+            ("Bearer", format!("Bearer  {jwt}")),
+            ("Bearer", format!("Bearer\n{jwt}")),
+            ("Bearer", format!("Bearer\r\n{jwt}")),
+        ];
+        for (scheme, text) in cases {
+            let out = scrub(&text, keys_only, "");
+            assert_eq!(
+                out,
+                format!("{scheme}~{}", token_digest("", &text)),
+                "{text:?}"
+            );
+            assert!(
+                matches!(scrub_pii(&out, keys_only, ""), Cow::Borrowed(_)),
+                "JWT token must be a fixed point: {out:?}"
+            );
+        }
+        // Glued without whitespace or behind a word character must not fire.
+        for non_match in [
+            format!("bearer{jwt}"),
+            format!("xbearer {jwt}"),
+            "bearer eyJ.a.b".to_owned(),
+        ] {
+            assert!(
+                matches!(scrub_pii(&non_match, keys_only, ""), Cow::Borrowed(_)),
+                "unexpected JWT match on {non_match:?}"
             );
         }
     }

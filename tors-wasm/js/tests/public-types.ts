@@ -2,6 +2,11 @@ import {
   CompiledKeyMatcher,
   CompiledRedactor,
   foldWithOffsets,
+  scrubLogText,
+  scrubPii,
+  scrubPiiReport,
+  scrubSecrets,
+  scrubSecretsReport,
   stripControls,
   unfoldSpans,
   type CompiledSpan,
@@ -77,8 +82,17 @@ const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
  * type-checks because both classes implement `Disposable`.
  */
 export function scrubWithHandles(): readonly string[] {
-  using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8 });
+  using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8, salt: null });
+  using defaultRedactor = CompiledRedactor.fromRules([Rule.prefix("q", ["q-"], null)], null);
   using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
+  using defaultMatcher = CompiledKeyMatcher.fromKeys(["token"], null);
+  void defaultRedactor;
+  void defaultMatcher;
+  void scrubLogText("text", null);
+  void scrubSecrets("text", null, null);
+  void scrubSecretsReport("text", null, null);
+  void scrubPii("text", null, null, null);
+  void scrubPiiReport("text", null, null, null);
 
   const report: RedactorReport = redactor.scrubReport("text");
   const matched: string | undefined = matcher.matchingKey("x.token");

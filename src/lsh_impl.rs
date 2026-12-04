@@ -126,6 +126,9 @@ pub fn lsh_candidates(signatures: &[Vec<u64>], bands: usize, rows: usize) -> Can
             sig.len()
         );
     }
+    if signatures.len() < 2 {
+        return CandidatePairs { pairs: Vec::new() };
+    }
     // Pair dedup across bands: per band, the bucket pass emits each pair
     // at most once (a band's buckets are disjoint index sets), so the
     // band's emission list needs only a sort; the ascending lists then
@@ -429,6 +432,12 @@ mod tests {
         assert_eq!(lsh_candidates(&[], 16, 8), CandidatePairs { pairs: vec![] });
         assert_eq!(
             lsh_candidates(&[vec![5u64; 128]], 16, 8),
+            CandidatePairs { pairs: vec![] }
+        );
+        // Short-circuits before the band loop: u32::MAX bands on an empty
+        // corpus must not spin O(bands).
+        assert_eq!(
+            lsh_candidates(&[], u32::MAX as usize, 1),
             CandidatePairs { pairs: vec![] }
         );
     }

@@ -1424,6 +1424,17 @@ class TestSecretRulePresets:
             "groq_key",
             "npm_token",
             "pypi_token",
+            "openai_key",
+            "anthropic_key",
+            "google_api_key",
+            "xai_key",
+            "gcp_oauth_token",
+            "azure_account_key",
+            "gitlab_token",
+            "modal_token",
+            "fireworks_key",
+            "minted_token",
+            "jwt_token",
         )
         assert tors.SECRET_RULES_ALL == (
             "aws_access_key",
@@ -1441,6 +1452,17 @@ class TestSecretRulePresets:
             "groq_key",
             "npm_token",
             "pypi_token",
+            "openai_key",
+            "anthropic_key",
+            "google_api_key",
+            "xai_key",
+            "gcp_oauth_token",
+            "azure_account_key",
+            "gitlab_token",
+            "modal_token",
+            "fireworks_key",
+            "minted_token",
+            "jwt_token",
         )
         for preset in (tors.SECRET_RULES_DEFAULT, tors.SECRET_RULES_ALL):
             assert isinstance(preset, tuple)
@@ -1618,6 +1640,41 @@ class TestMultiRuleComposition:
             text = f"AKIA{_AWS_TAIL} {_LEGACY40} {airtable}"
             names = getattr(tors, f"SECRET_RULES_{preset.upper()}")
             assert tors.scrub_secrets(text, list(names)) == tors.scrub_secrets(text, preset)
+
+    @pytest.mark.parametrize(
+        ("rule", "token", "expected_head"),
+        [
+            ("openai_key", "sk-" + _alnum(40), "sk-"),
+            ("openai_key", "sk-proj-" + _alnum(40), "sk-proj-"),
+            ("openai_key", "sk-svcacct-" + _alnum(40), "sk-svcacct-"),
+            ("anthropic_key", "sk-ant-" + _alnum(40), "sk-ant-"),
+            ("google_api_key", "AIza" + _alnum(35), "AIza"),
+            ("xai_key", "xai-" + _alnum(40), "xai-"),
+            ("gcp_oauth_token", "ya29." + _alnum(40), "ya29."),
+            ("azure_account_key", "AccountKey=" + _alnum(40), "AccountKey="),
+            ("gitlab_token", "glpat-" + _alnum(40), "glpat-"),
+            ("gitlab_token", "_gitlab_session=" + _alnum(40), "_gitlab_session="),
+            ("modal_token", "ak-" + _alnum(40), "ak-"),
+            ("fireworks_key", "fw-" + _alnum(40), "fw-"),
+            ("minted_token", "w-" + _alnum(43), "w-"),
+            ("jwt_token", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc", "Bearer"),
+            ("jwt_token", "bearer\teyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc", "bearer"),
+        ],
+    )
+    def test_shared_key_families_match_scrub_pii_under_default_and_all(
+        self, rule: str, token: str, expected_head: str
+    ) -> None:
+        expected = f"{expected_head}~{_digest('', token)}"
+        for rules in (None, "default", "all", [rule]):
+            out = tors.scrub_secrets(token, rules, salt="")
+            assert out == expected, (rule, rules, out)
+            assert tors.scrub_secrets(out, rules, salt="") is out
+        sec_rep = tors.scrub_secrets_report(token, "all", salt="")
+        pii_rep = tors.scrub_pii_report(token, ["api_keys"], salt="")
+        assert sec_rep["redacted"] == {rule: 1}
+        assert [(s["start"], s["end"]) for s in sec_rep["spans"]] == [
+            (s["start"], s["end"]) for s in pii_rep["spans"]
+        ]
 
 
 # --- the new grammars' differential lane ---------------------------------

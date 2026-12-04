@@ -5572,26 +5572,24 @@ fn convert(
 /// document with no title, an empty one, or one holding only
 /// whitespace/controls: not an error.
 ///
-/// The parse is a zero-DOM `html5ever` pass ([`documents_impl::html_title`]):
-/// the WHATWG HTML5 tree-construction algorithm, driven by a sink that
-/// captures the first HTML `<title>` element's text and nothing else.
+/// The parse is a zero-DOM `html5ever::tokenizer` pass
+/// ([`documents_impl::html_title`]): a streaming token sink that captures the
+/// first HTML `<title>` element's text in strictly O(n) time without building
+/// a DOM tree or scanning an open-element stack for ordinary HTML elements.
 /// Comments, bogus comments (`<!DOCTYPE …>`, `<?…?>`), the raw-text
 /// elements (`<script>`, `<style>`, `<noscript>`, `<textarea>`,
 /// `<xmp>`/`<iframe>`/`<noembed>`/`<noframes>`/`<plaintext>`), a `<template>`
 /// fragment, and an SVG/MathML-namespace `<title>` element never yield a
 /// document title, and the first real HTML-namespace `<title>` element in
-/// the document tree does. Foreign content is read the way a parser reads
-/// it, so a template's end tag inside foreign content ends that template
-/// and a breakout tag ends the foreign content; an HTML integration
-/// point's children are HTML again, so a `<title>` under `<foreignObject>`
-/// or `<mtext>` IS an HTML title; nor does a `<title>` token win where
-/// tree construction drops it (a frameset document can hold no title
-/// element at all). Two known limitations: html5ever 0.40 implements no "in
-/// select" insertion mode, so a `<title>` token inside a `<select>`
-/// becomes the document's title where a browser drops it; and tree
-/// construction is quadratic in nesting depth (each start tag scans the
-/// open-element stack — the spec's own shape, browsers included), measured
-/// at ~4× per doubling of depth past ~25k nested elements. The
+/// the document tree does. Foreign content is tracked using HTML5 namespace
+/// and integration-point rules, so a template's end tag inside foreign content
+/// ends that template and a breakout tag ends the foreign content; an HTML
+/// integration point's children are HTML again, so a `<title>` under
+/// `<foreignObject>` or `<mtext>` IS an HTML title; nor does a `<title>` token
+/// win where a frameset document drops it (a frameset document can hold no
+/// title element at all). One known limitation: the tokenizer sink tracks no
+/// "in select" insertion mode, so a `<title>` token inside a `<select>`
+/// becomes the document's title where a browser drops it. The
 /// extracted text is markup-stripped
 /// (`Q3 <b>Results</b>` → `Q3 Results`), entity-decoded once, and sanitized
 /// for a database column: C0 controls and DEL become spaces (a NUL arrives
@@ -5605,8 +5603,8 @@ fn convert(
 /// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
 /// holds) is scanned as given. Apart from the input copy/decode, the
 /// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
-/// for the decode policy above), and one small sink arena entry per node the
-/// parser creates before the early exit, temporary
+/// for the decode policy above), and the context stack tracking open
+/// `<template>` and foreign-content frames before the early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///

@@ -61,7 +61,9 @@ wasm-opt = [
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+# Leave `strip` unset: stripping symbols in rustc removes the `target_features`
+# custom section before wasm-bindgen reads it, forcing the larger legacy retptr
+# glue ABI. `wasm-opt -Oz` strips the final module cleanly afterwards.
 panic = "abort"
 
 # Nothing here needs unsafe: the cores it delegates to are already zero-unsafe.

@@ -538,3 +538,75 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
         assert "NotATypedDict" in str(e)
     else:
         raise AssertionError("a plain value class without __init__ was accepted")
+
+
+def test_promised_runtime_types_are_importable_from_tors() -> None:
+    """Every public type alias and TypedDict re-exported from ``tors._types``
+    must be directly importable from ``tors`` at runtime without
+    ``TYPE_CHECKING`` guards, stay out of ``tors.__all__``, and keep the
+    closed rule-name Literals aligned with the runtime preset tuples."""
+    from typing import get_args
+
+    import tors._types as _types
+    from tors import (
+        CandidatePairs,
+        ChunkQuality,
+        DedupResult,
+        GroundingReport,
+        GroundingReportAggregate,
+        GroundingReportSentence,
+        GroundingResult,
+        GroundingSnippet,
+        JSONValue,
+        LogRuleName,
+        PiiRuleName,
+        RedactorMatchMode,
+        RedactorReport,
+        RedactorRule,
+        RedactorSpan,
+        RepairAction,
+        ScrubPiiReport,
+        ScrubSecretsReport,
+        SecretRuleName,
+        SecretRulePreset,
+        SentenceGrounding,
+        Span,
+        StemmerLanguage,
+    )
+
+    runtime_types = {
+        "CandidatePairs": CandidatePairs,
+        "ChunkQuality": ChunkQuality,
+        "DedupResult": DedupResult,
+        "GroundingReport": GroundingReport,
+        "GroundingReportAggregate": GroundingReportAggregate,
+        "GroundingReportSentence": GroundingReportSentence,
+        "GroundingResult": GroundingResult,
+        "GroundingSnippet": GroundingSnippet,
+        "JSONValue": JSONValue,
+        "LogRuleName": LogRuleName,
+        "PiiRuleName": PiiRuleName,
+        "RedactorMatchMode": RedactorMatchMode,
+        "RedactorReport": RedactorReport,
+        "RedactorRule": RedactorRule,
+        "RedactorSpan": RedactorSpan,
+        "RepairAction": RepairAction,
+        "ScrubPiiReport": ScrubPiiReport,
+        "ScrubSecretsReport": ScrubSecretsReport,
+        "SecretRuleName": SecretRuleName,
+        "SecretRulePreset": SecretRulePreset,
+        "SentenceGrounding": SentenceGrounding,
+        "Span": Span,
+        "StemmerLanguage": StemmerLanguage,
+    }
+    assert len(runtime_types) == 23
+    exported = set(tors.__all__)
+    for name, value in runtime_types.items():
+        assert getattr(tors, name) is value
+        assert getattr(_types, name) is value
+        assert name not in exported, f"{name} is a type-only export and must stay out of __all__"
+
+    assert set(get_args(SecretRuleName)) == set(tors.SECRET_RULES_ALL)
+    assert set(get_args(SecretRulePreset)) == {"default", "all"}
+    assert set(get_args(LogRuleName)) == set(tors.LOG_RULES_ALL)
+    assert set(get_args(PiiRuleName)) == set(tors.PII_RULES_ALL)

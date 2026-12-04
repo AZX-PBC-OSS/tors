@@ -991,6 +991,11 @@ class TestArgumentContract:
         assert isinstance(sig, list)
         assert all(isinstance(v, int) for v in sig)
 
+    def test_weighted_minhash_signature_preserves_its_public_docstring(self) -> None:
+        doc = tors.weighted_minhash_signature.__doc__
+        assert isinstance(doc, str) and doc.strip()
+        assert "Consistent Weighted Sampling" in doc
+
 
 class TestPerformanceSanity:
     @staticmethod
@@ -1391,10 +1396,15 @@ class TestBBitCompression:
                 f"bits={bits}"
             )
 
-    @pytest.mark.parametrize("bits", [0, -1, 64, 65, 10**9])
+    @pytest.mark.parametrize(
+        "bits",
+        [0, -1, 64, 65, 10**9, 2**32 + 5, 2**32 + 63, 2**40 + 7],
+    )
     def test_bits_out_of_bounds_raise_value_error(self, bits: int) -> None:
         with pytest.raises(ValueError, match="between 1 and 63"):
             minhash_signature(_FOX, bits=bits)
+        with pytest.raises(ValueError, match="between 1 and 63"):
+            minhash_jaccard([1, 2, 3, 4], [1, 2, 3, 4], bits=bits)
 
     def test_bits_argument_contract(self) -> None:
         # The house argument discipline: bool rejected (a bit-width of

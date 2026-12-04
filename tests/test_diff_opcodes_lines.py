@@ -224,12 +224,12 @@ def test_lone_surrogates_are_refused_at_the_argument_boundary() -> None:
         tors.diff_opcodes_lines("abc\n", "abc\ud800\n")
 
 
-_DEADLINE_MS = 50.0
+_DEADLINE_MS = 1.0
 
 
 class TestDeadline:
     def test_a_slow_pair_exceeding_the_deadline_raises_timeout_error(self) -> None:
-        a, b = _line_shuffled_pair(10_000)
+        a, b = _line_shuffled_pair(20_000)
 
         def fire() -> None:
             with pytest.raises(TimeoutError, match="deadline") as excinfo:
@@ -242,7 +242,8 @@ class TestDeadline:
         # Load-robust spelling (tests/loop_harness.py): min-of-3
         # pass-on-first-clean over the deadline-bounded abort — one
         # scheduler hit retries, a lost deadline dirties every sample and
-        # still fails (the ~50-60ms abort against a 1.0s ceiling).
+        # still fails (a 1ms deadline against a >100ms corpus, aborting in
+        # a few milliseconds against a 1.0s ceiling).
         assert_bounded(fire, 1.0, samples=3, label="the diff_opcodes_lines deadline abort")
 
     def test_deadline_none_is_the_default_and_unchanged(self) -> None:

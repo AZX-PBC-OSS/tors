@@ -680,3 +680,56 @@ class TestTheStandingConversions:
         )
         fmt, text = to_text(data=blob, format="docx", backend="oxide")
         assert len(text) < len(blob) * 4
+
+    def test_duplicate_end_records_are_deduplicated_without_memory_amplification(
+        self, tmp_path: Path
+    ) -> None:
+        """Appending many valid EOCD records pointing at the same central
+        directory must not materialize or re-inflate records once per
+        candidate: the archive converts with bounded memory."""
+        ents = (
+            _meta_entries()
+            + [_small_document()]
+            + [_Entry(f"junk/{i}.bin".encode(), b"x", method=0) for i in range(1_000)]
+        )
+        base = _assemble(ents)
+        cd_offset = base.find(b"PK\x01\x02")
+        assert cd_offset > 0
+        count = len(ents)
+        tail = b""
+        for _ in range(400):
+            tail = (
+                b"PK\x05\x06"
+                + struct.pack("<HHHHIIH", 0, 0, count, count, 0, cd_offset, len(tail))
+                + tail
+            )
+        blob = base + tail
+        fmt, text = to_text(data=blob, format="docx", backend="oxide")
+        assert fmt == "docx"
+        assert "hello" in text
+
+        path = tmp_path / "duplicate_eocds.docx"
+        path.write_bytes(blob)
+        _assert_refused_or_bounded(_probe(path), "400 duplicate EOCD candidates")
+
+    def test_varying_delta_end_records_exceeding_audit_budget_refuse_closed(self) -> None:
+        """Many distinct-delta EOCD candidates targeting the same directory
+        exceed the cumulative central-directory audit budget and fail closed."""
+        ents = (
+            _meta_entries()
+            + [_small_document()]
+            + [_Entry(f"junk/{i}.bin".encode(), b"x", method=0) for i in range(60)]
+        )
+        base = _assemble(ents)
+        cd_offset = base.find(b"PK\x01\x02")
+        assert cd_offset > 120
+        count = len(ents)
+        tail = b""
+        for delta in range(1, 121):
+            tail = (
+                b"PK\x05\x06"
+                + struct.pack("<HHHHIIH", 0, 0, count, count, 0, cd_offset - delta, len(tail))
+                + tail
+            )
+        with pytest.raises(ValueError, match="central-directory audit budget"):
+            to_text(data=base + tail, format="docx", backend="oxide")

@@ -66,6 +66,17 @@ SecretRuleName = Literal[
     "groq_key",
     "npm_token",
     "pypi_token",
+    "openai_key",
+    "anthropic_key",
+    "google_api_key",
+    "xai_key",
+    "gcp_oauth_token",
+    "azure_account_key",
+    "gitlab_token",
+    "modal_token",
+    "fireworks_key",
+    "minted_token",
+    "jwt_token",
 ]
 SecretRulePreset = Literal["default", "all"]
 
@@ -494,7 +505,8 @@ class FoldedText:
     """A folded text plus its offset map back to the source string.
 
     Produced by ``fold_with_offsets``; frozen and not constructible.
-    ``origins`` is a fresh list on each access, or ``None`` when the fold
+    ``origins`` is a fresh list on each access (built in GIL-yielding chunks
+    on multi-million-entry maps), or ``None`` when the fold
     reused the argument object (``.text is .original``, so folded indices are
     source indices) or when ``with_offsets=False`` was requested. A
     surrogate-bearing input carries the 1:1 map when offsets are requested:
@@ -554,9 +566,12 @@ def fold_with_offsets(
 # Maps spans found in folded.text back to spans in folded.original,
 # accepting (start, end) tuples and {"start": int, "end": int, ...}
 # dicts (extra keys preserved). Spans must be non-empty (start < end) and
-# inside the folded text; they pass through unchanged whenever .origins is
-# None (identity or with_offsets=False), so source-coordinate callers must
-# request offsets. Anything else in the sequence is a TypeError.
+# inside the folded text; batches are capped at 2,000,000 spans
+# (ValueError past the ceiling). Spans pass through unchanged whenever
+# .origins is None (identity or with_offsets=False), so source-coordinate
+# callers must request offsets. Anything else in the sequence is a
+# TypeError. Mapping runs detached under py.detach, with GIL-yielding
+# chunks across large input/output batches.
 def unfold_spans(folded: FoldedText, spans: Sequence[Any]) -> list[Any]: ...
 def nfc(text: str) -> str: ...
 def nfd(text: str) -> str: ...
@@ -678,11 +693,13 @@ def diff_opcodes_lines(
 # GIL note: the find_patterns argument shape over a dict: one GIL-held walk
 # borrowing each key and value, then automaton build + scan + splice with
 # the GIL released, then either the identity return (no key matched, or the
-# net effect is the identity: tors.replace_many(s, m) is s exactly when
-# tors.replace_many(s, m) == s) or the O(output) string marshalling. No
-# list-shape class: the return is one string. Leftmost-longest semantics
-# (not re.sub's leftmost-first), non-overlapping, replacements never
-# re-scanned; dict order cannot matter.
+# net effect is the identity: tors.replace_many(s, m) is s exactly when s is
+# surrogate-free and tors.replace_many(s, m) == s) or the O(output) string
+# marshalling. Lone surrogates in `text` neutralize 1:1 to U+FFFD at the
+# boundary (keys and values stay strict UTF-8). No list-shape class: the
+# return is one string. Leftmost-longest semantics (not re.sub's
+# leftmost-first), non-overlapping, replacements never re-scanned; dict order
+# cannot matter.
 def replace_many(text: str, replacements: dict[str, str]) -> str: ...
 
 # GIL note (the word_bounds list-shape precedent, again): the automaton build,
@@ -850,8 +867,10 @@ def utf16_byte_len(s: str) -> int: ...
 # construction. The empty pattern list compiles (its scans find nothing)
 # and then accepts only the empty dict. Argument contracts otherwise match
 # the free functions' exactly (list-of-str patterns at construction, the
-# empty-pattern-string ValueError, lone-surrogate UnicodeEncodeError, the
-# one-character mask rule on the masked spelling).
+# empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
+# U+FFFD in `replace_many`/`replace_many_masked`'s `text` while patterns,
+# keys, values, `mask`, and `find`/`find_iter`/`count` stay strict UTF-8,
+# and the one-character mask rule on the masked spelling).
 class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
     search spellings' per-call automaton build. Build once, reuse across
@@ -899,6 +918,13 @@ class CompiledRedactor:
     selects unsalted digests. ``text`` is total over any ``str``: a lone
     surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument
     character indices and the folded scans fold it as non-printable).
+    Scans run in a single pass without re-scanning replacements; when
+    composing built-in ``log:*`` rules and fixed-point convergence is needed,
+    use ``scrub_log_text`` directly.
+
+    Every ``ValueError`` raised by ``CompiledRedactor`` carries a ``.kind``
+    attribute: ``"refused"``, ``"span_limit_exceeded"``, or
+    ``"char_limit_exceeded"``.
     """
 
     def __init__(
@@ -938,7 +964,16 @@ class CompiledKeyMatcher:
     (``http.request.header.authorization``), immutable and shareable. ``key``
     is total over any ``str``: a lone surrogate is neutralized 1:1 to
     ``U+FFFD`` before matching, and it is never a separator, so it cannot
-    close a ``token`` segment."""
+    close a ``token`` segment.
+
+    Compilation enforces budgets of at most 4,096 total keys across ``keys``
+    and ``exact_keys`` (``MAX_KEY_MATCHER_KEYS``) and at most 65,536 UTF-8
+    bytes across ``keys``, ``exact_keys``, and ``separators``
+    (``MAX_KEY_MATCHER_BYTES``), raising ``ValueError`` when exceeded. Every
+    ``ValueError`` raised by ``CompiledKeyMatcher`` carries a ``.kind``
+    attribute (``"refused"``, from the ``"refused"`` /
+    ``"span_limit_exceeded"`` / ``"char_limit_exceeded"`` taxonomy shared
+    with ``CompiledRedactor``)."""
 
     def __init__(
         self,
@@ -1338,19 +1373,23 @@ class JsonRepairer:
 # fallback is a hard cut at the largest grapheme boundary <= max_chars
 # (still cluster-safe, so it can land short of max_chars when the budget
 # would otherwise split a cluster); the result never exceeds max_chars
-# codepoints either way. The cut point is then trimmed of trailing
-# whitespace, whole whitespace clusters only: the trim never ends the
-# result mid-cluster (a Prepend plus a no-break space is one cluster, and
-# its non-whitespace half keeps it whole). max_chars < 0 and an
-# unrecognized boundary both raise
-# ValueError. tors.truncate_to_bounds(s, n) is s exactly when s already has
+# codepoints either way. In "word" and "sentence" modes the cut point is
+# then trimmed of trailing whitespace, whole whitespace clusters only: the
+# trim never ends the result mid-cluster (a Prepend plus a no-break space is
+# one cluster, and its non-whitespace half keeps it whole). In "grapheme"
+# mode the cut is positional at the largest grapheme-cluster boundary <=
+# max_chars with no marker and no trailing-whitespace trim. max_chars < 0
+# and an unrecognized boundary both raise ValueError.
+# tors.truncate_to_bounds(s, n, boundary) is s exactly when s already has
 # <= n codepoints.
 #
-# GIL note: detached_transform's shape: the segmentation scan and cut run
-# with the GIL released, then either the original object back (zero
+# GIL note: detached_transform's shape: the prefix segmentation scan and cut
+# run with the GIL released, then either the original object back (zero
 # marshalling) or the O(output) truncated string.
 def truncate_to_bounds(
-    text: str, max_chars: int, boundary: Literal["word", "sentence"] = "word"
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
 
 # The DB-column truncation shape: hard cut to at most max_chars codepoints
@@ -1492,10 +1531,9 @@ def highlight(
 # leading token-boundary window, at least one token; its reported span
 # still covers the whole sentence, the exact window boundary is an
 # implementation detail, deliberately not exposed); `None` scores whole
-# sentences, 0 is a
-# ValueError. Like every integer parameter in the library, `max_chars`
-# takes a plain int (a bool is its 0/1 int value, the family-wide
-# convention). Pathological chunks are bounded: at most the first 16384
+# sentences, and `max_chars` accepts `__index__` int-likes while rejecting
+# `bool` with TypeError and raising ValueError for <= 0 or out-of-range
+# values. Pathological chunks are bounded: at most the first 16384
 # text tokens and 128 query terms are scanned (sentences past the cap score
 # 0.0, their offsets and text still exact).
 #
@@ -1587,7 +1625,9 @@ def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: 
 # character count and every non-matching span's offsets equal the input's
 # (redaction that keeps pre-computed offsets valid). Pass "" as a value to
 # force pure masking. mask must be exactly one character (one codepoint;
-# ValueError otherwise). Identity contract: is s exactly when == s.
+# ValueError otherwise). Lone surrogates in `text` neutralize 1:1 to U+FFFD
+# (keys, values, and `mask` stay strict UTF-8). Identity contract: is s
+# exactly when s is surrogate-free and == s.
 def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*") -> str: ...
 
 # The object content hash: lowercase-hex SHA-256 of the canonical form,
@@ -1963,17 +2003,14 @@ def chunk_hierarchical(
 # (codepoint) units: text[start:end] is the chunk. Empty text -> []; text
 # that fits whole -> one chunk. token_counter is called with one candidate
 # chunk's text per packing decision (O(segments) calls, never one per
-# boundary) and must return an int >= 1 for every sentence (0/negative/
-# unreasonably large -> ValueError; non-int -> TypeError; it may raise,
-# propagating its exception). The ValueError triggers on any sentence
-# measuring no tokens: a word-count tokenizer (`len(text.split())`)
-# measures zero any sentence that is a whitespace run, not only
-# whitespace-only text -- UAX #29 makes a blank line a sentence of its
-# own (the second `\n` of `\n\n` is one), so multi-paragraph text with
-# blank lines ("Paragraph one.\n\nParagraph two.", any markdown
-# blank-line document, even a trailing blank line) raises the same
-# error; whitespace-only text is the instance where every sentence is
-# blank. overlap repeats trailing context into the
+# boundary) and must return an int >= 1 for every non-whitespace sentence
+# (0 on a non-whitespace sentence, 0 on every sentence of a non-empty text,
+# negative, or unreasonably large -> ValueError; non-int -> TypeError; it
+# may raise, propagating its exception). Whitespace-only sentence segments
+# (such as blank lines between Markdown paragraphs) are allowed to measure
+# 0 tokens under word-count tokenizers (`len(text.split())`) and ride along
+# inside adjacent chunks without failing; whitespace-only text (where every
+# sentence measures 0) still raises ValueError. overlap repeats trailing context into the
 # next chunk: an int token count in [0, max_tokens) or a float ratio in
 # [0, 1) (floor(ratio * max_tokens) tokens); the shared content is
 # counter-relative (a counter that certifies a whitespace run as a token

@@ -117,6 +117,15 @@ const TYPO_REMAP_MIN: f64 = 0.75;
 const TYPO_REMAP_MARGIN: f64 = 0.05;
 const SUGGEST_MIN: f64 = 0.60;
 
+/// Schema property count above which the fuzzy key ladder switches from an
+/// exhaustive scan to the lazy bounded prefix/suffix candidate index, keeping
+/// per-key fuzzy matching O(1) even when `deadline_ms` is omitted.
+const FUZZY_LINEAR_MAX: usize = 64;
+/// Maximum property slots retained per prefix/suffix bucket in `FuzzyKeyIndex`.
+const FUZZY_BUCKET_CAP: usize = 16;
+/// Hard per-key cap on candidate `jaro_winkler` evaluations under `FuzzyKeyIndex`.
+const FUZZY_CANDIDATE_CAP: usize = 32;
+
 // ============================================================
 // Locale-aware numeric coercion: CLDR separator data, two compiled
 // grammars, and the single-number extraction tier. Design invariants:
@@ -426,6 +435,230 @@ enum Ladder {
 /// the fold index collects every match in schema order. The RefCell is
 /// the build-once latch, not shared state: a config is per container
 /// parse.
+/// Short lowercased prefix/suffix/length signature used to shortlist fuzzy key
+/// candidates in O(1) on wide schemas (`properties.len() > FUZZY_LINEAR_MAX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FuzzySig {
+    Prefix4(char, char, char, char),
+    Suffix4(char, char, char, char),
+    FirstLastLen(char, char, u8),
+    Prefix3(char, char, char),
+    Suffix3(char, char, char),
+    Prefix2(char, char),
+    Suffix2(char, char),
+    Prefix1(char),
+}
+
+#[derive(Clone, Debug, Default)]
+struct FuzzyBucket {
+    slots: Vec<usize>,
+    truncated: bool,
+}
+
+impl FuzzyBucket {
+    fn push(&mut self, slot: usize) {
+        if self.slots.len() < FUZZY_BUCKET_CAP {
+            self.slots.push(slot);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FuzzyKeyIndex {
+    buckets: HashMap<FuzzySig, FuzzyBucket>,
+    /// Dedicated bucket for 1- and 2-character properties so short keys
+    /// participate in fuzzy matching without crowding broader buckets.
+    short_keys: FuzzyBucket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FuzzyCandidate {
+    slot: usize,
+    /// True when this slot came from at least one non-truncated signature
+    /// bucket (and the non-truncated union did not overflow
+    /// [`FUZZY_CANDIDATE_CAP`]).
+    from_complete_bucket: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FuzzyShortlist {
+    candidates: Vec<FuzzyCandidate>,
+    /// True when any consulted bucket overflowed [`FUZZY_BUCKET_CAP`] or
+    /// [`FUZZY_CANDIDATE_CAP`] was reached.
+    any_truncated: bool,
+    /// True when even the non-truncated buckets overflowed
+    /// [`FUZZY_CANDIDATE_CAP`].
+    complete_cap_hit: bool,
+}
+
+impl FuzzyShortlist {
+    fn push_bucket(&mut self, bucket: &FuzzyBucket, complete_only: bool) {
+        if bucket.truncated {
+            self.any_truncated = true;
+            if complete_only {
+                return;
+            }
+        } else if !complete_only {
+            return;
+        }
+        for &slot in &bucket.slots {
+            if self.candidates.iter().any(|c| c.slot == slot) {
+                continue;
+            }
+            if self.candidates.len() >= FUZZY_CANDIDATE_CAP {
+                self.any_truncated = true;
+                if complete_only {
+                    self.complete_cap_hit = true;
+                }
+                break;
+            }
+            self.candidates.push(FuzzyCandidate {
+                slot,
+                from_complete_bucket: complete_only,
+            });
+        }
+    }
+}
+
+/// Lowercased leading/trailing characters and bounded character length
+/// extracted in O(1) time (inspecting at most 255 scalars) with zero heap
+/// allocation.
+struct KeyEdges {
+    first: [char; 4],
+    first_len: usize,
+    /// Trailing lowercased characters in reverse order (`tail[0]` is the last char).
+    tail: [char; 4],
+    tail_len: usize,
+    /// Exact char count up to 255; saturates at 255 for longer keys.
+    char_len: usize,
+}
+
+fn extract_key_edges(name: &str) -> KeyEdges {
+    let char_len = name.chars().take(u8::MAX as usize).count();
+    let mut first = ['\0'; 4];
+    let mut first_len = 0usize;
+    for ch in name.chars().take(4).flat_map(char::to_lowercase) {
+        if first_len < 4 {
+            first[first_len] = ch;
+            first_len += 1;
+        }
+    }
+    let mut tail = ['\0'; 4];
+    let mut tail_len = 0usize;
+    for raw in name.chars().rev().take(4) {
+        let mut buf = ['\0'; 4];
+        let mut n = 0usize;
+        for c in raw.to_lowercase() {
+            if n < 4 {
+                buf[n] = c;
+                n += 1;
+            }
+        }
+        for &c in buf[..n].iter().rev() {
+            if tail_len < 4 {
+                tail[tail_len] = c;
+                tail_len += 1;
+            }
+        }
+        if tail_len == 4 {
+            break;
+        }
+    }
+    KeyEdges {
+        first,
+        first_len,
+        tail,
+        tail_len,
+        char_len,
+    }
+}
+
+/// Extract up to 8 lowercased index signatures for a schema property in O(1)
+/// time with zero heap allocation.
+fn fuzzy_index_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 8] {
+    let len_u8 = edges.char_len.min(u8::MAX as usize) as u8;
+    let p4 = (edges.first_len == 4).then_some(FuzzySig::Prefix4(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+        edges.first[3],
+    ));
+    let s4 = (edges.tail_len == 4).then_some(FuzzySig::Suffix4(
+        edges.tail[3],
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let fll = (edges.char_len >= 2 && edges.first_len >= 1 && edges.tail_len >= 1).then_some(
+        FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8),
+    );
+    let p3 = (edges.first_len >= 3).then_some(FuzzySig::Prefix3(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+    ));
+    let s3 = (edges.tail_len >= 3).then_some(FuzzySig::Suffix3(
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let p2 = (edges.first_len >= 2).then_some(FuzzySig::Prefix2(edges.first[0], edges.first[1]));
+    let s2 = (edges.tail_len >= 2).then_some(FuzzySig::Suffix2(edges.tail[1], edges.tail[0]));
+    // Only properties with <= 6 chars can reach TYPO_REMAP_MIN (0.75) against
+    // a 1-character key, keeping Prefix1 buckets small and selective.
+    let p1 = (edges.char_len >= 1 && edges.char_len <= 6 && edges.first_len >= 1)
+        .then_some(FuzzySig::Prefix1(edges.first[0]));
+    [p4, s4, fll, p3, s3, p2, s2, p1]
+}
+
+/// Extract up to 10 lowercased query signatures (most specific first, including
+/// length ± 1 `FirstLastLen` probes for single-character insertions/deletions).
+fn fuzzy_query_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 10] {
+    let len_u8 = edges.char_len.min(u8::MAX as usize) as u8;
+    let p4 = (edges.first_len == 4).then_some(FuzzySig::Prefix4(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+        edges.first[3],
+    ));
+    let s4 = (edges.tail_len == 4).then_some(FuzzySig::Suffix4(
+        edges.tail[3],
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let has_ends = edges.char_len >= 2 && edges.first_len >= 1 && edges.tail_len >= 1;
+    let fll_eq = has_ends.then_some(FuzzySig::FirstLastLen(
+        edges.first[0],
+        edges.tail[0],
+        len_u8,
+    ));
+    let fll_minus =
+        (has_ends && edges.char_len >= 3 && edges.char_len < u8::MAX as usize).then_some(
+            FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8 - 1),
+        );
+    let fll_plus = (has_ends && edges.char_len + 1 < u8::MAX as usize).then_some(
+        FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8 + 1),
+    );
+    let p3 = (edges.first_len >= 3).then_some(FuzzySig::Prefix3(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+    ));
+    let s3 = (edges.tail_len >= 3).then_some(FuzzySig::Suffix3(
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let p2 = (edges.first_len >= 2).then_some(FuzzySig::Prefix2(edges.first[0], edges.first[1]));
+    let s2 = (edges.tail_len >= 2).then_some(FuzzySig::Suffix2(edges.tail[1], edges.tail[0]));
+    let p1 = (edges.char_len >= 1 && edges.char_len <= 2 && edges.first_len >= 1)
+        .then_some(FuzzySig::Prefix1(edges.first[0]));
+    [p4, s4, fll_eq, fll_minus, fll_plus, p3, s3, p2, s2, p1]
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ObjectSchemaConfig {
     pub properties: Vec<(String, Value)>,
@@ -438,6 +671,9 @@ pub(crate) struct ObjectSchemaConfig {
     /// fold_key(property) -> property slots (schema order), built lazily
     /// past [`LINEAR_OBJECT_MAX`]: the fold tier's per-unknown-key sweep.
     fold_index: RefCell<Option<HashMap<String, Vec<usize>>>>,
+    /// Prefix/suffix candidate index built lazily past [`FUZZY_LINEAR_MAX`]
+    /// so fuzzy key matching stays O(1) per unknown key on wide schemas.
+    fuzzy_index: RefCell<Option<FuzzyKeyIndex>>,
 }
 
 impl ObjectSchemaConfig {
@@ -501,6 +737,79 @@ impl ObjectSchemaConfig {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Shortlist up to [`FUZZY_CANDIDATE_CAP`] property slots sharing a
+    /// discriminating prefix, suffix, first/last+length, or short-key
+    /// signature with `key`. Non-truncated buckets are collected first so
+    /// high-cardinality prefixes never crowd out specific matches.
+    fn fuzzy_candidates(&self, key: &str) -> FuzzyShortlist {
+        {
+            let mut cache = self.fuzzy_index.borrow_mut();
+            if cache.is_none() {
+                let mut buckets: HashMap<FuzzySig, FuzzyBucket> =
+                    HashMap::with_capacity(self.properties.len() * 2);
+                let mut short_keys = FuzzyBucket::default();
+                for (slot, (name, _)) in self.properties.iter().enumerate() {
+                    let edges = extract_key_edges(name);
+                    if edges.char_len >= 1 && edges.char_len <= 2 {
+                        short_keys.push(slot);
+                    }
+                    for sig in fuzzy_index_signatures(&edges).into_iter().flatten() {
+                        buckets.entry(sig).or_default().push(slot);
+                    }
+                }
+                *cache = Some(FuzzyKeyIndex {
+                    buckets,
+                    short_keys,
+                });
+            }
+        }
+        let index = self.fuzzy_index.borrow();
+        let Some(index) = index.as_ref() else {
+            return FuzzyShortlist::default();
+        };
+        let edges = extract_key_edges(key);
+        let sigs = fuzzy_query_signatures(&edges);
+        let include_short = edges.char_len >= 1 && edges.char_len <= 2;
+
+        let mut shortlist = FuzzyShortlist::default();
+
+        // Pass 1: non-truncated (complete) buckets first so discriminating
+        // signatures are never crowded out by an overflowing prefix bucket.
+        for sig in sigs.into_iter().flatten() {
+            if let Some(bucket) = index.buckets.get(&sig) {
+                shortlist.push_bucket(bucket, true);
+            }
+            if shortlist.complete_cap_hit {
+                break;
+            }
+        }
+        if !shortlist.complete_cap_hit && include_short && !index.short_keys.slots.is_empty() {
+            shortlist.push_bucket(&index.short_keys, true);
+        }
+
+        // Pass 2: fill any remaining budget from truncated buckets so rivals
+        // and report-only suggestions still surface on crowded namespaces.
+        if shortlist.candidates.len() < FUZZY_CANDIDATE_CAP {
+            for sig in sigs.into_iter().flatten() {
+                if let Some(bucket) = index.buckets.get(&sig) {
+                    shortlist.push_bucket(bucket, false);
+                }
+                if shortlist.candidates.len() >= FUZZY_CANDIDATE_CAP {
+                    break;
+                }
+            }
+            if shortlist.candidates.len() < FUZZY_CANDIDATE_CAP
+                && include_short
+                && !index.short_keys.slots.is_empty()
+            {
+                shortlist.push_bucket(&index.short_keys, false);
+            }
+        }
+
+        shortlist.candidates.sort_unstable_by_key(|c| c.slot);
+        shortlist
     }
 }
 
@@ -994,6 +1303,8 @@ impl SchemaRepairer {
         match value {
             Value::Object(entries) => {
                 let config = object_schema_config(resolved);
+                let doc_index = EntryIndex::new(entries);
+                let indexed = IndexedEntries::new(entries, &doc_index);
                 for (key, raw) in entries {
                     let key_path = format!("{path}.{key}");
                     if let Some(prop) = config.property(key) {
@@ -1008,7 +1319,7 @@ impl SchemaRepairer {
                         self.suggest_scan(raw, first, &key_path, depth + 1);
                         continue;
                     }
-                    match self.key_ladder(key, raw, value, &config, path, depth) {
+                    match self.key_ladder(key, raw, indexed, &config, path, depth) {
                         Ok(Ladder::Remap(target) | Ladder::Suggest(target)) => {
                             self.record(
                                 "suggest",
@@ -1771,7 +2082,8 @@ impl SchemaRepairer {
                 extras.push((key, raw, ExtraPlan::Pattern(matched)));
                 continue;
             }
-            match self.key_ladder(&key, &raw, &value, &config, path, depth)? {
+            let indexed = IndexedEntries::new(object_entries(&value), &doc_index);
+            match self.key_ladder(&key, &raw, indexed, &config, path, depth)? {
                 Ladder::Remap(target) => {
                     // The remap renames the entry onto the property; the
                     // properties pass below repairs it through the
@@ -1784,7 +2096,7 @@ impl SchemaRepairer {
                         Some(Value::Str(target.clone())),
                         None,
                     );
-                    rename_entry(&mut value, &key, &target);
+                    rename_entry(&mut value, &mut doc_index, &key, &target);
                 }
                 Ladder::Suggest(candidate) => {
                     self.record(
@@ -1999,24 +2311,16 @@ impl SchemaRepairer {
         &self,
         key: &str,
         raw: &Value,
-        value: &Value,
+        entries: IndexedEntries<'_>,
         config: &ObjectSchemaConfig,
         path: &str,
         depth: usize,
     ) -> Result<Ladder, String> {
-        // One check per unknown key (the ladder is an O(properties) sweep
-        // through both tiers): forced, so at most one sweep runs past an
-        // expired budget. The only Err source is the deadline. (Mutation
-        // note: no test catches this check's removal — the fast path's
-        // walkers and the parser's sampled dispatch latch first on every
-        // realistic shape, bounding the exposure to a few hundred sweeps
-        // past expiry. Kept as the tight per-unit bound, not as the only
-        // reader.)
         self.force_deadline_check();
         self.check_deadline()?;
         let folded = fold_key(key);
         let fold_hits: Vec<&String> = config.fold_hits(&folded);
-        if fold_hits.len() == 1 && value.object_get(fold_hits[0]).is_none() {
+        if fold_hits.len() == 1 && !entries.contains(fold_hits[0]) {
             let target = fold_hits[0];
             let compatible = config.property(target).is_some_and(|prop| {
                 self.probe(|s| {
@@ -2030,59 +2334,115 @@ impl SchemaRepairer {
             // Incompatible value: fall through to the fuzzy tier, which
             // only suggests on permissive schemas.
         }
-        // The fuzzy tier's per-comparison budget: the enum-suggestion
-        // scorer's own design ([`Self::closest_enum_member`], the same
-        // armed clock) — schema width is the enum's trust level. TWO
-        // mechanisms, copied whole: the FORCED per-property read (a
-        // jaro-winkler on short, window-disjoint strings runs no window
-        // scan and so never consults a clock internally — the forced
-        // read is what keeps a sweep of tiny comparisons from running
-        // arbitrarily far past expiry; measured: without it, 100k
-        // properties past a 5ms budget answered at ~129x) and the clock's
-        // remainder handed to each comparison (long comparisons abort
-        // mid-scan). A mid-sweep expiry aborts the ladder instead of
-        // paying O(properties) comparisons past it.
-        let mut scored: Vec<(&String, f64)> = config
-            .properties
-            .iter()
-            .map(|(prop, _)| {
-                self.force_deadline_check();
-                self.check_deadline()?;
-                let remaining_ms = self.remaining_budget_ms();
-                let score = match jaro_winkler(key, prop, remaining_ms) {
-                    Ok(score) => score,
-                    Err(_) => {
-                        // A per-comparison budget expiry IS the shared
-                        // clock's expiry (the budget is the clock's
-                        // remainder): raise the sticky payload the boundary
-                        // translates to TimeoutError, never a silent miss.
-                        self.force_deadline_check();
-                        return Err(self.check_deadline().expect_err(
-                            "a per-comparison budget expiry implies the shared clock expired",
-                        ));
+        // Skip the fuzzy tier when it can neither remap any property nor
+        // record a diagnostic hint (the result would be discarded).
+        let can_remap_any = matches!(config.additional_properties, Some(Value::Bool(false)))
+            || !config.required.is_empty();
+        if config.properties.is_empty() || (!can_remap_any && !self.recording()) || key.is_empty() {
+            return Ok(Ladder::Nothing);
+        }
+
+        // For small schemas (`<= FUZZY_LINEAR_MAX`), scan every property.
+        // For wide schemas, consult the lazy bounded signature index so each
+        // unknown key evaluates at most `FUZZY_CANDIDATE_CAP` candidates
+        // (O(1) per key instead of O(properties) per key), even when no
+        // `deadline_ms` was supplied.
+        let (candidate_slots, complete_cap_hit): (Option<Vec<FuzzyCandidate>>, bool) =
+            if config.properties.len() <= FUZZY_LINEAR_MAX {
+                (None, false)
+            } else {
+                let shortlist = config.fuzzy_candidates(key);
+                if shortlist.candidates.is_empty() {
+                    return Ok(Ladder::Nothing);
+                }
+                (Some(shortlist.candidates), shortlist.complete_cap_hit)
+            };
+
+        let mut best: Option<(usize, f64, bool)> = None;
+        let mut second: Option<f64> = None;
+        let mut score_slot = |slot: usize, from_complete_bucket: bool| -> Result<(), String> {
+            self.force_deadline_check();
+            self.check_deadline()?;
+            let prop = &config.properties[slot].0;
+            if prop.is_empty() {
+                return Ok(());
+            }
+            // When not recording hints, only TYPO_REMAP_MIN (0.75) matters.
+            // Jaro similarity is bounded above by (2 + min_len/max_len)/3;
+            // when min_len/max_len <= 0.1, Jaro <= 0.70 (below the 0.70
+            // Winkler boost threshold), so Jaro-Winkler can never reach 0.75.
+            if !self.recording() {
+                let k_bytes = key.len();
+                let p_bytes = prop.len();
+                if k_bytes.max(p_bytes) > k_bytes.min(p_bytes).saturating_mul(10) {
+                    let kc = key.chars().count();
+                    let pc = prop.chars().count();
+                    if kc.max(pc) >= kc.min(pc).saturating_mul(10) {
+                        return Ok(());
                     }
-                };
-                Ok((prop, score))
-            })
-            .collect::<Result<Vec<(&String, f64)>, String>>()?;
+                }
+            }
+            let remaining_ms = self.remaining_budget_ms();
+            let score = match jaro_winkler(key, prop, remaining_ms) {
+                Ok(score) => score,
+                Err(_) => {
+                    self.force_deadline_check();
+                    return Err(self.check_deadline().expect_err(
+                        "a per-comparison budget expiry implies the shared clock expired",
+                    ));
+                }
+            };
+            match best {
+                None => best = Some((slot, score, from_complete_bucket)),
+                Some((_, top, _)) if score > top => {
+                    second = Some(top);
+                    best = Some((slot, score, from_complete_bucket));
+                }
+                Some(_) if second.is_none_or(|runner_up| score > runner_up) => {
+                    second = Some(score);
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
+        match candidate_slots {
+            None => {
+                for slot in 0..config.properties.len() {
+                    score_slot(slot, true)?;
+                }
+            }
+            Some(candidates) => {
+                for candidate in candidates {
+                    score_slot(candidate.slot, candidate.from_complete_bucket)?;
+                }
+            }
+        }
         // The post-loop forced read: a budget that expired during the
         // LAST property's comparison must still raise, not answer as a
         // scored sweep (the same last-member masking hole
         // [`Self::closest_enum_member`]'s post-loop check closes).
         self.force_deadline_check();
         self.check_deadline()?;
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let winner = match scored.as_slice() {
-            [(best, top), (_, second), ..]
-                if *top >= TYPO_REMAP_MIN && top - second > TYPO_REMAP_MARGIN =>
+
+        let winner = match (best, second) {
+            (Some((slot, top, complete)), Some(runner_up))
+                if top >= TYPO_REMAP_MIN && top - runner_up > TYPO_REMAP_MARGIN =>
             {
-                Some((*best, *top))
+                Some((&config.properties[slot].0, complete))
             }
-            [(only, top)] if *top >= TYPO_REMAP_MIN => Some((*only, *top)),
+            // A single evaluated candidate (either a 1-property schema or a
+            // unique signature hit) has no runner-up to beat; auto-remap still
+            // requires `winner_complete && !complete_cap_hit` below.
+            (Some((slot, top, complete)), None) if top >= TYPO_REMAP_MIN => {
+                Some((&config.properties[slot].0, complete))
+            }
             _ => None,
         };
-        if let Some((target, _)) = winner {
-            if value.object_get(target).is_none()
+        if let Some((target, winner_complete)) = winner {
+            if winner_complete
+                && !complete_cap_hit
+                && !entries.contains(target)
                 && self.remap_allowed(target, &config.required, config)
             {
                 return Ok(Ladder::Remap(target.clone()));
@@ -2090,10 +2450,10 @@ impl SchemaRepairer {
             return Ok(Ladder::Suggest(target.clone()));
         }
         // Below the remap bar: still offer the best candidate as a hint.
-        if let Some((best, score)) = scored.first()
-            && *score >= SUGGEST_MIN
+        if let Some((slot, score, _)) = best
+            && score >= SUGGEST_MIN
         {
-            return Ok(Ladder::Suggest((*best).clone()));
+            return Ok(Ladder::Suggest(config.properties[slot].0.clone()));
         }
         Ok(Ladder::Nothing)
     }
@@ -2161,6 +2521,7 @@ impl SchemaRepairer {
                 // type) is skipped and the key stays a valid extra,
                 // exactly upstream's permissive-schema outcome.
                 let mut renames: Vec<(String, String)> = Vec::new();
+                let mut renamed_targets: HashSet<String> = HashSet::new();
                 let slots: Vec<(String, Value)> = entries
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -2170,12 +2531,10 @@ impl SchemaRepairer {
                 // dropped before the rename application below mutates.
                 let taken_index = EntryIndex::new(entries);
                 for (key, raw) in &slots {
-                    // The fold scan below is O(properties) per unknown key
-                    // (and so is the property/pattern lookup ahead of it):
-                    // sample the clock so the pass cannot sweep a huge
-                    // key set past an expired budget. On expiry the walk
-                    // stops early (renames are advisory); the sticky error
-                    // surfaces from the next phase-boundary check.
+                    // Sample the clock per key so a huge object cannot sweep
+                    // past an expired budget. On expiry the walk stops early
+                    // (renames are advisory); the sticky error surfaces from
+                    // the next phase-boundary check.
                     if self.deadline_expired() {
                         return;
                     }
@@ -2196,11 +2555,12 @@ impl SchemaRepairer {
                     }
                     let target = hits[0];
                     let taken = taken_index.slot(entries, target).is_some()
-                        || renames.iter().any(|(_, to)| to == target);
+                        || renamed_targets.contains(target);
                     let compatible = config
                         .property(target)
                         .is_some_and(|prop| self.is_valid(raw, prop));
                     if !taken && compatible {
+                        renamed_targets.insert(target.clone());
                         renames.push((key.clone(), target.clone()));
                     }
                 }
@@ -3353,6 +3713,7 @@ pub(crate) fn object_schema_config(schema: &Value) -> ObjectSchemaConfig {
         required,
         index: RefCell::new(None),
         fold_index: RefCell::new(None),
+        fuzzy_index: RefCell::new(None),
     }
 }
 
@@ -3658,12 +4019,14 @@ fn object_entries(value: &Value) -> &[(String, Value)] {
     }
 }
 
-/// Rename one entry in place (the remap's key surgery).
-fn rename_entry(value: &mut Value, from: &str, to: &str) {
+/// Rename one entry in place (the remap's key surgery), using `index` to
+/// keep lookups O(1) on wide objects.
+fn rename_entry(value: &mut Value, index: &mut EntryIndex, from: &str, to: &str) {
     if let Value::Object(entries) = value
-        && let Some(slot) = entries.iter_mut().find(|(k, _)| k == from)
+        && let Some(slot) = index.slot(entries, from)
     {
-        slot.0 = to.to_string();
+        entries[slot].0 = to.to_string();
+        index.rename(from, to, slot);
     }
 }
 
@@ -3711,6 +4074,34 @@ impl EntryIndex {
         if let Some(map) = &mut self.map {
             map.insert(key.to_string(), slot);
         }
+    }
+
+    /// Track an in-place rename at `slot` (a no-op under the threshold, where
+    /// lookups scan the live entries).
+    fn rename(&mut self, from: &str, to: &str, slot: usize) {
+        if let Some(map) = &mut self.map {
+            map.remove(from);
+            map.entry(to.to_string()).or_insert(slot);
+        }
+    }
+}
+
+/// Borrowed view pairing an object's live entry slice with its wide-object
+/// [`EntryIndex`] so lookup-only helpers such as `key_ladder` can check key
+/// presence in O(1).
+#[derive(Clone, Copy)]
+struct IndexedEntries<'a> {
+    entries: &'a [(String, Value)],
+    index: &'a EntryIndex,
+}
+
+impl<'a> IndexedEntries<'a> {
+    fn new(entries: &'a [(String, Value)], index: &'a EntryIndex) -> Self {
+        Self { entries, index }
+    }
+
+    fn contains(self, key: &str) -> bool {
+        self.index.slot(self.entries, key).is_some()
     }
 }
 
@@ -3875,6 +4266,56 @@ fn parse_shape(format: &str, text: &str) -> Option<jiff::fmt::strtime::BrokenDow
     jiff::fmt::strtime::parse(format, text).ok()
 }
 
+/// Whether `text`'s clock specifies second `60` (an RFC 3339 leap second),
+/// which `jiff` accepts by clamping to `59`.
+fn source_has_leap_second_60(text: &str, format: DateFormat) -> bool {
+    let time_part = match format {
+        DateFormat::Time => text,
+        DateFormat::DateTime => {
+            let Some(sep) = text.find(['T', 't', ' ']) else {
+                return false;
+            };
+            &text[sep + 1..]
+        }
+        DateFormat::Date => return false,
+    };
+    let Some((_, after_h)) = time_part.split_once(':') else {
+        return false;
+    };
+    let Some((_, after_m)) = after_h.split_once(':') else {
+        return false;
+    };
+    let Some(rest) = after_m.strip_prefix("60") else {
+        return false;
+    };
+    !rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+/// Restore `:59` back to `:60` when `jiff` clamped a leap second.
+///
+/// For UTC-normalized timestamps (`require_utc_2359 == true`), RFC 3339 §5.6
+/// leap seconds occur at UTC `23:59:60`; any other UTC minute returns `None`
+/// so the caller leaves the source spelling untouched instead of emitting a
+/// shifted `:59` timestamp.
+fn restore_clamped_datetime_leap_second(
+    rendered: String,
+    require_utc_2359: bool,
+) -> Option<String> {
+    let t_pos = rendered.find('T')?;
+    let clock_start = t_pos + 1;
+    let clock = rendered.get(clock_start..clock_start + 8)?;
+    if require_utc_2359 {
+        if clock != "23:59:59" {
+            return None;
+        }
+    } else if !clock.ends_with(":59") {
+        return None;
+    }
+    let mut out = rendered;
+    out.replace_range(clock_start + 6..clock_start + 8, "60");
+    Some(out)
+}
+
 fn normalize_date(text: &str, format: DateFormat) -> DateOutcome {
     let text = text.trim();
     match format {
@@ -3912,33 +4353,59 @@ fn normalize_date(text: &str, format: DateFormat) -> DateOutcome {
             }
         }
         DateFormat::DateTime => {
+            let leap_second = source_has_leap_second_60(text, DateFormat::DateTime);
             // Offset-bearing (Z or ±HH:MM) input: the same instant,
             // normalized to UTC by jiff's Timestamp parser.
             if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
-                return DateOutcome::Normalized(stamp.to_string());
+                let rendered = stamp.to_string();
+                return if leap_second {
+                    restore_clamped_datetime_leap_second(rendered, true)
+                        .map_or(DateOutcome::Invalid, DateOutcome::Normalized)
+                } else {
+                    DateOutcome::Normalized(rendered)
+                };
             }
             // Civil ISO (T-separated, optional subsecond, no offset).
             if let Ok(datetime) = text.parse::<jiff::civil::DateTime>() {
-                return DateOutcome::Normalized(datetime.to_string());
+                let rendered = datetime.to_string();
+                return if leap_second {
+                    restore_clamped_datetime_leap_second(rendered, false)
+                        .map_or(DateOutcome::Invalid, DateOutcome::Normalized)
+                } else {
+                    DateOutcome::Normalized(rendered)
+                };
             }
             // Space-separated ISO date + clock.
             for shape in DATETIME_SHAPES {
                 if let Some(broken) = parse_shape(shape, text)
                     && broken.to_datetime().is_ok()
                 {
-                    return DateOutcome::Normalized(
-                        broken.to_datetime().expect("checked").to_string(),
-                    );
+                    let rendered = broken.to_datetime().expect("checked").to_string();
+                    return if leap_second {
+                        restore_clamped_datetime_leap_second(rendered, false)
+                            .map_or(DateOutcome::Invalid, DateOutcome::Normalized)
+                    } else {
+                        DateOutcome::Normalized(rendered)
+                    };
                 }
             }
             DateOutcome::Invalid
         }
         DateFormat::Time => {
+            let leap_second = source_has_leap_second_60(text, DateFormat::Time);
             for shape in TIME_SHAPES {
                 if let Some(broken) = parse_shape(shape, text)
                     && broken.to_time().is_ok()
                 {
-                    return DateOutcome::Normalized(broken.to_time().expect("checked").to_string());
+                    let rendered = broken.to_time().expect("checked").to_string();
+                    return if leap_second {
+                        rendered
+                            .strip_suffix(":59")
+                            .map(|prefix| format!("{prefix}:60"))
+                            .map_or(DateOutcome::Invalid, DateOutcome::Normalized)
+                    } else {
+                        DateOutcome::Normalized(rendered)
+                    };
                 }
             }
             DateOutcome::Invalid
@@ -5537,6 +6004,33 @@ mod tests {
                 .unwrap(),
             Value::Str("not a uuid".into())
         );
+
+        // RFC 3339 leap seconds (:60) must never be clamped backward to :59.
+        for (input, expected) in [
+            ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60Z"),
+            ("2024-12-31T23:59:60+00:00", "2024-12-31T23:59:60Z"),
+            ("2024-12-31T18:59:60-05:00", "2024-12-31T23:59:60Z"),
+            ("2024-12-31T23:59:60.5Z", "2024-12-31T23:59:60.5Z"),
+            ("2024-12-31T23:59:60.500+00:00", "2024-12-31T23:59:60.5Z"),
+            ("2024-12-31T23:59:60-05:00", "2024-12-31T23:59:60-05:00"),
+            ("2024-12-31 23:59:60", "2024-12-31T23:59:60"),
+            ("2024-12-31T23:59:61Z", "2024-12-31T23:59:61Z"),
+        ] {
+            assert_eq!(
+                r.repair_value(Value::Str(input.into()), &datetime, "$")
+                    .unwrap(),
+                Value::Str(expected.into()),
+                "date-time leap second case: {input}"
+            );
+        }
+        for (input, expected) in [("23:59:60", "23:59:60"), ("23:59:61", "23:59:61")] {
+            assert_eq!(
+                r.repair_value(Value::Str(input.into()), &time_only, "$")
+                    .unwrap(),
+                Value::Str(expected.into()),
+                "time leap second case: {input}"
+            );
+        }
     }
 
     #[test]
@@ -5591,5 +6085,165 @@ mod tests {
             normalize_missing_values(Value::Missing).unwrap(),
             Value::Str(String::new())
         );
+    }
+
+    #[test]
+    fn fuzzy_key_index_bounds_candidates_and_preserves_remaps_on_wide_schemas() {
+        let mut props: Vec<(String, Value)> = (0..200)
+            .map(|i| {
+                (
+                    format!("field_{i:04}"),
+                    obj(vec![("type", Value::Str("integer".into()))]),
+                )
+            })
+            .collect();
+        props.push((
+            "user_email".to_string(),
+            obj(vec![("type", Value::Str("string".into()))]),
+        ));
+        let schema = obj(vec![
+            ("type", Value::Str("object".into())),
+            ("properties", Value::Object(props)),
+            ("additionalProperties", Value::Bool(false)),
+        ]);
+        let config = object_schema_config(&schema);
+        // Every unknown key query is strictly capped at FUZZY_CANDIDATE_CAP.
+        let crowded = config.fuzzy_candidates("field_9999");
+        assert!(crowded.candidates.len() <= FUZZY_CANDIDATE_CAP);
+        assert!(crowded.any_truncated);
+
+        // A unique namespace typo still finds its exact target from a complete
+        // bucket and remaps cleanly even on a >FUZZY_LINEAR_MAX schema.
+        let unique = config.fuzzy_candidates("user_emial");
+        assert!(!unique.any_truncated);
+        assert!(!unique.complete_cap_hit);
+        assert!(
+            unique
+                .candidates
+                .iter()
+                .any(|c| { c.from_complete_bucket && config.properties[c.slot].0 == "user_email" })
+        );
+
+        let r = SchemaRepairer::new(schema.clone(), false, true, NumericLocale::Auto).unwrap();
+        let out = r
+            .repair_value(
+                obj(vec![
+                    ("user_emial", Value::Str("a@b.c".into())),
+                    ("Field-0042", Value::Int(7)),
+                    ("unk_9999", Value::Int(1)),
+                ]),
+                &schema,
+                "$",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            obj(vec![
+                ("field_0042", Value::Int(7)),
+                ("user_email", Value::Str("a@b.c".into())),
+            ])
+        );
+    }
+
+    #[test]
+    fn wide_schema_crowded_prefix_does_not_veto_clear_winner_and_handles_short_keys() {
+        for sibling_count in [16usize, 17, 30] {
+            let mut props: Vec<(String, Value)> = (0..70)
+                .map(|i| {
+                    (
+                        format!("unrelated_{i:02}"),
+                        obj(vec![("type", Value::Str("integer".into()))]),
+                    )
+                })
+                .collect();
+            // Put the other `is_*` siblings BEFORE `is_active` so schema-order
+            // truncation on Prefix2("is")/Prefix3("is_") would have evicted
+            // `is_active` without finer signatures.
+            for i in 0..(sibling_count - 1) {
+                props.push((
+                    format!("is_flag_{i:02}"),
+                    obj(vec![("type", Value::Str("boolean".into()))]),
+                ));
+            }
+            props.push((
+                "is_active".to_string(),
+                obj(vec![("type", Value::Str("boolean".into()))]),
+            ));
+            props.push((
+                "ab".to_string(),
+                obj(vec![("type", Value::Str("string".into()))]),
+            ));
+            let schema = obj(vec![
+                ("type", Value::Str("object".into())),
+                ("properties", Value::Object(props)),
+                ("additionalProperties", Value::Bool(false)),
+            ]);
+            let r = SchemaRepairer::new(schema.clone(), false, false, NumericLocale::Auto).unwrap();
+            let out = r
+                .repair_value(
+                    obj(vec![
+                        ("is_actve", Value::Bool(true)),
+                        ("a", Value::Str("ok".into())),
+                    ]),
+                    &schema,
+                    "$",
+                )
+                .unwrap();
+            assert_eq!(
+                out,
+                obj(vec![
+                    ("is_active", Value::Bool(true)),
+                    ("ab", Value::Str("ok".into())),
+                ]),
+                "sibling_count={sibling_count} dropped or failed to remap clear winner"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_schema_unknown_keys_and_suggest_scan_stay_bounded_and_accurate() {
+        let n = 400usize;
+        let props: Vec<(String, Value)> = (0..n)
+            .map(|i| {
+                (
+                    format!("property_{i:06}"),
+                    obj(vec![("type", Value::Str("integer".into()))]),
+                )
+            })
+            .collect();
+
+        // Permissive wide schema + recording: suggest_scan still suggests for
+        // every near-miss key while evaluating only O(1) candidates per key.
+        let permissive = obj(vec![
+            ("type", Value::Str("object".into())),
+            ("properties", Value::Object(props.clone())),
+            ("additionalProperties", Value::Bool(true)),
+        ]);
+        let near_miss = Value::Object(
+            (0..n)
+                .map(|i| (format!("propertx_{i:06}"), Value::Int(i as i64)))
+                .collect(),
+        );
+        let rec =
+            SchemaRepairer::new(permissive.clone(), false, true, NumericLocale::Auto).unwrap();
+        rec.suggest_scan(&near_miss, &permissive, "$", 0);
+        let hints = rec.take_diagnostics();
+        assert_eq!(hints.len(), n);
+        assert!(hints.iter().all(|d| d.action == "suggest"));
+
+        // Strict additionalProperties=false with disjoint unknown keys drops
+        // every unknown key cleanly without quadratic comparison blowup.
+        let strict = obj(vec![
+            ("type", Value::Str("object".into())),
+            ("properties", Value::Object(props)),
+            ("additionalProperties", Value::Bool(false)),
+        ]);
+        let disjoint = Value::Object(
+            (0..n)
+                .map(|i| (format!("unk_{i:06}"), Value::Int(i as i64)))
+                .collect(),
+        );
+        let r = SchemaRepairer::new(strict.clone(), false, false, NumericLocale::Auto).unwrap();
+        assert_eq!(r.repair_value(disjoint, &strict, "$").unwrap(), obj(vec![]));
     }
 }

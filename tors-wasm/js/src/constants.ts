@@ -6,10 +6,11 @@
  * instantiate one. This module imports nothing, and the entry point reads its copies
  * from here.
  *
- * Each list mirrors the Rust preset the module applies: the test suite proves the
- * two select the same rules by comparing a scrub through the constant with a scrub
- * through the module's own preset. `x-release-please-version` is the marker the
- * release tooling bumps in lockstep with `package.json` and the crate.
+ * Each list mirrors the Rust preset the module applies: the test suite exercises
+ * every listed rule family and compares scrubbing through each constant against
+ * scrubbing through the module's own preset (add a sample for any new Rust rule
+ * family when extending these lists). `x-release-please-version` is the marker
+ * the release tooling bumps in lockstep with `package.json` and the crate.
  */
 
 /** The version of the crate this package was built from, matching `package.json`. */
@@ -50,6 +51,17 @@ export const SECRET_RULES_DEFAULT = [
   "groq_key",
   "npm_token",
   "pypi_token",
+  "openai_key",
+  "anthropic_key",
+  "google_api_key",
+  "xai_key",
+  "gcp_oauth_token",
+  "azure_account_key",
+  "gitlab_token",
+  "modal_token",
+  "fireworks_key",
+  "minted_token",
+  "jwt_token",
 ] as const;
 
 /** Every secret rule: adds the legacy GitHub token and the truncated-PEM lane. */
@@ -69,6 +81,17 @@ export const SECRET_RULES_ALL = [
   "groq_key",
   "npm_token",
   "pypi_token",
+  "openai_key",
+  "anthropic_key",
+  "google_api_key",
+  "xai_key",
+  "gcp_oauth_token",
+  "azure_account_key",
+  "gitlab_token",
+  "modal_token",
+  "fireworks_key",
+  "minted_token",
+  "jwt_token",
 ] as const;
 
 /** A secret rule name. */

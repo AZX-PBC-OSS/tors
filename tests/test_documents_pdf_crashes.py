@@ -423,3 +423,144 @@ class TestPositiveControlsTheFixMustKeep:
         whole = to_markdown(data=pdf)[1]
         assert to_markdown(data=pdf, pages=(0, 1))[1] == whole
         assert whole.strip(), "the corpus PDF converted to nothing"
+
+
+# --- pre-scan parser parity: name escapes, comments, filter chains, /Length --
+
+_PRESCAN_BYPASS_PROBE = r"""
+import resource
+import sys
+import zlib
+
+import tors.documents as d
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+shape = sys.argv[1]
+N = 400_000
+bomb = b"[" * N + b"]" * N
+pairs = b"1 0\n"
+payload = pairs + b"<< /Type /Catalog /X " + bomb + b" >>"
+
+if shape == "double_flate":
+    type_bytes = b"/ObjStm"
+    filter_bytes = b"[/FlateDecode /FlateDecode]"
+    separator = b" >>\nstream\n"
+    payload = zlib.compress(zlib.compress(payload))
+elif shape == "escaped_objstm":
+    type_bytes = b"/Obj#53tm"
+    filter_bytes = b"/FlateDecode"
+    separator = b" >>\nstream\n"
+    payload = zlib.compress(payload)
+elif shape == "escaped_flate":
+    type_bytes = b"/ObjStm"
+    filter_bytes = b"/Flate#44ecode"
+    separator = b" >>\nstream\n"
+    payload = zlib.compress(payload)
+elif shape == "escaped_fl_abbrev":
+    type_bytes = b"/ObjStm"
+    filter_bytes = b"/F#6c"
+    separator = b" >>\nstream\n"
+    payload = zlib.compress(payload)
+elif shape == "comment_before_stream":
+    type_bytes = b"/ObjStm"
+    filter_bytes = b"/FlateDecode"
+    separator = b" >> %comment\nstream\n"
+    payload = zlib.compress(payload)
+else:
+    raise AssertionError(f"unknown shape {shape!r}")
+
+
+def row(kind, a, b):
+    return bytes([kind]) + a.to_bytes(4, "big") + b.to_bytes(2, "big")
+
+
+out = bytearray(b"%PDF-1.7\n")
+off2 = len(out)
+out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+off3 = len(out)
+out += (
+    b"3 0 obj\n<< /Type " + type_bytes
+    + b" /N 1 /First " + str(len(pairs)).encode("ascii")
+    + b" /Filter " + filter_bytes
+    + b" /Length " + str(len(payload)).encode("ascii")
+    + separator + payload + b"\nendstream\nendobj\n"
+)
+xref_at = len(out)
+rows = row(0, 0, 65535) + row(2, 3, 0) + row(1, off2, 0) + row(1, off3, 0) + row(1, xref_at, 0)
+xref_data = zlib.compress(rows)
+out += (
+    b"4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R"
+    b" /Filter /FlateDecode /Length " + str(len(xref_data)).encode("ascii")
+    + b" >>\nstream\n" + xref_data + b"\nendstream\nendobj\nstartxref\n"
+    + str(xref_at).encode("ascii") + b"\n%%EOF\n"
+)
+
+try:
+    result = d.pdf_page_count(data=bytes(out))
+    print(f"CONVERTED {result!r}"[:120])
+except BaseException as exc:
+    print(f"{type(exc).__name__}: {str(exc)[:200]}")
+"""
+
+
+class TestPrescanParityClosesBypassShapes:
+    """ISO 32000 name hex escapes, comments between dictionary close and
+    ``stream``, and repeated FlateDecode filter chains must all be caught by
+    the pre-scan as a catchable ``ValueError``, never reaching the uncapped
+    parser."""
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "double_flate",
+            "escaped_objstm",
+            "escaped_flate",
+            "escaped_fl_abbrev",
+            "comment_before_stream",
+        ],
+    )
+    def test_prescan_bypass_shape_refuses_catchably(self, shape: str) -> None:
+        done = _probe(_PRESCAN_BYPASS_PROBE, shape, timeout=30.0)
+        report = _child_outcome(done, f"prescan {shape} bomb")
+        assert report.startswith("ValueError"), (
+            f"prescan shape {shape} did not refuse with ValueError: {report!r}"
+        )
+
+    def test_valid_stream_containing_literal_endstream_and_fake_markers_extracts(self) -> None:
+        """Honoring ``/Length`` keeps literal ``endstream`` bytes and fake
+        ``/ObjStm`` markers inside a valid content stream from causing false
+        rejections or spurious pre-scan decompression."""
+        payload = (
+            b"BT /F1 12 Tf 50 700 Td (Hello world) Tj ET\n"
+            + b"endstream"
+            + b"[" * 200
+            + b"\n10 0 obj\n<< /Type /ObjStm /Filter /ASCIIHexDecode /Length 4 >>\n"
+            + b"stream\nAAAA\nendstream\n"
+        )
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
+            b" /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            f"<< /Length {len(payload)} >>\nstream\n".encode("ascii")
+            + payload
+            + b"\nendstream",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for number, body in enumerate(objects, start=1):
+            offsets.append(len(out))
+            out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+        xref_at = len(out)
+        out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii")
+        for offset in offsets[1:]:
+            out += f"{offset:010d} 00000 n \n".encode("ascii")
+        out += (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_at}\n%%EOF\n"
+        ).encode("ascii")
+
+        pages, markdown = pdf_extract(data=bytes(out))
+        assert pages == ["Hello world"]
+        assert "Hello world" in markdown

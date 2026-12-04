@@ -294,14 +294,15 @@ class TestArgumentContract:
         with pytest.raises(TypeError):
             replace_many("text", not_dict)  # type: ignore[arg-type]
 
-    def test_lone_surrogates_are_refused_at_the_argument_boundary(self) -> None:
-        """Lone surrogates (a ``str`` CPython can hold but UTF-8 cannot
-        encode) are refused with ``UnicodeEncodeError`` before any Rust code
-        runs, the standard str-in boundary, paid by the text and every key
-        and value alike (the text's borrow fires first, before the dict
-        walk)."""
-        with pytest.raises(UnicodeEncodeError):
-            replace_many("abc\ud800", {"a": "b"})
+    def test_lone_surrogates_neutralize_in_text_and_refuse_in_config(self) -> None:
+        """Lone surrogates in ``text`` neutralize 1:1 to ``U+FFFD`` at the
+        boundary (matching the redaction entry points), returning valid UTF-8
+        even on the no-match or empty-dict lanes; surrogates in replacement
+        keys or values are caller configuration errors and still raise
+        ``UnicodeEncodeError``."""
+        assert replace_many("abc\ud800", {"a": "b"}) == "bbc\ufffd"
+        assert replace_many("xyz\ud800", {"a": "b"}) == "xyz\ufffd"
+        assert replace_many("xyz\ud800", {}) == "xyz\ufffd"
         with pytest.raises(UnicodeEncodeError):
             replace_many("abc", {"a\ud800": "b"})
         with pytest.raises(UnicodeEncodeError):
@@ -667,12 +668,13 @@ class TestReplaceManyMasked:
         with pytest.raises(ValueError, match="^empty pattern$"):
             replace_many_masked("some text", {"ok": "x", "": "y"})
 
-    def test_lone_surrogates_are_refused_at_the_argument_boundary(self) -> None:
-        """The standard str-in boundary, paid by the text, every key,
-        every value, and the mask alike (the mask is a str-in argument
-        of the same class; the length arithmetic runs on characters)."""
-        with pytest.raises(UnicodeEncodeError):
-            replace_many_masked("abc\ud800", {"a": "b"})
+    def test_lone_surrogates_neutralize_in_text_and_refuse_in_config(self) -> None:
+        """Lone surrogates in ``text`` neutralize 1:1 to ``U+FFFD`` at the
+        boundary; keys, values, and ``mask`` remain strict UTF-8 and raise
+        ``UnicodeEncodeError``."""
+        assert replace_many_masked("abc\ud800", {"a": "b"}) == "bbc\ufffd"
+        assert replace_many_masked("xyz\ud800", {"a": "b"}) == "xyz\ufffd"
+        assert replace_many_masked("xyz\ud800", {}) == "xyz\ufffd"
         with pytest.raises(UnicodeEncodeError):
             replace_many_masked("abc", {"a\ud800": "b"})
         with pytest.raises(UnicodeEncodeError):

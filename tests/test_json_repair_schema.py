@@ -792,3 +792,74 @@ class TestConstrainedBigintRefusal:
         schema = {"properties": {"a/b": {"enum": [_BIG]}}}
         with pytest.raises(ValueError, match=r"Schema constraint at /properties/a~1b/enum/0\b"):
             repair_json_loads("5", schema=schema)
+
+
+class TestLeapSecondPreservation:
+    """RFC 3339 leap seconds (:60) must never be clamped backward to :59."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('{"d":"2016-12-31T23:59:60Z"}', {"d": "2016-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T23:59:60+00:00"}', {"d": "2024-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T18:59:60-05:00"}', {"d": "2024-12-31T23:59:60Z"}),
+            ('{"d":"2024-12-31T23:59:60.5Z"}', {"d": "2024-12-31T23:59:60.5Z"}),
+            ('{"d":"2024-12-31T23:59:60-05:00"}', {"d": "2024-12-31T23:59:60-05:00"}),
+            ('{"d":"2024-12-31 23:59:60"}', {"d": "2024-12-31T23:59:60"}),
+            ('{"d":"2024-12-31T23:59:61Z"}', {"d": "2024-12-31T23:59:61Z"}),
+        ],
+    )
+    def test_datetime_leap_seconds_never_clamp_to_59(
+        self, raw: str, expected: dict[str, str]
+    ) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"d": {"type": "string", "format": "date-time"}},
+        }
+        assert repair_json_loads(raw, schema=schema) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('{"t":"23:59:60"}', {"t": "23:59:60"}),
+            ('{"t":"23:59:61"}', {"t": "23:59:61"}),
+        ],
+    )
+    def test_time_leap_seconds_never_clamp_to_59(
+        self, raw: str, expected: dict[str, str]
+    ) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"t": {"type": "string", "format": "time"}},
+        }
+        assert repair_json_loads(raw, schema=schema) == expected
+
+
+class TestWideSchemaFuzzyKeyRemap:
+    """Wide schemas (>64 properties) must not let an overflowing prefix bucket
+    veto a clear typo winner or ignore 1-character keys."""
+
+    @pytest.mark.parametrize("is_sibling_count", [16, 17, 30])
+    def test_crowded_prefix_siblings_do_not_drop_clear_winner(
+        self, is_sibling_count: int
+    ) -> None:
+        props: dict[str, Any] = {f"unrelated_{i:02d}": {"type": "integer"} for i in range(70)}
+        for i in range(is_sibling_count - 1):
+            props[f"is_flag_{i:02d}"] = {"type": "boolean"}
+        props["is_active"] = {"type": "boolean"}
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"is_actve": true}', schema=schema) == {"is_active": True}
+
+    def test_short_key_typo_remaps_on_wide_schema(self) -> None:
+        props: dict[str, Any] = {f"unrelated_{i:02d}": {"type": "integer"} for i in range(70)}
+        props["ab"] = {"type": "string"}
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"a": "ok"}', schema=schema) == {"ab": "ok"}

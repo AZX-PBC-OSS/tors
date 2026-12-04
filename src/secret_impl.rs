@@ -237,8 +237,9 @@
 use std::borrow::Cow;
 
 use crate::pii_impl::{
-    PemEndIndex, ansi_csi_ends_before, escape_ends_before, grammar_match_at, grammars_for_anchor,
-    is_key_tail_byte, pem_begin_head_at, pem_match_at, slack_match_at, token_digest,
+    KeyFamily, KeyGrammar, PemEndIndex, ansi_csi_ends_before, escape_ends_before, grammar_match_at,
+    grammars_for_anchor, is_key_tail_byte, jwt_match_at, pem_begin_head_at, pem_match_at,
+    slack_match_at, token_digest,
 };
 
 /// The secrets surface's own documented default digest salt: the same
@@ -284,6 +285,17 @@ pub enum SecretKind {
     GroqKey,
     NpmToken,
     PypiToken,
+    OpenAiKey,
+    AnthropicKey,
+    GoogleApiKey,
+    XaiKey,
+    GcpOauthToken,
+    AzureAccountKey,
+    GitLabToken,
+    ModalToken,
+    FireworksKey,
+    MintedToken,
+    JwtToken,
 }
 
 /// The number of kinds this version knows: the per-kind count array's
@@ -293,7 +305,7 @@ pub const SECRET_KIND_COUNT: usize = SecretKind::ALL.len();
 impl SecretKind {
     /// Every kind in the canonical order: the counts array's order, the
     /// report's kind-name table's order, one order everywhere.
-    pub const ALL: [SecretKind; 15] = [
+    pub const ALL: [SecretKind; 26] = [
         SecretKind::AwsAccessKey,
         SecretKind::SlackToken,
         SecretKind::StripeLive,
@@ -309,6 +321,17 @@ impl SecretKind {
         SecretKind::GroqKey,
         SecretKind::NpmToken,
         SecretKind::PypiToken,
+        SecretKind::OpenAiKey,
+        SecretKind::AnthropicKey,
+        SecretKind::GoogleApiKey,
+        SecretKind::XaiKey,
+        SecretKind::GcpOauthToken,
+        SecretKind::AzureAccountKey,
+        SecretKind::GitLabToken,
+        SecretKind::ModalToken,
+        SecretKind::FireworksKey,
+        SecretKind::MintedToken,
+        SecretKind::JwtToken,
     ];
 
     /// The report's span/`redacted` name: lowercase, snake_case, the
@@ -330,6 +353,17 @@ impl SecretKind {
             SecretKind::GroqKey => "groq_key",
             SecretKind::NpmToken => "npm_token",
             SecretKind::PypiToken => "pypi_token",
+            SecretKind::OpenAiKey => "openai_key",
+            SecretKind::AnthropicKey => "anthropic_key",
+            SecretKind::GoogleApiKey => "google_api_key",
+            SecretKind::XaiKey => "xai_key",
+            SecretKind::GcpOauthToken => "gcp_oauth_token",
+            SecretKind::AzureAccountKey => "azure_account_key",
+            SecretKind::GitLabToken => "gitlab_token",
+            SecretKind::ModalToken => "modal_token",
+            SecretKind::FireworksKey => "fireworks_key",
+            SecretKind::MintedToken => "minted_token",
+            SecretKind::JwtToken => "jwt_token",
         }
     }
 }
@@ -378,6 +412,28 @@ impl SecretRules {
     pub const NPM_TOKEN: Self = Self(1u32 << 13);
     /// `pypi-AgE` + 50+ base64url.
     pub const PYPI_TOKEN: Self = Self(1u32 << 14);
+    /// `sk-`/`sk-proj-`/`sk-svcacct-` + 20+ key chars.
+    pub const OPENAI_KEY: Self = Self(1u32 << 15);
+    /// `sk-ant-` + 20+ key chars.
+    pub const ANTHROPIC_KEY: Self = Self(1u32 << 16);
+    /// `AIza` + 35+ key chars.
+    pub const GOOGLE_API_KEY: Self = Self(1u32 << 17);
+    /// `xai-` + 20+ key chars.
+    pub const XAI_KEY: Self = Self(1u32 << 18);
+    /// `ya29.` + 20+ key chars.
+    pub const GCP_OAUTH_TOKEN: Self = Self(1u32 << 19);
+    /// `AccountKey=` + 40+ base64 chars.
+    pub const AZURE_ACCOUNT_KEY: Self = Self(1u32 << 20);
+    /// GitLab prefixed tokens (`glpat-`, `glagent-`, …) and `_gitlab_session=`.
+    pub const GITLAB_TOKEN: Self = Self(1u32 << 21);
+    /// `ak-`/`wk-` + 20+ key chars.
+    pub const MODAL_TOKEN: Self = Self(1u32 << 22);
+    /// `fw-`/`fw_` + 20+ key chars.
+    pub const FIREWORKS_KEY: Self = Self(1u32 << 23);
+    /// `azxdev_`/`wd-`/`w-`/`cn-` vendor tokens.
+    pub const MINTED_TOKEN: Self = Self(1u32 << 24);
+    /// Marker-scoped `Bearer <jwt>` (case-insensitive scheme + whitespace + `eyJ` triple).
+    pub const JWT_TOKEN: Self = Self(1u32 << 25);
 
     /// The high-precision preset (`rules=None` and `"default"`): every
     /// prefixed/marker vendor grammar plus the complete PEM block, with
@@ -395,7 +451,18 @@ impl SecretRules {
             | Self::HUGGINGFACE_TOKEN.0
             | Self::GROQ_KEY.0
             | Self::NPM_TOKEN.0
-            | Self::PYPI_TOKEN.0,
+            | Self::PYPI_TOKEN.0
+            | Self::OPENAI_KEY.0
+            | Self::ANTHROPIC_KEY.0
+            | Self::GOOGLE_API_KEY.0
+            | Self::XAI_KEY.0
+            | Self::GCP_OAUTH_TOKEN.0
+            | Self::AZURE_ACCOUNT_KEY.0
+            | Self::GITLAB_TOKEN.0
+            | Self::MODAL_TOKEN.0
+            | Self::FIREWORKS_KEY.0
+            | Self::MINTED_TOKEN.0
+            | Self::JWT_TOKEN.0,
     );
     /// Every grammar this version knows (`"all"`): the default plus the
     /// bare 40-hex class and the truncated-PEM lane.
@@ -462,6 +529,50 @@ impl SecretRules {
         self.0 & Self::PYPI_TOKEN.0 != 0
     }
 
+    pub fn openai_key(self) -> bool {
+        self.0 & Self::OPENAI_KEY.0 != 0
+    }
+
+    pub fn anthropic_key(self) -> bool {
+        self.0 & Self::ANTHROPIC_KEY.0 != 0
+    }
+
+    pub fn google_api_key(self) -> bool {
+        self.0 & Self::GOOGLE_API_KEY.0 != 0
+    }
+
+    pub fn xai_key(self) -> bool {
+        self.0 & Self::XAI_KEY.0 != 0
+    }
+
+    pub fn gcp_oauth_token(self) -> bool {
+        self.0 & Self::GCP_OAUTH_TOKEN.0 != 0
+    }
+
+    pub fn azure_account_key(self) -> bool {
+        self.0 & Self::AZURE_ACCOUNT_KEY.0 != 0
+    }
+
+    pub fn gitlab_token(self) -> bool {
+        self.0 & Self::GITLAB_TOKEN.0 != 0
+    }
+
+    pub fn modal_token(self) -> bool {
+        self.0 & Self::MODAL_TOKEN.0 != 0
+    }
+
+    pub fn fireworks_key(self) -> bool {
+        self.0 & Self::FIREWORKS_KEY.0 != 0
+    }
+
+    pub fn minted_token(self) -> bool {
+        self.0 & Self::MINTED_TOKEN.0 != 0
+    }
+
+    pub fn jwt_token(self) -> bool {
+        self.0 & Self::JWT_TOKEN.0 != 0
+    }
+
     /// The single rule one [`SECRET_RULE_NAMES`] name stands for.
     pub fn from_name(name: &str) -> Option<Self> {
         SECRET_RULE_NAMES
@@ -474,7 +585,7 @@ impl SecretRules {
 /// The canonical rule-name tuple, in `SecretRules` bit order: the single
 /// source the binding's `rules=` spelling and its unknown-name error
 /// both read.
-pub const SECRET_RULE_NAMES: [&str; 15] = [
+pub const SECRET_RULE_NAMES: [&str; 26] = [
     "aws_access_key",
     "slack_token",
     "stripe_key",
@@ -490,11 +601,22 @@ pub const SECRET_RULE_NAMES: [&str; 15] = [
     "groq_key",
     "npm_token",
     "pypi_token",
+    "openai_key",
+    "anthropic_key",
+    "google_api_key",
+    "xai_key",
+    "gcp_oauth_token",
+    "azure_account_key",
+    "gitlab_token",
+    "modal_token",
+    "fireworks_key",
+    "minted_token",
+    "jwt_token",
 ];
 
 /// The `rules="default"` preset's names, in canonical rule order — the
 /// exported `tors.SECRET_RULES_DEFAULT` tuple.
-pub const SECRET_RULES_DEFAULT_NAMES: [&str; 13] = [
+pub const SECRET_RULES_DEFAULT_NAMES: [&str; 24] = [
     "aws_access_key",
     "slack_token",
     "stripe_key",
@@ -508,11 +630,22 @@ pub const SECRET_RULES_DEFAULT_NAMES: [&str; 13] = [
     "groq_key",
     "npm_token",
     "pypi_token",
+    "openai_key",
+    "anthropic_key",
+    "google_api_key",
+    "xai_key",
+    "gcp_oauth_token",
+    "azure_account_key",
+    "gitlab_token",
+    "modal_token",
+    "fireworks_key",
+    "minted_token",
+    "jwt_token",
 ];
 
 /// The `rules="all"` preset's names, in canonical rule order — the
 /// exported `tors.SECRET_RULES_ALL` tuple.
-pub const SECRET_RULES_ALL_NAMES: [&str; 15] = SECRET_RULE_NAMES;
+pub const SECRET_RULES_ALL_NAMES: [&str; 26] = SECRET_RULE_NAMES;
 
 /// `rules="default"`'s bit set (what `rules=None` means).
 ///
@@ -594,29 +727,46 @@ fn is_legacy_glue_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// The secret-surface rule one canonical grammar head reports, gated on
-/// the lane's selection: `None` when the head is a keys-rule-only
-/// grammar or the rule selecting it is off. The two GitHub heads answer
-/// to their own bits — the five prefixed heads to `github_token`, the
-/// fine-grained `github_pat_` head to `github_pat` — so neither lane can
-/// be widened by the other.
-fn secret_grammar_for(head: &[u8], rules: SecretRules) -> Option<SecretKind> {
-    let (kind, selected) = match head {
-        b"AKIA" | b"ASIA" => (SecretKind::AwsAccessKey, rules.aws_access_key()),
-        b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_" => {
-            (SecretKind::GitHubToken, rules.github_token())
-        }
-        b"github_pat_" => (SecretKind::GitHubPat, rules.github_pat()),
-        b"pat" => (SecretKind::AirtableToken, rules.airtable_token()),
-        b"SG." => (SecretKind::SendGridKey, rules.sendgrid_key()),
-        b"whsec_" | b"whsk_" => (SecretKind::WebhookSecret, rules.webhook_secret()),
-        b"hf_" => (SecretKind::HuggingFaceToken, rules.huggingface_token()),
-        b"gsk_" => (SecretKind::GroqKey, rules.groq_key()),
-        b"npm_" => (SecretKind::NpmToken, rules.npm_token()),
-        b"pypi-AgE" => (SecretKind::PypiToken, rules.pypi_token()),
-        b"sk_live_" | b"rk_live_" | b"pk_live_" => (SecretKind::StripeLive, rules.stripe_key()),
-        b"sk_test_" | b"rk_test_" | b"pk_test_" => (SecretKind::StripeTest, rules.stripe_key()),
-        _ => return None,
+/// The secret-surface rule one canonical grammar row reports, gated on
+/// the lane's selection: `None` when the row is a keys-rule-only AWS
+/// resource-ID prefix or the rule selecting it is off. Matching exhaustively
+/// on [`KeyFamily`] prevents any future table family from silently drifting
+/// out of `scrub_secrets`. The two GitHub heads answer to their own bits —
+/// the five prefixed heads to `github_token`, the fine-grained `github_pat_`
+/// head to `github_pat` — so neither lane can be widened by the other.
+fn secret_grammar_for(grammar: &KeyGrammar, rules: SecretRules) -> Option<SecretKind> {
+    let (kind, selected) = match grammar.family {
+        KeyFamily::Aws => match grammar.head {
+            b"AKIA" | b"ASIA" => (SecretKind::AwsAccessKey, rules.aws_access_key()),
+            _ => return None,
+        },
+        KeyFamily::GitHub => match grammar.head {
+            b"github_pat_" => (SecretKind::GitHubPat, rules.github_pat()),
+            _ => (SecretKind::GitHubToken, rules.github_token()),
+        },
+        KeyFamily::Stripe => match grammar.head {
+            b"sk_live_" | b"rk_live_" | b"pk_live_" => (SecretKind::StripeLive, rules.stripe_key()),
+            _ => (SecretKind::StripeTest, rules.stripe_key()),
+        },
+        KeyFamily::Airtable => (SecretKind::AirtableToken, rules.airtable_token()),
+        KeyFamily::SendGrid => (SecretKind::SendGridKey, rules.sendgrid_key()),
+        KeyFamily::WebhookSecret => (SecretKind::WebhookSecret, rules.webhook_secret()),
+        KeyFamily::HuggingFace => (SecretKind::HuggingFaceToken, rules.huggingface_token()),
+        KeyFamily::Groq => (SecretKind::GroqKey, rules.groq_key()),
+        KeyFamily::Npm => (SecretKind::NpmToken, rules.npm_token()),
+        KeyFamily::Pypi => (SecretKind::PypiToken, rules.pypi_token()),
+        KeyFamily::OpenAi => (SecretKind::OpenAiKey, rules.openai_key()),
+        KeyFamily::Anthropic => (SecretKind::AnthropicKey, rules.anthropic_key()),
+        KeyFamily::Google => (SecretKind::GoogleApiKey, rules.google_api_key()),
+        KeyFamily::Xai => (SecretKind::XaiKey, rules.xai_key()),
+        KeyFamily::GcpOauth => (SecretKind::GcpOauthToken, rules.gcp_oauth_token()),
+        KeyFamily::Azure => (SecretKind::AzureAccountKey, rules.azure_account_key()),
+        KeyFamily::GitLab => (SecretKind::GitLabToken, rules.gitlab_token()),
+        KeyFamily::Modal => (SecretKind::ModalToken, rules.modal_token()),
+        KeyFamily::Fireworks => (SecretKind::FireworksKey, rules.fireworks_key()),
+        KeyFamily::Minted => (SecretKind::MintedToken, rules.minted_token()),
+        // Marker grammars live outside `KEY_GRAMMARS` and run directly in `scan_secrets`.
+        KeyFamily::Jwt | KeyFamily::Slack | KeyFamily::Pem => return None,
     };
     selected.then_some(kind)
 }
@@ -735,7 +885,7 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                 if is_github_prefix_head(grammar.head) {
                     continue;
                 }
-                let Some(kind) = secret_grammar_for(grammar.head, rules) else {
+                let Some(kind) = secret_grammar_for(grammar, rules) else {
                     continue;
                 };
                 if let Some(end) = grammar_match_at(bytes, pos, grammar) {
@@ -749,6 +899,15 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
             if hit.is_none() && b == b'g' && rules.github_token() {
                 hit = github_modern_match_at(bytes, pos)
                     .map(|end| (end, SecretKind::GitHubToken, SpanHead::Verbatim(4)));
+            }
+            if hit.is_none() && matches!(b, b'B' | b'b') && rules.jwt_token() {
+                hit = jwt_match_at(bytes, pos).map(|end| {
+                    (
+                        end,
+                        SecretKind::JwtToken,
+                        SpanHead::Verbatim(b"Bearer".len()),
+                    )
+                });
             }
             if hit.is_none() && matches!(b, b'x' | b'X') && rules.slack_token() {
                 hit = slack_match_at(text, pos).map(|(head_len, end)| {
@@ -1335,7 +1494,7 @@ mod tests {
             [1, 1, 1, 1, 1, 1, 1],
             "one of each legacy kind: {rep:?}"
         );
-        assert_eq!(rep.kind_counts[7..], [0; 8], "no new kinds: {rep:?}");
+        assert_eq!(rep.kind_counts[7..], [0; 19], "no new kinds: {rep:?}");
         assert!(rep.spans.windows(2).all(|w| w[0].end <= w[1].start));
         for span in &rep.spans {
             assert!(!&text[span.start..span.end].is_empty());
@@ -1471,6 +1630,91 @@ mod tests {
                 SecretRules::PYPI_TOKEN,
                 format!("pypi-AgE{}", alnum(50)),
                 "pypi-AgE",
+            ),
+            (SecretRules::OPENAI_KEY, format!("sk-{}", alnum(20)), "sk-"),
+            (
+                SecretRules::OPENAI_KEY,
+                format!("sk-proj-{}", alnum(20)),
+                "sk-proj-",
+            ),
+            (
+                SecretRules::OPENAI_KEY,
+                format!("sk-svcacct-{}", alnum(20)),
+                "sk-svcacct-",
+            ),
+            (
+                SecretRules::ANTHROPIC_KEY,
+                format!("sk-ant-{}", alnum(20)),
+                "sk-ant-",
+            ),
+            (
+                SecretRules::GOOGLE_API_KEY,
+                format!("AIza{}", alnum(35)),
+                "AIza",
+            ),
+            (SecretRules::XAI_KEY, format!("xai-{}", alnum(20)), "xai-"),
+            (
+                SecretRules::GCP_OAUTH_TOKEN,
+                format!("ya29.{}", alnum(20)),
+                "ya29.",
+            ),
+            (
+                SecretRules::AZURE_ACCOUNT_KEY,
+                format!("AccountKey={}", alnum(40)),
+                "AccountKey=",
+            ),
+            (
+                SecretRules::GITLAB_TOKEN,
+                format!("glpat-{}", alnum(20)),
+                "glpat-",
+            ),
+            (
+                SecretRules::GITLAB_TOKEN,
+                format!("glagent-{}", alnum(20)),
+                "glagent-",
+            ),
+            (
+                SecretRules::GITLAB_TOKEN,
+                format!("_gitlab_session={}", alnum(40)),
+                "_gitlab_session=",
+            ),
+            (SecretRules::MODAL_TOKEN, format!("ak-{}", alnum(20)), "ak-"),
+            (SecretRules::MODAL_TOKEN, format!("wk-{}", alnum(20)), "wk-"),
+            (
+                SecretRules::FIREWORKS_KEY,
+                format!("fw-{}", alnum(20)),
+                "fw-",
+            ),
+            (
+                SecretRules::FIREWORKS_KEY,
+                format!("fw_{}", alnum(20)),
+                "fw_",
+            ),
+            (
+                SecretRules::MINTED_TOKEN,
+                format!("azxdev_{}", alnum(20)),
+                "azxdev_",
+            ),
+            (
+                SecretRules::MINTED_TOKEN,
+                format!("wd-{}", alnum(43)),
+                "wd-",
+            ),
+            (SecretRules::MINTED_TOKEN, format!("w-{}", alnum(43)), "w-"),
+            (
+                SecretRules::MINTED_TOKEN,
+                format!("cn-{}.{}", alnum(12), alnum(43)),
+                "cn-",
+            ),
+            (
+                SecretRules::JWT_TOKEN,
+                "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc".to_owned(),
+                "Bearer",
+            ),
+            (
+                SecretRules::JWT_TOKEN,
+                "bearer\teyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc".to_owned(),
+                "bearer",
             ),
         ]
     }
@@ -1608,6 +1852,17 @@ mod tests {
             SecretRules::GROQ_KEY,
             SecretRules::NPM_TOKEN,
             SecretRules::PYPI_TOKEN,
+            SecretRules::OPENAI_KEY,
+            SecretRules::ANTHROPIC_KEY,
+            SecretRules::GOOGLE_API_KEY,
+            SecretRules::XAI_KEY,
+            SecretRules::GCP_OAUTH_TOKEN,
+            SecretRules::AZURE_ACCOUNT_KEY,
+            SecretRules::GITLAB_TOKEN,
+            SecretRules::MODAL_TOKEN,
+            SecretRules::FIREWORKS_KEY,
+            SecretRules::MINTED_TOKEN,
+            SecretRules::JWT_TOKEN,
         ] {
             assert_eq!(SecretRules::DEFAULT.0 & rule.0, rule.0);
         }
@@ -1625,7 +1880,7 @@ mod tests {
         assert_ne!(SecretRules::ALL.0 & SecretRules::PEM_KEY_TRUNCATED.0, 0);
         // The name tuples agree with the bit sets they spell.
         assert_eq!(SECRET_RULES_ALL_NAMES, SECRET_RULE_NAMES);
-        assert_eq!(SECRET_RULES_DEFAULT_NAMES.len(), 13);
+        assert_eq!(SECRET_RULES_DEFAULT_NAMES.len(), 24);
         // Every preset name is a known rule name.
         for names in [&SECRET_RULES_DEFAULT_NAMES[..], &SECRET_RULES_ALL_NAMES[..]] {
             for name in names {
@@ -1698,6 +1953,17 @@ mod tests {
                 SecretRules::GROQ_KEY => crate::pii_impl::KeyFamily::Groq,
                 SecretRules::NPM_TOKEN => crate::pii_impl::KeyFamily::Npm,
                 SecretRules::PYPI_TOKEN => crate::pii_impl::KeyFamily::Pypi,
+                SecretRules::OPENAI_KEY => crate::pii_impl::KeyFamily::OpenAi,
+                SecretRules::ANTHROPIC_KEY => crate::pii_impl::KeyFamily::Anthropic,
+                SecretRules::GOOGLE_API_KEY => crate::pii_impl::KeyFamily::Google,
+                SecretRules::XAI_KEY => crate::pii_impl::KeyFamily::Xai,
+                SecretRules::GCP_OAUTH_TOKEN => crate::pii_impl::KeyFamily::GcpOauth,
+                SecretRules::AZURE_ACCOUNT_KEY => crate::pii_impl::KeyFamily::Azure,
+                SecretRules::GITLAB_TOKEN => crate::pii_impl::KeyFamily::GitLab,
+                SecretRules::MODAL_TOKEN => crate::pii_impl::KeyFamily::Modal,
+                SecretRules::FIREWORKS_KEY => crate::pii_impl::KeyFamily::Fireworks,
+                SecretRules::MINTED_TOKEN => crate::pii_impl::KeyFamily::Minted,
+                SecretRules::JWT_TOKEN => crate::pii_impl::KeyFamily::Jwt,
                 other => panic!("unmapped rule {other:?}"),
             };
             let secret = scan_secrets(&token, rule);

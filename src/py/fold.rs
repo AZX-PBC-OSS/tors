@@ -9,12 +9,13 @@
 //!
 //! Offset residue: `fold_with_offsets` marshals one `str` (or reuses the
 //! original) and stores the requested O(output) index vector on the result.
-//! Each `.origins` read clones that vector into a fresh Python list under the
-//! GIL — the same list-shape class as `word_bounds`, paid only when a map
-//! exists — so the frozen object's internal map cannot be mutated.
-//! `unfold_spans` is an O(spans) walk with no O(input) work (the folded
-//! text's character count travels with the object, so no second walk is
-//! needed), so it keeps the GIL and its residue is the size of its argument.
+//! Each `.origins` read builds a fresh Python list directly from the stored
+//! slice without cloning the Rust vector, yielding the GIL across chunks on
+//! multi-million-entry maps so concurrent threads stay responsive while the
+//! frozen object's internal map cannot be mutated.
+//! `unfold_spans` extracts caller spans under a data-scale cap, maps every
+//! span in a detached Rust pass, and marshals the output list in GIL-yielding
+//! chunks.
 
 use std::borrow::Cow;
 
@@ -25,8 +26,14 @@ use pyo3::{Py, PyAny};
 
 use crate::fold_impl::{self, Mode, StripMode};
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, detached_transform_surrogate_safe, quoted_names,
+    MAX_QUALITY_SPANS, UsizeFloor, borrow_str_surrogate_safe, detached_transform_surrogate_safe,
+    extract_optional_usize, quoted_names,
 };
+
+/// Chunk size for GIL-yielding list marshalling on large origin maps and span
+/// batches. Small inputs complete in one shot; large inputs release the GIL
+/// briefly between chunks so concurrent threads and event loops stay responsive.
+const GIL_YIELD_CHUNK: usize = 4_096;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
 fn parse_strip_mode(mode: &str) -> PyResult<StripMode> {
@@ -93,8 +100,23 @@ impl FoldedText {
     /// whenever offsets are requested: its text is a fresh string, not the
     /// argument, so `None` would no longer mean "same text, same indices".
     #[getter]
-    fn origins(&self) -> Option<Vec<usize>> {
-        self.origins.clone()
+    fn origins(&self, py: Python<'_>) -> PyResult<Option<Py<PyList>>> {
+        let Some(origins) = self.origins.as_deref() else {
+            return Ok(None);
+        };
+        if origins.len() <= GIL_YIELD_CHUNK {
+            return Ok(Some(PyList::new(py, origins)?.unbind()));
+        }
+        let list = PyList::empty(py);
+        for (idx, chunk) in origins.chunks(GIL_YIELD_CHUNK).enumerate() {
+            if idx > 0 {
+                py.detach(std::thread::yield_now);
+            }
+            for &origin in chunk {
+                list.append(origin)?;
+            }
+        }
+        Ok(Some(list.unbind()))
     }
 }
 
@@ -179,10 +201,11 @@ pub fn fold_with_offsets(
     text: Bound<'_, PyString>,
     mode: &str,
     fold_fullstop: Option<bool>,
-    max_chars: Option<usize>,
+    max_chars: Option<Bound<'_, PyAny>>,
     with_offsets: bool,
 ) -> PyResult<FoldedText> {
     let mode = parse_mode(mode)?;
+    let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)?;
     let fold_fullstop = fold_fullstop.unwrap_or_else(|| mode.folds_fullstop());
     let view = borrow_str_surrogate_safe(&text)?;
     let folded = py
@@ -233,20 +256,19 @@ fn map_span(
     end: i64,
     chars: usize,
     origins: Option<&[usize]>,
-) -> PyResult<(usize, usize)> {
-    let start = usize::try_from(start)
-        .map_err(|_| PyValueError::new_err("span start must be a non-negative int"))?;
-    let end = usize::try_from(end)
-        .map_err(|_| PyValueError::new_err("span end must be a non-negative int"))?;
+) -> Result<(usize, usize), String> {
+    let start =
+        usize::try_from(start).map_err(|_| "span start must be a non-negative int".to_owned())?;
+    let end = usize::try_from(end).map_err(|_| "span end must be a non-negative int".to_owned())?;
     if start >= end {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "span must be non-empty (start < end), got ({start}, {end})"
-        )));
+        ));
     }
     if end > chars {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "span ({start}, {end}) is out of bounds for folded text of {chars} characters"
-        )));
+        ));
     }
     match origins {
         None => Ok((start, end)),
@@ -255,6 +277,19 @@ fn map_span(
         // one: `origins[start] <= origins[end - 1]`.
         Some(origins) => Ok((origins[start], origins[end - 1] + 1)),
     }
+}
+
+/// Pure-Rust batch mapping of raw `(start, end)` bounds, run detached from the GIL.
+fn map_all_spans(
+    raw: &[(i64, i64)],
+    chars: usize,
+    origins: Option<&[usize]>,
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut mapped = Vec::with_capacity(raw.len());
+    for &(start, end) in raw {
+        mapped.push(map_span(start, end, chars, origins)?);
+    }
+    Ok(mapped)
 }
 
 /// `tors.unfold_spans(folded, spans)`: map spans found in
@@ -272,10 +307,17 @@ pub fn unfold_spans(
     folded: PyRef<'_, FoldedText>,
     spans: Bound<'_, PyAny>,
 ) -> PyResult<Py<PyList>> {
-    let origins = folded.origins.as_deref();
-    let chars = folded.chars;
-    let out = PyList::empty(py);
+    let mut raw_bounds: Vec<(i64, i64)> = Vec::new();
+    let mut dicts: Vec<(usize, Py<PyDict>)> = Vec::new();
     for item in spans.try_iter()? {
+        if raw_bounds.len() == MAX_QUALITY_SPANS {
+            return Err(PyValueError::new_err(
+                "unfold_spans() spans sequence yielded too many items: refusing an unbounded batch",
+            ));
+        }
+        if !raw_bounds.is_empty() && raw_bounds.len().is_multiple_of(GIL_YIELD_CHUNK) {
+            py.detach(std::thread::yield_now);
+        }
         let item = item?;
         if let Ok(tuple) = item.cast::<PyTuple>() {
             if tuple.len() != 2 {
@@ -285,8 +327,7 @@ pub fn unfold_spans(
             }
             let start: i64 = tuple.get_item(0)?.extract()?;
             let end: i64 = tuple.get_item(1)?.extract()?;
-            let (start, end) = map_span(start, end, chars, origins)?;
-            out.append(PyTuple::new(py, [start, end])?)?;
+            raw_bounds.push((start, end));
         } else if let Ok(dict) = item.cast::<PyDict>() {
             let start = dict
                 .get_item("start")?
@@ -294,21 +335,45 @@ pub fn unfold_spans(
             let end = dict
                 .get_item("end")?
                 .ok_or_else(|| PyValueError::new_err("span dict must carry 'start' and 'end'"))?;
-            let (start, end) = map_span(start.extract()?, end.extract()?, chars, origins)?;
-            // A fresh dict with the argument's keys in their original order:
-            // setting the two present keys replaces their values in place, so
-            // every extra key (`type`, `rule`, `label`) survives untouched.
-            let mapped = PyDict::new(py);
-            for (key, value) in dict.iter() {
-                mapped.set_item(key, value)?;
-            }
-            mapped.set_item("start", start)?;
-            mapped.set_item("end", end)?;
-            out.append(mapped)?;
+            let start: i64 = start.extract()?;
+            let end: i64 = end.extract()?;
+            let idx = raw_bounds.len();
+            raw_bounds.push((start, end));
+            dicts.push((idx, dict.clone().unbind()));
         } else {
             return Err(PyTypeError::new_err(
                 "each span must be a (start, end) tuple or a {'start', 'end', ...} dict",
             ));
+        }
+    }
+
+    let origins = folded.origins.as_deref();
+    let chars = folded.chars;
+    let mapped = py
+        .detach(|| map_all_spans(&raw_bounds, chars, origins))
+        .map_err(PyValueError::new_err)?;
+
+    let out = PyList::empty(py);
+    let mut dict_cursor = 0usize;
+    for (idx, (start, end)) in mapped.into_iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(GIL_YIELD_CHUNK) {
+            py.detach(std::thread::yield_now);
+        }
+        if dict_cursor < dicts.len() && dicts[dict_cursor].0 == idx {
+            let dict = dicts[dict_cursor].1.bind(py);
+            dict_cursor += 1;
+            // A fresh dict with the argument's keys in their original order:
+            // setting the two present keys replaces their values in place, so
+            // every extra key (`type`, `rule`, `label`) survives untouched.
+            let mapped_dict = PyDict::new(py);
+            for (key, value) in dict.iter() {
+                mapped_dict.set_item(key, value)?;
+            }
+            mapped_dict.set_item("start", start)?;
+            mapped_dict.set_item("end", end)?;
+            out.append(mapped_dict)?;
+        } else {
+            out.append(PyTuple::new(py, [start, end])?)?;
         }
     }
     Ok(out.unbind())

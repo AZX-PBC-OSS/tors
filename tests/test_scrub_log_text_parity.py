@@ -13,7 +13,7 @@ extension is pinned against them exactly (
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
-    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s@]+)@")
+    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s/?#]+)@")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -172,7 +172,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_ESCAPED_RE": (
         r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
-    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@",
+    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
@@ -591,7 +591,16 @@ _CORPUS: list[str] = [
     "postgresql://worker:hunter2@db/prod",
     "postgresql://:SECRET@host/db",
     "postgresql://user:@host/db",
+    "postgresql://user:p@ss@host/db",
+    "postgresql://user:@hunter2@host/db",
+    "postgresql://user:@@host/db",
+    "postgresql://:@SECRET@host/db",
+    "postgresql://user:pass@host/path/alice@example.com",
+    "postgresql://user:pass@host?email=alice@example.com",
+    "postgresql://user:pass@host#section@2",
     "a://u:p@ss@h",
+    "a://u:p@h://u2:p2@h2",
+    "a://u:abc://u2:p2@h2",
     "a://u:p:q@h",
     "DB+sql-x.9://u:pw@h",
     "1st://u:pw@h",
@@ -1058,8 +1067,11 @@ def _userinfo_fail_cases() -> list[str]:
         # No-@ with whitespace terminator (fail at ws, not at end).
         _userinfo_fail_chain(16, 128) + " ",
         # Fail with a trailing @ that still cannot match (empty password
-        # after the last colon is not a mask; earlier anchors see ws/end).
+        # after the last colon is not a mask; earlier anchors stop at `/`).
         _userinfo_fail_chain(16, 128) + "@",
+        # Adversarial `@` flood inside one authority component.
+        "a://u:" + "@" * 256 + "host/db",
+        "a://u:" + "@a" * 128 + "/db",
     ]
 
 

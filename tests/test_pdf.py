@@ -347,3 +347,92 @@ def test_aio_pdf_extracts(tmp_path: Path) -> None:
     assert pages == ["Awaitable extraction."]
     assert "Awaitable extraction." in markdown
     assert asyncio.run(aio.pdf_page_count(path)) == 1
+
+
+class TestMalformedPageTreesAndMaxPages:
+    """Cyclic or duplicate `/Kids` page trees and documents exceeding the
+    page ceiling must be refused consistently with ``ValueError`` across
+    every PDF entry point."""
+
+    @staticmethod
+    def _all_pdf_surfaces():
+        from tors.documents import (
+            page_geometry,
+            page_images,
+            page_layout,
+            page_tables,
+            page_text_chars,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_labels,
+            pdf_security,
+            to_markdown,
+            to_text,
+        )
+
+        return (
+            pdf_page_count,
+            pdf_extract,
+            pdf_classify,
+            pdf_page_labels,
+            pdf_security,
+            page_geometry,
+            page_layout,
+            page_tables,
+            page_images,
+            page_text_chars,
+            pdf_link_uris,
+            to_markdown,
+            to_text,
+        )
+
+    def test_cyclic_page_tree_is_refused_consistently_across_all_surfaces(self) -> None:
+        cyclic_self = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>",
+            ]
+        )
+        cyclic_two_hop = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>",
+            ]
+        )
+        for blob in (cyclic_self, cyclic_two_hop):
+            for fn in self._all_pdf_surfaces():
+                with pytest.raises(ValueError, match="page tree"):
+                    fn(data=blob)
+
+    def test_duplicate_kids_page_tree_is_refused_consistently_across_all_surfaces(self) -> None:
+        kids = b" ".join([b"3 0 R"] * 2_000)
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [" + kids + b"] /Count 2000 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            ]
+        )
+        for fn in self._all_pdf_surfaces():
+            with pytest.raises(ValueError, match="page tree"):
+                fn(data=blob)
+
+    def test_declared_page_count_above_max_pages_is_refused_before_allocation(self) -> None:
+        # 50,001 distinct xref objects so pdf_oxide accepts /Count 50001
+        # against xref.len(), exercising the seam's max_pages cap directly.
+        over_cap = 50_001
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [3 0 R] /Count {over_cap} >>".encode("ascii"),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]
+        objects.extend([b"null"] * (over_cap - 2))
+        blob = _objects_pdf(objects)
+
+        for fn in (
+            pdf_page_count,
+            pdf_extract,
+        ):
+            with pytest.raises(ValueError, match="max_pages"):
+                fn(data=blob)

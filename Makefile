@@ -340,28 +340,25 @@ gen-html-table:
 # the structural whitespace invariant (trailing JSON whitespace never
 # changes the answer).
 #
-# documents_markdown stays deliberately ABSENT from the run lists: built
-# and committed (fuzz/Cargo.toml [[bin]], the `documents` feature is on
-# in the fuzz crate's tors dep so the surface compiles), but it
-# SIGSEGVs on an UPSTREAM bug, and a known-crashing target in the
-# always-run lists is a time bomb, not a regression net:
+# documents_markdown and documents_inspect stay deliberately ABSENT from
+# the run lists: both are built and committed (fuzz/Cargo.toml [[bin]],
+# with the `documents` feature on in the fuzz crate's tors dep so the
+# surfaces compile), but both SIGSEGV on an UPSTREAM bug, and a
+# known-crashing target in the always-run lists is a time bomb, not a
+# regression net:
 #
 # pdf_oxide 0.3.78's parser::parse_object/parse_array mutual recursion
 # has no depth cap, so a ~30k-deep array in a PDF the Auto router must
 # parse (the Root's value, /Kids) overflows the stack (reproduced
 # 2026-09-09: ASan stack-overflow, ~500-frame parse_object/parse_array
-# alternation). It stays committed as the repro harness, joining the run
-# lists when pdf_oxide ships a cap.
-#
-# The eight newer documents surfaces (page_images, page_text_chars,
-# document_structure, page_geometry, page_layout, page_tables,
-# pdf_page_labels, pdf_security) have no fuzz targets either, parked on
-# the same recorded decision: seven of them parse PDF bytes through that
-# same uncapped pdf_oxide parser (a target today would SIGSEGV exactly
-# like documents_markdown's would), and none of the eight gets one until
-# pdf_oxide ships the cap. (document_structure refuses PDF outright —
-# documents_impl.rs's PDF_STRUCTURE_WHY — and is parked alongside the
-# seven so the documents surfaces join the lists together.)
+# alternation). documents_inspect covers the inspection surfaces
+# (html_title, html_extract, document_structure, page_geometry,
+# page_layout, page_tables, page_images, page_text_chars,
+# pdf_page_labels, pdf_security), seven of which parse PDF bytes through
+# that same uncapped pdf_oxide parser (document_structure refuses PDF
+# outright and is parked alongside the rest). Both targets stay built
+# and committed as repro harnesses and join the run lists when pdf_oxide
+# ships a recursion cap.
 #
 # The nine never-wired targets joined the run lists 2026-10-29:
 # chunk-budget, chunk-text, detect-encoding, first-invalid-charset,
@@ -377,7 +374,7 @@ gen-html-table:
 # the compiled spec's span/report/identity contract plus checked max_spans
 # over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
 # with no documents surface behind them.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms
 
 fuzz-quick:
 	@for t in $(FUZZ_TARGETS); do \

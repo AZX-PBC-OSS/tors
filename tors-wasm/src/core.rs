@@ -547,18 +547,26 @@ pub fn has_visible_ink(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> boo
 /// from a [`FoldedWire`] text back to original UTF-16 coordinates.
 pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, CoreError> {
     let folded: FoldedWire = parse_json("folded_json", folded_json)?;
-    validate_folded(&folded)?;
+    let astral_mids = validate_folded(&folded)?;
     let items = parse_json::<Vec<Value>>("spans_json", spans_json)?;
     let mut mapped = Vec::with_capacity(items.len());
     for item in items {
-        mapped.push(map_span(&folded, item)?);
+        mapped.push(map_span(&folded, &astral_mids, item)?);
     }
     json_of(&mapped)
 }
 
 /// Verify [`FoldedWire`] invariants before indexing the origin maps.
-fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
-    let length = offsets::utf16_len(&folded.text);
+///
+/// For an identity fold (`origins` absent), returns the sorted UTF-16 offsets
+/// of trailing surrogates in `folded.text` so [`fold_span`] widens any span
+/// that lands mid-pair without rescanning the text.
+fn validate_folded(folded: &FoldedWire) -> Result<Vec<usize>, CoreError> {
+    let (length, astral_mids) = if folded.origins.is_none() {
+        offsets::utf16_len_and_astral_mids(&folded.text)
+    } else {
+        (offsets::utf16_len(&folded.text), Vec::new())
+    };
     if length != folded.utf16_length {
         return Err(CoreError::invalid_argument(format!(
             "folded_json: utf16_length is {} but text is {length} UTF-16 code units",
@@ -571,7 +579,7 @@ fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
                 "folded_json: origin_ends needs an origins map",
             ));
         }
-        return Ok(());
+        return Ok(astral_mids);
     };
     if origins.len() != folded.utf16_length {
         return Err(CoreError::invalid_argument(format!(
@@ -586,7 +594,7 @@ fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
         ));
     }
     let Some(ends) = &folded.origin_ends else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if ends.len() != folded.utf16_length {
         return Err(CoreError::invalid_argument(format!(
@@ -605,16 +613,16 @@ fn validate_folded(folded: &FoldedWire) -> Result<(), CoreError> {
             "folded_json: origin_ends must end after the matching origins entry",
         ));
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// Map one span entry, preserving an object's extra keys.
-fn map_span(folded: &FoldedWire, span: Value) -> Result<Value, CoreError> {
+fn map_span(folded: &FoldedWire, astral_mids: &[usize], span: Value) -> Result<Value, CoreError> {
     match span {
         Value::Object(mut object) => {
             let start = offset_of("start", object.get("start"))?;
             let end = offset_of("end", object.get("end"))?;
-            let (start, end) = fold_span(folded, start, end)?;
+            let (start, end) = fold_span(folded, astral_mids, start, end)?;
             object.insert("start".to_owned(), Value::from(start));
             object.insert("end".to_owned(), Value::from(end));
             Ok(Value::Object(object))
@@ -627,7 +635,7 @@ fn map_span(folded: &FoldedWire, span: Value) -> Result<Value, CoreError> {
             }
             let start = offset_of("start", items.first())?;
             let end = offset_of("end", items.get(1))?;
-            let (start, end) = fold_span(folded, start, end)?;
+            let (start, end) = fold_span(folded, astral_mids, start, end)?;
             Ok(Value::Array(vec![Value::from(start), Value::from(end)]))
         }
         other => Err(CoreError::invalid_argument(format!(
@@ -654,7 +662,12 @@ fn offset_of(field: &str, value: Option<&Value>) -> Result<usize, CoreError> {
 }
 
 /// Validate one folded span and map it to the original text's coordinates.
-fn fold_span(folded: &FoldedWire, start: usize, end: usize) -> Result<(usize, usize), CoreError> {
+fn fold_span(
+    folded: &FoldedWire,
+    astral_mids: &[usize],
+    start: usize,
+    end: usize,
+) -> Result<(usize, usize), CoreError> {
     if start >= end {
         return Err(CoreError::invalid_argument(format!(
             "spans_json: a span must be non-empty (start < end), got ({start}, {end})"
@@ -667,8 +680,9 @@ fn fold_span(folded: &FoldedWire, start: usize, end: usize) -> Result<(usize, us
         )));
     }
     match &folded.origins {
-        // An identity fold: the folded text's coordinates are the source's.
-        None => Ok((start, end)),
+        // An identity fold: coordinates are the source's, widened to whole
+        // scalars so a span never slices an astral surrogate pair in half.
+        None => Ok(offsets::snap_utf16_span(astral_mids, start, end)),
         Some(origins) => {
             // The span starts at its first folded unit's source scalar and ends
             // at its last unit's source scalar: a fold that re-shaped a scalar

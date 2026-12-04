@@ -352,3 +352,61 @@ class TestWideSchemaPropertyLookups:
             f"(~{(big / small) ** 0.5:.1f}x/doubling; band ~2.1-2.7x): the schema "
             "preparation went quadratic"
         )
+
+    def test_wide_schema_unknown_keys_and_remaps_work_without_deadline(self) -> None:
+        """Wide schemas with many unknown keys stay bounded without
+        ``deadline_ms`` while preserving exact lookups, mechanical fold
+        remaps, unique-namespace fuzzy typo remaps, and suggestion hints."""
+        n = 400
+        props: dict[str, Any] = {f"prop_{i}": {"type": "integer"} for i in range(n)}
+        props["user_email"] = {"type": "string"}
+
+        # Truncated JSON on a permissive wide schema keeps unknown keys and
+        # still applies mechanical fold remapping.
+        permissive = {"type": "object", "properties": props}
+        truncated = json.dumps({"Prop-42": 7, **{f"unk_{i}": i for i in range(n)}})[:-1]
+        repaired = repair_json_loads(truncated, schema=permissive)
+        assert repaired["prop_42"] == 7
+        assert repaired["unk_0"] == 0
+        assert len(repaired) == n + 1
+
+        # Valid JSON on a strict wide schema (additionalProperties=false) drops
+        # unknown keys while still remapping fold matches and unique fuzzy typos.
+        strict = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": False,
+        }
+        payload = json.dumps(
+            {
+                "Prop-42": 7,
+                "user_emial": "ada@example.com",
+                **{f"unk_{i}": i for i in range(n)},
+            }
+        )
+        assert repair_json_loads(payload, schema=strict) == {
+            "prop_42": 7,
+            "user_email": "ada@example.com",
+        }
+
+        # Diagnostics still report suggestions for near-miss keys on wide schemas.
+        near_miss = json.dumps({f"prox_{i}": i for i in range(50)})
+        value, diags = repair_json_diagnostics(near_miss, schema=permissive)
+        assert value == json.loads(near_miss)
+        assert any(d["action"] == "suggest" for d in diags)
+
+        # A clear winner sharing an overflowing prefix bucket still remaps on
+        # a strict wide schema rather than being silently dropped.
+        crowded_props = {
+            **props,
+            **{f"is_flag_{i:02d}": {"type": "boolean"} for i in range(25)},
+            "is_active": {"type": "boolean"},
+        }
+        crowded_strict = {
+            "type": "object",
+            "properties": crowded_props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"is_actve": true}', schema=crowded_strict) == {
+            "is_active": True
+        }

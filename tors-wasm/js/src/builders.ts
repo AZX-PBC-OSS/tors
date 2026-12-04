@@ -33,7 +33,7 @@
  * otherwise become a list of single-character entries.
  */
 
-import { rejection } from "./errors.js";
+import { assertObject, optionalOptions, rejection } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 
 // --- the spec vocabulary --------------------------------------------------
@@ -282,16 +282,17 @@ export const Seg = {
   /** A fixed string. */
   literal(
     value: string,
-    options: {
+    options?: {
       readonly caseInsensitive?: boolean;
       readonly capture?: boolean;
-    } = {},
+    } | null,
   ): LiteralSegment {
+    const opts = optionalOptions(options);
     return {
       kind: "literal",
       value,
-      case_insensitive: options.caseInsensitive ?? false,
-      capture: options.capture ?? false,
+      case_insensitive: opts.caseInsensitive ?? false,
+      capture: opts.capture ?? false,
     };
   },
 
@@ -303,20 +304,21 @@ export const Seg = {
    */
   run(
     charset: CharsetSpec,
-    options: {
+    options?: {
       readonly min?: number;
       readonly max?: number | null;
       readonly maximal?: boolean;
       readonly capture?: boolean;
-    } = {},
+    } | null,
   ): RunSegment {
+    const opts = optionalOptions(options);
     return {
       kind: "run",
       charset,
-      min: options.min ?? 1,
-      max: options.max ?? null,
-      maximal: options.maximal ?? true,
-      capture: options.capture ?? false,
+      min: opts.min ?? 1,
+      max: opts.max ?? null,
+      maximal: opts.maximal ?? true,
+      capture: opts.capture ?? false,
     };
   },
 
@@ -330,15 +332,16 @@ export const Seg = {
   digits(
     min: number,
     max?: number | null,
-    options: { readonly capture?: boolean } = {},
+    options?: { readonly capture?: boolean } | null,
   ): RunSegment {
+    const opts = optionalOptions(options);
     return {
       kind: "run",
       charset: "digits",
       min,
       max: max ?? null,
       maximal: max === undefined || max === null,
-      capture: options.capture ?? false,
+      capture: opts.capture ?? false,
     };
   },
 
@@ -346,25 +349,26 @@ export const Seg = {
   delimited(
     delim: string,
     charset: CharsetSpec,
-    options: {
+    options?: {
       readonly minParts?: number;
       readonly maxParts?: number | null;
       readonly minPartLen?: number;
       readonly maxPartLen?: number | null;
       readonly trailingDelim?: boolean;
       readonly capture?: boolean;
-    } = {},
+    } | null,
   ): DelimitedSegment {
+    const opts = optionalOptions(options);
     return {
       kind: "delimited",
       delim,
       charset,
-      min_parts: options.minParts ?? 1,
-      max_parts: options.maxParts ?? null,
-      min_part_len: options.minPartLen ?? 1,
-      max_part_len: options.maxPartLen ?? null,
-      trailing_delim: options.trailingDelim ?? false,
-      capture: options.capture ?? false,
+      min_parts: opts.minParts ?? 1,
+      max_parts: opts.maxParts ?? null,
+      min_part_len: opts.minPartLen ?? 1,
+      max_part_len: opts.maxPartLen ?? null,
+      trailing_delim: opts.trailingDelim ?? false,
+      capture: opts.capture ?? false,
     };
   },
 
@@ -378,6 +382,7 @@ export const Seg = {
       readonly capture?: boolean;
     },
   ): RepeatSegment {
+    assertObject(options, "options");
     return {
       kind: "repeat",
       item,
@@ -453,17 +458,22 @@ function policy(options: RulePolicyOptions) {
  */
 export const Rule = {
   /** One built-in rule atomically: `log:<rule>`, `secret:<rule>` or `pii:<rule>`. */
-  builtin(name: string, builtin: BuiltinSpec, options: RuleBaseOptions = {}): BuiltinRuleSpec {
+  builtin(
+    name: string,
+    builtin: BuiltinSpec,
+    options?: RuleBaseOptions | null,
+  ): BuiltinRuleSpec {
+    const opts = optionalOptions(options);
     // A built-in rule carries no policy of its own: the engine compiles the built-in
     // rule set, so Python's builder emits only these fields and this one matches it.
     return {
       kind: "builtin",
       name,
       builtin,
-      label: options.label ?? null,
-      priority: options.priority ?? 0,
-      stage: options.stage ?? 0,
-      replace: options.replace ?? null,
+      label: opts.label ?? null,
+      priority: opts.priority ?? 0,
+      stage: opts.stage ?? 0,
+      replace: opts.replace ?? null,
     };
   },
 
@@ -471,30 +481,33 @@ export const Rule = {
   prefix(
     name: string,
     prefixes: readonly string[],
-    options: RulePolicyOptions & {
-      readonly minTail?: number;
-      readonly maxTail?: number | null;
-      readonly maximal?: boolean;
-      readonly tailCharset?: CharsetSpec;
-      readonly caseInsensitive?: boolean;
-      readonly leftBoundary?: BoundarySpec;
-      readonly rightBoundary?: BoundarySpec;
-      readonly escapeCarveouts?: boolean;
-    } = {},
+    options?:
+      | (RulePolicyOptions & {
+          readonly minTail?: number;
+          readonly maxTail?: number | null;
+          readonly maximal?: boolean;
+          readonly tailCharset?: CharsetSpec;
+          readonly caseInsensitive?: boolean;
+          readonly leftBoundary?: BoundarySpec;
+          readonly rightBoundary?: BoundarySpec;
+          readonly escapeCarveouts?: boolean;
+        })
+      | null,
   ): PrefixRuleSpec {
+    const opts = optionalOptions(options);
     return {
       kind: "prefix",
       name,
       prefixes: sequence(prefixes, "prefixes", "strings"),
-      min_tail: options.minTail ?? 8,
-      max_tail: options.maxTail ?? null,
-      maximal: options.maximal ?? true,
-      tail_charset: options.tailCharset ?? "token",
-      case_insensitive: options.caseInsensitive ?? false,
-      left_boundary: options.leftBoundary ?? "token",
-      right_boundary: options.rightBoundary ?? "none",
-      escape_carveouts: options.escapeCarveouts ?? false,
-      ...policy(options),
+      min_tail: opts.minTail ?? 8,
+      max_tail: opts.maxTail ?? null,
+      maximal: opts.maximal ?? true,
+      tail_charset: opts.tailCharset ?? "token",
+      case_insensitive: opts.caseInsensitive ?? false,
+      left_boundary: opts.leftBoundary ?? "token",
+      right_boundary: opts.rightBoundary ?? "none",
+      escape_carveouts: opts.escapeCarveouts ?? false,
+      ...policy(opts),
     };
   },
 
@@ -502,20 +515,23 @@ export const Rule = {
   segment(
     name: string,
     segments: readonly SegmentSpec[],
-    options: RulePolicyOptions & {
-      readonly caseInsensitive?: boolean;
-      readonly leftBoundary?: BoundarySpec;
-      readonly rightBoundary?: BoundarySpec;
-    } = {},
+    options?:
+      | (RulePolicyOptions & {
+          readonly caseInsensitive?: boolean;
+          readonly leftBoundary?: BoundarySpec;
+          readonly rightBoundary?: BoundarySpec;
+        })
+      | null,
   ): SegmentRuleSpec {
+    const opts = optionalOptions(options);
     return {
       kind: "segment",
       name,
       segments: sequence(segments, "segments", "segments"),
-      case_insensitive: options.caseInsensitive ?? false,
-      left_boundary: options.leftBoundary ?? "word",
-      right_boundary: options.rightBoundary ?? "word",
-      ...policy(options),
+      case_insensitive: opts.caseInsensitive ?? false,
+      left_boundary: opts.leftBoundary ?? "word",
+      right_boundary: opts.rightBoundary ?? "word",
+      ...policy(opts),
     };
   },
 
@@ -524,27 +540,30 @@ export const Rule = {
     name: string,
     phrases: readonly string[],
     valueSegments: readonly SegmentSpec[],
-    options: RulePolicyOptions & {
-      readonly sepChars?: string;
-      readonly maxSepBytes?: number;
-      readonly caseInsensitive?: boolean;
-      readonly leftBoundary?: BoundarySpec;
-      readonly rightBoundary?: BoundarySpec;
-      readonly redactTarget?: RedactTargetName;
-    } = {},
+    options?:
+      | (RulePolicyOptions & {
+          readonly sepChars?: string;
+          readonly maxSepBytes?: number;
+          readonly caseInsensitive?: boolean;
+          readonly leftBoundary?: BoundarySpec;
+          readonly rightBoundary?: BoundarySpec;
+          readonly redactTarget?: RedactTargetName;
+        })
+      | null,
   ): ContextRuleSpec {
+    const opts = optionalOptions(options);
     return {
       kind: "context",
       name,
       phrases: sequence(phrases, "phrases", "strings"),
       value_segments: sequence(valueSegments, "valueSegments", "segments"),
-      sep_chars: options.sepChars ?? " \t:#-.",
-      max_sep_bytes: options.maxSepBytes ?? 8,
-      case_insensitive: options.caseInsensitive ?? true,
-      left_boundary: options.leftBoundary ?? "word",
-      right_boundary: options.rightBoundary ?? "word",
-      redact_target: options.redactTarget ?? "value",
-      ...policy(options),
+      sep_chars: opts.sepChars ?? " \t:#-.",
+      max_sep_bytes: opts.maxSepBytes ?? 8,
+      case_insensitive: opts.caseInsensitive ?? true,
+      left_boundary: opts.leftBoundary ?? "word",
+      right_boundary: opts.rightBoundary ?? "word",
+      redact_target: opts.redactTarget ?? "value",
+      ...policy(opts),
     };
   },
 
@@ -552,32 +571,35 @@ export const Rule = {
   kv(
     name: string,
     keys: readonly string[],
-    options: RulePolicyOptions & {
-      readonly keyMatch?: KeyMatchName;
-      readonly separators?: string;
-      readonly anchors?: readonly AnchorName[];
-      readonly allowSpaces?: boolean;
-      readonly quoteModes?: readonly QuoteModeName[];
-      readonly caseInsensitive?: boolean;
-      readonly preserveKey?: boolean;
-    } = {},
+    options?:
+      | (RulePolicyOptions & {
+          readonly keyMatch?: KeyMatchName;
+          readonly separators?: string;
+          readonly anchors?: readonly AnchorName[];
+          readonly allowSpaces?: boolean;
+          readonly quoteModes?: readonly QuoteModeName[];
+          readonly caseInsensitive?: boolean;
+          readonly preserveKey?: boolean;
+        })
+      | null,
   ): KvRuleSpec {
+    const opts = optionalOptions(options);
     return {
       kind: "kv",
       name,
       keys: sequence(keys, "keys", "strings"),
-      key_match: options.keyMatch ?? "exact",
-      separators: options.separators ?? "._-",
-      anchors: sequence(options.anchors ?? ["query", "conninfo"], "anchors", "anchors"),
-      allow_spaces: options.allowSpaces ?? false,
+      key_match: opts.keyMatch ?? "exact",
+      separators: opts.separators ?? "._-",
+      anchors: sequence(opts.anchors ?? ["query", "conninfo"], "anchors", "anchors"),
+      allow_spaces: opts.allowSpaces ?? false,
       quote_modes: sequence(
-        options.quoteModes ?? ["single", "double", "unquoted"],
+        opts.quoteModes ?? ["single", "double", "unquoted"],
         "quoteModes",
         "quote modes",
       ),
-      case_insensitive: options.caseInsensitive ?? true,
-      preserve_key: options.preserveKey ?? true,
-      ...policy(options),
+      case_insensitive: opts.caseInsensitive ?? true,
+      preserve_key: opts.preserveKey ?? true,
+      ...policy(opts),
     };
   },
 } as const;

@@ -395,3 +395,45 @@ path = "fuzz_targets/redactor.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_cdc"
+path = "fuzz_targets/chunk_cdc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_quality"
+path = "fuzz_targets/chunk_quality.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merkle"
+path = "fuzz_targets/merkle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forms"
+path = "fuzz_targets/forms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "documents_inspect"
+path = "fuzz_targets/documents_inspect.rs"
+test = false
+doc = false
+bench = false

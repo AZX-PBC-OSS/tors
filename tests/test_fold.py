@@ -703,6 +703,55 @@ class TestArgumentContracts:
         for mode in ("nfkc_invisible", "nfkc_renderless"):
             assert tors.fold_with_offsets("\u3002", mode=mode, fold_fullstop=True).text == "."
 
+    def test_negative_and_oversized_max_chars_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_chars"):
+            tors.fold_with_offsets("abc", max_chars=-1)
+        with pytest.raises(ValueError, match="max_chars"):
+            tors.fold_with_offsets("abc", max_chars=2**100)
+        with pytest.raises(TypeError):
+            tors.fold_with_offsets("abc", max_chars=True)  # type: ignore[arg-type]
+
+    def test_index_only_int_likes_work_for_fold_and_redactor_budgets(self) -> None:
+        class IndexOnly:
+            def __init__(self, value: int) -> None:
+                self._value = value
+
+            def __index__(self) -> int:
+                return self._value
+
+        class BoolIndex:
+            def __index__(self) -> int:
+                return True  # type: ignore[return-value]
+
+        assert tors.fold_with_offsets("abcdef", max_chars=IndexOnly(6)).text == "abcdef"  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_chars"):
+            tors.fold_with_offsets("abcdef", max_chars=IndexOnly(5))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            tors.fold_with_offsets("abcdef", max_chars=BoolIndex())  # type: ignore[arg-type]
+
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+            max_spans=IndexOnly(1),  # type: ignore[arg-type]
+        )
+        assert redactor.scrub("sk-aaaa") == "***"
+        with pytest.raises(ValueError, match="max_spans"):
+            redactor.scrub("sk-aaaa sk-bbbb")
+        assert redactor.scrub_folded("sk-aaaa", max_chars=IndexOnly(7)) == "***"  # type: ignore[arg-type]
+        assert redactor.contains_folded("sk-aaaa", max_chars=IndexOnly(7)) is True  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_chars"):
+            redactor.scrub_folded("sk-aaaa", max_chars=IndexOnly(3))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            tors.CompiledRedactor([], max_spans=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            tors.CompiledRedactor([], max_spans=BoolIndex())  # type: ignore[arg-type]
+
+    def test_unfold_spans_refuses_unbounded_iterators(self) -> None:
+        import itertools
+
+        folded = tors.fold_with_offsets("a\u200bb", mode="minimal")
+        with pytest.raises(ValueError, match="too many items"):
+            tors.unfold_spans(folded, itertools.repeat((0, 1)))
+
 
 # A lone surrogate is a code point no UTF-8 view can encode; ``\ud800`` (high)
 # and ``\udc00`` (low) are the two halves of the range.

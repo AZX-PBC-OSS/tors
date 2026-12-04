@@ -129,15 +129,106 @@ test("scrubSecrets replaces a vendor secret with a stable token that keeps its h
   );
 });
 
-test("the secret preset constants select what the module selects", () => {
-  const sample = `${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
-  assert.equal(scrubSecrets(sample, SECRET_RULES_DEFAULT), scrubSecrets(sample));
-  assert.equal(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample, "all"));
-  assert.notEqual(scrubSecrets(sample, SECRET_RULES_ALL), scrubSecrets(sample));
+test("the secret preset constants select what the module selects across every rule family", () => {
+  // One synthesized sample per secret rule family, with `pem_key_truncated` last
+  // because an unterminated PEM block consumes through EOF.
+  const samplesByRule = [
+    ["aws_access_key", AWS_KEY, "aws_access_key"],
+    [
+      "slack_token",
+      ["xox", "b-123456789012-1234567890123-abcdefghijklmnop"].join(""),
+      "slack_token",
+    ],
+    ["stripe_key", ["sk_live_", "4eC39HqLyjWDarjtT1zdp7dc"].join(""), "stripe_live"],
+    [
+      "github_token",
+      ["ghp_", "aB3xY9kL2mN5pQ7rS4tU8vW1xY6zA0bC3dEF"].join(""),
+      "github_token",
+    ],
+    [
+      "pem_key",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
+      "pem_private_key",
+    ],
+    ["github_pat", ["github_pat_", "a".repeat(22)].join(""), "github_pat"],
+    [
+      "github_legacy_token",
+      "0123456789abcdef0123456789abcdef01234567",
+      "github_legacy_token",
+    ],
+    ["airtable_token", ["pat", "a".repeat(14), ".", "a".repeat(64)].join(""), "airtable_token"],
+    ["sendgrid_key", ["SG.", "a".repeat(22), ".", "b".repeat(43)].join(""), "sendgrid_key"],
+    ["webhook_secret", ["whsec_", "a".repeat(24)].join(""), "webhook_secret"],
+    ["huggingface_token", ["hf_", "a".repeat(20)].join(""), "huggingface_token"],
+    ["groq_key", ["gsk_", "a".repeat(20)].join(""), "groq_key"],
+    ["npm_token", ["npm_", "a".repeat(36)].join(""), "npm_token"],
+    ["pypi_token", ["pypi-AgE", "a".repeat(50)].join(""), "pypi_token"],
+    ["openai_key", ["sk-proj-", "a".repeat(20)].join(""), "openai_key"],
+    ["anthropic_key", ["sk-ant-", "a".repeat(20)].join(""), "anthropic_key"],
+    ["google_api_key", ["AIza", "a".repeat(35)].join(""), "google_api_key"],
+    ["xai_key", ["xai-", "a".repeat(20)].join(""), "xai_key"],
+    ["gcp_oauth_token", ["ya29.", "a".repeat(20)].join(""), "gcp_oauth_token"],
+    ["azure_account_key", ["AccountKey=", "a".repeat(40)].join(""), "azure_account_key"],
+    ["gitlab_token", ["glpat-", "a".repeat(20)].join(""), "gitlab_token"],
+    ["modal_token", ["ak-", "a".repeat(20)].join(""), "modal_token"],
+    ["fireworks_key", ["fw-", "a".repeat(20)].join(""), "fireworks_key"],
+    ["minted_token", ["azxdev_", "a".repeat(20)].join(""), "minted_token"],
+    [
+      "jwt_token",
+      "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      "jwt_token",
+    ],
+    [
+      "pem_key_truncated",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIBtruncated",
+      "pem_private_key",
+    ],
+  ];
+
+  // Every rule in SECRET_RULES_ALL has a sample, and each sample fires its own rule.
+  assert.deepEqual(
+    samplesByRule.map(([rule]) => rule).toSorted(),
+    [...SECRET_RULES_ALL].toSorted(),
+  );
+  for (const [rule, sample, expectedType] of samplesByRule) {
+    const single = scrubSecretsReport(sample, [rule]);
+    assert.equal(single.spans.length, 1, `${rule} must fire on its sample`);
+    assert.equal(single.spans[0].type, expectedType, `${rule} span type`);
+  }
+
+  const allSamples = samplesByRule.map(([, sample]) => sample).join("\n");
+
+  const allByPreset = scrubSecretsReport(allSamples, "all");
+  const allByConst = scrubSecretsReport(allSamples, SECRET_RULES_ALL);
+  assert.deepEqual(allByConst, allByPreset);
+  assert.equal(allByPreset.spans.length, SECRET_RULES_ALL.length);
+  assert.deepEqual(
+    new Set(allByPreset.spans.map((span) => span.type)),
+    new Set(samplesByRule.map(([, , type]) => type)),
+  );
+  assert.equal(allByPreset.redacted.pem_private_key, 2);
+
+  const defaultByPreset = scrubSecretsReport(allSamples, "default");
+  const defaultImplicit = scrubSecretsReport(allSamples);
+  const defaultByConst = scrubSecretsReport(allSamples, SECRET_RULES_DEFAULT);
+  assert.deepEqual(defaultByPreset, defaultImplicit);
+  assert.deepEqual(defaultByConst, defaultByPreset);
+  assert.equal(defaultByPreset.spans.length, SECRET_RULES_DEFAULT.length);
+  assert.equal(defaultByPreset.redacted.pem_private_key, 1);
+  assert.equal(defaultByPreset.redacted.github_legacy_token, undefined);
+
+  assert.equal(scrubSecrets(allSamples, SECRET_RULES_DEFAULT), scrubSecrets(allSamples));
+  assert.equal(scrubSecrets(allSamples, SECRET_RULES_ALL), scrubSecrets(allSamples, "all"));
+  assert.notEqual(scrubSecrets(allSamples, SECRET_RULES_ALL), scrubSecrets(allSamples));
   assert.doesNotMatch(
-    scrubSecrets(sample, SECRET_RULES_ALL),
-    /BEGIN RSA PRIVATE KEY/,
+    allByPreset.text,
+    /MIIBtruncated/,
     "`all` adds the truncated-PEM lane",
+  );
+  assert.match(
+    defaultByPreset.text,
+    /MIIBtruncated/,
+    "`default` keeps the truncated-PEM lane opt-in",
   );
 });
 
@@ -423,6 +514,39 @@ test("an identity fold reports no origins and maps spans unchanged", () => {
   ]);
 });
 
+test("an identity fold widens spans that split an astral surrogate pair", () => {
+  const source = "a😀b🔐";
+  const folded = foldWithOffsets(source, "minimal");
+  assert.equal(folded.origins, null);
+
+  const mapped = unfoldSpans(folded, [
+    [1, 2],
+    [2, 3],
+    [0, 2],
+    [2, 4],
+    [2, 5],
+    { rule: "mid", start: 4, end: 5 },
+  ]);
+  assert.deepEqual(mapped, [
+    [1, 3],
+    [1, 3],
+    [0, 3],
+    [1, 4],
+    [1, 6],
+    { rule: "mid", start: 4, end: 6 },
+  ]);
+  for (const span of mapped) {
+    const [start, end] = Array.isArray(span) ? span : [span.start, span.end];
+    assert.equal(source.slice(start, end).isWellFormed(), true);
+  }
+});
+
+test("unfoldSpans refuses null, undefined, and non-object folded arguments with invalid_argument", () => {
+  for (const invalid of [null, undefined, "text", 42, []]) {
+    refused("invalid_argument", () => unfoldSpans(invalid, []));
+  }
+});
+
 test("unfoldSpans accepts span objects without a type and preserves their metadata", () => {
   const folded = foldWithOffsets("a\u200Bb", "minimal");
   const [mapped] = unfoldSpans(folded, [
@@ -680,4 +804,24 @@ test("an unknown rule, mode or empty family selection is refused by name", () =>
   refused("invalid_argument", () => scrubPii("text", PII_RULES_DEFAULT, undefined, []));
   refused("invalid_mode", () => foldWithOffsets("text", "NFKC_invisible"));
   refused("invalid_argument", () => foldWithOffsets("text", "minimal", undefined, true));
+});
+
+test("explicit null rules, families, and salt select defaults, while wrong types are invalid_argument", () => {
+  assert.equal(scrubLogText("password=hunter2", null), scrubLogText("password=hunter2"));
+  assert.equal(scrubSecrets(AWS_KEY, null, null), scrubSecrets(AWS_KEY));
+  assert.deepEqual(scrubSecretsReport(AWS_KEY, null, null), scrubSecretsReport(AWS_KEY));
+  assert.equal(scrubPii("a@b.co", null, null, null), scrubPii("a@b.co"));
+  assert.deepEqual(scrubPiiReport("a@b.co", null, null, null), scrubPiiReport("a@b.co"));
+
+  for (const invalid of [42, true, {}]) {
+    refused("invalid_argument", () => scrubLogText("text", invalid));
+    refused("invalid_argument", () => scrubSecrets("text", invalid));
+    refused("invalid_argument", () => scrubSecretsReport("text", invalid));
+    refused("invalid_argument", () => scrubPii("text", invalid));
+    refused("invalid_argument", () => scrubPii("text", undefined, undefined, invalid));
+    refused("invalid_argument", () => scrubPiiReport("text", invalid));
+    refused("invalid_argument", () => scrubPiiReport("text", undefined, undefined, invalid));
+    refused("invalid_argument", () => scrubSecrets("text", undefined, invalid));
+    refused("invalid_argument", () => scrubPii("text", undefined, invalid));
+  }
 });

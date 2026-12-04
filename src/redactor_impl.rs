@@ -102,6 +102,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::{memchr2_iter, memmem};
@@ -130,6 +131,10 @@ pub const MAX_SEP_BYTES: usize = 32;
 pub const MAX_ALLOWLIST: usize = 128;
 /// The most items one `Repeat` segment may ask for.
 pub const MAX_REPEAT: usize = 16;
+/// The most keys (`keys` + `exact_keys`) one compiled key matcher may carry.
+pub const MAX_KEY_MATCHER_KEYS: usize = 4096;
+/// The most pattern/separator bytes one compiled key matcher may carry.
+pub const MAX_KEY_MATCHER_BYTES: usize = MAX_SPEC_BYTES;
 
 /// Why a [`RedactorError`] was refused. The message alone does not say
 /// which kind it is, and a binding that string-matched its message would
@@ -142,6 +147,18 @@ pub enum RedactorErrorKind {
     SpanLimitExceeded,
     /// A valid `max_chars` was exceeded while folding.
     CharLimitExceeded,
+}
+
+impl RedactorErrorKind {
+    /// Stable snake-case classification name for bindings that surface
+    /// `RedactorError` alongside a machine-readable `.kind` attribute.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::SpanLimitExceeded => "span_limit_exceeded",
+            Self::CharLimitExceeded => "char_limit_exceeded",
+        }
+    }
 }
 
 /// A spec or runtime refusal. Both land as `ValueError` on the Python
@@ -570,11 +587,11 @@ impl Seg {
                 } else {
                     pos + *min
                 };
-                if !memo.text.is_char_boundary(end) {
+                if !memo.text().is_char_boundary(end) {
                     if !*maximal {
                         return None;
                     }
-                    end = floor_char_boundary(memo.text, end);
+                    end = floor_char_boundary(memo.text(), end);
                 }
                 if end - pos < *min { None } else { Some(end) }
             }
@@ -587,39 +604,17 @@ impl Seg {
                 max_part_len,
                 trailing_delim,
                 ..
-            } => {
-                let mut at = pos;
-                let mut parts = 0usize;
-                loop {
-                    let len = part_len_at(bytes, at, charset, *max_part_len, memo);
-                    if len < *min_part_len {
-                        break;
-                    }
-                    parts += 1;
-                    at += len;
-                    if bytes.get(at) != Some(delim) {
-                        break;
-                    }
-                    if max_parts.is_some_and(|limit| parts >= limit) {
-                        if *trailing_delim {
-                            at += 1;
-                        }
-                        break;
-                    }
-                    // The delimiter only belongs to the match when another
-                    // part follows it; otherwise it is the optional
-                    // trailing one (`/seg/seg/`).
-                    if part_len_at(bytes, at + 1, charset, *max_part_len, memo) >= *min_part_len {
-                        at += 1;
-                    } else {
-                        if *trailing_delim {
-                            at += 1;
-                        }
-                        break;
-                    }
-                }
-                if parts < *min_parts { None } else { Some(at) }
-            }
+            } => memo.match_delimited(
+                bytes,
+                pos,
+                *delim,
+                charset,
+                *min_parts,
+                *max_parts,
+                *min_part_len,
+                *max_part_len,
+                *trailing_delim,
+            ),
             Self::Repeat {
                 item,
                 min,
@@ -670,14 +665,9 @@ impl Seg {
     }
 }
 
-/// The per-scan memo of maximal charset runs: one lazily-filled entry per
-/// distinct run charset in the rule, each holding the bounds of the last
-/// run the scan resolved. A run is then walked forward once for the whole
-/// scan instead of once per candidate start, which is
-/// what keeps a segment rule's unbounded run linear under a flood of
-/// near-miss starts (`a` repeated, then a long run that never satisfies
-/// the next segment).
-struct RunMemo<'a> {
+/// The per-scan charset run table: one lazily-filled entry per distinct run
+/// charset in the rule, each holding the bounds of the last run resolved.
+struct RunTable<'a> {
     runs: Vec<(Charset, Option<(usize, usize)>)>,
     /// The scan's text. The one Unicode-aware class (`non_ws_delim`) decodes
     /// scalars, so it needs a `&str`; re-deriving one from the byte slice at
@@ -687,7 +677,7 @@ struct RunMemo<'a> {
     text: &'a str,
 }
 
-impl<'a> RunMemo<'a> {
+impl<'a> RunTable<'a> {
     fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
         Self {
             runs: charsets
@@ -699,17 +689,25 @@ impl<'a> RunMemo<'a> {
     }
 
     /// The end of the charset run starting at `pos` (memoized when a
-    /// later position lies inside that run), or `pos` outside the class.
+    /// later or earlier position connects to that run), or `pos` outside the class.
     fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
         let pos = pos.min(bytes.len());
         let Some(slot) = self.runs.iter().position(|(known, _)| known == charset) else {
             return run_end(self.text, bytes, pos, charset);
         };
-        if let Some((start, end)) = self.runs[slot].1
-            && start <= pos
-            && pos < end
-        {
-            return end;
+        if let Some((start, end)) = self.runs[slot].1 {
+            if start <= pos && pos < end {
+                return end;
+            }
+            if pos < start {
+                let stop = run_end_until(self.text, bytes, pos, start, charset);
+                if stop == start {
+                    self.runs[slot].1 = Some((pos, end));
+                    return end;
+                }
+                self.runs[slot].1 = Some((pos, stop));
+                return stop;
+            }
         }
         let end = run_end(self.text, bytes, pos, charset);
         self.runs[slot].1 = Some((pos, end));
@@ -717,13 +715,502 @@ impl<'a> RunMemo<'a> {
     }
 }
 
+/// The geometry key of one `Seg::Delimited` chain cache: parts depend only on
+/// `(delim, charset, min_part_len, max_part_len)`, while `min_parts`,
+/// `max_parts`, and `trailing_delim` only slice or extend the resulting chain.
+#[derive(Clone, PartialEq, Eq)]
+struct DelimitedKey {
+    delim: u8,
+    charset: Charset,
+    min_part_len: usize,
+    max_part_len: Option<usize>,
+}
+
+/// One memoized chain of delimiter-separated parts: `starts[j]..ends[j]` is
+/// the j-th part, with `bytes[ends[j]] == delim` and `starts[j + 1] == ends[j] + 1`
+/// for every `j + 1 < starts.len()`. `complete` is true once the chain reached
+/// its natural end (no further valid part follows `ends.last()`).
+#[derive(Default)]
+struct DelimitedChain {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    complete: bool,
+}
+
+impl DelimitedChain {
+    fn reset(&mut self, start: usize, end: usize) {
+        self.starts.clear();
+        self.ends.clear();
+        self.starts.push(start);
+        self.ends.push(end);
+        self.complete = false;
+    }
+
+    fn extend_to(
+        &mut self,
+        from: usize,
+        max_parts: Option<usize>,
+        bytes: &[u8],
+        key: &DelimitedKey,
+        runs: &mut RunTable<'_>,
+    ) {
+        while !self.complete && max_parts.is_none_or(|limit| self.starts.len() - from < limit) {
+            let last_end = *self.ends.last().expect("delimited chain is non-empty");
+            if bytes.get(last_end) != Some(&key.delim) {
+                self.complete = true;
+                break;
+            }
+            let next_start = last_end + 1;
+            let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
+            if next_len < key.min_part_len {
+                self.complete = true;
+                break;
+            }
+            self.starts.push(next_start);
+            self.ends.push(next_start + next_len);
+        }
+    }
+
+    fn finish(
+        &self,
+        from: usize,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        trailing_delim: bool,
+        delim: u8,
+        bytes: &[u8],
+    ) -> Option<usize> {
+        let available = self.starts.len() - from;
+        if available < min_parts {
+            return None;
+        }
+        let used = match max_parts {
+            Some(limit) => available.min(limit),
+            None => available,
+        };
+        let last = from + used - 1;
+        let mut end = self.ends[last];
+        if trailing_delim && bytes.get(end) == Some(&delim) {
+            end += 1;
+        }
+        Some(end)
+    }
+}
+
+/// Hard cap on residue slots kept by one overlapping `Delimited` cache.
+/// At 32 bytes per `Option<StrideChain>`, 65,536 slots cap memory at 2 MiB
+/// even for adversarial `max_part_len` values on multi-megabyte inputs; for
+/// typical `max_part_len` (e.g. 4..=64) only `max_part_len + 1` slots
+/// (hundreds of bytes) are allocated.
+const MAX_OVERLAPPING_RESIDUES: usize = 65_536;
+
+/// One constant-stride chain of delimiter-separated parts where `delim` lies
+/// inside `charset` and `max_part_len == Some(cap)`:
+/// - `stride = cap + 1`.
+/// - Every non-final part `j` (`0 <= j < count - 1`) starts at
+///   `first_start + j * stride`, has exact length `cap` (because `delim` is
+///   ASCII and inside `charset`, so `floor_char_boundary` can never back off
+///   onto `delim`), and is followed by `delim` at `first_start + j * stride + cap`.
+/// - The final part `count - 1` starts at `first_start + (count - 1) * stride`
+///   and ends at `final_end`.
+/// - `complete` is true once no further valid part can follow `final_end`.
+#[derive(Clone, Copy, Debug)]
+struct StrideChain {
+    first_start: usize,
+    count: NonZeroUsize,
+    final_end: usize,
+    complete: bool,
+}
+
+impl StrideChain {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StrideChain extension inputs directly without a throwaway context struct"
+    )]
+    fn extend_to(
+        &mut self,
+        from: usize,
+        max_parts: Option<usize>,
+        stride: usize,
+        cap: usize,
+        bytes: &[u8],
+        key: &DelimitedKey,
+        runs: &mut RunTable<'_>,
+    ) {
+        while !self.complete && max_parts.is_none_or(|limit| self.count.get() - from < limit) {
+            let last_end = self.final_end;
+            if bytes.get(last_end) != Some(&key.delim) {
+                self.complete = true;
+                break;
+            }
+            let next_start = last_end + 1;
+            let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
+            if next_len < key.min_part_len {
+                self.complete = true;
+                break;
+            }
+            debug_assert_eq!(
+                last_end,
+                self.first_start + (self.count.get() - 1) * stride + cap
+            );
+            debug_assert_eq!(next_start, self.first_start + self.count.get() * stride);
+            self.count = NonZeroUsize::new(self.count.get() + 1).expect("chain count overflow");
+            self.final_end = next_start + next_len;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors DelimitedChain::finish directly for parity"
+    )]
+    fn finish(
+        &self,
+        from: usize,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        stride: usize,
+        cap: usize,
+        trailing_delim: bool,
+        delim: u8,
+        bytes: &[u8],
+    ) -> Option<usize> {
+        let total = self.count.get();
+        let available = total - from;
+        if available < min_parts {
+            return None;
+        }
+        let used = match max_parts {
+            Some(limit) => available.min(limit),
+            None => available,
+        };
+        let last = from + used - 1;
+        let mut end = if last + 1 == total {
+            self.final_end
+        } else {
+            self.first_start + last * stride + cap
+        };
+        if trailing_delim && bytes.get(end) == Some(&delim) {
+            end += 1;
+        }
+        Some(end)
+    }
+}
+
+/// Per-`Delimited` chain cache. When `delim` is outside `charset`, consecutive
+/// chains occupy disjoint byte intervals so one active chain suffices; when
+/// `delim` lies inside `charset` AND `max_part_len` caps parts, every non-final
+/// part has exact stride `max_part_len + 1`, so one compact 32-byte
+/// [`StrideChain`] per stride residue (capped at [`MAX_OVERLAPPING_RESIDUES`])
+/// keeps both time O(n) and memory strictly bounded.
+enum DelimitedCache {
+    Disjoint(DelimitedChain),
+    Overlapping(Vec<Option<StrideChain>>),
+}
+
+/// The per-scan memo of maximal charset runs and delimited part chains: one
+/// lazily-filled run entry per distinct charset in the rule plus one chain
+/// cache per distinct `Delimited` geometry. Each charset run and each
+/// delimiter-separated part run is therefore walked forward once for the whole
+/// scan rather than once per candidate start, keeping both `segment` and
+/// `context` rules strictly O(n).
+struct RunMemo<'a> {
+    runs: RunTable<'a>,
+    delimited: Vec<(DelimitedKey, DelimitedCache)>,
+}
+
+impl<'a> RunMemo<'a> {
+    fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
+        Self {
+            runs: RunTable::new(charsets, text),
+            delimited: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn text(&self) -> &'a str {
+        self.runs.text
+    }
+
+    /// The end of the charset run starting at `pos` (memoized when a
+    /// later position lies inside that run), or `pos` outside the class.
+    fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
+        self.runs.end(charset, bytes, pos)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Seg::Delimited fields directly to avoid intermediate wrapper churn"
+    )]
+    fn match_delimited(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        delim: u8,
+        charset: &Charset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+    ) -> Option<usize> {
+        let delim_in_charset = delim.is_ascii() && charset.contains_char(delim as char);
+        // If the delimiter is itself in `charset` and parts are uncapped (or
+        // capped at or beyond the entire input), the first part consumes every
+        // delimiter byte in the run, so at most one part can ever match and no
+        // delimiter can follow it.
+        if delim_in_charset && max_part_len.is_none_or(|cap| cap >= bytes.len()) {
+            let len = part_len_at(bytes, pos, charset, max_part_len, &mut self.runs);
+            return if len < min_part_len || min_parts > 1 {
+                None
+            } else {
+                Some(pos + len)
+            };
+        }
+        let slot = match self.delimited.iter().position(|(known, _)| {
+            known.delim == delim
+                && known.min_part_len == min_part_len
+                && known.max_part_len == max_part_len
+                && &known.charset == charset
+        }) {
+            Some(slot) => slot,
+            None => {
+                let key = DelimitedKey {
+                    delim,
+                    charset: charset.clone(),
+                    min_part_len,
+                    max_part_len,
+                };
+                let cache = if delim_in_charset {
+                    DelimitedCache::Overlapping(Vec::new())
+                } else {
+                    DelimitedCache::Disjoint(DelimitedChain::default())
+                };
+                self.delimited.push((key, cache));
+                self.delimited.len() - 1
+            }
+        };
+        let (key, cache) = &mut self.delimited[slot];
+        match cache {
+            DelimitedCache::Disjoint(chain) => match_delimited_disjoint(
+                chain,
+                bytes,
+                pos,
+                min_parts,
+                max_parts,
+                trailing_delim,
+                key,
+                &mut self.runs,
+            ),
+            DelimitedCache::Overlapping(slots) => match_delimited_overlapping(
+                slots,
+                bytes,
+                pos,
+                min_parts,
+                max_parts,
+                trailing_delim,
+                key,
+                &mut self.runs,
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring the disjoint-delimiter memo arm"
+)]
+fn match_delimited_disjoint(
+    chain: &mut DelimitedChain,
+    bytes: &[u8],
+    pos: usize,
+    min_parts: usize,
+    max_parts: Option<usize>,
+    trailing_delim: bool,
+    key: &DelimitedKey,
+    runs: &mut RunTable<'_>,
+) -> Option<usize> {
+    let idx = chain.starts.partition_point(|&s| s <= pos);
+    if idx > 0 {
+        let j = idx - 1;
+        if pos == chain.starts[j] {
+            chain.extend_to(j, max_parts, bytes, key, runs);
+            return chain.finish(j, min_parts, max_parts, trailing_delim, key.delim, bytes);
+        }
+        if pos < chain.ends[j] {
+            let len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
+            if len < key.min_part_len {
+                return None;
+            }
+            if pos + len == chain.ends[j] {
+                chain.extend_to(j, max_parts, bytes, key, runs);
+                return chain.finish(j, min_parts, max_parts, trailing_delim, key.delim, bytes);
+            }
+        }
+    }
+    let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
+    if first_len < key.min_part_len {
+        return None;
+    }
+    let first_end = pos + first_len;
+    if max_parts == Some(1) || bytes.get(first_end) != Some(&key.delim) {
+        if min_parts > 1 {
+            return None;
+        }
+        let mut end = first_end;
+        if trailing_delim && bytes.get(end) == Some(&key.delim) {
+            end += 1;
+        }
+        return Some(end);
+    }
+    let second_start = first_end + 1;
+    let second_len = part_len_at(bytes, second_start, &key.charset, key.max_part_len, runs);
+    if second_len < key.min_part_len {
+        if min_parts > 1 {
+            return None;
+        }
+        let mut end = first_end;
+        if trailing_delim {
+            end += 1;
+        }
+        return Some(end);
+    }
+    chain.reset(pos, first_end);
+    chain.starts.push(second_start);
+    chain.ends.push(second_start + second_len);
+    chain.extend_to(0, max_parts, bytes, key, runs);
+    chain.finish(0, min_parts, max_parts, trailing_delim, key.delim, bytes)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring the overlapping-delimiter memo arm"
+)]
+fn match_delimited_overlapping(
+    slots: &mut Vec<Option<StrideChain>>,
+    bytes: &[u8],
+    pos: usize,
+    min_parts: usize,
+    max_parts: Option<usize>,
+    trailing_delim: bool,
+    key: &DelimitedKey,
+    runs: &mut RunTable<'_>,
+) -> Option<usize> {
+    let cap = key
+        .max_part_len
+        .expect("overlapping delimited cache requires max_part_len");
+    let stride = cap + 1;
+    let table_len = stride.min(bytes.len() + 1).min(MAX_OVERLAPPING_RESIDUES);
+    let slot_idx = (pos % stride) % table_len;
+
+    if let Some(chain) = slots.get_mut(slot_idx).and_then(Option::as_mut) {
+        let last_start = chain.first_start + (chain.count.get() - 1) * stride;
+        if pos >= chain.first_start
+            && pos <= last_start
+            && (pos - chain.first_start).is_multiple_of(stride)
+        {
+            let j = (pos - chain.first_start) / stride;
+            chain.extend_to(j, max_parts, stride, cap, bytes, key, runs);
+            return chain.finish(
+                j,
+                min_parts,
+                max_parts,
+                stride,
+                cap,
+                trailing_delim,
+                key.delim,
+                bytes,
+            );
+        }
+        // Backward sweep: `pos` sits one stride immediately before `chain.first_start`.
+        if pos.checked_add(stride) == Some(chain.first_start) {
+            let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
+            if first_len == cap && bytes.get(pos + cap) == Some(&key.delim) {
+                chain.first_start = pos;
+                chain.count =
+                    NonZeroUsize::new(chain.count.get() + 1).expect("chain count overflow");
+                chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
+                return chain.finish(
+                    0,
+                    min_parts,
+                    max_parts,
+                    stride,
+                    cap,
+                    trailing_delim,
+                    key.delim,
+                    bytes,
+                );
+            }
+        }
+    }
+
+    let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
+    if first_len < key.min_part_len {
+        return None;
+    }
+    let first_end = pos + first_len;
+    if max_parts == Some(1) || bytes.get(first_end) != Some(&key.delim) {
+        if min_parts > 1 {
+            return None;
+        }
+        let mut end = first_end;
+        if trailing_delim && bytes.get(end) == Some(&key.delim) {
+            end += 1;
+        }
+        return Some(end);
+    }
+    let second_start = first_end + 1;
+    let second_len = part_len_at(bytes, second_start, &key.charset, key.max_part_len, runs);
+    if second_len < key.min_part_len {
+        if min_parts > 1 {
+            return None;
+        }
+        let mut end = first_end;
+        if trailing_delim {
+            end += 1;
+        }
+        return Some(end);
+    }
+
+    if slots.is_empty() {
+        slots.resize(table_len, None);
+    }
+    debug_assert_eq!(first_len, cap);
+    debug_assert_eq!(second_start, pos + stride);
+    let mut chain = StrideChain {
+        first_start: pos,
+        count: NonZeroUsize::new(2).expect("2 is non-zero"),
+        final_end: second_start + second_len,
+        complete: false,
+    };
+    chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
+    let result = chain.finish(
+        0,
+        min_parts,
+        max_parts,
+        stride,
+        cap,
+        trailing_delim,
+        key.delim,
+        bytes,
+    );
+    slots[slot_idx] = Some(chain);
+    result
+}
+
 /// The end of the charset run starting at `pos`.
 fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
+    run_end_until(text, bytes, pos, bytes.len(), charset)
+}
+
+/// The end of the charset run starting at `pos`, stopping at `limit` (a char boundary).
+fn run_end_until(text: &str, bytes: &[u8], pos: usize, limit: usize, charset: &Charset) -> usize {
     if matches!(charset, Charset::NonWsDelim) {
-        // `pos` is a char boundary by construction (every advance is a whole
-        // scalar), so walking the scan's own text is the run walk.
+        // `pos` and `limit` are char boundaries by construction (every advance
+        // is a whole scalar), so walking the scan's own text is the run walk.
         let mut end = pos;
-        while let Some(c) = text[end..].chars().next() {
+        while end < limit
+            && let Some(c) = text[end..limit].chars().next()
+        {
             if is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\') {
                 break;
             }
@@ -732,7 +1219,7 @@ fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
         return end;
     }
     let mut end = pos;
-    while end < bytes.len() && charset.contains(bytes[end]) {
+    while end < limit && charset.contains(bytes[end]) {
         end += 1;
     }
     end
@@ -754,14 +1241,14 @@ fn part_len_at(
     pos: usize,
     charset: &Charset,
     max_part_len: Option<usize>,
-    memo: &mut RunMemo<'_>,
+    runs: &mut RunTable<'_>,
 ) -> usize {
-    let available = memo.end(charset, bytes, pos) - pos;
+    let available = runs.end(charset, bytes, pos) - pos;
     let len = match max_part_len {
         Some(limit) => available.min(limit),
         None => available,
     };
-    floor_char_boundary(memo.text, pos + len) - pos
+    floor_char_boundary(runs.text, pos + len) - pos
 }
 
 /// Match a segment sequence at `pos`: the concatenation, with the single
@@ -1628,13 +2115,12 @@ enum RuleKind {
         right: Boundary,
     },
     /// A `key = value` shape: the key is read backwards from each
-    /// `=`/`:` delimiter, the value forwards. `key_match` scopes how much
-    /// text before the delimiter counts as the key; `anchors` names the
-    /// positions a key may start at (an empty list accepts any).
+    /// `=`/`:` delimiter, the value forwards. `matcher` encodes the key-match
+    /// mode (`Exact`/`Segment` suffix index, or `Substring` automaton over the
+    /// enclosing key token); `anchors` names the positions a key token may
+    /// start at (an empty list accepts any).
     Kv {
-        keys: KvKeyIndex,
-        key_match: KeyMatch,
-        separators: String,
+        matcher: KvKeyMatcher,
         anchors: Vec<Anchor>,
         allow_spaces: bool,
         quote_modes: Vec<QuoteMode>,
@@ -2902,9 +3388,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             }
         }
         RuleKind::Kv {
-            keys,
-            key_match,
-            separators,
+            matcher,
             anchors,
             allow_spaces,
             quote_modes,
@@ -2913,9 +3397,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
             kv_candidates(
                 index,
                 text,
-                keys,
-                *key_match,
-                separators,
+                matcher,
                 anchors,
                 *allow_spaces,
                 quote_modes,
@@ -2928,13 +3410,14 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unpacks RuleKind::Kv fields directly for the hot scan loop"
+)]
 fn kv_candidates(
     index: usize,
     text: &str,
-    keys: &KvKeyIndex,
-    key_match: KeyMatch,
-    separators: &str,
+    matcher: &KvKeyMatcher,
     anchors: &[Anchor],
     allow_spaces: bool,
     quote_modes: &[QuoteMode],
@@ -2977,50 +3460,59 @@ fn kv_candidates(
         if key_end == consumed {
             continue;
         }
-        let mut found = None;
-        for key in keys.candidates(bytes[key_end - 1]) {
-            let Some(key_start) = key_end.checked_sub(key.len()) else {
-                continue;
-            };
-            if key_start < consumed {
-                continue;
+        let (key_start, token_start) = match matcher {
+            KvKeyMatcher::Exact(keys) => {
+                let Some(key_start) =
+                    find_suffix_key(bytes, key_end, consumed, keys, None, case_insensitive)
+                else {
+                    continue;
+                };
+                (key_start, key_start)
             }
-            let slice = &bytes[key_start..key_end];
-            let matches = if case_insensitive {
-                slice.eq_ignore_ascii_case(key.as_bytes())
-            } else {
-                slice == key.as_bytes()
-            };
-            if !matches {
-                continue;
+            KvKeyMatcher::Segment { keys, separators } => {
+                let Some(key_start) = find_suffix_key(
+                    bytes,
+                    key_end,
+                    consumed,
+                    keys,
+                    Some(separators.as_str()),
+                    case_insensitive,
+                ) else {
+                    continue;
+                };
+                // Anchors judge the start of the enclosing key token, not the
+                // matched suffix: `?api_key=1` under `Anchor::Query` is
+                // anchored at the `?` before `api`, not at the `_` before `key`.
+                let token_start = if anchors.is_empty() {
+                    key_start
+                } else {
+                    segment_token_start(bytes, key_start, consumed, separators)
+                };
+                (key_start, token_start)
             }
-            let boundary = match key_match {
-                KeyMatch::Substring => true,
-                KeyMatch::Exact => key_start == 0 || !is_key_continue(bytes[key_start - 1]),
-                KeyMatch::Segment => {
-                    key_start == 0
-                        || !is_key_continue(bytes[key_start - 1])
-                        || separators.as_bytes().contains(&bytes[key_start - 1])
+            KvKeyMatcher::Substring {
+                automaton,
+                extra_chars,
+            } => {
+                let token_start =
+                    substring_token_start(text, bytes, key_end, consumed, extra_chars);
+                if token_start == key_end {
+                    continue;
                 }
-            };
-            if boundary {
-                found = Some(key_start);
-                break;
+                let Some(m) = automaton.find(&bytes[token_start..key_end]) else {
+                    continue;
+                };
+                (token_start + m.start(), token_start)
             }
-        }
-        let Some(key_start) = found else { continue };
-        // Anchors judge the start of the enclosing key token, not the matched
-        // suffix: `?api_key=1` under `Anchor::Query` is anchored at the `?`
-        // before `api`, not at the `_` before `key`. Replacement geometry
-        // still starts at `key_start`.
-        if !anchors.is_empty() {
-            let token_start = key_token_start(bytes, key_start, consumed, key_match, separators);
-            if !anchors
+        };
+        // Anchors judge the start of the enclosing key token (`token_start`);
+        // replacement geometry still starts at `key_start`.
+        if !anchors.is_empty()
+            && !anchors
                 .iter()
                 .any(|anchor| anchor.holds(bytes, token_start, key_end))
-            {
-                continue;
-            }
+        {
+            continue;
         }
         let mut value_start = delim + 1;
         if allow_spaces {
@@ -3078,40 +3570,111 @@ fn is_key_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-/// The start of the key token enclosing a matched key suffix, which is what
-/// an anchor judges (`Candidate.start` stays at the suffix).
-///
-/// `Exact` needs no walk: its boundary already rejects a key-continuation
-/// predecessor, so the token starts at `key_start`. `Segment` also walks
-/// non-delimiter `separators` bytes, because its boundary treats them as part
-/// of the token. Both classes are ASCII — `is_key_continue` by construction,
-/// `separators` by compile-time validation — so a step back from the valid
-/// UTF-8 boundary `key_start` keeps a valid boundary, and because neither can
-/// cross a `kv` delimiter (`memchr2_iter(b'=', b':')`) a walk stays inside the
-/// pair it belongs to and each run of the text is walked at most once.
-/// Bounding at `consumed` keeps the walk out of an allowlisted value.
-fn key_token_start(
+/// Resolve the longest suffix key ending at `key_end` that satisfies the
+/// `Exact` (`separators == None`) or `Segment` (`separators == Some(_)`)
+/// left boundary.
+fn find_suffix_key(
     bytes: &[u8],
-    key_start: usize,
+    key_end: usize,
     consumed: usize,
-    key_match: KeyMatch,
-    separators: &str,
-) -> usize {
-    if key_match == KeyMatch::Exact {
-        return key_start;
+    keys: &KvKeyIndex,
+    separators: Option<&str>,
+    case_insensitive: bool,
+) -> Option<usize> {
+    for key in keys.candidates(bytes[key_end - 1]) {
+        let Some(key_start) = key_end.checked_sub(key.len()) else {
+            continue;
+        };
+        if key_start < consumed {
+            continue;
+        }
+        let slice = &bytes[key_start..key_end];
+        let matches = if case_insensitive {
+            slice.eq_ignore_ascii_case(key.as_bytes())
+        } else {
+            slice == key.as_bytes()
+        };
+        if !matches {
+            continue;
+        }
+        let boundary = key_start == 0
+            || !is_key_continue(bytes[key_start - 1])
+            || separators.is_some_and(|seps| seps.as_bytes().contains(&bytes[key_start - 1]));
+        if boundary {
+            return Some(key_start);
+        }
     }
-    let segment = key_match == KeyMatch::Segment;
+    None
+}
+
+/// The start of the key token enclosing a `Segment`-matched key suffix, which
+/// is what an anchor judges (`Candidate.start` stays at the suffix).
+///
+/// Both `is_key_continue` and `separators` are ASCII, so stepping back from
+/// the valid UTF-8 boundary `key_start` keeps a valid boundary. Neither
+/// crosses `=`/`:`, so walks across delimiters stay disjoint and bounded at
+/// `consumed` (out of any allowlisted value).
+fn segment_token_start(bytes: &[u8], key_start: usize, consumed: usize, separators: &str) -> usize {
     let mut start = key_start;
     while start > consumed {
         let b = bytes[start - 1];
-        let part_of_token = is_key_continue(b)
-            || (segment && !matches!(b, b'=' | b':') && separators.as_bytes().contains(&b));
+        let part_of_token =
+            is_key_continue(b) || (!matches!(b, b'=' | b':') && separators.as_bytes().contains(&b));
         if !part_of_token {
             break;
         }
         start -= 1;
     }
     start
+}
+
+/// The start of the enclosing key token ending at `key_end` for `Substring`
+/// matching. Walking stops at `consumed` and never crosses `=` or `:`, so
+/// enclosing tokens across delimiters are pairwise disjoint (strictly O(n)
+/// across the whole scan) and always land on a UTF-8 char boundary.
+fn substring_token_start(
+    text: &str,
+    bytes: &[u8],
+    key_end: usize,
+    consumed: usize,
+    extra_chars: &[char],
+) -> usize {
+    if extra_chars.is_empty() {
+        let mut start = key_end;
+        while start > consumed && is_key_continue(bytes[start - 1]) {
+            start -= 1;
+        }
+        return start;
+    }
+    let mut start = key_end;
+    for (idx, c) in text[consumed..key_end].char_indices().rev() {
+        let part_of_token = (c.is_ascii() && is_key_continue(c as u8)) || extra_chars.contains(&c);
+        if !part_of_token {
+            break;
+        }
+        start = consumed + idx;
+    }
+    start
+}
+
+/// Mode-specific key lookup for a `kv` rule: `Exact` and `Segment` resolve
+/// suffixes in O(bucket) from a final-byte index, while `Substring` runs a
+/// leftmost-longest multi-pattern automaton across the bounded enclosing key
+/// token so sensitive stems match at any offset (prefix, middle, or suffix).
+enum KvKeyMatcher {
+    Exact(KvKeyIndex),
+    Segment {
+        keys: KvKeyIndex,
+        separators: String,
+    },
+    Substring {
+        automaton: AhoCorasick,
+        /// Characters appearing in configured keys outside `is_key_continue`
+        /// (excluding KV delimiters, whitespace, quotes, and backslash) so
+        /// non-ASCII or punctuated keys stay inside their enclosing token
+        /// without widening ASCII anchor boundaries for ordinary rules.
+        extra_chars: Vec<char>,
+    },
 }
 
 /// The configured keys of a `kv` rule, indexed by their final byte so a
@@ -3423,14 +3986,43 @@ fn compile_kind(
                 ))));
             }
             *spec_bytes += separators.len();
-            // The index keeps the longest-first order inside each bucket,
-            // so suffix keys can never pre-empt the longer keys they are
-            // suffixes of at the same delimiter.
+            let matcher = match key_match {
+                KeyMatch::Exact => KvKeyMatcher::Exact(KvKeyIndex::build(keys)),
+                KeyMatch::Segment => KvKeyMatcher::Segment {
+                    keys: KvKeyIndex::build(keys),
+                    separators,
+                },
+                KeyMatch::Substring => {
+                    let mut extra_chars = Vec::new();
+                    for key in &keys {
+                        for c in key.chars() {
+                            if !(c.is_ascii() && is_key_continue(c as u8))
+                                && !c.is_ascii_whitespace()
+                                && !matches!(c, '=' | ':' | '"' | '\'' | '\\')
+                                && !extra_chars.contains(&c)
+                            {
+                                extra_chars.push(c);
+                            }
+                        }
+                    }
+                    let automaton = AhoCorasickBuilder::new()
+                        .match_kind(MatchKind::LeftmostLongest)
+                        .ascii_case_insensitive(case_insensitive)
+                        .build(&keys)
+                        .map_err(|err| {
+                            RedactorError::new(context(&format!(
+                                "could not build the key automaton: {err}"
+                            )))
+                        })?;
+                    KvKeyMatcher::Substring {
+                        automaton,
+                        extra_chars,
+                    }
+                }
+            };
             Ok((
                 RuleKind::Kv {
-                    keys: KvKeyIndex::build(keys),
-                    key_match,
-                    separators,
+                    matcher,
                     anchors,
                     allow_spaces,
                     quote_modes,
@@ -3767,9 +4359,16 @@ fn to_codepoint_spans(text: &str, mut spans: Vec<SpanInfo>) -> Vec<SpanInfo> {
 /// question is "is this metadata key sensitive?" over dotted paths.
 pub struct CompiledKeyMatcher {
     keys: Vec<String>,
+    /// Pre-folded ASCII lowercase bytes matching `keys` index-for-index when
+    /// `case_insensitive` is true; empty when `case_insensitive` is false.
+    folded_keys: Vec<Vec<u8>>,
     exact_keys: Vec<String>,
+    /// Pre-folded ASCII lowercase bytes matching `exact_keys` index-for-index
+    /// when `case_insensitive` is true; empty when `case_insensitive` is false.
+    folded_exact_keys: Vec<Vec<u8>>,
     mode: KeyMode,
-    separators: Vec<u8>,
+    /// Bitmask over ASCII bytes (`0..128`) for O(1) separator lookup.
+    separator_mask: u128,
     case_insensitive: bool,
 }
 
@@ -3796,8 +4395,9 @@ impl KeyMode {
 
 impl CompiledKeyMatcher {
     /// Compile the matcher. At least one of `keys`/`exact_keys` must be
-    /// non-empty, no entry may be empty, and `segment` mode needs non-empty
-    /// ASCII separators.
+    /// non-empty, no entry may be empty, `segment` mode needs non-empty
+    /// ASCII separators, and the spec must stay within [`MAX_KEY_MATCHER_KEYS`]
+    /// and [`MAX_KEY_MATCHER_BYTES`].
     pub fn compile(
         keys: Vec<String>,
         exact_keys: Vec<String>,
@@ -3810,9 +4410,22 @@ impl CompiledKeyMatcher {
                 "keys and exact_keys cannot both be empty",
             ));
         }
+        let total_keys = keys.len().saturating_add(exact_keys.len());
+        if total_keys > MAX_KEY_MATCHER_KEYS {
+            return Err(RedactorError::new(format!(
+                "too many keys: {total_keys} (maximum {MAX_KEY_MATCHER_KEYS})"
+            )));
+        }
+        let mut total_bytes = separators.len();
         for key in keys.iter().chain(exact_keys.iter()) {
             if key.is_empty() {
                 return Err(RedactorError::new("key entries must be non-empty"));
+            }
+            total_bytes = total_bytes.saturating_add(key.len());
+            if total_bytes > MAX_KEY_MATCHER_BYTES {
+                return Err(RedactorError::new(format!(
+                    "key matcher spec exceeds the {MAX_KEY_MATCHER_BYTES}-byte budget"
+                )));
             }
         }
         if mode == KeyMode::Segment && separators.is_empty() {
@@ -3823,13 +4436,50 @@ impl CompiledKeyMatcher {
         if !separators.is_ascii() {
             return Err(RedactorError::new("separators must be ASCII"));
         }
+        let mut separator_mask = 0u128;
+        for b in separators.bytes() {
+            separator_mask |= 1u128 << b;
+        }
+        let (folded_keys, folded_exact_keys) = if case_insensitive {
+            (
+                keys.iter()
+                    .map(|k| k.as_bytes().to_ascii_lowercase())
+                    .collect(),
+                exact_keys
+                    .iter()
+                    .map(|k| k.as_bytes().to_ascii_lowercase())
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Ok(Self {
             keys,
+            folded_keys,
             exact_keys,
+            folded_exact_keys,
             mode,
-            separators: separators.into_bytes(),
+            separator_mask,
             case_insensitive,
         })
+    }
+
+    #[inline]
+    fn exact_pattern_bytes(&self, index: usize) -> &[u8] {
+        if self.case_insensitive {
+            &self.folded_exact_keys[index]
+        } else {
+            self.exact_keys[index].as_bytes()
+        }
+    }
+
+    #[inline]
+    fn key_pattern_bytes(&self, index: usize) -> &[u8] {
+        if self.case_insensitive {
+            &self.folded_keys[index]
+        } else {
+            self.keys[index].as_bytes()
+        }
     }
 
     /// The matched pattern in its original registration spelling, or
@@ -3838,36 +4488,33 @@ impl CompiledKeyMatcher {
     /// index.
     pub fn matching_key(&self, key: &str) -> Option<&str> {
         let haystack = key.as_bytes();
-        let folded = |pattern: &str| -> Vec<u8> {
-            if self.case_insensitive {
-                pattern.to_ascii_lowercase().into_bytes()
+        // Fast path: skip allocation when case-sensitive or when the input
+        // already contains no ASCII uppercase bytes.
+        let text: Cow<'_, [u8]> =
+            if self.case_insensitive && haystack.iter().any(u8::is_ascii_uppercase) {
+                Cow::Owned(haystack.to_ascii_lowercase())
             } else {
-                pattern.as_bytes().to_vec()
-            }
-        };
-        let text: Vec<u8> = if self.case_insensitive {
-            haystack.to_ascii_lowercase()
-        } else {
-            haystack.to_vec()
-        };
-        for pattern in &self.exact_keys {
-            if text == folded(pattern) {
+                Cow::Borrowed(haystack)
+            };
+        let text = text.as_ref();
+        for (index, pattern) in self.exact_keys.iter().enumerate() {
+            if text == self.exact_pattern_bytes(index) {
                 return Some(pattern.as_str());
             }
         }
         let mut best: Option<(usize, std::cmp::Reverse<usize>, usize)> = None;
-        for (index, pattern) in self.keys.iter().enumerate() {
-            let needle = folded(pattern);
+        for index in 0..self.keys.len() {
+            let needle = self.key_pattern_bytes(index);
             if needle.len() > text.len() {
                 continue;
             }
             let mut start = 0usize;
             while start + needle.len() <= text.len() {
-                let Some(found) = memmem::find(&text[start..], &needle) else {
+                let Some(found) = memmem::find(&text[start..], needle) else {
                     break;
                 };
                 let at = start + found;
-                if self.holds(&text, at, needle.len()) {
+                if self.holds(text, at, needle.len()) {
                     let rank = (at, std::cmp::Reverse(needle.len()), index);
                     if best.is_none_or(|current| rank < current) {
                         best = Some(rank);
@@ -3885,14 +4532,19 @@ impl CompiledKeyMatcher {
         self.matching_key(key).is_some()
     }
 
+    #[inline]
+    fn is_separator(&self, byte: u8) -> bool {
+        byte < 128 && (self.separator_mask & (1u128 << byte)) != 0
+    }
+
     fn holds(&self, text: &[u8], start: usize, len: usize) -> bool {
         match self.mode {
             KeyMode::Substring => true,
             KeyMode::Exact => start == 0 && len == text.len(),
             KeyMode::Segment => {
                 let end = start + len;
-                let left = start == 0 || self.separators.contains(&text[start - 1]);
-                let right = end == text.len() || self.separators.contains(&text[end]);
+                let left = start == 0 || self.is_separator(text[start - 1]);
+                let right = end == text.len() || self.is_separator(text[end]);
                 left && right
             }
         }
@@ -4947,6 +5599,159 @@ mod tests {
         );
     }
 
+    #[test]
+    fn kv_substring_matches_prefix_middle_and_suffix_stems() {
+        let make =
+            |keys: Vec<&str>, anchors: Vec<Anchor>, case_insensitive: bool, preserve_key: bool| {
+                compile(vec![rule(
+                    "kv",
+                    RuleSpecKind::Kv {
+                        keys: keys.into_iter().map(str::to_owned).collect(),
+                        key_match: KeyMatch::Substring,
+                        separators: "._-".to_owned(),
+                        anchors,
+                        allow_spaces: true,
+                        quote_modes: vec![
+                            QuoteMode::Single,
+                            QuoteMode::Double,
+                            QuoteMode::JsonEscaped,
+                            QuoteMode::Unquoted,
+                        ],
+                        case_insensitive,
+                        preserve_key,
+                    },
+                )])
+            };
+
+        let conninfo = make(
+            vec!["auth", "password", "key"],
+            vec![Anchor::Conninfo, Anchor::Query],
+            true,
+            true,
+        );
+        for (input, expected) in [
+            ("auth_foo=SuperSecretPw", "auth_foo=***"),
+            ("password_hash=SuperSecretPw", "password_hash=***"),
+            ("my_auth_bar=SuperSecretPw", "my_auth_bar=***"),
+            ("?keyspace=SuperSecretPw&ok=1", "?keyspace=***&ok=1"),
+            (
+                "host=db PASSWORD_HASH='s3 cr3t'",
+                "host=db PASSWORD_HASH='***'",
+            ),
+            ("user_auth=SuperSecretPw", "user_auth=***"),
+        ] {
+            assert_eq!(scrub(&conninfo, input), expected, "{input}");
+        }
+        // A sensitive word in an earlier token must not taint a later unrelated key.
+        assert_eq!(
+            scrub(&conninfo, "auth foo=SuperSecretPw"),
+            "auth foo=SuperSecretPw"
+        );
+        assert_eq!(
+            scrub(&conninfo, "password other_field=SuperSecretPw"),
+            "password other_field=SuperSecretPw"
+        );
+
+        let json = make(vec!["key", "auth"], vec![Anchor::Json], true, true);
+        assert_eq!(
+            scrub(&json, r#"{"keyspace": "SuperSecretPw"}"#),
+            r#"{"keyspace": "***"}"#
+        );
+        assert_eq!(
+            scrub(&json, r#"{"my_auth_id": "SuperSecretPw"}"#),
+            r#"{"my_auth_id": "***"}"#
+        );
+        assert_eq!(
+            scrub(&json, r#"\"keyspace\": \"SuperSecretPw\""#),
+            r#"\"keyspace\": \"***\""#
+        );
+        assert_eq!(
+            scrub(&json, r#"{"not keyspace": "SuperSecretPw"}"#),
+            r#"{"not keyspace": "SuperSecretPw"}"#
+        );
+
+        let header = make(vec!["auth"], vec![Anchor::Header], true, true);
+        assert_eq!(
+            scrub(&header, "X-Auth-User: SuperSecretPw"),
+            "X-Auth-User: ***"
+        );
+        assert_eq!(
+            scrub(&header, "Host: a\nAuth-Meta: SuperSecretPw"),
+            "Host: a\nAuth-Meta: ***"
+        );
+
+        // Replacement geometry with preserve_key=false and Drop starts at the
+        // earliest-longest matched substring inside the enclosing key token.
+        let drop_key = make(vec!["key", "api_key"], vec![Anchor::Query], true, false);
+        assert_eq!(scrub(&drop_key, "?keyspace=1"), "?***");
+        assert_eq!(scrub(&drop_key, "?my_keyspace=1"), "?my_***");
+        assert_eq!(scrub(&drop_key, "?my_api_key_v2=1"), "?my_***");
+
+        let mut drop_spec = kv_lookup_spec(
+            vec!["abc".to_owned(), "abcd".to_owned()],
+            KeyMatch::Substring,
+            true,
+        );
+        drop_spec.replace = Some(Replace::Drop);
+        let drop_redactor = compile(vec![drop_spec]);
+        assert_eq!(scrub(&drop_redactor, "xabcdy=1"), "x");
+        assert_eq!(scrub(&drop_redactor, "xabcy=1"), "x");
+
+        // Case sensitivity is honoured.
+        let sensitive = make(vec!["Auth"], vec![Anchor::Conninfo], false, true);
+        assert_eq!(scrub(&sensitive, "auth_foo=1"), "auth_foo=1");
+        assert_eq!(scrub(&sensitive, "Auth_foo=1"), "Auth_foo=***");
+
+        // Non-ASCII configured keys match at any offset inside their token,
+        // while ASCII-only rules keep ASCII-scoped anchors.
+        let unicode = make(vec!["clé"], vec![Anchor::Json, Anchor::Query], true, true);
+        assert_eq!(
+            scrub(&unicode, r#"{"clé_hash": "1"}"#),
+            r#"{"clé_hash": "***"}"#
+        );
+        assert_eq!(scrub(&unicode, "?my_clé_hash=1"), "?my_clé_hash=***");
+        assert_eq!(scrub(&unicode, "?CLÉ_hash=1"), "?CLÉ_hash=1");
+        assert_eq!(
+            scrub(&json, r#"{"clé_keyspace": "1"}"#),
+            r#"{"clé_keyspace": "1"}"#
+        );
+
+        // Allowlists and validators target the inner value on prefix/mid matches.
+        let mut filtered = rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Substring,
+                separators: "._-".to_owned(),
+                anchors: vec![Anchor::Query],
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Double, QuoteMode::Unquoted],
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        );
+        filtered.allow_exact = vec!["public1".to_owned()];
+        filtered.validator = Some(Validator::HasDigit);
+        let filtered = compile(vec![filtered]);
+        assert_eq!(
+            scrub(
+                &filtered,
+                "?password_hash=public1&password_salt=nodigits&password_v2=secret9"
+            ),
+            "?password_hash=public1&password_salt=nodigits&password_v2=***"
+        );
+
+        // Adversarial long key + delimiter flood stays strictly linear.
+        let long_key = format!(
+            "?{}password{}={}",
+            "a".repeat(20_000),
+            "b".repeat(20_000),
+            "secret"
+        );
+        let expected = format!("?{}password{}=***", "a".repeat(20_000), "b".repeat(20_000));
+        assert_eq!(scrub(&conninfo, &long_key), expected);
+    }
+
     // --- the security ordering ---------------------------------------------
 
     #[test]
@@ -5974,6 +6779,416 @@ mod tests {
         );
     }
 
+    /// Naive unmemoized reference for `Seg::Delimited::match_end`, used to
+    /// prove the memoized chain caches agree at every position in both scan
+    /// directions and across every parameter combination.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test oracle mirroring Seg::Delimited fields verbatim"
+    )]
+    fn reference_delimited_end(
+        text: &str,
+        pos: usize,
+        delim: u8,
+        charset: &Charset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+    ) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let part_len = |at: usize| -> usize {
+            let available =
+                run_end(text, bytes, at.min(bytes.len()), charset) - at.min(bytes.len());
+            let len = match max_part_len {
+                Some(limit) => available.min(limit),
+                None => available,
+            };
+            floor_char_boundary(text, at.min(bytes.len()) + len) - at.min(bytes.len())
+        };
+        let mut at = pos;
+        let mut parts = 0usize;
+        loop {
+            let len = part_len(at);
+            if len < min_part_len {
+                break;
+            }
+            parts += 1;
+            at += len;
+            if bytes.get(at) != Some(&delim) {
+                break;
+            }
+            if max_parts.is_some_and(|limit| parts >= limit) {
+                if trailing_delim {
+                    at += 1;
+                }
+                break;
+            }
+            if part_len(at + 1) >= min_part_len {
+                at += 1;
+            } else {
+                if trailing_delim {
+                    at += 1;
+                }
+                break;
+            }
+        }
+        if parts < min_parts { None } else { Some(at) }
+    }
+
+    #[test]
+    fn delimited_memo_agrees_with_reference_across_configurations_and_directions() {
+        let configs: Vec<(u8, Charset, Vec<&str>)> = vec![
+            (
+                b'/',
+                Charset::PathSeg,
+                vec![
+                    "/a/a/a/a/a",
+                    "a/bb/ccc/dddd/e/",
+                    "aa/bbb/cc//dd/",
+                    "///a/b//c///",
+                    "a/a/a/a/",
+                    "single",
+                ],
+            ),
+            (
+                b'-',
+                Charset::Token,
+                vec!["-------", "--a--b---c--", "a-bb-ccc-dddd-", "-a-b-c-d-e-"],
+            ),
+            (
+                b'/',
+                Charset::NonWsDelim,
+                vec!["é/éé/ééé/é", "/é/a/éé/b/", "a/b/c d/e/f"],
+            ),
+            (
+                b'-',
+                Charset::NonWsDelim,
+                vec!["é-éé-é-éé--é---", "aé--aé--aé--", "éa-é-éé-a-"],
+            ),
+        ];
+
+        for (delim, charset, texts) in configs {
+            for text in texts {
+                let bytes = text.as_bytes();
+                let positions: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                for min_parts in [1, 2, 3] {
+                    for max_parts in [None, Some(1), Some(2), Some(3), Some(5)] {
+                        if max_parts.is_some_and(|m| m < min_parts) {
+                            continue;
+                        }
+                        for min_part_len in [1, 2, 3] {
+                            for max_part_len in [None, Some(1), Some(2), Some(3)] {
+                                if max_part_len.is_some_and(|m| m < min_part_len) {
+                                    continue;
+                                }
+                                for trailing_delim in [false, true] {
+                                    let seg = Seg::Delimited {
+                                        delim,
+                                        charset: charset.clone(),
+                                        min_parts,
+                                        max_parts,
+                                        min_part_len,
+                                        max_part_len,
+                                        trailing_delim,
+                                        capture: false,
+                                    };
+                                    // Forward sweep (Segment / Context common order)
+                                    let mut fwd = RunMemo::new(vec![charset.clone()], text);
+                                    for &pos in &positions {
+                                        let actual = seg.match_end(bytes, pos, &mut fwd);
+                                        let expected = reference_delimited_end(
+                                            text,
+                                            pos,
+                                            delim,
+                                            &charset,
+                                            min_parts,
+                                            max_parts,
+                                            min_part_len,
+                                            max_part_len,
+                                            trailing_delim,
+                                        );
+                                        assert_eq!(
+                                            actual, expected,
+                                            "forward mismatch on {text:?}@{pos} delim={} charset={charset:?} \
+                                             parts={min_parts}..={max_parts:?} len={min_part_len}..={max_part_len:?} \
+                                             trailing={trailing_delim}",
+                                            delim as char
+                                        );
+                                    }
+                                    // Backward sweep (non-monotonic overlapping Context order)
+                                    let mut bwd = RunMemo::new(vec![charset.clone()], text);
+                                    for &pos in positions.iter().rev() {
+                                        let actual = seg.match_end(bytes, pos, &mut bwd);
+                                        let expected = reference_delimited_end(
+                                            text,
+                                            pos,
+                                            delim,
+                                            &charset,
+                                            min_parts,
+                                            max_parts,
+                                            min_part_len,
+                                            max_part_len,
+                                            trailing_delim,
+                                        );
+                                        assert_eq!(
+                                            actual, expected,
+                                            "backward mismatch on {text:?}@{pos} delim={} charset={charset:?}",
+                                            delim as char
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delimited_segment_and_context_rules_preserve_spans_and_overlaps_on_long_runs() {
+        let fs_path = compile(vec![rule(
+            "fs_path",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "/".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Delimited {
+                        delim: b'/',
+                        charset: Charset::PathSeg,
+                        min_parts: 1,
+                        max_parts: None,
+                        min_part_len: 1,
+                        max_part_len: None,
+                        trailing_delim: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::Exclude(Charset::from_chars(" :/0123456789").unwrap()),
+                right: Boundary::None,
+            },
+        )]);
+        let long_path = "/a".repeat(8_000);
+        assert_eq!(scrub(&fs_path, &long_path), "***");
+        let resolved = fs_path.find_spans(&long_path, true).expect("scan runs");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].start, resolved[0].end), (0, long_path.len()));
+        // With `max_parts: Some(2)`, shifted starts extend past the prior match
+        // and survive unresolved reporting before merging on overlap resolution.
+        let capped = compile(vec![rule(
+            "fs_path_capped",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "/".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    Seg::Delimited {
+                        delim: b'/',
+                        charset: Charset::PathSeg,
+                        min_parts: 1,
+                        max_parts: Some(2),
+                        min_part_len: 1,
+                        max_part_len: None,
+                        trailing_delim: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::Exclude(Charset::from_chars(" :/0123456789").unwrap()),
+                right: Boundary::None,
+            },
+        )]);
+        let raw = capped.find_spans("/a/b/c/d", false).expect("scan runs");
+        let bounds: Vec<(usize, usize)> = raw.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(bounds, vec![(0, 4), (2, 6), (4, 8)]);
+        assert_eq!(scrub(&capped, "/a/b/c/d"), "***");
+
+        let ctx = compile(vec![rule(
+            "ctx",
+            RuleSpecKind::Context {
+                phrases: vec!["a".to_owned()],
+                value_segments: vec![Seg::Delimited {
+                    delim: b'/',
+                    charset: Charset::PathSeg,
+                    min_parts: 1,
+                    max_parts: None,
+                    min_part_len: 1,
+                    max_part_len: None,
+                    trailing_delim: false,
+                    capture: false,
+                }],
+                sep_chars: "/".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                target: RedactTarget::Value,
+            },
+        )]);
+        let long_ctx = "a/".repeat(16_000);
+        assert_eq!(scrub(&ctx, &long_ctx), "a/***/");
+        let ctx_resolved = ctx.find_spans(&long_ctx, true).expect("scan runs");
+        assert_eq!(ctx_resolved.len(), 1);
+        assert_eq!(
+            (ctx_resolved[0].start, ctx_resolved[0].end),
+            (0, long_ctx.len() - 1)
+        );
+
+        // Overlapping-delimiter case: delim inside charset with max_part_len set.
+        let overlap = compile(vec![rule(
+            "dashes",
+            RuleSpecKind::Segment {
+                segments: vec![Seg::Delimited {
+                    delim: b'-',
+                    charset: Charset::Token,
+                    min_parts: 2,
+                    max_parts: None,
+                    min_part_len: 1,
+                    max_part_len: Some(2),
+                    trailing_delim: false,
+                    capture: false,
+                }],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        )]);
+        let dashes = "-".repeat(12_000);
+        assert_eq!(scrub(&overlap, &dashes), "***");
+    }
+
+    #[test]
+    fn overlapping_delimited_cache_stays_bounded_on_long_runs() {
+        assert!(std::mem::size_of::<Option<StrideChain>>() <= 32);
+
+        // Long hostile `-` run under `delim = '-'`, `charset = Token`,
+        // `min_parts = 2`, `max_part_len = Some(4)`: only `stride = 5` residue
+        // slots are retained regardless of input length, and forward + backward
+        // sweeps match the unmemoized reference verbatim.
+        let dashes = "-".repeat(100_000);
+        let bytes = dashes.as_bytes();
+        let seg = Seg::Delimited {
+            delim: b'-',
+            charset: Charset::Token,
+            min_parts: 2,
+            max_parts: None,
+            min_part_len: 1,
+            max_part_len: Some(4),
+            trailing_delim: false,
+            capture: false,
+        };
+        let expected_for = |len: usize, pos: usize| -> Option<usize> {
+            let rem = len - pos;
+            if rem < 6 {
+                None
+            } else if rem.is_multiple_of(5) {
+                // `trailing_delim: false` leaves the final delimiter unconsumed
+                // when the remaining length is an exact multiple of `stride = 5`.
+                Some(len - 1)
+            } else {
+                Some(len)
+            }
+        };
+        // Pin the closed-form expectation against the unmemoized reference oracle
+        // on a small run covering every residue mod 5.
+        let small_dashes = "-".repeat(60);
+        for pos in 0..small_dashes.len() {
+            assert_eq!(
+                expected_for(small_dashes.len(), pos),
+                reference_delimited_end(
+                    &small_dashes,
+                    pos,
+                    b'-',
+                    &Charset::Token,
+                    2,
+                    None,
+                    1,
+                    Some(4),
+                    false,
+                ),
+                "oracle mismatch at {pos}"
+            );
+        }
+        let mut fwd = RunMemo::new(vec![Charset::Token], &dashes);
+        for pos in 0..bytes.len() {
+            let actual = seg.match_end(bytes, pos, &mut fwd);
+            assert_eq!(
+                actual,
+                expected_for(bytes.len(), pos),
+                "forward mismatch at {pos}"
+            );
+        }
+        assert_eq!(fwd.delimited.len(), 1);
+        match &fwd.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert_eq!(slots.len(), 5);
+                assert!(slots.capacity() <= 16);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
+
+        let mut bwd = RunMemo::new(vec![Charset::Token], &dashes);
+        for pos in (0..bytes.len()).rev() {
+            let actual = seg.match_end(bytes, pos, &mut bwd);
+            assert_eq!(
+                actual,
+                expected_for(bytes.len(), pos),
+                "backward mismatch at {pos}"
+            );
+        }
+        match &bwd.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert_eq!(slots.len(), 5);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
+
+        // Even an adversarial huge `max_part_len` strictly respects
+        // `MAX_OVERLAPPING_RESIDUES`.
+        let wide_text = "-".repeat(150_000);
+        let wide_bytes = wide_text.as_bytes();
+        let wide_seg = Seg::Delimited {
+            delim: b'-',
+            charset: Charset::Token,
+            min_parts: 2,
+            max_parts: None,
+            min_part_len: 1,
+            max_part_len: Some(70_000),
+            trailing_delim: false,
+            capture: false,
+        };
+        let mut wide_memo = RunMemo::new(vec![Charset::Token], &wide_text);
+        for pos in [0usize, 1, 70_000, 70_001, 79_998, 79_999] {
+            let actual = wide_seg.match_end(wide_bytes, pos, &mut wide_memo);
+            let expected = reference_delimited_end(
+                &wide_text,
+                pos,
+                b'-',
+                &Charset::Token,
+                2,
+                None,
+                1,
+                Some(70_000),
+                false,
+            );
+            assert_eq!(actual, expected, "wide mismatch at {pos}");
+        }
+        match &wide_memo.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert!(slots.len() <= MAX_OVERLAPPING_RESIDUES);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
+    }
+
     // --- the key matcher ----------------------------------------------------
 
     fn matcher(
@@ -6078,8 +7293,11 @@ mod tests {
 
     #[test]
     fn key_matcher_case_sensitivity_follows_the_flag() {
-        let insensitive = matcher(&["token"], &[], KeyMode::Exact, "");
-        assert!(insensitive.is_sensitive("TOKEN"));
+        let insensitive = matcher(&["Token"], &["AuthHeader"], KeyMode::Exact, "");
+        assert_eq!(insensitive.matching_key("TOKEN"), Some("Token"));
+        assert_eq!(insensitive.matching_key("token"), Some("Token"));
+        assert_eq!(insensitive.matching_key("authheader"), Some("AuthHeader"));
+        assert_eq!(insensitive.matching_key("AUTHHEADER"), Some("AuthHeader"));
         let sensitive = CompiledKeyMatcher::compile(
             vec!["token".to_owned()],
             vec![],
@@ -6090,6 +7308,37 @@ mod tests {
         .expect("compiles");
         assert!(sensitive.is_sensitive("token"));
         assert!(!sensitive.is_sensitive("TOKEN"));
+    }
+
+    #[test]
+    fn key_matcher_enforces_key_count_and_spec_byte_budgets() {
+        let too_many: Vec<String> = (0..=MAX_KEY_MATCHER_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect();
+        let err =
+            CompiledKeyMatcher::compile(too_many, vec![], KeyMode::Exact, String::new(), true)
+                .err()
+                .expect("must refuse excess key count");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused);
+        assert!(err.message().contains("too many keys"));
+
+        let oversized = vec!["k".repeat(MAX_KEY_MATCHER_BYTES + 1)];
+        let err =
+            CompiledKeyMatcher::compile(oversized, vec![], KeyMode::Exact, String::new(), true)
+                .err()
+                .expect("must refuse oversized key spec");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused);
+        assert!(err.message().contains("budget"));
+
+        assert_eq!(RedactorErrorKind::Refused.as_str(), "refused");
+        assert_eq!(
+            RedactorErrorKind::SpanLimitExceeded.as_str(),
+            "span_limit_exceeded"
+        );
+        assert_eq!(
+            RedactorErrorKind::CharLimitExceeded.as_str(),
+            "char_limit_exceeded"
+        );
     }
 
     // --- fail-closed specs --------------------------------------------------

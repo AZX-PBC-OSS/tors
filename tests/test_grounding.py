@@ -238,6 +238,54 @@ class TestDegenerateInputs:
         with pytest.raises(ValueError):
             highlight("some", "some text", max_snippets=3, max_chars=0)
 
+    def test_negative_budgets_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_snippets"):
+            highlight("some", "some text", max_snippets=-1, max_chars=400)
+        with pytest.raises(ValueError, match="max_chars"):
+            highlight("some", "some text", max_snippets=3, max_chars=-1)
+
+    def test_index_only_int_likes_work_and_bools_are_rejected(self) -> None:
+        class IndexOnly:
+            def __init__(self, value: int) -> None:
+                self._value = value
+
+            def __index__(self) -> int:
+                return self._value
+
+        class BoolIndex:
+            def __index__(self) -> int:
+                return True  # type: ignore[return-value]
+
+        expected = highlight(
+            "lazy dog",
+            "The quick brown fox jumps over the lazy dog.",
+            max_snippets=1,
+            max_chars=10,
+        )
+        got = highlight(
+            "lazy dog",
+            "The quick brown fox jumps over the lazy dog.",
+            max_snippets=IndexOnly(1),  # type: ignore[arg-type]
+            max_chars=IndexOnly(10),  # type: ignore[arg-type]
+        )
+        assert got == expected
+        zero = highlight(
+            "some",
+            "some text",
+            max_snippets=IndexOnly(0),  # type: ignore[arg-type]
+            max_chars=IndexOnly(10),  # type: ignore[arg-type]
+        )
+        assert zero == {
+            "snippets": [],
+            "score": 0.0,
+        }
+        with pytest.raises(TypeError):
+            highlight("some", "some text", max_snippets=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            highlight("some", "some text", max_chars=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            highlight("some", "some text", max_chars=BoolIndex())  # type: ignore[arg-type]
+
     @pytest.mark.parametrize(
         ("query", "text"),
         [

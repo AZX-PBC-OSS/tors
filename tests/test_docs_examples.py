@@ -1565,14 +1565,6 @@ class TestDocumentsHtmlExtractExamples:
         assert len(names) < len(self.NUMBER_WORDS), "extend NUMBER_WORDS for the new count"
         assert documents_count == self.NUMBER_WORDS[len(names)]
 
-    def test_public_title_docstring_records_the_parser_and_select_limitation(self) -> None:
-        import tors_documents
-
-        docstring = inspect.getdoc(tors_documents.html_title)
-        assert docstring is not None
-        assert "html5ever" in docstring
-        assert 'no "in select" insertion mode' in docstring
-
     def test_readme_document_function_count_matches_the_live_surface(self) -> None:
         import tors_documents
 

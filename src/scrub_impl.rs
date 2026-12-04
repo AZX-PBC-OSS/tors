@@ -1032,38 +1032,26 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
 /// run ending at a `://` (its first char a letter behind a word boundary —
 /// a boundary the run's own `+`/`-`/`.` chars also create), the username
 /// up to the first `:`/`/`/`@`/whitespace, and the password up to the
-/// first whitespace or `@` (empty usernames and empty passwords keep the
-/// chain's exact treatment: masked, and not masked at all). Byte-identical
-/// to `re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@")
+/// **last** `@` within the authority component (before `/`, `?`, `#`,
+/// whitespace, or EOF, per RFC 3986 §3.2.1; empty usernames are masked and
+/// empty passwords are left alone). Byte-identical to
+/// `re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@")
 /// .sub(r"\1:***@", text)`.
 ///
-/// Linear in the input — the contract this pass owes the scrub API. The
-/// cursor advances only on match, so K failed anchors sharing one tail
-/// would each re-walk it: the password class `[^\s@]+` permits `:`/`/`/`?`
-/// `=`, so `"a://u:"*K + "p"*M` (no `@` anywhere) pays O(K*M) — ~486ms
-/// pre-fix at K=2000/M=200k where the chain's own `re` pays ~4s (also
-/// quadratic; availability wins over matching its complexity class). The
-/// fix is failure memoization: `fail_end` is the farthest tail position a
-/// failed anchor has already proven holds no `@` before its whitespace/end
-/// terminator, and any later anchor starting before it cannot match (its
-/// own password scan would stop at the same terminator without seeing an
-/// `@`, since passwords cannot cross whitespace). Anchors `< fail_end`
-/// are skipped; every byte of failed-tail scan is then charged once total
-/// (recompute windows tile disjointly, the escaped pass's memo discipline),
-/// while matches still advance `cursor` past the `@`. Skips are exact, not
-/// approximate: a skipped anchor's `@`-before-terminator set is a subset
-/// of the already-proven empty set, so parity with the chain is untouched.
+/// Strictly linear in the input: every `://` anchor carries `/` (which
+/// terminates both the username and authority scans) and `:` (which
+/// terminates both the backward scheme scan and the forward username scan).
+/// Therefore the backward scheme scans, forward username scans, and forward
+/// authority scans across distinct anchors occupy pairwise disjoint slices
+/// of `text`, and each byte is visited a constant number of times even on
+/// adversarial inputs such as `"a://u:" * K + "p" * M` or `"a://u:" + "@" * N`.
 fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
-    let mut fail_end = 0usize;
-    for anchor in memmem::find_iter(text.as_bytes(), b"://") {
+    for anchor in memmem::find_iter(bytes, b"://") {
         if anchor < cursor {
-            continue; // inside a previous match (a password may hold "://")
-        }
-        if anchor < fail_end {
-            continue; // inside a previously failed tail (no @ before its end)
+            continue;
         }
         // The scheme char run ending at the anchor; the match can only
         // start at a letter inside it that sits behind a word boundary —
@@ -1097,52 +1085,38 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         // Username: up to the first `:` (the separator the mask needs),
-        // `/`, `@`, or whitespace; empty is a real shape. `username_end`
-        // is the failure position the skip-ahead charges when no colon is
-        // found (a `://` holds a `:`, so a colon-less username region holds
-        // no later anchor either — the skip is vacuous there, exact).
+        // `/`, `@`, or whitespace; empty is a real shape.
         let mut colon = None;
-        let mut username_end = text.len();
         for (idx, c) in text[anchor + 3..].char_indices() {
-            let pos = anchor + 3 + idx;
             if c == ':' {
-                colon = Some(pos);
-                username_end = pos;
+                colon = Some(anchor + 3 + idx);
                 break;
             }
             if is_python_space(c) || c == '/' || c == '@' {
-                username_end = pos;
                 break;
             }
         }
         let Some(colon) = colon else {
-            fail_end = fail_end.max(username_end);
             continue;
         };
-        // Password: one or more chars that are neither whitespace nor `@`,
-        // and then the `@` the mask anchors on.
-        let mut end = colon + 1;
-        let mut nonempty = false;
-        while let Some(c) = text[end..].chars().next() {
-            if is_python_space(c) || c == '@' {
+        // Authority after `:`: scan forward once to the end of the authority
+        // component (`/`, `?`, `#`, whitespace, or EOF) and split userinfo
+        // at the LAST `@` within it (RFC 3986 §3.2.1) so passwords containing
+        // unencoded `@` are redacted whole without crossing into path/query/
+        // fragment. Require at least one char before that `@` so an empty
+        // password (`user:@host`) stays untouched.
+        let mut last_at = None;
+        for (idx, c) in text[colon + 1..].char_indices() {
+            if is_python_space(c) || matches!(c, '/' | '?' | '#') {
                 break;
             }
-            nonempty = true;
-            end += c.len_utf8();
+            if c == '@' {
+                last_at = Some(colon + 1 + idx);
+            }
         }
-        if !nonempty || !text[end..].starts_with('@') {
-            // No `@` in (colon, end): any anchor starting before `end`
-            // would hit the same terminator first (passwords cannot cross
-            // whitespace), so it cannot match either — skip them. Lemma: a
-            // skipped anchor's colon lies at or after this anchor's colon
-            // because the username class excludes `:` and `/`, so no second
-            // `://` can start inside the username before its colon.
-            // debug_assert below documents the bound the skip relies on:
-            // the failed tail end never precedes its colon.
-            debug_assert!(end > colon);
-            fail_end = fail_end.max(end);
+        let Some(end) = last_at.filter(|&at| at > colon + 1) else {
             continue;
-        }
+        };
         // The password only: the `:` and `@` framing stay, the chain's
         // template re-emitting them around the mask.
         edits.push((colon + 1, end));
@@ -2493,10 +2467,55 @@ mod tests {
             scrub("postgresql://:SECRET@host/db", RuleSet::ALL),
             "postgresql://:***@host/db"
         );
-        assert_eq!(scrub("a://u:p@ss@h", RuleSet::ALL), "a://u:***@ss@h");
+        assert_eq!(scrub("a://u:p@ss@h", RuleSet::ALL), "a://u:***@h");
+        assert_eq!(
+            scrub("postgresql://user:p@ss@host/db", RuleSet::ALL),
+            "postgresql://user:***@host/db"
+        );
+        assert_eq!(
+            scrub("postgresql://user:@hunter2@host/db", RuleSet::ALL),
+            "postgresql://user:***@host/db"
+        );
+        assert_eq!(
+            scrub("postgresql://user:@@host/db", RuleSet::ALL),
+            "postgresql://user:***@host/db"
+        );
+        assert_eq!(
+            scrub("postgresql://:@SECRET@host/db", RuleSet::ALL),
+            "postgresql://:***@host/db"
+        );
+        // Authority terminators (`/`, `?`, `#`, whitespace) keep path/query/
+        // fragment `@` outside userinfo.
+        assert_eq!(
+            scrub(
+                "postgresql://user:pass@host/path/alice@example.com",
+                RuleSet::ALL
+            ),
+            "postgresql://user:***@host/path/alice@example.com"
+        );
+        assert_eq!(
+            scrub(
+                "postgresql://user:pass@host?email=alice@example.com",
+                RuleSet::ALL
+            ),
+            "postgresql://user:***@host?email=alice@example.com"
+        );
+        assert_eq!(
+            scrub("postgresql://user:pass@host#section@2", RuleSet::ALL),
+            "postgresql://user:***@host#section@2"
+        );
+        assert_eq!(
+            scrub("a://u:p@h://u2:p2@h2", RuleSet::ALL),
+            "a://u:***@h://u2:***@h2"
+        );
+        assert_eq!(
+            scrub("a://u:abc://u2:p2@h2", RuleSet::ALL),
+            "a://u:abc://u2:***@h2"
+        );
         assert_eq!(scrub("a://u:p:q@h", RuleSet::ALL), "a://u:***@h");
         assert_eq!(scrub("-st://u:pw@h", RuleSet::ALL), "-st://u:***@h");
-        // No matches: empty password, digit-led run, word char before.
+        // No matches: empty password, digit-led run, word char before, or
+        // authority terminator before `@`.
         for text in [
             "postgresql://user:@host/db",
             "1st://u:pw@h",
@@ -2507,6 +2526,10 @@ mod tests {
             "a://u\u{a0}v:pw@h",
             "a://u\x1cv:pw@h",
             "a://u:pw host",
+            "a://u:p://q@h",
+            "a://u:p/q@h",
+            "a://u:p?q@h",
+            "a://u:p#q@h",
         ] {
             assert_eq!(scrub(text, RuleSet::ALL), text, "{text:?}");
         }
@@ -2515,13 +2538,16 @@ mod tests {
             scrub("\u{093e}https://u:pw@h", RuleSet::ALL),
             "\u{093e}https://u:***@h"
         );
-        // A scheme inside the password is masked with it.
-        assert_eq!(scrub("a://u:p://q@h", RuleSet::ALL), "a://u:***@h");
         // Uppercase/IP/port shape: host grammar is untouched by the mask.
         assert_eq!(
             scrub("http://u:p@192.168.1.1:8080/x", RuleSet::ALL),
             "http://u:***@192.168.1.1:8080/x"
         );
+        // Adversarial `@` flood stays linear and converges in one round.
+        let flood = format!("postgresql://u:{}host/db", "@".repeat(4_000));
+        let masked = scrub(&flood, RuleSet::URI_USERINFO);
+        assert_eq!(masked, "postgresql://u:***@host/db");
+        assert_eq!(scrub(&masked, RuleSet::URI_USERINFO), masked);
     }
 
     #[test]

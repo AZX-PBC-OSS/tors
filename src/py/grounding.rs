@@ -1,9 +1,19 @@
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::grounding_impl;
-use crate::py::_borrow::{EmptyPolicy, borrow_str_list, validate_unit_interval};
+use crate::py::_borrow::{
+    EmptyPolicy, UsizeFloor, borrow_str_list, extract_optional_usize, extract_usize,
+    validate_unit_interval,
+};
+
+fn extract_max_snippets(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    extract_usize(obj, "max_snippets", UsizeFloor::NonNegative)
+}
+
+fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    extract_usize(obj, "max_chars", UsizeFloor::Positive)
+}
 
 /// `tors.highlight(query, text, *, max_snippets=3, max_chars=400)`:
 /// the best-matching snippet(s) of `text` for `query`, with CHARACTER
@@ -39,12 +49,9 @@ pub fn highlight(
     py: Python<'_>,
     query: &str,
     text: Bound<'_, PyString>,
-    max_snippets: usize,
-    max_chars: usize,
+    #[pyo3(from_py_with = extract_max_snippets)] max_snippets: usize,
+    #[pyo3(from_py_with = extract_max_chars)] max_chars: usize,
 ) -> PyResult<Py<PyAny>> {
-    if max_chars == 0 {
-        return Err(PyValueError::new_err("max_chars must be positive"));
-    }
     let t = text.to_str()?;
     let result = py.detach(|| grounding_impl::highlight(query, t, max_snippets, max_chars));
     let out = PyDict::new(py);
@@ -97,11 +104,9 @@ pub fn ground_sentences(
     py: Python<'_>,
     text: &str,
     query: &str,
-    max_chars: Option<usize>,
+    max_chars: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    if max_chars == Some(0) {
-        return Err(PyValueError::new_err("max_chars must be positive"));
-    }
+    let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::Positive)?;
     let result = py.detach(|| grounding_impl::ground_sentences(query, text, max_chars));
     let out = PyDict::new(py);
     let sentences = pyo3::types::PyList::empty(py);

@@ -221,13 +221,24 @@ in ~170 ms, uncatchable from Python), is defended at the binding's own seam
 in three layers that run before pdf_oxide parses anything
 (`src/pdf_impl.rs`'s module docs carry the full measured record): a linear
 raw-byte nesting scan (refusal past 100 levels, pdf_oxide's own intended
-cap), the same scan re-run over FlateDecode object-stream and xref-stream
-payloads after inflating them under a hard 256 MiB ceiling (the compressed
-shape the raw scan cannot see, measured still SIGSEGV-ing pre-fix at
-N=12,000), and the whole native pass on a 256 MiB-stack thread whose panic
-maps to the same catchable error. Over-depth and over-ceiling documents
-raise the malformed-document `ValueError` on every entry point; all shapes
-pinned red-first in `tests/test_documents_pdf_crashes.py`. The real cap
+cap) that honors stream `/Length` (so valid streams containing literal
+`endstream` bytes are not falsely split) and treats `%` comments as
+whitespace before `stream`, the same scan re-run over FlateDecode
+object-stream and xref-stream payloads (decoding ISO 32000 `#XX` name escapes
+on `/Type`, `/Filter`, and `/Length`, applying repeated FlateDecode filter
+chains up to 8 stages, and failing closed on unsupported/indirect filters)
+after inflating them under a hard 256 MiB cumulative inflated-bytes ceiling
+and an 8,192 object-stream cap, and the whole native pass on a 256 MiB-stack
+thread whose panic maps to the same catchable error. After opening, every
+PDF entry point also validates the `/Pages` tree iteratively—refusing cyclic
+or duplicate `/Kids` node references, page-tree nesting past 50 levels, and
+documents exceeding the 50,000-page `max_pages` ceiling before allocating
+per-page vectors—so malformed page trees fail consistently with `ValueError`
+across all sibling surfaces (`pdf_security` still reports locked encrypted
+documents without traversing their encrypted page trees). Over-depth,
+over-ceiling, and malformed-tree documents raise the malformed-document
+`ValueError` on every entry point; all shapes pinned in
+`tests/test_documents_pdf_crashes.py` and `tests/test_pdf.py`. The real cap
 belongs upstream (issue yfedoseev/pdf_oxide#1474, fix commit 68da2cf8,
 0.3.79+); the in-repo layers stay as defense-in-depth after it ships, and
 see SECURITY.md for the coordination status.

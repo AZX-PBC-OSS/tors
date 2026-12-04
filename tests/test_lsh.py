@@ -180,6 +180,8 @@ class TestLshCandidates:
 
     def test_empty_and_singleton_inputs(self) -> None:
         assert tors.lsh_candidates([], bands=16, rows=8) == {"pairs": []}
+        assert tors.lsh_candidates([], bands=1 << 24, rows=1) == {"pairs": []}
+        assert tors.lsh_candidates([], bands=2**32 - 1, rows=1) == {"pairs": []}
         sig = [[5] * 128]
         assert tors.lsh_candidates(sig, bands=16, rows=8) == {"pairs": []}
 

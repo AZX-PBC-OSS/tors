@@ -440,18 +440,27 @@ class TestArgumentContract:
         with pytest.raises(TypeError):
             CompiledPatterns(not_list)  # type: ignore[arg-type]
 
-    def test_lone_surrogates_are_refused_at_the_argument_boundary(self) -> None:
-        """The standard str-in boundary: paid by the pattern entries at
-        construction, and by the text, keys, and values at call time."""
+    def test_lone_surrogates_boundary_contract(self) -> None:
+        """Patterns, replacement keys/values, masks, and ``find`` text stay
+        strict UTF-8; ``replace_many`` and ``replace_many_masked`` neutralize
+        lone surrogates in ``text`` 1:1 to ``U+FFFD``."""
         with pytest.raises(UnicodeEncodeError):
             CompiledPatterns(["abc\ud800"])
         cp = CompiledPatterns(["abc"])
         with pytest.raises(UnicodeEncodeError):
             cp.find("abc\ud800")
+        assert cp.replace_many("x\ud800abc", {"abc": "***"}) == "x\ufffd***"
+        assert cp.replace_many("x\ud800y", {"abc": "***"}) == "x\ufffdy"
+        assert cp.replace_many_masked("x\ud800abc", {"abc": ""}, "*") == "x\ufffd***"
+        assert cp.replace_many_masked("x\ud800y", {"abc": ""}, "*") == "x\ufffdy"
+        assert CompiledPatterns([]).replace_many("x\ud800y", {}) == "x\ufffdy"
+        assert CompiledPatterns([]).replace_many_masked("x\ud800y", {}) == "x\ufffdy"
         with pytest.raises(UnicodeEncodeError):
             cp.replace_many("abc", {"a\ud800": "b"})
         with pytest.raises(UnicodeEncodeError):
             cp.replace_many("abc", {"a": "b\ud800"})
+        with pytest.raises(UnicodeEncodeError):
+            cp.replace_many_masked("abc", {"abc": "b"}, mask="\ud800")
 
     @pytest.mark.parametrize(
         "not_str",

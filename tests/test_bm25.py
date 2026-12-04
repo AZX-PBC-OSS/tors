@@ -131,6 +131,27 @@ class TestKnownVectors:
         for _, score in bm25_rank("cat", corpus):
             assert score >= 0.0
 
+    def test_extreme_finite_k1_stays_finite_and_converges_to_limit(self) -> None:
+        import sys
+
+        corpus = [" ".join(["cat"] * 100), "x", "x"]
+        avgdl = 102.0 / 3.0
+        idf = _idf(3, 1)
+        for b in (0.0, 0.75, 1.0):
+            len_norm = 1.0 - b + b * (100.0 / avgdl)
+            limit = idf * (100.0 / len_norm)
+            for k1 in (1e150, 1e307, 1e308, sys.float_info.max):
+                ranked = bm25_rank("cat", corpus, k1=k1, b=b)
+                assert [idx for idx, _ in ranked] == [0, 1, 2]
+                assert all(math.isfinite(score) and score >= 0.0 for _, score in ranked)
+                assert ranked[0][1] == pytest.approx(limit, rel=1e-12)
+                assert ranked[1] == (1, 0.0)
+                assert ranked[2] == (2, 0.0)
+        # Default b (0.75) also stays finite at k1=1e308.
+        default_ranked = bm25_rank("cat", corpus, k1=1e308)
+        assert all(math.isfinite(score) and score >= 0.0 for _, score in default_ranked)
+        assert default_ranked[0][0] == 0
+
 
 class TestArgumentContract:
     def test_non_list_corpus_raises_type_error(self) -> None:
