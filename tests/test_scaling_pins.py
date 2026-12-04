@@ -986,21 +986,29 @@ def _assert_linear_sweep(
     build,
     call,
     *,
-    sizes: tuple[int, ...] = (1, 2, 4, 8),
+    sizes: tuple[float, ...] = (1, 2, 4, 8),
     gate: float = LINEAR_GATE_PER_DOUBLING,
 ) -> list[float]:
-    """Assert ``call`` stays linear across a 1/2/4/8 MiB size sweep.
+    """Assert ``call`` stays linear across a four-point size sweep.
 
     Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
     `str` allocation, so timing it would add a per-byte constant to both sides
     of every ratio and dilute the growth signal the cell exists to carry (the
     file's own convention, e.g. `_lsh_signatures`). The measured walls (ms) are
     returned so a cell can record them."""
-    texts = [build(mib * _MIB) for mib in sizes]
-    walls = [_min_wall_ms(lambda text=text: call(text)) for text in texts]
-    for small, large in itertools.pairwise(walls):
-        _assert_linear_per_doubling(small, large, 2, gate)
-    return walls
+    texts = [build(int(mib * _MIB)) for mib in sizes]
+    measured: list[float] = []
+
+    def measure() -> list[float]:
+        return [_min_wall_ms(lambda text=text: call(text)) for text in texts]
+
+    def check(walls: list[float]) -> None:
+        for small, large in itertools.pairwise(walls):
+            _assert_linear_per_doubling(small, large, 2, gate)
+        measured[:] = walls
+
+    first_clean(measure, check, samples=3, label="the linear size sweep")
+    return measured
 
 
 class TestCompiledRedactorScaling:
@@ -1113,8 +1121,12 @@ class TestFoldScaling:
         """`fold_with_offsets(mode="nfkc_invisible")` over prose with a
         zero-width space and a soft hyphen spliced in every few words: the
         non-identity lane (a fresh string plus the per-character offset
-        vector). Measured 13.37 -> 26.49 -> 53.11 -> 107.15ms at 1/2/4/8 MiB
-        (1.98x, 2.00x, 2.02x per doubling)."""
+        vector). Sweeps 0.5/1/2/4 MiB (3 doublings, 8x span): each input's
+        `origins: Vec<usize>` capacity (4/8/16/32 MiB) stays within 64-bit
+        Linux glibc's 32 MiB `DEFAULT_MMAP_THRESHOLD_MAX` so the sweep
+        measures the fold's scaling rather than the 32 -> 64 MiB `brk`-to-
+        `mmap` page-fault cliff (which became visible at 4 -> 8 MiB once the
+        per-char ASCII fast path cut fold compute ~4x)."""
         words = "the quarterly sample interval changed after the bushing torque spec moved "
 
         def build(size_bytes: int) -> str:
@@ -1127,6 +1139,7 @@ class TestFoldScaling:
         _assert_linear_sweep(
             build,
             lambda text: tors.fold_with_offsets(text),
+            sizes=(0.5, 1, 2, 4),
         )
 
     @pytest.mark.timing

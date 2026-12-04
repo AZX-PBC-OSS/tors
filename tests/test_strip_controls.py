@@ -235,7 +235,10 @@ class TestLoneSurrogates:
 
     _TEXT = st.text(
         alphabet=st.one_of(
-            st.characters(blacklist_categories=("Cs",), max_codepoint=0x2FFF),
+            st.characters(
+                exclude_categories=("Cs",) if _INTERPRETER_UCD >= _TORS_UCD else ("Cs", "Cn"),
+                max_codepoint=0x2FFF,
+            ),
             st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
         ),
         max_size=100,
