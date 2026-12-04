@@ -42,7 +42,7 @@ jobs:
         # and 3.14 selects Pyodide 314.x / pyemscripten_2026_0 / Emscripten
         # 5.0.3 plus a stable Rust toolchain (1.93.0) that clears the crate's
         # 1.90 MSRV: driving from 3.13 would pin a Rust nightly below MSRV.
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
 
@@ -56,8 +56,8 @@ jobs:
         # pair mid-release — bump it deliberately, like pyright below.
         id: pyodide
         run: |
-          echo "rust-toolchain=$(uvx --from pyodide-build==0.39.0 pyodide config get rust_toolchain)" >> "$GITHUB_OUTPUT"
-          echo "emscripten-version=$(uvx --from pyodide-build==0.39.0 pyodide config get emscripten_version)" >> "$GITHUB_OUTPUT"
+          echo "rust-toolchain=$(uvx --from pyodide-build==0.39.4 pyodide config get rust_toolchain)" >> "$GITHUB_OUTPUT"
+          echo "emscripten-version=$(uvx --from pyodide-build==0.39.4 pyodide config get emscripten_version)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         # Same action SHA as ci.yml; the version itself comes from the
@@ -93,7 +93,7 @@ jobs:
         # the version pyodide-build expects regardless of the runner default.
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.pyodide.outputs.rust-toolchain }}
-        run: uvx --from pyodide-build==0.39.0 pyodide build . -o dist
+        run: uvx --from pyodide-build==0.39.4 pyodide build . -o dist
 
       - name: Upload the wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

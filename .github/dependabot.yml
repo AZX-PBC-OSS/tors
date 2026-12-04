@@ -107,3 +107,9 @@ updates:
     groups:
       python-minor-patch:
         update-types: ["minor", "patch"]
+    # json-repair is an exact-pinned differential behavioral oracle for
+    # tests/test_json_repair_parity.py (pyproject.toml's comment): upstream
+    # patch releases change repair heuristics that require a deliberate Rust
+    # port PR rather than a drive-by lockfile bump.
+    ignore:
+      - dependency-name: "json-repair"

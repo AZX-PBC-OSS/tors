@@ -3967,7 +3967,7 @@ fn structure_docx(raw: &office_oxide::docx::DocxDocument) -> DocxStructure {
                     start_number,
                     table: None,
                     links: docx_prose::paragraph_links(p),
-                    images: docx_prose::paragraph_images(p, &raw.images),
+                    images: docx_prose::paragraph_images(p, raw),
                 }
             }
             office_oxide::docx::BlockElement::Table(table) => DocxBlock {
@@ -4167,11 +4167,11 @@ fn structure_sheet(
                 col: cell.reference.col as usize,
                 kind,
                 value,
-                formula: cell.formula.clone(),
+                formula: cell.formula().map(str::to_string),
                 // A formula whose cached <v> is absent parses to Empty;
                 // a t="e" cell with no <v> parses to Error("") — both
                 // are the file's own statement.
-                has_cached_value: cell.formula.is_some()
+                has_cached_value: cell.formula().is_some()
                     && !matches!(cell.value, office_oxide::xlsx::CellValue::Empty),
             });
         }
@@ -4190,7 +4190,9 @@ fn structure_sheet(
             .iter()
             .map(|link| {
                 let (href, anchor) = match &link.target {
-                    office_oxide::xlsx::HyperlinkTarget::External(url) => (Some(url.clone()), None),
+                    office_oxide::xlsx::HyperlinkTarget::External(url) => {
+                        (Some(url.to_string()), None)
+                    }
                     office_oxide::xlsx::HyperlinkTarget::Internal(anchor) => {
                         (None, Some(anchor.clone()))
                     }
@@ -4208,7 +4210,7 @@ fn structure_sheet(
             .iter()
             .map(|comment| XlsxComment {
                 cell_ref: comment.cell_ref.clone(),
-                author: comment.author.clone(),
+                author: comment.author.as_deref().map(str::to_string),
                 text: comment.text.clone(),
             })
             .collect(),
@@ -4440,7 +4442,7 @@ mod docx_prose {
                 }
             }
             let (href, anchor) = match &hyperlink.target {
-                HyperlinkTarget::External(url) => (Some(url.clone()), None),
+                HyperlinkTarget::External(url) => (Some(url.to_string()), None),
                 HyperlinkTarget::Internal(anchor) => (None, Some(anchor.clone())),
             };
             out.push(super::DocxLink {
@@ -4463,7 +4465,7 @@ mod docx_prose {
     /// anchored to the block's own runs).
     pub fn paragraph_images(
         p: &Paragraph,
-        images: &std::collections::HashMap<String, (Vec<u8>, Option<String>)>,
+        doc: &office_oxide::docx::DocxDocument,
     ) -> Vec<super::DocxImage> {
         let mut out = Vec::new();
         for content in &p.content {
@@ -4476,7 +4478,7 @@ mod docx_prose {
                     let RunContent::Drawing(drawing) = content else {
                         continue;
                     };
-                    push_image(drawing, images, &mut out);
+                    push_image(drawing, doc, &mut out);
                 }
             }
         }
@@ -4485,7 +4487,7 @@ mod docx_prose {
 
     fn push_image(
         drawing: &DrawingInfo,
-        images: &std::collections::HashMap<String, (Vec<u8>, Option<String>)>,
+        doc: &office_oxide::docx::DocxDocument,
         out: &mut Vec<super::DocxImage>,
     ) {
         let rid = if drawing.relationship_id.is_empty() {
@@ -4500,7 +4502,9 @@ mod docx_prose {
         let height_pt = (drawing.height.0 > 0).then(|| drawing.height.0 as f32 / 12700.0);
         out.push(super::DocxImage {
             relationship_id: rid.to_string(),
-            file_ext: images.get(rid).and_then(|(_, ext)| ext.clone()),
+            file_ext: doc
+                .picture(rid)
+                .and_then(|(_, ext)| ext.map(str::to_string)),
             description: drawing.description.clone(),
             width_pt,
             height_pt,
@@ -8874,7 +8878,7 @@ mod tests {
 <hyperlinks><hyperlink ref=\"B1\" r:id=\"rId9\" tooltip=\"the guide\"/><hyperlink ref=\"C1\" location=\"Hidden!A1\"/></hyperlinks></worksheet>"
         );
         let hidden = "<?xml version=\"1.0\"?>\
-<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>"
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>"
             .to_string();
         let shared = "<?xml version=\"1.0\"?>\
 <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>unit label</t></si><si><t>second label</t></si></sst>"
