@@ -991,6 +991,11 @@ class TestArgumentContract:
         assert isinstance(sig, list)
         assert all(isinstance(v, int) for v in sig)
 
+    def test_weighted_minhash_signature_preserves_its_public_docstring(self) -> None:
+        doc = tors.weighted_minhash_signature.__doc__
+        assert isinstance(doc, str) and doc.strip()
+        assert "Consistent Weighted Sampling" in doc
+
 
 class TestPerformanceSanity:
     @staticmethod

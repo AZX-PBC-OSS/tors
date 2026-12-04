@@ -3418,6 +3418,23 @@ def test_delimited_segment_and_context_rules_preserve_spans_on_long_runs() -> No
         {"start": 0, "end": len(long_ctx) - 1, "rule": "ctx", "label": "ctx"}
     ]
 
+    # Overlapping-delimiter rule (`-` inside `token` charset with `max_part_len`):
+    # stays linear and memory-bounded on long hostile `-` runs while preserving
+    # exact span boundaries.
+    overlap = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "dashes",
+                [tors.Seg.delimited("-", "token", min_parts=2, max_part_len=4)],
+            )
+        ]
+    )
+    long_dashes = "-" * 40_000
+    assert overlap.scrub(long_dashes) == "***"
+    assert overlap.find_spans(long_dashes) == [
+        {"start": 0, "end": len(long_dashes), "rule": "dashes", "label": "dashes"}
+    ]
+
 
 def test_cennan_golden() -> None:
     redactor = tors.CompiledRedactor(

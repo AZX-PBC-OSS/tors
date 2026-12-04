@@ -973,10 +973,31 @@ fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
     if audit_oxide_container(bytes).is_err() {
         return false;
     }
-    matches!(
-        office_oxide::pptx::PptxDocument::from_reader(Cursor::new(bytes)),
-        Ok(doc) if doc.presentation.slides.is_empty() && doc.slides.is_empty()
-    )
+    let Ok(doc) = office_oxide::pptx::PptxDocument::from_reader(Cursor::new(bytes)) else {
+        return false;
+    };
+    if !doc.presentation.slides.is_empty()
+        || !doc.slides.is_empty()
+        || !doc.unreadable_parts.is_empty()
+    {
+        return false;
+    }
+    // Audit the presentation part's relationships (`ppt/_rels/presentation.xml.rels`):
+    // a genuinely empty deck has no slide relationships at all, whereas a corrupt
+    // or partially written presentation carrying dangling/orphaned slide
+    // relationships must fail closed rather than returning empty output.
+    let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    let Ok(main_part) = opc.main_document_part() else {
+        return false;
+    };
+    let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
+        return false;
+    };
+    pres_rels
+        .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
+        .is_none()
 }
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
@@ -5196,51 +5217,94 @@ fn may_contain_script_or_style(html: &str) -> bool {
 }
 
 #[derive(Default)]
+struct UnclosedScriptStyleState {
+    context: HtmlContextStack,
+    in_rawtext: bool,
+    open_rawtext: Option<&'static str>,
+}
+
+#[derive(Default)]
 struct UnclosedScriptStyleSink {
-    foreign_depth: Cell<usize>,
-    open_rawtext: Cell<Option<&'static str>>,
+    state: RefCell<UnclosedScriptStyleState>,
 }
 
 impl TokenSink for UnclosedScriptStyleSink {
     type Handle = ();
 
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.state.borrow().context.in_foreign_namespace()
+    }
+
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        let mut state = self.state.borrow_mut();
+        if state.in_rawtext {
+            if matches!(
+                token,
+                Token::TagToken(Tag {
+                    kind: TagKind::EndTag,
+                    ..
+                })
+            ) {
+                state.in_rawtext = false;
+                state.open_rawtext = None;
+            }
+            return TokenSinkResult::Continue;
+        }
+        let foreign = state.context.is_foreign_token(&token);
         let Token::TagToken(tag) = token else {
             return TokenSinkResult::Continue;
         };
-        let name = &*tag.name;
+        let html_tag = if foreign {
+            state.context.process_foreign_tag(tag)
+        } else {
+            Some(tag)
+        };
+        let Some(tag) = html_tag else {
+            return TokenSinkResult::Continue;
+        };
         if tag.kind == TagKind::EndTag {
-            if matches!(name, "svg" | "math") {
-                self.foreign_depth
-                    .set(self.foreign_depth.get().saturating_sub(1));
-            }
-            if self.open_rawtext.get() == Some(name) {
-                self.open_rawtext.set(None);
-            }
+            state.context.process_html_end_tag(&tag.name);
             return TokenSinkResult::Continue;
         }
-        if matches!(name, "svg" | "math") {
-            if !tag.self_closing {
-                self.foreign_depth.set(self.foreign_depth.get() + 1);
+        match &*tag.name {
+            "template" => {
+                state.context.push_template();
+                TokenSinkResult::Continue
             }
-            return TokenSinkResult::Continue;
-        }
-        if self.foreign_depth.get() > 0 {
-            return TokenSinkResult::Continue;
-        }
-        match name {
+            "svg" | "math" => {
+                if !tag.self_closing {
+                    let ns = if &*tag.name == "svg" {
+                        ForeignNs::Svg
+                    } else {
+                        ForeignNs::MathMl
+                    };
+                    state.context.push_foreign_root(ns, tag.name);
+                }
+                TokenSinkResult::Continue
+            }
             "script" => {
-                self.open_rawtext.set(Some("script"));
+                state.in_rawtext = true;
+                state.open_rawtext = Some("script");
                 TokenSinkResult::RawData(RawKind::ScriptData)
             }
             "style" => {
-                self.open_rawtext.set(Some("style"));
+                state.in_rawtext = true;
+                state.open_rawtext = Some("style");
                 TokenSinkResult::RawData(RawKind::Rawtext)
             }
-            "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
-            "xmp" | "iframe" | "noembed" | "noframes" => TokenSinkResult::RawData(RawKind::Rawtext),
+            "title" | "textarea" => {
+                state.in_rawtext = true;
+                TokenSinkResult::RawData(RawKind::Rcdata)
+            }
+            "xmp" | "iframe" | "noembed" | "noframes" => {
+                state.in_rawtext = true;
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            }
             "plaintext" => TokenSinkResult::Plaintext,
-            _ => TokenSinkResult::Continue,
+            _ => {
+                state.context.push_html_element_if_in_foreign(tag.name);
+                TokenSinkResult::Continue
+            }
         }
     }
 }
@@ -5270,7 +5334,7 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
         }
     }
     tokenizer.end();
-    match tokenizer.sink.open_rawtext.get() {
+    match tokenizer.sink.state.into_inner().open_rawtext {
         Some(tag) => {
             let mut closed = String::with_capacity(html.len() + tag.len() + 3);
             closed.push_str(html);
@@ -5455,7 +5519,7 @@ enum IntegrationPoint {
     MathMlOtherXml,
 }
 
-enum TitleFrame {
+enum HtmlContextFrame {
     HtmlTemplate,
     Foreign {
         ns: ForeignNs,
@@ -5465,13 +5529,22 @@ enum TitleFrame {
     HtmlInForeign(LocalName),
 }
 
-struct TitleScanState {
-    stack: Vec<TitleFrame>,
+/// Shared O(1)-indexed HTML5 foreign-content, integration-point, and
+/// `<template>` context stack used by both [`TitleTokenSink`] and
+/// [`UnclosedScriptStyleSink`] so their namespace/integration tracking cannot
+/// diverge.
+#[derive(Default)]
+struct HtmlContextStack {
+    stack: Vec<HtmlContextFrame>,
     template_indices: Vec<usize>,
     html_indices: Vec<usize>,
     foreign_indices: Vec<usize>,
     foreign_positions: HashMap<LocalName, Vec<usize>>,
     html_in_foreign_positions: HashMap<LocalName, Vec<usize>>,
+}
+
+struct TitleScanState {
+    context: HtmlContextStack,
     in_rawtext: bool,
     in_body: bool,
     frameset_ok: bool,
@@ -5481,12 +5554,7 @@ struct TitleScanState {
 impl Default for TitleScanState {
     fn default() -> Self {
         Self {
-            stack: Vec::new(),
-            template_indices: Vec::new(),
-            html_indices: Vec::new(),
-            foreign_indices: Vec::new(),
-            foreign_positions: HashMap::new(),
-            html_in_foreign_positions: HashMap::new(),
+            context: HtmlContextStack::default(),
             in_rawtext: false,
             in_body: false,
             frameset_ok: true,
@@ -5651,22 +5719,30 @@ fn clears_frameset_ok(name: &str) -> bool {
     )
 }
 
-impl TitleScanState {
-    fn push_frame(&mut self, frame: TitleFrame) {
+impl HtmlContextStack {
+    fn in_foreign_namespace(&self) -> bool {
+        matches!(self.stack.last(), Some(HtmlContextFrame::Foreign { .. }))
+    }
+
+    fn in_template(&self) -> bool {
+        !self.template_indices.is_empty()
+    }
+
+    fn push_frame(&mut self, frame: HtmlContextFrame) {
         let idx = self.stack.len();
         match &frame {
-            TitleFrame::HtmlTemplate => {
+            HtmlContextFrame::HtmlTemplate => {
                 self.template_indices.push(idx);
                 self.html_indices.push(idx);
             }
-            TitleFrame::Foreign { name, .. } => {
+            HtmlContextFrame::Foreign { name, .. } => {
                 self.foreign_indices.push(idx);
                 self.foreign_positions
                     .entry(name.clone())
                     .or_default()
                     .push(idx);
             }
-            TitleFrame::HtmlInForeign(name) => {
+            HtmlContextFrame::HtmlInForeign(name) => {
                 self.html_indices.push(idx);
                 self.html_in_foreign_positions
                     .entry(name.clone())
@@ -5682,11 +5758,11 @@ impl TitleScanState {
             return;
         };
         match frame {
-            TitleFrame::HtmlTemplate => {
+            HtmlContextFrame::HtmlTemplate => {
                 self.template_indices.pop();
                 self.html_indices.pop();
             }
-            TitleFrame::Foreign { name, .. } => {
+            HtmlContextFrame::Foreign { name, .. } => {
                 self.foreign_indices.pop();
                 if let Some(positions) = self.foreign_positions.get_mut(&name) {
                     positions.pop();
@@ -5695,7 +5771,7 @@ impl TitleScanState {
                     }
                 }
             }
-            TitleFrame::HtmlInForeign(name) => {
+            HtmlContextFrame::HtmlInForeign(name) => {
                 self.html_indices.pop();
                 if let Some(positions) = self.html_in_foreign_positions.get_mut(&name) {
                     positions.pop();
@@ -5713,8 +5789,26 @@ impl TitleScanState {
         }
     }
 
+    fn push_template(&mut self) {
+        self.push_frame(HtmlContextFrame::HtmlTemplate);
+    }
+
+    fn push_foreign_root(&mut self, ns: ForeignNs, name: LocalName) {
+        self.push_frame(HtmlContextFrame::Foreign {
+            ns,
+            name,
+            integration: IntegrationPoint::None,
+        });
+    }
+
+    fn push_html_element_if_in_foreign(&mut self, name: LocalName) {
+        if !self.foreign_indices.is_empty() && !is_html_void_tag(&name) {
+            self.push_frame(HtmlContextFrame::HtmlInForeign(name));
+        }
+    }
+
     fn is_foreign_token(&self, token: &Token) -> bool {
-        let Some(TitleFrame::Foreign { integration, .. }) = self.stack.last() else {
+        let Some(HtmlContextFrame::Foreign { integration, .. }) = self.stack.last() else {
             return false;
         };
         match integration {
@@ -5751,7 +5845,7 @@ impl TitleScanState {
     fn breakout_foreign(&mut self) {
         while matches!(
             self.stack.last(),
-            Some(TitleFrame::Foreign {
+            Some(HtmlContextFrame::Foreign {
                 integration: IntegrationPoint::None
                     | IntegrationPoint::MathMlHtmlXml
                     | IntegrationPoint::MathMlOtherXml,
@@ -5762,33 +5856,31 @@ impl TitleScanState {
         }
     }
 
-    fn process_foreign_tag(
-        &mut self,
-        tag: Tag,
-        capturing: &Cell<bool>,
-        done: &Cell<bool>,
-    ) -> TokenSinkResult<()> {
+    /// Process a tag when [`Self::is_foreign_token`] returned `true`.
+    /// Returns `None` if consumed in foreign content, or `Some(tag)` when HTML5
+    /// rules break out of foreign content or reprocess the tag in HTML.
+    fn process_foreign_tag(&mut self, tag: Tag) -> Option<Tag> {
         if tag.kind == TagKind::StartTag {
             if is_foreign_breakout_start_tag(&tag) {
                 self.breakout_foreign();
-                return self.process_html_tag(tag, capturing, done);
+                return Some(tag);
             }
             if !tag.self_closing
-                && let Some(&TitleFrame::Foreign { ns, .. }) = self.stack.last()
+                && let Some(&HtmlContextFrame::Foreign { ns, .. }) = self.stack.last()
             {
                 let integration = foreign_integration_point(ns, &tag);
-                self.push_frame(TitleFrame::Foreign {
+                self.push_frame(HtmlContextFrame::Foreign {
                     ns,
                     name: tag.name,
                     integration,
                 });
             }
-            return TokenSinkResult::Continue;
+            return None;
         }
 
         if matches!(&*tag.name, "br" | "p") {
             self.breakout_foreign();
-            return self.process_html_tag(tag, capturing, done);
+            return Some(tag);
         }
 
         let top_html = self.html_indices.last().copied();
@@ -5800,13 +5892,42 @@ impl TitleScanState {
             && top_html.is_none_or(|h| idx > h)
         {
             self.pop_to(idx);
-            return TokenSinkResult::Continue;
+            return None;
         }
         // Unmatched foreign end tag: walk reached an HTML element (either an
         // explicit frame or the implicit document `body`), so reprocess in HTML.
-        self.process_html_tag(tag, capturing, done)
+        Some(tag)
     }
 
+    fn process_html_end_tag(&mut self, name: &LocalName) {
+        if &**name == "template" {
+            if let Some(&idx) = self.template_indices.last() {
+                self.pop_to(idx);
+            }
+            return;
+        }
+        if !self.foreign_indices.is_empty() {
+            let barrier = self
+                .foreign_indices
+                .last()
+                .copied()
+                .into_iter()
+                .chain(self.template_indices.last().copied())
+                .max();
+            if let Some(idx) = self
+                .html_in_foreign_positions
+                .get(name)
+                .and_then(|v| v.last())
+                .copied()
+                && barrier.is_none_or(|b| idx > b)
+            {
+                self.pop_to(idx);
+            }
+        }
+    }
+}
+
+impl TitleScanState {
     fn process_html_tag(
         &mut self,
         tag: Tag,
@@ -5815,43 +5936,19 @@ impl TitleScanState {
     ) -> TokenSinkResult<()> {
         if tag.kind == TagKind::EndTag {
             match &*tag.name {
-                "template" => {
-                    if let Some(&idx) = self.template_indices.last() {
-                        self.pop_to(idx);
-                    }
-                }
                 "br" => {
-                    if self.template_indices.is_empty() {
+                    if !self.context.in_template() {
                         self.in_body = true;
                         self.frameset_ok = false;
                     }
                 }
                 "head" => {}
-                _ => {
-                    if !self.foreign_indices.is_empty() {
-                        let barrier = self
-                            .foreign_indices
-                            .last()
-                            .copied()
-                            .into_iter()
-                            .chain(self.template_indices.last().copied())
-                            .max();
-                        if let Some(idx) = self
-                            .html_in_foreign_positions
-                            .get(&tag.name)
-                            .and_then(|v| v.last())
-                            .copied()
-                            && barrier.is_none_or(|b| idx > b)
-                        {
-                            self.pop_to(idx);
-                        }
-                    }
-                }
+                _ => self.context.process_html_end_tag(&tag.name),
             }
             return TokenSinkResult::Continue;
         }
 
-        let in_template = !self.template_indices.is_empty();
+        let in_template = self.context.in_template();
         let name = &*tag.name;
         match name {
             "frameset" => {
@@ -5862,7 +5959,7 @@ impl TitleScanState {
             }
             "template" => {
                 self.frameset_ok = false;
-                self.push_frame(TitleFrame::HtmlTemplate);
+                self.context.push_template();
                 return TokenSinkResult::Continue;
             }
             "title" => {
@@ -5918,11 +6015,7 @@ impl TitleScanState {
                     } else {
                         ForeignNs::MathMl
                     };
-                    self.push_frame(TitleFrame::Foreign {
-                        ns,
-                        name: tag.name,
-                        integration: IntegrationPoint::None,
-                    });
+                    self.context.push_foreign_root(ns, tag.name);
                 }
                 return TokenSinkResult::Continue;
             }
@@ -5945,9 +6038,7 @@ impl TitleScanState {
             }
         }
 
-        if !self.foreign_indices.is_empty() && !is_html_void_tag(name) {
-            self.push_frame(TitleFrame::HtmlInForeign(tag.name));
-        }
+        self.context.push_html_element_if_in_foreign(tag.name);
 
         TokenSinkResult::Continue
     }
@@ -5957,10 +6048,7 @@ impl TokenSink for TitleTokenSink {
     type Handle = ();
 
     fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
-        matches!(
-            self.state.borrow().stack.last(),
-            Some(TitleFrame::Foreign { .. })
-        )
+        self.state.borrow().context.in_foreign_namespace()
     }
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
@@ -5999,10 +6087,10 @@ impl TokenSink for TitleTokenSink {
             return TokenSinkResult::Continue;
         }
 
-        let foreign = state.is_foreign_token(&token);
+        let foreign = state.context.is_foreign_token(&token);
         match token {
             Token::CharacterTokens(text) => {
-                if state.template_indices.is_empty() && any_not_html_whitespace(&text) {
+                if !state.context.in_template() && any_not_html_whitespace(&text) {
                     if !foreign {
                         state.in_body = true;
                     }
@@ -6011,10 +6099,14 @@ impl TokenSink for TitleTokenSink {
                 TokenSinkResult::Continue
             }
             Token::TagToken(tag) => {
-                if foreign {
-                    state.process_foreign_tag(tag, &self.capturing, &self.done)
+                let html_tag = if foreign {
+                    state.context.process_foreign_tag(tag)
                 } else {
-                    state.process_html_tag(tag, &self.capturing, &self.done)
+                    Some(tag)
+                };
+                match html_tag {
+                    Some(tag) => state.process_html_tag(tag, &self.capturing, &self.done),
+                    None => TokenSinkResult::Continue,
                 }
             }
             Token::CommentToken(_)
@@ -10822,6 +10914,20 @@ mod tests {
             ("script", "<script/>", r#"var secret = "S3CR3T";"#),
             ("style", "<style>", ".S3CR3T{color:red}"),
             ("style", "<STYLE media=\"screen\">", ".S3CR3T{color:red}"),
+            ("script", "<math><mtext><script>", "var S3CR3T = 1;"),
+            ("style", "<math><mtext><style>", ".S3CR3T{color:red}"),
+            (
+                "script",
+                r#"<math><annotation-xml encoding="text/html"><script>"#,
+                "var S3CR3T = 1;",
+            ),
+            (
+                "style",
+                r#"<math><annotation-xml encoding="text/html"><style>"#,
+                ".S3CR3T{color:red}",
+            ),
+            ("script", "<svg><foreignObject><script>", "var S3CR3T = 1;"),
+            ("style", "<svg><foreignObject><style>", ".S3CR3T{color:red}"),
         ];
         for (tag, open, payload) in cases {
             let html = format!(
@@ -10947,6 +11053,62 @@ mod tests {
             br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId999"/></p:sldIdLst></p:presentation>"#,
         );
         assert!(to_markdown(dangling, None, None, Backend::Auto, None).is_err());
+
+        // A deck with an absent/empty slide list whose
+        // `ppt/_rels/presentation.xml.rels` still carries a dangling slide
+        // relationship (Transitional or Strict) is corrupt and must be refused
+        // instead of silently returning empty output.
+        let make_pptx_with_rels = |pres_xml: &[u8], pres_rels: &[u8]| -> Vec<u8> {
+            zip_of(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                ("ppt/presentation.xml", pres_xml),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+            ])
+        };
+
+        let empty_pres = br#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#;
+
+        for (label, slide_rel_type) in [
+            (
+                "transitional",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+            ),
+            (
+                "strict",
+                "http://purl.oclc.org/ooxml/officeDocument/relationships/slide",
+            ),
+        ] {
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{slide_rel_type}" Target="slides/slide1.xml"/></Relationships>"#
+            );
+            let corrupt = make_pptx_with_rels(empty_pres, rels.as_bytes());
+            for backend in [Backend::Auto, Backend::Anydoc] {
+                assert!(
+                    to_markdown(corrupt.clone(), None, None, backend, None).is_err(),
+                    "{label}: dangling slide relationship must refuse on {backend:?}"
+                );
+                assert!(
+                    to_text(corrupt.clone(), None, None, backend, None).is_err(),
+                    "{label}: dangling slide relationship must refuse to_text on {backend:?}"
+                );
+            }
+        }
+
+        // Valid empty presentation carrying only non-slide relationships
+        // (such as a theme or presentation properties) still converts cleanly.
+        let non_slide_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/></Relationships>"#;
+        let valid_with_rels = make_pptx_with_rels(empty_pres, non_slide_rels);
+        for backend in [Backend::Auto, Backend::Anydoc, Backend::Oxide] {
+            let md = to_markdown(valid_with_rels.clone(), None, None, backend, None).unwrap();
+            assert_eq!((md.format, md.output.as_str()), ("pptx", ""));
+        }
     }
 
     #[test]

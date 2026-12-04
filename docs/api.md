@@ -2,17 +2,18 @@
 
 Every function releases the GIL for its whole native pass (`py.detach`); the
 GIL-held residue of a call is only pyo3's argument borrow and the return
-marshalling. Two deliberate exceptions. The first is `utf8_byte_len`'s
+marshalling. One deliberate exception is `utf8_byte_len`'s
 no-detach spelling — its whole body is the argument borrow plus an O(1) read,
 so a detach would bracket no work and starve a co-resident event loop's
 heartbeat instead of feeding it (the inverted static pin in
 `tests/test_utf8_byte_len.py` holds this both ways: utf8 must NOT detach,
-utf16's twin must). The second is `unfold_spans`: it has no native pass to
-release — the call is an O(spans) walk over the argument sequence plus the
-per-span output construction, so its GIL-held residue is the whole argument
-walk plus the output marshalling (the same class the `replace_many` section
-documents), paid inline even for a very large span list. The heartbeat cells
-in `tests/test_gil_release.py` cover the other fold-family functions' native
+utf16's twin must). `unfold_spans` follows the detached-core model with
+GIL-yielding chunked marshalling: it validates and extracts caller spans under
+a 2,000,000-span ceiling (`ValueError` past the cap), runs the span mapping
+detached under `py.detach`, and yields the GIL across chunks on large input
+and output batches (and `FoldedText.origins` builds its fresh Python list in
+GIL-yielding chunks on multi-million-entry maps). The heartbeat cells
+in `tests/test_gil_release.py` cover the fold-family functions' native
 passes behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi`, pinned to the live functions by
@@ -25,12 +26,16 @@ cannot encode. Surfaces that re-encode or hash the text (`normalize`,
 `finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
 `UnicodeEncodeError` ("surrogates not allowed").
 
-The folding, control, redaction, scrubbing, and key-matching surfaces —
+The folding, control, redaction, scrubbing, key-matching, and multi-pattern
+replace surfaces —
 `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
-`scrub_pii`/`scrub_pii_report`, and `scrub_secrets`/`scrub_secrets_report` —
-are total over every Python `str`. They neutralize each lone surrogate to
+`scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
+`replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
+`CompiledPatterns.replace_many_masked` —
+are total over every Python `str` `text` argument. They neutralize each lone
+surrogate to
 exactly one `U+FFFD` at the same character index and remember that position
 as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 `U+FFFD`'s is `True`), so:
@@ -53,14 +58,20 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - a key query is the same story: the surrogate becomes one `U+FFFD` before
   matching, and it is never a separator, so it cannot close a `token`
   segment;
+- `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
+  `CompiledPatterns.replace_many_masked` neutralize each lone surrogate in
+  `text` 1:1 to `U+FFFD` (matching the redaction entry points), while
+  replacement keys, replacement values, compiled patterns, and `mask` stay
+  strict UTF-8;
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
   `U+FFFD` in the text stays printable under the modes that keep it.
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
-`mode=`, or a compiled rule spec still raises `UnicodeEncodeError` before a
-single character of text is scanned.
+`mode=`, a compiled rule spec, or `replace_many*`'s keys, values, patterns, or
+`mask` still raises `UnicodeEncodeError` before a single character of text is
+scanned.
 
 Output text is always valid UTF-8. A surrogate-bearing input never returns
 the original object (even when the transform is otherwise the identity), and,
@@ -1615,7 +1626,9 @@ than a silently ignored argument.
 the cap instead of materializing past it: NFKC is not length-preserving
 (`U+FDFA` expands to 18 scalars), so the cap is checked inside the
 per-scalar expansion loop. An expansion bomb therefore aborts at the cap,
-not at the bomb's full size.
+not at the bomb's full size. `max_chars` accepts `None` or an `__index__`
+int-like, rejects `bool` with `TypeError`, and raises `ValueError` for
+negative or out-of-range values.
 
 ```python
 import tors
@@ -1641,7 +1654,8 @@ tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 
 `FoldedText` is frozen and not constructible from Python: the only
 producer is `fold_with_offsets`. `.origins` is a fresh list on every
-access (a copy of the native map), and it is `None` when the fold reused
+access (built directly from the native map in GIL-yielding chunks on
+multi-million-entry maps so concurrent threads stay responsive), and it is `None` when the fold reused
 the argument object (`.text is .original`, so folded indices *are* source
 indices) *or* `with_offsets=False` was requested — so a source-coordinate
 caller must ask for offsets. With offsets requested, a surrogate-bearing input
@@ -1662,7 +1676,9 @@ spans may be `(start, end)` tuples or `{"start": int, "end": int, ...}`
 dicts; a dict's extra keys (`type`, `rule`, `label`) are preserved, so a
 detector's own span records round-trip untouched. Every span must be
 non-empty (`start < end`) and inside the folded text, else `ValueError`;
-anything else in the sequence is a `TypeError`. When `folded.origins` is
+anything else in the sequence is a `TypeError`. Input batches are capped at
+2,000,000 spans (`ValueError` past the ceiling, refusing unbounded iterators
+catchably). When `folded.origins` is
 `None` the spans pass through unchanged. That is exact for an identity fold;
 after a non-identity fold with `with_offsets=False` it is deliberately an
 unmapped pass-through, so source-coordinate callers must request offsets.
@@ -1678,20 +1694,14 @@ tors.unfold_spans(folded, [{"start": 0, "end": 4, "type": "word"}])
 No `tors.aio` twin: the walk is O(spans) index arithmetic over a span
 list the caller already built, with no whole-text pass to hide.
 
-**GIL behavior**: the deliberate second exception to the opening
-contract — there is no native pass to release. The argument walk and the
-per-span output construction (tuple or fresh dict) all run under the GIL,
-so a very large span list is walked and marshalled inline: from an async
-caller, hop to a thread (`asyncio.to_thread`) the way the no-twin guidance
-in [Async use](async.md) spells for the sync shapes, or keep span lists
-small. A `py.detach` here would bracket real O(spans) work, but work that
-itself requires the GIL — every step reads or constructs Python objects
-(the span extraction, the per-span tuple or dict, the output list), so
-there is no native pass to release and the wrapper keeps the GIL, its
-residue the size of its argument (the deliberate choice the binding
-layer's module docs record); the static detach-routing pin in
-`tests/test_fold.py` holds this both ways (no `py.detach` in
-`unfold_spans`, detach-routed cores in the other three).
+**GIL behavior**: `unfold_spans` validates and extracts spans under the
+2,000,000-span ceiling, runs the span mapping detached under `py.detach`,
+and yields the GIL across chunks (every 4,096 items) while extracting large
+input batches and constructing the output list of tuples or dicts so
+concurrent threads stay responsive. Because marshalling a very large span
+list still occupies the calling coroutine's turn on an event loop, hop to a
+thread (`asyncio.to_thread`) the way [Async use](async.md) describes when a
+large span list must not block the loop, or keep inline span lists modest.
 
 ## `tors.nfc` / `tors.nfd` / `tors.nfkc` / `tors.nfkd`
 
@@ -3045,6 +3055,11 @@ str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
 `max_spans`. All of these raise `ValueError`/`TypeError`; none truncates.
+Every `ValueError` raised by `CompiledRedactor` carries a machine-readable
+`.kind` attribute: `"refused"` for spec/option refusals,
+`"span_limit_exceeded"` when `max_spans` is exceeded, or
+`"char_limit_exceeded"` when `scrub_folded`/`contains_folded` exceeds
+`max_chars`.
 
 ```python
 import tors
@@ -3260,7 +3275,14 @@ by default, in one of three modes:
 by whole-key equality first, whatever `match_mode` says. The constructor
 refuses both lists empty, any empty-string entry, a bare `str` where a
 sequence is expected, empty `separators` in `segment` mode, and non-ASCII
-`separators` in every mode.
+`separators` in every mode. Compilation also enforces two resource budgets —
+at most 4,096 total keys across `keys` and `exact_keys`
+(`MAX_KEY_MATCHER_KEYS`) and at most 65,536 UTF-8 bytes across `keys`,
+`exact_keys`, and `separators` (`MAX_KEY_MATCHER_BYTES`) — raising
+`ValueError` when either budget is exceeded. Every `ValueError` raised by
+`CompiledKeyMatcher` carries a `.kind` attribute (`"refused"`, from the
+`"refused"` / `"span_limit_exceeded"` / `"char_limit_exceeded"` taxonomy
+shared with `CompiledRedactor`).
 
 `matching_key(key)` returns the matched entry **in its original
 registration spelling** (`"api_key"` comes back as `"api_key"`, not the
@@ -3866,17 +3888,21 @@ turning valid input into a coercion failure. This tier also reaches
 unreached on the fast path.
 
 **Key-typo remap.** When an object key matches no `properties` entry and no
-`patternProperties` pattern, tors scores it against every property name
-with `tors.jaro_winkler` and remaps it (`from` the old key, `to` the new)
-only when the evidence is strong AND the alternative is loss or failure:
-the best score is >= 0.75, it is unique (the second-best more than 0.05
-lower), the target property is absent from the object, and either
+`patternProperties` pattern, tors scores candidates with `tors.jaro_winkler`
+(exhaustively for schemas with up to 64 properties; above 64 properties, a
+bounded signature index over 2–4 char prefixes/suffixes, first/last-char +
+length buckets, and short-key buckets shortlists up to 32 candidates per
+unknown key, prioritizing non-truncated buckets) and remaps it (`from` the
+old key, `to` the new) only when the evidence is strong AND the alternative
+is loss or failure: the best score is >= 0.75, it is unique (the second-best
+more than 0.05 lower) and came from a non-truncated bucket on indexed
+schemas, the target property is absent from the object, and either
 `additionalProperties` is false (the key would otherwise be dropped) or the
 target is in `required` (validation would otherwise fail). An exact
-case-insensitive match scores a perfect 1.0. Below the remap bar, a best
-score >= 0.60 still emits a report-only `suggest` diagnostic and falls
-through to upstream semantics: no remap, no drop, the key keeps its
-spelling.
+case-insensitive match scores a perfect 1.0. Below the remap bar (or when an
+indexed winner comes only from a truncated bucket), a best score >= 0.60
+still emits a report-only `suggest` diagnostic and falls through to upstream
+semantics: no remap, no drop, the key keeps its spelling.
 
 **Enum suggestions.** When a value fails an `enum` check (never `const`),
 the `ValueError` gains " Did you mean '...'?" naming the closest string
@@ -4326,42 +4352,52 @@ arbitrary chunk sequences in `fuzz/fuzz_targets/json_repair_streaming.rs`.
 
 ```python
 def truncate_to_bounds(
-    text: str, max_chars: int, boundary: Literal["word", "sentence"] = "word"
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
 ```
 
 Truncates `text` to at most `max_chars` codepoints, one GIL-released native pass,
-cutting at the last word (or, `boundary="sentence"`, sentence) boundary at or before
-`max_chars` instead of mid-word/mid-sentence: composing `word_bounds`/
-`sentence_bounds`, the crate's own UAX #29 segmentation already shipped, rather than a
-new algorithm. The context-window/token-budget-fitting primitive: `text[:max_chars]`
-risks cutting a word or a grapheme in half, which this avoids.
+cutting at the last word (default), sentence (`boundary="sentence"`), or
+extended grapheme-cluster (`boundary="grapheme"`) boundary at or before
+`max_chars`. All three modes scan only an `O(max_chars)` prefix up to the limit
+(stopping once the budget is exceeded rather than walking the tail of a long
+string), and the result never exceeds `max_chars` codepoints:
 
-Every cut point is also grapheme-cluster-safe: a word/sentence boundary that would
-split a cluster (Thai SARA AM, combining accents, ZWJ emoji sequences) is never used,
-so a combining mark is never separated from its base character. If no boundary fits at
-or before `max_chars` (a single word/sentence longer than the budget, or `max_chars ==
-0`), the fallback is a hard cut at the largest grapheme boundary `<= max_chars`: a
-documented fallback, never a silent surprise, and still cluster-safe, so it
-can land short of `max_chars` when the budget would otherwise split a cluster. The one
-invariant that never breaks either way: the result never exceeds `max_chars`
-codepoints. The cut point is then trimmed of trailing whitespace: whole whitespace
-clusters only, so the trim never ends the result mid-cluster (a Prepend plus a
-no-break space is one cluster; its non-whitespace half keeps it whole):
-cutting right after a word/sentence boundary can otherwise leave a
-dangling separator space, since `word_bounds` segments the inter-word space on its own
-and `sentence_bounds` carries a sentence-terminal's trailing space on the preceding
-sentence (UAX #29 SB9-SB11).
+- **`"word"` and `"sentence"`** compose `word_bounds`/`sentence_bounds` (the
+  crate's own UAX #29 segmentation) so `text[:max_chars]` never cuts a word or
+  sentence in half. Every cut point is also grapheme-cluster-safe: a
+  word/sentence boundary that would split a cluster (Thai SARA AM, combining
+  accents, ZWJ emoji sequences) is never used, so a combining mark is never
+  separated from its base character. If no boundary fits at or before
+  `max_chars` (a single word/sentence longer than the budget, or
+  `max_chars == 0`), the fallback is a hard cut at the largest grapheme
+  boundary `<= max_chars` (still cluster-safe, so it can land short of
+  `max_chars` when the budget would otherwise split a cluster). The cut point
+  is then trimmed of trailing whitespace — whole whitespace clusters only, so
+  the trim never ends the result mid-cluster (a Prepend plus a no-break space
+  is one cluster; its non-whitespace half keeps it whole) — avoiding dangling
+  separator spaces left by `word_bounds` or `sentence_bounds` (UAX #29
+  SB9–SB11).
+- **`"grapheme"`** is a positional, cluster-safe hard cut at the largest
+  extended grapheme-cluster boundary `<= max_chars` — never splitting
+  combining marks, Thai SARA AM, ZWJ emoji sequences, or regional-indicator
+  flag pairs — with **no ellipsis marker** and **no trailing-whitespace trim**
+  (for a positional cut with a `…` marker, see `truncate_ellipsis` below).
 
-`tors.truncate_to_bounds(s, n) is s` exactly when `s` already has `<= n` codepoints
-(the `Cow` identity convention: zero allocation, zero marshalling). `max_chars < 0`
-and an unrecognized `boundary` both raise `ValueError` before any work runs.
+`tors.truncate_to_bounds(s, n, boundary) is s` exactly when `s` already has
+`<= n` codepoints (the `Cow` identity convention: zero allocation, zero
+marshalling). `max_chars < 0` and an unrecognized `boundary` both raise
+`ValueError` before any work runs.
 
 ```python
 tors.truncate_to_bounds("cats are cute", 9)
 # "cats are"
 tors.truncate_to_bounds("One. Two. Three.", 10, boundary="sentence")
 # "One. Two."
+tors.truncate_to_bounds("cats are cute", 6, boundary="grapheme")
+# "cats a"
 ```
 
 **Async**: `await tors.aio.truncate_to_bounds(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -4575,7 +4611,10 @@ Pathological chunks are bounded: at most the first 16384 text tokens and
 the DP itself is two reusable rows over the query's terms, never an
 n·m matrix. An empty or token-free query, an empty or token-free text,
 and `max_snippets=0` return the empty result — degenerate input is a
-valid answer, never an error; `max_chars=0` is a `ValueError`.
+valid answer, never an error; `max_chars=0` is a `ValueError`. Both
+`max_snippets` and `max_chars` accept `__index__` int-likes, reject `bool`
+with `TypeError`, and raise `ValueError` for negative (`max_snippets < 0`),
+non-positive (`max_chars <= 0`), or out-of-range values.
 
 ```python
 tors.highlight("torque spec", "The pump failed. The bushing torque spec was 42 Nm. Replaced.")
@@ -4651,10 +4690,9 @@ floor), while its reported `start`/`end`/`text` still cover the WHOLE
 sentence; the window's exact boundary (where the leading window cuts off)
 is an implementation detail and deliberately not exposed: consumers get
 the whole-sentence span and the window's score, which is the contract.
-`None` (the default) scores whole sentences, and `max_chars=0`
-is a `ValueError`. Like every integer parameter in the library,
-`max_chars` takes a plain int (a `bool` is its 0/1 int value, the
-family-wide convention). Pathological chunks are bounded: at most the first
+`None` (the default) scores whole sentences, and `max_chars` accepts
+`__index__` int-likes while rejecting `bool` with `TypeError` and raising
+`ValueError` for `<= 0` or out-of-range values. Pathological chunks are bounded: at most the first
 16384 text tokens and 128 query terms are scanned (sentences past the cap
 score `0.0`, their offsets and text still exact); the DP is two reusable
 rows per sentence, never an n·m matrix, and the total work is linear in
@@ -5777,16 +5815,15 @@ Two spellings, two measurement shapes:
   of text), so counters that merge tokens across spaces or boundaries are
   measured exactly as the emitted chunk will be, which is what makes the
   per-chunk budget invariant hold for every counter. The counter must return
-  an `int` >= 1 for every sentence (`0`, a negative count, or an
-  unreasonably large value raise `ValueError`: a sentence measuring no
-  tokens makes the budget contract meaningless. A word-count tokenizer
-  (`len(text.split())`) measures zero any sentence that is a whitespace
-  run, not only whitespace-only text: UAX #29 makes a blank line a
-  sentence of its own (the second `\n` of `\n\n` is one), so
-  multi-paragraph text with blank lines raises the same error:
-  `"Paragraph one.\n\nParagraph two."`, any markdown blank-line document,
-  even a trailing blank line; whitespace-only text is the instance where
-  every sentence is blank. A non-int return raises
+  an `int` >= 1 for every non-whitespace sentence (`0` on a non-whitespace
+  sentence, `0` on every sentence of a non-empty text — such as
+  whitespace-only text under a word-count tokenizer — a negative count, or an
+  unreasonably large value raise `ValueError`: a counter measuring no tokens
+  on real content makes the budget contract meaningless). Whitespace-only
+  sentence segments (such as blank lines separating Markdown paragraphs, e.g.
+  `"Paragraph one.\n\nParagraph two."`, or a trailing blank line) are allowed
+  to measure `0` tokens under word-count tokenizers (`len(text.split())`) and
+  ride along inside adjacent chunks without failing. A non-int return raises
   `TypeError`; a counter that raises propagates its exception
   unchanged. This is the `CompiledLemmaDict`-style measured exception to the
   stateless doctrine: a caller-supplied callable inside the packing.

@@ -299,22 +299,59 @@ class TestExclusion:
         assert "kept cell" in markdown
 
     @pytest.mark.parametrize(
-        ("tag", "payload"),
+        ("tag", "open_prefix", "payload"),
         [
-            pytest.param("script", 'var secret = "S3CR3T";', id="script"),
-            pytest.param("style", ".S3CR3T{color:red}", id="style"),
+            pytest.param("script", "<script>", 'var secret = "S3CR3T";', id="script"),
+            pytest.param("style", "<style>", ".S3CR3T{color:red}", id="style"),
+            pytest.param(
+                "script",
+                "<math><mtext><script>",
+                "var S3CR3T=1;",
+                id="math-mtext-script",
+            ),
+            pytest.param(
+                "style",
+                "<math><mtext><style>",
+                ".S3CR3T{color:red}",
+                id="math-mtext-style",
+            ),
+            pytest.param(
+                "script",
+                '<math><annotation-xml encoding="text/html"><script>',
+                "var S3CR3T=1;",
+                id="math-annotation-xml-script",
+            ),
+            pytest.param(
+                "style",
+                '<math><annotation-xml encoding="text/html"><style>',
+                ".S3CR3T{color:red}",
+                id="math-annotation-xml-style",
+            ),
+            pytest.param(
+                "script",
+                "<svg><foreignObject><script>",
+                "var S3CR3T=1;",
+                id="svg-foreignobject-script",
+            ),
+            pytest.param(
+                "style",
+                "<svg><foreignObject><style>",
+                ".S3CR3T{color:red}",
+                id="svg-foreignobject-style",
+            ),
         ],
     )
     def test_unclosed_script_and_style_do_not_leak_across_html_lanes(
-        self, tag: str, payload: str
+        self, tag: str, open_prefix: str, payload: str
     ) -> None:
         """Under HTML5 raw-text rules an unterminated ``<script>`` or
-        ``<style>`` runs to EOF; its raw source must not leak into
-        ``to_markdown``, ``to_text``, ``html_extract``, or ``document_structure``
-        whether or not ``exclude_tags=`` is passed."""
+        ``<style>`` (including inside MathML/SVG HTML integration points) runs
+        to EOF; its raw source must not leak into ``to_markdown``, ``to_text``,
+        ``html_extract``, or ``document_structure`` whether or not
+        ``exclude_tags=`` is passed."""
         html = (
             "<html><head><title>Report</title></head><body>"
-            f"<p>before</p><{tag}>{payload}<p>after</p></body></html>"
+            f"<p>before</p>{open_prefix}{payload}<p>after</p></body></html>"
         ).encode()
 
         md = to_markdown(data=html, format="html")[1]
@@ -1251,16 +1288,10 @@ print("scanned", len(page))
         assert done.stdout.strip() == "scanned 4000019"
 
     def test_deeply_nested_elements_stay_on_a_hard_deadline(self) -> None:
-        """Tree construction cost must stay inside a hard deadline on
-        pathologically nested input, and the sink must add nothing to it
-        (the span-shaped companion above isolates the sink's own bookkeeping,
-        which is linear). The tree builder itself is the depth term: html5ever
-        0.40's ``in_scope`` scans the whole open-element stack for every
-        start tag in body (the spec's own shape — browsers are quadratic
-        here too), measured on this surface at ~0.57s per 25k nested divs,
-        ~2.3s per 50k, ~9.0s per 100k — 4x per doubling of depth. The
-        deadline below trips on any constant-factor regression at this
-        depth."""
+        """The zero-DOM ``html5ever`` tokenizer sink scans deeply nested
+        ordinary elements in strictly linear time (no DOM tree construction or
+        open-element stack scan). The deadline below trips on any regression
+        back to quadratic depth scaling."""
         code = r"""
 import sys
 from tors_documents import html_title
@@ -1280,18 +1311,17 @@ print("scanned", len(page))
             )
         except subprocess.TimeoutExpired:
             pytest.fail(
-                "25k nested divs exceeded the 5s deadline: an added per-element "
-                "rescan (sink bookkeeping or a parser change) multiplied the "
-                "tree builder's own depth-term scan"
+                "25k nested divs exceeded the 5s deadline: html_title regressed "
+                "from linear tokenizer scanning toward quadratic depth scaling"
             )
 
         assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
         assert done.stdout.strip() == "scanned 275019"
 
     def test_inert_title_classification_does_not_walk_deep_ancestry(self) -> None:
-        """Fragment membership must propagate down the sink's arena. Unlike
-        ``div``, nested ``span`` starts do not ask html5ever for a scope
-        search, isolating the sink's own per-title ancestry walk."""
+        """``<template>`` membership is tracked in O(1) on the tokenizer sink's
+        context stack rather than walking deep element ancestry on every
+        ``<title>`` token."""
         code = r"""
 import sys
 from tors_documents import html_title

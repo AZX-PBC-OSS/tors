@@ -348,6 +348,43 @@ pub fn minhash_jaccard(
     Ok(minhash_impl::jaccard_estimate(&a, &b, bits))
 }
 
+/// Extract and validate one `(token, weight)` pair from a `dict` or any
+/// `collections.abc.Mapping` passed to `weighted_minhash_signature`.
+fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<(u64, f64)> {
+    let token: String = if key.is_instance_of::<PyString>() {
+        key.extract()?
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "weight keys must be str (the token), not {}",
+            key.get_type()
+                .qualname()
+                .map(|q| q.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "object".into())
+        )));
+    };
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "weight values must be numbers, not bool",
+        ));
+    }
+    let weight: f64 = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "weight values must be numbers, not {}",
+            value
+                .get_type()
+                .qualname()
+                .map(|q| q.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "object".into())
+        ))
+    })?;
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "weight values must be finite and non-negative, not {weight}"
+        )));
+    }
+    Ok((minhash_impl::token_hash(&token), weight))
+}
+
 /// `tors.weighted_minhash_signature(text_or_tokens, *, num_perm, seed=None)
 /// -> list[int]`: the Consistent Weighted Sampling signature (Ioffe, ICDM
 /// 2010; Shrivastava, NeurIPS 2016) of the token MULTISET -- the
@@ -407,43 +444,6 @@ pub fn minhash_jaccard(
 /// int-list marshalling. The `aio` twin
 /// (`tors.aio.weighted_minhash_signature`) is the same call under
 /// `asyncio.to_thread`.
-/// Extract and validate one `(token, weight)` pair from a `dict` or any
-/// `collections.abc.Mapping` passed to `weighted_minhash_signature`.
-fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<(u64, f64)> {
-    let token: String = if key.is_instance_of::<PyString>() {
-        key.extract()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "weight keys must be str (the token), not {}",
-            key.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        )));
-    };
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "weight values must be numbers, not bool",
-        ));
-    }
-    let weight: f64 = value.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "weight values must be numbers, not {}",
-            value
-                .get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        ))
-    })?;
-    if !weight.is_finite() || weight < 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "weight values must be finite and non-negative, not {weight}"
-        )));
-    }
-    Ok((minhash_impl::token_hash(&token), weight))
-}
-
 #[pyfunction(signature = (text_or_tokens, *, num_perm, seed = None))]
 pub fn weighted_minhash_signature(
     py: Python<'_>,

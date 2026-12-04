@@ -394,3 +394,19 @@ class TestWideSchemaPropertyLookups:
         value, diags = repair_json_diagnostics(near_miss, schema=permissive)
         assert value == json.loads(near_miss)
         assert any(d["action"] == "suggest" for d in diags)
+
+        # A clear winner sharing an overflowing prefix bucket still remaps on
+        # a strict wide schema rather than being silently dropped.
+        crowded_props = {
+            **props,
+            **{f"is_flag_{i:02d}": {"type": "boolean"} for i in range(25)},
+            "is_active": {"type": "boolean"},
+        }
+        crowded_strict = {
+            "type": "object",
+            "properties": crowded_props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"is_actve": true}', schema=crowded_strict) == {
+            "is_active": True
+        }

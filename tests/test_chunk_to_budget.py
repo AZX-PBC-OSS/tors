@@ -1948,3 +1948,31 @@ class TestMemoryGuard:
         # Python tuples). A superlinear accumulator would blow well past
         # 6x that working set.
         assert peak_kib < 6 * 60_000, f"peak RSS {peak_kib} KiB"
+
+    def test_budget_word_fallback_peak_memory_stays_bounded(self) -> None:
+        # Word-fallback oversized-sentence shape for chunk_to_budget: compact
+        # BudgetSeg (24 bytes) plus a per-sentence density side table keeps
+        # peak RSS bounded instead of inflating every word segment.
+        import subprocess
+
+        code = (
+            "import tors\n"
+            "text = ' '.join(['word'] * 250_000)\n"
+            "chunks = tors.chunk_to_budget(text, lambda s: len(s.split()), max_tokens=200)\n"
+            "assert chunks\n"
+            "assert chunks[0][0] == 0 and chunks[-1][1] == len(text)\n"
+        )
+        code += peak_rss.CHILD_PEAK_KIB + (
+            "hwm, hwm_source = _peak_kib()\n"
+            "print(f'RESULT|{hwm}|{hwm_source}')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        assert done.returncode == 0, done.stderr
+        _, peak_kib, source = done.stdout.strip().split("|")
+        peak_rss.skip_unmeasurable_peak(source)
+        peak_kib = int(peak_kib)
+        # 250k words (~1.25 MB text, ~500k word segments @ 24 B = ~12 MB):
+        # keep peak RSS comfortably bounded well below bloated segment footprints.
+        assert peak_kib < 120_000, f"peak RSS {peak_kib} KiB"

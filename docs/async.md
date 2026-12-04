@@ -50,14 +50,20 @@ evasion-folding pair `strip_invisible`/`fold_with_offsets` (one detached
 pass that can allocate the whole folded output, plus the O(text) offset
 vector beside it), and the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band
-at whole-file sizes is the list shape's own; see performance.md). Thread dispatch costs on the order of
+at whole-file sizes is the list shape's own; see performance.md), and the
+O(n) document-scale counters and SimHash fingerprinters (`word_count`,
+`sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). Thread dispatch costs on the order of
 tens of microseconds: noise next to a millisecond-or-slower native pass over a
 real corpus or document, real overhead next to a microsecond-scale call over a
 short string. The fuzzy-metric twins (`levenshtein`/`jaro`/
 `jaro_winkler`, the ranking metrics, `similarity_ratio`/
 `get_close_matches`) are included for uniformity and completeness
-rather than for the hop; each one's section in api.md states the
-per-call cost honestly. Exception-size guidance: prefer `scrub_log_text`'s
+rather than for the hop; the five O(n) counter and SimHash twins
+(`word_count`, `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`)
+are likewise included for document-scale inputs — on short strings their sync
+spellings finish in sub-microsecond time where the thread hop dominates, while
+at megabyte scale the detached scan justifies the hop; each one's section in
+api.md states the per-call cost honestly. Exception-size guidance: prefer `scrub_log_text`'s
 sync spelling for short messages/tracebacks that scrub in microseconds, well
 under the hop cost. Larger exception texts can be millisecond-scale, so
 choose its `aio` twin whenever the sync call would materially block the loop,
@@ -85,8 +91,10 @@ families
 (minutes-scale calls most need the thread hop), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`,
 `replace_many_masked`), the code-block family (`extract_code_blocks`,
-`strip_code_fences`), and the bounds reporters (`word_bounds`,
-`sentence_bounds`) — the whole surface is wrapped now, so a consumer
+`strip_code_fences`), the bounds reporters (`word_bounds`,
+`sentence_bounds`), and the O(n) document-scale counters/fingerprinters
+(`word_count`, `sentence_count`, `grapheme_count`, `simhash64`,
+`simhash128`) — the whole surface is wrapped now, so a consumer
 never hand-rolls the `asyncio.to_thread` spelling for a batch call.
 
 The streaming iterator constructors (`word_bounds_iter` and siblings,
@@ -112,9 +120,9 @@ The fold family's other two members stay sync for the mirror-image reason:
 `has_visible_ink` normally answers on the first visible scalar and allocates
 nothing, and `unfold_spans` is O(spans) index arithmetic over a span list the
 caller already built — neither normally carries a whole-text pass for the hop
-to hide. One GIL caveat for `unfold_spans`: it is the second deliberate
-exception to the API reference's opening contract — no native pass to
-release, so the whole walk plus the per-span output construction runs under
-the GIL. Keep inline span lists modest; hop to a thread
-(`await asyncio.to_thread(...)` or one of the section's twins above) when a
-large span list must not block the loop.
+to hide. `unfold_spans` caps input batches at 2,000,000 spans (`ValueError`
+past the cap), runs its span mapping detached under `py.detach`, and yields
+the GIL across chunks on large input and output batches so concurrent threads
+stay responsive; keep inline span lists modest, or hop to a thread
+(`await asyncio.to_thread(...)`) when a large span list must not occupy a
+coroutine's turn on the event loop.

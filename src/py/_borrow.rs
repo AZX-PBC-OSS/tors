@@ -231,10 +231,11 @@ pub(crate) fn bounded_str_list_capped(
     Ok(())
 }
 
-/// The `chunks=` walk cap for `chunk_quality` alone: the documents-scale
-/// bound (2,000,000 spans — twenty times the config-list cap, enough for
-/// a ~90 MiB document at the chunk family's ~45-codepoint minimum chunk
-/// size), replacing [`MAX_LIST_ITEMS`] at this one call site.
+/// The data-scale span cap shared by `chunk_quality`'s `chunks=` walk and
+/// `unfold_spans`'s `spans` walk: 2,000,000 spans (twenty times the
+/// config-list cap, enough for a ~90 MiB document at the chunk family's
+/// ~45-codepoint minimum chunk size), replacing [`MAX_LIST_ITEMS`] at those
+/// document-scale call sites.
 ///
 /// WHY the cap is raised here and kept generic elsewhere: the #112 cap
 /// exists to stop a lying-`__len__` `Sequence` from being materialized
@@ -242,9 +243,9 @@ pub(crate) fn bounded_str_list_capped(
 /// avoids by construction (it never reads `__len__`, it reserves nothing
 /// up front, memory tracks the real items one push at a time). For a
 /// config list, anything past 100_000 items IS the bomb (no legitimate
-/// call carries that many rules); for `chunks=` the honest population is
-/// the chunk family's own output at document scale — the perf docs
-/// target 12 MiB documents (~120k+ spans), and a 9.9 MB document at a
+/// call carries that many rules); for `chunks=` and `unfold_spans` the
+/// honest population is document-scale spans — the perf docs target
+/// 12 MiB documents (~120k+ spans), and a 9.9 MB document at a
 /// 50-codepoint budget is 220,000 spans, which the config-list cap
 /// refused (the family's own scored surface rejecting the family's own
 /// output). The spans Vec is 16 B/entry, so 2,000,000 spans is a ~32 MB
@@ -581,4 +582,54 @@ pub(crate) fn extract_index<'py>(
         return Err(PyTypeError::new_err(format!("{name} must be an int")));
     }
     Ok(index.cast_into::<PyInt>().expect("checked exact int above"))
+}
+
+/// Minimum bound enforced by [`extract_usize`] and [`extract_optional_usize`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsizeFloor {
+    /// `>= 0` (`ValueError("{name} must be >= 0")` below zero).
+    NonNegative,
+    /// `>= 1` (`ValueError("{name} must be positive")` at or below zero).
+    Positive,
+}
+
+/// Extract a `usize` size or budget parameter through [`extract_index`]:
+/// accepts `int` and `__index__`-only int-likes (such as `numpy.int64`),
+/// rejects `bool` (including as an `__index__` return value) and non-ints
+/// with `TypeError`, enforces `floor` with `ValueError`, and maps values
+/// past `usize::MAX` to `ValueError("{name} is out of range")`.
+pub(crate) fn extract_usize(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    floor: UsizeFloor,
+) -> PyResult<usize> {
+    let index = extract_index(value, name)?;
+    match floor {
+        UsizeFloor::NonNegative => {
+            if index.lt(0)? {
+                return Err(PyValueError::new_err(format!("{name} must be >= 0")));
+            }
+        }
+        UsizeFloor::Positive => {
+            if index.lt(1)? {
+                return Err(PyValueError::new_err(format!("{name} must be positive")));
+            }
+        }
+    }
+    index
+        .extract::<usize>()
+        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
+}
+
+/// Optional twin of [`extract_usize`]: `None` passes through as `Ok(None)`,
+/// and any present value validates through [`extract_usize`].
+pub(crate) fn extract_optional_usize(
+    value: Option<Bound<'_, PyAny>>,
+    name: &str,
+    floor: UsizeFloor,
+) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    extract_usize(&value, name, floor).map(Some)
 }

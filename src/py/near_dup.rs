@@ -11,10 +11,11 @@ use crate::py::_borrow::{extract_index, validate_unit_interval};
 /// stream that fills the window re-hashes the whole live window per
 /// token — the same unbounded middle range and the same 2^26 budget
 /// (the shingle unit is the MinHash core's own framing hash, so the cost
-/// shape is the sweep's). `ValueError` under the GIL, before any work;
-/// widths at or below 1024 are width-bounded and pass through (the
-/// documented caller-size lever), and the fixed width 3 the dedup sweep
-/// rides never reaches this gate at all.
+/// shape is the sweep's). Runs inside `py.detach` before any shingle
+/// work and returns `Err(String)` for the binding to map to `ValueError`
+/// after reacquiring the GIL; widths at or below 1024 are width-bounded
+/// and pass through (the documented caller-size lever), and the fixed
+/// width 3 the dedup sweep rides never reaches this gate at all.
 fn gate_width(text: &str, width: i64) -> Result<(), String> {
     if let Some(work) = minhash_impl::sweep_past_budget(text, width as usize) {
         return Err(format!(
@@ -132,9 +133,10 @@ pub fn simhash_distance(a: Bound<'_, PyAny>, b: Bound<'_, PyAny>) -> PyResult<u3
 /// `TypeError`; a lone surrogate raises `UnicodeEncodeError` (the
 /// crate-wide str-borrow contract).
 ///
-/// GIL model: the two str borrows and the `width` validation under the
-/// GIL, the whole tokenize+shingle+set pass under one `py.detach`, a
-/// single float out (no marshalling class).
+/// GIL model: the two str borrows and the `width >= 1` check under the
+/// GIL, the wide-window sweep-budget gate and the whole
+/// tokenize+shingle+set pass under one `py.detach`, then a single float
+/// out (no marshalling class).
 #[pyfunction(signature = (a, b, *, width = 3))]
 pub fn shingle_jaccard(
     py: Python<'_>,

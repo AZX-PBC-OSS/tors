@@ -833,3 +833,33 @@ class TestLeapSecondPreservation:
             "properties": {"t": {"type": "string", "format": "time"}},
         }
         assert repair_json_loads(raw, schema=schema) == expected
+
+
+class TestWideSchemaFuzzyKeyRemap:
+    """Wide schemas (>64 properties) must not let an overflowing prefix bucket
+    veto a clear typo winner or ignore 1-character keys."""
+
+    @pytest.mark.parametrize("is_sibling_count", [16, 17, 30])
+    def test_crowded_prefix_siblings_do_not_drop_clear_winner(
+        self, is_sibling_count: int
+    ) -> None:
+        props: dict[str, Any] = {f"unrelated_{i:02d}": {"type": "integer"} for i in range(70)}
+        for i in range(is_sibling_count - 1):
+            props[f"is_flag_{i:02d}"] = {"type": "boolean"}
+        props["is_active"] = {"type": "boolean"}
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"is_actve": true}', schema=schema) == {"is_active": True}
+
+    def test_short_key_typo_remaps_on_wide_schema(self) -> None:
+        props: dict[str, Any] = {f"unrelated_{i:02d}": {"type": "integer"} for i in range(70)}
+        props["ab"] = {"type": "string"}
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": False,
+        }
+        assert repair_json_loads('{"a": "ok"}', schema=schema) == {"ab": "ok"}

@@ -101,8 +101,8 @@
 //! instead of silently truncating a report.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::{memchr2_iter, memmem};
@@ -689,17 +689,25 @@ impl<'a> RunTable<'a> {
     }
 
     /// The end of the charset run starting at `pos` (memoized when a
-    /// later position lies inside that run), or `pos` outside the class.
+    /// later or earlier position connects to that run), or `pos` outside the class.
     fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
         let pos = pos.min(bytes.len());
         let Some(slot) = self.runs.iter().position(|(known, _)| known == charset) else {
             return run_end(self.text, bytes, pos, charset);
         };
-        if let Some((start, end)) = self.runs[slot].1
-            && start <= pos
-            && pos < end
-        {
-            return end;
+        if let Some((start, end)) = self.runs[slot].1 {
+            if start <= pos && pos < end {
+                return end;
+            }
+            if pos < start {
+                let stop = run_end_until(self.text, bytes, pos, start, charset);
+                if stop == start {
+                    self.runs[slot].1 = Some((pos, end));
+                    return end;
+                }
+                self.runs[slot].1 = Some((pos, stop));
+                return stop;
+            }
         }
         let end = run_end(self.text, bytes, pos, charset);
         self.runs[slot].1 = Some((pos, end));
@@ -789,16 +797,114 @@ impl DelimitedChain {
     }
 }
 
+/// Hard cap on residue slots kept by one overlapping `Delimited` cache.
+/// At 32 bytes per `Option<StrideChain>`, 65,536 slots cap memory at 2 MiB
+/// even for adversarial `max_part_len` values on multi-megabyte inputs; for
+/// typical `max_part_len` (e.g. 4..=64) only `max_part_len + 1` slots
+/// (hundreds of bytes) are allocated.
+const MAX_OVERLAPPING_RESIDUES: usize = 65_536;
+
+/// One constant-stride chain of delimiter-separated parts where `delim` lies
+/// inside `charset` and `max_part_len == Some(cap)`:
+/// - `stride = cap + 1`.
+/// - Every non-final part `j` (`0 <= j < count - 1`) starts at
+///   `first_start + j * stride`, has exact length `cap` (because `delim` is
+///   ASCII and inside `charset`, so `floor_char_boundary` can never back off
+///   onto `delim`), and is followed by `delim` at `first_start + j * stride + cap`.
+/// - The final part `count - 1` starts at `first_start + (count - 1) * stride`
+///   and ends at `final_end`.
+/// - `complete` is true once no further valid part can follow `final_end`.
+#[derive(Clone, Copy, Debug)]
+struct StrideChain {
+    first_start: usize,
+    count: NonZeroUsize,
+    final_end: usize,
+    complete: bool,
+}
+
+impl StrideChain {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StrideChain extension inputs directly without a throwaway context struct"
+    )]
+    fn extend_to(
+        &mut self,
+        from: usize,
+        max_parts: Option<usize>,
+        stride: usize,
+        cap: usize,
+        bytes: &[u8],
+        key: &DelimitedKey,
+        runs: &mut RunTable<'_>,
+    ) {
+        while !self.complete && max_parts.is_none_or(|limit| self.count.get() - from < limit) {
+            let last_end = self.final_end;
+            if bytes.get(last_end) != Some(&key.delim) {
+                self.complete = true;
+                break;
+            }
+            let next_start = last_end + 1;
+            let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
+            if next_len < key.min_part_len {
+                self.complete = true;
+                break;
+            }
+            debug_assert_eq!(
+                last_end,
+                self.first_start + (self.count.get() - 1) * stride + cap
+            );
+            debug_assert_eq!(next_start, self.first_start + self.count.get() * stride);
+            self.count = NonZeroUsize::new(self.count.get() + 1).expect("chain count overflow");
+            self.final_end = next_start + next_len;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors DelimitedChain::finish directly for parity"
+    )]
+    fn finish(
+        &self,
+        from: usize,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        stride: usize,
+        cap: usize,
+        trailing_delim: bool,
+        delim: u8,
+        bytes: &[u8],
+    ) -> Option<usize> {
+        let total = self.count.get();
+        let available = total - from;
+        if available < min_parts {
+            return None;
+        }
+        let used = match max_parts {
+            Some(limit) => available.min(limit),
+            None => available,
+        };
+        let last = from + used - 1;
+        let mut end = if last + 1 == total {
+            self.final_end
+        } else {
+            self.first_start + last * stride + cap
+        };
+        if trailing_delim && bytes.get(end) == Some(&delim) {
+            end += 1;
+        }
+        Some(end)
+    }
+}
+
 /// Per-`Delimited` chain cache. When `delim` is outside `charset`, consecutive
 /// chains occupy disjoint byte intervals so one active chain suffices; when
-/// `delim` lies inside `charset` AND `max_part_len` caps parts, chains can
-/// interleave by stride residue so each visited part start is indexed once.
+/// `delim` lies inside `charset` AND `max_part_len` caps parts, every non-final
+/// part has exact stride `max_part_len + 1`, so one compact 32-byte
+/// [`StrideChain`] per stride residue (capped at [`MAX_OVERLAPPING_RESIDUES`])
+/// keeps both time O(n) and memory strictly bounded.
 enum DelimitedCache {
     Disjoint(DelimitedChain),
-    Overlapping {
-        chains: Vec<DelimitedChain>,
-        index: HashMap<usize, (usize, usize)>,
-    },
+    Overlapping(Vec<Option<StrideChain>>),
 }
 
 /// The per-scan memo of maximal charset runs and delimited part chains: one
@@ -847,12 +953,13 @@ impl<'a> RunMemo<'a> {
         max_part_len: Option<usize>,
         trailing_delim: bool,
     ) -> Option<usize> {
-        let delim_in_charset = charset.contains(delim);
-        // If the delimiter is itself in `charset` and parts are uncapped, the
-        // first part consumes every delimiter byte in the run, so at most one
-        // part can ever match and no delimiter can follow it.
-        if delim_in_charset && max_part_len.is_none() {
-            let len = part_len_at(bytes, pos, charset, None, &mut self.runs);
+        let delim_in_charset = delim.is_ascii() && charset.contains_char(delim as char);
+        // If the delimiter is itself in `charset` and parts are uncapped (or
+        // capped at or beyond the entire input), the first part consumes every
+        // delimiter byte in the run, so at most one part can ever match and no
+        // delimiter can follow it.
+        if delim_in_charset && max_part_len.is_none_or(|cap| cap >= bytes.len()) {
+            let len = part_len_at(bytes, pos, charset, max_part_len, &mut self.runs);
             return if len < min_part_len || min_parts > 1 {
                 None
             } else {
@@ -874,10 +981,7 @@ impl<'a> RunMemo<'a> {
                     max_part_len,
                 };
                 let cache = if delim_in_charset {
-                    DelimitedCache::Overlapping {
-                        chains: Vec::new(),
-                        index: HashMap::new(),
-                    }
+                    DelimitedCache::Overlapping(Vec::new())
                 } else {
                     DelimitedCache::Disjoint(DelimitedChain::default())
                 };
@@ -897,9 +1001,8 @@ impl<'a> RunMemo<'a> {
                 key,
                 &mut self.runs,
             ),
-            DelimitedCache::Overlapping { chains, index } => match_delimited_overlapping(
-                chains,
-                index,
+            DelimitedCache::Overlapping(slots) => match_delimited_overlapping(
+                slots,
                 bytes,
                 pos,
                 min_parts,
@@ -983,8 +1086,7 @@ fn match_delimited_disjoint(
     reason = "internal helper factoring the overlapping-delimiter memo arm"
 )]
 fn match_delimited_overlapping(
-    chains: &mut Vec<DelimitedChain>,
-    index: &mut HashMap<usize, (usize, usize)>,
+    slots: &mut Vec<Option<StrideChain>>,
     bytes: &[u8],
     pos: usize,
     min_parts: usize,
@@ -993,20 +1095,54 @@ fn match_delimited_overlapping(
     key: &DelimitedKey,
     runs: &mut RunTable<'_>,
 ) -> Option<usize> {
-    if let Some(&(cid, j)) = index.get(&pos) {
-        return extend_and_finish_overlapping(
-            chains,
-            index,
-            cid,
-            j,
-            min_parts,
-            max_parts,
-            trailing_delim,
-            bytes,
-            key,
-            runs,
-        );
+    let cap = key
+        .max_part_len
+        .expect("overlapping delimited cache requires max_part_len");
+    let stride = cap + 1;
+    let table_len = stride.min(bytes.len() + 1).min(MAX_OVERLAPPING_RESIDUES);
+    let slot_idx = (pos % stride) % table_len;
+
+    if let Some(chain) = slots.get_mut(slot_idx).and_then(Option::as_mut) {
+        let last_start = chain.first_start + (chain.count.get() - 1) * stride;
+        if pos >= chain.first_start
+            && pos <= last_start
+            && (pos - chain.first_start).is_multiple_of(stride)
+        {
+            let j = (pos - chain.first_start) / stride;
+            chain.extend_to(j, max_parts, stride, cap, bytes, key, runs);
+            return chain.finish(
+                j,
+                min_parts,
+                max_parts,
+                stride,
+                cap,
+                trailing_delim,
+                key.delim,
+                bytes,
+            );
+        }
+        // Backward sweep: `pos` sits one stride immediately before `chain.first_start`.
+        if pos.checked_add(stride) == Some(chain.first_start) {
+            let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
+            if first_len == cap && bytes.get(pos + cap) == Some(&key.delim) {
+                chain.first_start = pos;
+                chain.count =
+                    NonZeroUsize::new(chain.count.get() + 1).expect("chain count overflow");
+                chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
+                return chain.finish(
+                    0,
+                    min_parts,
+                    max_parts,
+                    stride,
+                    cap,
+                    trailing_delim,
+                    key.delim,
+                    bytes,
+                );
+            }
+        }
     }
+
     let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
     if first_len < key.min_part_len {
         return None;
@@ -1034,100 +1170,47 @@ fn match_delimited_overlapping(
         }
         return Some(end);
     }
-    if let Some(&(other_cid, other_j)) = index.get(&second_start) {
-        let rem_min = min_parts.saturating_sub(1).max(1);
-        let rem_max = max_parts.map(|limit| limit - 1);
-        return extend_and_finish_overlapping(
-            chains,
-            index,
-            other_cid,
-            other_j,
-            rem_min,
-            rem_max,
-            trailing_delim,
-            bytes,
-            key,
-            runs,
-        );
+
+    if slots.is_empty() {
+        slots.resize(table_len, None);
     }
-    let cid = chains.len();
-    let mut chain = DelimitedChain::default();
-    chain.starts.push(pos);
-    chain.ends.push(first_end);
-    chain.starts.push(second_start);
-    chain.ends.push(second_start + second_len);
-    index.insert(pos, (cid, 0));
-    index.insert(second_start, (cid, 1));
-    chains.push(chain);
-    extend_and_finish_overlapping(
-        chains,
-        index,
-        cid,
+    debug_assert_eq!(first_len, cap);
+    debug_assert_eq!(second_start, pos + stride);
+    let mut chain = StrideChain {
+        first_start: pos,
+        count: NonZeroUsize::new(2).expect("2 is non-zero"),
+        final_end: second_start + second_len,
+        complete: false,
+    };
+    chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
+    let result = chain.finish(
         0,
         min_parts,
         max_parts,
+        stride,
+        cap,
         trailing_delim,
+        key.delim,
         bytes,
-        key,
-        runs,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper extending an indexed overlapping chain iteratively"
-)]
-fn extend_and_finish_overlapping(
-    chains: &mut [DelimitedChain],
-    index: &mut HashMap<usize, (usize, usize)>,
-    mut cid: usize,
-    mut from: usize,
-    min_parts: usize,
-    max_parts: Option<usize>,
-    trailing_delim: bool,
-    bytes: &[u8],
-    key: &DelimitedKey,
-    runs: &mut RunTable<'_>,
-) -> Option<usize> {
-    let mut prefix_parts = 0usize;
-    loop {
-        let rem_min = min_parts.saturating_sub(prefix_parts).max(1);
-        let rem_max = max_parts.map(|limit| limit - prefix_parts);
-        let chain = &mut chains[cid];
-        if chain.complete || rem_max.is_some_and(|limit| chain.starts.len() - from >= limit) {
-            return chain.finish(from, rem_min, rem_max, trailing_delim, key.delim, bytes);
-        }
-        let last_end = *chain.ends.last().expect("delimited chain is non-empty");
-        if bytes.get(last_end) != Some(&key.delim) {
-            chain.complete = true;
-            return chain.finish(from, rem_min, rem_max, trailing_delim, key.delim, bytes);
-        }
-        let next_start = last_end + 1;
-        if let Some(&(other_cid, other_j)) = index.get(&next_start) {
-            prefix_parts += chain.starts.len() - from;
-            cid = other_cid;
-            from = other_j;
-            continue;
-        }
-        let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
-        if next_len < key.min_part_len {
-            chain.complete = true;
-            return chain.finish(from, rem_min, rem_max, trailing_delim, key.delim, bytes);
-        }
-        let new_idx = chain.starts.len();
-        chain.starts.push(next_start);
-        chain.ends.push(next_start + next_len);
-        index.insert(next_start, (cid, new_idx));
-    }
+    );
+    slots[slot_idx] = Some(chain);
+    result
 }
 
 /// The end of the charset run starting at `pos`.
 fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
+    run_end_until(text, bytes, pos, bytes.len(), charset)
+}
+
+/// The end of the charset run starting at `pos`, stopping at `limit` (a char boundary).
+fn run_end_until(text: &str, bytes: &[u8], pos: usize, limit: usize, charset: &Charset) -> usize {
     if matches!(charset, Charset::NonWsDelim) {
-        // `pos` is a char boundary by construction (every advance is a whole
-        // scalar), so walking the scan's own text is the run walk.
+        // `pos` and `limit` are char boundaries by construction (every advance
+        // is a whole scalar), so walking the scan's own text is the run walk.
         let mut end = pos;
-        while let Some(c) = text[end..].chars().next() {
+        while end < limit
+            && let Some(c) = text[end..limit].chars().next()
+        {
             if is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\') {
                 break;
             }
@@ -1136,7 +1219,7 @@ fn run_end(text: &str, bytes: &[u8], pos: usize, charset: &Charset) -> usize {
         return end;
     }
     let mut end = pos;
-    while end < bytes.len() && charset.contains(bytes[end]) {
+    while end < limit && charset.contains(bytes[end]) {
         end += 1;
     }
     end
@@ -6779,6 +6862,11 @@ mod tests {
                 Charset::NonWsDelim,
                 vec!["é/éé/ééé/é", "/é/a/éé/b/", "a/b/c d/e/f"],
             ),
+            (
+                b'-',
+                Charset::NonWsDelim,
+                vec!["é-éé-é-éé--é---", "aé--aé--aé--", "éa-é-éé-a-"],
+            ),
         ];
 
         for (delim, charset, texts) in configs {
@@ -6975,6 +7063,130 @@ mod tests {
         )]);
         let dashes = "-".repeat(12_000);
         assert_eq!(scrub(&overlap, &dashes), "***");
+    }
+
+    #[test]
+    fn overlapping_delimited_cache_stays_bounded_on_long_runs() {
+        assert!(std::mem::size_of::<Option<StrideChain>>() <= 32);
+
+        // Long hostile `-` run under `delim = '-'`, `charset = Token`,
+        // `min_parts = 2`, `max_part_len = Some(4)`: only `stride = 5` residue
+        // slots are retained regardless of input length, and forward + backward
+        // sweeps match the unmemoized reference verbatim.
+        let dashes = "-".repeat(100_000);
+        let bytes = dashes.as_bytes();
+        let seg = Seg::Delimited {
+            delim: b'-',
+            charset: Charset::Token,
+            min_parts: 2,
+            max_parts: None,
+            min_part_len: 1,
+            max_part_len: Some(4),
+            trailing_delim: false,
+            capture: false,
+        };
+        let expected_for = |len: usize, pos: usize| -> Option<usize> {
+            let rem = len - pos;
+            if rem < 6 {
+                None
+            } else if rem.is_multiple_of(5) {
+                // `trailing_delim: false` leaves the final delimiter unconsumed
+                // when the remaining length is an exact multiple of `stride = 5`.
+                Some(len - 1)
+            } else {
+                Some(len)
+            }
+        };
+        // Pin the closed-form expectation against the unmemoized reference oracle
+        // on a small run covering every residue mod 5.
+        let small_dashes = "-".repeat(60);
+        for pos in 0..small_dashes.len() {
+            assert_eq!(
+                expected_for(small_dashes.len(), pos),
+                reference_delimited_end(
+                    &small_dashes,
+                    pos,
+                    b'-',
+                    &Charset::Token,
+                    2,
+                    None,
+                    1,
+                    Some(4),
+                    false,
+                ),
+                "oracle mismatch at {pos}"
+            );
+        }
+        let mut fwd = RunMemo::new(vec![Charset::Token], &dashes);
+        for pos in 0..bytes.len() {
+            let actual = seg.match_end(bytes, pos, &mut fwd);
+            assert_eq!(
+                actual,
+                expected_for(bytes.len(), pos),
+                "forward mismatch at {pos}"
+            );
+        }
+        assert_eq!(fwd.delimited.len(), 1);
+        match &fwd.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert_eq!(slots.len(), 5);
+                assert!(slots.capacity() <= 16);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
+
+        let mut bwd = RunMemo::new(vec![Charset::Token], &dashes);
+        for pos in (0..bytes.len()).rev() {
+            let actual = seg.match_end(bytes, pos, &mut bwd);
+            assert_eq!(
+                actual,
+                expected_for(bytes.len(), pos),
+                "backward mismatch at {pos}"
+            );
+        }
+        match &bwd.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert_eq!(slots.len(), 5);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
+
+        // Even an adversarial huge `max_part_len` strictly respects
+        // `MAX_OVERLAPPING_RESIDUES`.
+        let wide_text = "-".repeat(150_000);
+        let wide_bytes = wide_text.as_bytes();
+        let wide_seg = Seg::Delimited {
+            delim: b'-',
+            charset: Charset::Token,
+            min_parts: 2,
+            max_parts: None,
+            min_part_len: 1,
+            max_part_len: Some(70_000),
+            trailing_delim: false,
+            capture: false,
+        };
+        let mut wide_memo = RunMemo::new(vec![Charset::Token], &wide_text);
+        for pos in [0usize, 1, 70_000, 70_001, 79_998, 79_999] {
+            let actual = wide_seg.match_end(wide_bytes, pos, &mut wide_memo);
+            let expected = reference_delimited_end(
+                &wide_text,
+                pos,
+                b'-',
+                &Charset::Token,
+                2,
+                None,
+                1,
+                Some(70_000),
+                false,
+            );
+            assert_eq!(actual, expected, "wide mismatch at {pos}");
+        }
+        match &wide_memo.delimited[0].1 {
+            DelimitedCache::Overlapping(slots) => {
+                assert!(slots.len() <= MAX_OVERLAPPING_RESIDUES);
+            }
+            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+        }
     }
 
     // --- the key matcher ----------------------------------------------------

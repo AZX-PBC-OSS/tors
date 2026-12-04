@@ -338,6 +338,8 @@ def test_the_fuzz_target_lists_stay_in_lockstep() -> None:
     assert makefile == weekly, (
         f"Makefile FUZZ_TARGETS and fuzz.yml diverged: {makefile} vs {weekly}"
     )
+    # Both PDF-bearing harnesses stay built in fuzz/Cargo.toml as repro
+    # targets and join the run lists once upstream pdf_oxide caps recursion.
     assert sorted(set(manifest) - set(makefile)) == [
         "documents_inspect",
         "documents_markdown",

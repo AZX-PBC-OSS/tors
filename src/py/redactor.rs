@@ -34,8 +34,8 @@ use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyMapping, PyString};
 
 use crate::fold_impl;
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
-    quoted_names,
+    UsizeFloor, borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
+    extract_optional_usize, quoted_names,
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
@@ -60,28 +60,6 @@ fn with_refused_kind(py: Python<'_>, err: PyErr) -> PyErr {
         }
     }
     err
-}
-
-fn extract_optional_non_negative_usize(
-    value: Option<Bound<'_, PyAny>>,
-    name: &str,
-) -> PyResult<Option<usize>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must be an int or None, not {}",
-            type_name(&value)
-        )));
-    }
-    if value.lt(0)? {
-        return Err(PyValueError::new_err(format!("{name} must be >= 0")));
-    }
-    value
-        .extract::<usize>()
-        .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
 }
 
 fn extract_i64(value: &Bound<'_, PyAny>, key: &str, what: Option<&str>) -> PyResult<i64> {
@@ -655,7 +633,7 @@ impl CompiledRedactor {
         salt: Option<&str>,
         max_spans: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let max_spans = extract_optional_non_negative_usize(max_spans, "max_spans")
+        let max_spans = extract_optional_usize(max_spans, "max_spans", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
         let default_replace = match default_replace {
             None => Replace::Literal("***".to_owned()),
@@ -762,7 +740,7 @@ impl CompiledRedactor {
     ) -> PyResult<Py<PyAny>> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_non_negative_usize(max_chars, "max_chars")
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
         detached_try_transform_surrogate_safe(
             py,
@@ -790,7 +768,7 @@ impl CompiledRedactor {
     ) -> PyResult<bool> {
         let (mode, fold_fullstop) =
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
-        let max_chars = extract_optional_non_negative_usize(max_chars, "max_chars")
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| {

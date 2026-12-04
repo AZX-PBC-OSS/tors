@@ -329,6 +329,16 @@ fn undecodable_filter_refusal(filter: &str) -> PdfError {
     ))
 }
 
+fn undecodable_flate_refusal() -> PdfError {
+    PdfError::InvalidPdf(
+        "an object/xref stream declared FlateDecode but its payload could not be cleanly \
+         inflated for pre-scan: refused fail-closed because pdf_oxide's FlateDecoder runs \
+         heuristic recovery strategies whose output cannot be left unscanned before its \
+         uncapped recursive object parser"
+            .into(),
+    )
+}
+
 fn max_pages_refusal(count: usize, limit: usize) -> PdfError {
     PdfError::InvalidPdf(format!(
         "PDF page count {count} exceeds the max_pages ceiling of {limit}"
@@ -605,7 +615,11 @@ fn parse_stream_dict_meta(dict: &[u8]) -> StreamDictMeta<'_> {
         };
     }
     let inner = &dict[2..dict.len() - 2];
-    let mut is_objstm_or_xref = false;
+    let mut saw_objstm_or_xref_name = false;
+    let mut has_n = false;
+    let mut has_first = false;
+    let mut saw_non_name_type = false;
+    let mut type_is_other_name = false;
     let mut length = None;
     let mut filter_bytes = None;
 
@@ -618,25 +632,48 @@ fn parse_stream_dict_meta(dict: &[u8]) -> StreamDictMeta<'_> {
         if inner[i] == b'/' {
             let name_end = scan_token_end(inner, i + 1);
             let key = decode_pdf_name(&inner[i + 1..name_end]);
-            check_objstm_name(&key, &mut is_objstm_or_xref);
+            check_objstm_name(&key, &mut saw_objstm_or_xref_name);
 
             let val_start = skip_ws_and_comments(inner, name_end);
             if val_start >= inner.len() {
                 break;
             }
-            let val_end = skip_pdf_value(inner, val_start, &mut is_objstm_or_xref);
+            let val_end = skip_pdf_value(inner, val_start, &mut saw_objstm_or_xref_name);
             let val = &inner[val_start..val_end];
-            if key.as_ref() == b"Length" {
-                length = parse_direct_length(val);
-            } else if key.as_ref() == b"Filter" {
-                filter_bytes = Some(val);
+            match key.as_ref() {
+                b"Type" => {
+                    if let Some(raw_name) = val.strip_prefix(b"/") {
+                        let decoded = decode_pdf_name(raw_name);
+                        check_objstm_name(&decoded, &mut saw_objstm_or_xref_name);
+                        type_is_other_name =
+                            decoded.as_ref() != b"ObjStm" && decoded.as_ref() != b"XRef";
+                    } else {
+                        saw_non_name_type = true;
+                        type_is_other_name = false;
+                    }
+                }
+                b"N" => has_n = true,
+                b"First" => has_first = true,
+                b"Length" => length = parse_direct_length(val),
+                b"Filter" => filter_bytes = Some(val),
+                _ => {}
             }
             i = val_end;
         } else {
-            let next = skip_pdf_value(inner, i, &mut is_objstm_or_xref);
+            let next = skip_pdf_value(inner, i, &mut saw_objstm_or_xref_name);
             i = next.max(i + 1);
         }
     }
+
+    // `pdf_oxide::objstm::parse_object_stream_with_decryption` only rejects
+    // `/Type` when `type_obj.as_name()` yields a name other than `ObjStm`; an
+    // absent `/Type` or a non-name `/Type` (such as `(ObjStm)`) is accepted as
+    // long as `/N` and `/First` are present. Treat all such candidate streams
+    // as object/xref streams so they are always inflated and scanned, while
+    // leaving streams with only `/N` (e.g. ICCBased color profiles) untouched.
+    let is_objstm_or_xref = saw_objstm_or_xref_name
+        || (has_n && has_first && !type_is_other_name)
+        || (saw_non_name_type && (has_n || has_first));
 
     StreamDictMeta {
         is_objstm_or_xref,
@@ -825,48 +862,60 @@ fn scan_stream_object(
     scan_walk(&inflated, None)
 }
 
+fn is_flate_truncation(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("incomplete deflate stream") || msg.contains("unexpected end")
+}
+
 fn try_inflate_reader(
     reader: impl std::io::Read,
     budget: &mut ScanBudget,
-) -> Result<(Vec<u8>, bool), PdfError> {
+) -> Result<(Vec<u8>, std::io::Result<()>), PdfError> {
     use std::io::Read;
     let remaining = budget.inflated_bytes_remaining;
     let mut inflated = Vec::new();
     let res = reader
         .take(remaining.saturating_add(1))
-        .read_to_end(&mut inflated);
+        .read_to_end(&mut inflated)
+        .map(|_| ());
     if inflated.len() as u64 > remaining {
         return Err(inflated_size_refusal());
     }
     budget.inflated_bytes_remaining -= inflated.len() as u64;
-    Ok((inflated, res.is_ok()))
+    Ok((inflated, res))
 }
 
 /// Inflate one FlateDecode stage under the shared cumulative [`ScanBudget`].
-/// Mirrors `pdf_oxide`'s `FlateDecoder` fallbacks (standard zlib, partial
-/// recovery on truncated streams, raw deflate, and raw deflate after skipping
-/// a 2-byte corrupt zlib header) so any bytes pdf_oxide can recover and pass
-/// to its parser are scanned here.
+///
+/// Accepts only the shapes whose decoded bytes match `pdf_oxide`'s
+/// `FlateDecoder::decode` without triggering further heuristic recovery:
+/// standard zlib (complete, or cleanly truncated at EOF where `pdf_oxide`
+/// always returns Strategy 1's output) and complete raw deflate when standard
+/// zlib produced no bytes (where `pdf_oxide` always returns Strategy 2's
+/// output). Any other non-empty payload (such as a corrupt zlib header,
+/// junk-prefixed deflate data that `pdf_oxide` could recover via header
+/// correction or brute-force offset scanning, or partial misaligned garbage)
+/// fails closed with `PdfError::InvalidPdf` rather than returning an empty
+/// buffer and skipping the nesting scan.
 fn inflate_capped(payload: &[u8], budget: &mut ScanBudget) -> Result<Vec<u8>, PdfError> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
-    let (out, ok) = try_inflate_reader(flate2::read::ZlibDecoder::new(payload), budget)?;
-    if ok || !out.is_empty() {
+    let (out, res) = try_inflate_reader(flate2::read::ZlibDecoder::new(payload), budget)?;
+    match res {
+        Ok(()) => return Ok(out),
+        Err(err) if !out.is_empty() && is_flate_truncation(&err) => return Ok(out),
+        Err(_) if !out.is_empty() => return Err(undecodable_flate_refusal()),
+        Err(_) => {}
+    }
+    let (out, res) = try_inflate_reader(flate2::read::DeflateDecoder::new(payload), budget)?;
+    if res.is_ok() {
         return Ok(out);
     }
-    let (out, ok) = try_inflate_reader(flate2::read::DeflateDecoder::new(payload), budget)?;
-    if ok || !out.is_empty() {
-        return Ok(out);
-    }
-    if payload.len() > 2 {
-        let (out, ok) =
-            try_inflate_reader(flate2::read::DeflateDecoder::new(&payload[2..]), budget)?;
-        if ok || !out.is_empty() {
-            return Ok(out);
-        }
-    }
-    Ok(Vec::new())
+    Err(undecodable_flate_refusal())
 }
 
 /// The walk itself. `budget = Some(...)` marks the top-level pass (layers 1+2
@@ -10166,6 +10215,134 @@ mod tests {
             let doc = custom_objstm_pdf(benign_catalog, ty, Some(flt), sep, layers);
             assert_eq!(page_count(doc, None).unwrap(), 0);
         }
+    }
+
+    /// Helper: build a valid PDF 1.7 document whose `/Root` catalog lives inside
+    /// object 3's stream with an optional `/Type` entry and caller-supplied raw
+    /// stream payload bytes (allowing malformed Flate payloads and untyped or
+    /// non-name-typed object streams).
+    fn raw_objstm_pdf(type_entry: Option<&[u8]>, payload: &[u8]) -> Vec<u8> {
+        let pairs = b"1 0\n";
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let off2 = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< ");
+        if let Some(ty) = type_entry {
+            out.extend_from_slice(b"/Type ");
+            out.extend_from_slice(ty);
+            out.push(b' ');
+        }
+        out.extend_from_slice(format!("/N 1 /First {}", pairs.len()).as_bytes());
+        out.extend_from_slice(b" /Filter /FlateDecode");
+        out.extend_from_slice(format!(" /Length {}", payload.len()).as_bytes());
+        out.extend_from_slice(b" >>\nstream\n");
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let row = |kind: u8, a: usize, b: u16| -> [u8; 7] {
+            let a = (a as u32).to_be_bytes();
+            let b = b.to_be_bytes();
+            [kind, a[0], a[1], a[2], a[3], b[0], b[1]]
+        };
+        let xref_at = out.len();
+        let mut rows = Vec::new();
+        rows.extend_from_slice(&row(0, 0, 65535));
+        rows.extend_from_slice(&row(2, 3, 0));
+        rows.extend_from_slice(&row(1, off2, 0));
+        rows.extend_from_slice(&row(1, off3, 0));
+        rows.extend_from_slice(&row(1, xref_at, 0));
+        let xref_data = zlib_flow(&rows);
+
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R \
+                 /Filter /FlateDecode /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn prescan_catches_string_typed_untyped_and_undecodable_flate_object_streams() {
+        // Catalog body with 200 nested arrays (above MAX_OBJECT_NESTING = 100)
+        // plus a `/M (BT)` marker so pdf_oxide's brute-force deflate recovery
+        // would accept a junk-prefixed stream if the pre-scan failed open.
+        let mut bomb_catalog = b"1 0\n<< /Type /Catalog /Pages 2 0 R /M (BT) /X ".to_vec();
+        bomb_catalog.extend_from_slice(&b"[".repeat(200));
+        bomb_catalog.extend_from_slice(&b"]".repeat(200));
+        bomb_catalog.extend_from_slice(b" >>");
+        let compressed_bomb = zlib_flow(&bomb_catalog);
+
+        // Control: standard `/Type /ObjStm` is refused.
+        let typed = raw_objstm_pdf(Some(b"/ObjStm"), &compressed_bomb);
+        assert!(
+            page_count(typed, None).is_err(),
+            "typed /ObjStm nesting bomb must be refused"
+        );
+
+        // String-typed `/Type (ObjStm)`: pdf_oxide only checks `/Type` when
+        // `as_name()` succeeds, so the pre-scan must still inflate and refuse.
+        let string_typed = raw_objstm_pdf(Some(b"(ObjStm)"), &compressed_bomb);
+        assert!(
+            page_count(string_typed, None).is_err(),
+            "string-typed /Type (ObjStm) nesting bomb must be refused"
+        );
+
+        // Untyped object stream (absent `/Type`, carrying `/N` and `/First`):
+        // pdf_oxide parses it as an object stream, so the pre-scan must too.
+        let untyped = raw_objstm_pdf(None, &compressed_bomb);
+        assert!(
+            page_count(untyped, None).is_err(),
+            "untyped /N + /First object stream nesting bomb must be refused"
+        );
+
+        // Undecodable Flate payloads must fail closed rather than returning an
+        // empty buffer and skipping the nesting scan:
+        // 1) Three junk prefix bytes before raw deflate data (recoverable by
+        //    pdf_oxide's brute-force offset scan).
+        let mut prefixed = vec![0u8, 0, 0];
+        prefixed.extend_from_slice(&compressed_bomb[2..]);
+        let junk_prefixed = raw_objstm_pdf(Some(b"/ObjStm"), &prefixed);
+        assert!(
+            page_count(junk_prefixed, None).is_err(),
+            "3-byte-prefixed Flate object stream must fail closed"
+        );
+
+        // 2) Corrupt zlib compression-method nibble (recoverable by pdf_oxide's
+        //    header-byte correction strategy).
+        let mut bad_header = compressed_bomb.clone();
+        bad_header[0] = (bad_header[0] & 0xF0) | 0x07;
+        let header_corrupt = raw_objstm_pdf(Some(b"/ObjStm"), &bad_header);
+        assert!(
+            page_count(header_corrupt, None).is_err(),
+            "corrupt-header Flate object stream must fail closed"
+        );
+
+        // Benign controls: valid untyped and string-typed object streams still
+        // scan and parse cleanly, and a non-object stream carrying only `/N`
+        // (such as an ICCBased color profile) is not misclassified as an ObjStm.
+        let benign_payload = zlib_flow(b"1 0\n<< /Type /Catalog /Pages 2 0 R >>");
+        assert_eq!(
+            page_count(raw_objstm_pdf(None, &benign_payload), None).unwrap(),
+            0
+        );
+        assert_eq!(
+            page_count(raw_objstm_pdf(Some(b"(ObjStm)"), &benign_payload), None).unwrap(),
+            0
+        );
+
+        let icc_like = stream_object(
+            b"/N 3 /Alternate /DeviceRGB /Filter /FlateDecode",
+            b"not-zlib",
+        );
+        scan_document(&icc_like).unwrap();
     }
 
     #[test]

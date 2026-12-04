@@ -21,43 +21,19 @@ use std::borrow::Cow;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use pyo3::{Py, PyAny};
 
 use crate::fold_impl::{self, Mode, StripMode};
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, detached_transform_surrogate_safe, quoted_names,
+    MAX_QUALITY_SPANS, UsizeFloor, borrow_str_surrogate_safe, detached_transform_surrogate_safe,
+    extract_optional_usize, quoted_names,
 };
 
 /// Chunk size for GIL-yielding list marshalling on large origin maps and span
 /// batches. Small inputs complete in one shot; large inputs release the GIL
 /// briefly between chunks so concurrent threads and event loops stay responsive.
 const GIL_YIELD_CHUNK: usize = 4_096;
-
-/// Data-scale ceiling on `unfold_spans`'s input iterable, matching the chunk
-/// quality span budget so a runaway iterator aborts catchably with `ValueError`.
-const MAX_UNFOLD_SPANS: usize = 2_000_000;
-
-fn extract_optional_non_negative_usize(
-    value: Option<Bound<'_, PyAny>>,
-    name: &str,
-) -> PyResult<Option<usize>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must be an int or None"
-        )));
-    }
-    if value.lt(0)? {
-        return Err(PyValueError::new_err(format!("{name} must be >= 0")));
-    }
-    value
-        .extract::<usize>()
-        .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
-}
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
 fn parse_strip_mode(mode: &str) -> PyResult<StripMode> {
@@ -229,7 +205,7 @@ pub fn fold_with_offsets(
     with_offsets: bool,
 ) -> PyResult<FoldedText> {
     let mode = parse_mode(mode)?;
-    let max_chars = extract_optional_non_negative_usize(max_chars, "max_chars")?;
+    let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)?;
     let fold_fullstop = fold_fullstop.unwrap_or_else(|| mode.folds_fullstop());
     let view = borrow_str_surrogate_safe(&text)?;
     let folded = py
@@ -334,7 +310,7 @@ pub fn unfold_spans(
     let mut raw_bounds: Vec<(i64, i64)> = Vec::new();
     let mut dicts: Vec<(usize, Py<PyDict>)> = Vec::new();
     for item in spans.try_iter()? {
-        if raw_bounds.len() == MAX_UNFOLD_SPANS {
+        if raw_bounds.len() == MAX_QUALITY_SPANS {
             return Err(PyValueError::new_err(
                 "unfold_spans() spans sequence yielded too many items: refusing an unbounded batch",
             ));

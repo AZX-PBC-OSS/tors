@@ -180,15 +180,46 @@ impl<'a> TextSlices<'a> {
 
 /// One packing segment for [`chunk_to_budget`]: a UAX #29 sentence that fits
 /// the budget individually (`cached` holds its phase-A count), or one of the
-/// word-boundary segments an oversized sentence was re-cut into (`cached: None`,
-/// with `word_density` carrying the parent sentence's `(word_count,
-/// token_count, last_seg_index)` so chunk extension can jump directly near the
-/// budget boundary in O(1) probes).
+/// word-boundary segments an oversized sentence was re-cut into (`cached: None`).
+/// Offsets are stored as `u32` (already enforced by [`validate_grid_size`]) and
+/// oversized-sentence density records live in a separate [`OversizedSentenceRun`]
+/// side table (one entry per oversized sentence, not per word) so `BudgetSeg`
+/// stays 24 bytes.
 struct BudgetSeg {
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     cached: Option<u64>,
-    word_density: Option<(usize, u64, usize)>,
+}
+
+impl BudgetSeg {
+    #[inline]
+    fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    #[inline]
+    fn end(&self) -> usize {
+        self.end as usize
+    }
+}
+
+/// Word-density metadata for one oversized UAX #29 sentence whose word
+/// segments occupy `first_seg..=last_seg` in `segs`, allowing chunk extension
+/// to jump directly near the budget boundary in O(1) probes without inflating
+/// every [`BudgetSeg`].
+struct OversizedSentenceRun {
+    first_seg: usize,
+    last_seg: usize,
+    word_count: usize,
+    token_count: u64,
+}
+
+/// Cached measurement from the just-completed overlap walk so the next chunk
+/// starts extension directly at `prev_last` with zero redundant prefix calls.
+struct OverlapHint {
+    next_si: usize,
+    prev_last: usize,
+    measured_count: u64,
 }
 
 /// One packing segment for [`chunk_to_offsets`] with precomputed monotonic
@@ -225,6 +256,7 @@ pub fn chunk_to_budget(
     // segments replace it in the packing list). One measurement per
     // sentence, paid exactly once.
     let mut segs: Vec<BudgetSeg> = Vec::new();
+    let mut oversized_runs: Vec<OversizedSentenceRun> = Vec::new();
     let mut any_positive = false;
     let mut first_zero_sentence: Option<(usize, usize)> = None;
     for (s, e) in segmentation_impl::sentence_bounds(text) {
@@ -244,22 +276,29 @@ pub fn chunk_to_budget(
         if sent_count > max_tokens {
             let words = segmentation_impl::word_bounds(sent);
             let word_count = words.len();
-            let sent_last_seg = segs.len() + word_count.saturating_sub(1);
-            let density = Some((word_count, sent_count, sent_last_seg));
-            for (ws, we) in words {
-                segs.push(BudgetSeg {
-                    start: s + ws,
-                    end: s + we,
-                    cached: None,
-                    word_density: density,
+            if word_count > 0 {
+                let first_seg = segs.len();
+                let last_seg = first_seg + word_count - 1;
+                oversized_runs.push(OversizedSentenceRun {
+                    first_seg,
+                    last_seg,
+                    word_count,
+                    token_count: sent_count,
                 });
+                segs.reserve(word_count);
+                for (ws, we) in words {
+                    segs.push(BudgetSeg {
+                        start: (s + ws) as u32,
+                        end: (s + we) as u32,
+                        cached: None,
+                    });
+                }
             }
         } else {
             segs.push(BudgetSeg {
-                start: s,
-                end: e,
+                start: s as u32,
+                end: e as u32,
                 cached: Some(sent_count),
-                word_density: None,
             });
         }
     }
@@ -276,25 +315,22 @@ pub fn chunk_to_budget(
     let mut si = 0usize;
     let mut fallback_si = 0usize;
     let mut prev_end = 0usize;
-    // Cached measurement from the just-completed overlap walk:
-    // `(next_si, prev_last, measured_count)` so the next chunk starts
-    // extension directly at `prev_last` with zero redundant prefix calls.
-    let mut overlap_hint: Option<(usize, usize, u64)> = None;
+    let mut overlap_hint: Option<OverlapHint> = None;
 
     while si < segs.len() {
-        let start = segs[si].start;
+        let start = segs[si].start();
         let mut lo = si;
-        let lo_count = if let Some((hint_si, hint_last, hint_count)) = overlap_hint.take()
-            && hint_si == si
-            && hint_last >= si
-            && hint_count <= max_tokens
+        let lo_count = if let Some(hint) = overlap_hint.take()
+            && hint.next_si == si
+            && hint.prev_last >= si
+            && hint.measured_count <= max_tokens
         {
-            lo = hint_last;
-            hint_count
+            lo = hint.prev_last;
+            hint.measured_count
         } else {
             match segs[si].cached {
                 Some(c) => c,
-                None => count(slices.slice(start, segs[si].end))?,
+                None => count(slices.slice(start, segs[si].end()))?,
             }
         };
 
@@ -317,20 +353,28 @@ pub fn chunk_to_budget(
                     }
                 }
                 idx
-            } else if let Some((sent_words, sent_tokens, sent_last_seg)) = segs[lo].word_density {
-                let rem = max_tokens.saturating_sub(lo_count);
-                if rem > 0 && sent_tokens > 0 && lo < sent_last_seg {
-                    let jump = ((rem as u128 * sent_words as u128) / sent_tokens as u128) as usize;
-                    lo.saturating_add(jump).min(sent_last_seg)
+            } else {
+                let run_idx = oversized_runs.partition_point(|r| r.last_seg < lo);
+                if let Some(run) = oversized_runs.get(run_idx)
+                    && lo >= run.first_seg
+                    && lo < run.last_seg
+                    && run.token_count > 0
+                {
+                    let rem = max_tokens.saturating_sub(lo_count);
+                    if rem > 0 {
+                        let jump = ((rem as u128 * run.word_count as u128)
+                            / run.token_count as u128) as usize;
+                        lo.saturating_add(jump).min(run.last_seg)
+                    } else {
+                        lo
+                    }
                 } else {
                     lo
                 }
-            } else {
-                lo
             };
 
             if est > lo {
-                let c = count(slices.slice(start, segs[est].end))?;
+                let c = count(slices.slice(start, segs[est].end()))?;
                 if c > max_tokens {
                     hi = Some(est);
                 } else {
@@ -344,7 +388,7 @@ pub fn chunk_to_budget(
                 let mut step = 1usize;
                 while lo + 1 < segs.len() {
                     let cand = lo.saturating_add(step).min(segs.len() - 1);
-                    if count(slices.slice(start, segs[cand].end))? > max_tokens {
+                    if count(slices.slice(start, segs[cand].end()))? > max_tokens {
                         hi = Some(cand);
                         break;
                     }
@@ -361,7 +405,7 @@ pub fn chunk_to_budget(
             if let Some(mut hi) = hi {
                 while lo + 1 < hi {
                     let mid = lo + (hi - lo) / 2;
-                    if count(slices.slice(start, segs[mid].end))? <= max_tokens {
+                    if count(slices.slice(start, segs[mid].end()))? <= max_tokens {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -371,7 +415,7 @@ pub fn chunk_to_budget(
         }
 
         let last = lo;
-        let end = segs[last].end;
+        let end = segs[last].end();
         if !chunks.is_empty() && end <= prev_end {
             // The overlap walk chose a start whose re-cut fails to advance
             // past the predecessor: decline overlap for this transition and
@@ -387,7 +431,7 @@ pub fn chunk_to_budget(
         }
 
         // Choose the next chunk's start: the largest `j` in `si + 1..=last`
-        // whose trailing span `segs[j].start..end` measures `>= overlap_tokens`
+        // whose trailing span `segs[j].start()..end` measures `>= overlap_tokens`
         // (and `<= max_tokens`). Gallop forward from `si + 1` for high overlap
         // (distance equals stride, telescoping to O(segments) across the call)
         // and backward from `last` for low/medium overlap.
@@ -399,7 +443,7 @@ pub fn chunk_to_budget(
                 {
                     return Ok(c);
                 }
-                count(slices.slice(segs[j].start, end))
+                count(slices.slice(segs[j].start(), end))
             };
             if overlap_tokens.saturating_mul(2) > max_tokens {
                 if let Some(c) = segs[last].cached
@@ -407,7 +451,11 @@ pub fn chunk_to_budget(
                 {
                     if c <= max_tokens {
                         next = last;
-                        overlap_hint = Some((last, last, c));
+                        overlap_hint = Some(OverlapHint {
+                            next_si: last,
+                            prev_last: last,
+                            measured_count: c,
+                        });
                     }
                 } else {
                     let mut lo_j = si + 1;
@@ -443,7 +491,11 @@ pub fn chunk_to_budget(
                         }
                         if lo_c <= max_tokens {
                             next = lo_j;
-                            overlap_hint = Some((lo_j, last, lo_c));
+                            overlap_hint = Some(OverlapHint {
+                                next_si: lo_j,
+                                prev_last: last,
+                                measured_count: lo_c,
+                            });
                         }
                     }
                 }
@@ -452,7 +504,11 @@ pub fn chunk_to_budget(
                 if last_c >= overlap_tokens {
                     if last_c <= max_tokens {
                         next = last;
-                        overlap_hint = Some((last, last, last_c));
+                        overlap_hint = Some(OverlapHint {
+                            next_si: last,
+                            prev_last: last,
+                            measured_count: last_c,
+                        });
                     }
                 } else if si + 1 < last {
                     let mut hi_j = last;
@@ -484,7 +540,11 @@ pub fn chunk_to_budget(
                         }
                         if lo_c <= max_tokens {
                             next = lo_j;
-                            overlap_hint = Some((lo_j, last, lo_c));
+                            overlap_hint = Some(OverlapHint {
+                                next_si: lo_j,
+                                prev_last: last,
+                                measured_count: lo_c,
+                            });
                         }
                     }
                 }
@@ -1181,6 +1241,48 @@ mod tests {
                         "mismatch on {text:?} budget={budget} overlap={overlap}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn budget_seg_stays_compact() {
+        assert!(
+            std::mem::size_of::<BudgetSeg>() <= 32,
+            "BudgetSeg grew to {} bytes",
+            std::mem::size_of::<BudgetSeg>()
+        );
+        assert_eq!(std::mem::size_of::<BudgetSeg>(), 24);
+    }
+
+    #[test]
+    fn interleaved_oversized_and_fitting_sentences_pack_with_offsets_parity() {
+        let oversized_a = vec!["alpha"; 35].join(" ");
+        let oversized_b = vec!["beta"; 40].join(" ");
+        let text = format!("Short one. {oversized_a}.\n\nMiddle fit.\n\n{oversized_b}. Tail.");
+        let slices = TextSlices::new(&text);
+        let spans: Vec<(usize, usize)> = segmentation_impl::word_bounds(&text)
+            .into_iter()
+            .filter(|&(a, b)| !slices.slice(a, b).trim().is_empty())
+            .collect();
+        for budget in [5u64, 12, 20] {
+            for overlap in [0u64, 2, budget - 1] {
+                let via_offsets = chunk_to_offsets(&text, &spans, budget, overlap).unwrap();
+                let via_budget = chunk_to_budget(&text, budget, overlap, |span| {
+                    Ok(segmentation_impl::word_bounds(span)
+                        .into_iter()
+                        .filter(|&(a, b)| {
+                            let s = span.char_indices().nth(a).map_or(span.len(), |(i, _)| i);
+                            let e = span.char_indices().nth(b).map_or(span.len(), |(i, _)| i);
+                            !span[s..e].trim().is_empty()
+                        })
+                        .count() as u64)
+                })
+                .unwrap();
+                assert_eq!(
+                    via_offsets, via_budget,
+                    "interleaved oversized parity mismatch for budget={budget} overlap={overlap}"
+                );
             }
         }
     }

@@ -215,6 +215,27 @@ class TestMaxChars:
         with pytest.raises(TypeError):
             ground_sentences("some text here.", "text", max_chars=True)  # type: ignore[arg-type]
 
+    def test_index_only_int_like_max_chars_is_accepted(self) -> None:
+        class IndexOnly:
+            def __init__(self, value: int) -> None:
+                self._value = value
+
+            def __index__(self) -> int:
+                return self._value
+
+        class BoolIndex:
+            def __index__(self) -> int:
+                return True  # type: ignore[return-value]
+
+        text = "A very long sentence holding the torque term deep inside its middle."
+        assert ground_sentences(text, "torque", max_chars=IndexOnly(10)) == ground_sentences(  # type: ignore[arg-type]
+            text, "torque", max_chars=10
+        )
+        with pytest.raises(ValueError, match="max_chars"):
+            ground_sentences(text, "torque", max_chars=IndexOnly(0))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ground_sentences(text, "torque", max_chars=BoolIndex())  # type: ignore[arg-type]
+
 
 class TestDegenerateInputs:
     @pytest.mark.parametrize(

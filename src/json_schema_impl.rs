@@ -435,14 +435,18 @@ enum Ladder {
 /// the fold index collects every match in schema order. The RefCell is
 /// the build-once latch, not shared state: a config is per container
 /// parse.
-/// Short lowercased prefix/suffix signature used to shortlist fuzzy key
+/// Short lowercased prefix/suffix/length signature used to shortlist fuzzy key
 /// candidates in O(1) on wide schemas (`properties.len() > FUZZY_LINEAR_MAX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FuzzySig {
-    Prefix2(char, char),
+    Prefix4(char, char, char, char),
+    Suffix4(char, char, char, char),
+    FirstLastLen(char, char, u8),
     Prefix3(char, char, char),
-    Suffix2(char, char),
     Suffix3(char, char, char),
+    Prefix2(char, char),
+    Suffix2(char, char),
+    Prefix1(char),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -451,48 +455,208 @@ struct FuzzyBucket {
     truncated: bool,
 }
 
+impl FuzzyBucket {
+    fn push(&mut self, slot: usize) {
+        if self.slots.len() < FUZZY_BUCKET_CAP {
+            self.slots.push(slot);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct FuzzyKeyIndex {
     buckets: HashMap<FuzzySig, FuzzyBucket>,
+    /// Dedicated bucket for 1- and 2-character properties so short keys
+    /// participate in fuzzy matching without crowding broader buckets.
+    short_keys: FuzzyBucket,
 }
 
-/// Extract up to 4 lowercased prefix/suffix signatures (3-char then 2-char)
-/// in O(1) time with zero heap allocation.
-fn fuzzy_key_signatures(name: &str) -> [Option<FuzzySig>; 4] {
-    let mut first = ['\0'; 3];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FuzzyCandidate {
+    slot: usize,
+    /// True when this slot came from at least one non-truncated signature
+    /// bucket (and the non-truncated union did not overflow
+    /// [`FUZZY_CANDIDATE_CAP`]).
+    from_complete_bucket: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FuzzyShortlist {
+    candidates: Vec<FuzzyCandidate>,
+    /// True when any consulted bucket overflowed [`FUZZY_BUCKET_CAP`] or
+    /// [`FUZZY_CANDIDATE_CAP`] was reached.
+    any_truncated: bool,
+    /// True when even the non-truncated buckets overflowed
+    /// [`FUZZY_CANDIDATE_CAP`].
+    complete_cap_hit: bool,
+}
+
+impl FuzzyShortlist {
+    fn push_bucket(&mut self, bucket: &FuzzyBucket, complete_only: bool) {
+        if bucket.truncated {
+            self.any_truncated = true;
+            if complete_only {
+                return;
+            }
+        } else if !complete_only {
+            return;
+        }
+        for &slot in &bucket.slots {
+            if self.candidates.iter().any(|c| c.slot == slot) {
+                continue;
+            }
+            if self.candidates.len() >= FUZZY_CANDIDATE_CAP {
+                self.any_truncated = true;
+                if complete_only {
+                    self.complete_cap_hit = true;
+                }
+                break;
+            }
+            self.candidates.push(FuzzyCandidate {
+                slot,
+                from_complete_bucket: complete_only,
+            });
+        }
+    }
+}
+
+/// Lowercased leading/trailing characters and bounded character length
+/// extracted in O(1) time (inspecting at most 255 scalars) with zero heap
+/// allocation.
+struct KeyEdges {
+    first: [char; 4],
+    first_len: usize,
+    /// Trailing lowercased characters in reverse order (`tail[0]` is the last char).
+    tail: [char; 4],
+    tail_len: usize,
+    /// Exact char count up to 255; saturates at 255 for longer keys.
+    char_len: usize,
+}
+
+fn extract_key_edges(name: &str) -> KeyEdges {
+    let char_len = name.chars().take(u8::MAX as usize).count();
+    let mut first = ['\0'; 4];
     let mut first_len = 0usize;
-    for ch in name.chars().take(3).flat_map(char::to_lowercase) {
-        if first_len < 3 {
+    for ch in name.chars().take(4).flat_map(char::to_lowercase) {
+        if first_len < 4 {
             first[first_len] = ch;
             first_len += 1;
         }
     }
-    let mut tail = ['\0'; 3];
+    let mut tail = ['\0'; 4];
     let mut tail_len = 0usize;
-    for raw in name.chars().rev().take(3) {
-        let mut buf = ['\0'; 3];
+    for raw in name.chars().rev().take(4) {
+        let mut buf = ['\0'; 4];
         let mut n = 0usize;
         for c in raw.to_lowercase() {
-            if n < 3 {
+            if n < 4 {
                 buf[n] = c;
                 n += 1;
             }
         }
         for &c in buf[..n].iter().rev() {
-            if tail_len < 3 {
+            if tail_len < 4 {
                 tail[tail_len] = c;
                 tail_len += 1;
             }
         }
-        if tail_len == 3 {
+        if tail_len == 4 {
             break;
         }
     }
-    let p3 = (first_len == 3).then_some(FuzzySig::Prefix3(first[0], first[1], first[2]));
-    let s3 = (tail_len == 3).then_some(FuzzySig::Suffix3(tail[2], tail[1], tail[0]));
-    let p2 = (first_len >= 2).then_some(FuzzySig::Prefix2(first[0], first[1]));
-    let s2 = (tail_len >= 2).then_some(FuzzySig::Suffix2(tail[1], tail[0]));
-    [p3, s3, p2, s2]
+    KeyEdges {
+        first,
+        first_len,
+        tail,
+        tail_len,
+        char_len,
+    }
+}
+
+/// Extract up to 8 lowercased index signatures for a schema property in O(1)
+/// time with zero heap allocation.
+fn fuzzy_index_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 8] {
+    let len_u8 = edges.char_len.min(u8::MAX as usize) as u8;
+    let p4 = (edges.first_len == 4).then_some(FuzzySig::Prefix4(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+        edges.first[3],
+    ));
+    let s4 = (edges.tail_len == 4).then_some(FuzzySig::Suffix4(
+        edges.tail[3],
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let fll = (edges.char_len >= 2 && edges.first_len >= 1 && edges.tail_len >= 1).then_some(
+        FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8),
+    );
+    let p3 = (edges.first_len >= 3).then_some(FuzzySig::Prefix3(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+    ));
+    let s3 = (edges.tail_len >= 3).then_some(FuzzySig::Suffix3(
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let p2 = (edges.first_len >= 2).then_some(FuzzySig::Prefix2(edges.first[0], edges.first[1]));
+    let s2 = (edges.tail_len >= 2).then_some(FuzzySig::Suffix2(edges.tail[1], edges.tail[0]));
+    // Only properties with <= 6 chars can reach TYPO_REMAP_MIN (0.75) against
+    // a 1-character key, keeping Prefix1 buckets small and selective.
+    let p1 = (edges.char_len >= 1 && edges.char_len <= 6 && edges.first_len >= 1)
+        .then_some(FuzzySig::Prefix1(edges.first[0]));
+    [p4, s4, fll, p3, s3, p2, s2, p1]
+}
+
+/// Extract up to 10 lowercased query signatures (most specific first, including
+/// length ± 1 `FirstLastLen` probes for single-character insertions/deletions).
+fn fuzzy_query_signatures(edges: &KeyEdges) -> [Option<FuzzySig>; 10] {
+    let len_u8 = edges.char_len.min(u8::MAX as usize) as u8;
+    let p4 = (edges.first_len == 4).then_some(FuzzySig::Prefix4(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+        edges.first[3],
+    ));
+    let s4 = (edges.tail_len == 4).then_some(FuzzySig::Suffix4(
+        edges.tail[3],
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let has_ends = edges.char_len >= 2 && edges.first_len >= 1 && edges.tail_len >= 1;
+    let fll_eq = has_ends.then_some(FuzzySig::FirstLastLen(
+        edges.first[0],
+        edges.tail[0],
+        len_u8,
+    ));
+    let fll_minus =
+        (has_ends && edges.char_len >= 3 && edges.char_len < u8::MAX as usize).then_some(
+            FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8 - 1),
+        );
+    let fll_plus = (has_ends && edges.char_len + 1 < u8::MAX as usize).then_some(
+        FuzzySig::FirstLastLen(edges.first[0], edges.tail[0], len_u8 + 1),
+    );
+    let p3 = (edges.first_len >= 3).then_some(FuzzySig::Prefix3(
+        edges.first[0],
+        edges.first[1],
+        edges.first[2],
+    ));
+    let s3 = (edges.tail_len >= 3).then_some(FuzzySig::Suffix3(
+        edges.tail[2],
+        edges.tail[1],
+        edges.tail[0],
+    ));
+    let p2 = (edges.first_len >= 2).then_some(FuzzySig::Prefix2(edges.first[0], edges.first[1]));
+    let s2 = (edges.tail_len >= 2).then_some(FuzzySig::Suffix2(edges.tail[1], edges.tail[0]));
+    let p1 = (edges.char_len >= 1 && edges.char_len <= 2 && edges.first_len >= 1)
+        .then_some(FuzzySig::Prefix1(edges.first[0]));
+    [p4, s4, fll_eq, fll_minus, fll_plus, p3, s3, p2, s2, p1]
 }
 
 #[derive(Clone, Debug, Default)]
@@ -576,55 +740,76 @@ impl ObjectSchemaConfig {
     }
 
     /// Shortlist up to [`FUZZY_CANDIDATE_CAP`] property slots sharing a
-    /// prefix or suffix signature with `key`. Returns `(slots, incomplete)`
-    /// where `incomplete` is true if any consulted bucket overflowed
-    /// [`FUZZY_BUCKET_CAP`] or the candidate cap was reached.
-    fn fuzzy_candidates(&self, key: &str) -> (Vec<usize>, bool) {
+    /// discriminating prefix, suffix, first/last+length, or short-key
+    /// signature with `key`. Non-truncated buckets are collected first so
+    /// high-cardinality prefixes never crowd out specific matches.
+    fn fuzzy_candidates(&self, key: &str) -> FuzzyShortlist {
         {
             let mut cache = self.fuzzy_index.borrow_mut();
             if cache.is_none() {
                 let mut buckets: HashMap<FuzzySig, FuzzyBucket> =
-                    HashMap::with_capacity(self.properties.len());
+                    HashMap::with_capacity(self.properties.len() * 2);
+                let mut short_keys = FuzzyBucket::default();
                 for (slot, (name, _)) in self.properties.iter().enumerate() {
-                    for sig in fuzzy_key_signatures(name).into_iter().flatten() {
-                        let bucket = buckets.entry(sig).or_default();
-                        if bucket.slots.len() < FUZZY_BUCKET_CAP {
-                            bucket.slots.push(slot);
-                        } else {
-                            bucket.truncated = true;
-                        }
+                    let edges = extract_key_edges(name);
+                    if edges.char_len >= 1 && edges.char_len <= 2 {
+                        short_keys.push(slot);
+                    }
+                    for sig in fuzzy_index_signatures(&edges).into_iter().flatten() {
+                        buckets.entry(sig).or_default().push(slot);
                     }
                 }
-                *cache = Some(FuzzyKeyIndex { buckets });
+                *cache = Some(FuzzyKeyIndex {
+                    buckets,
+                    short_keys,
+                });
             }
         }
         let index = self.fuzzy_index.borrow();
         let Some(index) = index.as_ref() else {
-            return (Vec::new(), false);
+            return FuzzyShortlist::default();
         };
-        let mut candidates = Vec::new();
-        let mut incomplete = false;
-        for sig in fuzzy_key_signatures(key).into_iter().flatten() {
+        let edges = extract_key_edges(key);
+        let sigs = fuzzy_query_signatures(&edges);
+        let include_short = edges.char_len >= 1 && edges.char_len <= 2;
+
+        let mut shortlist = FuzzyShortlist::default();
+
+        // Pass 1: non-truncated (complete) buckets first so discriminating
+        // signatures are never crowded out by an overflowing prefix bucket.
+        for sig in sigs.into_iter().flatten() {
             if let Some(bucket) = index.buckets.get(&sig) {
-                if bucket.truncated {
-                    incomplete = true;
-                }
-                for &slot in &bucket.slots {
-                    if !candidates.contains(&slot) {
-                        if candidates.len() >= FUZZY_CANDIDATE_CAP {
-                            incomplete = true;
-                            break;
-                        }
-                        candidates.push(slot);
-                    }
-                }
+                shortlist.push_bucket(bucket, true);
             }
-            if candidates.len() >= FUZZY_CANDIDATE_CAP {
+            if shortlist.complete_cap_hit {
                 break;
             }
         }
-        candidates.sort_unstable();
-        (candidates, incomplete)
+        if !shortlist.complete_cap_hit && include_short && !index.short_keys.slots.is_empty() {
+            shortlist.push_bucket(&index.short_keys, true);
+        }
+
+        // Pass 2: fill any remaining budget from truncated buckets so rivals
+        // and report-only suggestions still surface on crowded namespaces.
+        if shortlist.candidates.len() < FUZZY_CANDIDATE_CAP {
+            for sig in sigs.into_iter().flatten() {
+                if let Some(bucket) = index.buckets.get(&sig) {
+                    shortlist.push_bucket(bucket, false);
+                }
+                if shortlist.candidates.len() >= FUZZY_CANDIDATE_CAP {
+                    break;
+                }
+            }
+            if shortlist.candidates.len() < FUZZY_CANDIDATE_CAP
+                && include_short
+                && !index.short_keys.slots.is_empty()
+            {
+                shortlist.push_bucket(&index.short_keys, false);
+            }
+        }
+
+        shortlist.candidates.sort_unstable_by_key(|c| c.slot);
+        shortlist
     }
 }
 
@@ -2158,24 +2343,24 @@ impl SchemaRepairer {
         }
 
         // For small schemas (`<= FUZZY_LINEAR_MAX`), scan every property.
-        // For wide schemas, consult the lazy bounded prefix/suffix candidate
-        // index so each unknown key evaluates at most `FUZZY_CANDIDATE_CAP`
-        // candidates (O(1) per key instead of O(properties) per key), even
-        // when no `deadline_ms` was supplied.
-        let (candidate_slots, shortlist_incomplete): (Option<Vec<usize>>, bool) =
+        // For wide schemas, consult the lazy bounded signature index so each
+        // unknown key evaluates at most `FUZZY_CANDIDATE_CAP` candidates
+        // (O(1) per key instead of O(properties) per key), even when no
+        // `deadline_ms` was supplied.
+        let (candidate_slots, complete_cap_hit): (Option<Vec<FuzzyCandidate>>, bool) =
             if config.properties.len() <= FUZZY_LINEAR_MAX {
                 (None, false)
             } else {
-                let (slots, truncated) = config.fuzzy_candidates(key);
-                if slots.is_empty() {
+                let shortlist = config.fuzzy_candidates(key);
+                if shortlist.candidates.is_empty() {
                     return Ok(Ladder::Nothing);
                 }
-                (Some(slots), truncated)
+                (Some(shortlist.candidates), shortlist.complete_cap_hit)
             };
 
-        let mut best: Option<(usize, f64)> = None;
-        let mut second: f64 = -1.0;
-        let mut score_slot = |slot: usize| -> Result<(), String> {
+        let mut best: Option<(usize, f64, bool)> = None;
+        let mut second: Option<f64> = None;
+        let mut score_slot = |slot: usize, from_complete_bucket: bool| -> Result<(), String> {
             self.force_deadline_check();
             self.check_deadline()?;
             let prop = &config.properties[slot].0;
@@ -2208,13 +2393,13 @@ impl SchemaRepairer {
                 }
             };
             match best {
-                None => best = Some((slot, score)),
-                Some((_, top)) if score > top => {
-                    second = top;
-                    best = Some((slot, score));
+                None => best = Some((slot, score, from_complete_bucket)),
+                Some((_, top, _)) if score > top => {
+                    second = Some(top);
+                    best = Some((slot, score, from_complete_bucket));
                 }
-                Some(_) if score > second => {
-                    second = score;
+                Some(_) if second.is_none_or(|runner_up| score > runner_up) => {
+                    second = Some(score);
                 }
                 _ => {}
             }
@@ -2224,12 +2409,12 @@ impl SchemaRepairer {
         match candidate_slots {
             None => {
                 for slot in 0..config.properties.len() {
-                    score_slot(slot)?;
+                    score_slot(slot, true)?;
                 }
             }
-            Some(slots) => {
-                for slot in slots {
-                    score_slot(slot)?;
+            Some(candidates) => {
+                for candidate in candidates {
+                    score_slot(candidate.slot, candidate.from_complete_bucket)?;
                 }
             }
         }
@@ -2240,19 +2425,23 @@ impl SchemaRepairer {
         self.force_deadline_check();
         self.check_deadline()?;
 
-        let winner = match best {
-            Some((slot, top)) if second >= 0.0 => {
-                if top >= TYPO_REMAP_MIN && top - second > TYPO_REMAP_MARGIN {
-                    Some((&config.properties[slot].0, top))
-                } else {
-                    None
-                }
+        let winner = match (best, second) {
+            (Some((slot, top, complete)), Some(runner_up))
+                if top >= TYPO_REMAP_MIN && top - runner_up > TYPO_REMAP_MARGIN =>
+            {
+                Some((&config.properties[slot].0, complete))
             }
-            Some((slot, top)) if top >= TYPO_REMAP_MIN => Some((&config.properties[slot].0, top)),
+            // A single evaluated candidate (either a 1-property schema or a
+            // unique signature hit) has no runner-up to beat; auto-remap still
+            // requires `winner_complete && !complete_cap_hit` below.
+            (Some((slot, top, complete)), None) if top >= TYPO_REMAP_MIN => {
+                Some((&config.properties[slot].0, complete))
+            }
             _ => None,
         };
-        if let Some((target, _)) = winner {
-            if !shortlist_incomplete
+        if let Some((target, winner_complete)) = winner {
+            if winner_complete
+                && !complete_cap_hit
                 && !entries.contains(target)
                 && self.remap_allowed(target, &config.required, config)
             {
@@ -2261,7 +2450,7 @@ impl SchemaRepairer {
             return Ok(Ladder::Suggest(target.clone()));
         }
         // Below the remap bar: still offer the best candidate as a hint.
-        if let Some((slot, score)) = best
+        if let Some((slot, score, _)) = best
             && score >= SUGGEST_MIN
         {
             return Ok(Ladder::Suggest(config.properties[slot].0.clone()));
@@ -5919,18 +6108,20 @@ mod tests {
         ]);
         let config = object_schema_config(&schema);
         // Every unknown key query is strictly capped at FUZZY_CANDIDATE_CAP.
-        let (crowded_slots, crowded_incomplete) = config.fuzzy_candidates("field_9999");
-        assert!(crowded_slots.len() <= FUZZY_CANDIDATE_CAP);
-        assert!(crowded_incomplete);
+        let crowded = config.fuzzy_candidates("field_9999");
+        assert!(crowded.candidates.len() <= FUZZY_CANDIDATE_CAP);
+        assert!(crowded.any_truncated);
 
-        // A unique namespace typo still finds its exact target without overflow
-        // and remaps cleanly even on a >FUZZY_LINEAR_MAX schema.
-        let (unique_slots, unique_incomplete) = config.fuzzy_candidates("user_emial");
-        assert!(!unique_incomplete);
+        // A unique namespace typo still finds its exact target from a complete
+        // bucket and remaps cleanly even on a >FUZZY_LINEAR_MAX schema.
+        let unique = config.fuzzy_candidates("user_emial");
+        assert!(!unique.any_truncated);
+        assert!(!unique.complete_cap_hit);
         assert!(
-            unique_slots
+            unique
+                .candidates
                 .iter()
-                .any(|&slot| config.properties[slot].0 == "user_email")
+                .any(|c| { c.from_complete_bucket && config.properties[c.slot].0 == "user_email" })
         );
 
         let r = SchemaRepairer::new(schema.clone(), false, true, NumericLocale::Auto).unwrap();
@@ -5952,6 +6143,61 @@ mod tests {
                 ("user_email", Value::Str("a@b.c".into())),
             ])
         );
+    }
+
+    #[test]
+    fn wide_schema_crowded_prefix_does_not_veto_clear_winner_and_handles_short_keys() {
+        for sibling_count in [16usize, 17, 30] {
+            let mut props: Vec<(String, Value)> = (0..70)
+                .map(|i| {
+                    (
+                        format!("unrelated_{i:02}"),
+                        obj(vec![("type", Value::Str("integer".into()))]),
+                    )
+                })
+                .collect();
+            // Put the other `is_*` siblings BEFORE `is_active` so schema-order
+            // truncation on Prefix2("is")/Prefix3("is_") would have evicted
+            // `is_active` without finer signatures.
+            for i in 0..(sibling_count - 1) {
+                props.push((
+                    format!("is_flag_{i:02}"),
+                    obj(vec![("type", Value::Str("boolean".into()))]),
+                ));
+            }
+            props.push((
+                "is_active".to_string(),
+                obj(vec![("type", Value::Str("boolean".into()))]),
+            ));
+            props.push((
+                "ab".to_string(),
+                obj(vec![("type", Value::Str("string".into()))]),
+            ));
+            let schema = obj(vec![
+                ("type", Value::Str("object".into())),
+                ("properties", Value::Object(props)),
+                ("additionalProperties", Value::Bool(false)),
+            ]);
+            let r = SchemaRepairer::new(schema.clone(), false, false, NumericLocale::Auto).unwrap();
+            let out = r
+                .repair_value(
+                    obj(vec![
+                        ("is_actve", Value::Bool(true)),
+                        ("a", Value::Str("ok".into())),
+                    ]),
+                    &schema,
+                    "$",
+                )
+                .unwrap();
+            assert_eq!(
+                out,
+                obj(vec![
+                    ("is_active", Value::Bool(true)),
+                    ("ab", Value::Str("ok".into())),
+                ]),
+                "sibling_count={sibling_count} dropped or failed to remap clear winner"
+            );
+        }
     }
 
     #[test]

@@ -413,6 +413,58 @@ class TestStructureGates:
                 assert to_markdown(data=deck, backend=backend) == ("pptx", "")
                 assert to_text(data=deck, backend=backend) == ("pptx", "")
 
+    def test_zero_slide_pptx_with_dangling_slide_relationship_refuses(self) -> None:
+        """A corrupt PPTX whose ``<p:sldIdLst>`` is absent/empty while
+        ``ppt/_rels/presentation.xml.rels`` still declares a slide relationship
+        targeting a missing slide part must refuse rather than silently return
+        empty output."""
+        import io
+
+        ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        pres_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        pres_ct = (
+            "application/vnd.openxmlformats-officedocument"
+            ".presentationml.presentation.main+xml"
+        )
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                f'<?xml version="1.0"?><Types xmlns="{ct_ns}">'
+                '<Default Extension="rels" '
+                'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                f'<Override PartName="/ppt/presentation.xml" ContentType="{pres_ct}"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                f'<?xml version="1.0"?><Relationships xmlns="{rels_ns}">'
+                f'<Relationship Id="rId1" Type="{rel_ns}/officeDocument" '
+                'Target="ppt/presentation.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "ppt/presentation.xml",
+                f'<?xml version="1.0"?><p:presentation xmlns:p="{pres_ns}" xmlns:r="{rel_ns}"/>',
+            )
+            zf.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                f'<?xml version="1.0"?><Relationships xmlns="{rels_ns}">'
+                f'<Relationship Id="rId1" Type="{rel_ns}/slide" Target="slides/slide1.xml"/>'
+                "</Relationships>",
+            )
+        corrupt = buf.getvalue()
+
+        for backend in ("auto", "anydoc"):
+            with pytest.raises(ValueError):
+                to_markdown(data=corrupt, backend=backend)
+            with pytest.raises(ValueError):
+                to_text(data=corrupt, backend=backend)
+
     def test_oxide_xlsx_sparse_columns_stay_compact(self) -> None:
         """An XLSX sheet with cells only at column XFD (16,384) must not
         amplify into tens of megabytes of empty GFM table padding on
