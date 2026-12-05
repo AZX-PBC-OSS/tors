@@ -151,12 +151,30 @@ pub(crate) fn shingle_hashes(text: &str, width: usize) -> Vec<u64> {
     hashes
 }
 
+/// The order contract every raw `&[u64]` shingle slice in this module
+/// carries: strictly ascending, which also excludes duplicates
+/// (`w[0] == w[1]` fails `w[0] < w[1]`). Production callers get it from
+/// `shingle_hashes`' final `sort_unstable(); dedup()`; the type system
+/// cannot see it, so debug and test builds assert it at the entry points
+/// (zero release cost) instead of letting a malformed slice corrupt a
+/// two-pointer merge silently.
+fn strictly_ascending(slice: &[u64]) -> bool {
+    slice.windows(2).all(|w| w[0] < w[1])
+}
+
 /// The shared scoring core of both set similarities: the intersection
 /// size of two ascending deduplicated shingle vectors (a two-pointer
 /// merge, one machine-word compare per step). The callers supply the
 /// degenerate-case conventions (which differ: see below), this only
-/// counts.
+/// counts. Both operands must be strictly ascending
+/// ([`strictly_ascending`]); the assert lives here rather than in
+/// [`set_jaccard`]/[`set_dice`] so their empty-set conventions never
+/// scan a slice twice.
 fn intersection_size(a: &[u64], b: &[u64]) -> usize {
+    debug_assert!(
+        strictly_ascending(a) && strictly_ascending(b),
+        "intersection_size requires strictly ascending deduplicated slices"
+    );
     let (mut i, mut j, mut inter) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -384,8 +402,15 @@ impl Fingerprint {
 /// two-pointer merge with the `needed` early accept and the
 /// remaining-elements early abort. The comparison is the same rounded
 /// f64 division [`set_jaccard`] makes, so this is the exact
-/// `Jaccard >= threshold` predicate, not an approximation of it.
+/// `Jaccard >= threshold` predicate, not an approximation of it. Both
+/// operands must be strictly ascending ([`strictly_ascending`]),
+/// asserted before every early return so a malformed slice is never
+/// masked by a degenerate-case exit.
 fn shingle_sets_are_duplicate(a: &[u64], b: &[u64], threshold: f64) -> bool {
+    debug_assert!(
+        strictly_ascending(a) && strictly_ascending(b),
+        "shingle_sets_are_duplicate requires strictly ascending deduplicated slices"
+    );
     // Jaccard is never negative, so threshold 0.0 admits every pair —
     // including the empty/non-empty case — without touching the vectors.
     if threshold == 0.0 {
@@ -581,15 +606,36 @@ fn dedup_pairs(fingerprints: &[Fingerprint], threshold: f64) -> DedupOutcome {
 /// candidate once. `threshold == 0.0` is the degenerate every-pair-matches
 /// case, decided directly.
 fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
+    dedup_shingles_counted(sets, threshold).0
+}
+
+/// [`dedup_shingles`] with the candidate-evaluation count the prefix
+/// filter's deterministic verification needs: the `usize` counts the
+/// [`shingle_sets_are_duplicate`] calls the sweep let through — zero on
+/// a disjoint corpus (the filter skipped every pair), exactly one per
+/// dropped document on an all-duplicates corpus. Debug builds assert
+/// every input slice is strictly ascending ([`strictly_ascending`]),
+/// the third raw-slice entry point the contract covers.
+fn dedup_shingles_counted(sets: &[Vec<u64>], threshold: f64) -> (DedupOutcome, usize) {
+    for set in sets {
+        debug_assert!(
+            strictly_ascending(set),
+            "dedup_shingles requires strictly ascending deduplicated shingle vectors"
+        );
+    }
+    let mut evaluations = 0usize;
     let mut kept: Vec<usize> = Vec::new();
     let mut dropped: Vec<usize> = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     if sets.is_empty() {
-        return DedupOutcome {
-            kept,
-            dropped,
-            groups,
-        };
+        return (
+            DedupOutcome {
+                kept,
+                dropped,
+                groups,
+            },
+            evaluations,
+        );
     }
     if threshold == 0.0 {
         // Jaccard is at least 0 for every pair, and the empty-set
@@ -598,11 +644,14 @@ fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
         kept.push(0);
         groups.push((0..sets.len()).collect());
         dropped.extend(1..sets.len());
-        return DedupOutcome {
-            kept,
-            dropped,
-            groups,
-        };
+        return (
+            DedupOutcome {
+                kept,
+                dropped,
+                groups,
+            },
+            evaluations,
+        );
     }
     // Prefix shingle -> ascending kept representatives holding it.
     let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -645,6 +694,7 @@ fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
                     continue;
                 }
                 seen[ki] = stamp;
+                evaluations += 1;
                 if shingle_sets_are_duplicate(set, &sets[kept[ki]], threshold) {
                     best_ki = Some(ki);
                 }
@@ -665,11 +715,14 @@ fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
             }
         }
     }
-    DedupOutcome {
-        kept,
-        dropped,
-        groups,
-    }
+    (
+        DedupOutcome {
+            kept,
+            dropped,
+            groups,
+        },
+        evaluations,
+    )
 }
 
 #[cfg(test)]
@@ -904,6 +957,41 @@ mod tests {
     #[should_panic(expected = "outside [0, 1]")]
     fn dedup_core_asserts_the_threshold_bounds() {
         let _ = dedup_near_dup(&["a b c".to_string()], 1.5, DedupMethod::SimHash);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "intersection_size requires strictly ascending")]
+    fn intersection_size_rejects_unsorted_slice_in_debug() {
+        let _ = intersection_size(&[2, 1], &[1, 2]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "intersection_size requires strictly ascending")]
+    fn intersection_size_rejects_duplicate_slice_in_debug() {
+        let _ = intersection_size(&[1, 2], &[1, 1]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "shingle_sets_are_duplicate requires strictly ascending")]
+    fn shingle_sets_are_duplicate_rejects_unsorted_slice_in_debug() {
+        let _ = shingle_sets_are_duplicate(&[2, 1], &[1, 2], 0.9);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "shingle_sets_are_duplicate requires strictly ascending")]
+    fn shingle_sets_are_duplicate_rejects_duplicate_slice_in_debug() {
+        let _ = shingle_sets_are_duplicate(&[1, 2], &[1, 1], 0.9);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "dedup_shingles requires strictly ascending")]
+    fn shingle_prefix_sweep_rejects_unsorted_sets_before_threshold_fast_path() {
+        let _ = dedup_shingles(&[vec![2, 1]], 0.0);
     }
 
     #[test]
@@ -1176,6 +1264,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shingle_prefix_filter_evaluations_counted_deterministically() {
+        // The prefix filter's "a disjoint corpus's sweep is linear" claim,
+        // pinned by COUNTING the `shingle_sets_are_duplicate` evaluations —
+        // the count is exact and load-independent, where a wall-clock
+        // ratio is neither. Both directions, so the counter cannot
+        // pass vacuously:
+        //
+        // Zero control: a disjoint corpus (unique vocabulary per row, so no
+        // shared shingle) never reaches the pair scorer — 0 evaluations,
+        // every document kept. Deleting the prefix filter makes this read
+        // C(n, 2) instead.
+        let disjoint: Vec<String> = (0..12)
+            .map(|i| format!("doc{i}_w_a doc{i}_w_b doc{i}_w_c doc{i}_w_d"))
+            .collect();
+        let sets: Vec<Vec<u64>> = disjoint
+            .iter()
+            .map(|text| shingle_hashes(text, SHINGLE_WIDTH))
+            .collect();
+        let (out, evaluations) = dedup_shingles_counted(&sets, 0.9);
+        assert_eq!(evaluations, 0, "a disjoint corpus must score no pairs");
+        assert_eq!(out.kept, (0..12).collect::<Vec<_>>());
+        assert!(out.dropped.is_empty());
+
+        // Positive control, the duplicate direction: N identical documents
+        // at threshold 0.9 — each later document probes the one kept
+        // representative's prefix, is scored exactly once, and drops
+        // without posting, so the count is exactly N - 1.
+        let identical: Vec<Vec<u64>> = std::iter::repeat_n(vec![1, 2, 3, 4], 5).collect();
+        let (out, evaluations) = dedup_shingles_counted(&identical, 0.9);
+        assert_eq!(evaluations, 4);
+        assert_eq!(out.kept, vec![0]);
+        assert_eq!(out.dropped, vec![1, 2, 3, 4]);
+
+        // Positive control, the REJECTED direction: a shared prefix hash
+        // that reaches the scorer but fails the threshold must count too —
+        // the counter increments on every `shingle_sets_are_duplicate`
+        // call, not only the merging ones. With `prefix_len(4, 0.9) = 1`
+        // (only the lowest hash is indexed) the ascending sets
+        // [1,2,3,4] and [1,2,3,5] share that hash, score J = 3/5 = 0.6,
+        // and are NOT duplicates: exactly one evaluation, all three kept.
+        let shared_prefix = vec![vec![1, 2, 3, 4], vec![1, 2, 3, 5], vec![10, 11, 12, 13]];
+        let (out, evaluations) = dedup_shingles_counted(&shared_prefix, 0.9);
+        assert_eq!(evaluations, 1);
+        assert_eq!(out.kept, vec![0, 1, 2]);
+        assert!(out.dropped.is_empty());
     }
 
     #[test]

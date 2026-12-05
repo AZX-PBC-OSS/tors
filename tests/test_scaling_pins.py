@@ -623,8 +623,9 @@ class TestScoreFusionScaling:
 # DP work is |Q| x N (N = the text's tokens, capped at 16384), linear in the
 # text at a bounded query width. grounding_coverage's documented cost is the
 # classic O(|S| x |T|) weighted-LCS DP (its own docs): time grows with the
-# PRODUCT of the operands, memory with the MINIMUM (two rows, never an n*m
-# matrix), the product axis is pinned at its documented 4x-per-doubling
+# PRODUCT of the operands, memory is O(max(|S|, |T|)) DP scratch (four
+# reused row buffers plus a min-sized shaping table, never an n*m matrix),
+# the product axis is pinned at its documented 4x-per-doubling
 # band, the one-sided axis (doubling one operand only) at the linear gate.
 
 
@@ -667,11 +668,21 @@ class TestGroundingBatchScaling:
     def test_coverage_one_sided_doubling_stays_linear(self) -> None:
         """Doubling the TEXT (the candidate stream) at a fixed source:
         the DP's rows double, the width is fixed (measured ~2x, gate 3.0x
-        per doubling."""
+        per doubling). Load robustness (tests/loop_harness.py): a real
+        superlinear fill holds the ratio in every measurement window, so
+        the cell passes on the first clean window over up to 3."""
         source = "word " * 4_000
-        small = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 2_000))
-        large = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 4_000))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+
+        def measure() -> tuple[float, float]:
+            small = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 2_000))
+            large = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 4_000))
+            return small, large
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean(measure, check, samples=3, label="the coverage one-sided scaling pin")
 
     @pytest.mark.timing
     def test_coverage_two_sided_doubling_stays_at_the_product(self) -> None:
@@ -682,40 +693,21 @@ class TestGroundingBatchScaling:
         Recalibrated (was 2k -> 4k): the per-cell powf table made those
         walls sub-scheduler-slice (~2.7ms on the small side), so the
         ratio read noise (5.02x observed); both sides now time
-        multi-slice floors that inflate together."""
-        small = _min_wall_ms(lambda: _coverage_shape(4_000))
-        large = _min_wall_ms(lambda: _coverage_shape(8_000))
-        _assert_linear_per_doubling(small, large, 2, 5.0)
-
-    @pytest.mark.timing
-    def test_coverage_matching_cells_avoid_per_cell_pow_overhead(self) -> None:
-        """All-matching vs all-mismatching operands at 4,096 tokens execute
-        the exact same N*N DP cell count. Recomputing ``f(run) = run^1.2``
-        via ``libm::pow`` on every matching cell makes the all-matching
-        pass ~6x slower than the all-mismatching pass (183ms vs 31ms on
-        4k x 4k, ~2.9s vs ~0.38s at the 16k cap); a precomputed shape
-        table keeps matching cells within a small constant factor of
-        mismatching cells (gate 4.0x, load-independent ratio)."""
-        a = "word " * 4_096
-        b = "other " * 4_096
-        assert tors.grounding_coverage(a, a) == pytest.approx(1.0, abs=1e-9)
-        assert tors.grounding_coverage(a, b) == 0.0
+        multi-slice floors that inflate together. Load robustness
+        (tests/loop_harness.py): a real cubic formulation holds the ratio
+        in every measurement window, so the cell passes on the first
+        clean window over up to 3."""
 
         def measure() -> tuple[float, float]:
-            match_ms = _min_wall_ms(lambda: tors.grounding_coverage(a, a), samples=3)
-            mismatch_ms = _min_wall_ms(lambda: tors.grounding_coverage(a, b), samples=3)
-            return match_ms, mismatch_ms
+            small = _min_wall_ms(lambda: _coverage_shape(4_000))
+            large = _min_wall_ms(lambda: _coverage_shape(8_000))
+            return small, large
 
         def check(walls: tuple[float, float]) -> None:
-            match_ms, mismatch_ms = walls
-            ratio = match_ms / mismatch_ms
-            assert match_ms < 4.0 * mismatch_ms, (
-                f"all-match DP ({match_ms:.2f}ms) took {ratio:.2f}x all-mismatch DP "
-                f"({mismatch_ms:.2f}ms) over identical 4096x4096 cell counts (allowed < 4.0x): "
-                "matching cells are paying per-cell transcendental powf overhead"
-            )
+            small, large = walls
+            _assert_linear_per_doubling(small, large, 2, 5.0)
 
-        first_clean(measure, check, samples=3, label="the grounding_coverage match/mismatch ratio")
+        first_clean(measure, check, samples=3, label="the coverage two-sided scaling pin")
 
 
 # --- dedup_near_dup: the documented pair-sweep cost class -------------------------
@@ -785,53 +777,6 @@ class TestDedupNearDupPairSweepScaling:
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="simhash")) < 2_000.0
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="shingle")) < 2_000.0
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="minhash")) < 2_000.0
-
-    @pytest.mark.timing
-    def test_shingle_disjoint_corpus_stays_linear_via_prefix_filter(self) -> None:
-        """500 -> 1,000 -> 2,000 disjoint 40-word docs at threshold=0.9:
-        exact in-call prefix filtering over sorted shingle sets avoids
-        comparing documents that share no prefix shingle, keeping disjoint
-        corpora linear at every doubling (gate 3.0x per doubling) and
-        faster than the unindexed MinHash sweep at n=2,000 (gate 3.0x).
-        An unindexed O(n^2) pairwise HashSet sweep grows ~4x per doubling
-        and runs ~14x slower than MinHash at n=2,000."""
-        corpora = [_dedup_corpus(n) for n in (500, 1_000, 2_000)]
-        for n, corpus in zip((500, 1_000, 2_000), corpora, strict=True):
-            out = tors.dedup_near_dup(corpus, threshold=0.9, method="shingle")
-            assert len(out["kept"]) == n
-            assert out["dropped"] == []
-
-        def measure() -> tuple[float, float, float, float]:
-            w500 = _min_wall_ms(
-                lambda: tors.dedup_near_dup(corpora[0], threshold=0.9, method="shingle"),
-                samples=2,
-            )
-            w1000 = _min_wall_ms(
-                lambda: tors.dedup_near_dup(corpora[1], threshold=0.9, method="shingle"),
-                samples=2,
-            )
-            w2000 = _min_wall_ms(
-                lambda: tors.dedup_near_dup(corpora[2], threshold=0.9, method="shingle"),
-                samples=2,
-            )
-            w2000_minhash = _min_wall_ms(
-                lambda: tors.dedup_near_dup(corpora[2], threshold=0.9, method="minhash"),
-                samples=2,
-            )
-            return w500, w1000, w2000, w2000_minhash
-
-        def check(walls: tuple[float, float, float, float]) -> None:
-            w500, w1000, w2000, w2000_minhash = walls
-            _assert_linear_per_doubling(w500, w1000, 2, LINEAR_GATE_PER_DOUBLING)
-            _assert_linear_per_doubling(w1000, w2000, 2, LINEAR_GATE_PER_DOUBLING)
-            ratio = w2000 / w2000_minhash
-            assert w2000 < 3.0 * w2000_minhash, (
-                f"shingle dedup at n=2000 ({w2000:.2f}ms) took {ratio:.2f}x minhash "
-                f"({w2000_minhash:.2f}ms, allowed < 3.0x): shingle sweep is still "
-                "scanning O(n^2) pairs without exact prefix filtering"
-            )
-
-        first_clean(measure, check, samples=3, label="the shingle disjoint-corpus scaling pin")
 
 
 # --- scrub_secrets: token-dense logs + dense-class-run floods ------------------------

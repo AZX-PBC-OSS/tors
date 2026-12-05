@@ -1473,8 +1473,9 @@ def is_grounded(
 # f64 rounding of the DP's accumulation, within 1e-9); disjoint, token-free,
 # or empty operands are exactly 0.0 (TRACe's ratio is 0/0 there; 0.0 is the
 # conservative reading). Cost: the classic
-# weighted-LCS DP, O(|S|*|T|) time with O(min(|S|, |T|)) memory (two rows,
-# never an n*m matrix); at most the first 16384 tokens of each operand are
+# weighted-LCS DP, O(|S|*|T|) time with O(max(|S|, |T|)) DP scratch memory
+# (four reused row buffers plus a min-sized shaping table, never an n*m
+# matrix); at most the first 16384 tokens of each operand are
 # scanned, the denominator being the source tokens actually scanned.
 #
 # GIL note: the two argument borrows under the GIL, the whole

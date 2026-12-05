@@ -87,9 +87,11 @@ pub fn is_grounded(
 /// whether the information was genuinely used.
 ///
 /// GIL model: the two argument borrows under the GIL, the whole
-/// tokenize/intern/score pass (O(|S|·|T|) time, O(min(|S|, |T|)) memory,
-/// two rows, never an n·m matrix; each operand capped at its first 16384
-/// tokens) under one `py.detach`; the residue is a single float.
+/// tokenize/intern/score pass (O(|S|·|T|) time, O(max(|S|, |T|)) DP
+/// scratch — four reused row buffers, ≤ ~512 KiB at the 16384-token cap,
+/// plus a min-sized shaping table, ≤ ~128 KiB — never an n·m matrix;
+/// each operand capped at its first 16384 tokens) under one `py.detach`;
+/// the residue is a single float.
 #[pyfunction(signature = (source, text))]
 pub fn grounding_coverage(py: Python<'_>, source: &str, text: &str) -> f64 {
     py.detach(|| grounded_impl::grounding_coverage(source, text))

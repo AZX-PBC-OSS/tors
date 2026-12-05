@@ -12,10 +12,12 @@
 //! (the 10k row is ~50M pair checks — seconds, sampled sparingly), while
 //! the shingle and minhash methods stop at 1k (this corpus's shared body
 //! makes almost every shingle-method pair a candidate — the section's
-//! shared-head worst case for the in-call prefix filter — so a pair check
-//! is a set merge / signature zip at ~50x the popcount's cost, and 10k
-//! would be tens of seconds per iteration). The worst-case wall itself is
-//! pinned with an explicit budget in `tests/test_scaling_pins.py`.
+//! shared hash prefix worst case for the in-call prefix filter, which
+//! indexes the lowest `prefix_len` sorted XXH64 shingle hashes, not the
+//! textual head — so a pair check is a set merge / signature zip at ~50x
+//! the popcount's cost, and 10k would be tens of seconds per iteration).
+//! The worst-case wall itself is pinned with an explicit budget in
+//! `tests/test_scaling_pins.py`.
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no near-dup bench cell
 // (the shingle pass is normalization-shape-insensitive to first order:

@@ -716,7 +716,7 @@ class TestGilClaimAudit:
 
 # ---------------------------------------------------------------------------
 # Performance cliffs: 100k single-token sentences vs one 100k-token
-# sentence; VmHWM guards pin the two-row memory class.
+# sentence; VmHWM guards pin the linear row-buffer memory class.
 # ---------------------------------------------------------------------------
 
 
@@ -734,23 +734,23 @@ class TestPerformanceCliffs:
         assert len(res["sentences"]) == 100_000
         assert res["score"] > 0.9
 
-    def test_one_100k_token_sentence_memory_stays_two_rows(self):
-        """The claimed two-row DP must keep peak RSS flat on the
+    def test_one_100k_token_sentence_memory_stays_row_buffered(self):
+        """The claimed rolling row buffers must keep peak RSS flat on the
         one-giant-sentence shape (a materialized matrix would be ~GBs)."""
         hwm, hwm_source = _child_hwm(
             "r = tors.ground_sentences('word ' * 100_000, 'word')",
             timeout=60.0,
         )
         peak_rss.skip_unmeasurable_peak(hwm_source)
-        assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the two-row class"
+        assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the row-buffer class"
 
-    def test_coverage_at_both_caps_memory_is_two_rows(self):
+    def test_coverage_at_both_caps_memory_stays_row_buffered(self):
         hwm, hwm_source = _child_hwm(
             "r = tors.grounding_coverage('word ' * 16_384, 'word ' * 16_384)",
             timeout=120.0,
         )
         peak_rss.skip_unmeasurable_peak(hwm_source)
-        assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the two-row class"
+        assert hwm < 200_000, f"peak {hwm / 1024:.0f} MiB: not the row-buffer class"
 
     @pytest.mark.timing
     def test_ground_sentences_wall_scaling_is_linear(self):
@@ -1329,36 +1329,39 @@ class TestGilConcurrent:
         regression dirties every sample."""
         big = _unit(212_000)  # ~8.5MB, token-capped at 16384 per operand
 
-        def measure() -> tuple[float, float, float, float]:
-            # A fresh single-call reference per sample keeps both the flat-gap
-            # bound and the "work really ran" floor calibrated to this host and
-            # to the current DP speed (a fixed multi-second floor went stale
-            # when the per-cell powf table landed).
-            single_gap, single_wall = asyncio.run(
-                _gap_and_wall(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
-            )
-            worst, wall = asyncio.run(
-                _gap_and_wall(
-                    lambda: asyncio.gather(
+        # One single-call reference for the flat-gap bound, calibrated to
+        # this host and the current DP speed, taken OUTSIDE the retried
+        # samples (a fixed multi-second floor went stale when the per-cell
+        # powf table landed).
+        single_gap, _ = asyncio.run(
+            _gap_and_wall(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
+        )
+
+        def measure() -> tuple[float, float, float, list[float]]:
+            scores: list[float] = []
+
+            async def run_concurrent() -> None:
+                scores.extend(
+                    await asyncio.gather(
                         *(asyncio.to_thread(tors.grounding_coverage, big, big) for _ in range(4))
                     )
                 )
-            )
-            return worst, wall, single_gap, single_wall
 
-        def check(measured: tuple[float, float, float, float]) -> None:
-            worst, wall, single_gap, single_wall = measured
-            # The work really ran: the gather cannot return before roughly one
-            # call's worth of DP has run, so half the freshly measured
-            # single-call wall is a safe floor (a skipped-DP regression lands at
-            # microseconds) without tripping on the measurement noise between
-            # the reference call and the concurrent leg.
-            assert wall > 0.5 * single_wall, (single_wall, wall)
+            worst, wall = asyncio.run(_gap_and_wall(run_concurrent))
+            return worst, wall, single_gap, scores
+
+        def check(measured: tuple[float, float, float, list[float]]) -> None:
+            worst, wall, single_gap, scores = measured
+            # The DP really ran: the observable return values, not the
+            # wall — all four concurrent calls scored the identical
+            # operands 1.0 (a skipped or short-circuited fill cannot
+            # produce that).
+            assert scores == [pytest.approx(1.0)] * 4, scores
             # Flat per call: concurrent held time must not inflate 4x+ with
             # the thread count (allocator contention would show up exactly
             # there).
             assert worst < max(4.0 * single_gap + 0.02, 0.1), (single_gap, worst, wall)
-            assert worst < 0.25, "a multi-second call must never hold the GIL this long"
+            assert worst < 0.25, "a ~0.3s DP call must never hold the GIL this long"
 
         first_clean(measure, check, samples=3, label="the four-concurrent-coverage heartbeat")
 

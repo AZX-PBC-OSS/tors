@@ -4629,8 +4629,9 @@ ranking signal, not an answerability verdict (Joren et al. 2024,
 
 Pathological chunks are bounded: at most the first 16384 text tokens and
 128 query terms are scanned, and at most 64 candidates reach the DP —
-the DP itself is two reusable rows over the query's terms, never an
-n·m matrix. An empty or token-free query, an empty or token-free text,
+the DP itself is four reused row buffers sized over the candidate's
+tokens (plus a lazily-grown shaping table), never an n·m matrix. An
+empty or token-free query, an empty or token-free text,
 and `max_snippets=0` return the empty result — degenerate input is a
 valid answer, never an error; `max_chars=0` is a `ValueError`. Both
 `max_snippets` and `max_chars` accept `__index__` int-likes, reject `bool`
@@ -4715,9 +4716,10 @@ the whole-sentence span and the window's score, which is the contract.
 `__index__` int-likes while rejecting `bool` with `TypeError` and raising
 `ValueError` for `<= 0` or out-of-range values. Pathological chunks are bounded: at most the first
 16384 text tokens and 128 query terms are scanned (sentences past the cap
-score `0.0`, their offsets and text still exact); the DP is two reusable
-rows per sentence, never an n·m matrix, and the total work is linear in
-the text at a bounded query width.
+score `0.0`, their offsets and text still exact); the DP is four reused
+row buffers plus a lazily-grown shaping table reused across sentences
+(linear in sentence length, never an n·m matrix), and the total work is
+linear in the text at a bounded query width.
 
 ```python
 tors.ground_sentences(
@@ -4786,8 +4788,10 @@ accumulation, within `1e-9`, pinned); disjoint, token-free, or empty
 operands are exactly `0.0` (TRACe's ratio is undefined there, `0/0`,
 and `0.0` is the conservative reading; pinned in
 `tests/test_grounding_coverage.py`). Cost: the classic weighted-LCS DP,
-`O(|S|·|T|)` time with `O(min(|S|, |T|))` memory (two reused rows,
-never a materialized n·m matrix); at most the first 16384 tokens of each
+`O(|S|·|T|)` time with `O(max(|S|, |T|))` DP scratch — four reused row
+buffers (≤ ~512 KiB at the 16384-token cap) plus a lazily-grown
+`f64::powf` shaping table (≤ ~128 KiB; ≤ ~640 KiB total, never a
+materialized n·m matrix); at most the first 16384 tokens of each
 operand are scanned, the denominator being the source tokens actually
 scanned.
 
@@ -7771,8 +7775,11 @@ merge with a real text.
 
 GIL: the list extraction (one str copy per element, the standard
 O(total input) class) and the threshold/method validation under the GIL,
-then the fingerprint pass AND the pairwise sweep under one `py.detach`,
-then the O(n + groups) index-list marshalling.
+then the per-text preparation (fingerprints for simhash/minhash, sorted
+shingle vectors for shingle) and the sweep (all pairs for
+simhash/minhash, the exact in-call prefix-filtered candidate scan for
+shingle) under one `py.detach`, then the O(n + groups) index-list
+marshalling.
 
 **Async**: `await tors.aio.dedup_near_dup(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). The per-text fingerprint pass and the sweep (all pairs for simhash/minhash, the in-call prefix-filtered candidate scan for shingle) run detached as one pass (12k documents measure ~0.2-0.4 s walls), so the hop is noise on any corpus-shaped list; a handful of short strings is microsecond-scale, prefer the sync spelling there.
 

@@ -12,8 +12,10 @@ Scope honesty (docs/design.md's scope cuts, mirrored in the API docs):
 ``dedup_near_dup`` has an O(n²) worst case — simhash/minhash score every
 pair, while shingle uses an exact in-call prefix filter — with no
 persistent index, the small-candidate-set shape `bm25_rank` shares. The
-scaling pins (worst-case quadratic, disjoint-shingle linear, and an
-explicit wall budget) live in ``tests/test_scaling_pins.py``; the
+scaling pins (the worst-case quadratic class and an explicit wall
+budget) live in ``tests/test_scaling_pins.py``; the prefix filter's
+candidate-skipping behaviour is verified deterministically (candidate
+counts, not wall clocks) in ``src/near_dup_impl.rs``'s unit tests; the
 GIL-release cells in ``tests/test_gil_release.py``; the peak-memory guard here.
 """
 
@@ -308,6 +310,20 @@ class TestDedupNearDup:
         assert result["kept"] == list(range(6))
         assert result["dropped"] == []
         assert result["groups"] == [[i] for i in range(6)]
+
+    def test_shingle_prefix_filter_keeps_a_large_disjoint_corpus(self) -> None:
+        # The shingle sweep's disjoint-corpus contract at the scale the
+        # prefix filter exists for: a corpus whose rows share NO word
+        # token (2,000 documents) must keep every document and drop
+        # nothing at threshold 0.9. The candidate-skipping itself (0 pair
+        # evaluations on this corpus) is pinned deterministically in
+        # ``src/near_dup_impl.rs``'s counted unit test; this row pins
+        # the observable outcome, in ~20ms, deterministically.
+        texts = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(2_000)]
+        result = tors.dedup_near_dup(texts, threshold=0.9, method="shingle")
+        assert result["kept"] == list(range(2_000))
+        assert result["dropped"] == []
+        assert result["groups"] == [[i] for i in range(2_000)]
 
     def test_two_token_free_texts_dedup_together(self) -> None:
         # The empty-set convention through the sweep: two empty (and two

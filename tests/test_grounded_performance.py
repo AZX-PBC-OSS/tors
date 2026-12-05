@@ -170,8 +170,9 @@ class TestGroundingCoverageWall:
     """The recall twin's wall lane: grounding_coverage's documented cost is
     the classic weighted-LCS DP over the two token streams: O(|S| x |T|)
     TIME (the product both operands own, the same class levenshtein
-    documents) with O(min(|S|, |T|)) MEMORY (two reused rows, never a
-    materialized n*m matrix), each operand capped at its first 16384
+    documents) with O(max(|S|, |T|)) DP scratch MEMORY (four reused row
+    buffers plus a min-sized shaping table, never a materialized n*m
+    matrix), each operand capped at its first 16384
     tokens (src/grounded_impl.rs). The one-sided axis (doubling ONE
     operand) is linear; the two-sided axis is the documented product,
     pinned at its 4x-per-doubling band so an accidental cubic formulation

@@ -246,10 +246,12 @@ pub fn shingle_dice(
 ///
 /// GIL model: the list extraction (one str copy per element, the
 /// standard O(total input) GIL-held class) and the
-/// threshold/method validation under the GIL, then the whole
-/// fingerprint pass AND the pairwise sweep under one `py.detach`, then
-/// the O(n + groups) index-list marshalling after. The `aio` twin
-/// (`tors.aio.dedup_near_dup`) is the same call under
+/// threshold/method validation under the GIL, then the per-text
+/// preparation (fingerprints for simhash/minhash, sorted shingle vectors
+/// for shingle) AND the sweep (all pairs for simhash/minhash, the exact
+/// in-call prefix-filtered candidate scan for shingle) under one
+/// `py.detach`, then the O(n + groups) index-list marshalling after. The
+/// `aio` twin (`tors.aio.dedup_near_dup`) is the same call under
 /// `asyncio.to_thread`.
 #[pyfunction(signature = (texts, *, threshold = 0.9, method = "simhash"))]
 pub fn dedup_near_dup(

@@ -306,8 +306,9 @@ class TestPythonSideMarshallingIsLinear:
 # Both new surfaces are bounded by construction (src/grounding_impl.rs,
 # src/grounded_impl.rs): ground_sentences holds one SentenceScore per
 # sentence (O(text)) and marshals one dict per sentence (O(sentences),
-# Python-side); grounding_coverage's DP is two reusable rows over the
-# SHORTER token stream, O(min(|S|, |T|)), never a materialized n*m
+# Python-side); grounding_coverage's DP is four reused row buffers over
+# the LONGER token stream, O(max(|S|, |T|)), plus a min-sized shaping
+# table (~640 KiB total at the 16384-token cap), never a materialized n*m
 # matrix. The guards pin both at their amplification shapes: a child runs
 # the call and reports its own peak RSS (VmHWM, the disposable-child
 # discipline), the ceiling tied to input bytes with baseline slack.
@@ -335,11 +336,13 @@ class TestGroundingBatchMemoryGuards:
             "batch's per-sentence state is not tied to the text"
         )
 
-    def test_grounding_coverage_peak_is_two_rows_never_the_product_matrix(self) -> None:
+    def test_grounding_coverage_peak_is_row_buffers_never_the_product_matrix(self) -> None:
         # THE amplification guard for the recall twin: two operands at the
         # DP's 16384-token cap (~100 KB each, ~200 KB of input). The
-        # documented memory class is O(min(|S|, |T|)) (two rows); a
-        # materialized n*m f64 matrix at this size would be ~2.1 GiB,
+        # documented memory class is O(max(|S|, |T|)) DP scratch (four
+        # reused row buffers, ~512 KiB, plus the min-sized shaping table,
+        # ~128 KiB, at the cap); a materialized n*m f64 matrix at this size
+        # would be ~2.1 GiB,
         # ~10,000x the input, and trip the input-tied ceiling by far.
         input_bytes = len("word ") * 16_384 * 2
         kind, message, peak_kib, source, done = _run_child(
@@ -357,7 +360,7 @@ class TestGroundingBatchMemoryGuards:
         assert peak_kib < ceiling_kib, (
             f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
-            "DP materialized the n*m matrix (or worse) instead of two rows"
+            "DP materialized the n*m matrix (or worse) instead of the row buffers"
         )
 
 
