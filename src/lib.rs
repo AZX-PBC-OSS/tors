@@ -464,17 +464,22 @@
 
 //! The token-budget chunking surface (`chunk_to_budget`/`chunk_to_offsets`,
 //! `chunk_budget_impl`) adds a residue axis no other surface has: a
-//! Python callable inside the native pass. `chunk_to_budget`'s packing
-//! core runs under one `py.detach` and re-attaches the GIL per counter
-//! call (`Python::attach` from inside the detach), so the GIL is held
-//! only while the caller's counter runs plus O(chunk) argument-string
-//! construction, released for every byte of native work between
-//! measurements, honestly documented as NOT GIL-free (a slow counter
-//! dominates the call and holds the GIL for its duration, exactly as it
-//! would in pure Python). `chunk_to_offsets` is the GIL-free twin: the
-//! O(tokens) argument walk under the GIL, then the whole pack
-//! (segmentation, budget cuts, overlap walk-backs) detached end to end,
-//! with the family's usual O(chunks) marshalling after.
+//! Python callable inside the native pass. `chunk_to_budget` runs its
+//! O(text) native half (the codepoint grid, the UAX #29 sentence
+//! segmentation, and each substantial oversized-sentence word re-cut)
+//! under `py.detach`, then invokes the caller's counter back-to-back
+//! under a steadily held GIL: honestly documented as NOT GIL-free (a slow
+//! counter dominates the call and holds the GIL for its duration,
+//! exactly as it would in pure Python). Holding it steadily is what
+//! keeps an event loop schedulable: a detach per callback increments
+//! CPython's `switch_number` faster than a waiting thread can escalate to
+//! `gil_drop_request`, while steady holding lets that fair handoff work
+//! for bytecode counters, and a periodic detached yield at
+//! `max(2 * sys.getswitchinterval(), 2 ms)` covers counters (builtins
+//! like `len`) that never enter the eval loop. `chunk_to_offsets` is the
+//! GIL-free twin: the O(tokens) argument walk under the GIL, then the
+//! whole pack (segmentation, budget cuts, overlap walk-backs) detached
+//! end to end, with the family's usual O(chunks) marshalling after.
 
 //! # Cargo features
 //!

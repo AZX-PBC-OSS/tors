@@ -6,27 +6,44 @@
 //! spellings sit at opposite ends of the family's GIL spectrum.
 //!
 //! `chunk_to_budget`'s `token_counter` is a Python callable and can only
-//! run while the calling thread holds the GIL. The packing core
-//! ([`crate::chunk_budget_impl::chunk_to_budget`]) runs under ONE
-//! `py.detach`, and the counter is invoked from inside it via
-//! `Python::attach`, so the GIL is released for every byte of native
-//! work between measurements (segmentation, offset arithmetic, slicing)
-//! and held only while the counter itself runs, plus the O(chunk) argument
-//! `PyString` construction per call. This is NOT a GIL-free function: a
-//! slow counter dominates the call and holds the GIL for its duration,
-//! exactly as it would in pure Python. That is the honest statement the
-//! doctrine demands; `tors.aio.chunk_to_budget` (the to_thread hop)
-//! helps when the loop can actually take the GIL between callbacks,
-//! which holds when each callback exceeds `sys.getswitchinterval()`
-//! (5ms by default) or the native windows between them are substantial
-//! (a callback that straddles the interval fires `gil_drop_request`,
-//! CPython's fair handoff). The measured caveat, stated because the
-//! doctrine forbids false GIL claims: a GIL-held callback SHORTER than
-//! the switch interval on a small text (microsecond detach windows) can
-//! starve the loop for the whole call: the worker drops and re-acquires
-//! the GIL faster than the woken loop thread can take it.
-//! tests/test_gil_release.py pins the schedulable band for
-//! super-interval callbacks and states the caveat where it cannot.
+//! run while the calling thread holds the GIL, so the call has two
+//! phases. The O(text) native half (the codepoint→byte grid and the UAX
+//! #29 sentence segmentation, plus each oversized sentence's word-boundary
+//! re-cut once the sentence is large enough for the pass to be worth a
+//! release) runs first under `py.detach` and never touches Python.
+//! Everything after it holds the GIL for its duration: the counter is
+//! invoked back-to-back, with only nanoseconds of native bookkeeping
+//! between calls. This is NOT a GIL-free function: a slow counter
+//! dominates the call and holds the GIL for its duration, exactly as it
+//! would in pure Python.
+//!
+//! Holding the GIL steadily across those back-to-back calls is the point,
+//! not an oversight. A detach/re-attach per callback increments CPython's
+//! `gil->switch_number` every few microseconds, which wakes a thread
+//! waiting in `take_gil`'s `COND_TIMED_WAIT(switch_interval)` with
+//! `timed_out == 0` and a changed `switch_number`; that thread therefore
+//! never escalates to `gil_drop_request` and loses every re-acquire race
+//! for the whole callback pass. With the GIL held, CPython's own fair
+//! handoff works as designed for bytecode counters: a wait that times out
+//! with an unchanged `switch_number` sets `gil_drop_request`, and the
+//! counter's own eval-loop check yields.
+//!
+//! Bytecode counters are not the only kind. A GIL-held pure-C counter
+//! (`len`, a native tokenizer) never enters CPython's eval loop, so this
+//! binding samples elapsed time every 16 calls and, once
+//! `max(2 * sys.getswitchinterval(), 2 ms)` has passed, releases the GIL
+//! for a thread yield. Because the cadence is twice the switch interval, a
+//! waiting thread always gets one full interval between releases to time
+//! out and ask for the GIL, and the next release satisfies that request;
+//! it never drops below 2 ms, so a caller who shrinks the interval to
+//! microseconds does not turn the sample into a spin. A counter that
+//! releases and re-acquires the GIL itself (blocking I/O, a native
+//! extension wrapping work in `Py_BEGIN_ALLOW_THREADS`) is outside that
+//! guarantee: its own released windows are what make it schedulable, not
+//! this binding. `tests/test_gil_release.py` pins the bands for a fast
+//! counter on a large corpus and for a sub-switch-interval counter;
+//! `tors.aio.chunk_to_budget` adds the thread hop for callers who cannot
+//! block the loop's own thread.
 //!
 //! `chunk_to_offsets` takes the token spans PRE-COMPUTED (the caller's
 //! tokenizer has already run; HuggingFace `Encoding.offsets` is this
@@ -37,13 +54,14 @@
 //! end-to-end `py.detach`, and the return marshalling is the family's
 //! usual O(chunks) 2-tuples. The GIL-free choice for hot paths.
 
-use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyString};
 
 use crate::chunk_budget_impl::{self, BudgetError};
+use crate::segmentation_impl;
 use crate::truncate_impl::char_count;
 
 /// The `overlap=` argument's two accepted spellings, validated: an int
@@ -128,6 +146,74 @@ fn validate_counter_return(result: &Bound<'_, PyAny>) -> Result<u64, BudgetError
     Ok(value as u64)
 }
 
+/// CPython's default `sys.getswitchinterval()`, the interval this module
+/// assumes when the interpreter's own reading is unavailable.
+const DEFAULT_SWITCH_INTERVAL: Duration = Duration::from_millis(5);
+
+/// The floor on the periodic GIL-yield cadence: a caller who shrinks
+/// `sys.getswitchinterval()` to microseconds still gets a cadence strictly
+/// above the interval it set, and a sane one (no spin-yielding).
+const MIN_YIELD_CADENCE: Duration = Duration::from_millis(2);
+
+/// Counter calls between elapsed-time samples: a clock read every 16
+/// callbacks costs about a nanosecond per call and bounds the unyielded
+/// burst to a fraction of the cadence even for a fast native counter.
+const CALLBACKS_PER_YIELD_SAMPLE: u32 = 16;
+
+/// Byte floor for detaching an oversized sentence's UAX #29 word
+/// segmentation. A substantial pass earns the release; the tiny sentences a
+/// small `max_tokens` re-cuts stay inline, because a microsecond
+/// detach/re-attach per sentence would bump `switch_number` without ever
+/// releasing anything worth releasing (the hazard `src/py/scan.rs`
+/// documents for bracketing no work).
+const WORD_BOUNDS_DETACH_FLOOR: usize = 4 * 1024;
+
+/// The periodic GIL-yield cadence derived from the switch interval:
+/// `max(2 * interval, 2 ms)`. At twice the interval a waiting thread always
+/// gets one full interval between releases to time out and ask for the GIL,
+/// and the next release satisfies that request; the floor keeps a caller who
+/// shrank the interval to microseconds from turning the sample into a spin.
+/// Deliberately uncapped: a ceiling would invert the invariant the moment a
+/// caller raised the interval past it. Saturating, so no interval can panic
+/// the packing call.
+fn yield_cadence(switch_interval: Duration) -> Duration {
+    switch_interval.saturating_mul(2).max(MIN_YIELD_CADENCE)
+}
+
+/// Whether an oversized sentence's word segmentation is large enough to earn
+/// a `py.detach` (see `WORD_BOUNDS_DETACH_FLOOR`).
+fn word_bounds_detached(sentence_bytes: usize) -> bool {
+    sentence_bytes >= WORD_BOUNDS_DETACH_FLOOR
+}
+
+/// The interpreter's GIL switch interval, read once per call. CPython's own
+/// 5 ms default stands in when `sys.getswitchinterval` is unreachable or
+/// reports a value no interval can use (a non-finite, non-positive, or
+/// out-of-range reading), rather than failing a packing call over a
+/// diagnostic knob.
+fn switch_interval(py: Python<'_>) -> Duration {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("getswitchinterval"))
+        .and_then(|get| get.call0())
+        .and_then(|value| value.extract::<f64>())
+        .ok()
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .filter(|interval| !interval.is_zero())
+        .unwrap_or(DEFAULT_SWITCH_INTERVAL)
+}
+
+/// The exception a packing failure raises on the Python surface, preferring
+/// the counter's own exception when the failure is [`BudgetError::Raised`].
+fn to_py_err(err: BudgetError, raised: Option<PyErr>) -> PyErr {
+    match err {
+        BudgetError::Raised => raised.unwrap_or_else(|| {
+            PyValueError::new_err("token_counter raised (the original exception was lost)")
+        }),
+        BudgetError::Invalid(message) => PyValueError::new_err(message),
+        BudgetError::WrongType(message) => PyTypeError::new_err(message),
+    }
+}
+
 /// `tors.chunk_to_budget(text, token_counter, *, max_tokens, overlap=0)`:
 /// token-budget chunking measured by the caller's own token counter.
 /// Splits `text` at UAX #29 sentence boundaries (a sentence whose own
@@ -185,19 +271,19 @@ fn validate_counter_return(result: &Bound<'_, PyAny>) -> Result<u64, BudgetError
 /// rather than silently truncating offsets.
 ///
 /// GIL model: NOT GIL-free, and not documented as one; the counter is
-/// Python. The packing core runs under one `py.detach` and re-attaches
-/// the GIL per counter call, so the GIL is held only while the counter
-/// runs (plus O(chunk) argument construction per call) and released for
-/// all native work between measurements. The loop is schedulable
-/// between the callbacks when each callback exceeds
-/// `sys.getswitchinterval()` (5ms default) or the native windows
-/// between them are substantial; a sub-switch-interval callback on a
-/// small text can starve the loop for the whole call (the drop and
-/// re-acquire outruns the woken loop thread; `gil_drop_request`'s fair
-/// handoff fires only for callbacks that straddle the interval).
-/// `tors.aio.chunk_to_budget` hops to a thread, which interleaves the
-/// per-callback GIL handoffs with the event loop within that boundary.
-/// For fully GIL-free packing see [`chunk_to_offsets`].
+/// Python. The O(text) native half (the codepoint→byte grid and the UAX
+/// #29 sentence segmentation, plus each substantial oversized-sentence
+/// word re-cut) runs under `py.detach`; the counter is then invoked
+/// back-to-back under the held GIL, so a slow counter dominates the call
+/// and holds the GIL for its duration. Steady holding is what makes the
+/// loop schedulable: without per-callback detach churn, CPython's own
+/// `gil_drop_request` fair handoff fires for bytecode counters, and the
+/// periodic detached yield (`max(2 * sys.getswitchinterval(), 2 ms)`)
+/// covers counters that never enter the eval loop. A counter that releases
+/// the GIL internally is schedulable on its own released windows, not on
+/// this binding's. `tors.aio.chunk_to_budget` adds the thread hop for
+/// callers who cannot block the loop's own thread. For fully GIL-free
+/// packing see [`chunk_to_offsets`].
 // The `overlap=` default is spelled `0` to Python (the text_signature
 // override below; the drift guard reads it) while the runtime spelling
 // is `Option` + None: pyo3's default machinery needs the default
@@ -220,7 +306,7 @@ pub fn chunk_to_budget<'py>(
         Some(any) => resolve_overlap(any, max_tokens as i64)?,
     };
     // The codepoint→byte grid the packing resolves spans through stores
-    // its byte offsets as `u32` (see chunk_budget_impl::pack): text
+    // its byte offsets as `u32` (see chunk_budget_impl::prepare): text
     // beyond `u32::MAX` bytes would silently truncate them. Refused
     // loudly instead, before any work runs.
     if chunk_budget_impl::grid_overflow(text.len() as u64) {
@@ -238,39 +324,51 @@ pub fn chunk_to_budget<'py>(
         ));
     }
     let counter: Py<PyAny> = token_counter.unbind();
-    // The counter's own exception, captured inside the detached pass and
-    // re-raised after the GIL is reacquired (nothing raises from inside
-    // py.detach). A Mutex, not a RefCell: the capture rides the
-    // detach-closure's Send bound.
-    let raised: Mutex<Option<PyErr>> = Mutex::new(None);
-    let result = py.detach(|| {
-        chunk_budget_impl::chunk_to_budget(text, max_tokens, overlap_tokens, |span| {
-            Python::attach(|py| {
-                let candidate = PyString::new(py, span);
-                let measured = match counter.bind(py).call1((candidate,)) {
-                    Ok(measured) => measured,
-                    Err(err) => {
-                        *raised.lock().unwrap() = Some(err);
-                        return Err(BudgetError::Raised);
-                    }
-                };
-                validate_counter_return(&measured)
-            })
-        })
-    });
-    match result {
-        Ok(chunks) => Ok(chunks),
-        Err(BudgetError::Raised) => Err(raised.into_inner().unwrap().unwrap_or_else(|| {
-            PyValueError::new_err("token_counter raised (the original exception was lost)")
-        })),
-        Err(err) => Err(match err {
-            BudgetError::Invalid(message) => PyValueError::new_err(message),
-            BudgetError::WrongType(message) => PyTypeError::new_err(message),
-            BudgetError::Raised => {
-                PyValueError::new_err("token_counter raised (the original exception was lost)")
+    // The O(text) native half runs under one GIL release: the grid and the
+    // sentence segmentation never touch Python, and holding the GIL across
+    // them would block the loop for no reason.
+    let prepared = py
+        .detach(|| chunk_budget_impl::prepare(text))
+        .map_err(|err| to_py_err(err, None))?;
+    // The counter's own exception: it is captured where the call fails and
+    // re-raised once packing unwinds, so the packing core stays PyO3-free.
+    let mut raised: Option<PyErr> = None;
+    let cadence = yield_cadence(switch_interval(py));
+    let mut calls_since_sample: u32 = 0;
+    let mut last_release = Instant::now();
+    let result = chunk_budget_impl::pack(
+        &prepared,
+        max_tokens,
+        overlap_tokens,
+        |span| {
+            let candidate = PyString::new(py, span);
+            let measured = match counter.bind(py).call1((candidate,)) {
+                Ok(measured) => measured,
+                Err(err) => {
+                    raised = Some(err);
+                    return Err(BudgetError::Raised);
+                }
+            };
+            let validated = validate_counter_return(&measured);
+            calls_since_sample += 1;
+            if calls_since_sample >= CALLBACKS_PER_YIELD_SAMPLE {
+                calls_since_sample = 0;
+                if last_release.elapsed() >= cadence {
+                    py.detach(std::thread::yield_now);
+                    last_release = Instant::now();
+                }
             }
-        }),
-    }
+            validated
+        },
+        |sentence| {
+            if word_bounds_detached(sentence.len()) {
+                py.detach(|| segmentation_impl::word_bounds(sentence))
+            } else {
+                segmentation_impl::word_bounds(sentence)
+            }
+        },
+    );
+    result.map_err(|err| to_py_err(err, raised))
 }
 
 /// `tors.chunk_to_offsets(text, token_offsets, *, max_tokens, overlap=0)`:
@@ -384,4 +482,58 @@ pub fn chunk_to_offsets(
                 )
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yield_cadence_stays_above_the_switch_interval_with_a_two_millisecond_floor() {
+        // Twice the interval, floor-clamped upward only: sub-floor intervals
+        // keep the floor (no spin-yield on a microsecond switch interval) and
+        // everything at or above it scales monotonically, uncapped at the top
+        // so the invariant holds for every interval a caller can set.
+        assert_eq!(
+            yield_cadence(Duration::from_nanos(1)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            yield_cadence(Duration::from_millis(1)),
+            Duration::from_millis(2)
+        );
+        // The interpreter default (5 ms) yields at heartbeat granularity.
+        assert_eq!(
+            yield_cadence(DEFAULT_SWITCH_INTERVAL),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            yield_cadence(Duration::from_millis(50)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            yield_cadence(Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn yield_cadence_saturates_instead_of_panicking_on_a_huge_interval() {
+        // Doubling an interval above half of `Duration::MAX` is where the
+        // saturating multiply earns its keep: no interval can panic a
+        // packing call.
+        assert_eq!(
+            yield_cadence(Duration::MAX / 2 + Duration::from_secs(1)),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn word_bounds_detach_floor_keeps_tiny_sentences_inline() {
+        // A small `max_tokens` re-cuts thousands of tiny sentences; those stay
+        // inline (detaching them would churn `switch_number` for no release),
+        // while a substantial pass releases the GIL.
+        assert!(!word_bounds_detached(WORD_BOUNDS_DETACH_FLOOR - 1));
+        assert!(word_bounds_detached(WORD_BOUNDS_DETACH_FLOOR));
+    }
 }

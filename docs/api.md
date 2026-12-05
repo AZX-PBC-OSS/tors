@@ -5899,20 +5899,24 @@ any work runs, rather than silently truncating offsets.
 
 GIL model, stated honestly because the two spellings differ: **`chunk_to_budget` is NOT
 GIL-free**: its counter is Python and can only run under the GIL. The
-packing core runs under one `py.detach` and re-attaches the GIL per counter
-call, so the GIL is held only while the counter runs (plus O(chunk)
-argument construction), released for all native work between measurements.
-One measured caveat, because the doctrine forbids false GIL claims: the
-loop is schedulable between callbacks when each callback holds the GIL
-longer than `sys.getswitchinterval()` (5ms by default) or the native
-windows between them are substantial: a callback that straddles the
-switch interval forces CPython's fair GIL handoff (`gil_drop_request`). A
-GIL-held callback SHORTER than the switch interval on a small text
-(microsecond detach windows) can starve the loop for the whole call: the
-worker drops and re-acquires the GIL faster than the woken loop thread can
-take it. `tests/test_gil_release.py` pins the schedulable band for
-super-interval callbacks; for a fast counter on a small text, run the
-packing on a thread you control or use the GIL-free spelling below.
+O(text) native half (the codepoint grid, the UAX #29 sentence segmentation,
+and each substantial oversized-sentence word re-cut) runs under
+`py.detach`; the counter is then invoked back-to-back under a steadily held
+GIL, so a slow counter dominates the call and holds the GIL for its
+duration, exactly as it would in pure Python. Holding it steadily is
+deliberate: re-acquiring the GIL per callback increments CPython's
+`switch_number` faster than a waiting thread can escalate to
+`gil_drop_request`, which starves a co-resident event loop for the whole
+callback pass. Steady holding leaves CPython's own fair handoff working for
+bytecode counters, and a periodic detached yield at
+`max(2 * sys.getswitchinterval(), 2 ms)` covers counters that never enter
+the eval loop (builtins such as `len`, native tokenizers), so the worst
+heartbeat gap tracks a small multiple of the interpreter's switch interval
+rather than the call. A counter that releases the GIL itself (blocking I/O,
+a native extension using `Py_BEGIN_ALLOW_THREADS`) is schedulable on its own
+released windows. `tests/test_gil_release.py` pins both bands; for a call
+that must not touch the loop's thread at all, run the packing on a thread
+you control (`tors.aio.chunk_to_budget`) or use the GIL-free spelling below.
 **`chunk_to_offsets` is the GIL-free choice for
 hot paths**: the O(tokens) argument walk under the GIL, then the whole pack
 detached end to end, with the family's usual O(chunks) 2-tuple marshalling

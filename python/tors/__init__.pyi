@@ -2028,18 +2028,19 @@ def chunk_hierarchical(
 # covering partition.
 #
 # GIL note: NOT GIL-free, and not documented as one -- the counter is
-# Python. The packing core runs under one py.detach and re-attaches the
-# GIL per counter call (Python::attach from inside the detach), so the
-# GIL is held only while the counter runs plus O(chunk) argument-string
-# construction, released for all native work between measurements. The
-# loop is schedulable between callbacks when each callback exceeds
-# sys.getswitchinterval() (5ms default) or the native windows between
-# them are substantial; a sub-switch-interval callback on a small text
-# can starve the loop for the whole call (the drop and re-acquire
-# outruns the woken loop thread -- gil_drop_request's fair handoff only
-# fires for callbacks that straddle the interval).
-# tors.aio.chunk_to_budget hops to a thread for the same reason, within
-# that boundary.
+# Python. The O(text) native half (the codepoint grid, the UAX #29
+# sentence segmentation, and each substantial oversized-sentence word
+# re-cut) runs under one py.detach; the counter is then invoked
+# back-to-back under a steadily held GIL (no per-callback detach churn),
+# so a slow counter dominates the call exactly as it would in pure
+# Python. Steady holding is what keeps an event loop schedulable:
+# CPython's own gil_drop_request handoff fires for bytecode counters,
+# and a periodic detached yield at max(2 * sys.getswitchinterval(),
+# 2 ms) covers counters that never enter the eval loop (builtins like
+# len). A counter that releases the GIL itself (blocking I/O, a native
+# extension using Py_BEGIN_ALLOW_THREADS) is schedulable on its own
+# released windows. tors.aio.chunk_to_budget adds the thread hop for
+# callers who cannot block the loop's own thread.
 def chunk_to_budget(
     text: str,
     token_counter: Callable[[str], int],
