@@ -1240,6 +1240,7 @@ def test_constant_counter_packs_deterministically_and_terminates() -> None:
         tors.chunk_to_budget(text, lambda s: 0, max_tokens=3)
 
 
+@pytest.mark.timing
 def test_growing_cost_counter_keeps_gil_held_time_tracking_the_callbacks() -> None:
     """ATTACK on 'held time tracks the callbacks': a stateful counter
     whose per-call cost GROWS with the call count (call N busy-holds the
@@ -1603,6 +1604,7 @@ def _busy_at_3x(s: str) -> int:
 _TEXT = "One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. Eleven. Twelve."
 
 
+@pytest.mark.timing
 def test_gil_heartbeat_survives_a_counter_that_releases_the_gil() -> None:
     """A counter that itself releases the GIL (time.sleep per call): the
     worker's handoffs must still interleave; the worst heartbeat gap
@@ -1629,6 +1631,7 @@ def test_gil_heartbeat_survives_a_counter_that_releases_the_gil() -> None:
     first_clean(measure, check, samples=3, label="the sleepy-counter heartbeat")
 
 
+@pytest.mark.timing
 def test_gil_heartbeat_survives_reentrant_tors_calls_in_the_counter() -> None:
     """The hostile re-entrancy cell: the counter calls tors.chunk_to_offsets
     (its own py.detach) from inside the packer's attach window. No
@@ -1657,6 +1660,7 @@ def test_gil_heartbeat_survives_reentrant_tors_calls_in_the_counter() -> None:
     first_clean(measure, check, samples=3, label="the reentrant-counter heartbeat")
 
 
+@pytest.mark.timing
 def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
     """The extraction-band attack: one span per codepoint (~1.5M spans on
     a 2MB corpus): the O(tokens) GIL-held argument walk. The documented
@@ -1710,6 +1714,7 @@ def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
 # it lives in the docs.
 
 
+@pytest.mark.timing
 def test_loop_schedulable_between_callbacks_above_the_switch_interval() -> None:
     """The qualified claim's own boundary. A GIL-held callback
     time-budgeted at ~3x ``sys.getswitchinterval()`` (so it stays above
@@ -1754,6 +1759,7 @@ def test_loop_schedulable_between_callbacks_above_the_switch_interval() -> None:
     first_clean(measure, check, samples=3, label="the super-interval callback heartbeat")
 
 
+@pytest.mark.timing
 def test_heartbeat_cell_is_deterministic_across_20_runs() -> None:
     """ATTACK: the heartbeat cell budgets each callback at 3x
     ``sys.getswitchinterval()``, above the interval. Determinism audit:
@@ -1789,6 +1795,7 @@ def _assert_run_clean(measured: tuple[float, float], k: int, runs: int) -> None:
     )
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize("interval", [0.001, 0.05])
 def test_heartbeat_budget_is_derived_from_switchinterval_at_runtime(interval: float) -> None:
     """ATTACK: the 3x multiplier must be computed from

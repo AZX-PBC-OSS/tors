@@ -22,6 +22,10 @@ SIGNAL_RCS = (-9, -6, 137, 134)
 # The metered-lane witness rows: the delimiter evidence both the csv sniff
 # and the provisional lane guess key on (the hardening suite's shape).
 _CSV_UNIT = b"unit,status\na,ok\n"
+# The ceiling-override fixture needs bytes over the 32 MiB default, not rows:
+# ~1 KiB rows (one comma each) keep anydoc's per-row Markdown cost linear in
+# bytes rather than amplifying 8.4M 5-byte rows into ~16s of table rows.
+_CSV_WIDE_ROW = b"a,ok " + b"x" * 1000 + b"\n"  # 1,006 bytes
 
 
 _THIN_SPAWNER = (
@@ -170,7 +174,7 @@ class TestH3ExplicitBudgetRaisesTheDefault:
         p = tmp_path / "big.csv"
         with open(p, "wb") as f:
             f.write(b"unit,status\n")
-            f.write(b"a,ok\n" * (8 * 1024 * 1024))  # 40 MiB of rows
+            f.write(_CSV_WIDE_ROW * ((40 * MiB) // len(_CSV_WIDE_ROW)))
             f.write(b"zz-last-row-9q,ok\n")
         code = (
             "from tors_documents import to_text\n"

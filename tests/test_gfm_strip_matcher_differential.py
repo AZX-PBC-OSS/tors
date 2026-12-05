@@ -530,6 +530,7 @@ class TestTheBacktickRunContract:
     across 100/200/400 (the quadratic past doubles per step; the indexed
     present measured ~1.25-3.2x with 3.5x the generous ceiling)."""
 
+    @pytest.mark.timing
     def test_backtick_runs_stay_linear_and_byte_identical(self) -> None:
         times: dict[int, float] = {}
         for n in (100, 200, 400, 800):

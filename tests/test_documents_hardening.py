@@ -582,6 +582,7 @@ print(hwm.strip())
 """
 
 
+@pytest.mark.timing
 @pytest.mark.skipif(
     not Path("/proc/self/status").exists(), reason="the VmHWM half of the probe is Linux-shaped"
 )

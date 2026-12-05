@@ -42,6 +42,7 @@ from loop_harness import (
 )
 
 
+@pytest.mark.timing
 def test_heartbeat_harness_fails_a_gil_held_pass() -> None:
     """Red side: a pure-Python CPU loop in a thread holds the GIL; the
     heartbeat must see it (measured: worst gap ~= the whole wall, ratio
@@ -72,6 +73,7 @@ def test_heartbeat_harness_fails_a_gil_held_pass() -> None:
         )
 
 
+@pytest.mark.timing
 def test_bounded_wall_fails_a_sleep_injected_op_and_passes_the_fast_one() -> None:
     """Red side: the deliberate-regression injection (a sleep inside the
     measured call) must fail ``assert_bounded`` in every sample; the same
@@ -124,6 +126,7 @@ def test_first_clean_retries_until_clean_and_reports_every_dirty_sample() -> Non
     assert "sample 1/2" in str(miss.value) and "sample 2/2" in str(miss.value)
 
 
+@pytest.mark.timing
 def test_gap_and_wall_measures_a_blocking_call_honestly() -> None:
     """The measurement primitive: a blocking ``time.sleep`` in the loop's
     own task shows up as the worst gap and the wall (a green-side sanity
@@ -140,6 +143,7 @@ def test_gap_and_wall_measures_a_blocking_call_honestly() -> None:
     )
 
 
+@pytest.mark.timing
 def test_heartbeat_verdict_excuses_a_starved_block_and_keeps_the_gil_teeth() -> None:
     """The harness's own pin of the 2026-10 CI flake class (the 99-100%-blocked
     failures on diffs with zero code change, tests/test_gil_release.py and
