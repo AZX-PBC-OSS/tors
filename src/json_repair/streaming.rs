@@ -423,6 +423,10 @@
 //!   merge or array-wrap them (`{"a":1}{"b":2}` -> `[{"a": 1}, {"b": 2}]`);
 //!   the stream finalizes the first and drops the rest. Compose with
 //!   `repair_json` when the multi-value semantics matter.
+//! - **Missing opening object brace**: the engine recovers `"": 0}` as
+//!   `{"": 0}` only after proving one `{` insertion strict-valid through
+//!   EOF; a linear stream cannot replay that lookahead and returns the
+//!   empty sentinel. Compose with `repair_json` when this recovery matters.
 //! - **The fence pre-pass**: not streamed (the fence decision needs the
 //!   whole input); feed unwrapped text, or compose with
 //!   `tors.extract_code_blocks`.

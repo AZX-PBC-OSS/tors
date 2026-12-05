@@ -809,6 +809,13 @@ impl Parser {
         }
 
         let (repairer_active, resolved_schema) = self.resolve_schema_for_parse(schema)?;
+        // json_parser.py's `check_initial_quote`: a top-level quote the
+        // dispatch loop is about to discard may be a dropped opening `{`.
+        // Only the initial top-level call at index 0 can arm it (recursive
+        // and re-entry calls start past index 0 or in a container
+        // context), and the first quote disarms it (below), so later
+        // quoted prose never starts this recovery.
+        let mut check_initial_quote = self.index == 0 && self.ctx_empty();
 
         loop {
             self.check_deadline()?;
@@ -938,9 +945,87 @@ impl Parser {
                     false,
                 );
             }
+            // Probe a dropped opening `{` only where normal dispatch
+            // would discard the initial quote; later quoted prose must
+            // not start this recovery.
+            if check_initial_quote && STRING_DELIMITERS.contains(&ch) {
+                check_initial_quote = false;
+                if let Some(value) = self.try_parse_missing_opening_object(ch)? {
+                    return self.finalize_parsed_value(
+                        value,
+                        repairer_active,
+                        resolved_schema.as_ref(),
+                        path,
+                        finalize_schema,
+                        record_top_level_value,
+                    );
+                }
+            }
             // If everything else fails, we just ignore and move on.
             self.index += 1;
         }
+    }
+
+    /// json_parser.py's `_try_parse_missing_opening_object`: recover a
+    /// top-level object whose opening `{` was dropped (e.g. `"": 0}`),
+    /// accepting a single `{` insertion only when `"{" + input` decodes as
+    /// one complete strict JSON object. `Ok(None)` means the insertion is
+    /// insufficient and ordinary repair continues (strict mode does not
+    /// raise: upstream raises only when the insertion suffices).
+    fn try_parse_missing_opening_object(
+        &mut self,
+        delimiter: char,
+    ) -> Result<Option<Value>, String> {
+        // Only a double quote can open a strict JSON object key.
+        if delimiter != '"' {
+            return Ok(None);
+        }
+        // Only whitespace may precede the initial quote.
+        if self.s[..self.index].iter().any(|c| !is_py_whitespace(*c)) {
+            return Ok(None);
+        }
+        // An unescaped closing quote, then optional whitespace, then ':'.
+        let offset = self.skip_to_character(&['"'], 1);
+        if self.get(offset as isize).is_none() {
+            return Ok(None);
+        }
+        let offset = self.scroll_whitespaces(offset + 1);
+        if self.get(offset as isize) != Some(':') {
+            return Ok(None);
+        }
+        // The last non-whitespace character of the whole input is '}'.
+        let mut end_offset = self.s.len() as isize - self.index as isize - 1;
+        while end_offset > 0 && is_py_whitespace(self.s[self.index + end_offset as usize]) {
+            end_offset -= 1;
+        }
+        if self.get(end_offset) != Some('}') {
+            return Ok(None);
+        }
+        // Require a single insertion to explain the whole input: prepend
+        // `{` and demand one complete strict decode. `loads_strict` already
+        // enforces the full-consumption + ASCII-whitespace-tail contract
+        // upstream expresses as `raw_decode` + `strip(" \\t\\r\\n")`.
+        let mut candidate = String::with_capacity(self.s.len() + 1);
+        candidate.push('{');
+        candidate.extend(self.s.iter().copied());
+        let probed = super::loads_strict(&candidate);
+        // The probe is one unsplittable O(n) unit (materialization + scan):
+        // make the next dispatch check read the clock.
+        self.note_scan_distance(candidate.len());
+        let Ok(value) = probed else {
+            // Decoder limits (such as oversized integers) also mean the
+            // insertion is insufficient; leave these inputs to normal repair.
+            return Ok(None);
+        };
+        if self.strict {
+            // An expired budget aborts with TimeoutError, not this
+            // ValueError: force the next check to read the clock first.
+            self.force_deadline_check();
+            self.check_deadline()?;
+            return Err("Missing opening object brace in strict mode.".into());
+        }
+        self.index = self.s.len();
+        Ok(Some(value))
     }
 
     /// json_parser.py's `_resolve_schema_for_parse`: decide whether this
@@ -1400,6 +1485,46 @@ mod tests {
             parse_ok(r#"[1, 2notanumber]"#),
             Value::Array(vec![Value::Int(1), s("2notanumber")])
         );
+    }
+
+    #[test]
+    fn missing_opening_object_brace_recovery() {
+        // json_parser.py::_try_parse_missing_opening_object: a top-level
+        // object missing its opening `{` recovers when a single `{`
+        // insertion makes the whole input strict-valid.
+        assert_eq!(parse_ok(r#""": 0}"#), obj(&[("", Value::Int(0))]));
+        assert_eq!(parse_ok(r#""a": 0}"#), obj(&[("a", Value::Int(0))]));
+        assert_eq!(
+            parse_ok(r#""a": 1, "b": 2}"#),
+            obj(&[("a", Value::Int(1)), ("b", Value::Int(2))])
+        );
+        assert_eq!(
+            parse_ok(r#""": [1, {"b": 2}]}"#),
+            obj(&[(
+                "",
+                Value::Array(vec![Value::Int(1), obj(&[("b", Value::Int(2))])])
+            )])
+        );
+        // Whitespace-only prefixes and tails are fine.
+        assert_eq!(parse_ok("  \t\"a\": 0}\n"), obj(&[("a", Value::Int(0))]));
+        // Non-matching shapes fall through to ordinary repair (everything
+        // at the top level is discarded as prose).
+        assert_eq!(parse_ok(r#""a": 0"#), s("")); // no closing brace
+        assert_eq!(parse_ok(r#"prefix "a": 0}"#), s("")); // prose before the quote
+        assert_eq!(parse_ok(r#""a": 1,}"#), s("")); // `{` insertion insufficient
+        assert_eq!(parse_ok(r#"'a': 0}"#), s("")); // single quotes not strict-valid after `{`
+    }
+
+    #[test]
+    fn missing_opening_brace_strict_mode_raises_only_when_insertion_suffices() {
+        let mut p = Parser::new(r#""a": 0}"#, true, None);
+        assert_eq!(
+            p.parse(),
+            Err("Missing opening object brace in strict mode.".into())
+        );
+        // Insufficient insertion: strict mode does not raise.
+        let mut p = Parser::new(r#""a": 1,}"#, true, None);
+        assert_eq!(p.parse(), Ok(s("")));
     }
 
     #[test]

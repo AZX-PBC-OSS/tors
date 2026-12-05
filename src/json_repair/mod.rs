@@ -1,7 +1,9 @@
 //! LLM-JSON repair: a Rust port of json_repair (upstream:
 //! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT,
-//! pinned at commit 251d141786d0f6ff561f6ec04d90188a338e2470, version
-//! 0.63.4): the repair parser for malformed JSON from LLMs, its
+//! ported from commit 251d141786d0f6ff561f6ec04d90188a338e2470 (0.63.4),
+//! synced to json-repair==0.64.2 including
+//! `_try_parse_missing_opening_object`): the repair parser for malformed
+//! JSON from LLMs, its
 //! schema-guided alignment/coercion, plus bounded tors-native extensions.
 //! Provenance note: every behavior here is a faithful port of the upstream
 //! sources except the divergences documented in this module tree (see each

@@ -33,7 +33,7 @@ from hypothesis import strategies as st
 import tors
 from loop_harness import first_clean, min_wall_ms
 
-json_repair_lib = pytest.importorskip("json_repair")  # pin: json-repair==0.63.5
+json_repair_lib = pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin
 
 # The growth gate per doubling: tests/test_scaling_pins.py's own idiom
 # (a linear path measures ~2.0-2.3x per doubling; 3.0x sits ~1.3x above
@@ -57,7 +57,8 @@ LINEAR_GATE_PER_DOUBLING = 3.0
 # Deliberately ABSENT (the documented divergences, pinned separately in
 # DIVERGENCES below): string re-synchronization ('{"a": "hello}'),
 # doubled quotes/escapes, in-container comments, multi-top-level
-# documents, the missing-colon shape ('{"a" 1}'), the first-member
+# documents, whole-document missing-opening-brace recovery, the
+# missing-colon shape ('{"a" 1}'), the first-member
 # dangling key ('{"a"'), the compound missing-key shape, the
 # word-swallow past a mismatched closer, the mid-document closed-string
 # newline-run, and the mid-pair first-member shape ('{"a"'), where the
@@ -685,6 +686,9 @@ CORPUS = VALID + TRUNCATION + MALFORMED
 # stays valid JSON (or the empty sentinel) and the divergence class
 # stays put at every split position.
 DIVERGENCES = [
+    # Missing opening object brace: the engine needs lookahead to EOF to
+    # prove one `{` insertion strict-valid; the stream cannot replay it.
+    ('"": 0}', '{"": 0}', ''),
     # multi top-level values: the engine array-wraps, the stream keeps
     # the first
     ('{"a": 1}\n{"b": 2}\n', '[{"a": 1}, {"b": 2}]', '{"a": 1}'),
@@ -1434,6 +1438,17 @@ class TestDocumentedDecisions:
         r4 = tors.JsonRepairer()
         r4.push("true")
         assert r4.end() == "true"
+
+    def test_missing_opening_brace_is_not_recovered_at_chunk_boundaries(self) -> None:
+        """The stream must not speculate about an opening `{` before EOF.
+        Whole-document repair recovers the object; every chunked stream
+        keeps the documented empty sentinel instead.
+        """
+        text = '"": 0}'
+        assert tors.repair_json(text) == '{"": 0}'
+        for split in range(1, len(text)):
+            _, got = stream(text, [split])
+            assert got == "", f"split {split}: {got!r}"
 
     def test_dangling_key_divergence_is_pinned(self) -> None:
         """The documented divergence: a dangling key drops (the engine's
