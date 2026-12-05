@@ -300,11 +300,13 @@
 //! similarities are two str-in borrows plus one detached tokenize +
 //! shingle + set pass with a float out, and `dedup_near_dup` is the
 //! corpus shape (one O(total-input) str-list extraction and the
-//! threshold/method validation under the GIL, the fingerprint pass AND
-//! the O(n²) pairwise sweep under one `py.detach`, then the O(n +
-//! groups) index-list marshalling — the int-list class at corpus
-//! scale). No persistent index and no per-call state: the O(n²) pair
-//! sweep is the documented, budget-pinned cost (docs/design.md's
+//! threshold/method validation under the GIL, the per-text preparation
+//! pass AND the sweep (all pairs for simhash/minhash, exact
+//! prefix-filtered candidates for shingle) under one `py.detach`, then
+//! the O(n + groups) index-list marshalling — the int-list class at
+//! corpus scale). No persistent index: the shingle call's exact prefix
+//! posting map is built and dropped per call, and the worst-case O(n²)
+//! pair sweep is the documented, budget-pinned cost (docs/design.md's
 //! small-candidate-set scope), not a residue class to explain away.
 //!
 //! The MinHash banding surface (`lsh_candidates`/`lsh_probability`/

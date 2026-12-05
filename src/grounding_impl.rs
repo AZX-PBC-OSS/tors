@@ -499,47 +499,75 @@ where
     scratch.run_a.resize(width, 0);
     scratch.run_b.clear();
     scratch.run_b.resize(width, 0);
+    // Lazily grow the shaping table to cover every run length a match cell
+    // can reach: `run` is at most min(|q|, |c|), so indices 0..=that cover
+    // both `run` and `run - 1`. Entries are `shape(k)` itself, and the
+    // table never shrinks (it is reused across candidates), so extending
+    // only the new indices is safe. This is what keeps `libm::pow` off the
+    // O(|q| * |c|) inner loop — the only remaining calls are these O(n)
+    // fills.
+    let max_run = q.len().min(c.len());
+    if scratch.shape_table.len() <= max_run {
+        for k in scratch.shape_table.len()..=max_run {
+            scratch.shape_table.push(shape(k as f64));
+        }
+    }
+    // Fixed-length views hoisted out of the inner loop (the fields are
+    // disjoint, so the borrows coexist); rows swap by swapping the slice
+    // references, never the Vec buffers.
+    let shape_table = &scratch.shape_table[..=max_run];
+    let (mut score_a, mut score_b) = (&mut scratch.score_a[..width], &mut scratch.score_b[..width]);
+    let (mut run_a, mut run_b) = (&mut scratch.run_a[..width], &mut scratch.run_b[..width]);
     for x in q {
         // Row i-1 in score_a/run_a, row i accumulates into score_b/run_b.
         for (j, y) in c.iter().enumerate() {
-            let (up, left) = (scratch.score_a[j + 1], scratch.score_b[j]);
+            let (up, left) = (score_a[j + 1], score_b[j]);
             let val = if x == y {
-                let run = scratch.run_a[j] + 1; // diagonal run length + 1
-                let ext = scratch.score_a[j] + shape(run as f64) - shape(run as f64 - 1.0);
+                let run = run_a[j] + 1; // diagonal run length + 1
+                // The exact left-to-right order `(score + f(run)) - f(run-1)`
+                // is load-bearing: the table lookup replaces the powf calls
+                // without reassociating the arithmetic, so the DP is bit-for-bit
+                // the scalar spelling.
+                let ext = score_a[j] + shape_table[run] - shape_table[run - 1];
                 if up > ext || left > ext {
                     // The skip options beat the run extension: take them
                     // and reset the run (the max-on-match spelling; see
                     // `rouge_w_f1`'s docs for why the forced diagonal is
                     // not an option).
-                    scratch.run_b[j + 1] = 0;
+                    run_b[j + 1] = 0;
                     up.max(left)
                 } else {
-                    scratch.run_b[j + 1] = run;
+                    run_b[j + 1] = run;
                     ext
                 }
             } else {
-                scratch.run_b[j + 1] = 0;
+                run_b[j + 1] = 0;
                 up.max(left)
             };
-            scratch.score_b[j + 1] = val;
+            score_b[j + 1] = val;
         }
-        std::mem::swap(&mut scratch.score_a, &mut scratch.score_b);
-        std::mem::swap(&mut scratch.run_a, &mut scratch.run_b);
+        // The buffer holding row i becomes score_a for the next row.
+        std::mem::swap(&mut score_a, &mut score_b);
+        std::mem::swap(&mut run_a, &mut run_b);
     }
-    scratch.score_a[c.len()]
+    score_a[c.len()]
 }
 
 /// The reused DP scratch (see [`rouge_w_f1`]): allocated once per
 /// `highlight` call, reused across every candidate. `pub(crate)` so
 /// `grounded_impl`'s coverage core can drive the same fill with its own
 /// scratch, the fields stay private to this module, the fill is the only
-/// thing that touches them.
+/// thing that touches them. The `shape_table` carries `shape(k)` for
+/// every run length the largest fill so far could reach (lazily grown,
+/// never shrunk), so a batch reuses one table instead of paying `powf`
+/// per matching cell.
 #[derive(Default)]
 pub(crate) struct Scratch {
     score_a: Vec<f64>,
     score_b: Vec<f64>,
     run_a: Vec<usize>,
     run_b: Vec<usize>,
+    shape_table: Vec<f64>,
 }
 
 /// One candidate span: the token range `[tok_s, tok_e)` it scores over,
@@ -1391,6 +1419,76 @@ mod tests {
         assert!((got - want).abs() < 1e-12, "{got} vs {want}");
         // No shared term scores exactly 0.
         assert_eq!(rouge_w_f1(&q, &["x", "y"], &mut s), 0.0);
+    }
+
+    #[test]
+    fn the_shape_table_is_bit_identical_to_scalar_powf() {
+        // The table replaces two `shape()` (powf) calls per matching cell
+        // with lookups; the contract is BIT equality with the scalar
+        // spelling, not closeness, because callers pin exact f64
+        // accumulation. One Scratch is reused across growing, shrinking
+        // and long-run operands (the table never shrinks), which is the
+        // reuse the batch call sites get.
+        fn scalar_reference(q: &[u32], c: &[u32]) -> f64 {
+            let width = c.len() + 1;
+            let mut score_a = vec![0.0f64; width];
+            let mut score_b = vec![0.0f64; width];
+            let mut run_a = vec![0usize; width];
+            let mut run_b = vec![0usize; width];
+            for &x in q {
+                for (j, &y) in c.iter().enumerate() {
+                    let (up, left) = (score_a[j + 1], score_b[j]);
+                    let val = if x == y {
+                        let run = run_a[j] + 1;
+                        let ext = score_a[j] + shape(run as f64) - shape(run as f64 - 1.0);
+                        if up > ext || left > ext {
+                            run_b[j + 1] = 0;
+                            up.max(left)
+                        } else {
+                            run_b[j + 1] = run;
+                            ext
+                        }
+                    } else {
+                        run_b[j + 1] = 0;
+                        up.max(left)
+                    };
+                    score_b[j + 1] = val;
+                }
+                std::mem::swap(&mut score_a, &mut score_b);
+                std::mem::swap(&mut run_a, &mut run_b);
+            }
+            score_a[c.len()]
+        }
+        let mut scratch = Scratch::default();
+        for n in [1usize, 2, 3, 7, 40, 5] {
+            let q: Vec<u32> = (0..n as u32).map(|i| i % 3).collect();
+            for extra in 0..4usize {
+                let mut c = q.clone();
+                c.extend((0..extra as u32).map(|i| (i + n as u32) % 3));
+                let table = rouge_w_wlcs_ids(&q, &c, &mut scratch);
+                let scalar = scalar_reference(&q, &c);
+                assert_eq!(table.to_bits(), scalar.to_bits(), "n {n}, extra {extra}");
+            }
+        }
+        // The longest contiguous all-match run: the shape the table exists
+        // for, and the row where per-cell powf dominated.
+        let all: Vec<u32> = vec![0; 256];
+        assert_eq!(
+            rouge_w_wlcs_ids(&all, &all, &mut scratch).to_bits(),
+            scalar_reference(&all, &all).to_bits()
+        );
+        // Empty operands and a query longer than the candidate are valid
+        // through the ids entry point and the highlight path respectively.
+        for (q, c) in [
+            (vec![0, 1, 0, 2], vec![0, 1]),
+            (vec![0, 1], Vec::new()),
+            (Vec::new(), vec![0, 1]),
+        ] {
+            assert_eq!(
+                rouge_w_wlcs_ids(&q, &c, &mut scratch).to_bits(),
+                scalar_reference(&q, &c).to_bits()
+            );
+        }
     }
 
     #[test]

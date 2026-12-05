@@ -216,15 +216,20 @@ pub fn shingle_dice(
 /// (lowercase + NFC; see `src/near_dup_impl.rs`), so a method switch
 /// cannot silently change what "same text" means.
 ///
-/// SCOPE — small candidate sets, honestly: the sweep is O(n²) pair
-/// checks by design (with the per-method early exits: the popcount is
-/// O(1); the shingle check skips a pair whose cardinality ratio already
-/// fails the threshold; the MinHash count aborts the moment agreement
-/// is unreachable), holding O(total input) of fingerprint state and NO
-/// persistent index — the LSH banding table a corpus-scale pipeline
-/// builds on these signatures is caller state, the doctrine's scope cut
-/// (docs/design.md). The quadratic wall is pinned with an explicit
-/// budget in tests/test_scaling_pins.py and benchmarked in
+/// SCOPE — small candidate sets, honestly: the simhash and minhash
+/// methods score every pair (the popcount is O(1); the MinHash count
+/// aborts the moment agreement is unreachable), while the shingle method
+/// runs an EXACT in-call prefix filter over the sorted shingle vectors:
+/// it indexes only the prefix each kept document's threshold provably
+/// requires, so after per-document sorting a disjoint corpus's candidate
+/// sweep is linear in the total shingle count, and a corpus whose pairs
+/// share prefix shingles degrades to the O(n²) wall (the worst case the
+/// pins hold). All three hold O(total input) of per-text state
+/// and NO persistent index — the filter's posting map is built and
+/// dropped inside the call, and the LSH banding table a corpus-scale
+/// pipeline builds on these signatures is caller state, the doctrine's
+/// scope cut (docs/design.md). The worst-case wall is pinned with an
+/// explicit budget in tests/test_scaling_pins.py and benchmarked in
 /// benches/near_dup.rs; beyond tens of thousands of candidates, band
 /// `minhash_signature` output yourself.
 ///

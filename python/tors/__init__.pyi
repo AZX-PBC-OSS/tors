@@ -2338,12 +2338,13 @@ def shingle_jaccard(a: str, b: str, *, width: int = 3) -> float: ...
 def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 
 # Greedy keep-first near-duplicate dedup over a list of strings, the
-# small-candidate-set scope the doctrine allows (O(n^2) pair checks with
-# the per-method early exits, O(total input) retained, NO persistent
-# index -- the LSH banding table a corpus-scale pipeline builds on these
-# signatures is caller state, docs/design.md's scope cut; beyond tens of
-# thousands of candidates, generate candidates from minhash_signature
-# output with lsh_candidates, then score them here). All
+# small-candidate-set scope the doctrine allows (O(n^2) worst case:
+# simhash/minhash score every pair, shingle uses an exact in-call prefix
+# filter; O(total input) retained, NO persistent index -- the LSH banding
+# table a corpus-scale pipeline builds on these signatures is caller
+# state, docs/design.md's scope cut; beyond tens of thousands of
+# candidates, generate candidates from minhash_signature output with
+# lsh_candidates, then score them here). All
 # three methods share the grounding normalization policy (lowercase +
 # NFC), so a method switch cannot silently change what "same text"
 # means:

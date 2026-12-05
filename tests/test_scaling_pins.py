@@ -675,28 +675,67 @@ class TestGroundingBatchScaling:
 
     @pytest.mark.timing
     def test_coverage_two_sided_doubling_stays_at_the_product(self) -> None:
-        """Doubling BOTH operands (4x the DP cells): measured ~4x, gate
-        5.0x per doubling, the documented quadratic-product time class,
-        pinned so an accidental CUBIC formulation (per-cell reallocation,
-        an n·m matrix) blows through."""
-        small = _min_wall_ms(lambda: _coverage_shape(2_000))
-        large = _min_wall_ms(lambda: _coverage_shape(4_000))
+        """Doubling BOTH operands (4x the DP cells): measured ~13ms ->
+        ~59ms (~4.4x), gate 5.0x per doubling, the documented
+        quadratic-product time class, pinned so an accidental CUBIC
+        formulation (per-cell reallocation, an n·m matrix) blows through.
+        Recalibrated (was 2k -> 4k): the per-cell powf table made those
+        walls sub-scheduler-slice (~2.7ms on the small side), so the
+        ratio read noise (5.02x observed); both sides now time
+        multi-slice floors that inflate together."""
+        small = _min_wall_ms(lambda: _coverage_shape(4_000))
+        large = _min_wall_ms(lambda: _coverage_shape(8_000))
         _assert_linear_per_doubling(small, large, 2, 5.0)
 
+    @pytest.mark.timing
+    def test_coverage_matching_cells_avoid_per_cell_pow_overhead(self) -> None:
+        """All-matching vs all-mismatching operands at 4,096 tokens execute
+        the exact same N*N DP cell count. Recomputing ``f(run) = run^1.2``
+        via ``libm::pow`` on every matching cell makes the all-matching
+        pass ~6x slower than the all-mismatching pass (183ms vs 31ms on
+        4k x 4k, ~2.9s vs ~0.38s at the 16k cap); a precomputed shape
+        table keeps matching cells within a small constant factor of
+        mismatching cells (gate 4.0x, load-independent ratio)."""
+        a = "word " * 4_096
+        b = "other " * 4_096
+        assert tors.grounding_coverage(a, a) == pytest.approx(1.0, abs=1e-9)
+        assert tors.grounding_coverage(a, b) == 0.0
 
-# --- dedup_near_dup: the documented quadratic pair sweep --------------------------
+        def measure() -> tuple[float, float]:
+            match_ms = _min_wall_ms(lambda: tors.grounding_coverage(a, a), samples=3)
+            mismatch_ms = _min_wall_ms(lambda: tors.grounding_coverage(a, b), samples=3)
+            return match_ms, mismatch_ms
+
+        def check(walls: tuple[float, float]) -> None:
+            match_ms, mismatch_ms = walls
+            ratio = match_ms / mismatch_ms
+            assert match_ms < 4.0 * mismatch_ms, (
+                f"all-match DP ({match_ms:.2f}ms) took {ratio:.2f}x all-mismatch DP "
+                f"({mismatch_ms:.2f}ms) over identical 4096x4096 cell counts (allowed < 4.0x): "
+                "matching cells are paying per-cell transcendental powf overhead"
+            )
+
+        first_clean(measure, check, samples=3, label="the grounding_coverage match/mismatch ratio")
+
+
+# --- dedup_near_dup: the documented pair-sweep cost class -------------------------
 #
-# The near-dup dedup is O(n^2) pair checks BY DESIGN (docs/design.md's
-# small-candidate-set scope: no LSH banding index, every call from
-# scratch). The pin here holds that documented cost CLASS: the sweep may
-# be quadratic, and must be nothing WORSE than quadratic, with an
-# explicit absolute wall budget for the documented candidate-set size.
+# The near-dup dedup holds no index ACROSS calls (docs/design.md's
+# small-candidate-set scope: no LSH banding table, every call from
+# scratch). The simhash and minhash methods score every pair; the shingle
+# method runs an exact in-call prefix filter over sorted shingle vectors,
+# linear on a disjoint corpus and degrading to the same O(n^2) wall when
+# pairs share prefix shingles. The pin here holds that documented cost
+# CLASS: nothing WORSE than quadratic, with an explicit absolute wall
+# budget for the documented candidate-set size.
 
 
 def _dedup_corpus(n: int) -> list:
     # Fingerprint-distinct documents (disjoint vocabulary per row) so the
-    # greedy sweep accumulates kept representatives and walks the full
-    # pair ladder instead of exiting every check on the first one.
+    # simhash/minhash sweeps accumulate kept representatives and walk the
+    # full pair ladder instead of exiting every check on the first one (the
+    # shingle method's prefix filter skips these rows without scoring a
+    # pair at all).
     return [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(n)]
 
 
@@ -736,15 +775,63 @@ class TestDedupNearDupPairSweepScaling:
         """The budget pin, absolute, not relative: the documented
         small-candidate-set shape (1k documents, the size the API docs
         name as the comfortable ceiling) must complete in well under a
-        second for the default method -- measured 14ms (simhash),
-        273ms (the shingle method's set intersections), 44ms (minhash).
-        2.0s is ~7x the worst measured method and still an honest
-        'sub-second-scale call' contract; a regression past it is a
-        defect, not noise."""
+        second for every method. On this disjoint-vocabulary corpus the
+        measured walls are ~7ms (simhash), ~10ms (the shingle method's
+        exact in-call prefix filter, its linear case), and ~20ms
+        (minhash); 2.0s is an order of magnitude over the slowest and
+        still an honest 'sub-second-scale call' contract, so a regression
+        past it is a defect, not noise."""
         corpus = _dedup_corpus(1_000)
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="simhash")) < 2_000.0
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="shingle")) < 2_000.0
         assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="minhash")) < 2_000.0
+
+    @pytest.mark.timing
+    def test_shingle_disjoint_corpus_stays_linear_via_prefix_filter(self) -> None:
+        """500 -> 1,000 -> 2,000 disjoint 40-word docs at threshold=0.9:
+        exact in-call prefix filtering over sorted shingle sets avoids
+        comparing documents that share no prefix shingle, keeping disjoint
+        corpora linear at every doubling (gate 3.0x per doubling) and
+        faster than the unindexed MinHash sweep at n=2,000 (gate 3.0x).
+        An unindexed O(n^2) pairwise HashSet sweep grows ~4x per doubling
+        and runs ~14x slower than MinHash at n=2,000."""
+        corpora = [_dedup_corpus(n) for n in (500, 1_000, 2_000)]
+        for n, corpus in zip((500, 1_000, 2_000), corpora, strict=True):
+            out = tors.dedup_near_dup(corpus, threshold=0.9, method="shingle")
+            assert len(out["kept"]) == n
+            assert out["dropped"] == []
+
+        def measure() -> tuple[float, float, float, float]:
+            w500 = _min_wall_ms(
+                lambda: tors.dedup_near_dup(corpora[0], threshold=0.9, method="shingle"),
+                samples=2,
+            )
+            w1000 = _min_wall_ms(
+                lambda: tors.dedup_near_dup(corpora[1], threshold=0.9, method="shingle"),
+                samples=2,
+            )
+            w2000 = _min_wall_ms(
+                lambda: tors.dedup_near_dup(corpora[2], threshold=0.9, method="shingle"),
+                samples=2,
+            )
+            w2000_minhash = _min_wall_ms(
+                lambda: tors.dedup_near_dup(corpora[2], threshold=0.9, method="minhash"),
+                samples=2,
+            )
+            return w500, w1000, w2000, w2000_minhash
+
+        def check(walls: tuple[float, float, float, float]) -> None:
+            w500, w1000, w2000, w2000_minhash = walls
+            _assert_linear_per_doubling(w500, w1000, 2, LINEAR_GATE_PER_DOUBLING)
+            _assert_linear_per_doubling(w1000, w2000, 2, LINEAR_GATE_PER_DOUBLING)
+            ratio = w2000 / w2000_minhash
+            assert w2000 < 3.0 * w2000_minhash, (
+                f"shingle dedup at n=2000 ({w2000:.2f}ms) took {ratio:.2f}x minhash "
+                f"({w2000_minhash:.2f}ms, allowed < 3.0x): shingle sweep is still "
+                "scanning O(n^2) pairs without exact prefix filtering"
+            )
+
+        first_clean(measure, check, samples=3, label="the shingle disjoint-corpus scaling pin")
 
 
 # --- scrub_secrets: token-dense logs + dense-class-run floods ------------------------

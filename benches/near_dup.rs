@@ -1,7 +1,7 @@
 //! Criterion benches for the near-duplicate comparison layer
 //! (`near_dup_impl`): pairwise shingle similarity at several text sizes
 //! (the `shingle_jaccard` cost ladder), and `dedup_near_dup`'s documented
-//! O(n²) pair sweep at n = 100 / 1k / 10k documents.
+//! O(n²)-worst-case pair sweep at n = 100 / 1k / 10k documents.
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench near_dup`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
@@ -10,11 +10,12 @@
 //! The dedup sizes are the honest statement of the doctrine's
 //! small-candidate-set scope: the simhash sweep is 100/1k/10k documents
 //! (the 10k row is ~50M pair checks — seconds, sampled sparingly), while
-//! the shingle and minhash methods stop at 1k (every shingle-method pair
-//! check is a set intersection / signature zip, ~50x the popcount's
-//! cost; at 10k documents one iteration would take minutes). The
-//! quadratic wall itself is pinned with an explicit budget in
-//! `tests/test_scaling_pins.py`.
+//! the shingle and minhash methods stop at 1k (this corpus's shared body
+//! makes almost every shingle-method pair a candidate — the section's
+//! shared-head worst case for the in-call prefix filter — so a pair check
+//! is a set merge / signature zip at ~50x the popcount's cost, and 10k
+//! would be tens of seconds per iteration). The worst-case wall itself is
+//! pinned with an explicit budget in `tests/test_scaling_pins.py`.
 
 #[expect(dead_code)] // `decomposed` and `crlf` have no near-dup bench cell
 // (the shingle pass is normalization-shape-insensitive to first order:
@@ -90,9 +91,9 @@ fn bench_dedup_pair_sweep(c: &mut Criterion) {
     }
     group.finish();
 
-    // The set-intersection and signature-zip methods: the same sweep at
-    // the sizes where one iteration stays seconds-scale (see the module
-    // doc for why 10k is simhash-only).
+    // The shingle-merge and signature-zip methods: the same sweep at the
+    // sizes where one iteration stays seconds-scale (see the module doc
+    // for why 10k is simhash-only).
     let mut group = c.benchmark_group("dedup_near_dup_sets");
     group.sample_size(10);
     for (method_name, method) in [

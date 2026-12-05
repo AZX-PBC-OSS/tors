@@ -1322,28 +1322,38 @@ class TestGilConcurrent:
         grounding_coverage calls run concurrently (a real thread pool under
         the gather).  The GIL window is the borrow + the float return, none
         of it scaling with the DP: the worst heartbeat gap must stay flat
-        against a single call of the same size, not against the wall (the
-        DP work is ~5s). Load-robust spelling (tests/loop_harness.py):
-        min-of-3 pass-on-first-clean over the concurrent leg — one
-        starved sample retries, an allocator-contention regression
-        dirties every sample."""
+        against a single call of the same size, not against the wall (each
+        DP is ~0.3s at the token cap). Load-robust spelling
+        (tests/loop_harness.py): min-of-3 pass-on-first-clean over the
+        concurrent leg — one starved sample retries, an allocator-contention
+        regression dirties every sample."""
         big = _unit(212_000)  # ~8.5MB, token-capped at 16384 per operand
-        single_gap, _ = asyncio.run(
-            _gap_and_wall(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
-        )
 
-        def measure() -> tuple[float, float]:
-            return asyncio.run(
+        def measure() -> tuple[float, float, float, float]:
+            # A fresh single-call reference per sample keeps both the flat-gap
+            # bound and the "work really ran" floor calibrated to this host and
+            # to the current DP speed (a fixed multi-second floor went stale
+            # when the per-cell powf table landed).
+            single_gap, single_wall = asyncio.run(
+                _gap_and_wall(lambda: asyncio.to_thread(tors.grounding_coverage, big, big))
+            )
+            worst, wall = asyncio.run(
                 _gap_and_wall(
                     lambda: asyncio.gather(
                         *(asyncio.to_thread(tors.grounding_coverage, big, big) for _ in range(4))
                     )
                 )
             )
+            return worst, wall, single_gap, single_wall
 
-        def check(measured: tuple[float, float]) -> None:
-            worst, wall = measured
-            assert wall > 1.0, wall  # the DP really ran
+        def check(measured: tuple[float, float, float, float]) -> None:
+            worst, wall, single_gap, single_wall = measured
+            # The work really ran: the gather cannot return before roughly one
+            # call's worth of DP has run, so half the freshly measured
+            # single-call wall is a safe floor (a skipped-DP regression lands at
+            # microseconds) without tripping on the measurement noise between
+            # the reference call and the concurrent leg.
+            assert wall > 0.5 * single_wall, (single_wall, wall)
             # Flat per call: concurrent held time must not inflate 4x+ with
             # the thread count (allocator contention would show up exactly
             # there).

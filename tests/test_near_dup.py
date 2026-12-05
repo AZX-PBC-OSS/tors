@@ -9,11 +9,12 @@ scale) and the normalization policy (the grounding layer's lowercase +
 NFC fold); this module is the Python-visible half of the same contract.
 
 Scope honesty (docs/design.md's scope cuts, mirrored in the API docs):
-``dedup_near_dup`` is O(n²) pair checks BY DESIGN — no LSH banding index,
-no persistent state, the small-candidate-set shape `bm25_rank` shares.
-The scaling pin (quadratic, with an explicit wall budget) lives in
-``tests/test_scaling_pins.py``; the GIL-release cells in
-``tests/test_gil_release.py``; the peak-memory guard here.
+``dedup_near_dup`` has an O(n²) worst case — simhash/minhash score every
+pair, while shingle uses an exact in-call prefix filter — with no
+persistent index, the small-candidate-set shape `bm25_rank` shares. The
+scaling pins (worst-case quadratic, disjoint-shingle linear, and an
+explicit wall budget) live in ``tests/test_scaling_pins.py``; the
+GIL-release cells in ``tests/test_gil_release.py``; the peak-memory guard here.
 """
 
 from __future__ import annotations

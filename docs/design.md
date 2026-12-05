@@ -160,10 +160,15 @@ The cuts below are decisions, not oversights:
   that keeps `bm25_rank` index-free. The near-duplicate comparison layer
   (`simhash_distance`, `shingle_jaccard`/`shingle_dice`,
   `dedup_near_dup`) sits on the same side of the boundary: it scores
-  PAIRS and sweeps SMALL candidate lists in one call — `dedup_near_dup`
-  is O(n²) pair checks by documented, budget-pinned design, never an
-  index — so corpus-scale recall runs `lsh_candidates` for the pair
-  list and scores it downstream.
+  PAIRS and sweeps SMALL candidate lists in one call, holding no index
+  across calls — so corpus-scale recall runs `lsh_candidates` for the
+  pair list and scores it downstream. `dedup_near_dup` does build an
+  ephemeral exact prefix filter inside a `method="shingle"` call (a
+  posting map of the prefixes the threshold provably requires) to keep
+  the disjoint-corpus candidate sweep linear after per-document sorting;
+  it is dropped when the call returns, is not an approximate LSH band,
+  and its worst case remains the documented,
+  budget-pinned O(n²) pair check.
 - **A bespoke coroutine API.** Every function already releases the GIL for
   its native pass, so the async surface is one thread dispatch per call
   ([`tors.aio`](async.md)) rather than a purpose-built event-loop
