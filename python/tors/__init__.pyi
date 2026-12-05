@@ -1204,6 +1204,10 @@ def dedent(text: str) -> str: ...
 # Xms > deadline_ms Yms"). The clock starts at the top of the call: the
 # fence pre-pass and the json.loads fast-path attempt burn the budget too
 # (a fast path that completes past the budget still returns its answer).
+# The parser-internal missing-opening-object-brace probe is metered as well:
+# it checks the clock when it starts and samples it across wide containers
+# and long strings/whitespace/digit runs, so both strict and non-strict
+# probes raise TimeoutError on expiry.
 # It is a DoS backstop for the quadratic parser shapes shared with upstream
 # json_repair (splice rescans and the backslash-run string scan); when a
 # schema is passed it also bounds the schema alignment layer (key-remap
@@ -1215,8 +1219,9 @@ def dedent(text: str) -> str: ...
 # whether or not a deadline is set. The bound is soft (the tight loops
 # sample the clock 1-in-256, re-tightened after every O(n) splice/scan)
 # and bounds CPU time, not native stack growth (runaway continuation
-# recursions are depth-guarded separately). Unset costs nothing on the
-# valid-JSON fast path and one predicted branch per parser dispatch turn
+# recursions are depth-guarded separately). With no deadline, the valid-JSON
+# fast path performs no clock reads (only predictable no-meter branches);
+# the repair parser pays one predicted branch per dispatch turn
 # (~+6% worst-case on a multi-MB skip_json_loads parse); set adds ≤2%.
 # Applies to all three spellings.
 def repair_json(

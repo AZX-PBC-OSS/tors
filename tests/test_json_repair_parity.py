@@ -1,8 +1,8 @@
 """Differential parity + fuzz-shaped invariants for the tors json_repair port.
 
 Provenance: the behavior oracle is json_repair by Stefano Baccianella (MIT,
-https://github.com/mangiucugna/json_repair) pinned to json-repair==0.63.4
-(commit 251d141786d0f6ff561f6ec04d90188a338e2470). The pin is deliberate: a
+https://github.com/mangiucugna/json_repair) pinned to json-repair==0.64.2.
+The pin is deliberate: a
 version bump is a parity re-sync request, not a drive-by upgrade. Mapping:
 ``tors.repair_json(raw, **kw) == json_repair.repair_json(raw, **kw)`` (and
 likewise for ``repair_json_loads``). This file owns the design §10
@@ -26,7 +26,7 @@ from hypothesis import strategies as st
 
 import tors
 
-json_repair_lib = pytest.importorskip("json_repair")  # pin: json-repair==0.63.4
+json_repair_lib = pytest.importorskip("json_repair")  # pin: json-repair==0.64.2
 
 _BASE_RAWS: list[str] = [
     '{"a": 1 "b": 2}',  # missing comma: object members
@@ -980,7 +980,11 @@ def _parses(s: str) -> bool:
 
 
 # The exhaustive structural sweep alphabet: every char that steers the
-# lookahead memos (brackets, delimiters, escape runs) plus one ordinary
+# lookahead memos (brackets, delimiters, escape runs), the colon that
+# separates keys from values (without it the sweep is blind to
+# colon-delimited key:value object members, `"":""}`-shaped
+# missing-opening-brace recoveries included — the exact blind spot that
+# let a dependency bump ship a parity regression), plus one ordinary
 # filler. All strings up to _SWEEP_MAXLEN over this alphabet that contain a
 # delimiter and a bracket exercise every memo-site interaction at
 # exhaustively small sizes. Intentionally blind to the full `\X` escape set
@@ -989,7 +993,7 @@ def _parses(s: str) -> bool:
 # escapes at all — surrogate or otherwise; that class (api.md "Lone
 # surrogates") is pinned separately in TestLoneSurrogateEscapeDivergence,
 # including the uppercase pair spelling.
-_SWEEP_ALPHABET = ["[", "]", "{", "}", '"', "\\", "x"]
+_SWEEP_ALPHABET = ["[", "]", "{", "}", '"', "\\", "x", ":"]
 _SWEEP_MAXLEN = 6
 
 
@@ -1208,3 +1212,188 @@ class TestAnchoredSurrogateSkip:
     )
     def test_skip_is_anchored_not_text_shaped(self, raw: str, skips: bool) -> None:
         assert _has_lone_surrogate_escape(raw) is skips
+
+
+class TestMissingOpeningObjectBrace:
+    """Missing top-level opening `{` recovery parity against json_repair 0.64.2.
+
+    Upstream's ``_try_parse_missing_opening_object`` recovers a top-level object
+    whose opening ``{`` was dropped whenever prepending a single ``{`` yields a
+    complete strict-valid JSON object (with only JSON whitespace trailing), and
+    raises ``ValueError`` in ``strict=True`` mode.
+    """
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '"": 0}',  # empty key (Hypothesis repro: value={"": 0}, seed=2)
+            '"a": 0}',  # non-empty key
+            '  "": 0}  ',  # leading and trailing ASCII whitespace
+            '\t\n"a": 1}\r\n',  # JSON whitespace around payload
+            '"a": 1, "b": 2}',  # multi-key object
+            '"a" \t\n: 0}',  # whitespace between the key and colon
+            '"": 0, "": 1}',  # duplicate key (last-wins dict semantics)
+            '"": [1]}',  # nested array value
+            '"a": {"b": 1}}',  # nested object value
+            '"a\\"b": 1}',  # escaped quote inside key
+            '"\\\\": 1}',  # escaped backslash key
+            '"a": Infinity}',  # non-finite constant accepted by strict decoder
+        ],
+        ids=[
+            "empty-key",
+            "non-empty-key",
+            "leading-trailing-spaces",
+            "json-whitespace",
+            "multi-key",
+            "whitespace-before-colon",
+            "duplicate-empty-key",
+            "nested-array",
+            "nested-object",
+            "escaped-quote-key",
+            "escaped-backslash-key",
+            "infinity-value",
+        ],
+    )
+    @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["default", "skip-loads"])
+    def test_recovers_missing_opening_brace_with_oracle_parity(
+        self, raw: str, skip_json_loads: bool
+    ) -> None:
+        assert tors.repair_json(raw, skip_json_loads=skip_json_loads) == (
+            json_repair_lib.repair_json(raw, skip_json_loads=skip_json_loads)
+        )
+        assert tors.repair_json_loads(raw, skip_json_loads=skip_json_loads) == (
+            json_repair_lib.loads(raw, skip_json_loads=skip_json_loads)
+        )
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '"": 0',  # missing closing brace
+            '"a": 0',  # non-empty key, missing closing brace
+            'prefix "": 0}',  # non-whitespace prose before initial quote
+            '# comment\n"a": 1}',  # leading line comment advances past index 0
+            '/* comment */ "a": 1}',  # leading block comment advances past index 0
+            "'a': 0}",  # single-quoted key is not strict-valid after `{`
+            "\u201ca\u201d: 1}",  # curly-quoted key is not strict-valid after `{`
+            '"a": 1} trailing',  # non-whitespace trailing content
+            '"a": 1}\u00a0',  # non-JSON Unicode whitespace trailing
+            '\u00a0"a": 1}',  # non-JSON Unicode whitespace leading
+            '"a": 1,}',  # invalid JSON even after inserting `{`
+            '"a": [1, 2,]}',  # nested invalid JSON falls through to inner container
+        ],
+        ids=[
+            "empty-key-no-close",
+            "key-no-close",
+            "prose-prefix",
+            "line-comment-prefix",
+            "block-comment-prefix",
+            "single-quote-key",
+            "curly-quote-key",
+            "trailing-text",
+            "trailing-nbsp",
+            "leading-nbsp",
+            "trailing-comma-invalid",
+            "nested-invalid-array",
+        ],
+    )
+    def test_does_not_recover_non_matching_shapes(self, raw: str) -> None:
+        assert tors.repair_json(raw) == json_repair_lib.repair_json(raw)
+        assert tors.repair_json_loads(raw) == json_repair_lib.loads(raw)
+
+    @pytest.mark.parametrize("raw", ['"": 0}', '"a": 0}'], ids=["empty-key", "non-empty-key"])
+    @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["default", "skip-loads"])
+    def test_strict_mode_raises_on_missing_opening_brace(
+        self, raw: str, skip_json_loads: bool
+    ) -> None:
+        kwargs: dict[str, Any] = {"strict": True, "skip_json_loads": skip_json_loads}
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            tors.repair_json(raw, **kwargs)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            json_repair_lib.repair_json(raw, **kwargs)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            tors.repair_json_loads(raw, **kwargs)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            tors.repair_json_diagnostics(raw, **kwargs)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            json_repair_lib.loads(raw, **kwargs)
+
+    def test_strict_mode_does_not_raise_when_single_brace_is_insufficient(self) -> None:
+        assert tors.repair_json('"a": 1,}', strict=True) == (
+            json_repair_lib.repair_json('"a": 1,}', strict=True)
+        )
+
+    @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["default", "skip-loads"])
+    def test_diagnostics_spelling_recovers_the_object(self, skip_json_loads: bool) -> None:
+        value, diagnostics = tors.repair_json_diagnostics(
+            '"a": 1}', skip_json_loads=skip_json_loads
+        )
+
+        assert value == {"a": 1}
+        assert diagnostics == []
+
+    @given(st.dictionaries(_key_text, json_strategy, min_size=1, max_size=4))
+    @settings(max_examples=100, deadline=None)
+    def test_any_strict_valid_nonempty_object_recovers_without_its_opening_brace(
+        self, value: dict[str, Any]
+    ) -> None:
+        serialized = json.dumps(value)
+        raw = serialized[1:]
+
+        assert tors.repair_json(raw, skip_json_loads=True) == serialized
+        assert tors.repair_json_loads(raw, skip_json_loads=True) == value
+        assert json_repair_lib.repair_json(raw, skip_json_loads=True) == serialized
+
+    @pytest.mark.parametrize(
+        ("raw", "oracle"),
+        [
+            ('{"a": ' + "9" * 5000 + "}", '{"a": "' + "9" * 5000 + '"}'),
+            ('"a": ' + "9" * 5000 + "}", ""),
+        ],
+        ids=["valid-object", "missing-opening-brace"],
+    )
+    def test_oversized_integer_uses_the_documented_strict_decoder_divergence(
+        self, raw: str, oracle: str
+    ) -> None:
+        expected = '{"a": ' + "9" * 5000 + "}"
+
+        assert tors.repair_json(raw) == expected
+        assert json_repair_lib.repair_json(raw) == oracle
+
+    @pytest.mark.parametrize("salvage", [False, True], ids=["standard", "salvage"])
+    def test_schema_and_salvage_finalize_recovered_object(self, salvage: bool) -> None:
+        pytest.importorskip("jsonschema")
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+        }
+        mode = "salvage" if salvage else "standard"
+        raw = '"a": "1"}'
+        expected = json_repair_lib.loads(raw, schema=schema, schema_repair_mode=mode)
+        assert tors.repair_json(raw, schema=schema, salvage=salvage) == (
+            json_repair_lib.repair_json(raw, schema=schema, schema_repair_mode=mode)
+        )
+        assert tors.repair_json_loads(raw, schema=schema, salvage=salvage) == expected
+        value, diagnostics = tors.repair_json_diagnostics(raw, schema=schema, salvage=salvage)
+        assert value == expected
+        assert [d["action"] for d in diagnostics] == ["coerce"]
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('```\n"": 0}\n```', '{"": 0}'),
+            ('~~~\n"a": [1]}\n~~~', '{"a": [1]}'),
+            ('```\n"a": {"b": 1}}\n```', '{"a": {"b": 1}}'),
+        ],
+        ids=["backtick-empty-key", "tilde-array", "backtick-nested-object"],
+    )
+    def test_fenced_missing_opening_brace_composes_with_fence_prepass(
+        self, raw: str, expected: str
+    ) -> None:
+        # Documented fence pre-pass divergence: tors unwraps single fenced
+        # blocks before parsing, so missing-opening-brace recovery applies
+        # inside the fence (and strict mode raises on the unwrapped payload).
+        assert tors.repair_json(raw) == expected
+        assert tors.repair_json_loads(raw) == json.loads(expected)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            tors.repair_json(raw, strict=True)

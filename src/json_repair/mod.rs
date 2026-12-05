@@ -1,8 +1,10 @@
 //! LLM-JSON repair: a Rust port of json_repair (upstream:
-//! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT,
-//! pinned at commit 251d141786d0f6ff561f6ec04d90188a338e2470, version
-//! 0.63.4): the repair parser for malformed JSON from LLMs, its
-//! schema-guided alignment/coercion, plus bounded tors-native extensions.
+//! <https://github.com/mangiucugna/json_repair> by Stefano Baccianella, MIT),
+//! based on commit 251d141786d0f6ff561f6ec04d90188a338e2470 (0.63.4) plus
+//! 0.64.2's `_try_parse_missing_opening_object` recovery: the repair parser
+//! for malformed JSON from LLMs, its schema-guided alignment/coercion, plus
+//! bounded tors-native extensions. The differential parity oracle is pinned
+//! to `json-repair==0.64.2`.
 //! Provenance note: every behavior here is a faithful port of the upstream
 //! sources except the divergences documented in this module tree (see each
 //! file's header); the ported pytest corpus in tests/test_json_repair_*.py
@@ -24,7 +26,8 @@
 //! - `dumps.rs`: `json.dumps` byte-parity serializer + `float.__repr__`
 //!   parity.
 //! - `strict.rs`: `json.loads` byte-parity parser (the fast path and the
-//!   `raw_decode` suffix probe).
+//!   `raw_decode` suffix probe) plus the missing-opening-object-brace
+//!   zero-allocation validator and zero-copy decoder.
 //! - `parser.rs`: the repair parser's `Parser` core (json_parser.py):
 //!   shared utilities + `parse_json` orchestration + top-level loop +
 //!   salvage fragment loop + number/comment parsing + the depth guard.
@@ -44,10 +47,14 @@
 //! tors-native suggestions; parser-level narration is a follow-up), the
 //! file-descriptor flavors (`load`/`from_file`/`json_fd`), the CLI,
 //! `json.dumps`
-//! pass-through kwargs beyond `ensure_ascii`, and the `pattern` keyword is
+//! pass-through kwargs beyond `ensure_ascii`, the 0.64.2 schema features
+//! `prefixItems` array repair guidance (validation still honors it) and
+//! `x-json-repair-property-aliases`, and the `pattern` keyword is
 //! enforced (upstream delegates to the Python `jsonschema` package; tors
 //! uses the Rust one: see `json_schema_impl`'s docs for the small set of
 //! validation-boundary divergences).
+
+use std::cell::{Cell, RefCell};
 
 use crate::fence_impl;
 
@@ -77,7 +84,6 @@ pub(crate) fn exact_decimal_of_float(f: f64) -> Option<String> {
     Some(if text == "-0" { "0".to_string() } else { text })
 }
 pub(crate) use parser::normalize_big_int_text;
-pub(crate) use parser::{DEADLINE_TAG, deadline_exceeded_payload};
 
 use crate::json_schema_impl::SchemaRepairer;
 
@@ -99,6 +105,153 @@ pub(crate) const NUMBER_CHARS: [char; 17] = [
 /// normalizes to `ValueError` at a fixed, lower, documented threshold
 /// (see `repair`'s docs).
 pub(crate) const MAX_NESTING: usize = 200;
+
+/// The sentinel prefix marking a deadline abort inside the parser's
+/// `Err(String)` channel (otherwise shared with the upstream-parity
+/// ValueError messages). The py layer strips it and raises `TimeoutError`
+/// carrying the called spelling's own name; the tag itself never surfaces
+/// in a user-visible message.
+pub(crate) const DEADLINE_TAG: &str = "\u{0}tors-repair-deadline";
+
+/// Scans (or span builds) at least this long force the next deadline
+/// check to read the clock. Below it, a scan is one of ≤256 O(K) units
+/// that can run between two sampled reads; above it, the scan itself is
+/// the O(n)-per-cycle work the budget must catch, so at most one long
+/// scan runs past an expired budget. Total worst-case overshoot:
+/// ~256 × 1 KiB of short-scan work plus one long scan.
+pub(crate) const DEADLINE_FORCE_SCAN_CHARS: usize = 1024;
+
+/// The payload every abort site emits: the sticky error set here, and
+/// `repair()`'s post-fast-path check: in the same shape as
+/// `diff_opcodes`' TimeoutError, so the py layer only has to front it
+/// with the spelling's name.
+pub(crate) fn deadline_exceeded_payload(deadline_ms: f64, elapsed_ms: f64) -> String {
+    format!("{DEADLINE_TAG} elapsed {elapsed_ms:.3}ms > deadline_ms {deadline_ms:.3}ms")
+}
+
+/// One armed deadline clock and its sampling state, shared by the three
+/// consumers that bound their work by `deadline_ms`: the repair [`parser::Parser`],
+/// the strict [`strict`] scanner, and `SchemaRepairer`. The sampling policy
+/// (1-in-256 clock reads, a forced read after an O(n) unit, the sticky
+/// payload) lives here once rather than in per-struct copies that can drift.
+///
+/// Interior mutability lets the `&self` scan and validation methods record a
+/// forced check and latch the abort without a `&mut` through every caller.
+#[derive(Default)]
+pub(crate) struct DeadlineMeter {
+    /// `(clock start, budget in ms)`; `None` = unbounded.
+    deadline: Cell<Option<(std::time::Instant, f64)>>,
+    /// Sampling counter for [`Self::expired`] (1-in-256).
+    counter: Cell<u32>,
+    /// The sticky abort payload: once the budget is exceeded, every later
+    /// check short-circuits and this is the surfaced error.
+    error: RefCell<Option<String>>,
+}
+
+impl DeadlineMeter {
+    /// Arm the clock with the moment the budget began (the top of
+    /// `repair()`), so the budget covers everything from there.
+    pub(crate) fn set(&self, started: std::time::Instant, ms: f64) {
+        self.deadline.set(Some((started, ms)));
+    }
+
+    /// The armed clock, for nested `repair()` calls that inherit the budget.
+    pub(crate) fn clock(&self) -> Option<(std::time::Instant, f64)> {
+        self.deadline.get()
+    }
+
+    /// Whether a deadline is armed. The scan loops split on this so the
+    /// unbounded path compiles deadline-free.
+    #[inline]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.deadline.get().is_some()
+    }
+
+    /// The sampled check for O(1)-iteration loops. An `Instant::now` per
+    /// iteration would dominate a char scan, so only every 256th call reads
+    /// the clock. The bound is therefore soft: up to 256 iterations of O(1)
+    /// work can run past an expired budget between reads, and
+    /// [`Self::force_check`] reclaims tightness wherever a single iteration
+    /// can cost O(n).
+    #[inline]
+    pub(crate) fn expired(&self) -> bool {
+        if self.deadline.get().is_none() {
+            return false;
+        }
+        if self.error.borrow().is_some() {
+            return true;
+        }
+        let counter = self.counter.get().wrapping_add(1);
+        self.counter.set(counter);
+        if counter & 0xFF != 0 {
+            return false;
+        }
+        self.now_expired()
+    }
+
+    /// The clock read behind every sampled check: reads the wall clock, and
+    /// on expiry latches the sticky payload.
+    #[inline]
+    fn now_expired(&self) -> bool {
+        let Some((started, ms)) = self.deadline.get() else {
+            return false;
+        };
+        if self.error.borrow().is_some() {
+            return true;
+        }
+        if let Some((deadline_ms, elapsed_ms)) =
+            crate::diff_impl::elapsed_exceeds(started, Some(ms))
+        {
+            *self.error.borrow_mut() = Some(deadline_exceeded_payload(deadline_ms, elapsed_ms));
+            return true;
+        }
+        false
+    }
+
+    /// Force the next check to read the clock. Call after any work whose
+    /// cost is proportional to the remaining input: a buffer splice, a long
+    /// scan, a long span build: the following check then reads the clock
+    /// before the next such unit can run.
+    #[inline]
+    pub(crate) fn force_check(&self) {
+        if self.deadline.get().is_some() {
+            self.counter.set(0xFF);
+        }
+    }
+
+    /// The sampled check as an error: `Err` carries the sticky payload once
+    /// the budget is exceeded, and on every later call, so an abort can
+    /// never be swallowed by a retry layer.
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.expired() {
+            return Err(self
+                .error
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| DEADLINE_TAG.to_string()));
+        }
+        Ok(())
+    }
+
+    /// A scan of [`DEADLINE_FORCE_SCAN_CHARS`] or more is O(remaining) work
+    /// between two sampled checks: the repeated-long-scan class the
+    /// parser's quadratics are made of, so it forces the next check to read
+    /// the clock.
+    #[inline]
+    pub(crate) fn note_scan_distance(&self, traversed: usize) {
+        if traversed >= DEADLINE_FORCE_SCAN_CHARS {
+            self.force_check();
+        }
+    }
+
+    /// Take the sticky abort. Scan loops that break without an error channel
+    /// of their own poll this once they exit; the sticky flag makes a missed
+    /// poll harmless (the next check fires instead).
+    pub(crate) fn take_error(&self) -> Option<String> {
+        self.error.take()
+    }
+}
 
 /// Object sizes above which py_eq/is_same_object hash one side instead of
 /// scanning it per key (CPython dict cost; small objects skip the map
