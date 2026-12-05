@@ -560,7 +560,10 @@ jobs:
     # target of active suspicion is a local `cargo +nightly fuzz run
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
+    # plus 51 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
+    # Cache cargo and prevented main from populating the new nightly cache.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
