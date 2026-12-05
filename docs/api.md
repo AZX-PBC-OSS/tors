@@ -3544,14 +3544,18 @@ Repairs malformed JSON from LLMs, APIs, logs, and user input, returning the
 repaired document as a JSON string: a Rust port of the Python library
 json_repair (Stefano Baccianella, MIT,
 [github.com/mangiucugna/json_repair](https://github.com/mangiucugna/json_repair)),
-with parity pinned to json-repair==0.63.4: the upstream behavior corpus
+with parity pinned to json-repair==0.64.2: the upstream behavior corpus
 is ported into `tests/test_json_repair_{core,schema,parity}.py`, and a
 differential suite runs tors and json_repair over the same inputs, so the
 pin is proven, not asserted. The repair parser handles the failure modes model output actually
 exhibits: missing and trailing commas, unquoted keys and values,
 single-quoted and curly-quoted strings, truncated containers, comments,
 stray prose around the payload, Python-isms (`None`/`True`/`False`, tuple
-literals), doubled quotes, and broken escapes. In the default mode it
+literals), doubled quotes, and broken escapes. A top-level object missing
+its opening `{` (`"": 0}` to `{"": 0}`) is recovered by prepending one
+`{` when the whole input then decodes strict-valid (in `strict=True` that
+raises `ValueError("Missing opening object brace in strict mode.")`
+instead). In the default mode it
 repairs instead of raising, whatever the input looks like.
 
 **The fast path.** Unless `skip_json_loads`, a strict `json.loads`-parity
@@ -3617,8 +3621,9 @@ other pass-through kwargs (`indent`, `sort_keys`, ...) are not ported.
 
 **`strict`** flips the documented leniencies into `ValueError`s at the
 first structural ambiguity instead of repairing past them: duplicate keys,
-empty keys, a missing `:` after a key, an empty parsed value, an object
-that parses empty but still carries characters, multiple top-level
+empty keys, a missing `:` after a key, a missing opening `{` that a single
+insertion would fix, an empty parsed value, an object that parses empty
+but still carries characters, multiple top-level
 elements, doubled quotes. The mode for input that should be valid and whose
 first real defect you want named rather than patched. `strict=True`
 together with `schema` raises
@@ -3727,7 +3732,7 @@ the list-returning search functions document (see `tors.find_patterns_iter`'s
 O(matches) note and [Performance](performance.md)).
 
 **Divergences from upstream json_repair**, the complete list; the
-differential suite pins everything else to json-repair==0.63.4:
+differential suite pins everything else to json-repair==0.64.2:
 
 - **Not ported**: `stream_stable`, the text repair log (superseded by
   `tors.repair_json_diagnostics`), the file and CLI flavors
@@ -3748,6 +3753,15 @@ differential suite pins everything else to json-repair==0.63.4:
   parses the digits, the one mixed-run shape where the classes differ.
 - **Fenced top-level scalars** are recovered where upstream returns `""`
   (the fence pre-pass above).
+- **Oversized integers**: the strict decode (the fast path and the
+  missing-opening-brace recovery) has no CPython
+  `sys.set_int_max_str_digits` cap, so `repair_json` emits the exact
+  integer digits. Upstream's `json.loads`/`raw_decode` raises instead: its
+  ordinary repair lane quotes the digits as a string, while its
+  missing-opening-brace recovery returns `""` because the insertion is
+  insufficient. The object-returning `repair_json_loads` and
+  `repair_json_diagnostics` spellings still honor the interpreter's current
+  digit cap when marshalling the exact integer to a Python `int`.
 - **The validation boundary**: schema validation runs on the Rust
   `jsonschema` crate, so failure-message wording is that crate's, not
   Python `jsonschema`'s; a constrained schema position — an `enum` member
@@ -4237,7 +4251,11 @@ re-synchronization (it terminates a damaged string at a structural closer:
 whole-text-only, the stream closing strings at the delimiter or at `end`;
 the engine's in-container comment consumes the value after it
 (`{"a": /*x*/ 1}` to `{"a": ""}`) where the stream skips the comment and
-parses the value; multiple top-level values keep the first (the engine may
+parses the value; whole-document missing-opening-brace recovery
+(`"": 0}` to `{"": 0}`) needs lookahead to the end of the input to prove
+one `{` insertion strict-valid, so the stream does not perform it (feed
+whole documents to `repair_json` when that recovery matters); multiple
+top-level values keep the first (the engine may
 array-wrap: compose with `repair_json` when that matters); the fence
 pre-pass is not streamed (feed unwrapped text, or compose with
 `tors.extract_code_blocks`); a missing colon inserts one and keeps the

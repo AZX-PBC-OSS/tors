@@ -1,6 +1,7 @@
 """Honest measurement: tors's native JSON repair against the pure-Python
-json_repair library it ports (upstream mangiucugna/json_repair, MIT, pinned
-json-repair==0.63.4), on the same input strings with the same call shape:
+json_repair library it ports (upstream mangiucugna/json_repair, MIT, at
+the version pinned in pyproject.toml), on the same input strings with the
+same call shape:
 tors.repair_json and tors.repair_json_loads vs json_repair.repair_json
 (str-out, default args; the schema cells pass the same fixed schema through).
 
@@ -430,7 +431,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     if json_repair is None:
-        sys.exit("json-repair (pinned 0.63.4) is required; expected in the uv venv")
+        sys.exit("json-repair (the pyproject.toml pin) is required; expected in the uv venv")
     shapes = list(SHAPES)
     if importlib.util.find_spec("jsonschema") is None:
         print("note: jsonschema not installed; skipping schema cells (the library side needs it)")

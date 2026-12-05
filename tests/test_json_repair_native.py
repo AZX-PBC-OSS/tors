@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -1245,14 +1246,31 @@ class TestRepairDeadline:
         # (json.loads attempt) burns the budget too: a multi-MB document
         # whose fast path fails at the truncated tail must report the whole
         # attempt as elapsed, not start a fresh clock at the repair parser.
+        # The discriminator is the reported/wall ratio, not an absolute
+        # floor (host-speed-sensitive: the same cell failed 8/10 runs on a
+        # fast host under a 30ms floor). On clean code the clock covers
+        # ~99% of the call's own wall (the fast-path scan is where the
+        # time goes); a parser-local clock started after the fast path
+        # collapses the ratio to ~0.3 (the ~7.8MB scan runs uncounted).
         raw = "[" + ",".join(f'{{"k{i}": {i}}}' for i in range(400_000))[:-1]
         pattern = r"elapsed ([\d.]+)ms > deadline_ms ([\d.]+)ms"
-        with pytest.raises(TimeoutError, match=pattern) as excinfo:
-            repair_json(raw, deadline_ms=1)
-        elapsed = float(re.search(r"elapsed ([\d.]+)ms", str(excinfo.value)).group(1))
-        # The fast-path scan of ~4MB is tens of ms; a parser-only clock
-        # would report ~1ms. 30ms sits far from both.
-        assert elapsed >= 30.0
+
+        def measure() -> tuple[float, float]:
+            start = time.perf_counter()
+            with pytest.raises(TimeoutError, match=pattern) as excinfo:
+                repair_json(raw, deadline_ms=1)
+            wall_ms = (time.perf_counter() - start) * 1000.0
+            reported = float(re.search(r"elapsed ([\d.]+)ms", str(excinfo.value)).group(1))
+            return reported, wall_ms
+
+        def check(sample: tuple[float, float]) -> None:
+            reported, wall_ms = sample
+            assert reported >= 0.5 * wall_ms, (
+                f"reported {reported:.1f}ms of {wall_ms:.1f}ms wall: the strict "
+                "fast path is outside the deadline budget"
+            )
+
+        first_clean(measure, check, label="the strict-fast-path deadline budget")
 
     def test_completed_fast_path_work_is_returned_not_aborted(self) -> None:
         # The deadline stops further work; it does not nullify done work:
@@ -1268,6 +1286,16 @@ class TestRepairDeadline:
         # documented ValueError, never a TimeoutError.
         with pytest.raises(ValueError, match="strict mode"):
             repair_json('{"a" 1}', strict=True, deadline_ms=60_000)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            repair_json('"a": 1}', strict=True, skip_json_loads=True, deadline_ms=60_000)
+
+    def test_missing_opening_brace_probe_checks_expiry_before_its_strict_error(self) -> None:
+        # The whole-input strict probe is one O(n) unit. Once it succeeds
+        # past an expired budget, its forced clock read must surface the
+        # timeout instead of masking it as the ordinary strict ValueError.
+        raw = '"a": "' + "x" * 5_000_000 + '"}'
+        with pytest.raises(TimeoutError, match="deadline_ms 1.000ms"):
+            repair_json(raw, strict=True, skip_json_loads=True, deadline_ms=1)
 
     def test_schema_and_salvage_paths_honor_the_deadline(self) -> None:
         # The schema-guided and salvage fragment loops route through the

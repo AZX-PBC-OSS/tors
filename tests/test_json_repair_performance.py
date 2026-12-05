@@ -6,8 +6,8 @@ Every cell is a measurement (min-of-samples wall) plus a differential
 correctness assertion: tors.repair_json_loads(raw) ==
 json_repair.loads(raw) on the exact benchmark payload, so a perf
 comparison can never silently diverge from the parity contract. The
-oracle is json_repair pinned to 0.63.4 (the same pin the parity suite
-differential-tests against).
+oracle is json_repair at the version pinned in pyproject.toml (the same
+pin the parity suite differential-tests against).
 
 Corpus builders mirror benches/json_repair.rs (the Criterion cells) so
 the Python lane and the Rust lane measure the same shapes: a
@@ -32,7 +32,7 @@ import pytest
 
 pytestmark = pytest.mark.timing
 
-pytest.importorskip("json_repair")  # pin: json-repair==0.63.4
+pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin (currently 0.64.2)
 
 import json_repair  # noqa: E402
 import tors  # noqa: E402
