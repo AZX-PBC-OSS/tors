@@ -6356,6 +6356,7 @@ class TestDocumentStructure:
 
     # --- the spine cells ---------------------------------------------------
 
+    @pytest.mark.timing
     def test_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
         self, tmp_path: Path
     ) -> None:

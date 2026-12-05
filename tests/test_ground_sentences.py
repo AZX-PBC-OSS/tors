@@ -595,6 +595,7 @@ class TestGilClaimAudit:
     """Both new surfaces claim py.detach end-to-end with no Python callback
     inside the detached pass.  Heartbeat at hostile sizes."""
 
+    @pytest.mark.timing
     def test_the_harness_detects_a_gil_held_pass(self):
         """Red side: a pure-Python CPU loop in a thread holds the GIL; the
         heartbeat must see it (proves the harness can fail)."""
@@ -876,6 +877,42 @@ def _f1_parts(q: list[str], c: list[str]) -> tuple[float, float, float]:
     return min(1.0, max(0.0, 2.0 * r * p / (r + p))), min(r, p)
 
 
+def _increasing_chains(cells: list[tuple[int, int]]):
+    """Every chain of the given ``(i, j)`` cells that strictly increases in
+    both coordinates: every monotone pairing of matched tokens."""
+    for idx, cell in enumerate(cells):
+        yield [cell]
+        rest = [nxt for nxt in cells[idx + 1 :] if nxt[0] > cell[0] and nxt[1] > cell[1]]
+        for tail in _increasing_chains(rest):
+            yield [cell, *tail]
+
+
+def _wlcs_by_matching_enumeration(q: list[str], c: list[str]) -> float:
+    """The definition of the WLCS optimum, enumerated outright: the maximum,
+    over every monotone matching, of the sum of ``f(run)`` over its maximal
+    consecutive diagonal runs. Usable only on tiny inputs.
+
+    ``f`` is summed once per maximal run, so the value does not lean on the
+    telescoping ``f(run) - f(run - 1)`` identity the DP oracle uses."""
+    cells = [(i, j) for i in range(len(q)) for j in range(len(c)) if q[i] == c[j]]
+    best = 0.0
+    for chain in _increasing_chains(cells):
+        value = 0.0
+        run = 0
+        prev: tuple[int, int] | None = None
+        for cell in chain:
+            continues = prev is not None and cell == (prev[0] + 1, prev[1] + 1)
+            if not continues and run:
+                value += _f(run)  # the run this cell does not continue
+                run = 0
+            run += 1
+            prev = cell
+        if run:
+            value += _f(run)
+        best = max(best, value)
+    return best
+
+
 _WORDS = ["ba", "ce", "di", "fo", "gu", "ha"]
 
 
@@ -1097,6 +1134,49 @@ class TestDpSecondOrder:
         assert substituted == pytest.approx(
             rouge_w_f1_ref(q, c, wlcs=wlcs_bruteforce), abs=1e-9
         ), (substituted, base)
+
+    def test_wlcs_bruteforce_oracle_is_exact_and_polynomial_at_hypothesis_scale(self):
+        """``wlcs_bruteforce`` must return the exact global optimum over all
+        monotone matchings — strictly above the greedy ``wlcs_max_on_match``
+        fill on the documented counterexample — and must finish in polynomial
+        time rather than O(3^(n+m)) unmemoized recursion. Pinned on two
+        deterministic vectors: the counterexample above, and n = m = 9 — one
+        below the length-10 cap of the sibling Hypothesis property
+        ``test_substituting_a_synonym_never_increases_the_optimum``, which
+        drives this same oracle with the file-local ``_word_seqs``."""
+        q_gap = ["ba", "ce", "ba", "ce", "ba"]
+        c_gap = ["ce", "ba", "ba", "ce", "ba"]
+        assert wlcs_bruteforce(q_gap, c_gap) == pytest.approx(1.0 + 3.0**1.2, abs=1e-12)
+        assert wlcs_bruteforce(q_gap, c_gap) > wlcs_max_on_match(q_gap, c_gap) + 1e-9
+
+        seq = ["ax"] * 9
+        started = monotonic()
+        got = wlcs_bruteforce(seq, seq)
+        elapsed = monotonic() - started
+        assert got == pytest.approx(9.0**1.2, abs=1e-12)
+        assert elapsed < 0.1, (
+            f"wlcs_bruteforce took {elapsed * 1000:.1f}ms on n=m=9 "
+            "(exponential unmemoized recursion instead of memoized DP)"
+        )
+
+    def test_wlcs_bruteforce_matches_a_literal_matching_enumerator(self):
+        """Oracle fidelity: over every short sequence pair the memoized Pareto
+        DP must equal the definition itself -- the max over all monotone
+        matchings, enumerated here as increasing chains of matching cells.
+        Lengths 0-5 include shapes where the greedy max-on-match fill diverges
+        from the optimum, so the sweep covers the conserved-run states the DP
+        exists for, not just the unambiguous ones."""
+        tokens = ["ba", "ce"]
+        seqs = [list(t) for n in range(6) for t in itertools.product(tokens, repeat=n)]
+        diverged = 0
+        for q in seqs:
+            for c in seqs:
+                got = wlcs_bruteforce(q, c)
+                assert got == pytest.approx(
+                    _wlcs_by_matching_enumeration(q, c), abs=1e-12
+                ), (q, c)
+                diverged += got > wlcs_max_on_match(q, c) + 1e-12
+        assert diverged, "the sweep lost every shape where the greedy fill diverges"
 
     def test_query_monotonicity_does_NOT_hold_pinned(self):
         """Extending the query CAN lower a score (the F1 balance working as

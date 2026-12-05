@@ -60,7 +60,7 @@ class TestCoverage:
 
     def test_every_wrapper_is_a_coroutine_function(self) -> None:
         for name in tors.aio.__all__:
-            assert asyncio.iscoroutinefunction(getattr(tors.aio, name)), name
+            assert inspect.iscoroutinefunction(getattr(tors.aio, name)), name
 
     def test_no_wrapper_ever_runs_inline_regardless_of_input_size(self) -> None:
         """The design requirement, asserted structurally: the wrapper's
@@ -306,6 +306,7 @@ class TestAwaitCorrectness:
         assert first == "x://u?pwd=***&:***@h"
         assert second == first
 
+    @pytest.mark.timing
     def test_the_event_loop_stays_responsive_during_a_whole_corpus_call(self) -> None:
         """The facade's reason to exist, asserted directly: while a large
         ``diff_opcodes`` call runs in the worker thread (a call whose sync

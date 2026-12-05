@@ -23,12 +23,10 @@ replace_many (#101's surface, unmasked), deeply-nested documents HTML,
 and the retrieval trio at their documented cost ceilings (#91's
 neighborhood).
 
-Cells that measure multi-millisecond walls are marked ``timing`` (the
-suite's slow/load-sensitive lane, run once in CI on the 3.12 leg;
-`make test` runs everything locally). Sub-millisecond large cells are
-left unmarked: their min-of-5 floor is only robust against noise
-because both sizes inflate together, and the absolute cost is
-microseconds.
+Every cell below carries the ``timing`` marker: each one is a wall-clock
+ratio band, a load-sensitive measurement cell by the marker's own
+definition regardless of how small its two walls are -- magnitude is not
+a reason to expose per-PR legs to scheduler noise.
 """
 
 from __future__ import annotations
@@ -171,6 +169,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     @pytest.mark.parametrize("surface", ["secrets", "pii"])
     @pytest.mark.parametrize(
         "unit",
@@ -194,6 +193,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         ("unit", "rules"),
         [("AccountKey=", "all"), ("whsec_+", ["aws_access_key"])],
@@ -218,6 +218,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     def test_truncated_pem_flood_stays_linear(self) -> None:
         def shape(n: int) -> str:
             return "-----BEGIN PRIVATE KEY-----\n" * n

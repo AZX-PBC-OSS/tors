@@ -1616,6 +1616,7 @@ class TestWallCeiling:
     1 MiB walls): tight enough to mean something, loose enough not to flake
     on a loaded box."""
 
+    @pytest.mark.timing
     def test_1mib_wall_within_1_5x_stdlib(self) -> None:
         import time
 
@@ -1743,6 +1744,7 @@ class TestDeepTreeGilRelease:
     pin the counter. The deep-drop lane pins the same detach at 100k depth
     (shallow-heartbeat-only would miss a GIL-held Drop tail)."""
 
+    @pytest.mark.timing
     def test_heartbeat_advances_during_a_large_hash(self) -> None:
         import threading
         import time
@@ -1765,6 +1767,7 @@ class TestDeepTreeGilRelease:
             thread.join(timeout=10)
         assert beats[0] >= 1, "heartbeat never advanced: the digest half held the GIL"
 
+    @pytest.mark.timing
     def test_heartbeat_advances_during_a_100k_deep_hash(self) -> None:
         """The deep teardown is detached too: a 100k-deep tree's emission +
         iterative Drop must not pin the heartbeat."""

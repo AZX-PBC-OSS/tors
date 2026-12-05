@@ -49,6 +49,7 @@ from pathlib import Path
 
 import pytest
 from test_documents_hardening import _hwm_kb, _run_or_fail
+from test_rt_correctness import _write_exact_csv
 from tors_documents import (
     document_structure,
     page_geometry,
@@ -70,17 +71,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB_RS = REPO / "tors-documents" / "src" / "lib.rs"
 IMPL_RS = REPO / "src" / "documents_impl.rs"
 
-_CSV_ROWS = 8 * 1024 * 1024  # b"a,ok\n" * rows + header ~= 40 MiB, near the 32 MiB default
 _HTML_ROW = b"<p>lorem ipsum dolor sit amet</p>\n"
-
-
-def _write_csv(path: Path, rows: int = _CSV_ROWS) -> int:
-    """The hardening suite's 40 MiB csv fixture: two short columns, the
-    anydoc lane's amplifying shape."""
-    with open(path, "wb") as f:
-        f.write(b"unit,status\n")
-        f.write(b"a,ok\n" * rows)
-    return path.stat().st_size
 
 
 def _write_html(path: Path, target_bytes: int) -> int:
@@ -171,7 +162,7 @@ except BaseException as exc:
 class TestP2MeteredLanesRefuseDuringTheReadAt32Mib:
     """P2's pin (docs/api.md:2899, docs/api.md:3017-3021). Green, measured:
     the 40 MiB csv refuses at the 32 MiB ceiling with the whole file never
-    resident (VmHWM 55.7 MB, 0.02s)."""
+    resident."""
 
     @pytest.mark.skipif(
         not Path("/proc/self/status").exists(), reason="the VmHWM half of the probe is Linux-shaped"
@@ -180,7 +171,7 @@ class TestP2MeteredLanesRefuseDuringTheReadAt32Mib:
         self, tmp_path: Path
     ) -> None:
         path = tmp_path / "big.csv"
-        _write_csv(path)
+        _write_exact_csv(path, 40 * 1024 * 1024)
         code = r"""
 import sys, time
 from tors_documents import to_text
@@ -289,13 +280,13 @@ class TestP4ExplicitBudgetOverridesTheDefaultInEitherDirection:
         output). Downward is pinned by TestP1 (1024 bytes refuses a 32 MiB
         HTML)."""
         path = tmp_path / "big.csv"
-        size = _write_csv(path)
-        assert size > 32 * 1024 * 1024, "fixture must sit over the 32 MiB default"
+        _write_exact_csv(path, 40 * 1024 * 1024, first_row=b"a,ok\n")
         code = r"""
 import sys
 from tors_documents import to_text
 fmt, text = to_text(path=sys.argv[1], max_bytes=64 * 1024 * 1024)
-print(f"CONVERTED {fmt} out_len={len(text)} sample={text[:32]!r}")
+first_rows = text.split("\n", 2)[:2]
+print(f"CONVERTED {fmt} out_len={len(text)} first_rows={first_rows!r}")
 """
         report = _run_or_fail(code, str(path), timeout=60)
         assert "CONVERTED" in report, (
@@ -325,7 +316,7 @@ class TestP5RefusalNamesTheCeilingAndTheOverride:
         self, tmp_path: Path
     ) -> None:
         path = tmp_path / "big.csv"
-        _write_csv(path)
+        _write_exact_csv(path, 40 * 1024 * 1024)
         code = r"""
 import sys
 from tors_documents import to_text

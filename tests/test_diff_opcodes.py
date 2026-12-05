@@ -531,6 +531,7 @@ def _min_wall_ms(op: Callable[[], object], samples: int = 3, warmup: int = 1) ->
     return best * 1000.0
 
 
+@pytest.mark.timing
 def test_diff_opcodes_beats_difflib_on_the_mutated_prose_corpus_at_256kib() -> None:
     """The wall race, at the size where difflib takes seconds: the six-edit
     mutated-line corpus at 256 KiB. difflib's character-level matcher is
@@ -552,6 +553,7 @@ def test_diff_opcodes_beats_difflib_on_the_mutated_prose_corpus_at_256kib() -> N
     )
 
 
+@pytest.mark.timing
 def test_diff_opcodes_absolute_wall_band_holds_at_1mib() -> None:
     """The 1 MiB cell: an absolute band, not a race: difflib measured 59,001 ms
     (one call, ambient load 5.6) on this corpus shape, and re-running a

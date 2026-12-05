@@ -327,14 +327,14 @@ def test_pdf_extract_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 def test_aio_spellings_exist_and_await() -> None:
     """The curated large-input subset must include the PDF pair: input cost
     scales with the file, the exact class the aio module exists for."""
-    import asyncio
+    import inspect
 
     from tors.documents import aio
 
     assert "pdf_extract" in aio.__all__
     assert "pdf_page_count" in aio.__all__
-    assert asyncio.iscoroutinefunction(aio.pdf_extract)
-    assert asyncio.iscoroutinefunction(aio.pdf_page_count)
+    assert inspect.iscoroutinefunction(aio.pdf_extract)
+    assert inspect.iscoroutinefunction(aio.pdf_page_count)
 
 
 def test_aio_pdf_extracts(tmp_path: Path) -> None:
