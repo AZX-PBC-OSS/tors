@@ -191,6 +191,15 @@ class TestVerdict:
         assert report["sentences"][0]["best_source"] == 0
         assert report["aggregate"]["grounded_ratio"] == 1.0
 
+    def test_straddling_neighbor_does_not_dilute_verbatim_sentence_score(self) -> None:
+        text = "x ¸.À y"
+
+        report = tors.grounding_report(text, [text])
+
+        assert report["sentences"][0]["text"] == "x ¸."
+        assert report["sentences"][0]["score"] == pytest.approx(1.0)
+        assert report["sentences"][0]["grounded"] is True
+
     def test_unsupported_sentences_do_not_ground(self) -> None:
         text = "The moon is made of green cheese. The sky is blue today."
         source = "The sky is blue today, meteorologists said."

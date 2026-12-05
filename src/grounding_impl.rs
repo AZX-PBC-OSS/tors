@@ -68,19 +68,26 @@
 //!    snippet is by definition a span that fits the budget, so this merge
 //!    rule IS the budget's semantics, not a separate knob).
 //! 4. **Candidate expansion and the cap**: each run expands to its
-//!    UAX #29 sentence span when that sentence fits `max_chars` — sentence
-//!    bounds are the citation unit the attribution literature converged on
-//!    (ALCE's own snippet-mode baselines feed "the first two sentences" of a
-//!    passage and measure near-ceiling citation quality on them: Gao et al.
-//!    2023, "Enabling Large Language Models to Generate Text with
-//!    Citations"; a snippet ending mid-sentence reads as truncated, one
-//!    covering the sentence reads as quoted). A sentence larger than the
-//!    budget is skipped (the run itself is the candidate), and every
-//!    candidate is then clamped to `max_chars` at token boundaries. At most
-//!    `MAX_CANDIDATES` candidates, pre-ranked by matched-token density
-//!    (matched count desc, position asc — a cheap O(1)-per-run key), reach
-//!    the DP; the rest are discarded, which bounds the total DP work
-//!    independently of how match-dense an adversarial text is.
+//!    UAX #29 sentence span when a SINGLE sentence encloses the entire run
+//!    and fits `max_chars` — UAX #29's word and sentence rules can disagree
+//!    (SB7 fires inside a WB6/WB7 word, so one token spans two sentences) —
+//!    sentence bounds are the citation unit the attribution literature
+//!    converged on (ALCE's own snippet-mode baselines feed "the first two
+//!    sentences" of a passage and measure near-ceiling citation quality on
+//!    them: Gao et al. 2023, "Enabling Large Language Models to Generate
+//!    Text with Citations"; a snippet ending mid-sentence reads as
+//!    truncated, one covering the sentence reads as quoted). An expanded
+//!    sentence scores only the tokens wholly contained in it. When no
+//!    single sentence encloses the run — a straddling word token, a
+//!    multi-sentence run, or a sentence larger than the budget — the run
+//!    itself is the candidate and its token span stands (which may end
+//!    mid-sentence or cross a sentence break; the alternative, presenting
+//!    a partial sentence, would truncate the matched words it was found
+//!    for). At most `MAX_CANDIDATES` candidates, pre-ranked by
+//!    matched-token density (matched count desc, position asc — a cheap
+//!    O(1)-per-run key), reach the DP; the rest are discarded, which bounds
+//!    the total DP work independently of how match-dense an adversarial
+//!    text is.
 //! 5. **Scoring**: each candidate's token sequence against `Q` through the
 //!    ROUGE-W F1 DP — a pair of score rows and a pair of run-length rows,
 //!    each `|C|+1` wide, allocated ONCE and reused across candidates (plus
@@ -595,7 +602,9 @@ struct Candidate {
 
 /// Index of the last token whose `end` <= `cp`, plus one (the first token
 /// overlapping or after `cp`); `toks` is sorted by position, so binary
-/// search is sound.
+/// search is sound. OVERLAP semantics: a token straddling `cp` from the
+/// left is included (the wholly-contained bound is `partition_point`
+/// inline, see `highlight`'s sentence expansion).
 fn token_at_or_after(toks: &[Token], cp: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = toks.len();
@@ -611,9 +620,10 @@ fn token_at_or_after(toks: &[Token], cp: usize) -> usize {
 }
 
 /// Index of the first token whose `start` is strictly greater than `cp`
-/// (equivalently: the count of tokens with `start <= cp` — the sentence's
-/// last token is the one before it, so as an EXCLUSIVE range end this is
-/// the sentence's token span); `toks` sorted by position.
+/// (equivalently: the count of tokens with `start <= cp`) — OVERLAP
+/// semantics: a token straddling `cp` from the right is included, so as an
+/// exclusive range end this is the span's token span for the overlap
+/// contract (`ground_sentences`); `toks` sorted by position.
 fn token_strictly_after(toks: &[Token], cp: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = toks.len();
@@ -719,12 +729,14 @@ pub fn highlight(query: &str, text: &str, max_snippets: usize, max_chars: usize)
     order.truncate(MAX_CANDIDATES);
 
     // --- candidate expansion: sentence bounds (UAX #29, the citation unit
-    // the ALCE snippet baselines use) when the sentence fits the budget;
-    // then the max_chars clamp at token boundaries. Sentences keep their
-    // own byte spans (built here rather than via `sentence_bounds`, whose
-    // char-only tuples cannot slice the text) so an expanded snippet can
-    // present the sentence's punctuation in its returned text: the offsets
-    // are sentence bounds, not token bounds, by design.
+    // the ALCE snippet baselines use) when a SINGLE sentence encloses the
+    // whole run and fits the budget, scoring only the tokens wholly
+    // contained in it; otherwise the run's own token span stands. Sentences
+    // keep their own byte spans (built here rather than via
+    // `sentence_bounds`, whose char-only tuples cannot slice the text) so an
+    // expanded snippet can present the sentence's punctuation in its
+    // returned text: the offsets are sentence bounds, not token bounds, by
+    // design.
     let sentences = sentence_spans(text);
     let mut scratch = Scratch::default();
     let mut candidates: Vec<Candidate> = Vec::with_capacity(order.len());
@@ -737,14 +749,26 @@ pub fn highlight(query: &str, text: &str, max_snippets: usize, max_chars: usize)
             toks[s].byte_start,
             toks[e - 1].byte_end,
         );
-        // The enclosing sentence, by the run's first token's start.
+        // The sentence enclosing the WHOLE run: a UAX #29 sentence may
+        // split a UAX #29 word (SB7 fires inside a WB6/WB7 word — one token
+        // spans two sentences), and a run may itself cross a sentence break.
+        // Expanding to a sentence that merely contains the run's start would
+        // SHRINK the candidate and truncate a matched word mid-token.
         if let Some(&(ss, se, bs, be)) = sentences
             .iter()
-            .find(|&&(ss, se, _, _)| ss <= toks[s].start && toks[s].start < se)
+            .find(|&&(ss, se, _, _)| ss <= toks[s].start && toks[e - 1].end <= se)
             && se - ss <= max_chars
         {
-            let s_lo = token_at_or_after(&toks, ss);
-            let s_hi = token_strictly_after(&toks, se.saturating_sub(1));
+            // Tokens wholly inside the sentence: a token straddling an edge
+            // extends outside the presented span and must not be scored with
+            // it (both bounds are partition points over the sorted, disjoint
+            // token slice — the same wholly-contained pattern
+            // `chunk_quality_impl` uses for chunk-contains-sentence lookup).
+            // Enclosure gives `s_lo <= s < e <= s_hi`, so the guard below
+            // cannot fire; it stays so `norms[cs..ce]` is panic-free without
+            // leaning on that proof.
+            let s_lo = toks.partition_point(|t| t.start < ss);
+            let s_hi = toks.partition_point(|t| t.end <= se);
             if s_lo < s_hi {
                 cs = s_lo;
                 ce = s_hi;
@@ -874,20 +898,22 @@ pub(crate) fn normalized_tokens(text: &str) -> Vec<String> {
 ///
 /// # Bounds
 ///
-/// Total DP work is `sum_i |Q| * |s_i| <= |Q| * N` (N = the text's tokens,
-/// capped at [`MAX_TEXT_TOKENS`]; the query capped at [`MAX_QUERY_TOKENS`])
-/// is linear in the text at a bounded query width, one reusable
-/// `Scratch` never wider than the longest sentence's token count. A
-/// sentence whose tokens fall past the cap (a pathological single-token-
-/// flood chunk) scores `0.0`: its tokens are not evidence for this call,
-/// the same discipline `highlight` applies, while its offsets and text
-/// stay exact. `max_chars` (when set) bounds the SCORED WINDOW of a
-/// sentence: a sentence longer than the budget is scored over its leading
-/// token-boundary window that fits (at least one token, `highlight`'s
-/// documented floor), its returned `start`/`end`/`text` still covering the
-/// WHOLE sentence: the budget bounds the DP, never the report. A value of
-/// 0 is rejected at the binding; `None` (the default) scores whole
-/// sentences.
+/// Total DP work is `sum_i |Q| * |s_i| <= |Q| * (N + 2*S)`: N = the text's
+/// tokens, capped at [`MAX_TEXT_TOKENS`]; the query capped at
+/// [`MAX_QUERY_TOKENS`]; S = the sentence count, because a word token
+/// straddling a sentence boundary is scored in every sentence it overlaps
+/// (at most two per sentence, one at each edge). That is linear in the text
+/// at a bounded query width, one reusable `Scratch` never wider than the
+/// longest sentence's token count. A sentence whose tokens fall past the
+/// cap (a pathological single-token-flood chunk) scores `0.0`: its tokens
+/// are not evidence for this call, the same discipline `highlight` applies,
+/// while its offsets and text stay exact. `max_chars` (when set) bounds
+/// the SCORED WINDOW of a sentence: a sentence longer than the budget is
+/// scored over its leading token-boundary window that fits (at least one
+/// token, `highlight`'s documented floor), its returned
+/// `start`/`end`/`text` still covering the WHOLE sentence: the budget
+/// bounds the DP, never the report. A value of 0 is rejected at the
+/// binding; `None` (the default) scores whole sentences.
 ///
 /// Empty/token-free `query`, or empty `text`, returns the matching empty
 /// shape (no sentences / all-zero scores): degenerate input is a valid
@@ -910,10 +936,15 @@ pub fn ground_sentences(query: &str, text: &str, max_chars: Option<usize>) -> Se
     let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
     let mut scratch = Scratch::default();
     for &(ss, se, bs, be) in &sentence_spans(text) {
-        // The sentence's token range: binary searches, the same pair
-        // `highlight`'s sentence-expansion step uses (tokens never straddle
-        // a sentence boundary in practice, and if one ever did the offsets
-        // below are the SENTENCE's, so the round-trip holds regardless).
+        // The sentence's OVERLAPPING token range: binary searches. UAX #29
+        // tokens CAN straddle sentence boundaries (SB7 fires inside a
+        // WB6/WB7 word like "¸.À"); the batch emits the fixed
+        // `sentence_bounds` partition exactly, so keeping overlap semantics
+        // preserves recall for a straddling token (scored in every sentence
+        // it touches) at the known cost of cross-sentence credit. This
+        // intentionally diverges on straddling text from `highlight` (and
+        // `grounding_report`, which calls it), whose expansion scores only
+        // wholly-contained tokens and leaves non-enclosed runs unexpanded.
         let lo = token_at_or_after(&toks, ss);
         let mut hi = token_strictly_after(&toks, se.saturating_sub(1));
         let mut score = 0.0f64;
@@ -1171,6 +1202,74 @@ mod tests {
         assert_eq!(g.snippets.len(), 1);
         assert_eq!(g.snippets[0].text, text);
         roundtrip(text, &g);
+    }
+
+    #[test]
+    fn sentence_expansion_preserves_word_straddling_sentence_boundary() {
+        // Under UAX #29, "¸.À" (U+00B8 + '.' + U+00C0) is one word token (0..3)
+        // split across two sentences ("¸." 0..2 and "À" 2..3). Sentence
+        // expansion must not shrink the candidate run to a partial sentence
+        // that truncates the matched word.
+        let g = highlight("¸.À", "¸.À", 3, 400);
+        assert_eq!(g.snippets.len(), 1);
+        assert_eq!(g.snippets[0].text, "¸.À");
+        assert_eq!((g.snippets[0].start, g.snippets[0].end), (0, 3));
+        assert!((g.snippets[0].score - 1.0).abs() < 1e-12);
+        roundtrip("¸.À", &g);
+
+        let embedded = "x ¸.À y";
+        let g2 = highlight("¸.À", embedded, 3, 400);
+        assert_eq!(g2.snippets.len(), 1);
+        assert_eq!(g2.snippets[0].text, "¸.À");
+        assert_eq!((g2.snippets[0].start, g2.snippets[0].end), (2, 5));
+        assert!((g2.snippets[0].score - 1.0).abs() < 1e-12);
+        roundtrip(embedded, &g2);
+
+        // A multi-token matched run spanning a sentence boundary is not
+        // enclosed by either sentence, so expansion must keep the full run
+        // instead of shrinking to the first sentence.
+        let multi = "Hello. World.";
+        let g3 = highlight("hello world", multi, 3, 400);
+        assert_eq!(g3.snippets.len(), 1);
+        assert_eq!(g3.snippets[0].text, "Hello. World");
+        assert!((g3.snippets[0].score - 1.0).abs() < 1e-12);
+        roundtrip(multi, &g3);
+    }
+
+    #[test]
+    fn sentence_expansion_scores_only_tokens_wholly_contained_in_sentence() {
+        // In "x ¸.À y", sentence 0 ("x ¸.", 0..4) encloses "x" while "¸.À"
+        // (2..5) straddles its right edge; sentence 1 ("À y", 4..7) encloses
+        // "y" while "¸.À" straddles its left edge. Scoring either expanded
+        // sentence must exclude the straddling token that extends outside it.
+        let text = "x ¸.À y";
+        let gx = highlight("x", text, 3, 400);
+        assert_eq!(gx.snippets.len(), 1);
+        assert_eq!(gx.snippets[0].text, "x ¸.");
+        assert!(
+            (gx.snippets[0].score - 1.0).abs() < 1e-12,
+            "straddling right-edge token leaked into score: {}",
+            gx.snippets[0].score
+        );
+        roundtrip(text, &gx);
+
+        let gy = highlight("y", text, 3, 400);
+        assert_eq!(gy.snippets.len(), 1);
+        assert_eq!(gy.snippets[0].text, "À y");
+        assert!(
+            (gy.snippets[0].score - 1.0).abs() < 1e-12,
+            "straddling left-edge token leaked into score: {}",
+            gy.snippets[0].score
+        );
+        roundtrip(text, &gy);
+
+        // An expanded sentence must not receive match credit for a straddling
+        // query term that extends past its presented span.
+        let credit = "x foo ¸.À y";
+        let gc = highlight("x ¸.À", credit, 1, 400);
+        assert_eq!(gc.snippets.len(), 1);
+        assert_eq!(gc.snippets[0].text, "¸.À");
+        roundtrip(credit, &gc);
     }
 
     #[test]
