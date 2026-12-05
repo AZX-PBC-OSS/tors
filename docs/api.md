@@ -3591,9 +3591,10 @@ fences, closers longer than their openers, and indented fences are handled
 by the grammar rather than by the repair parser's garbage-skip reaching the
 same answer by accident, and fenced-but-valid JSON takes the fast path
 instead of the repair parser. The pre-pass also recovers fenced top-level
-scalars (a fence wrapping just `"hi"` yields `"hi"`) where upstream returns
-`""`: its one behavior change beyond parity, listed with the divergences
-below. A response with prose around a fence, or multiple blocks, is not the
+scalars (a fence wrapping just `"hi"` yields `"hi"`) and composes with
+missing-opening-brace recovery (a fence wrapping `"a": 1}` yields
+`{"a": 1}`, or raises in `strict=True`) where upstream does not, listed
+with the divergences below. A response with prose around a fence, or multiple blocks, is not the
 single-block case; compose with `tors.extract_code_blocks` for those:
 
 ```python
@@ -3770,8 +3771,13 @@ differential suite pins everything else to json-repair==0.64.2:
   to repair on both sides; a non-ASCII digit leading ASCII digits
   (`"²5"`) makes upstream abandon the value where tors skips the mark and
   parses the digits, the one mixed-run shape where the classes differ.
-- **Fenced top-level scalars** are recovered where upstream returns `""`
-  (the fence pre-pass above).
+- **Fenced top-level scalars and missing-opening-brace objects**: the fence
+  pre-pass unwraps a single fenced block before parsing, so fenced top-level
+  scalars recover where upstream returns `""`, and fenced objects missing
+  their opening `{` (e.g. ```` ```\n"": 0}\n``` ````, `~~~\n"a": [1]}\n~~~`,
+  ```` ```\n"a": {"b": 1}}\n``` ````) recover the whole object (and raise
+  `ValueError` under `strict=True`) where upstream does not compose fence
+  unwrapping with missing-opening-brace recovery.
 - **Oversized integers**: the strict decode (the fast path and the
   missing-opening-brace recovery) has no CPython
   `sys.set_int_max_str_digits` cap, so `repair_json` emits the exact

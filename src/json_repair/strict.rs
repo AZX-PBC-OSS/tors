@@ -105,11 +105,12 @@ pub fn raw_decode(s: &str, char_start: usize) -> Result<(Value, usize), ()> {
     raw_decode_impl::<true>(s, char_start).map_err(|_| ())
 }
 
-/// Validation-only [`raw_decode`]: the same prefix grammar and codepoint
-/// end offset, but no transient `Value` tree on a late syntax failure.
-pub(crate) fn validate_raw_decode(s: &str, char_start: usize) -> Result<usize, ()> {
+/// Validation-only [`raw_decode`]: checks the same prefix grammar without
+/// allocating a transient `Value` tree or scanning for a codepoint offset
+/// on a late syntax failure.
+pub(crate) fn validate_raw_decode(s: &str, char_start: usize) -> Result<(), ()> {
     raw_decode_impl::<false>(s, char_start)
-        .map(|(_, end)| end)
+        .map(|_| ())
         .map_err(|_| ())
 }
 
@@ -126,8 +127,10 @@ fn raw_decode_impl<const BUILD: bool>(
     sc.skip_ws()?;
     let v = sc.parse_value()?;
     // The end index is in codepoints relative to the slice start (the
-    // unit of upstream's parser.index), whitespace included.
-    Ok((v, t[..sc.i].chars().count()))
+    // unit of upstream's parser.index), whitespace included. Skip the
+    // linear char count in validation-only mode where callers discard it.
+    let end = if BUILD { t[..sc.i].chars().count() } else { 0 };
+    Ok((v, end))
 }
 
 /// Strict-validate an object body: `s` as if the opening `{` was just
@@ -954,8 +957,10 @@ mod tests {
         let cases = [
             // Sampled per-value checks bound a wide container.
             format!(r#""a": [{}0]}}"#, "0,".repeat(200_000)),
-            // Each long inner scan must force its own clock reads too.
+            // Each long inner scan must force its own clock reads too,
+            // including escape-only strings that bypass ordinary-run scanning.
             format!(r#""a": "{}"}}"#, "x".repeat(200_000)),
+            format!(r#""a": "{}"}}"#, "\\n".repeat(200_000)),
             format!(r#""a":{}0}}"#, " ".repeat(200_000)),
             format!(r#""a": {}}}"#, "1".repeat(200_000)),
         ];
@@ -1006,9 +1011,9 @@ mod tests {
         assert_eq!(raw_decode("zz", 0), Err(()));
         assert_eq!(raw_decode("[1]   ", 3), Err(()));
         assert_eq!(raw_decode("[1]", 99), Err(()));
-        // The validation-only prefix probe shares acceptance and offsets.
-        assert_eq!(validate_raw_decode("junk{\"a\":1}", 4), Ok(7));
-        assert_eq!(validate_raw_decode("  42 rest", 0), Ok(4));
+        // The validation-only prefix check shares acceptance without building a tree.
+        assert_eq!(validate_raw_decode("junk{\"a\":1}", 4), Ok(()));
+        assert_eq!(validate_raw_decode("  42 rest", 0), Ok(()));
         assert_eq!(validate_raw_decode("[1,]", 0), Err(()));
         assert_eq!(validate_raw_decode("[1]", 99), Err(()));
     }
