@@ -1663,6 +1663,7 @@ class TestDedupWidthMixingAndTokenFree:
 
 
 class TestGilHeartbeat:
+    @pytest.mark.timing
     def test_aio_dedup_near_dup_keeps_the_loop_responsive(self) -> None:
         corpus = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(8_000)]
 
@@ -1681,6 +1682,7 @@ class TestGilHeartbeat:
 
         asyncio.run(run())
 
+    @pytest.mark.timing
     def test_aio_shingle_jaccard_keeps_the_loop_responsive(self) -> None:
         # Sized into the judgeable band (~140ms under thin-LTO release wheels;
         # * 8_000 sped up to ~35ms, where a single unblocked 11ms heartbeat
@@ -1846,6 +1848,7 @@ class TestScalingGateBites:
 
         return gate ** math.log2(factor) * small_ms
 
+    @pytest.mark.timing
     def test_cubic_addon_blows_through_the_quadratic_class_gate(self) -> None:
         def corpus(n: int) -> list[str]:
             return [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(n)]

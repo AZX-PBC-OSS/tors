@@ -70,7 +70,14 @@ REPO = Path(__file__).resolve().parents[1]
 LIB_RS = REPO / "tors-documents" / "src" / "lib.rs"
 IMPL_RS = REPO / "src" / "documents_impl.rs"
 
+_CSV_HEADER = b"unit,status\n"
 _CSV_ROWS = 8 * 1024 * 1024  # b"a,ok\n" * rows + header ~= 40 MiB, near the 32 MiB default
+#: The ceiling-override pins need a file over the 32 MiB default in ~1 KiB
+#: rows, not in 8.4M 5-byte ones: anydoc renders one Markdown row per csv
+#: row, so the short-cell shape spends ~16s on row construction for the same
+#: 40 MiB. One comma per row keeps the sniffer's witness and keeps `a | ok`
+#: inside the first output line.
+_CSV_WIDE_ROW = b"a,ok " + b"x" * 1000 + b"\n"  # 1,006 bytes
 _HTML_ROW = b"<p>lorem ipsum dolor sit amet</p>\n"
 
 
@@ -78,8 +85,16 @@ def _write_csv(path: Path, rows: int = _CSV_ROWS) -> int:
     """The hardening suite's 40 MiB csv fixture: two short columns, the
     anydoc lane's amplifying shape."""
     with open(path, "wb") as f:
-        f.write(b"unit,status\n")
+        f.write(_CSV_HEADER)
         f.write(b"a,ok\n" * rows)
+    return path.stat().st_size
+
+
+def _write_wide_csv(path: Path, target_bytes: int = 40 * 1024 * 1024) -> int:
+    """The ceiling-override fixture: ~``target_bytes`` in ~1 KiB rows."""
+    with open(path, "wb") as f:
+        f.write(_CSV_HEADER)
+        f.write(_CSV_WIDE_ROW * (target_bytes // len(_CSV_WIDE_ROW)))
     return path.stat().st_size
 
 
@@ -289,7 +304,7 @@ class TestP4ExplicitBudgetOverridesTheDefaultInEitherDirection:
         output). Downward is pinned by TestP1 (1024 bytes refuses a 32 MiB
         HTML)."""
         path = tmp_path / "big.csv"
-        size = _write_csv(path)
+        size = _write_wide_csv(path)
         assert size > 32 * 1024 * 1024, "fixture must sit over the 32 MiB default"
         code = r"""
 import sys

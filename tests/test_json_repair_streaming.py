@@ -1892,6 +1892,7 @@ class TestStatefulness:
         r.push(unit * 199 + "1}")
         json.loads(r.end())
 
+    @pytest.mark.timing
     def test_gil_released_during_push(self) -> None:
         """A push of a large chunk leaves the event loop schedulable (the
         machine pass runs detached; the delta marshalling is the only
