@@ -3565,7 +3565,9 @@ Repairs malformed JSON from LLMs, APIs, logs, and user input, returning the
 repaired document as a JSON string: a Rust port of the Python library
 json_repair (Stefano Baccianella, MIT,
 [github.com/mangiucugna/json_repair](https://github.com/mangiucugna/json_repair)),
-with parity pinned to json-repair==0.64.2: the upstream behavior corpus
+based on upstream 0.63.4 plus 0.64.2's missing-opening-object-brace
+recovery, with the differential parity oracle pinned to
+json-repair==0.64.2: the upstream behavior corpus
 is ported into `tests/test_json_repair_{core,schema,parity}.py`, and a
 differential suite runs tors and json_repair over the same inputs, so the
 pin is proven, not asserted. The repair parser handles the failure modes model output actually
@@ -3633,7 +3635,8 @@ know the input is broken. It does not skip the parser-internal suffix
 probe: after a prose prefix, once a top-level container starts, the parser
 still tries a targeted strict decode of the value from that point; that
 probe is part of the repair parser proper and stays on, exactly as
-upstream behaves.
+upstream behaves. Nor does it skip the missing-opening-object-brace probe
+(described above), which is likewise parser-internal.
 
 **`ensure_ascii`** is the one `json.dumps` serialization knob carried over:
 `True` (the default) escapes every non-ASCII codepoint as `\uXXXX` (astral
@@ -3679,7 +3682,12 @@ validated up front, `TimeoutError` on expiry. The clock starts at the top of
 the call: the fence pre-pass and the `json.loads` fast-path attempt burn
 the budget too, and a fast path that *completes* past the budget still
 returns its answer (the deadline stops further work; it does not nullify
-done work). It is a DoS backstop for the pathological O(n²) parser shapes
+done work). The parser-internal missing-opening-object-brace probe is
+metered too: it checks the clock when it starts and then samples it across
+wide containers and long strings, whitespace, and digit runs, so an expired
+budget raises `TimeoutError` in both `strict` and non-strict modes instead
+of finishing the whole-document probe first. It is a DoS backstop for the
+pathological O(n²) parser shapes
 `tors` shares with upstream `json_repair` (duplicate-key-in-array splices,
 empty-object splices, and a backslash-run string scan): a bounded *abort*,
 not a speed-up, since a completing parse is
@@ -3730,8 +3738,9 @@ caller's budget inside the unwrap instead of restarting unbounded. And
 it bounds CPU *time*, not native stack growth: a runaway continuation
 recursion can still overflow the stack before the budget expires; that
 class is depth-guarded separately (`MAX_NESTING`), not time-bounded.
-Cost when unset: nothing on the valid-JSON fast path, and one predicted
-branch per dispatch turn in the repair parser (measured ~+6% worst-case
+Cost when unset: no clock reads on the valid-JSON fast path (only
+predictable no-meter branches), and one predicted branch per dispatch turn
+in the repair parser (measured ~+6% worst-case
 on a multi-MB `skip_json_loads=True` parse). Cost when set: ≤2% on
 top of that (the checks are sampled).
 
@@ -3760,6 +3769,16 @@ differential suite pins everything else to json-repair==0.64.2:
   (`json_fd`/`load`/`from_file` and the CLI module), `json.dumps`
   pass-through kwargs beyond `ensure_ascii`, and the `schema_repair_mode`
   string (the `salvage=` bool instead).
+- **`prefixItems` array repair guidance**: draft 2020-12 tuple schemas do
+  not steer repair through `prefixItems`; only `items` is consulted when
+  coercing or filling array members. Validation still honors
+  `prefixItems` (through `prepare_for_validation` and the Rust
+  `jsonschema` crate), so a tuple schema is enforced on the repaired value;
+  only the repair hints are missing.
+- **`x-json-repair-property-aliases`**: upstream 0.64.2's field-name
+  lookup through the annotation a pydantic `ConfigDict(populate_by_name=True)`
+  model carries is not ported; a schema is looked up by its `properties`
+  keys alone.
 - **Lone surrogates**: a `\uXXXX` escape that decodes to an unpaired
   surrogate becomes U+FFFD (a Rust string cannot hold a lone surrogate,
   and pyo3 could not return one anyway). Input text containing literal lone

@@ -77,7 +77,10 @@ use crate::normalize_impl::is_py_whitespace;
 /// schema-layer call needs `&mut SchemaRepairer` while the parser state
 /// around it needs `&mut self`, and the repairer must be back in place on
 /// every path: `repair()` still needs it for the final validation.
-fn with_repairer<T>(parser: &mut Parser, f: impl FnOnce(Option<&mut SchemaRepairer>) -> T) -> T {
+fn with_repairer<T>(
+    parser: &mut Parser<'_>,
+    f: impl FnOnce(Option<&mut SchemaRepairer>) -> T,
+) -> T {
     let mut taken = std::mem::take(&mut parser.schema_repairer);
     let out = f(taken.as_mut());
     parser.schema_repairer = taken;
@@ -266,7 +269,7 @@ impl MergeWidths {
     }
 }
 
-impl Parser {
+impl Parser<'_> {
     /// parse_object.py's `parse_object`: the object main loop.
     /// `<object> ::= '{' [ <member> *(', ' <member>) ] '}'`: a sequence of
     /// members, repaired member by member.
@@ -644,6 +647,9 @@ impl Parser {
         // splice, one of the two buffer-mutating sites.
         self.force_deadline_check();
         self.lookahead_cache.clear();
+        // The buffer no longer matches the borrowed source, so the
+        // zero-copy missing-opening-brace probe must not read it.
+        self.raw = None;
     }
 
     /// parse_object.py's `_resolve_object_property_schema`: pick the schema
@@ -782,6 +788,9 @@ impl Parser {
             // buffer-mutating sites.
             self.force_deadline_check();
             self.lookahead_cache.clear();
+            // The buffer no longer matches the borrowed source, so the
+            // zero-copy missing-opening-brace probe must not read it.
+            self.raw = None;
             self.index = start_index;
             self.ctx_push(Ctx::ObjectKey);
             let repaired = self.parse_object(schema, path);

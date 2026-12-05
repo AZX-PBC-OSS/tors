@@ -88,9 +88,8 @@ use std::sync::{Arc, LazyLock};
 
 use crate::fuzzy_impl::jaro_winkler;
 use crate::json_repair::{
-    DEADLINE_TAG, Diagnostic, LINEAR_OBJECT_MAX, NumericLocale, RepairConfig, Value,
-    deadline_exceeded_payload, dumps, exact_decimal_of_float, loads_strict, normalize_big_int_text,
-    py_float_repr, repair,
+    DEADLINE_TAG, DeadlineMeter, Diagnostic, LINEAR_OBJECT_MAX, NumericLocale, RepairConfig, Value,
+    dumps, exact_decimal_of_float, loads_strict, normalize_big_int_text, py_float_repr, repair,
 };
 
 /// The schema-nesting cap, matching the parser side's `MAX_NESTING` shape:
@@ -903,20 +902,11 @@ pub(crate) struct SchemaRepairer {
     /// validation, so these strings would otherwise shortcut past the
     /// normalization hooks as "already valid").
     has_formats: bool,
-    /// The deadline clock, armed by `repair()` (the parser's own triple,
-    /// mirrored here: the schema alignment phases — key ladder, union
-    /// retries, coercion, fill-missing, validation — run outside the
-    /// parser's dispatch loop, so they need their own sampling of the
-    /// same clock). `None` = unbounded (every existing caller).
-    deadline: Option<(std::time::Instant, f64)>,
-    /// Sampling counter for [`Self::check_deadline`] (1-in-256): a `Cell`
-    /// so the `&self` methods can force the next check to read the clock
-    /// (see [`Self::force_deadline_check`]).
-    deadline_counter: std::cell::Cell<u32>,
-    /// The sticky abort payload: once the budget is exceeded, every later
-    /// check short-circuits and this is the surfaced error. A `RefCell`
-    /// like the recorder: every repairer method takes `&self`.
-    deadline_error: RefCell<Option<String>>,
+    /// The deadline clock, armed by `repair()`: the schema alignment phases —
+    /// key ladder, union retries, coercion, fill-missing, validation — run
+    /// outside the parser's dispatch loop, so they sample the same clock
+    /// through their own [`DeadlineMeter`] (an unarmed meter is unbounded).
+    deadline: DeadlineMeter,
 }
 
 impl SchemaRepairer {
@@ -992,9 +982,7 @@ impl SchemaRepairer {
             transient_validators: RefCell::new(HashMap::new()),
             root_addresses,
             has_formats,
-            deadline: None,
-            deadline_counter: std::cell::Cell::new(0),
-            deadline_error: RefCell::new(None),
+            deadline: DeadlineMeter::default(),
         })
     }
 
@@ -1016,48 +1004,17 @@ impl SchemaRepairer {
     /// `Instant`, so the budget covers the strict fast path, the schema
     /// alignment work and the repair parse together.
     pub(crate) fn set_deadline(&mut self, started: std::time::Instant, ms: f64) {
-        self.deadline = Some((started, ms));
+        // Deliberately no forced read: the schema layer's start is sampled
+        // (unlike `Parser::set_deadline`), so a fast-path call that finishes
+        // inside 256 sampled checks still returns its completed work past
+        // the budget (`test_completed_schema_work_past_the_budget_is_returned`).
+        self.deadline.set(started, ms);
     }
 
-    /// The sampled check (the parser's `deadline_expired`): every 256th
-    /// call reads the wall clock, so per-node/per-branch loops pay ~1/256
-    /// of an `Instant::now`, and the sticky error short-circuits the rest.
-    /// The bound is therefore soft: up to 256 sampled sites can run past
-    /// an expired budget between reads; [`Self::force_deadline_check`]
-    /// reclaims tightness wherever one unit can cost O(n).
+    /// The sampled check (the parser's `deadline_expired`).
     #[inline]
     fn deadline_expired(&self) -> bool {
-        if self.deadline.is_none() {
-            return false;
-        }
-        if self.deadline_error.borrow().is_some() {
-            return true;
-        }
-        let counter = self.deadline_counter.get().wrapping_add(1);
-        self.deadline_counter.set(counter);
-        if counter & 0xFF != 0 {
-            return false;
-        }
-        self.deadline_now_expired()
-    }
-
-    /// The clock read behind every sampled check: reads the wall clock,
-    /// and on expiry latches the sticky payload (the same `DEADLINE_TAG`
-    /// contract the parser and the diff primitives share, so the py
-    /// layer's TimeoutError translation is unchanged).
-    #[inline]
-    fn deadline_now_expired(&self) -> bool {
-        let Some(&(started, ms)) = self.deadline.as_ref() else {
-            return false;
-        };
-        if self.deadline_error.borrow().is_some() {
-            return true;
-        }
-        if let Some((d, e)) = crate::diff_impl::elapsed_exceeds(started, Some(ms)) {
-            *self.deadline_error.borrow_mut() = Some(deadline_exceeded_payload(d, e));
-            return true;
-        }
-        false
+        self.deadline.expired()
     }
 
     /// Force the next check to read the clock. Call before a check that
@@ -1066,26 +1023,15 @@ impl SchemaRepairer {
     /// force-after-O(n)-unit pattern).
     #[inline]
     fn force_deadline_check(&self) {
-        if self.deadline.is_some() {
-            self.deadline_counter.set(0xFF);
-        }
+        self.deadline.force_check();
     }
 
     /// The phase-boundary check: `Err` carrying the sticky payload once
     /// the budget is exceeded, and on every later call, so the union
-    /// loops' per-branch error capture can never swallow an abort. The
-    /// fallback arm is unreachable by construction
-    /// (`deadline_now_expired` latches the payload before returning true).
+    /// loops' per-branch error capture can never swallow an abort.
     #[inline]
     fn check_deadline(&self) -> Result<(), String> {
-        if self.deadline_expired() {
-            return Err(self
-                .deadline_error
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| DEADLINE_TAG.to_string()));
-        }
-        Ok(())
+        self.deadline.check()
     }
 
     /// Whether this repair records diagnostics (the diagnostics spelling).
@@ -1742,7 +1688,7 @@ impl SchemaRepairer {
                 text,
                 &RepairConfig {
                     skip_json_loads: true,
-                    deadline_clock: self.deadline,
+                    deadline_clock: self.deadline.clock(),
                     ..RepairConfig::default()
                 },
             ) {
@@ -3634,6 +3580,7 @@ impl SchemaRepairer {
     /// negative budget expires on the comparison's first internal check.
     fn remaining_budget_ms(&self) -> Option<f64> {
         self.deadline
+            .clock()
             .map(|(started, ms)| ms - started.elapsed().as_secs_f64() * 1000.0)
     }
 }

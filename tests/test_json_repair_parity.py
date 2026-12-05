@@ -981,10 +981,10 @@ def _parses(s: str) -> bool:
 
 # The exhaustive structural sweep alphabet: every char that steers the
 # lookahead memos (brackets, delimiters, escape runs), the colon that
-# separates keys from values (without it the sweep is blind to object
-# structure, `"":0}`-shaped missing-opening-brace recoveries included —
-# the exact blind spot that let a dependency bump ship a parity
-# regression), plus one ordinary
+# separates keys from values (without it the sweep is blind to
+# colon-delimited key:value object members, `"":""}`-shaped
+# missing-opening-brace recoveries included — the exact blind spot that
+# let a dependency bump ship a parity regression), plus one ordinary
 # filler. All strings up to _SWEEP_MAXLEN over this alphabet that contain a
 # delimiter and a bracket exercise every memo-site interaction at
 # exhaustively small sizes. Intentionally blind to the full `\X` escape set

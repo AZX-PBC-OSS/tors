@@ -41,7 +41,7 @@ use super::parser::Parser;
 use super::{STRING_DELIMITERS, Value};
 use crate::normalize_impl::is_py_whitespace;
 
-impl Parser {
+impl Parser<'_> {
     /// parser_parenthesized.py's `parenthesized_is_explicit_tuple`: does the
     /// `(` at the cursor start an explicit Python tuple literal? Empty
     /// parentheses count as a tuple; a single grouped value like `(1)` does
