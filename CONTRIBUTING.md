@@ -83,7 +83,13 @@ cargo install cargo-fuzz --locked
 
 `make fuzz-quick` runs every target for 30 seconds each (a smoke pass; run it
 before a PR that touches any of the covered functions); `make fuzz`
-runs them without a time limit (stop with Ctrl-C). The `fuzz/` crate is
+runs them without a time limit (stop with Ctrl-C). Both pass the target's
+gitignored `fuzz/corpus/<target>/` directory first (libFuzzer writes newly
+discovered units only there) and, when the target has one, the tracked
+`fuzz/seeds/<target>/` directory as a read-only corpus second: a curated seed
+is what makes a short pass reach an exact 36-byte UUID, ISO date, or IPv4 shape
+an unseeded run cannot synthesize, so add the input as a small UTF-8 file there
+rather than only relying on the campaign to find it. The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly

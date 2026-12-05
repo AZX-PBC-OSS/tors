@@ -159,6 +159,45 @@ fn pii_report_converts_overlapping_spans_after_multibyte_text() {
 }
 
 #[test]
+fn pii_domestic_phone_preserves_canonical_uuids_and_redacts_adjacent_phones() {
+    let uuid = "96964210-92db-4a47-b4e4-861204680757";
+    // A bounded canonical UUID is opaque non-phone material: the scrub is
+    // the identity and the report is empty.
+    assert_eq!(
+        core::scrub_pii(uuid, Some(r#"["contact_phone"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+        uuid
+    );
+    let report = json(
+        &core::scrub_pii_report_json(uuid, Some(r#"["contact_phone"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+    );
+    assert_eq!(report["text"], uuid);
+    assert_eq!(report["spans"].as_array().expect("a span list").len(), 0);
+
+    // An all-digit UUID tail beside a space-separated phone used to swallow
+    // the phone whole; the phone now scrubs and the UUID survives. The
+    // non-BMP prefix makes the reported span differ between UTF-8 byte and
+    // UTF-16 code-unit offsets (4 bytes vs 2 units), so `js_slice` proves
+    // the conversion rather than agreeing by accident on ASCII.
+    let text = "\u{1f510} (10000000-0000-1000-0000-000012345678 415 555-2671";
+    let report = json(
+        &core::scrub_pii_report_json(text, Some(r#"["contact_phone"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+    );
+    let (start, end) = span(&report, 0);
+    assert_eq!(report["spans"].as_array().expect("a span list").len(), 1);
+    assert_eq!(report["spans"][0]["type"], "contact_phone");
+    assert_eq!(js_slice(text, start, end), "415 555-2671");
+    assert!(
+        report["text"]
+            .as_str()
+            .expect("the scrubbed text")
+            .starts_with("\u{1f510} (10000000-0000-1000-0000-000012345678 ~")
+    );
+}
+
+#[test]
 fn pii_rule_and_family_errors_are_coded() {
     assert_err(
         core::scrub_pii("x", Some(r#"["nope"]"#), None, None),

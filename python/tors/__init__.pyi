@@ -321,7 +321,12 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # exactly ten digits, or eleven with an ASCII leading `1`, carrying a
 # separator): the domestic match's token keeps no digits, the digest
 # alone. Bare digit runs never match (the `+` anchoring is deliberate:
-# order numbers and byte counts must survive). families=None scrubs every key
+# order numbers and byte counts must survive). A bounded canonical UUID
+# (8-4-4-4-12 ASCII hex, either case) is opaque to the domestic grammar:
+# its head digits never scrub and its tail never swallows the phone after
+# it, while a number chained to one by `-`, `.`, `(`, or `)` stays unredacted
+# (docs/api.md lists the full exclusion rules).
+# families=None scrubs every key
 # family this version knows
 # (the set grows on new families -- callers needing stability list
 # names explicitly); a list selects exactly those families (order
