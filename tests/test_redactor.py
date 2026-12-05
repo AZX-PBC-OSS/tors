@@ -3480,6 +3480,19 @@ def test_wfa_golden() -> None:
     )
 
 
+def test_pii_contact_phone_builtin_keeps_canonical_uuids_and_masks_adjacent_phones() -> None:
+    """The `pii:contact_phone` builtin rule delegates to the same scrub, so
+    a bounded canonical UUID stays opaque material while a domestic phone
+    beside it still masks — including the all-digit UUID tail that used to
+    swallow the phone after it."""
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("p", "pii:contact_phone")])
+    uuid = "deadbeef-92db-4a47-b4e4-abcdef012345"
+    assert redactor.scrub(f"{uuid} 415 555-2671") == f"{uuid} ***"
+    assert redactor.scrub("id 96964210-92db-4a47-b4e4-861204680757 ok") == (
+        "id 96964210-92db-4a47-b4e4-861204680757 ok"
+    )
+
+
 # --- adversarial shape -----------------------------------------------------
 
 

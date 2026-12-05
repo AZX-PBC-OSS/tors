@@ -342,6 +342,20 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
     end) scrubs with its own digest — the old whole-run skip silently
     leaked every bridged number. The cut fires on SPACES only, which is
     what keeps the near-miss neighbors out (see the residual list).
+    The scanner also steps over a canonical RFC 4122 / 9562 UUID
+    (`8-4-4-4-12` groups of ASCII hex) bounded on both sides by a
+    non-ASCII-alphanumeric character: the UUID is opaque non-phone
+    material, so its head digits are never redacted and its all-digit
+    tail never swallows the number after it (`…-abcdef012345 415
+    555-2671` scrubs the phone and leaves the UUID byte-identical). A
+    UUID glued to an ASCII alphanumeric is not bounded — it is a
+    fragment of a longer identifier and the guard leaves it alone. The
+    scoping is domestic-only: a `+`-led run
+    belongs to the international grammar, so
+    `+96964210-92db-4a47-b4e4-861204680757` still tokenizes its
+    international prefix. Because a match must not depend on a boundary
+    a later replacement exposes, a number chained to a UUID by `-`,
+    `.`, `(`, or `)` stays unredacted (see the residual list).
     Leading spaces are skipped (word separation); a
     leading structural separator (`-`, `.`, `(`, `)`) is ABSORBED into
     the match, not stripped (`x -415-555-2671` scrubs `-415-555-2671`
@@ -621,9 +635,13 @@ timestamps:
   — the same shape the dash-chained id spells, ambiguous with it), as do
   pairs bridged by any other separator (`)`-close then space). A pair
   separated by a comma or newline was never a single run (neither char is
-  phone-class) and always scrubbed as two matches. Canonicalize (map
-  `-`/`.` between digit groups to spaces) before scrubbing if those
-  spellings are in threat.
+  phone-class) and always scrubbed as two matches. A domestic phone
+  chained to a canonical UUID by `-`, `.`, `(`, or `)` is likewise left
+  unredacted: the prefix reads as part of that identifier, and cutting it
+  would make the match depend on whether a later replacement exposes the
+  UUID's boundary (a following phone's token newly bounding it), which
+  strict idempotence forbids. Canonicalize (map `-`/`.` between digit
+  groups to spaces) before scrubbing if those spellings are in threat.
 - 4-digit credit-card groupings stay out of the same re-scan
   (`4111 1111 1111 1111`): the digit count passes through ten only
   INSIDE a digit run, and a cut never fires mid-spelling — the count

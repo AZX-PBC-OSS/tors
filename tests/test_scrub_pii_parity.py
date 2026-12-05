@@ -201,6 +201,60 @@ def _token_ends_at(text: str, pos: int) -> bool:
     )
 
 
+_UUID_GROUP_WIDTHS = (8, 4, 4, 4, 12)
+
+
+def _canonical_uuid_end_at(text: str, start: int) -> int | None:
+    """End offset of the canonical RFC 4122 / 9562 UUID opening at
+    `start`, or None — the twin of `pii_impl::canonical_uuid_end_at`:
+    `8-4-4-4-12` groups of ASCII hex, hyphen separated, bounded on both
+    sides by a non-ASCII-alphanumeric char. The boundary test is
+    ASCII-only (`ch.isascii() and ch.isalnum()`), matching the byte-level
+    check: `str.isalnum()` is true for `é`, so the shorter spelling would
+    make this guard reject `é<uuid>` while tors leaves it bounded."""
+    if start > 0:
+        prev = text[start - 1]
+        if prev.isascii() and prev.isalnum():
+            return None
+    i = start
+    for group, width in enumerate(_UUID_GROUP_WIDTHS):
+        if group:
+            if text[i : i + 1] != "-":
+                return None
+            i += 1
+        seg = text[i : i + width]
+        if len(seg) < width or any(ch not in _ASCII_HEX for ch in seg):
+            return None
+        i += width
+    if i < len(text):
+        nxt = text[i]
+        if nxt.isascii() and nxt.isalnum():
+            return None
+    return i
+
+
+def _canonical_uuid_containing(text: str, off: int, min_start: int) -> int | None:
+    """End offset of a canonical UUID covering `off` whose own start is at
+    or after `min_start`, or None — the twin of
+    `pii_impl::canonical_uuid_containing` (only the 36-char window that
+    could hold such a start is tried)."""
+    lo = max(off - 35, min_start)
+    for start in range(lo, min(off, len(text) - 1) + 1):
+        end = _canonical_uuid_end_at(text, start)
+        if end is not None and off < end:
+            return end
+    return None
+
+
+def _chained_to_canonical_uuid(
+    text: str, last_digit: int, run_end: int, stopped_at_uuid: bool
+) -> bool:
+    """The twin of `pii_impl::chained_to_canonical_uuid`: the domestic run
+    was cut at a canonical UUID opening after its last digit with no
+    intervening space (`415-555-2671-<uuid>`)."""
+    return stopped_at_uuid and last_digit >= 0 and " " not in text[last_digit + 1 : run_end]
+
+
 def _is_ipv4_dotted_quad(s: str) -> bool:
     parts = s.split(".")
     if len(parts) != 4:
@@ -255,7 +309,7 @@ def _is_non_phone_domestic_shape(candidate: str) -> bool:
 
 
 def _domestic_group_spans(
-    text: str, run_start: int, run_end: int
+    text: str, run_start: int, run_end: int, chained_uuid_tail: bool
 ) -> list[tuple[int, int]]:
     """The width cut's group re-scan — the Python twin of
     `pii_impl::domestic_group_spans`: a maximal run wider than the NANP
@@ -270,6 +324,9 @@ def _domestic_group_spans(
     carries an internal separator (the bare cut, re-checked on the
     space-trimmed span), and the group starts clean (the single-run
     clean-boundary rule, so digest composition stays impossible).
+    `chained_uuid_tail` (see `_chained_to_canonical_uuid`) disables the
+    run's-end arm: a prefix chained to a canonical UUID is part of that
+    identifier, not a number.
     Overshoot re-anchors at the last space since the group start (or
     here, when the segment holds none), rewinding the walk — the
     re-walked segment holds no space (the anchor IS the last one), so
@@ -299,7 +356,7 @@ def _domestic_group_spans(
             while e < run_end and not _is_nd(text[e]):
                 e += 1
             bridged = e < run_end and " " in text[i:e]
-            if complete and (e == run_end or bridged):
+            if complete and (bridged or (e == run_end and not chained_uuid_tail)):
                 # Candidate group [gs, i): trim its leading spaces, then
                 # the two cuts on the trimmed span.
                 s = gs
@@ -337,6 +394,11 @@ def _domestic_group_spans(
 def has_domestic_shape(text: str) -> bool:
     i = 0
     n = len(text)
+    # The transform's emitted frontier: the end of the last match it
+    # emitted. A canonical UUID is intact material only from here on —
+    # a `+`-led match can consume its opening groups — so the UUID skip
+    # below is bounded by it exactly as the pass is.
+    emitted = 0
     while i < n:
         if text[i] == "~":
             end = _token_span_end_at(text, i)
@@ -350,21 +412,45 @@ def has_domestic_shape(text: str) -> bool:
             if covering is not None:
                 i = covering
                 continue
+            plussed = run_start > 0 and text[run_start - 1] == "+"
+            if not plussed:
+                uuid_end = _canonical_uuid_containing(text, run_start, emitted)
+                if uuid_end is not None:
+                    i = uuid_end
+                    continue
             j = i
             digits = 0
             first_digit: str | None = None
             last_digit = -1
+            last_digit_char_idx = 0
+            char_idx = 0
+            starts_with_digit = False
+            stopped_at_uuid = False
             while j < n and (_is_nd(text[j]) or text[j] in _DOMESTIC_SEPARATORS):
-                if _is_nd(text[j]):
+                nd = _is_nd(text[j])
+                if nd and not plussed and _canonical_uuid_end_at(text, j) is not None:
+                    stopped_at_uuid = True
+                    break
+                if char_idx == 0:
+                    starts_with_digit = nd
+                if nd:
                     digits += 1
                     if first_digit is None:
                         first_digit = text[j]
                     last_digit = j
+                    last_digit_char_idx = char_idx
+                char_idx += 1
                 j += 1
-            plussed = run_start > 0 and text[run_start - 1] == "+"
-            if not plussed and (
-                digits == 10 or (digits == 11 and first_digit == "1")
-            ):
+            if plussed:
+                # The international grammar's true test: consumed silently
+                # (the lanes that pin it are the parity lanes), but it
+                # moves the emitted frontier.
+                if starts_with_digit and last_digit_char_idx >= 7:
+                    emitted = last_digit + 1
+                i = j
+                continue
+            chained = _chained_to_canonical_uuid(text, last_digit, j, stopped_at_uuid)
+            if (digits == 10 or (digits == 11 and first_digit == "1")) and not chained:
                 k = run_start
                 while k < n and text[k] == " ":
                     k += 1
@@ -380,7 +466,7 @@ def has_domestic_shape(text: str) -> bool:
             # space-bridged pairs each match (routed to the extension
             # lane, where the pins live); the bare/id/dash-chain
             # neighbors yield no group and stay in this lane.
-            if not plussed and _domestic_group_spans(text, run_start, j):
+            if _domestic_group_spans(text, run_start, j, chained):
                 return True
             i = j
         else:
@@ -966,6 +1052,11 @@ _DOMESTIC_NON_MATCHES: list[str] = [
     "415-555-267123",
     "415-555-2671-555-123-4567",
     "915-555-26712",
+    # Canonical RFC 4122 / 9562 UUIDs (the domestic breaker): a UUID's
+    # head digits are not a phone, and neither is a prefix chained to one
+    # (the residual documented in docs/api.md).
+    "96964210-92db-4a47-b4e4-861204680757",
+    "415-555-2671-96964210-92db-4a47-b4e4-861204680757",
 ]
 
 
@@ -1222,6 +1313,17 @@ _DOMESTIC_SEEDS = [c[0] for c in _DOMESTIC_CASES] + [
     "\u0664\u0661\u0665 \u0665\u0665\u0665 \u0662\u0666\u0667\u0661",
     "415-555-267123",
     "415-555-267",
+    # The canonical-UUID breaker: an intact UUID alone, phones
+    # space-separated either side (the UUID's all-digit tail must not
+    # swallow the phone after it), a phone DASH-chained to a UUID (the
+    # non-space rejection shape), and non-ASCII boundary neighbours
+    # (the multi-byte `é` and phone-class `١` still bound the UUID).
+    "96964210-92db-4a47-b4e4-861204680757",
+    "\u00e996964210-92db-4a47-b4e4-861204680757",
+    "\u066196964210-9bdb-4a47-b4e4-861204680757",
+    "415-555-2671 96964210-92db-4a47-b4e4-861204680757",
+    "96964210-92db-4a47-b4e4-abcdef012345 415 555-2671",
+    "415-555-2671-96964210-92db-4a47-b4e4-861204680757",
 ]
 _domestic_composed = st.lists(
     st.sampled_from(_DOMESTIC_SEEDS), min_size=0, max_size=12
@@ -1288,13 +1390,17 @@ def _fuzz_domestic_match_present(text: str) -> bool:
     `phone_matches_of` domestic branch (fuzz/fuzz_targets/pii.rs) — char
     space, per-position, greedy runs spent whole, leading spaces skipped,
     separator required, never behind `+`, clean boundary `~`/a-f (or a
-    token span ending exactly there), token spans skipped whole. The
-    parity guard `has_domestic_shape` must agree with it exactly; a drift
+    token span ending exactly there), token spans skipped whole,
+    canonical UUIDs as breakers (a run opening inside one resumes past
+    it, a run stops short of one, a prefix chained to one stays out) and
+    the non-phone technical shapes excluded. The parity guard
+    `has_domestic_shape` must agree with it exactly; a drift
     on either side fails loudly instead of hiding parity agreement. The
     digit predicate is the same tors-observed `_is_nd` the guard uses."""
     seps = set("-. ()")
     n = len(text)
     i = 0
+    emitted = 0
     while i < n:
         if text[i] == "~":
             end = _token_span_end_at(text, i)
@@ -1308,19 +1414,41 @@ def _fuzz_domestic_match_present(text: str) -> bool:
             if covering is not None:
                 i = covering
                 continue
+            plussed = run_start > 0 and text[run_start - 1] == "+"
+            uuid_end = None if plussed else _canonical_uuid_containing(text, run_start, emitted)
+            if uuid_end is not None:
+                i = uuid_end
+                continue
             j = i
             digits = 0
             first_digit: str | None = None
             last_digit = -1
+            last_digit_char_idx = 0
+            char_idx = 0
+            starts_with_digit = False
+            stopped_at_uuid = False
             while j < n and (_is_nd(text[j]) or text[j] in seps):
-                if _is_nd(text[j]):
+                nd = _is_nd(text[j])
+                if nd and not plussed and _canonical_uuid_end_at(text, j) is not None:
+                    stopped_at_uuid = True
+                    break
+                if char_idx == 0:
+                    starts_with_digit = nd
+                if nd:
                     digits += 1
                     if first_digit is None:
                         first_digit = text[j]
                     last_digit = j
+                    last_digit_char_idx = char_idx
+                char_idx += 1
                 j += 1
-            plussed = run_start > 0 and text[run_start - 1] == "+"
-            if not plussed and (digits == 10 or (digits == 11 and first_digit == "1")):
+            if plussed:
+                if starts_with_digit and last_digit_char_idx >= 7:
+                    emitted = last_digit + 1
+                i = j
+                continue
+            chained = _chained_to_canonical_uuid(text, last_digit, j, stopped_at_uuid)
+            if (digits == 10 or (digits == 11 and first_digit == "1")) and not chained:
                 k = run_start
                 while k < n and text[k] == " ":
                     k += 1
@@ -1336,7 +1464,7 @@ def _fuzz_domestic_match_present(text: str) -> bool:
             # transcription the guard runs — the fuzz oracle's
             # `domestic_group_spans_at` arm): space-bridged groups make the
             # run a domestic shape here too.
-            if not plussed and _domestic_group_spans(text, run_start, j):
+            if _domestic_group_spans(text, run_start, j, chained):
                 return True
             i = j
         else:
@@ -1373,7 +1501,8 @@ class TestDomesticGuardMirror:
 class TestDomesticSeedCoverage:
     """H3: the domestic seeds must span the disputable lanes — plus-led,
     @-bearing, non-ASCII Nd, width-negative, and leading-space — so the
-    seeded convergence lanes cannot pass while blind to them."""
+    seeded convergence lanes cannot pass while blind to them (the
+    canonical-UUID lane included)."""
 
     def test_seeds_cover_the_disputable_lanes(self) -> None:
         assert any("+" in s for s in _DOMESTIC_SEEDS), "no plus-led seed"
@@ -1388,6 +1517,10 @@ class TestDomesticSeedCoverage:
         assert any(s.startswith(" ") or s.startswith("  ") for s in _DOMESTIC_SEEDS), (
             "no leading-space seed"
         )
+        assert any(
+            any(_canonical_uuid_end_at(s, i) is not None for i in range(len(s)))
+            for s in _DOMESTIC_SEEDS
+        ), "no canonical-UUID seed"
 
 
 # --- The api-keys extension lane: the keys rule past the source -----------------

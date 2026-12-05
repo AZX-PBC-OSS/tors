@@ -1174,6 +1174,62 @@ class TestDomesticPhoneZoo:
         assert out.startswith("2024-01-15 12:34:56,789 INFO login user=@example.com~")
         assert "alice@example.com" not in out
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "96964210-92db-4a47-b4e4-861204680757",
+            "96964210-92DB-4A47-B4E4-861204680757",
+            "DEADBEEF-1234-5678-90AB-CDEF12345678",
+            "ABCDEF12-3456-7890-ABCD-EF1234567890",
+            "\u00e996964210-92db-4a47-b4e4-861204680757",
+            "\u066196964210-9bdb-4a47-b4e4-861204680757",
+            "96964210-92db-4a47-b4e4-861204680757\u0661",
+            "(96964210-92db-4a47-b4e4-861204680757)",
+            "run_id=96964210-92db-4a47-b4e4-861204680757",
+            "1 96964210-92db-4a47-b4e4-861204680757",
+        ],
+    )
+    def test_canonical_uuids_are_not_phones(self, text: str) -> None:
+        # The domestic breaker: a canonical RFC 4122 / 9562 UUID bounded by
+        # non-ASCII-alphanumeric chars is opaque non-phone material. The
+        # borrowed identity is the point — the pass must not even rebuild
+        # the string. The boundary test is ASCII-only, so the multi-byte
+        # `é` and the Arabic-Indic `١` leave the UUID intact.
+        assert scrub_pii(text, ["contact_phone"]) is text
+        assert scrub_pii(text) is text
+        rep = scrub_pii_report(text, ["contact_phone"], salt="")
+        assert rep["text"] == text
+        assert rep["spans"] == []
+
+    def test_phones_adjacent_to_canonical_uuids_still_scrub(self) -> None:
+        # Including the shape that used to leak silently: an all-digit UUID
+        # tail merging with the space-separated phone after it. Each case
+        # keeps the UUID byte-for-byte and tokens exactly the phone.
+        for text, expected in (
+            (
+                "415-555-2671 96964210-92db-4a47-b4e4-861204680757",
+                f"~{_hex12('415-555-2671')} 96964210-92db-4a47-b4e4-861204680757",
+            ),
+            (
+                "deadbeef-92db-4a47-b4e4-abcdef012345 415 555-2671",
+                f"deadbeef-92db-4a47-b4e4-abcdef012345 ~{_hex12('415 555-2671')}",
+            ),
+            (
+                "(10000000-0000-1000-0000-000012345678 415 555-2671",
+                f"(10000000-0000-1000-0000-000012345678 ~{_hex12('415 555-2671')}",
+            ),
+        ):
+            out = scrub_pii(text, ["contact_phone"], salt="")
+            assert out == expected, text
+            assert scrub_pii(out, ["contact_phone"], salt="") == out, text
+
+    def test_a_plus_led_run_keeps_the_international_grammar(self) -> None:
+        # The breaker is domestic-only: a `+` marks international territory,
+        # so the quoted-pin grammar still tokenizes its prefix.
+        text = "+96964210-92db-4a47-b4e4-861204680757"
+        out = scrub_pii(text, ["contact_phone"], salt="")
+        assert out == f"+96~{_hex12('+96964210-92')}" + text[12:]
+
 
 class TestApiKeyZoo:
     """The api_keys rule: the credential scrub, an extension past the
