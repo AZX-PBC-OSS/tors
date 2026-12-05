@@ -1122,12 +1122,13 @@ class TestFoldScaling:
         """`fold_with_offsets(mode="nfkc_invisible")` over prose with a
         zero-width space and a soft hyphen spliced in every few words: the
         non-identity lane (a fresh string plus the per-character offset
-        vector). Sweeps 0.5/1/2/4 MiB (3 doublings, 8x span): each input's
-        `origins: Vec<usize>` capacity (4/8/16/32 MiB) stays within 64-bit
-        Linux glibc's 32 MiB `DEFAULT_MMAP_THRESHOLD_MAX` so the sweep
-        measures the fold's scaling rather than the 32 -> 64 MiB `brk`-to-
-        `mmap` page-fault cliff (which became visible at 4 -> 8 MiB once the
-        per-char ASCII fast path cut fold compute ~4x)."""
+        vector). Sweeps 0.25/0.5/1/2 MiB (3 doublings, 8x span): each input's
+        `origins: Vec<usize>` capacity (2/4/8/16 MiB) stays strictly below
+        64-bit Linux glibc's 32 MiB `DEFAULT_MMAP_THRESHOLD_MAX` (at 4 MiB,
+        `3,615,750` kept chars double `Vec<usize>` to `32 MiB`, which with
+        glibc's 16-byte chunk header hits `>= 32 MiB` and triggers a `brk`-to-
+        `mmap` zero-page-fault cliff on every call) so the sweep measures the
+        fold's scaling rather than the allocator boundary."""
         words = "the quarterly sample interval changed after the bushing torque spec moved "
 
         def build(size_bytes: int) -> str:
@@ -1140,7 +1141,7 @@ class TestFoldScaling:
         _assert_linear_sweep(
             build,
             lambda text: tors.fold_with_offsets(text),
-            sizes=(0.5, 1, 2, 4),
+            sizes=(0.25, 0.5, 1, 2),
         )
 
     @pytest.mark.timing
