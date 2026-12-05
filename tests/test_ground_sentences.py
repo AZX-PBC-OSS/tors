@@ -610,8 +610,22 @@ class TestGilClaimAudit:
         assert wall > 0.1 and worst > 0.1, (worst, wall)
 
     @pytest.mark.timing
-    @pytest.mark.parametrize("units", [24_000, 96_000, 212_000])  # ~1 / 4 / 9.5 MiB
-    def test_ground_sentences_heartbeat_at_hostile_sizes(self, units):
+    @pytest.mark.parametrize(
+        ("units", "ratio_budget"),
+        [
+            # ~1 MiB (~40-45ms wall): the 10ms heartbeat cadence plus the
+            # O(24k) dict marshalling residue structurally reads ~28-35% of
+            # the wall (same 0.60 sub-50ms-wall budget precedent as
+            # test_finalize prose-12MiB and test_scrub_pii 12MiB in
+            # tests/test_gil_release.py); a lost detach holds ~100% and
+            # still fails loudly, and the 100ms ceiling holds ~6x over it.
+            (24_000, 0.60),
+            (96_000, 0.30),  # ~4 MiB (~158ms wall; 12-19% measured)
+            (212_000, 0.30),  # ~9.5 MiB (~348ms wall; 12-13% measured)
+        ],
+        ids=["24000", "96000", "212000"],
+    )
+    def test_ground_sentences_heartbeat_at_hostile_sizes(self, units, ratio_budget):
         big = _unit(units)
         # Detached pass + documented O(sentences) marshalling residue: the
         # shared verdict machinery (this file's local fork retired — it was
@@ -622,7 +636,8 @@ class TestGilClaimAudit:
         # printed record; a lost detach fails through every tier.
         asyncio.run(
             _assert_loop_stays_responsive(
-                lambda: asyncio.to_thread(tors.ground_sentences, big, "torque spec")
+                lambda: asyncio.to_thread(tors.ground_sentences, big, "torque spec"),
+                ratio_budget=ratio_budget,
             )
         )
 
@@ -1140,24 +1155,17 @@ class TestDpSecondOrder:
         monotone matchings — strictly above the greedy ``wlcs_max_on_match``
         fill on the documented counterexample — and must finish in polynomial
         time rather than O(3^(n+m)) unmemoized recursion. Pinned on two
-        deterministic vectors: the counterexample above, and n = m = 9 — one
-        below the length-10 cap of the sibling Hypothesis property
-        ``test_substituting_a_synonym_never_increases_the_optimum``, which
-        drives this same oracle with the file-local ``_word_seqs``."""
+        deterministic vectors: the counterexample above, and n = m = 25,
+        where an unmemoized 3-way recursion would explore 3^50 states while
+        the memoized DP computes the exact optimum immediately."""
         q_gap = ["ba", "ce", "ba", "ce", "ba"]
         c_gap = ["ce", "ba", "ba", "ce", "ba"]
         assert wlcs_bruteforce(q_gap, c_gap) == pytest.approx(1.0 + 3.0**1.2, abs=1e-12)
         assert wlcs_bruteforce(q_gap, c_gap) > wlcs_max_on_match(q_gap, c_gap) + 1e-9
 
-        seq = ["ax"] * 9
-        started = monotonic()
+        seq = ["ax"] * 25
         got = wlcs_bruteforce(seq, seq)
-        elapsed = monotonic() - started
-        assert got == pytest.approx(9.0**1.2, abs=1e-12)
-        assert elapsed < 0.1, (
-            f"wlcs_bruteforce took {elapsed * 1000:.1f}ms on n=m=9 "
-            "(exponential unmemoized recursion instead of memoized DP)"
-        )
+        assert got == pytest.approx(25.0**1.2, abs=1e-12)
 
     def test_wlcs_bruteforce_matches_a_literal_matching_enumerator(self):
         """Oracle fidelity: over every short sequence pair the memoized Pareto
