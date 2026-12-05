@@ -6,8 +6,13 @@
 //! comparison in tests/test_performance.py), 1 MiB, and 12 MiB (the
 //! GIL cell's size in tests/test_gil_release.py). Both rules with the
 //! documented default salt, the default-args shape a caller actually
-//! spells; the unsalted and subset lanes are contract questions, pinned
-//! by the differential gates, not throughput questions.
+//! spells; the unsalted lane is contract-only, pinned by the differential
+//! gates. The phone-only subset lanes are the hot-path cells:
+//! contact-bearing prose, contact-free prose, and a numeric log line.
+//! `phone_pass_impl` walks every phone-class byte (each space and period
+//! included), and the numeric log's timestamps, status codes and latencies
+//! would pay any per-digit UUID probe left ungated, so the both-rules cells
+//! alone cannot show either a domestic-breaker or a UUID-guard regression.
 //!
 //! The corpus recipe is this bench's own (the `benches/text.rs`
 //! precedent for a bench-only kind): it mirrors
@@ -22,7 +27,13 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
-use tors::pii_impl::{PiiRules, scrub_pii};
+use tors::pii_impl::{KEY_FAMILY_MASK_ALL, PiiRules, StructuredRules, scrub_pii};
+
+#[expect(dead_code)] // the pii bench builds its own contact corpus; the shared
+// module's `decomposed`/`crlf` builders are dead within THIS compilation
+// (normalize.rs/bytes.rs/text.rs bench them) — allowed here only, the
+// expectation self-retiring. Same pattern as benches/redaction.rs.
+mod common;
 
 // Contact-bearing prose — mirrors tests/reference.py's
 // `_CONTACTS_SENTENCE`: the error-excerpt shape the scrub exists for,
@@ -59,6 +70,49 @@ fn bench_scrub_pii(c: &mut Criterion) {
                 })
             },
         );
+    }
+    // Phone-only lanes: contact-bearing prose (where the domestic grammar
+    // fires), contact-free prose (where every space, period and word boundary
+    // would otherwise reach the canonical-UUID probe), and a numeric log line
+    // (timestamps, ids, status codes, latencies — no domestic match, but every
+    // digit run would otherwise pay a UUID probe). The necessary-condition
+    // gates reject both shapes. The both-rules cells above cannot see this: the
+    // email pass's regex cost dominates them, so a phone-pass regression would
+    // hide inside their band (the phone-only wall cells in
+    // tests/test_performance.py are the gate).
+    let phone_only = PiiRules {
+        email: false,
+        phone: true,
+        keys: false,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::NONE,
+    };
+    // The numeric log corpus is built inline (not a top-level corpus recipe):
+    // tests/test_bench_corpus_parity.py pins this bench's sentence constants
+    // and `target_bytes` builders to the reference contacts recipe alone.
+    let log_line =
+        "2026-12-04T23:50:31Z INFO request id=abc123 status=200 latency=12ms path=/v1/items ";
+    for target_bytes in [1024, 100 * 1024, 1024 * 1024, 12 * 1024 * 1024] {
+        for (corpus, text) in [
+            ("contacts", contacts(target_bytes)),
+            ("prose", common::prose(target_bytes)),
+            ("numeric_log", repeat_to(target_bytes, log_line)),
+        ] {
+            group.throughput(Throughput::Bytes(text.len() as u64));
+            group.bench_with_input(
+                BenchmarkId::new(format!("phone_only_{corpus}"), format!("{}B", text.len())),
+                &text,
+                |bench, text| {
+                    bench.iter(|| {
+                        black_box(scrub_pii(
+                            black_box(text),
+                            phone_only,
+                            tors::pii_impl::DEFAULT_SALT,
+                        ))
+                    })
+                },
+            );
+        }
     }
     // Keys-rule lanes (the contact corpus above never fires the keys
     // pass — these do): one key per sentence across the table families

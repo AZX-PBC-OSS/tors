@@ -176,9 +176,11 @@ fn pii_domestic_phone_preserves_canonical_uuids_and_redacts_adjacent_phones() {
     assert_eq!(report["spans"].as_array().expect("a span list").len(), 0);
 
     // An all-digit UUID tail beside a space-separated phone used to swallow
-    // the phone whole; the phone now scrubs and the UUID survives, with the
-    // span reported in UTF-16 code units.
-    let text = "(10000000-0000-1000-0000-000012345678 415 555-2671";
+    // the phone whole; the phone now scrubs and the UUID survives. The
+    // non-BMP prefix makes the reported span differ between UTF-8 byte and
+    // UTF-16 code-unit offsets (4 bytes vs 2 units), so `js_slice` proves
+    // the conversion rather than agreeing by accident on ASCII.
+    let text = "\u{1f510} (10000000-0000-1000-0000-000012345678 415 555-2671";
     let report = json(
         &core::scrub_pii_report_json(text, Some(r#"["contact_phone"]"#), Some(""), None)
             .expect("a valid rule selection"),
@@ -191,7 +193,7 @@ fn pii_domestic_phone_preserves_canonical_uuids_and_redacts_adjacent_phones() {
         report["text"]
             .as_str()
             .expect("the scrubbed text")
-            .starts_with("(10000000-0000-1000-0000-000012345678 ~")
+            .starts_with("\u{1f510} (10000000-0000-1000-0000-000012345678 ~")
     );
 }
 

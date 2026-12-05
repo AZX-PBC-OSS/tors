@@ -1054,9 +1054,13 @@ _DOMESTIC_NON_MATCHES: list[str] = [
     "915-555-26712",
     # Canonical RFC 4122 / 9562 UUIDs (the domestic breaker): a UUID's
     # head digits are not a phone, and neither is a prefix chained to one
-    # (the residual documented in docs/api.md).
+    # (the residual documented in docs/api.md), for every separator the
+    # chained check must survive.
     "96964210-92db-4a47-b4e4-861204680757",
     "415-555-2671-96964210-92db-4a47-b4e4-861204680757",
+    "415.555.2671.96964210-92db-4a47-b4e4-861204680757",
+    "415 555 2671(96964210-92db-4a47-b4e4-861204680757",
+    "415-555-2671)96964210-92db-4a47-b4e4-861204680757",
 ]
 
 
@@ -1087,6 +1091,32 @@ class TestDomesticExtension:
     def test_the_discipline_cuts_are_shared_non_matches(self, text: str) -> None:
         assert reference_scrub_pii(text, None, salt="") == text
         assert tors.scrub_pii(text, salt="") == text
+
+    def test_the_guard_agrees_with_the_scanner(self) -> None:
+        # The shared-miss killer (the api-keys lane's pin, applied here):
+        # the guard routes rows into this lane and out of the quoted-parity
+        # lanes, so an over-reporting guard would silently thin the
+        # differential (a `pytest.skip` instead of an assertion) while every
+        # remaining lane stayed green. Pin the guard's verdict against the
+        # scanner's own outcome for every extension case and every grammar
+        # cut, so neither side can drift alone.
+        for text, _matched in _DOMESTIC_CASES:
+            assert has_domestic_shape(text), text
+            assert tors.scrub_pii(text, ["contact_phone"], salt="") != text, text
+        for text in _DOMESTIC_NON_MATCHES:
+            assert not has_domestic_shape(text), text
+            assert tors.scrub_pii(text, ["contact_phone"], salt="") == text, text
+
+    def test_guard_nd_follows_tors_across_scripts(self) -> None:
+        """P2d: the guard's digit predicate is tors-observed, not the
+        interpreter's `unicodedata` (the crate pins Unicode 16.0.0 while
+        older interpreters run older UCDs) — spot-pinned per script,
+        with the non-Nd numerics and the surrogate boundary."""
+        for ch in ["0", "9", chr(0x0661), chr(0xFF19), chr(0x0968), chr(0x1D7CE), chr(0x1FBF7)]:
+            assert _is_nd(ch), f"U+{ord(ch):04X}"
+        for ch in ["a", "~", "+", " ", chr(0x00B2), chr(0x2169), chr(0xFF0B)]:
+            assert not _is_nd(ch), f"U+{ord(ch):04X}"
+        assert not _is_nd("\ud800")
 
     @pytest.mark.parametrize(
         ("text", "matched"),
@@ -1343,6 +1373,20 @@ class TestDomesticSeededConvergence:
         once = tors.scrub_pii(text, ["contact_phone"], salt="")
         assert tors.scrub_pii(once, ["contact_phone"], salt="") == once
 
+    @given(text=_domestic_composed)
+    @settings(max_examples=150, deadline=None)
+    def test_the_guard_never_over_reports_a_shape_the_scanner_leaves(
+        self, text: str
+    ) -> None:
+        # The guard routes parity rows out of the differential lanes, so an
+        # over-reporting guard thins them silently while every remaining
+        # assertion stays green. The implication is deliberately one-way: a
+        # `+`-led international phone is scanner-only (`+12345678` has no
+        # domestic shape but the phone pass still fires), so equality would
+        # be wrong in the other direction.
+        if has_domestic_shape(text):
+            assert tors.scrub_pii(text, ["contact_phone"], salt="") != text, text
+
 
 # --- Oracle freshness: the transcription pin, not a live contract ------------
 #
@@ -1385,119 +1429,6 @@ class TestOracleUcd:
         )
 
 
-def _fuzz_domestic_match_present(text: str) -> bool:
-    """H2 second mirror: an independent transcription of the fuzz target's
-    `phone_matches_of` domestic branch (fuzz/fuzz_targets/pii.rs) — char
-    space, per-position, greedy runs spent whole, leading spaces skipped,
-    separator required, never behind `+`, clean boundary `~`/a-f (or a
-    token span ending exactly there), token spans skipped whole,
-    canonical UUIDs as breakers (a run opening inside one resumes past
-    it, a run stops short of one, a prefix chained to one stays out) and
-    the non-phone technical shapes excluded. The parity guard
-    `has_domestic_shape` must agree with it exactly; a drift
-    on either side fails loudly instead of hiding parity agreement. The
-    digit predicate is the same tors-observed `_is_nd` the guard uses."""
-    seps = set("-. ()")
-    n = len(text)
-    i = 0
-    emitted = 0
-    while i < n:
-        if text[i] == "~":
-            end = _token_span_end_at(text, i)
-            if end is not None:
-                i = end
-                continue
-        c = text[i]
-        if _is_nd(c) or c in seps:
-            run_start = i
-            covering = _token_span_containing(text, run_start)
-            if covering is not None:
-                i = covering
-                continue
-            plussed = run_start > 0 and text[run_start - 1] == "+"
-            uuid_end = None if plussed else _canonical_uuid_containing(text, run_start, emitted)
-            if uuid_end is not None:
-                i = uuid_end
-                continue
-            j = i
-            digits = 0
-            first_digit: str | None = None
-            last_digit = -1
-            last_digit_char_idx = 0
-            char_idx = 0
-            starts_with_digit = False
-            stopped_at_uuid = False
-            while j < n and (_is_nd(text[j]) or text[j] in seps):
-                nd = _is_nd(text[j])
-                if nd and not plussed and _canonical_uuid_end_at(text, j) is not None:
-                    stopped_at_uuid = True
-                    break
-                if char_idx == 0:
-                    starts_with_digit = nd
-                if nd:
-                    digits += 1
-                    if first_digit is None:
-                        first_digit = text[j]
-                    last_digit = j
-                    last_digit_char_idx = char_idx
-                char_idx += 1
-                j += 1
-            if plussed:
-                if starts_with_digit and last_digit_char_idx >= 7:
-                    emitted = last_digit + 1
-                i = j
-                continue
-            chained = _chained_to_canonical_uuid(text, last_digit, j, stopped_at_uuid)
-            if (digits == 10 or (digits == 11 and first_digit == "1")) and not chained:
-                k = run_start
-                while k < n and text[k] == " ":
-                    k += 1
-                if k < n and any(ch in seps for ch in text[k : last_digit + 1]):
-                    clean = (
-                        k == 0
-                        or text[k - 1] not in _TOKEN_INTERIOR
-                        or _token_ends_at(text, k)
-                    )
-                    if clean and not _is_non_phone_domestic_shape(text[k : last_digit + 1]):
-                        return True
-            # The width cut's group re-scan (the same `_domestic_group_spans`
-            # transcription the guard runs — the fuzz oracle's
-            # `domestic_group_spans_at` arm): space-bridged groups make the
-            # run a domestic shape here too.
-            if _domestic_group_spans(text, run_start, j, chained):
-                return True
-            i = j
-        else:
-            i += 1
-    return False
-
-
-class TestDomesticGuardMirror:
-    """H2: the parity guard is itself pinned — `has_domestic_shape` must
-    agree with the fuzz target's independent domestic matcher over every
-    corpus input plus the domestic seeds. Two mirrors, one grammar."""
-
-    @pytest.mark.parametrize("text", CORPUS, ids=[f"corpus-{i}" for i in range(len(CORPUS))])
-    def test_guard_agrees_with_fuzz_mirror_over_corpus(self, text: str) -> None:
-        assert has_domestic_shape(text) == _fuzz_domestic_match_present(text), text
-
-    @given(text=_domestic_composed)
-    @settings(max_examples=150, deadline=None)
-    def test_guard_agrees_with_fuzz_mirror_over_seeds(self, text: str) -> None:
-        assert has_domestic_shape(text) == _fuzz_domestic_match_present(text), text
-
-    def test_guard_nd_follows_tors_across_scripts(self) -> None:
-        """P2d: the guard's digit predicate is tors-observed, not the
-        interpreter's `unicodedata` (the crate pins Unicode 16.0.0 while
-        older interpreters run older UCDs) — spot-pinned per script,
-        with the non-Nd numerics and the surrogate boundary."""
-        for ch in ["0", "9", chr(0x0661), chr(0xFF19), chr(0x0968), chr(0x1D7CE), chr(0x1FBF7)]:
-            assert _is_nd(ch), f"U+{ord(ch):04X}"
-        for ch in ["a", "~", "+", " ", chr(0x00B2), chr(0x2169), chr(0xFF0B)]:
-            assert not _is_nd(ch), f"U+{ord(ch):04X}"
-        assert not _is_nd("\ud800")
-
-
 class TestDomesticSeedCoverage:
     """H3: the domestic seeds must span the disputable lanes — plus-led,
     @-bearing, non-ASCII Nd, width-negative, and leading-space — so the
@@ -1517,10 +1448,9 @@ class TestDomesticSeedCoverage:
         assert any(s.startswith(" ") or s.startswith("  ") for s in _DOMESTIC_SEEDS), (
             "no leading-space seed"
         )
-        assert any(
-            any(_canonical_uuid_end_at(s, i) is not None for i in range(len(s)))
-            for s in _DOMESTIC_SEEDS
-        ), "no canonical-UUID seed"
+        assert "96964210-92db-4a47-b4e4-861204680757" in _DOMESTIC_SEEDS, (
+            "no canonical-UUID seed"
+        )
 
 
 # --- The api-keys extension lane: the keys rule past the source -----------------

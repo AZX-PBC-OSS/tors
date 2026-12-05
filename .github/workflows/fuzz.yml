@@ -67,12 +67,19 @@ jobs:
         # uncapped parser. Both targets stay built and committed as repro
         # harnesses and join the run lists when pdf_oxide ships a
         # recursion cap.
+        #
+        # Gitignored writable `corpus/$t` first, tracked read-only `seeds/$t`
+        # second when present (the ci.yml fuzz-smoke job's wiring; the seed
+        # convention is CONTRIBUTING.md's `## Fuzzing` note).
         working-directory: fuzz
         run: |
           set -e
           for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms; do
             echo "=== $t ==="
-            cargo +nightly fuzz run "$t" -- -max_total_time=30 -close_fd_mask=3
+            mkdir -p "corpus/$t"
+            seeds=()
+            if [ -d "seeds/$t" ]; then seeds=("seeds/$t"); fi
+            cargo +nightly fuzz run "$t" "corpus/$t" "${seeds[@]}" -- -max_total_time=30 -close_fd_mask=3
           done
 
       - name: Upload corpus and crash artifacts

@@ -386,6 +386,110 @@ def test_scrub_pii_beats_the_quoted_chain_on_contact_prose(size_bytes: int) -> N
     )
 
 
+def _quoted_phone_chain(text: str) -> str:
+    """The phone-only quoted pass ``tors.scrub_pii(..., ["contact_phone"])``
+    replaces: one ``re.sub`` pass with a Python callback per match."""
+    return reference_scrub_pii(text, ["contact_phone"], salt="")
+
+
+@pytest.mark.parametrize("size_bytes", [100 * 1024, 1 * _MIB], ids=["100KiB", "1MiB"])
+def test_scrub_pii_phone_only_beats_the_quoted_chain_on_contact_prose(
+    size_bytes: int,
+) -> None:
+    """The phone-only hot-path wall gate: ``tors.scrub_pii`` with
+    ``rules=["contact_phone"]`` vs the quoted phone-only pass over the
+    contacts corpus. The default-rules cell above can mask a phone-pass
+    regression behind the slower email regex+callback cost; gating the
+    single-rule phone pass directly catches per-separator hot-path
+    regressions in ``phone_pass_impl``."""
+    corpus = contacts(size_bytes)
+    samples = _samples_for(size_bytes)
+    tors_ms = _min_wall_ms(
+        lambda t: tors.scrub_pii(t, ["contact_phone"], salt=""),
+        corpus,
+        samples=samples,
+    )
+    chain_ms = _min_wall_ms(_quoted_phone_chain, corpus, samples=samples)
+    assert tors_ms < _MARGIN * chain_ms, (
+        f"contacts phone-only {size_bytes // 1024}KiB: tors {tors_ms:.3f}ms vs "
+        f"chain {chain_ms:.3f}ms (ratio {tors_ms / chain_ms:.2f}): the native "
+        "phone pass lost more than the tolerance margin to the regex+callback pass"
+    )
+
+
+def _numeric_log_corpus(size_bytes: int) -> str:
+    """A numeric log corpus: one line per unit with a timestamp, a request id, a
+    status code, a latency and a path, repeated to ``size_bytes``. The phone
+    grammar never fires on it (no domestic or ``+``-led number), so a phone-only
+    pass over it measures the scan's per-byte and per-digit cost alone — the
+    shape whose per-digit canonical-UUID probing regressed the hot path."""
+    unit = "2026-12-04T23:50:31Z INFO request id=abc123 status=200 latency=12ms path=/v1/items "
+    return unit * (size_bytes // len(unit))
+
+
+@pytest.mark.parametrize("size_bytes", [100 * 1024, 1 * _MIB], ids=["100KiB", "1MiB"])
+def test_scrub_pii_phone_only_numeric_log_band_holds(size_bytes: int) -> None:
+    """The numeric-log cell for the phone-only hot path, an absolute band because
+    the log shape has no comparable Python denominator: the quoted phone pass
+    runs one ``re.sub`` that finds nothing there (~0.27ms/MiB), so a
+    ``tors < chain`` ratio would gate a native scan against an almost empty
+    regex and could only ever fail (measured ~11x). The quoted chain is
+    therefore the wrong comparator here, not a threshold to widen.
+
+    So this cell pins a regression ceiling, sized like the module's other
+    absolute bands (``grapheme_count``, the utf16 fast-path pin): measured on
+    the dev box (macOS/arm64, ambient load 8-12, min-of-7 after warmup) at
+    2.9-3.2ms/MiB, ceiling 20ms/MiB — ~6-7x the arm64 measurement and still
+    2-3x under the slowest plausible x86 CI runner, so load cannot flake it
+    while a return of the per-digit UUID probing (the 3.3-8.7x class this work
+    item fixed) or any superlinear scan blows straight through. A
+    constant-factor drift of ~1.5x is bench-visible (``cargo bench --bench
+    pii``, ``phone_only_numeric_log``), not cell-caught, and this cell does not
+    pretend otherwise."""
+    corpus = _numeric_log_corpus(size_bytes)
+    tors_ms = _min_wall_ms(
+        lambda t: tors.scrub_pii(t, ["contact_phone"], salt=""),
+        corpus,
+        samples=_samples_for(size_bytes),
+    )
+    per_mib = tors_ms * _MIB / size_bytes
+    assert per_mib < 20.0, (
+        f"numeric log phone-only {size_bytes // 1024}KiB: {tors_ms:.3f}ms "
+        f"({per_mib:.2f}ms/MiB), outside the 20ms/MiB ceiling (measured "
+        "~3.2ms/MiB); the phone pass regressed on digit-dense text (the "
+        "per-digit canonical-UUID probing class) or went superlinear"
+    )
+
+
+def _canonical_uuid_list_corpus(size_bytes: int) -> str:
+    """Space-separated, all-digit canonical UUIDs: one uninterrupted phone-class
+    run with no hex letter to split it. A post-walk UUID cut that re-scans the
+    remaining run for every UUID is quadratic on this reachable log shape."""
+    unit = "12345678-9012-3456-7890-123456789012 "
+    return unit * (size_bytes // len(unit))
+
+
+@pytest.mark.parametrize("size_bytes", [100 * 1024, 1 * _MIB], ids=["100KiB", "1MiB"])
+def test_scrub_pii_phone_only_canonical_uuid_list_band_holds(size_bytes: int) -> None:
+    """The numeric-log cell cannot catch UUID-run re-walking: its hyphen rhythm
+    disables UUID probing altogether. Keep the exact all-digit UUID-list shape
+    inside the same absolute band; the rejected post-walk implementation took
+    ~51ms at only 64KiB, while the linear walk measures a few ms/MiB."""
+    corpus = _canonical_uuid_list_corpus(size_bytes)
+    assert tors.scrub_pii(corpus, ["contact_phone"], salt="") is corpus
+    tors_ms = _min_wall_ms(
+        lambda t: tors.scrub_pii(t, ["contact_phone"], salt=""),
+        corpus,
+        samples=_samples_for(size_bytes),
+    )
+    per_mib = tors_ms * _MIB / size_bytes
+    assert per_mib < 20.0, (
+        f"canonical UUID list phone-only {size_bytes // 1024}KiB: {tors_ms:.3f}ms "
+        f"({per_mib:.2f}ms/MiB), outside the 20ms/MiB ceiling; the UUID scan "
+        "is re-walking the remaining phone-class run instead of advancing linearly"
+    )
+
+
 def test_scrub_pii_identity_path_is_measured_not_asserted() -> None:
     """The degenerate path, measured and not asserted (the no-``&``
     precedent): on contact-free prose the scrub is two memchr anchored

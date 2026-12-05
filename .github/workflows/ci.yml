@@ -599,10 +599,19 @@ jobs:
         # uncapped parser. Both targets stay built and committed as repro
         # harnesses and join the run lists when pdf_oxide ships a
         # recursion cap.
+        #
+        # Each target runs against the gitignored `corpus/$t` (libFuzzer
+        # writes newly discovered units only into its FIRST corpus dir) plus
+        # the tracked `seeds/$t` when the target has one — the committed
+        # seeds are what make a 15s pass reach the exact 36-byte UUID, ISO
+        # date, and IPv4 shapes a fresh unseeded run cannot synthesize.
         working-directory: fuzz
         run: |
           set -e
           for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms; do
             echo "=== $t ==="
-            cargo +nightly fuzz run "$t" -- -max_total_time=15 -close_fd_mask=3
+            mkdir -p "corpus/$t"
+            seeds=()
+            if [ -d "seeds/$t" ]; then seeds=("seeds/$t"); fi
+            cargo +nightly fuzz run "$t" "corpus/$t" "${seeds[@]}" -- -max_total_time=15 -close_fd_mask=3
           done

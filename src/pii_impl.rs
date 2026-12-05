@@ -358,7 +358,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use memchr::memchr;
+use memchr::{memchr, memchr_iter};
 use sha2::{Digest, Sha256};
 
 /// tors's documented default digest salt for EVERY `scrub_pii` rule —
@@ -796,14 +796,41 @@ fn next_phone_class(text: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// The maximal class run starting at `run_start`, walked once. A
-/// domestic (`!plussed`) run stops short of a canonical UUID: a UUID
-/// opens with a phone-class digit, so a run reaching it would redact the
-/// UUID's head or let its all-digit tail swallow the phone after it. Test
-/// every digit, not just separator-to-digit transitions: the ASCII-only
-/// left boundary also admits a non-ASCII Nd digit, so a UUID can open in
-/// the middle of a phone-class run.
-fn scan_phone_run(text: &str, run_start: usize, plussed: bool) -> PhoneRun {
+/// Whether `text` can hold a canonical UUID at all. The spelling's four
+/// hyphens sit five bytes apart (offsets 8, 13, 18 and 23 from the
+/// opening), so text with no hyphen followed by three more, five bytes
+/// apart each, holds no canonical UUID. One `memchr` pass answers that for
+/// the whole input, and text whose hyphen rhythm rules out a UUID — ordinary
+/// prose, timestamped logs, status codes, latencies — then pays no UUID probe
+/// at all. That is what keeps the phone pass at its pre-UUID cost on numeric
+/// text, where probing every digit is correct but measurably slower.
+fn may_hold_canonical_uuid(bytes: &[u8]) -> bool {
+    memchr_iter(b'-', bytes).any(|h| {
+        bytes.get(h + 5) == Some(&b'-')
+            && bytes.get(h + 10) == Some(&b'-')
+            && bytes.get(h + 15) == Some(&b'-')
+    })
+}
+
+/// The maximal class run starting at `run_start`, walked once: every ASCII
+/// digit and phone separator, plus non-ASCII `Nd` digits (the ASCII-only
+/// left boundary does not rule one out mid-run, see
+/// `domestic_phone_uuid_breaker_blocks_entry_from_a_unicode_digit`).
+///
+/// A domestic (`!plussed`) run stops short of a canonical UUID: a UUID opens
+/// with a phone-class digit, so a run reaching it would redact the UUID's head
+/// or let its all-digit tail swallow the phone after it. The probe sits inside
+/// the walk, on the characters as they are reached, because that is what keeps
+/// the pass linear: each run is walked up to its first UUID once, so a list of
+/// space-separated UUID spellings costs one pass (a post-walk cut that re-walked
+/// the run's prefix made exactly that input quadratic).
+///
+/// The probe is not free — without a gate it would run on every digit of every
+/// un-plussed run — so it is gated by the pass-wide
+/// [`may_hold_canonical_uuid`] answer. When that answer is `false`, the
+/// per-character work stops at the `may_hold_uuid` check; text that may hold a
+/// UUID retains the bounded probes.
+fn scan_phone_run(text: &str, run_start: usize, plussed: bool, may_hold_uuid: bool) -> PhoneRun {
     let mut run = PhoneRun {
         run_end: run_start,
         digits: 0,
@@ -824,7 +851,7 @@ fn scan_phone_run(text: &str, run_start: usize, plussed: bool) -> PhoneRun {
         if !nd && !is_phone_separator(c) {
             break;
         }
-        if nd && !plussed && canonical_uuid_end_at(text, i).is_some() {
+        if may_hold_uuid && nd && !plussed && canonical_uuid_end_at(text, i).is_some() {
             run.stopped_at_uuid = true;
             break;
         }
@@ -1155,9 +1182,23 @@ fn token_ends_at(text: &str, pos: usize) -> bool {
             .all(|&b| is_token_hex(b))
 }
 
-/// The end offset of the canonical RFC 4122 / 9562 UUID opening at
-/// `start` (`8-4-4-4-12` groups of ASCII hex, ASCII-hyphen separated),
-/// or `None`.
+/// The canonical UUID spelling's fixed width (`8-4-4-4-12` ASCII-hex
+/// groups, ASCII-hyphen separated): 32 hex digits plus 4 hyphens. The
+/// backward window in [`canonical_uuid_containing`] and the length bound
+/// in [`canonical_uuid_end_at`] both derive from it.
+const UUID_LEN: usize = 36;
+
+/// The end offset of the canonical UUID opening at `start`
+/// (`8-4-4-4-12` groups of ASCII hex, ASCII-hyphen separated), or
+/// `None`.
+///
+/// "Canonical" is the SHAPE, not an RFC 4122 / 9562 verdict: any ASCII
+/// hex digit in either case, with no version or variant nibble check —
+/// the phone pass must treat a UUID-shaped identifier as opaque, not
+/// validate it. The byte-level parser is local because the `uuid` crate
+/// and `uuid_impl::parse_canonical` are gated on `feature = "full"`,
+/// while this module compiles in the lean `redaction,utf16` WASM-safe
+/// graph (where `uuid_impl` does not exist at all).
 ///
 /// The UUID counts only when both edges are intact — no ASCII
 /// alphanumeric byte directly before `start` or at the end — so a
@@ -1168,7 +1209,6 @@ fn token_ends_at(text: &str, pos: usize) -> bool {
 /// `Nd` digit from another script such as `١`) is non-ASCII by
 /// construction and therefore leaves the UUID bounded.
 fn canonical_uuid_end_at(text: &str, start: usize) -> Option<usize> {
-    const UUID_LEN: usize = 36;
     let bytes = text.as_bytes();
     let end = start.checked_add(UUID_LEN)?;
     if end > bytes.len() {
@@ -1180,16 +1220,23 @@ fn canonical_uuid_end_at(text: &str, start: usize) -> Option<usize> {
     if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
         return None;
     }
-    for (i, &b) in bytes[start..end].iter().enumerate() {
-        let ok = match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        };
-        if !ok {
-            return None;
-        }
+    // The four fixed hyphen positions reject almost every candidate in
+    // 1-4 byte loads, before the 36-byte group walk: when the pass-wide guard
+    // finds possible UUID material, this can run on every Nd digit of an
+    // un-plussed run, so the ordinary digit-group case must not pay for the
+    // full spelling.
+    if bytes[start + 8] != b'-'
+        || bytes[start + 13] != b'-'
+        || bytes[start + 18] != b'-'
+        || bytes[start + 23] != b'-'
+    {
+        return None;
     }
-    Some(end)
+    bytes[start..end]
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        .then_some(end)
 }
 
 /// The end offset of a canonical UUID covering `off` whose own start is
@@ -1199,14 +1246,51 @@ fn canonical_uuid_end_at(text: &str, start: usize) -> Option<usize> {
 /// groups an earlier match already consumed is no longer intact, and
 /// treating its suffix as one would make the pass re-fire on its own
 /// output.
+///
+/// `phone_pass_impl` calls this once per un-plussed run start, and only
+/// once [`may_hold_canonical_uuid`] has found the necessary hyphen rhythm.
+/// Its two necessary conditions keep the common miss to a byte load apiece:
+/// every byte inside a UUID is ASCII hex or `-`.
 fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option<usize> {
-    const UUID_LEN: usize = 36;
+    let bytes = text.as_bytes();
+    let cur = *bytes.get(off)?;
+    if !cur.is_ascii_hexdigit() && cur != b'-' {
+        return None;
+    }
+    if off < min_start {
+        return None;
+    }
+    // A UUID opening exactly at `off`. Tried first because `off` sitting
+    // on the UUID's own first digit is the one covering case that does
+    // not need the backward walk — and because `phone_pass_impl` must
+    // step over such a UUID BEFORE `scan_phone_run` cuts the run at its
+    // first digit, which would otherwise return an empty run and spin.
+    if cur.is_ascii_hexdigit()
+        && let Some(end) = canonical_uuid_end_at(text, off)
+    {
+        return Some(end);
+    }
+    // A strictly earlier start can only cover `off` if `off - 1` is
+    // itself UUID material; word-initial digits (`ticket 4096`, `call
+    // 415-555-2671`) and space-led separators stop here. With `off` at the
+    // frontier there is no room for such a start at all.
+    if off == min_start {
+        return None;
+    }
+    let prev = bytes[off - 1];
+    if !prev.is_ascii_hexdigit() && prev != b'-' {
+        return None;
+    }
     let lo = off.saturating_sub(UUID_LEN - 1).max(min_start);
-    let hi = off.min(text.len().saturating_sub(1));
-    for start in lo..=hi {
-        if let Some(end) = canonical_uuid_end_at(text, start)
-            && start <= off
-            && off < end
+    for start in (lo..off).rev() {
+        let b = bytes[start];
+        if !b.is_ascii_hexdigit() && b != b'-' {
+            // No earlier UUID can enclose `off` across a non-UUID byte:
+            // that byte would have to sit inside the UUID's own spelling.
+            break;
+        }
+        if b.is_ascii_hexdigit()
+            && let Some(end) = canonical_uuid_end_at(text, start)
         {
             return Some(end);
         }
@@ -1237,6 +1321,9 @@ fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option
 /// `Cow::Borrowed` when nothing matches.
 fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> Cow<'a, str> {
     let bytes = text.as_bytes();
+    // The UUID exclusion's one text-wide necessary condition, computed once:
+    // every probe below is dead where this is `false`.
+    let may_hold_uuid = may_hold_canonical_uuid(bytes);
     let mut pos = 0;
     let mut emitted = 0;
     let mut out: Option<String> = None;
@@ -1270,11 +1357,20 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
         // to UUIDs this pass has not already rewritten the head of — a
         // `+`-led match can consume a UUID's opening groups — which is what
         // keeps phone-only strictly idempotent.
-        if !plussed && let Some(end) = canonical_uuid_containing(text, run_start, emitted) {
+        if may_hold_uuid
+            && !plussed
+            && let Some(end) = canonical_uuid_containing(text, run_start, emitted)
+        {
             pos = end;
             continue;
         }
-        let run = scan_phone_run(text, run_start, plussed);
+        // The in-run probe covers the run's own opening character too, so a
+        // UUID opening at `run_start` must already have been stepped over by
+        // the direct arm above — otherwise the walk would return an empty run
+        // and the pass would never advance. `pos` never sits before `emitted`,
+        // which is what makes that arm run.
+        debug_assert!(run_start >= emitted);
+        let run = scan_phone_run(text, run_start, plussed, may_hold_uuid);
         let span = if plussed {
             if run.starts_with_digit && run.last_digit_char_idx >= 7 {
                 Some((run_start - 1, run.last_digit_end))
@@ -6776,6 +6872,12 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             // adjacent run can spell a card: the 11-byte shape is read
             // and rejected at the first violated assignment rule.
             "000-00-0000,".repeat(20_000),
+            // A list of all-digit canonical UUIDs: nothing to fire on, and no
+            // hex letter to break the phone-class run, so the whole list is ONE
+            // run. The phone pass must step over each spelling as it reaches it
+            // and never re-walk the rest of the run per UUID (the re-walk shape
+            // measured ~3.9s here against ~2ms linear).
+            "12345678-9012-3456-7890-123456789012 ".repeat(15_000),
         ] {
             assert!(
                 matches!(scrub_pii(&flood, rules, ""), Cow::Borrowed(_)),
@@ -6872,6 +6974,39 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn the_uuid_guard_sees_every_spelling_it_must_and_nothing_else() {
+        // `may_hold_canonical_uuid` decides whether the pass probes for
+        // canonical UUIDs at all. Both directions are load-bearing: a
+        // spelling it misses loses the UUID exclusion (its head scrubs), and
+        // the shapes below it must reject are the contact-free text a
+        // phone-only caller actually hands the pass — answering `true` there
+        // reintroduces the per-digit probe this guard exists to remove.
+        for text in [
+            "96964210-92db-4a47-b4e4-861204680757",
+            "96964210-92DB-4A47-B4E4-861204680757",
+            "00000000-AB12-3456-7890-ABCDEF123456",
+            "\u{661}96964210-92db-4a47-b4e4-861204680757",
+            "415-555-2671 96964210-92db-4a47-b4e4-861204680757",
+        ] {
+            assert!(
+                may_hold_canonical_uuid(text.as_bytes()),
+                "guard missed the UUID in {text:?}"
+            );
+        }
+        for text in [
+            "2026-12-04T23:50:31Z INFO request id=abc123 status=200 latency=12ms",
+            "The intake desk rang +1 (415) 555-2671 twice about ticket 4096.",
+            "well-known - state-of-the-art - up-to-date",
+            "96964210:92db:4a47:b4e4:861204680757",
+        ] {
+            assert!(
+                !may_hold_canonical_uuid(text.as_bytes()),
+                "guard over-reported UUID material in {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn domestic_phone_redacts_phones_adjacent_to_canonical_uuids() {
         let phone = phone_only();
         // Adjacent real domestic phones beside a canonical UUID must still
@@ -6918,6 +7053,19 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 ),
             ),
         ];
+        // A prefix CHAINED to a UUID (no intervening phone separator other
+        // than a space) is identifier material, not a number: the whole
+        // spelling stays. The `-` spelling rides the space-bridged case
+        // above; these pin the other three separators the phone class
+        // admits, which only the `chained_to_canonical_uuid` space test
+        // separates from a match.
+        for text in [
+            "415.555.2671.96964210-92db-4a47-b4e4-861204680757",
+            "415 555 2671(96964210-92db-4a47-b4e4-861204680757",
+            "415-555-2671)96964210-92db-4a47-b4e4-861204680757",
+        ] {
+            assert_eq!(scrub(text, phone, ""), text, "chained prefix redacted");
+        }
         for (text, expected) in adjacent_cases {
             let out = scrub(text, phone, "");
             assert_eq!(out, expected, "adjacent phone/UUID mismatch for {text:?}");
@@ -6934,20 +7082,17 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // A UUID is opaque only when it is INTACT and BOUNDED: no ASCII
         // alphanumeric glued to either edge. The near-misses stay ordinary
         // digit runs, so the head run still scrubs where the spelling
-        // presents one …
-        for text in [
-            "96964210-92dbb-4a47-b4e4-861204680757", // 5-char second group
-            "96964210-92db-4a47-b4e4-861204680757x", // glued right
-            "x96964210-92db-4a47-b4e4-861204680757", // glued left
+        // presents one — exactly the ten-digit head, never the UUID tail.
+        for (text, head) in [
+            ("96964210-92dbb-4a47-b4e4-861204680757", "96964210-92"), // 5-char second group
+            ("96964210-92db-4a47-b4e4-861204680757x", "96964210-92"), // glued right
+            ("x96964210-92db-4a47-b4e4-861204680757", "96964210-92"), // glued left
         ] {
             let out = scrub(text, phone, "");
-            assert_ne!(
-                out, text,
-                "unbounded UUID-shaped run must still match: {text:?}"
-            );
-            assert!(
-                !out.contains("96964210-92"),
-                "the 10-digit head of a non-UUID run leaked: {out:?}"
+            assert_eq!(
+                out,
+                text.replacen(head, &format!("~{}", token_digest("", head)), 1),
+                "unbounded UUID-shaped run must match exactly its head: {text:?}"
             );
         }
         // … and a spelling whose digit run the non-hex char splits stays the
@@ -6967,14 +7112,21 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             );
         }
         // A `+`-led run stays international territory: the breaker is
-        // domestic-only, so the quoted-pin prefix still tokenizes.
-        for text in [
-            "+96964210-92db-4a47-b4e4-861204680757",
-            "+1 96964210-92db-4a47-b4e4-861204680757",
+        // domestic-only, so the quoted-pin prefix still tokenizes — the
+        // three kept code points, then the digest of the whole match.
+        for (text, matched) in [
+            ("+96964210-92db-4a47-b4e4-861204680757", "+96964210-92"),
+            ("+1 96964210-92db-4a47-b4e4-861204680757", "+1 96964210-92"),
         ] {
-            assert_ne!(
-                scrub(text, phone, ""),
-                text,
+            let out = scrub(text, phone, "");
+            let prefix: String = matched.chars().take(3).collect();
+            assert_eq!(
+                out,
+                text.replacen(
+                    matched,
+                    &format!("{prefix}~{}", token_digest("", matched)),
+                    1
+                ),
                 "`+`-led run lost its match: {text:?}"
             );
         }

@@ -343,14 +343,17 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
     leaked every bridged number. The cut fires on SPACES only, which is
     what keeps the near-miss neighbors out (see the residual list).
     The scanner also steps over a canonical RFC 4122 / 9562 UUID
-    (`8-4-4-4-12` groups of ASCII hex) bounded on both sides by a
-    non-ASCII-alphanumeric character: the UUID is opaque non-phone
+    (`8-4-4-4-12` groups of ASCII hex in either case, with no version or
+    variant nibble check — canonical is the shape, not a validity
+    verdict) bounded on both sides by a non-ASCII-alphanumeric character:
+    the UUID is opaque non-phone
     material, so its head digits are never redacted and its all-digit
     tail never swallows the number after it (`…-abcdef012345 415
     555-2671` scrubs the phone and leaves the UUID byte-identical). A
     UUID glued to an ASCII alphanumeric is not bounded — it is a
-    fragment of a longer identifier and the guard leaves it alone. The
-    scoping is domestic-only: a `+`-led run
+    fragment of a longer identifier, so the guard does not step over it
+    and any domestic-phone-shaped digit head still scrubs. The scoping is
+    domestic-only: a `+`-led run
     belongs to the international grammar, so
     `+96964210-92db-4a47-b4e4-861204680757` still tokenizes its
     international prefix. Because a match must not depend on a boundary
