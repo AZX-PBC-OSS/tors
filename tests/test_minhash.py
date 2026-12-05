@@ -39,6 +39,7 @@ import tors
 from loop_harness import assert_bounded, assert_heartbeat_clean
 from reference import (
     _MINHASH_EMPTY,
+    CROSS_UCD_MINHASH_CASES,
     reference_minhash_jaccard,
     reference_minhash_signature,
     reference_minhash_tokens,
@@ -106,11 +107,7 @@ class TestOracleDifferential:
 
     @pytest.mark.parametrize(
         "text",
-        [
-            "\U00016ea0",
-            "\U0001df40",
-            "\u0295\u03a3",
-        ],
+        [pytest.param(text, id=case_id) for case_id, text in CROSS_UCD_MINHASH_CASES],
     )
     def test_cross_ucd_casefold_rows_match_oracle(self, text: str) -> None:
         assert minhash_signature(
@@ -119,6 +116,13 @@ class TestOracleDifferential:
         assert minhash_signature(
             text, method="superminhash", num_perm=1, shingle_size=1, seed=0
         ) == reference_superminhash_signature(text, num_perm=1, shingle_size=1, seed=0)
+
+    def test_final_sigma_uses_contextual_token_lowercase(self) -> None:
+        # MinHash lowercases each whole token, unlike near-dup and grounding's
+        # per-character fold: contextual Final_Sigma must produce "ας", not "ασ".
+        contextual = minhash_signature("ΑΣ", num_perm=1, shingle_size=1, seed=0)
+        assert contextual == minhash_signature("ας", num_perm=1, shingle_size=1, seed=0)
+        assert contextual != minhash_signature("ασ", num_perm=1, shingle_size=1, seed=0)
 
     def test_tricky_unicode_rows_match(self) -> None:
         # The rows the random alphabet never draws: CRLF, ZWJ emoji,

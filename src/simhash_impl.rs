@@ -56,6 +56,13 @@
 //! deterministic, preserved by small edits, and excluding them would be a
 //! lexicon judgment the segmentation tables do not make.
 //!
+//! The segmentation tables are the crate's (`unicode-segmentation`,
+//! pinned in `Cargo.lock`), but the whitespace skip above reads the Rust
+//! toolchain `std`'s `White_Space` table (`char::is_whitespace`), whose
+//! Unicode version is the `rustc`'s. A toolchain upgrade or a
+//! segmentation bump can therefore re-tokenize text and move a
+//! fingerprint, so one persisted past a rebuild is re-baselined on it.
+//!
 //! # Reading the distance
 //!
 //! 0 bits means an identical token multiset, a coarser equality than the
@@ -206,9 +213,11 @@ fn fingerprint<B: FnvBits>(text: &str) -> B {
 /// whose hash has that bit set, −1 per token whose hash does not; the
 /// fingerprint bit is 1 iff the sum is positive (ties, including the
 /// zero-token case, pin to 0). Empty text or a text with no word tokens
-/// (e.g. whitespace-only) fingerprints 0. Deterministic across processes,
-/// versions, and machines (FNV-1a; see the module doc); word order does
-/// not matter (a bag-of-words vote; pinned by the tests below).
+/// (e.g. whitespace-only) fingerprints 0. Deterministic across processes
+/// and machines within one tors build (FNV-1a; the tokenizer's table
+/// boundary is in the module doc) — re-baseline a persisted fingerprint on
+/// any tors upgrade or rebuild. Word order does not matter (a bag-of-words
+/// vote; pinned by the tests below).
 pub fn simhash64(text: &str) -> u64 {
     fingerprint::<u64>(text)
 }

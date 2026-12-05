@@ -46,12 +46,15 @@
 //! spells for token windows (LE64 of the row count, then LE64 of each
 //! row), shared as `minhash_impl::hash_u64_frame`. The seed is FIXED —
 //! 0, the same frozen seed the shingle hashes ride — and there is no
-//! rng handle anywhere in the call: the same signatures band to the same
-//! buckets on every call, in every process, on every machine, within one
-//! tors build (the `minhash_signature` determinism contract carries over,
-//! and its segmentation- and case-folding-table boundary with it: changing
-//! either can change signatures, so persisted signatures re-baseline
-//! whenever either table set changes).
+//! rng handle anywhere in the call: banding is a deterministic pure
+//! function of the opaque `u64` signature rows, so the same signatures
+//! band to the same buckets on every call, in every process, on every
+//! machine. Nothing here reads text or a Unicode table — the rows are
+//! integers — so banding's own contract carries no build scope. The scope
+//! belongs to the `minhash_signature` output fed in: see that module's
+//! determinism contract for the `std`/`unicode-segmentation` table
+//! boundary and its re-baseline rule for persisted signatures and LSH
+//! tables.
 //!
 //! # The false-positive contract (recall-biased, stated plainly)
 //!

@@ -17,6 +17,7 @@ below).
 
 from __future__ import annotations
 
+import functools
 import unicodedata
 from collections.abc import Callable
 
@@ -325,7 +326,7 @@ _SIGMA_FOLD = frozenset({"σ", "ς"})
 # reverse leg (CPython 3.15, UCD 17.0, against an MSRV ``rustc`` 1.90, UCD
 # 16.0). Every one of those is an uppercase codepoint only the ahead side
 # assigns. Raise only when a UCD jump genuinely adds more uppercase codepoints
-# than the headroom covers: on a supported leg, a residual inside the bound but
+# than the headroom covers: on a forward leg, a residual inside the bound but
 # on an ASSIGNED codepoint still fails the confinement assertions below.
 _MAX_SINGLE_CHAR_LOWERCASE_DIVERGENCES = 256
 
@@ -346,13 +347,14 @@ _KNOWN_FORWARD_CASED_RECLASSIFICATIONS = frozenset({0x0295})
 
 # Reverse legs (interpreter UCD ahead of the toolchain's) also diverge on
 # codepoints the toolchain never assigned, where its fold is the identity and
-# the interpreter's is not: measured 55 around U+0295, the 28 UCD-17.0
+# the interpreter's is not: measured 55 -- 1 around U+0295, the 28 UCD-17.0
 # uppercase letters, and 26 newly assigned cased lowercase/titlecase letters.
 # Raise only if a wider interpreter-ahead-of-MSRV gap lands.
 _MAX_REVERSE_FINAL_SIGMA_DIVERGENCES = 128
 
 
-def _lowercase_divergences() -> tuple[set[int], set[int]]:
+@functools.lru_cache(maxsize=1)
+def _lowercase_divergences() -> tuple[frozenset[int], frozenset[int]]:
     """Single-character lowercase divergences over every non-surrogate
     codepoint, batched into one ``apply_pipeline`` call per 64K block:
     ``(rust_ahead, python_ahead)`` codepoint sets. ``rust_ahead`` holds
@@ -363,6 +365,9 @@ def _lowercase_divergences() -> tuple[set[int], set[int]]:
     one side folding the codepoint and the other leaving it untouched. Two
     different non-identity folds for one codepoint would mean a wrong table,
     not merely a newer one.
+
+    Cached for the session and returned immutable: the sweep reads 1.1M
+    codepoints and both case-folding tests want the same answer.
     """
     rust_ahead: set[int] = set()
     python_ahead: set[int] = set()
@@ -393,7 +398,7 @@ def _lowercase_divergences() -> tuple[set[int], set[int]]:
             "has UCD 16.0: "
             + ", ".join(f"U+{cp:04X}" for cp in sorted(python_ahead)[:10])
         )
-    return rust_ahead, python_ahead
+    return frozenset(rust_ahead), frozenset(python_ahead)
 
 
 def test_lowercase_divergences_are_confined_to_codepoints_the_interpreter_does_not_know() -> None:
@@ -449,6 +454,10 @@ def test_final_sigma_divergences_are_only_cased_reclassifications() -> None:
     each side's prefix is its own single-character fold, and the trailing
     characters are valid ``σ``/``ς`` folds. When the base itself agrees, the
     trailing sigma must flip exactly one way.
+
+    Both halves are guarded against vacuous green: the assigned domain must
+    stay in the hundreds of thousands, and the batching loop must have swept
+    every one of those codepoints.
     """
     for text in ("İ", "ẞ", "Σ", "ΑΣ", "ΑΣΑ", "Α\u0301Σ"):
         assert tors.apply_pipeline([text], lowercase=True)[0] == text.lower(), text
@@ -459,15 +468,19 @@ def test_final_sigma_divergences_are_only_cased_reclassifications() -> None:
         for cp in range(0x110000)
         if not 0xD800 <= cp <= 0xDFFF and unicodedata.category(chr(cp)) != "Cn"
     ]
+    assert len(assigned) > 280_000
     divergent: list[tuple[int, str, str]] = []
+    swept = 0
     for low in range(0, len(assigned), 0x10000):
         block = assigned[low : low + 0x10000]
         texts = [chr(cp) + "\u03a3" for cp in block]
         tors_outs = tors.apply_pipeline(texts, lowercase=True)
+        swept += len(block)
         for cp, text, tors_out in zip(block, texts, tors_outs, strict=True):
             py_out = text.lower()
             if tors_out != py_out:
                 divergent.append((cp, tors_out, py_out))
+    assert swept == len(assigned)
 
     if not python_ahead:
         unexpected = sorted(

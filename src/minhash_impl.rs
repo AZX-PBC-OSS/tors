@@ -74,17 +74,23 @@
 //! same stability requirement `simhash_impl` states for its FNV-1a (a
 //! fingerprint that changes between runs breaks every cross-run dedupe
 //! built on it). The boundary that claim stops at: the signature is a
-//! function of two sets of Unicode tables as well as of the frozen
-//! arithmetic — the crate's UAX #29 segmentation tables
-//! (`unicode-segmentation`, pinned in `Cargo.lock`) and the case-folding
-//! tables of the Rust toolchain's `std` (whose Unicode version is the
-//! `rustc`'s, not the crate pins', and advances on its own schedule). A
-//! tors release built with a newer `rustc`, or bumping
-//! `unicode-segmentation`, can change signatures on newly assigned or
-//! reclassified codepoints — re-fingerprinting every affected document;
-//! a caller persisting signatures or LSH tables must re-baseline whenever
-//! either table set changes (within one build the arithmetic and XXH64 are
-//! frozen, nothing varying by process, machine, or platform):
+//! function of three sets of Unicode tables as well as of the frozen
+//! arithmetic, each read through the tokenizer. `real_word_segments`
+//! (`segmentation_impl`) splits with the crate's UAX #29 tables
+//! (`unicode-segmentation`, pinned in `Cargo.lock`) and drops
+//! whitespace-only segments with the Rust toolchain `std`'s `White_Space`
+//! table (`char::is_whitespace`); the surviving tokens lowercase through
+//! `std`'s case-folding tables. The two `std` sets carry the toolchain's
+//! Unicode version, not the crate pins', and advance on `rustc`'s own
+//! schedule, so bumping `unicode-segmentation` and upgrading the
+//! toolchain are independent ways to move the boundary — either can
+//! assign, reclassify, or drop a codepoint from a table the previous
+//! version had, re-fingerprinting every affected document. Callers
+//! persisting signatures or LSH tables therefore re-baseline on every
+//! tors upgrade or rebuild: the `rustc` UCD inside a wheel is not
+//! inspectable from the outside, so a rebuild alone can move the tables
+//! (within one build the arithmetic and XXH64 are frozen, nothing varying
+//! by process, machine, or platform):
 //!
 //! - the shingle hash `x` is XXH64 with seed 0 (the frozen-spec
 //!   algorithm via twox-hash; see the Cargo.toml dependency note for the
