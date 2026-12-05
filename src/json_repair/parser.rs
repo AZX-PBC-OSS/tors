@@ -64,7 +64,7 @@
 //! here (upstream's log texts are not ported; the diagnostics surface is
 //! schema-layer actions in v1: see mod.rs's scope note).
 
-use super::{MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value};
+use super::{DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value};
 use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer};
 use crate::normalize_impl::is_py_whitespace;
 
@@ -82,9 +82,15 @@ pub(crate) enum Ctx {
 /// the escaped-object reparse splice new text into it and rewind `index`
 /// (port those sites faithfully: they are rare, so the O(n) splice is
 /// fine).
-pub(crate) struct Parser {
+pub(crate) struct Parser<'a> {
     /// The input as codepoints; spliced by the object-repair heuristics.
     pub(crate) s: Vec<char>,
+    /// The untouched UTF-8 source `s` was built from, while it still matches:
+    /// the missing-opening-object-brace probe validates and decodes it
+    /// directly, so a candidate object never needs a `"{" + s` copy.
+    /// Cleared by every buffer-mutating splice (see `object.rs`), which makes
+    /// the `raw == s` invariant structural rather than argued.
+    pub(crate) raw: Option<&'a str>,
     /// The cursor, in codepoint units (Python's `self.index`).
     pub(crate) index: usize,
     /// json_context.py's context stack: `context.current` is the last entry
@@ -129,17 +135,9 @@ pub(crate) struct Parser {
     comment_depth: usize,
     /// The deadline clock, armed by `repair()`: it starts at the top of
     /// that call, so the budget covers the fence pre-pass and the strict
-    /// fast path, not just this parser. `None` = unbounded (every
-    /// existing caller): each check below is then a single `is_none`.
-    deadline: Option<(std::time::Instant, f64)>,
-    /// Sampling counter for [`Self::deadline_expired`] (1-in-256). A
-    /// `Cell` so the `&self` scan primitives can force the next check to
-    /// read the clock after a long scan (see
-    /// [`Self::force_deadline_check`]).
-    deadline_counter: std::cell::Cell<u32>,
-    /// The sticky abort payload: once the budget is exceeded, every later
-    /// check short-circuits and this is the surfaced error.
-    deadline_error: Option<String>,
+    /// fast path, not just this parser. An unarmed meter is unbounded
+    /// (every caller that passes no `deadline_ms`).
+    deadline: DeadlineMeter,
     /// The lookahead memo for skip_to_character, keyed by target set and
     /// lived at the parser level (a deliberate divergence from upstream,
     /// which scopes it to one string's parse state): entries are pure
@@ -162,29 +160,6 @@ pub(crate) struct Parser {
     pub(crate) pairing_scratch_stops: Vec<Option<usize>>,
 }
 
-/// The sentinel prefix marking a deadline abort inside the parser's
-/// `Err(String)` channel (otherwise shared with the upstream-parity
-/// ValueError messages). The py layer strips it and raises `TimeoutError`
-/// carrying the called spelling's own name; the tag itself never surfaces
-/// in a user-visible message.
-pub(crate) const DEADLINE_TAG: &str = "\u{0}tors-repair-deadline";
-
-/// Scans (or span builds) at least this long force the next deadline
-/// check to read the clock. Below it, a scan is one of ≤256 O(K) units
-/// that can run between two sampled reads; above it, the scan itself is
-/// the O(n)-per-cycle work the budget must catch, so at most one long
-/// scan runs past an expired budget. Total worst-case overshoot:
-/// ~256 × 1 KiB of short-scan work plus one long scan.
-pub(crate) const DEADLINE_FORCE_SCAN_CHARS: usize = 1024;
-
-/// The payload every abort site emits: the sticky error set here, and
-/// `repair()`'s post-fast-path check: in the same shape as
-/// `diff_opcodes`' TimeoutError, so the py layer only has to front it
-/// with the spelling's name.
-pub(crate) fn deadline_exceeded_payload(deadline_ms: f64, elapsed_ms: f64) -> String {
-    format!("{DEADLINE_TAG} elapsed {elapsed_ms:.3}ms > deadline_ms {deadline_ms:.3}ms")
-}
-
 /// The lookahead-cache key: the target chars in call order, '\0'-padded
 /// (upstream's dict keys are the target tuples; no target is ever '\0',
 /// and the largest set upstream builds is the 6-element
@@ -194,8 +169,12 @@ pub(crate) type LookaheadKey = [char; 6];
 /// unescaped target at or after start".
 pub(crate) type LookaheadEntry = (usize, Option<usize>);
 
-impl Parser {
-    pub(crate) fn new(s: &str, strict: bool, schema_repairer: Option<SchemaRepairer>) -> Parser {
+impl<'a> Parser<'a> {
+    pub(crate) fn new(
+        s: &'a str,
+        strict: bool,
+        schema_repairer: Option<SchemaRepairer>,
+    ) -> Parser<'a> {
         // One allocation for the char buffer: `str::chars()` is not
         // ExactSizeIterator, so a bare collect() grows the Vec
         // logarithmically. `s.len()` is the exact char count for ASCII (the
@@ -223,6 +202,7 @@ impl Parser {
                 chars.extend(s.chars());
                 chars
             },
+            raw: Some(s),
             index: 0,
             context: Vec::new(),
             deferred_contexts: Vec::new(),
@@ -233,9 +213,7 @@ impl Parser {
             schema_repairer,
             depth: 0,
             comment_depth: 0,
-            deadline: None,
-            deadline_counter: std::cell::Cell::new(0),
-            deadline_error: None,
+            deadline: DeadlineMeter::default(),
             lookahead_cache: Vec::new(),
             pairing_scratch_outers: Vec::new(),
             pairing_scratch_stops: Vec::new(),
@@ -269,96 +247,52 @@ impl Parser {
     /// unbounded path compiles deadline-free (see `scan_string_body`).
     #[inline]
     pub(crate) fn deadline_armed(&self) -> bool {
-        self.deadline.is_some()
+        self.deadline.is_armed()
     }
 
     /// Arm the deadline with `repair()`'s clock (started at the top of
-    /// that call): the parser only reads it.
+    /// that call): the parser only reads it. The forced check makes an
+    /// already-expired budget abort on iteration 1 of `parse_json` instead
+    /// of waiting for the 256th sampled check, however much work
+    /// `Parser::new` (the full `Vec<char>` copy) already did.
     pub(crate) fn set_deadline(&mut self, started: std::time::Instant, ms: f64) {
-        self.deadline = Some((started, ms));
+        self.deadline.set(started, ms);
+        self.deadline.force_check();
     }
 
     /// The sampled check for O(1)-iteration loops: `scan_string_body`'s
     /// char scan and (through [`Self::check_deadline`]) the `parse_json`
-    /// dispatch loop. An `Instant::now` per iteration would dominate the
-    /// char scan and cost one clock read per array item / object member
-    /// in the dispatch case (an unsampled dispatch check measured +13%
-    /// armed on a 3.8 MB repairable parse; sampled, ≤2%), so only every
-    /// 256th call reads the clock. The bound is therefore soft: up to
-    /// 256 iterations of O(1) work can run past an expired budget between
-    /// reads, and [`Self::force_deadline_check`] reclaims tightness
-    /// wherever a single iteration can cost O(n).
+    /// dispatch loop. See [`DeadlineMeter::expired`] for the 1-in-256
+    /// sampling policy and [`Self::force_deadline_check`] for the tightness
+    /// remedy wherever a single iteration can cost O(n).
     #[inline]
-    pub(crate) fn deadline_expired(&mut self) -> bool {
-        if self.deadline.is_none() {
-            return false;
-        }
-        if self.deadline_error.is_some() {
-            return true;
-        }
-        let counter = self.deadline_counter.get().wrapping_add(1);
-        self.deadline_counter.set(counter);
-        if counter & 0xFF != 0 {
-            return false;
-        }
-        self.deadline_now_expired()
+    pub(crate) fn deadline_expired(&self) -> bool {
+        self.deadline.expired()
     }
 
     /// Force the next check to read the clock. Call after any work whose
     /// cost is proportional to the remaining input: a buffer splice, a
-    /// long scan, a long span build: the following parse always passes a
-    /// check before the next such unit can run, so at most one O(n) unit
-    /// plus the work up to it slips between clock reads: the same
-    /// tightness an unsampled dispatch check bought, at ~1/256 the clock
-    /// reads on benign input.
+    /// long scan, a long span build.
     #[inline]
     pub(crate) fn force_deadline_check(&self) {
-        if self.deadline.is_some() {
-            self.deadline_counter.set(0xFF);
-        }
-    }
-    /// The clock read behind every sampled check: reads the wall clock,
-    /// and on expiry latches the sticky payload. Unsampled callers do not
-    /// exist: the two remaining uses are `deadline_expired`'s every-256th
-    /// call and the forced reads after splices.
-    #[inline]
-    fn deadline_now_expired(&mut self) -> bool {
-        let Some(&(started, ms)) = self.deadline.as_ref() else {
-            return false;
-        };
-        if self.deadline_error.is_some() {
-            return true;
-        }
-        if let Some((d, e)) = crate::diff_impl::elapsed_exceeds(started, Some(ms)) {
-            self.deadline_error = Some(deadline_exceeded_payload(d, e));
-            return true;
-        }
-        false
+        self.deadline.force_check();
     }
 
     /// The dispatch-loop check: sampled through [`Self::deadline_expired`],
     /// `Err` carrying the sticky payload once the budget is exceeded, and
     /// on every later call, so an abort can never be swallowed by a retry
-    /// layer. The fallback arm is unreachable by construction
-    /// (`deadline_now_expired` latches the payload before returning true)
-    /// and kept panic-free: this parser is a fuzz target.
+    /// layer.
     #[inline]
-    pub(crate) fn check_deadline(&mut self) -> Result<(), String> {
-        if self.deadline_expired() {
-            return Err(self
-                .deadline_error
-                .clone()
-                .unwrap_or_else(|| DEADLINE_TAG.to_string()));
-        }
-        Ok(())
+    pub(crate) fn check_deadline(&self) -> Result<(), String> {
+        self.deadline.check()
     }
 
     /// Take the sticky abort. The scan loops break without an error
     /// channel of their own; their caller polls this once the loop exits.
     /// The sticky flag makes a missed poll harmless: the next
     /// `check_deadline` fires instead.
-    pub(crate) fn take_deadline_error(&mut self) -> Option<String> {
-        self.deadline_error.take()
+    pub(crate) fn take_deadline_error(&self) -> Option<String> {
+        self.deadline.take_error()
     }
 
     /// json_parser.py's `skip_whitespaces`: advance `index` past whitespace.
@@ -472,9 +406,7 @@ impl Parser {
     /// read the clock (see `force_deadline_check`).
     #[inline]
     pub(crate) fn note_scan_distance(&self, traversed: usize) {
-        if traversed >= DEADLINE_FORCE_SCAN_CHARS {
-            self.force_deadline_check();
-        }
+        self.deadline.note_scan_distance(traversed);
     }
 
     /// json_context.py's `context.current`: the innermost context.
@@ -755,24 +687,41 @@ impl Parser {
     /// json_parser.py's `_try_parse_valid_json_value`: after the repair
     /// parser has skipped garbage onto a `{` or `[`, one `raw_decode` probe
     /// may claim the rest of the input as a single valid JSON value (at
-    /// most once per Parser, only outside any container). `None` means the
+    /// most once per Parser, only outside any container). `Ok(None)` means the
     /// probe did not fire or failed, and the caller falls through to the
     /// ordinary repair branches.
-    fn try_parse_valid_json_value(&mut self) -> Option<Value> {
+    fn try_parse_valid_json_value(&mut self) -> Result<Option<Value>, String> {
         if !self.try_valid_json_suffix || self.has_tried_valid_json_suffix || !self.ctx_empty() {
-            return None;
+            return Ok(None);
         }
         self.has_tried_valid_json_suffix = true;
         // strict.rs parses &str, so materialize the tail as a String once.
-        // The probe fires at most once per Parser, so this single
-        // allocation is the entire cost of the fast path.
+        // The probe fires at most once per Parser, and both passes below
+        // share this single tail allocation.
         let tail: String = self
             .s
             .get(self.index..)
             .map_or_else(String::new, |chars| chars.iter().copied().collect());
-        let (value, end) = super::raw_decode(&tail, 0).ok()?;
+        // Reject a late syntax defect without building a Value tree that
+        // ordinary repair would immediately discard. Successful probes pay
+        // an allocation-free validation pass before the building decode.
+        self.force_deadline_check();
+        self.check_deadline()?;
+        if super::strict::validate_raw_decode(&tail, 0).is_err() {
+            self.note_scan_distance(tail.len());
+            return Ok(None);
+        }
+        // Keep the validation and building passes from becoming two
+        // consecutive unbounded O(n) units. The decode itself retains the
+        // established completed-work return semantics.
+        self.force_deadline_check();
+        self.check_deadline()?;
+        let Ok((value, end)) = super::raw_decode(&tail, 0) else {
+            self.note_scan_distance(tail.len());
+            return Ok(None);
+        };
         self.index += end;
-        Some(value)
+        Ok(Some(value))
     }
 
     /// json_parser.py's `parse_json`: parse the next JSON value and, when
@@ -828,7 +777,7 @@ impl Parser {
             if self.try_valid_json_suffix
                 && (ch == '{' || ch == '[')
                 && self.initial_container_has_non_comma_trailing_content()
-                && let Some(value) = self.try_parse_valid_json_value()
+                && let Some(value) = self.try_parse_valid_json_value()?
             {
                 return self.finalize_parsed_value(
                     value,
@@ -971,7 +920,10 @@ impl Parser {
     /// accepting a single `{` insertion only when `"{" + input` decodes as
     /// one complete strict JSON object. `Ok(None)` means the insertion is
     /// insufficient and ordinary repair continues (strict mode does not
-    /// raise: upstream raises only when the insertion suffices).
+    /// raise: upstream raises only when the insertion suffices). The
+    /// validation pre-pass allocates nothing and both passes sample the
+    /// shared deadline, so an expired budget aborts promptly instead of
+    /// paying for a whole-document decode.
     fn try_parse_missing_opening_object(
         &mut self,
         delimiter: char,
@@ -980,20 +932,20 @@ impl Parser {
         if delimiter != '"' {
             return Ok(None);
         }
+        // Validate and decode the borrowed UTF-8 source directly: no
+        // `"{" + s` copy is ever built. `raw` is cleared by both
+        // buffer-mutating splices, and this probe only runs at the initial
+        // top-level quote, so the borrow always matches the buffer.
+        let Some(raw) = self.raw else {
+            return Ok(None);
+        };
         // Only whitespace may precede the initial quote.
         if self.s[..self.index].iter().any(|c| !is_py_whitespace(*c)) {
             return Ok(None);
         }
-        // An unescaped closing quote, then optional whitespace, then ':'.
-        let offset = self.skip_to_character(&['"'], 1);
-        if self.get(offset as isize).is_none() {
-            return Ok(None);
-        }
-        let offset = self.scroll_whitespaces(offset + 1);
-        if self.get(offset as isize) != Some(':') {
-            return Ok(None);
-        }
-        // The last non-whitespace character of the whole input is '}'.
+        // The last non-whitespace character of the whole input is '}': the
+        // cheap O(trailing-ws) guard rejects every other quote-led input
+        // before the validator has to scan it.
         let mut end_offset = self.s.len() as isize - self.index as isize - 1;
         while end_offset > 0 && is_py_whitespace(self.s[self.index + end_offset as usize]) {
             end_offset -= 1;
@@ -1001,22 +953,26 @@ impl Parser {
         if self.get(end_offset) != Some('}') {
             return Ok(None);
         }
-        // Require a single insertion to explain the whole input: prepend
-        // `{` and demand one complete strict decode. `loads_strict` already
-        // enforces the full-consumption + ASCII-whitespace-tail contract
-        // upstream expresses as `raw_decode` + `strip(" \\t\\r\\n")`.
-        let mut candidate = String::with_capacity(self.s.len() + 1);
-        candidate.push('{');
-        candidate.extend(self.s.iter().copied());
-        let probed = super::loads_strict(&candidate);
-        // The probe is one unsplittable O(n) unit (materialization + scan):
-        // make the next dispatch check read the clock.
-        self.note_scan_distance(candidate.len());
-        let Ok(value) = probed else {
-            // Decoder limits (such as oversized integers) also mean the
-            // insertion is insufficient; leave these inputs to normal repair.
-            return Ok(None);
-        };
+        // An already-expired budget (however much of it `Parser::new`'s
+        // full-buffer copy burned) aborts before the validation scan.
+        self.force_deadline_check();
+        self.check_deadline()?;
+        // Require a single insertion to explain the whole input: the
+        // zero-allocation strict validator treats `{` as already consumed,
+        // so it runs the exact grammar of `loads_strict("{" + input)` (full
+        // consumption + the ASCII-whitespace tail contract included)
+        // without materializing a `Value` tree on failure or in strict mode.
+        let meter = self.deadline_armed().then_some(&self.deadline);
+        match super::strict::validate_strict_object_body(raw, meter) {
+            Ok(()) => {}
+            Err(super::strict::StrictError::DeadlineExceeded(payload)) => return Err(payload),
+            Err(super::strict::StrictError::Invalid) => {
+                // No `Value` tree was allocated; make the next dispatch
+                // check read the clock after this O(n) scan.
+                self.note_scan_distance(raw.len());
+                return Ok(None);
+            }
+        }
         if self.strict {
             // An expired budget aborts with TimeoutError, not this
             // ValueError: force the next check to read the clock first.
@@ -1024,8 +980,20 @@ impl Parser {
             self.check_deadline()?;
             return Err("Missing opening object brace in strict mode.".into());
         }
-        self.index = self.s.len();
-        Ok(Some(value))
+        match super::strict::loads_strict_object_body(raw, meter) {
+            Ok(value) => {
+                self.index = self.s.len();
+                Ok(Some(value))
+            }
+            Err(super::strict::StrictError::DeadlineExceeded(payload)) => Err(payload),
+            // Unreachable: the validation pass just accepted the same
+            // bytes under the same grammar. Kept panic-free for the fuzz
+            // target, and the fall-through repairs the input normally.
+            Err(super::strict::StrictError::Invalid) => {
+                self.note_scan_distance(raw.len());
+                Ok(None)
+            }
+        }
     }
 
     /// json_parser.py's `_resolve_schema_for_parse`: decide whether this
@@ -1309,6 +1277,7 @@ pub(crate) fn normalize_big_int_text(number_str: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DEADLINE_TAG;
     use super::*;
 
     /// The reference char-walk skip_to_character (the multi-target arm's
@@ -1356,6 +1325,8 @@ mod tests {
                     for start in 0..=len {
                         let mut parser = Parser::new("", false, None);
                         parser.s = s.clone();
+                        // The buffer no longer matches the borrowed source.
+                        parser.raw = None;
                         parser.index = 0;
                         let fast = parser.skip_to_character(&[t], start);
                         let want = skip_to_character_reference(&s, start, &[t]);
@@ -1525,6 +1496,48 @@ mod tests {
         // Insufficient insertion: strict mode does not raise.
         let mut p = Parser::new(r#""a": 1,}"#, true, None);
         assert_eq!(p.parse(), Ok(s("")));
+    }
+
+    #[test]
+    fn missing_opening_brace_probe_aborts_when_deadline_already_expired() {
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(10);
+        for (raw, strict) in [
+            (r#""a": 0}"#, false),
+            (r#""a": 1,}"#, false),
+            (r#""a": 0}"#, true),
+            (r#""a": 1,}"#, true),
+        ] {
+            let mut p = Parser::new(raw, strict, None);
+            p.set_deadline(expired, 1.0);
+            let err = p
+                .parse()
+                .expect_err("already-expired deadline must abort before probing");
+            assert!(
+                err.starts_with(DEADLINE_TAG),
+                "expected deadline abort for {raw:?} (strict={strict}), got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_opening_brace_probe_aborts_mid_scan_when_deadline_expires() {
+        let mut raw = String::from(r#""a": ["#);
+        for _ in 0..200_000 {
+            raw.push_str("0,");
+        }
+        raw.push_str("0]}");
+        let mut p = Parser::new(&raw, false, None);
+        // Arm the clock after Parser::new so the pre-probe check sees a live
+        // budget; only a deadline-aware probe aborts mid-scan instead of
+        // decoding all 200k elements un-metered.
+        p.set_deadline(std::time::Instant::now(), 0.05);
+        let err = p
+            .parse()
+            .expect_err("mid-scan expiry inside missing-opening-brace probe must abort");
+        assert!(
+            err.starts_with(DEADLINE_TAG),
+            "expected deadline abort, got: {err:?}"
+        );
     }
 
     #[test]

@@ -359,11 +359,11 @@ fn rewrite_escape_tail(state: &mut StringParseState, replacement: &[char]) {
 /// cached_skip_to_character's docs), so the two flavors collapse into one
 /// always-memoized callable and the state-vs-default distinction
 /// disappears; the struct remains the ported call shape.
-struct CommaSkip<'a> {
-    parser: &'a mut Parser,
+struct CommaSkip<'a, 'p> {
+    parser: &'a mut Parser<'p>,
 }
 
-impl CommaSkip<'_> {
+impl CommaSkip<'_, '_> {
     fn skip(&mut self, targets: &[char], idx: usize) -> usize {
         self.parser.cached_skip_to_character(targets, idx)
     }
@@ -380,7 +380,7 @@ const DELIMITERS_PLUS_OPENERS: [char; 6] = ['"', '\'', '\u{201C}', '\u{201D}', '
 /// text after a bare `key:` start a value we could recover as the next
 /// member? (If not, the `key:`-looking prose more likely belongs to the
 /// current string.)
-fn bare_member_has_recoverable_value(parser: &mut Parser, value_idx: usize) -> bool {
+fn bare_member_has_recoverable_value(parser: &mut Parser<'_>, value_idx: usize) -> bool {
     let value_start_idx = parser.scroll_whitespaces(value_idx);
     let value_start = parser.get(value_start_idx as isize);
     if matches!(
@@ -429,7 +429,7 @@ fn bare_member_has_recoverable_value(parser: &mut Parser, value_idx: usize) -> b
 /// upstream's literal classification strings. (Upstream threads the string
 /// state through for the lookahead cache; tors's parser-level memo makes
 /// that threading unnecessary: see CommaSkip's docs.)
-fn classify_object_value_comma(parser: &mut Parser) -> &'static str {
+fn classify_object_value_comma(parser: &mut Parser<'_>) -> &'static str {
     let next_idx = parser.scroll_whitespaces(1);
     let next_c = parser.get(next_idx as isize);
     if matches!(next_c, Some('}') | None) {
@@ -543,7 +543,7 @@ fn update_inline_container_stack(
     (pending_inline_container, false)
 }
 
-impl Parser {
+impl Parser<'_> {
     /// parse_string.py's `parse_string`: the public entry. Always returns a
     /// `Value::Str` from the scan path (upstream's cast); the direct-result
     /// paths can return any JSON value (the LLM-block parse, the boolean /
@@ -2134,7 +2134,7 @@ mod tests {
         assert_eq!(stray, Value::Array(vec![Value::Str("\u{FFFD} x".into())]));
     }
 
-    fn parser_in(raw: &str) -> Parser {
+    fn parser_in(raw: &str) -> Parser<'_> {
         Parser::new(raw, false, None)
     }
 

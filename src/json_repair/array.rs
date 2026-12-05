@@ -65,7 +65,10 @@ use crate::normalize_impl::is_py_whitespace;
 /// schema-layer call needs `&mut SchemaRepairer` while the parser state
 /// around it needs `&mut self`, and the repairer must be back in place on
 /// every path: `repair()` still needs it for the final validation.
-fn with_repairer<T>(parser: &mut Parser, f: impl FnOnce(Option<&mut SchemaRepairer>) -> T) -> T {
+fn with_repairer<T>(
+    parser: &mut Parser<'_>,
+    f: impl FnOnce(Option<&mut SchemaRepairer>) -> T,
+) -> T {
     let mut taken = std::mem::take(&mut parser.schema_repairer);
     let out = f(taken.as_mut());
     parser.schema_repairer = taken;
@@ -138,7 +141,7 @@ fn resolve_array_item_schema(
     Ok((item_schema, drop_item))
 }
 
-impl Parser {
+impl Parser<'_> {
     /// parse_array.py's `parse_array`: the array main loop.
     /// `<array> ::= '[' [ <json> *(', ' <json>) ] ']'`: a sequence of JSON
     /// values separated by commas. `closing_delimiter` generalizes the
