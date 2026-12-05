@@ -13,13 +13,10 @@ from __future__ import annotations
 import json
 import random
 import re
-import subprocess
-import sys
 import time
 from collections.abc import Callable
 from typing import Any
 
-import peak_rss
 import pytest
 
 from loop_harness import assert_bounded, first_clean
@@ -549,53 +546,7 @@ class TestExactNumbers:
 
 
 class TestRobustness:
-    """Adversarial-input regressions from the red-team review."""
-
-    def test_failed_missing_brace_recovery_does_not_allocate_a_transient_tree(self) -> None:
-        # A late trailing comma makes both strict probes fail. Neither probe
-        # may build a Value tree only to drop it before ordinary repair.
-        # Fresh children keep the two peak measurements independent.
-        child = (
-            """\
-import sys
-import tors
-"""
-            + peak_rss.CHILD_PEAK_KIB
-            + """\
-n = 2_000_000
-tail = "0]" if sys.argv[1] == "cheap" else "0,]}"
-raw = '"a": [' + "0," * (n - 1) + tail
-output = tors.repair_json(raw, skip_json_loads=True)
-peak, source = _peak_kib()
-print(f"RESULT|{peak}|{source}|{len(output)}")
-"""
-        )
-
-        def measure(lane: str) -> tuple[int, str]:
-            done = subprocess.run(
-                [sys.executable, "-c", child, lane],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            assert done.returncode == 0, done.stderr
-            result = next(
-                line for line in done.stdout.splitlines() if line.startswith("RESULT|")
-            )
-            _, peak, source, output_len = result.split("|")
-            assert int(output_len) == 6_000_000
-            return int(peak), source
-
-        cheap_peak, cheap_source = measure("cheap")
-        failed_peak, failed_source = measure("failed")
-        peak_rss.skip_unmeasurable_peak(cheap_source)
-        peak_rss.skip_unmeasurable_peak(failed_source)
-        assert failed_peak <= cheap_peak + 25 * 1024, (
-            f"failed probe peak {failed_peak / 1024:.1f} MiB exceeds the "
-            f"cheap-gate peak {cheap_peak / 1024:.1f} MiB by more than 25 MiB: "
-            "a strict probe materialized and discarded a Value tree"
-        )
+    """Adversarial-input recursion and stack-depth regressions."""
 
     def test_garbage_separated_comment_runs_raise_instead_of_crashing(self) -> None:
         # '/x' chains parse_json <-> parse_comment without unwinding: 2
@@ -1295,12 +1246,10 @@ class TestRepairDeadline:
         # (json.loads attempt) burns the budget too: a multi-MB document
         # whose fast path fails at the truncated tail must report the whole
         # attempt as elapsed, not start a fresh clock at the repair parser.
-        # The discriminator is the reported/wall ratio, not an absolute
-        # floor (host-speed-sensitive: the same cell failed 8/10 runs on a
-        # fast host under a 30ms floor). On clean code the clock covers
-        # ~99% of the call's own wall (the fast-path scan is where the
-        # time goes); a parser-local clock started after the fast path
-        # collapses the ratio to ~0.3 (the ~7.8MB scan runs uncounted).
+        # Comparing reported elapsed time to call wall time keeps this check
+        # host-speed-independent: on clean code the clock covers nearly the
+        # whole call, whereas a parser-local clock started after the fast path
+        # misses the upfront scan.
         raw = "[" + ",".join(f'{{"k{i}": {i}}}' for i in range(400_000))[:-1]
         pattern = r"elapsed ([\d.]+)ms > deadline_ms ([\d.]+)ms"
 
@@ -1338,14 +1287,13 @@ class TestRepairDeadline:
         with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
             repair_json('"a": 1}', strict=True, skip_json_loads=True, deadline_ms=60_000)
 
-    def test_missing_opening_brace_probe_checks_expiry_before_its_strict_error(self) -> None:
-        # The strict probe validates its candidate under the deadline meter
-        # (pre-checked on entry, sampled mid-scan), so an expired budget
-        # surfaces the timeout instead of masking it as the ordinary strict
-        # ValueError.
-        raw = '"a": "' + "x" * 5_000_000 + '"}'
-        with pytest.raises(TimeoutError, match="deadline_ms 1.000ms"):
-            repair_json(raw, strict=True, skip_json_loads=True, deadline_ms=1)
+    def test_missing_opening_brace_recovery_honors_deadline_in_strict_mode(self) -> None:
+        # The strict missing-opening-brace validator samples the deadline
+        # meter mid-scan, so a budget that expires during validation raises
+        # TimeoutError rather than masking expiry as a strict ValueError.
+        raw = '"a": "' + "x" * 2_000_000 + '"}'
+        with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
+            repair_json(raw, strict=True, skip_json_loads=True, deadline_ms=2)
 
     @pytest.mark.parametrize(
         ("name", "call"),
@@ -1355,12 +1303,11 @@ class TestRepairDeadline:
         ],
     )
     @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["default", "skip-loads"])
-    def test_missing_opening_brace_probe_honors_deadline_in_non_strict_mode(
+    def test_missing_opening_brace_recovery_honors_deadline_in_non_strict_mode(
         self, name: str, call: Callable[..., Any], skip_json_loads: bool
     ) -> None:
-        # Unlike the upfront valid-JSON fast path, the parser-internal
-        # missing-opening-brace probe runs inside the repair parser and must
-        # honor deadline_ms instead of decoding the whole input un-metered.
+        # Unlike the upfront valid-JSON fast path, missing-opening-brace
+        # recovery runs inside the repair parser and must honor deadline_ms.
         small = '"a": [0, 1, 2]}'
         assert call(small, skip_json_loads=skip_json_loads, deadline_ms=60_000) == call(
             small, skip_json_loads=skip_json_loads

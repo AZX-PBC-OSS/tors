@@ -1377,3 +1377,23 @@ class TestMissingOpeningObjectBrace:
         value, diagnostics = tors.repair_json_diagnostics(raw, schema=schema, salvage=salvage)
         assert value == expected
         assert [d["action"] for d in diagnostics] == ["coerce"]
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('```\n"": 0}\n```', '{"": 0}'),
+            ('~~~\n"a": [1]}\n~~~', '{"a": [1]}'),
+            ('```\n"a": {"b": 1}}\n```', '{"a": {"b": 1}}'),
+        ],
+        ids=["backtick-empty-key", "tilde-array", "backtick-nested-object"],
+    )
+    def test_fenced_missing_opening_brace_composes_with_fence_prepass(
+        self, raw: str, expected: str
+    ) -> None:
+        # Documented fence pre-pass divergence: tors unwraps single fenced
+        # blocks before parsing, so missing-opening-brace recovery applies
+        # inside the fence (and strict mode raises on the unwrapped payload).
+        assert tors.repair_json(raw) == expected
+        assert tors.repair_json_loads(raw) == json.loads(expected)
+        with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
+            tors.repair_json(raw, strict=True)
