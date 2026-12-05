@@ -23,8 +23,8 @@ ascending-(hash, weight) order -- the pinned deterministic order). Rows
 are the winner pair ``(hash, t)``, t as its f64 bit pattern; an empty
 multiset is the all-sentinel signature. No random entropy anywhere: the
 same input at the same parameters is the same signature across
-processes, machines, and versions (the fork-safety cell pins the absence
-of per-process state the way test_random.py's TestForkSafety does).
+processes and machines within one build (the fork-safety cell pins the
+absence of per-process state the way test_random.py's TestForkSafety does).
 """
 
 from __future__ import annotations
@@ -98,6 +98,24 @@ class TestOracleDifferential:
         assert weighted_minhash_signature(
             text, num_perm=num_perm, seed=seed
         ) == reference_weighted_minhash_signature(text, num_perm=num_perm, seed=seed)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # U+16EA0 (Beria Erfe Capital Letter Arkab): unassigned (Cn) in UCD 16.0
+            # (CPython 3.14), lowercases to U+16EBB in UCD 17.0+ (rustc 1.100).
+            "\U00016ea0",
+            # U+1DF40: unassigned (Cn) in UCD 16.0/17.0, lowercases to U+1DF41 in UCD 18.0.
+            "\U0001df40",
+            # U+0295 (assigned in Unicode 1.1) reclassified Ll -> Lo in UCD 17.0,
+            # changing Greek Final_Sigma (U+03A3 -> U+03C3 vs U+03C2).
+            "\u0295\u03a3",
+        ],
+    )
+    def test_cross_ucd_casefold_rows_match_oracle(self, text: str) -> None:
+        assert weighted_minhash_signature(
+            text, num_perm=1, seed=0
+        ) == reference_weighted_minhash_signature(text, num_perm=1, seed=0)
 
     def test_tricky_rows_match(self) -> None:
         # The rows the random alphabets never draw: CJK scriptio continua,

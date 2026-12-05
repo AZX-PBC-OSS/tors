@@ -18,9 +18,10 @@ from __future__ import annotations
 import unicodedata
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reference import reference_char_fold
 from tors import highlight, word_bounds
 
 _ANY_TEXT = st.text(max_size=300)
@@ -108,6 +109,9 @@ class TestOffsetRoundTrip:
 class TestScoring:
     @settings(max_examples=100)
     @given(text=_ANY_TEXT, query=_ANY_QUERY)
+    @example(text="\U00016ebb", query="\U00016ea0")
+    @example(text="\U0001df41", query="\U0001df40")
+    @example(text="ασ", query="ΑΣ")
     def test_a_returned_snippet_always_contains_a_query_term(self, text: str, query: str) -> None:
         result = highlight(query, text, max_snippets=3, max_chars=400)
         # The oracle is the tokenizer's OWN notion of a term: tors.word_bounds
@@ -115,13 +119,13 @@ class TestScoring:
         # regex: `\w+` glues "0¼" into one term while UAX #29 splits 0|¼
         # (U+00BC is WB=Other), and every such divergence is a false oracle
         # failure.  Segments are case-folded NFC to mirror the matcher: a
-        # decomposed query segment must match the snippet's composed form.
-        terms = [
-            unicodedata.normalize("NFC", query[s:e]).lower()
-            for s, e in word_bounds(query)
-        ]
+        # decomposed query segment must match the snippet's composed form, and
+        # both sides fold per character through ``reference_char_fold`` (the
+        # matcher's own tables), never ``str.lower``'s contextual Final_Sigma
+        # rule over the whole string.
+        terms = [reference_char_fold(query[s:e]) for s, e in word_bounds(query)]
         for snippet in result["snippets"]:
-            body = unicodedata.normalize("NFC", snippet["text"]).lower()
+            body = reference_char_fold(snippet["text"])
             assert any(term in body for term in terms), snippet
 
     def test_the_exact_match_scores_about_one(self) -> None:

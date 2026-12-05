@@ -2142,15 +2142,18 @@ def simhash128(text: str) -> int: ...
 # (a_i * x + b_i) mod (2^61 - 1), x the shingle's XXH64 (frozen-spec,
 # deterministic across processes/machines/versions), (a_i, b_i) derived
 # from seed by a pinned SplitMix64 stream. The signature is
-# deterministic given the segmentation tables: identical across
-# processes, machines, and platforms within one tors version, but a
+# deterministic given the tokenizer's Unicode tables (the crate's UAX
+# #29 segmentation via unicode-segmentation and the Rust toolchain
+# std's case folding): identical across processes, machines, and
+# platforms within one tors build, but a build with another rustc or a
 # release that bumps unicode-segmentation can change signatures (re-
 # fingerprinting every affected document) -- re-baseline persisted
-# signatures/LSH tables on upgrade. The agreement fraction of two
-# signatures estimates their shingle-set Jaccard similarity with standard
-# error sqrt(J(1-J)/num_perm) (~0.044 at 128). Empty text / whitespace
-# only / fewer tokens than shingle_size: every element 2**64 - 1 (the
-# empty-set sentinel, outside the affine range). num_perm in [1, 1024]
+# signatures/LSH tables whenever either table set changes.
+# The agreement fraction of two signatures estimates their shingle-set
+# Jaccard similarity with standard error sqrt(J(1-J)/num_perm) (~0.044
+# at 128). Empty text / whitespace only / fewer tokens than
+# shingle_size: every element 2**64 - 1 (the empty-set sentinel,
+# outside the affine range). num_perm in [1, 1024]
 # and shingle_size >= 1, else ValueError (an in-range value out of
 # bounds); an int outside the i64 range the binding extracts raises
 # OverflowError instead (pyo3, the truncate_to_bounds-identical
@@ -2175,7 +2178,7 @@ def simhash128(text: str) -> int: ...
 # runtime check can catch (rows are opaque ints), so it is a
 # documentation contract. Each engine is deterministic and
 # self-consistent: identical text at identical parameters gives
-# identical rows, forever, within one tors version.
+# identical rows within one tors build.
 #
 # bits is b-bit compression (Li and König, WWW 2010): None (default)
 # returns the full u64 rows, byte-identical to the unmasked output; an
@@ -2256,9 +2259,12 @@ def minhash_jaccard(
 # bool rejected); seed is any int or None, None meaning the fixed
 # default seed 0 -- no random entropy anywhere, so the same input at the
 # same parameters is the same signature across processes, machines, and
-# versions. Mapping keys must be str and sequence elements str
-# (TypeError otherwise). Cost: O(tokens) hashing to count the multiset
-# plus O(num_perm * distinct_tokens) in the ICWS sweep. GIL: the input
+# platforms within one tors build (subject to the same segmentation-
+# and case-folding-table boundary as minhash_signature when passing str;
+# a list or mapping of tokens is weighed exactly as given). Mapping keys
+# must be str and sequence elements str (TypeError otherwise). Cost:
+# O(tokens) hashing to count the multiset plus O(num_perm *
+# distinct_tokens) in the ICWS sweep. GIL: the input
 # walk and validation under the GIL, the count + sweep pass under one
 # detach, then the 2*num_perm-element int list.
 def weighted_minhash_signature(

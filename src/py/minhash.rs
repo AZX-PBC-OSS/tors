@@ -35,7 +35,7 @@ use crate::py::_borrow::extract_index;
 /// error no cheap runtime check can catch (rows are opaque ints), so it
 /// is a documentation contract enforced by convention. Each engine is
 /// deterministic and self-consistent: identical text at identical
-/// parameters gives identical rows, forever, within one tors version.
+/// parameters gives identical rows within one tors build.
 ///
 /// `bits` is b-bit compression (Li and König, WWW 2010): `None` (the
 /// default) returns the full u64 rows, byte-identical to the unmasked
@@ -435,7 +435,10 @@ fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyR
 /// None, None meaning the fixed default seed 0 -- there is no random
 /// entropy anywhere in the engine, so the same input at the same
 /// parameters is the same signature across processes, machines, and
-/// versions. Mapping keys must be `str` and list/tuple elements `str`
+/// platforms within one tors build (subject to the same segmentation-
+/// and case-folding-table boundary as `minhash_signature` when passing
+/// `str`; a list or mapping of tokens is weighed exactly as given).
+/// Mapping keys must be `str` and list/tuple elements `str`
 /// (`TypeError` otherwise). Cost is O(tokens) hashing to count the
 /// multiset plus O(num_perm * distinct_tokens) in the ICWS sweep.
 ///
