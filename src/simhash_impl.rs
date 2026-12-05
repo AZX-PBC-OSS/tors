@@ -213,11 +213,11 @@ fn fingerprint<B: FnvBits>(text: &str) -> B {
 /// whose hash has that bit set, −1 per token whose hash does not; the
 /// fingerprint bit is 1 iff the sum is positive (ties, including the
 /// zero-token case, pin to 0). Empty text or a text with no word tokens
-/// (e.g. whitespace-only) fingerprints 0. Deterministic across processes
-/// and machines within one tors build (FNV-1a; the tokenizer's table
-/// boundary is in the module doc) — re-baseline a persisted fingerprint on
-/// any tors upgrade or rebuild. Word order does not matter (a bag-of-words
-/// vote; pinned by the tests below).
+/// (e.g. whitespace-only) fingerprints 0. Deterministic across processes,
+/// machines, and platforms within one tors build (FNV-1a; the tokenizer's
+/// table boundary is in the module doc) — re-baseline a persisted
+/// fingerprint on any tors upgrade or rebuild. Word order does not matter (a
+/// bag-of-words vote; pinned by the tests below).
 pub fn simhash64(text: &str) -> u64 {
     fingerprint::<u64>(text)
 }
@@ -232,9 +232,10 @@ pub fn simhash64(text: &str) -> u64 {
 /// band and the unrelated floor, the property a corpus whose 64-bit bands
 /// overlap needs. The calibration caveat carries over unchanged: thresholds are
 /// corpus-dependent. Same contract
-/// otherwise: deterministic across processes (FNV-1a), order-invariant
-/// (a bag-of-words vote), empty/whitespace-only → 0, `(a ^ b).bit_count()`
-/// at the call site.
+/// otherwise: deterministic across processes, machines, and platforms
+/// within one tors build (FNV-1a; the same table boundary and re-baseline
+/// rule as [`simhash64`]), order-invariant (a bag-of-words vote),
+/// empty/whitespace-only → 0, `(a ^ b).bit_count()` at the call site.
 pub fn simhash128(text: &str) -> u128 {
     fingerprint::<u128>(text)
 }

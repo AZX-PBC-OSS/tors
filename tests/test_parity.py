@@ -377,8 +377,8 @@ def _lowercase_divergences() -> tuple[frozenset[int], frozenset[int]]:
             chr(cp) for cp in range(low, low + 0x10000) if not 0xD800 <= cp <= 0xDFFF
         ]
         tors_lowers = tors.apply_pipeline(chars, lowercase=True)
-        checked += len(chars)
         for char, tors_lower in zip(chars, tors_lowers, strict=True):
+            checked += 1
             py_lower = char.lower()
             if tors_lower == py_lower:
                 continue
@@ -475,8 +475,8 @@ def test_final_sigma_divergences_are_only_cased_reclassifications() -> None:
         block = assigned[low : low + 0x10000]
         texts = [chr(cp) + "\u03a3" for cp in block]
         tors_outs = tors.apply_pipeline(texts, lowercase=True)
-        swept += len(block)
         for cp, text, tors_out in zip(block, texts, tors_outs, strict=True):
+            swept += 1
             py_out = text.lower()
             if tors_out != py_out:
                 divergent.append((cp, tors_out, py_out))

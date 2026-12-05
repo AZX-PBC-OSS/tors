@@ -2115,12 +2115,16 @@ def chunk_quality(
 
 # GIL note: the whole tokenize (UAX #29 words) + FNV-1a hash + 64-bit vote
 # pass runs GIL-released; a single int return (no marshalling class).
-# Deterministic across processes (FNV-1a, not the per-process-seeded
-# DefaultHasher). Near-duplicate detection: Hamming distance
-# (a ^ b).bit_count(). Measured anchors: single-word edits at document
-# scale move it <= 4 bits, at sentence scale <= 14; unrelated sentences
-# sit >= 23 bits apart. Thresholds are corpus-dependent: calibrate per
-# deployment. Order-invariant (a bag-of-words vote).
+# Deterministic across processes, machines, and platforms within one tors
+# build (FNV-1a, not the per-process-seeded DefaultHasher); the tokenizer
+# reads the crate's UAX #29 segmentation tables plus std's White_Space
+# table, whose Unicode version is the rustc's, so re-baseline a persisted
+# fingerprint on every tors upgrade or rebuild. Near-duplicate detection:
+# Hamming distance (a ^ b).bit_count(). Measured anchors: single-word
+# edits at document scale move it <= 4 bits, at sentence scale <= 14;
+# unrelated sentences sit >= 23 bits apart. Thresholds are
+# corpus-dependent: calibrate per deployment. Order-invariant (a
+# bag-of-words vote).
 def simhash64(text: str) -> int: ...
 
 # GIL note: simhash64's classes exactly: the whole tokenize+hash+vote
