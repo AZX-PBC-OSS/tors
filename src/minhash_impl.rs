@@ -70,17 +70,21 @@
 //! Every element is fixed, documented arithmetic, platform-independent
 //! (integer ops only, no floats, no per-process state), so the same text
 //! at the same parameters produces the identical signature across
-//! processes, machines, and platforms within one tors version — the
+//! processes, machines, and platforms within one tors build — the
 //! same stability requirement `simhash_impl` states for its FNV-1a (a
 //! fingerprint that changes between runs breaks every cross-run dedupe
 //! built on it). The boundary that claim stops at: the signature is a
-//! function of the crate's UAX #29 segmentation tables
-//! (`unicode-segmentation`, pinned in `Cargo.lock`) as well as of the
-//! frozen arithmetic, so a tors release bumping those tables can change
-//! signatures — re-fingerprinting every affected document; a caller
-//! persisting signatures or LSH tables across tors versions must
-//! re-baseline on upgrade (within a version the arithmetic and XXH64
-//! are frozen, nothing varying by process, machine, or platform):
+//! function of two sets of Unicode tables as well as of the frozen
+//! arithmetic — the crate's UAX #29 segmentation tables
+//! (`unicode-segmentation`, pinned in `Cargo.lock`) and the case-folding
+//! tables of the Rust toolchain's `std` (whose Unicode version is the
+//! `rustc`'s, not the crate pins', and advances on its own schedule). A
+//! tors release built with a newer `rustc`, or bumping
+//! `unicode-segmentation`, can change signatures on newly assigned or
+//! reclassified codepoints — re-fingerprinting every affected document;
+//! a caller persisting signatures or LSH tables must re-baseline whenever
+//! either table set changes (within one build the arithmetic and XXH64 are
+//! frozen, nothing varying by process, machine, or platform):
 //!
 //! - the shingle hash `x` is XXH64 with seed 0 (the frozen-spec
 //!   algorithm via twox-hash; see the Cargo.toml dependency note for the

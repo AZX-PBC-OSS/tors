@@ -7131,17 +7131,21 @@ survive, which is what recall at corpus scale needs.
 **The pinned arithmetic (the determinism contract).** Every element is
 fixed, documented arithmetic, platform-independent (integer ops only), so
 the same text at the same parameters produces the identical signature
-across processes, machines, and platforms within one tors version — the
+across processes, machines, and platforms within one tors build — the
 same stability requirement the simhash family states for its FNV-1a. The
-boundary that claim stops at: the signature is a function of the crate's
-UAX #29 segmentation tables (`unicode-segmentation`, pinned in
-`Cargo.lock`) as well as of the frozen arithmetic, so a tors release that
-bumps those tables can change signatures — re-fingerprinting every
-affected document. This surface's advertised use is persisted signatures
-and LSH tables at corpus scale, where a re-fingerprinting upgrade
-silently invalidates the table: a caller persisting either across tors
-versions must re-baseline on upgrade (within a version nothing varies —
-the arithmetic and XXH64 are frozen):
+boundary that claim stops at: the signature is a function of two sets of
+Unicode tables as well as of the frozen arithmetic — the crate's UAX #29
+segmentation tables (`unicode-segmentation`, pinned in `Cargo.lock`) and
+the case-folding tables of the Rust toolchain's `std` (the `rustc` that
+built the release, whose Unicode version advances on its own schedule and
+is independent of the crate pins). A tors release built with a newer
+`rustc`, or one that bumps `unicode-segmentation`, can therefore change
+signatures on newly assigned or reclassified codepoints — re-fingerprinting
+every affected document. This surface's advertised use is persisted
+signatures and LSH tables at corpus scale, where re-fingerprinting
+invalidates the table: a caller persisting either must re-baseline whenever
+either table set changes (within one build nothing varies — the arithmetic
+and XXH64 are frozen):
 
 - each shingle is hashed with XXH64, seed 0: the frozen-spec algorithm
   (final since xxHash 0.7.0 — the digest for a given seed and byte stream
@@ -7554,9 +7558,12 @@ generalized Jaccard is a different quantity than the Jaccard, and
 **The determinism contract** carries over whole: no random entropy
 anywhere (the draws are hash-derived, the seed the only input), so the
 same multiset at the same parameters is the same signature across
-processes, machines, and platforms within one tors version, the
-segmentation-table boundary included. `seed=None` (the default) IS
-`seed=0` -- the fixed default seed, not a random draw.
+processes, machines, and platforms within one tors build, the
+segmentation- and case-folding-table boundary of the binary sections
+included (the latter only bites a `str` input, which is tokenized and
+lowercased; a list or mapping of tokens is weighed exactly as given).
+`seed=None` (the default) IS `seed=0` -- the fixed default seed, not a
+random draw.
 
 Empty text, an empty list, an empty mapping, or all-zero weights is the
 empty-multiset convention: every row the u64 MAX sentinel

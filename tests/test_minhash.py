@@ -82,11 +82,11 @@ def _agreement(a: list[int], b: list[int]) -> int:
 
 
 class TestOracleDifferential:
-    """tors vs the transcribed pure-Python oracle (``reference.py``): every
-    element of the pipeline but the UAX #29 walk itself is pinned here --
-    the whitespace skip, the lowercase fold, the shingle join, the XXH64
-    shingle hash, the SplitMix64 coefficient derivation, and the
-    Mersenne-affine min-sweep."""
+    """tors vs the transcribed pure-Python oracle (``reference.py``): the
+    whitespace skip, shingle framing, XXH64 shingle hash, SplitMix64
+    coefficient derivation, and Mersenne-affine min-sweep are pinned here.
+    Segmentation and lowercase table parity have their own exhaustive gates
+    in ``test_segmentation.py`` and ``test_parity.py``."""
 
     @given(text=_TEXT, num_perm=_NUM_PERM, shingle_size=_SHINGLE_SIZE, seed=_SEED)
     @settings(max_examples=200)
@@ -103,6 +103,22 @@ class TestOracleDifferential:
     @settings(max_examples=50)
     def test_matches_the_oracle_at_the_default_params(self, text: str, seed: int) -> None:
         assert minhash_signature(text, seed=seed) == reference_minhash_signature(text, seed=seed)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\U00016ea0",
+            "\U0001df40",
+            "\u0295\u03a3",
+        ],
+    )
+    def test_cross_ucd_casefold_rows_match_oracle(self, text: str) -> None:
+        assert minhash_signature(
+            text, num_perm=1, shingle_size=1, seed=0
+        ) == reference_minhash_signature(text, num_perm=1, shingle_size=1, seed=0)
+        assert minhash_signature(
+            text, method="superminhash", num_perm=1, shingle_size=1, seed=0
+        ) == reference_superminhash_signature(text, num_perm=1, shingle_size=1, seed=0)
 
     def test_tricky_unicode_rows_match(self) -> None:
         # The rows the random alphabet never draws: CRLF, ZWJ emoji,
@@ -361,8 +377,8 @@ class TestShingleSeparatorInjectivity:
         # Every combining mark in U+0300-U+036F attaches the same way.
         for cp in range(0x0300, 0x0370):
             mark = chr(cp)
-            assert reference_minhash_tokens("\x1f" + mark) == ["\x1f" + mark.lower()], (
-                f"U+{cp:04X} did not attach to the separator"
+            assert reference_minhash_tokens("\x1f" + mark) == ["\x1f" + mark], (
+                f"U+{cp:04X} did not attach to the separator (or gained a case mapping)"
             )
 
     def test_signatures_over_separator_bearing_text_match_the_oracle(self) -> None:

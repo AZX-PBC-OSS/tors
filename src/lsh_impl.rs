@@ -48,10 +48,10 @@
 //! 0, the same frozen seed the shingle hashes ride — and there is no
 //! rng handle anywhere in the call: the same signatures band to the same
 //! buckets on every call, in every process, on every machine, within one
-//! tors version (the `minhash_signature` determinism contract carries
-//! over, and its segmentation-table boundary with it: a release bumping
-//! those tables can change signatures, so persisted signatures
-//! re-baseline on upgrade either way).
+//! tors build (the `minhash_signature` determinism contract carries over,
+//! and its segmentation- and case-folding-table boundary with it: changing
+//! either can change signatures, so persisted signatures re-baseline
+//! whenever either table set changes).
 //!
 //! # The false-positive contract (recall-biased, stated plainly)
 //!
