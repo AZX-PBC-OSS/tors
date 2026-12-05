@@ -6873,10 +6873,9 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             // and rejected at the first violated assignment rule.
             "000-00-0000,".repeat(20_000),
             // A list of all-digit canonical UUIDs: nothing to fire on, and no
-            // hex letter to break the phone-class run, so the whole list is ONE
-            // run. The phone pass must step over each spelling as it reaches it
-            // and never re-walk the rest of the run per UUID (the re-walk shape
-            // measured ~3.9s here against ~2ms linear).
+            // hex letter to break the phone-class run, so the whole list is one
+            // run. The phone pass steps over each UUID as it reaches it in one
+            // linear pass instead of re-walking the remaining run per UUID.
             "12345678-9012-3456-7890-123456789012 ".repeat(15_000),
         ] {
             assert!(

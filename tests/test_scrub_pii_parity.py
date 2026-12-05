@@ -1061,6 +1061,11 @@ _DOMESTIC_NON_MATCHES: list[str] = [
     "415.555.2671.96964210-92db-4a47-b4e4-861204680757",
     "415 555 2671(96964210-92db-4a47-b4e4-861204680757",
     "415-555-2671)96964210-92db-4a47-b4e4-861204680757",
+    # Non-phone domestic shapes excluded by `_is_non_phone_domestic_shape`:
+    # ISO timestamps, IPv4 + port pairs, and date + hour prefixes.
+    "2024-01-15 12:34:56",
+    "127.0.0.1 8080",
+    "2026-12-05 14",
 ]
 
 

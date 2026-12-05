@@ -72,14 +72,12 @@ fn bench_scrub_pii(c: &mut Criterion) {
         );
     }
     // Phone-only lanes: contact-bearing prose (where the domestic grammar
-    // fires), contact-free prose (where every space, period and word boundary
-    // would otherwise reach the canonical-UUID probe), and a numeric log line
-    // (timestamps, ids, status codes, latencies — no domestic match, but every
-    // digit run would otherwise pay a UUID probe). The necessary-condition
-    // gates reject both shapes. The both-rules cells above cannot see this: the
-    // email pass's regex cost dominates them, so a phone-pass regression would
-    // hide inside their band (the phone-only wall cells in
-    // tests/test_performance.py are the gate).
+    // fires), contact-free prose (measures the pass-wide UUID gate's memchr
+    // overhead on digit-free text), and a numeric log line (timestamps, ids,
+    // status codes, latencies — no domestic match, where digit runs would
+    // otherwise trigger per-digit UUID checks without the pass-wide gate).
+    // The both-rules cells above are dominated by the email pass, so these
+    // single-rule lanes keep phone-pass throughput directly measurable.
     let phone_only = PiiRules {
         email: false,
         phone: true,
