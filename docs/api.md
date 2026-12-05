@@ -6959,8 +6959,8 @@ Calibrate any "probable near-duplicate" threshold per deployment against
 known near-dup and known-far pairs: do not import a textbook rule of
 thumb unchanged.
 
-Deterministic across processes and machines within one tors build
-(FNV-1a has no per-process seed); the tokenizer reads the crate's UAX #29
+Deterministic across processes, machines, and platforms within one tors
+build (FNV-1a has no per-process seed); the tokenizer reads the crate's UAX #29
 segmentation tables plus `std`'s `White_Space` table, whose Unicode version
 is the `rustc`'s, so re-baseline a persisted fingerprint on every tors
 upgrade or rebuild. `O(n)` in the length of `text` with `O(1)` extra memory
@@ -7000,8 +7000,8 @@ what a corpus whose 64-bit bands overlap needs. The same calibration caveat
 applies: there is no universal cutoff, and thresholds must be measured
 against known near-dup and known-far pairs for the corpus at hand.
 
-Same contract otherwise: deterministic across processes and machines within
-one tors build (FNV-1a has no per-process seed; the same
+Same contract otherwise: deterministic across processes, machines, and
+platforms within one tors build (FNV-1a has no per-process seed; the same
 segmentation/`White_Space` table boundary and re-baseline rule as
 `simhash64`), order-independent (a bag-of-words vote), empty or
 whitespace-only text fingerprints to `0`, and `(a ^ b).bit_count()` at the
@@ -7134,10 +7134,16 @@ or a swapped word shifts character k-grams wholesale while word k-grams
 survive, which is what recall at corpus scale needs.
 
 **The pinned arithmetic (the determinism contract).** Every element is
-fixed, documented arithmetic, platform-independent (integer ops only), so
-the same text at the same parameters produces the identical signature
-across processes, machines, and platforms within one tors build — the
-same stability requirement the simhash family states for its FNV-1a. The
+fixed, documented arithmetic, platform-independent, so the same text at
+the same parameters produces the identical signature across processes,
+machines, and platforms within one tors build — the same stability
+requirement the simhash family states for its FNV-1a. What the arithmetic
+is per engine: `"xxh"` runs integer ops only, with no floats and no
+per-process state; `"superminhash"` runs exact basic IEEE-754 `f64`
+operations — the uniform draw `uniform_open_from_draw` with its single
+tie snap, `+`, `<`, `floor`, and `f64::to_bits`, with no per-process
+state and no platform C math library `ln`/`exp` calls (the caveat that
+applies to `tors.weighted_minhash_signature`, not here). The
 boundary that claim stops at: the signature is a function of three sets of
 Unicode tables as well as of the frozen arithmetic, each read through the
 tokenizer — the crate's UAX #29 segmentation tables
@@ -7156,6 +7162,8 @@ on every tors upgrade or rebuild — the `rustc` UCD inside a wheel is not
 inspectable from the outside, so a rebuild alone can move the tables
 (within one build nothing varies — the arithmetic and XXH64 are frozen):
 
+For `"xxh"` (the default):
+
 - each shingle is hashed with XXH64, seed 0: the frozen-spec algorithm
   (final since xxHash 0.7.0 — the digest for a given seed and byte stream
   is part of the spec, not an implementation detail), via `twox-hash`;
@@ -7165,7 +7173,9 @@ inspectable from the outside, so a rebuild alone can move the tables
   in `[1, p-1]` (a zero multiplier would collapse the permutation to a
   constant), `b_i` in `[0, p-1)`, two draws per permutation in
   permutation order (so a smaller `num_perm` yields a prefix of a larger
-  signature at the same seed). `rand` is deliberately not involved: it is
+  signature at the same seed — an `"xxh"`-only property; the
+  `"superminhash"` rows described under **The two engines (`method=`).**
+  above have no prefix property). `rand` is deliberately not involved: it is
   not in tors's dependency tree and its stream internals are not a
   semver-stable contract, while the ~8-line SplitMix64 derivation is
   golden-pinned on both the Rust and Python sides
@@ -7177,8 +7187,12 @@ an adversary crafting collisions, and nothing needs to.
 **The empty-shingle-set convention.** Empty text, whitespace-only text,
 or fewer tokens than `shingle_size` yields `num_perm` copies of the u64
 MAX sentinel (`2**64 - 1`): deterministic, seed-invariant, and unable to
-collide with any real minimum (the affine outputs live in
-`[0, 2**61 - 1)`, a disjoint range). Two empty documents agree at every
+collide with any real minimum. Why per engine: `"xxh"`'s affine outputs
+live in `[0, 2**61 - 1)`, a disjoint range; `"superminhash"`'s filled
+rows are f64 bit patterns of real values in `[0, m)`, and no finite f64
+has the all-ones bit pattern, so a filled row never equals the sentinel
+either (a document with no shingles fills no rows and is the sentinel by
+the convention itself). Two empty documents agree at every
 position, an empty-vs-nonempty pair at none, and an all-sentinel
 signature is a stable digest an LSH table can bucket empty documents
 under.

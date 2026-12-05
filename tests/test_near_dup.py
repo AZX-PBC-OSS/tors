@@ -39,7 +39,11 @@ from hypothesis import strategies as st
 import tors
 import tors.aio
 from loop_harness import assert_bounded
-from reference import CROSS_UCD_CASEFOLD_PAIRS, reference_char_fold
+from reference import (
+    _WHITESPACE,
+    CROSS_UCD_CASEFOLD_PAIRS,
+    reference_char_fold,
+)
 
 _TEXT = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N", "Zs", "P"), max_codepoint=0x2FFF),
@@ -602,15 +606,13 @@ print(f"PEAK|{_kib}|{_src}")
 # ``tors.minhash_signature``.
 
 # The Unicode White_Space property (PropList.txt) — what Rust's
-# `char::is_whitespace` matches. Python's `str.isspace()` is deliberately
+# `char::is_whitespace` matches, as transcribed in ``reference._WHITESPACE``
+# (the single source of truth, pinned exhaustively by
+# ``tests/test_minhash.py``). Python's `str.isspace()` is deliberately
 # NOT used: it also reports C0 U+001C..U+001F as whitespace, which the
 # White_Space property does not, so an `isspace` oracle would diverge from
 # the tokenizer on those (a divergence this battery pins by including
 # U+001C in the corpus).
-_WHITE_SPACE = frozenset(
-    [*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B),
-     0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
-)
 
 
 def real_tokens(text: str) -> list[str]:
@@ -619,7 +621,7 @@ def real_tokens(text: str) -> list[str]:
     return [
         text[s:e]
         for s, e in tors.word_bounds(text)
-        if not all(ord(ch) in _WHITE_SPACE for ch in text[s:e])
+        if not all(ch in _WHITESPACE for ch in text[s:e])
     ]
 
 

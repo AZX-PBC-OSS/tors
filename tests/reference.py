@@ -13,9 +13,11 @@ Division of labour, so nobody "fixes" an oracle back to interpreter calls: the
 normalization oracles above ride the interpreter's own tables on purpose (that is the
 parity question they answer), while the oracles built on the tokenizer
 (``reference_minhash_tokens``, ``reference_char_fold``) delegate their Unicode-sensitive
-segmentation, case folding, and NFC primitives to tors. An interpreter-side fold would
+case folding and NFC primitives to tors. An interpreter-side fold would
 compare two different UCDs and call it an algorithmic disagreement;
-``tests/test_parity.py`` pins the tables exhaustively instead.
+``tests/test_segmentation.py`` pins the UAX #29 segmentation rules and
+structural properties instead, and ``tests/test_parity.py`` pins the
+normalization and case-folding tables exhaustively.
 """
 
 from __future__ import annotations
@@ -1782,15 +1784,17 @@ def _joined(parts: list[str], whole: str | list[str]) -> bool:
 # the pinned contract in ``src/minhash_impl.rs``'s module docs, so agreement
 # between the two is evidence about that contract, not a shared bug.
 #
-# One deliberate non-self-containment, named here: the token stream comes
-# from ``tors.word_bounds`` (the UAX #29 segmentation) rather than a pure
-# Python reimplementation. UAX #29 word segmentation has no stdlib spelling
-# and hand-deriving it would duplicate the unicode-segmentation tables; the
-# segmentation surface carries its own independent contract gate
-# (tests/test_segmentation.py), so the oracle stands on it and on the separately
-# exhaustive lowercase parity pin (tests/test_parity.py), and pins the algorithm
-# DOWNSTREAM: the whitespace-segment skip, shingle framing, XXH64 shingle hash,
-# and whole SplitMix64-to-affine permutation pipeline.
+# The deliberate non-self-containment, named here: the Unicode primitives come
+# from tors rather than a pure Python reimplementation -- ``tors.word_bounds``
+# for the UAX #29 segmentation (no stdlib spelling exists, and hand-deriving it
+# would duplicate the unicode-segmentation tables) and ``apply_pipeline`` for
+# the lowercase fold (an interpreter-side fold would compare two different
+# UCDs; the module docstring's division of labour). Each primitive carries its
+# own independent gate -- tests/test_segmentation.py for segmentation,
+# tests/test_parity.py's exhaustive case-folding and normalization pins for the
+# tables -- so what this oracle pins is everything DOWNSTREAM: the
+# whitespace-segment skip, shingle framing, the XXH64 shingle hash, and the
+# whole SplitMix64-to-affine permutation pipeline.
 
 # The Mersenne prime the affine permutations live over: h_i(x) = (a_i * x +
 # b_i) mod p, p = 2^61 - 1, the standard MinHash field.
