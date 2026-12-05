@@ -2143,12 +2143,14 @@ def simhash128(text: str) -> int: ...
 # deterministic across processes/machines/versions), (a_i, b_i) derived
 # from seed by a pinned SplitMix64 stream. The signature is
 # deterministic given the tokenizer's Unicode tables (the crate's UAX
-# #29 segmentation via unicode-segmentation and the Rust toolchain
-# std's case folding): identical across processes, machines, and
-# platforms within one tors build, but a build with another rustc or a
-# release that bumps unicode-segmentation can change signatures (re-
-# fingerprinting every affected document) -- re-baseline persisted
-# signatures/LSH tables whenever either table set changes.
+# #29 segmentation via unicode-segmentation, plus the Rust toolchain
+# std's White_Space and case folding): identical across processes,
+# machines, and platforms within one tors build, but a build with another
+# rustc or a release that bumps unicode-segmentation can assign,
+# reclassify, or drop a codepoint from a table and so change signatures
+# (re-fingerprinting every affected document) -- re-baseline persisted
+# signatures/LSH tables on every tors upgrade or rebuild (a wheel's rustc
+# UCD is not inspectable from the outside).
 # The agreement fraction of two signatures estimates their shingle-set
 # Jaccard similarity with standard error sqrt(J(1-J)/num_perm) (~0.044
 # at 128). Empty text / whitespace only / fewer tokens than
@@ -2257,11 +2259,16 @@ def minhash_jaccard(
 # Jaccard, and minhash_weighted_jaccard is the only estimator that reads
 # these rows. num_perm in [1, 1024] (ValueError; __index__ accepted,
 # bool rejected); seed is any int or None, None meaning the fixed
-# default seed 0 -- no random entropy anywhere, so the same input at the
-# same parameters is the same signature across processes, machines, and
-# platforms within one tors build (subject to the same segmentation-
-# and case-folding-table boundary as minhash_signature when passing str;
-# a list or mapping of tokens is weighed exactly as given). Mapping keys
+# default seed 0 -- no random entropy anywhere (the draws are
+# hash-derived), so the same input at the same parameters is the same
+# signature across processes on one build and platform. Not claimed:
+# bit identity across platforms or math-library versions (the engine
+# evaluates ln/exp through the platform C math library, not required
+# correctly rounded, so a 1-ULP difference can cross the floor of the
+# active index t or flip the argmin). A str input also rides the same
+# std/unicode-segmentation table boundary as minhash_signature (stated
+# there with its re-baseline rule); a list or mapping of tokens is
+# weighed exactly as given. Mapping keys
 # must be str and sequence elements str (TypeError otherwise). Cost:
 # O(tokens) hashing to count the multiset plus O(num_perm *
 # distinct_tokens) in the ICWS sweep. GIL: the input

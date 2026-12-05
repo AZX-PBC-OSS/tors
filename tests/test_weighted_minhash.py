@@ -21,10 +21,15 @@ consistency-bearing integer active index), ``y = exp(r*(t - beta))``,
 minimizing ``a``, ties breaking to the lowest token hash (tokens sweep in
 ascending-(hash, weight) order -- the pinned deterministic order). Rows
 are the winner pair ``(hash, t)``, t as its f64 bit pattern; an empty
-multiset is the all-sentinel signature. No random entropy anywhere: the
-same input at the same parameters is the same signature across
-processes and machines within one build (the fork-safety cell pins the
-absence of per-process state the way test_random.py's TestForkSafety does).
+multiset is the all-sentinel signature. No random entropy anywhere (the
+draws are hash-derived, the seed the only input): the same input at the
+same parameters is the same signature across processes on one build and
+platform (the fork-safety cell pins the absence of per-process state the
+way test_random.py's TestForkSafety does). Not claimed: bit identity
+across platforms or math-library versions -- ``ln``/``exp`` go through
+the platform C math library, which is not required correctly rounded, so
+a 1-ULP difference can cross the ``floor`` of the active index or flip
+the argmin.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ from hypothesis import strategies as st
 
 from loop_harness import assert_bounded, assert_heartbeat_clean
 from reference import (
+    CROSS_UCD_MINHASH_CASES,
     reference_minhash_tokens,
     reference_minhash_weighted_jaccard,
     reference_weighted_minhash_signature,
@@ -101,16 +107,7 @@ class TestOracleDifferential:
 
     @pytest.mark.parametrize(
         "text",
-        [
-            # U+16EA0 (Beria Erfe Capital Letter Arkab): unassigned (Cn) in UCD 16.0
-            # (CPython 3.14), lowercases to U+16EBB in UCD 17.0+ (rustc 1.100).
-            "\U00016ea0",
-            # U+1DF40: unassigned (Cn) in UCD 16.0/17.0, lowercases to U+1DF41 in UCD 18.0.
-            "\U0001df40",
-            # U+0295 (assigned in Unicode 1.1) reclassified Ll -> Lo in UCD 17.0,
-            # changing Greek Final_Sigma (U+03A3 -> U+03C3 vs U+03C2).
-            "\u0295\u03a3",
-        ],
+        [pytest.param(text, id=case_id) for case_id, text in CROSS_UCD_MINHASH_CASES],
     )
     def test_cross_ucd_casefold_rows_match_oracle(self, text: str) -> None:
         assert weighted_minhash_signature(

@@ -42,6 +42,33 @@ _LINE_SEP = chr(0x2028)
 _PARA_SEP = chr(0x2029)
 _IDEOGRAPHIC_SPACE = chr(0x3000)
 
+# Cross-UCD case-fold pairs: single characters whose case mapping arrives in a
+# Unicode version newer than one side of a ``rustc``/CPython pairing knows, so
+# the two sides legitimately disagree about them (``tests/test_parity.py`` pins
+# those tables exhaustively). Each entry is ``(case_id, upper, lower)``:
+# ``upper`` lowercases to ``lower`` only on the ahead side, and both stay
+# unassigned on the behind side, where the grounding tokenizer's alphanumeric
+# filter drops them. Naming the pairs here keeps the codepoint literals and the
+# UCD rationale in one place instead of restating them per test module.
+CROSS_UCD_CASEFOLD_PAIRS: tuple[tuple[str, str, str], ...] = (
+    # U+16EA0 (Beria Erfe Capital Letter Arkab) -> U+16EBB: assigned in UCD 17.0.
+    ("beria-erfe-arkab", "\U00016ea0", "\U00016ebb"),
+    # U+1DF40 -> U+1DF41: assigned in UCD 18.0.
+    ("cased-1df40", "\U0001df40", "\U0001df41"),
+)
+
+# The minhash-family rows: one representative character per cross-UCD pair
+# (derived from the pairs above, never re-typed), plus the Final_Sigma case a
+# cased-property reclassification moves. U+0295 (LATIN LETTER PHARYNGEAL
+# VOICED FRICATIVE, assigned since Unicode 1.1) is ``Ll`` (Cased) through UCD
+# 16.0 and ``Lo`` (uncased) in UCD 17.0, so a following U+03A3 folds to U+03C2
+# (final sigma) or U+03C3 (medial) depending on the table version -- invisible
+# on a single character, visible on the pair.
+CROSS_UCD_MINHASH_CASES: tuple[tuple[str, str], ...] = (
+    *((case_id, upper) for case_id, upper, _ in CROSS_UCD_CASEFOLD_PAIRS),
+    ("pharyngeal-final-sigma", "\u0295\u03a3"),
+)
+
 _BLANK_RUN = re.compile(r"\n{3,}")
 _TRAILING_WS = re.compile(r"[ \t]+\n")
 

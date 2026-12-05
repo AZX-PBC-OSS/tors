@@ -36,7 +36,7 @@ from hypothesis import strategies as st
 import tors
 import tors.aio
 from loop_harness import assert_bounded
-from reference import reference_char_fold
+from reference import CROSS_UCD_CASEFOLD_PAIRS, reference_char_fold
 
 _TEXT = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N", "Zs", "P"), max_codepoint=0x2FFF),
@@ -580,7 +580,9 @@ print(f"PEAK|{_kib}|{_src}")
 # both sides of a fold must ride the same Unicode tables (Rust ``std``'s, not
 # the interpreter's ``unicodedata``), and ``tests/test_parity.py`` pins those
 # tables exhaustively. Tokenization rides ``tors.word_bounds`` as documented
-# below; shingling, hashing, and the partition sweep are reimplemented here.
+# below; exact token-tuple shingling and the partition sweep are reimplemented
+# here, while fingerprint hashing delegates to ``tors.simhash64`` and
+# ``tors.minhash_signature``.
 
 # The Unicode White_Space property (PropList.txt) — what Rust's
 # `char::is_whitespace` matches. Python's `str.isspace()` is deliberately
@@ -1180,8 +1182,8 @@ class TestDedupOracleDifferential:
     @pytest.mark.parametrize(
         ("upper", "lower"),
         [
-            ("\U00016ea0", "\U00016ebb"),
-            ("\U0001df40", "\U0001df41"),
+            pytest.param(upper, lower, id=case_id)
+            for case_id, upper, lower in CROSS_UCD_CASEFOLD_PAIRS
         ],
     )
     def test_cross_ucd_casefold_pairs_match_oracle(self, upper: str, lower: str) -> None:
@@ -1193,6 +1195,20 @@ class TestDedupOracleDifferential:
         assert tors.dedup_near_dup(
             [f"{upper} a b", f"{lower} a b"], threshold=1.0, method="shingle"
         ) == oracle_dedup([f"{upper} a b", f"{lower} a b"], 1.0, "shingle")
+
+    @pytest.mark.parametrize("method", _METHODS)
+    def test_final_sigma_pair_merges_under_per_character_fold(self, method: str) -> None:
+        # Greek Final_Sigma discriminates the fold POLICY. Per-character
+        # ``char::to_lowercase`` (the crate's fold) lowers the trailing U+03A3
+        # to medial U+03C3 whatever precedes it, so both texts fold to
+        # "ασ x y" and merge; the contextual ``str::to_lowercase`` rule a
+        # regression would reintroduce folds "ΑΣ x y" to "ας x y" and the pair
+        # stops merging under all three engines.
+        assert tors.dedup_near_dup(["ΑΣ x y", "Ασ x y"], threshold=1.0, method=method) == {
+            "kept": [0],
+            "dropped": [1],
+            "groups": [[0, 1]],
+        }, method
 
     @pytest.mark.parametrize("method", _METHODS)
     def test_adversarial_corpora_match_the_naive_reference_exactly(self, method: str) -> None:

@@ -6883,8 +6883,11 @@ Calibrate any "probable near-duplicate" threshold per deployment against
 known near-dup and known-far pairs: do not import a textbook rule of
 thumb unchanged.
 
-Deterministic across processes, versions, and machines (FNV-1a has no
-per-process seed). `O(n)` in the length of `text` with `O(1)` extra memory
+Deterministic across processes and machines within one tors build
+(FNV-1a has no per-process seed); the tokenizer reads the crate's UAX #29
+segmentation tables plus `std`'s `White_Space` table, whose Unicode version
+is the `rustc`'s, so re-baseline a persisted fingerprint on every tors
+upgrade or rebuild. `O(n)` in the length of `text` with `O(1)` extra memory
 beyond the 64 vote counters: no intermediate token list is materialized.
 
 ```python
@@ -6921,10 +6924,12 @@ what a corpus whose 64-bit bands overlap needs. The same calibration caveat
 applies: there is no universal cutoff, and thresholds must be measured
 against known near-dup and known-far pairs for the corpus at hand.
 
-Same contract otherwise: deterministic across processes and machines
-(FNV-1a has no per-process seed), order-independent (a bag-of-words vote),
-empty or whitespace-only text fingerprints to `0`, and `(a ^ b).bit_count()`
-at the call site gives the Hamming distance.
+Same contract otherwise: deterministic across processes and machines within
+one tors build (FNV-1a has no per-process seed; the same
+segmentation/`White_Space` table boundary and re-baseline rule as
+`simhash64`), order-independent (a bag-of-words vote), empty or
+whitespace-only text fingerprints to `0`, and `(a ^ b).bit_count()` at the
+call site gives the Hamming distance.
 
 ```python
 tors.simhash128("the quick brown fox jumps over the lazy dog")
@@ -7057,19 +7062,23 @@ fixed, documented arithmetic, platform-independent (integer ops only), so
 the same text at the same parameters produces the identical signature
 across processes, machines, and platforms within one tors build — the
 same stability requirement the simhash family states for its FNV-1a. The
-boundary that claim stops at: the signature is a function of two sets of
-Unicode tables as well as of the frozen arithmetic — the crate's UAX #29
-segmentation tables (`unicode-segmentation`, pinned in `Cargo.lock`) and
-the case-folding tables of the Rust toolchain's `std` (the `rustc` that
-built the release, whose Unicode version advances on its own schedule and
-is independent of the crate pins). A tors release built with a newer
-`rustc`, or one that bumps `unicode-segmentation`, can therefore change
-signatures on newly assigned or reclassified codepoints — re-fingerprinting
-every affected document. This surface's advertised use is persisted
-signatures and LSH tables at corpus scale, where re-fingerprinting
-invalidates the table: a caller persisting either must re-baseline whenever
-either table set changes (within one build nothing varies — the arithmetic
-and XXH64 are frozen):
+boundary that claim stops at: the signature is a function of three sets of
+Unicode tables as well as of the frozen arithmetic, each read through the
+tokenizer — the crate's UAX #29 segmentation tables
+(`unicode-segmentation`, pinned in `Cargo.lock`), the Rust toolchain
+`std`'s `White_Space` table (the whitespace-only segments the tokenizer
+drops, `char::is_whitespace`), and `std`'s case-folding tables. The two
+`std` sets carry the Unicode version of the `rustc` that built the
+release, which advances on its own schedule and is independent of the
+crate pins, so bumping `unicode-segmentation` and upgrading the toolchain
+are independent ways to move the boundary: either can assign, reclassify,
+or drop a codepoint from a table the previous version had, and every
+affected document re-fingerprints. This surface's advertised use is
+persisted signatures and LSH tables at corpus scale, where re-fingerprinting
+invalidates the table, so re-baseline persisted signatures and LSH tables
+on every tors upgrade or rebuild — the `rustc` UCD inside a wheel is not
+inspectable from the outside, so a rebuild alone can move the tables
+(within one build nothing varies — the arithmetic and XXH64 are frozen):
 
 - each shingle is hashed with XXH64, seed 0: the frozen-spec algorithm
   (final since xxHash 0.7.0 — the digest for a given seed and byte stream
@@ -7479,15 +7488,19 @@ no cross-compatibility with the binary engines' signatures: the
 generalized Jaccard is a different quantity than the Jaccard, and
 `minhash_weighted_jaccard` is the only estimator that reads these rows.
 
-**The determinism contract** carries over whole: no random entropy
-anywhere (the draws are hash-derived, the seed the only input), so the
+**The determinism contract** carries over where it can: no random
+entropy anywhere (the draws are hash-derived, the seed the only input),
+and, for a `str` input, the same tokenization and case-folding table
+boundary as `minhash_signature` above (with its re-baseline rule) — so the
 same multiset at the same parameters is the same signature across
-processes, machines, and platforms within one tors build, the
-segmentation- and case-folding-table boundary of the binary sections
-included (the latter only bites a `str` input, which is tokenized and
-lowercased; a list or mapping of tokens is weighed exactly as given).
-`seed=None` (the default) IS `seed=0` -- the fixed default seed, not a
-random draw.
+processes on one build and platform. What it does NOT claim is bit
+identity across platforms or math-library versions:
+`weighted_signature_from_weights` evaluates `ln` and `exp` through the
+platform C math library, which is not required to be correctly rounded to
+0.5 ULP, and a 1-ULP difference can cross the `.floor()` of the active
+index `t` or flip the argmin's near-tie — a different row. A list or
+mapping of tokens is weighed exactly as given. `seed=None` (the default)
+IS `seed=0` -- the fixed default seed, not a random draw.
 
 Empty text, an empty list, an empty mapping, or all-zero weights is the
 empty-multiset convention: every row the u64 MAX sentinel

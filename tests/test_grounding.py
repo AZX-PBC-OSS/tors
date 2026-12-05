@@ -18,10 +18,10 @@ from __future__ import annotations
 import unicodedata
 
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from reference import reference_char_fold
+from reference import CROSS_UCD_CASEFOLD_PAIRS, reference_char_fold
 from tors import highlight, word_bounds
 
 _ANY_TEXT = st.text(max_size=300)
@@ -109,9 +109,6 @@ class TestOffsetRoundTrip:
 class TestScoring:
     @settings(max_examples=100)
     @given(text=_ANY_TEXT, query=_ANY_QUERY)
-    @example(text="\U00016ebb", query="\U00016ea0")
-    @example(text="\U0001df41", query="\U0001df40")
-    @example(text="ασ", query="ΑΣ")
     def test_a_returned_snippet_always_contains_a_query_term(self, text: str, query: str) -> None:
         result = highlight(query, text, max_snippets=3, max_chars=400)
         # The oracle is the tokenizer's OWN notion of a term: tors.word_bounds
@@ -127,6 +124,36 @@ class TestScoring:
         for snippet in result["snippets"]:
             body = reference_char_fold(snippet["text"])
             assert any(term in body for term in terms), snippet
+
+    def test_final_sigma_matches_per_character_fold(self) -> None:
+        # Greek Final_Sigma discriminates the fold POLICY. ``grounding_impl::fold``
+        # lowers each character independently, so the query "ΑΣ" folds to "ασ"
+        # and matches the text. The contextual ``str::to_lowercase`` rule a
+        # regression would reintroduce folds it to "ας" instead and returns no
+        # snippet at all.
+        result = highlight("ΑΣ", "ασ", max_snippets=3, max_chars=400)
+        assert [snippet["text"] for snippet in result["snippets"]] == ["ασ"]
+        assert result["score"] > 0.0
+
+    @pytest.mark.parametrize(
+        ("upper", "lower"),
+        [
+            pytest.param(upper, lower, id=case_id)
+            for case_id, upper, lower in CROSS_UCD_CASEFOLD_PAIRS
+        ],
+    )
+    def test_cross_ucd_astral_pairs_match_active_fold_table(self, upper: str, lower: str) -> None:
+        # Both halves of the cross-UCD story, asserted absolutely: a build whose
+        # tables fold the pair matches the query to the text and returns the
+        # lower spelling; a behind toolchain leaves both codepoints unassigned,
+        # the tokenizer drops them as non-alphanumeric, and the answer is the
+        # documented empty result.
+        result = highlight(upper, lower, max_snippets=3, max_chars=400)
+        if reference_char_fold(upper) == reference_char_fold(lower):
+            assert [snippet["text"] for snippet in result["snippets"]] == [lower]
+            assert result["score"] > 0.0
+        else:
+            assert result == {"snippets": [], "score": 0.0}
 
     def test_the_exact_match_scores_about_one(self) -> None:
         result = highlight(

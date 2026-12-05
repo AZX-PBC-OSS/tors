@@ -35,7 +35,16 @@ use crate::py::_borrow::extract_index;
 /// error no cheap runtime check can catch (rows are opaque ints), so it
 /// is a documentation contract enforced by convention. Each engine is
 /// deterministic and self-consistent: identical text at identical
-/// parameters gives identical rows within one tors build.
+/// parameters gives identical rows within one tors build. That build scope
+/// is the tokenizer's Unicode tables — UAX #29 segmentation
+/// (`unicode-segmentation`, pinned in `Cargo.lock`) plus the Rust
+/// toolchain `std`'s `White_Space` and case-folding tables, whose Unicode
+/// version is the `rustc`'s and advances on its own schedule. A newer
+/// `rustc` or a segmentation bump can assign, reclassify, or drop a
+/// codepoint the previous tables left alone, changing signatures, so
+/// re-baseline persisted signatures and LSH tables on every tors upgrade
+/// or rebuild (the `rustc` UCD inside a wheel is not inspectable from the
+/// outside).
 ///
 /// `bits` is b-bit compression (Li and König, WWW 2010): `None` (the
 /// default) returns the full u64 rows, byte-identical to the unmasked
@@ -433,11 +442,17 @@ fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyR
 /// Bounds: `num_perm` must be in `[1, 1024]` (`ValueError` naming the
 /// bounds; `__index__` accepted, `bool` rejected); `seed` is any int or
 /// None, None meaning the fixed default seed 0 -- there is no random
-/// entropy anywhere in the engine, so the same input at the same
-/// parameters is the same signature across processes, machines, and
-/// platforms within one tors build (subject to the same segmentation-
-/// and case-folding-table boundary as `minhash_signature` when passing
-/// `str`; a list or mapping of tokens is weighed exactly as given).
+/// entropy anywhere in the engine (the draws are hash-derived), so the
+/// same input at the same parameters is the same signature in every
+/// process on one build and platform. That scope is the whole of it: the
+/// engine evaluates `ln`/`exp` through the platform C math library, and
+/// those are not required to be correctly rounded to 0.5 ULP, so a 1-ULP
+/// `libm` difference across platforms or math-library versions can flip
+/// the `.floor()` or the argmin and change rows -- cross-platform bit
+/// identity is not claimed. A `str` input additionally rides the same
+/// `std`/`unicode-segmentation` table boundary as `minhash_signature`
+/// (stated there, with its re-baseline rule); a list or mapping of tokens
+/// is weighed exactly as given.
 /// Mapping keys must be `str` and list/tuple elements `str`
 /// (`TypeError` otherwise). Cost is O(tokens) hashing to count the
 /// multiset plus O(num_perm * distinct_tokens) in the ICWS sweep.
