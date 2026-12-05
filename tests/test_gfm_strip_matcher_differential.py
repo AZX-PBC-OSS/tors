@@ -497,7 +497,7 @@ class TestTheLongLineContract:
         )
 
 
-# The code-span twin of the long-line probe (issue #111): backtick runs of
+# The code-span twin of the long-line timing test: backtick runs of
 # increasing length, every run a closer candidate for every earlier opener
 # of the same length. The pre-index lifter rescanned to end-of-line per
 # opener (the clean N²/2: measured 0.63 s at n=400 through to_text, 4x per
@@ -505,6 +505,8 @@ class TestTheLongLineContract:
 # opener) answers the same positions in near-linear time (measured 0.001 s
 # at n=400, ~2x per doubling). The bytes must not change either: the line
 # has no run of any length repeated later, so it passes through verbatim.
+# That shape at a scale the per-PR lane runs in-process (32 runs, 560 chars).
+_INCREASING_BACKTICK_RUN_LINE = "".join("`" * k + "x" for k in range(1, 33))
 _BACKTICK_RUNS_CHILD = r"""
 import sys, time
 from tors_documents import to_text
@@ -522,13 +524,37 @@ print(f"n={n} elapsed={elapsed:.4f}s outlen={len(text)}")
 
 
 class TestTheBacktickRunContract:
-    """The code-span lifter is near-linear on backtick-run lines (issue
-    #111), with its bytes exactly the verbatim pass-through, in a
-    subprocess under a deadline so a regression dies as a child timeout
-    instead of eating the runner. Both axes pinned: the absolute wall at
-    800 runs (the pre-fix shape was ~13 s at 700) and the growth ratio
-    across 100/200/400 (the quadratic past doubles per step; the indexed
-    present measured ~1.25-3.2x with 3.5x the generous ceiling)."""
+    """The code-span lifter's two contracts: its BYTES (pinned per-PR in the
+    byte-identity test below, on the unmatched-run shape plus matched spans)
+    and its near-linearity (pinned in the timing test, in a subprocess under
+    a deadline so a regression dies as a child timeout instead of eating the
+    runner). Both axes pinned: the absolute wall at 800 runs (the pre-fix
+    shape was ~13 s at 700) and the growth ratio across 100/200/400 (the
+    quadratic past doubles per step; the indexed present measured ~1.25-3.2x
+    with 3.5x the generous ceiling)."""
+
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            # The timing test's own increasing-run shape, small enough to run
+            # in-process; no run repeats later, so the line passes through
+            # verbatim.
+            (_INCREASING_BACKTICK_RUN_LINE, _INCREASING_BACKTICK_RUN_LINE + "\n"),
+            ("`code`", "code\n"),
+            ("``a`b``", "a`b\n"),
+            ("`unclosed", "`unclosed\n"),
+            ("a ` b", "a ` b\n"),
+        ],
+        ids=["increasing-runs", "span", "longer-fence-inner-backtick", "unclosed", "space-run"],
+    )
+    def test_backtick_shapes_strip_byte_identical(self, line: str, expected: str) -> None:
+        """Byte identity at a scale that cannot hang even if the lifter
+        regresses to quadratic: the timing test measured that regression at
+        hundreds of runs, and this test keeps the bytes gated on every
+        Python leg rather than only the timing lane's."""
+        html = f"<html><body><p>{line}</p></body></html>".encode()
+        _fmt, text = to_text(data=html, format="html")
+        assert text == expected, f"the strip changed bytes: got {text[:60]!r}"
 
     @pytest.mark.timing
     def test_backtick_runs_stay_linear_and_byte_identical(self) -> None:

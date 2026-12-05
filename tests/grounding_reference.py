@@ -111,6 +111,10 @@ def wlcs_bruteforce(q: list[str], c: list[str]) -> float:
     3-way recursion is O(3^(n+m)) and recomputes each path's score). Taking a
     pair adds ``f(run + 1) - f(run)``, which telescopes to the run scores; a
     skip breaks diagonal adjacency, so both skips reset ``run`` to 0.
+
+    Small oracle inputs only: ``best`` recurses to depth O(n + m), so a few
+    hundred tokens per side already exhausts CPython's default ~1000-frame
+    recursion limit (``n = m = 500`` raises ``RecursionError``).
     """
     n, m = len(q), len(c)
 

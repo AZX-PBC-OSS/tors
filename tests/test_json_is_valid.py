@@ -478,7 +478,6 @@ _MIB_DOC = (
 assert len(_MIB_DOC) > 1024 * 1024
 
 
-@pytest.mark.timing
 def test_heartbeat_ticks_while_large_scans_run() -> None:
     from test_gil_release import _assert_loop_stays_responsive
 

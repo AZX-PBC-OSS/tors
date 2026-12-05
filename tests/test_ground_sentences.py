@@ -890,7 +890,10 @@ def _increasing_chains(cells: list[tuple[int, int]]):
 def _wlcs_by_matching_enumeration(q: list[str], c: list[str]) -> float:
     """The definition of the WLCS optimum, enumerated outright: the maximum,
     over every monotone matching, of the sum of ``f(run)`` over its maximal
-    consecutive diagonal runs. Usable only on tiny inputs."""
+    consecutive diagonal runs. Usable only on tiny inputs.
+
+    ``f`` is summed once per maximal run, so the value does not lean on the
+    telescoping ``f(run) - f(run - 1)`` identity the DP oracle uses."""
     cells = [(i, j) for i in range(len(q)) for j in range(len(c)) if q[i] == c[j]]
     best = 0.0
     for chain in _increasing_chains(cells):
@@ -898,9 +901,14 @@ def _wlcs_by_matching_enumeration(q: list[str], c: list[str]) -> float:
         run = 0
         prev: tuple[int, int] | None = None
         for cell in chain:
-            run = run + 1 if prev and cell == (prev[0] + 1, prev[1] + 1) else 1
-            value += _f(run) - _f(run - 1)
+            continues = prev is not None and cell == (prev[0] + 1, prev[1] + 1)
+            if not continues and run:
+                value += _f(run)  # the run this cell does not continue
+                run = 0
+            run += 1
             prev = cell
+        if run:
+            value += _f(run)
         best = max(best, value)
     return best
 
@@ -1128,11 +1136,14 @@ class TestDpSecondOrder:
         ), (substituted, base)
 
     def test_wlcs_bruteforce_oracle_is_exact_and_polynomial_at_hypothesis_scale(self):
-        """The exact optimum oracle ``wlcs_bruteforce`` drives Hypothesis over
-        sequences up to length 12 (``_word_seqs``). It must return the exact
-        global optimum over all monotone matchings — strictly above the greedy
-        ``wlcs_max_on_match`` fill on the documented counterexample — and must
-        finish in polynomial time rather than O(3^(n+m)) unmemoized recursion."""
+        """``wlcs_bruteforce`` must return the exact global optimum over all
+        monotone matchings — strictly above the greedy ``wlcs_max_on_match``
+        fill on the documented counterexample — and must finish in polynomial
+        time rather than O(3^(n+m)) unmemoized recursion. Pinned on two
+        deterministic vectors: the counterexample above, and n = m = 9 — one
+        below the length-10 cap of the sibling Hypothesis property
+        ``test_substituting_a_synonym_never_increases_the_optimum``, which
+        drives this same oracle with the file-local ``_word_seqs``."""
         q_gap = ["ba", "ce", "ba", "ce", "ba"]
         c_gap = ["ce", "ba", "ba", "ce", "ba"]
         assert wlcs_bruteforce(q_gap, c_gap) == pytest.approx(1.0 + 3.0**1.2, abs=1e-12)
