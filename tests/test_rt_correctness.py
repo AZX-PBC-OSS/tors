@@ -114,26 +114,36 @@ def _catch_probe(fn: str, path: Path, extra_kwargs: str = "", timeout: float = 1
     return parts[1], (parts[2] if len(parts) > 2 else ""), done
 
 
-_CSV_ROW = b"a" * 1024 + b",ok\n"  # 1027 bytes, exactly one comma per row
+_CSV_ROW = b"a" * 1024 + b",ok\n"  # 1028 bytes, exactly one comma per row
 _CSV_HEADER = b"unit,status\n"  # one comma
 
 
-def _exact_csv_bytes(total: int) -> bytes:
+def _exact_csv_bytes(total: int, *, first_row: bytes = b"", last_row: bytes = b"") -> bytes:
     """A metered-lane (csv) fixture of EXACTLY `total` bytes: every line
     carries exactly one comma (the heuristic's witness), and the long cells
-    keep the anydoc conversion cheap (~10x, not the ~146x short-cell worst
-    case), so the success-path pins stay fast and small in RSS."""
-    rows, rem = divmod(total - len(_CSV_HEADER), len(_CSV_ROW))
-    if 0 < rem < 4:  # the final row needs >= 4 bytes for b",ok\n"
+    keep the anydoc conversion cheap, since the lane renders one Markdown
+    table row per csv row and 5-byte rows therefore cost orders of magnitude
+    more row construction than ~1 KiB ones for the same byte count (the
+    remainder-padding row is a long-cell one for the same reason).
+    `first_row` / `last_row` ride as the first data row and the final line
+    for callers that need a witness at either end."""
+    for row in (first_row, last_row):
+        assert not row or row.endswith(b"\n"), "a reserved row must end with a newline"
+    reserved = len(_CSV_HEADER) + len(first_row) + len(last_row)
+    assert reserved <= total, "the reserved rows do not fit in the target size"
+    rows, rem = divmod(total - reserved, len(_CSV_ROW))
+    if 0 < rem < 4:  # the padding row needs >= 4 bytes for b",ok\n"
         rows, rem = rows - 1, rem + len(_CSV_ROW)
-    last = b"" if rem == 0 else b"a" * (rem - 4) + b",ok\n"
-    data = _CSV_HEADER + _CSV_ROW * rows + last
+    pad = b"" if rem == 0 else b"a" * (rem - 4) + b",ok\n"
+    data = _CSV_HEADER + first_row + _CSV_ROW * rows + pad + last_row
     assert len(data) == total
     return data
 
 
-def _write_exact_csv(path: Path, total: int) -> Path:
-    path.write_bytes(_exact_csv_bytes(total))
+def _write_exact_csv(
+    path: Path, total: int, *, first_row: bytes = b"", last_row: bytes = b""
+) -> Path:
+    path.write_bytes(_exact_csv_bytes(total, first_row=first_row, last_row=last_row))
     assert path.stat().st_size == total
     return path
 

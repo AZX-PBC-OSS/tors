@@ -19,18 +19,11 @@ Rust core does and what it explicitly does not do:
 
 from __future__ import annotations
 
+import functools
+
 from hypothesis import strategies as st
 
 import tors
-
-
-def _f(k: float) -> float:
-    return k ** 1.2
-
-
-def _finv(x: float) -> float:
-    return x ** (1 / 1.2)
-
 
 # ---------------------------------------------------------------------------
 # Pure-Python reference implementations (independent of the Rust code)
@@ -109,36 +102,34 @@ def wlcs_max_on_match(q: list[str], c: list[str]) -> float:
 
 def wlcs_bruteforce(q: list[str], c: list[str]) -> float:
     """The literal maximum over all monotone matchings: sum f(run) over
-    maximal consecutive runs.  Exponential; tiny inputs only."""
+    maximal consecutive runs.
 
-    class _Runner:
-        def __init__(self) -> None:
-            self.best = 0.0
+    Exact Pareto-state DP. The score a matching can still earn depends only on
+    where the search stands and how long the run of diagonal matches ending at
+    the last chosen pair is, so ``best(i, j, run)`` visits each reachable
+    state once instead of re-walking every path through the grid (the naive
+    3-way recursion is O(3^(n+m)) and recomputes each path's score). Taking a
+    pair adds ``f(run + 1) - f(run)``, which telescopes to the run scores; a
+    skip breaks diagonal adjacency, so both skips reset ``run`` to 0.
 
-    runner = _Runner()
+    Small oracle inputs only: ``best`` recurses to depth O(n + m), so a few
+    hundred tokens per side already exhausts CPython's default ~1000-frame
+    recursion limit (``n = m = 500`` raises ``RecursionError``).
+    """
     n, m = len(q), len(c)
 
-    def rec(i: int, j: int, pairs: list[tuple[int, int]]) -> None:
-        value = 0.0
-        run = 0
-        prev: tuple[int, int] | None = None
-        for a, b in pairs:
-            if prev is not None and a == prev[0] + 1 and b == prev[1] + 1:
-                run += 1
-            else:
-                run = 1
-            value += _f(run) - _f(run - 1)
-            prev = (a, b)
-        runner.best = max(runner.best, value)
+    @functools.cache
+    def best(i: int, j: int, run: int) -> float:
         if i >= n or j >= m:
-            return
-        rec(i + 1, j, pairs)
-        rec(i, j + 1, pairs)
-        if q[i] == c[j]:
-            rec(i + 1, j + 1, pairs + [(i, j)])
+            return 0.0
+        skip_query = best(i + 1, j, 0)
+        skip_candidate = best(i, j + 1, 0)
+        if q[i] != c[j]:
+            return max(skip_query, skip_candidate)
+        extend = _f(run + 1) - _f(run) + best(i + 1, j + 1, run + 1)
+        return max(skip_query, skip_candidate, extend)
 
-    rec(0, 0, [])
-    return runner.best
+    return best(0, 0, 0)
 
 
 def rouge_w_f1_ref(q: list[str], c: list[str], wlcs=wlcs_max_on_match) -> float:

@@ -333,6 +333,15 @@ def _one_round(rule: str) -> tors.CompiledRedactor:
     return tors.CompiledRedactor([tors.Rule.builtin("one_round", f"log:{rule}", replace=replace)])
 
 
+_PREVIEW_LIMIT = 160  # chars of each value a failure message may quote
+
+
+def _preview_text(text: str) -> str:
+    """A bounded preview for a failure message: the corpus vectors reach
+    1 MB, so an unbounded dump buries the rest of a CI log."""
+    return text if len(text) <= _PREVIEW_LIMIT else text[: _PREVIEW_LIMIT - 3] + "..."
+
+
 def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
     """Assert the live per-ROUND value when the selection is a single rule:
     that rule's own scanner, one shot, against the oracle's one round. Only
@@ -342,7 +351,10 @@ def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
     """
     if rules is None or len(rules) != 1:
         return
-    assert _one_round(rules[0]).scrub(text) == reference_scrub_log_text_once(text, rules), text
+    want = reference_scrub_log_text_once(text, rules)
+    assert _one_round(rules[0]).scrub(text) == want, (
+        f"rule={rules[0]} len={len(text)} text={_preview_text(text)!r}"
+    )
 
 
 class TestQuotedPin:
@@ -1086,8 +1098,60 @@ _CORPUS_CASES: list[str] = (
     + [scrub_corpus(1024), scrub_corpus(100 * 1024), scrub_corpus(1024 * 1024)]
 )
 
+#: Coverage pins for the collapsed loops below. Batching a lane's whole case
+#: list into one pytest item is what keeps collection cheap, but it also means
+#: pytest's collected-item count no longer proves that no case was dropped, so
+#: each loop asserts its executed total against the count this file had when
+#: every vector was its own item.
+_CORPUS_CASE_COUNT = 12_489
+_RULE_LANE_COUNT = 18  # 12,489 x 18 = 224,802 (lane, text) pairs
+_SWEEP_TEXT_COUNT = 67_200
+_QUOTE_SWEEP_TEXT_COUNT = 635
+_OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
+
+
+def _case_label(lane: str, case: int, text: str) -> str:
+    """A one-line case identifier for a collapsed loop's failure message: the
+    lane, the case index and a bounded preview of the input."""
+    return f"lane={lane} case-{case} len={len(text)} text={_preview_text(text)!r}"
+
 
 class TestCorpusDifferential:
+    def test_one_round_failures_retain_the_collapsed_case_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batching must not hide which vector failed the inner one-round check."""
+
+        class WrongRound:
+            def scrub(self, text: str) -> str:
+                return "wrong"
+
+        monkeypatch.setattr(sys.modules[__name__], "_one_round", lambda rule: WrongRound())
+        with pytest.raises(AssertionError) as miss:
+            self.test_tors_matches_the_chain("pg_detail_lines", ["pg_detail_lines"])
+        message = str(miss.value)
+        assert _case_label("pg_detail_lines", 0, _CORPUS_CASES[0]) in message
+        assert "wrong" in message
+        assert "duplicate key" in message
+
+    def test_one_round_failures_bound_large_input_previews(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A one-round mismatch on a large vector must keep its failure message bounded."""
+
+        class WrongRound:
+            def scrub(self, text: str) -> str:
+                return "wrong"
+
+        large_text = "DETAIL:" + "x" * 10_000
+        monkeypatch.setattr(sys.modules[__name__], "_one_round", lambda rule: WrongRound())
+        with pytest.raises(AssertionError) as miss:
+            _assert_one_round_parity(large_text, ["pg_detail_lines"])
+        message = str(miss.value)
+        assert large_text not in message
+        assert len(message) < 1_000
+        assert "..." in message
+
     def test_digit_led_slack_final_section_matches_the_secret_oracle(self) -> None:
         # The final alnum class consumes digits too: a digit run not
         # followed by a dash rewinds into that final run rather than
@@ -1097,12 +1161,27 @@ class TestCorpusDifferential:
         assert reference_scrub_log_text(text, ["secret_tokens"]) == "***"
 
     @pytest.mark.parametrize(("lane", "rules"), RULE_LANES, ids=[lane for lane, _ in RULE_LANES])
-    @pytest.mark.parametrize(
-        "text", _CORPUS_CASES, ids=[f"case-{i}" for i in range(len(_CORPUS_CASES))]
-    )
-    def test_tors_matches_the_chain(self, text: str, lane: str, rules: list[str] | None) -> None:
-        assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
-        _assert_one_round_parity(text, rules)
+    def test_tors_matches_the_chain(self, lane: str, rules: list[str] | None) -> None:
+        # One item per lane over the whole case list: 18 items instead of
+        # 18 x 12,489. The loop covers every pair, the executed-count pin at
+        # its end proves the coverage, and `_case_label` names the case a
+        # failure came from.
+        assert len(RULE_LANES) == _RULE_LANE_COUNT, (
+            f"expected {_RULE_LANE_COUNT} rule lanes, found {len(RULE_LANES)}"
+        )
+        executed = 0
+        for case, text in enumerate(_CORPUS_CASES):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(
+                text, rules
+            ), _case_label(lane, case, text)
+            try:
+                _assert_one_round_parity(text, rules)
+            except AssertionError as miss:
+                raise AssertionError(f"{_case_label(lane, case, text)}\n{miss}") from miss
+            executed += 1
+        assert executed == _CORPUS_CASE_COUNT, (
+            f"expected {_CORPUS_CASE_COUNT} corpus cases, executed {executed}"
+        )
 
     def test_empty_rules_lane_is_the_identity(self) -> None:
         for text in _CORPUS:
@@ -1245,13 +1324,19 @@ def _sweep_texts() -> list[str]:
 
 @pytest.mark.sweep
 class TestExhaustiveSweep:
-    @pytest.mark.parametrize("text", _sweep_texts())
-    def test_param_alphabet_parity(self, text: str) -> None:
-        got = tors.scrub_log_text(text)
-        want = reference_scrub_log_text(text)
-        assert got == want
-        for name in _SINGLE_RULE_LANES:
-            _assert_one_round_parity(text, [name])
+    def test_param_alphabet_parity(self) -> None:
+        texts = _sweep_texts()
+        executed = 0
+        for text in texts:
+            got = tors.scrub_log_text(text)
+            want = reference_scrub_log_text(text)
+            assert got == want, text
+            for name in _SINGLE_RULE_LANES:
+                _assert_one_round_parity(text, [name])
+            executed += 1
+        assert executed == _SWEEP_TEXT_COUNT, (
+            f"expected {_SWEEP_TEXT_COUNT} sweep vectors, executed {executed}"
+        )
 
 
 # The conninfo value grammar's quoted legs are one of the two places the
@@ -1260,29 +1345,40 @@ class TestExhaustiveSweep:
 # grammar's only choice point). These cells pin that state machine directly:
 # every quote-run parity around a value, every escape position, and the
 # unquoted fallback, under both anchors.
-_QUOTE_SWEEP_TEXTS: list[str] = [
-    f"{anchor}password={open_run}a{close_run}"
-    for anchor in ("", "?", "host=db ")
-    for open_run in ("'" * n for n in range(0, 5))
-    for close_run in ("'" * n for n in range(0, 5))
-] + [
-    f"{anchor}password={prefix}{body}{suffix}"
-    for anchor in ("", "?")
-    for prefix in ("'", '"', "''", "\\'", '\\"')
-    for body in ("a", "a'b", 'a"b', "a\\'b", "a b", "a\\", "a'", 'a"')
-    for suffix in ("'", '"', "''", "\\'", "", "&x=1", " x")
-]
+
+
+def _quote_sweep_texts() -> list[str]:
+    """Built lazily: the per-PR lanes never execute this sweep, so paying for
+    the list at import time is pure cost on every non-sweep run."""
+    return [
+        f"{anchor}password={open_run}a{close_run}"
+        for anchor in ("", "?", "host=db ")
+        for open_run in ("'" * n for n in range(0, 5))
+        for close_run in ("'" * n for n in range(0, 5))
+    ] + [
+        f"{anchor}password={prefix}{body}{suffix}"
+        for anchor in ("", "?")
+        for prefix in ("'", '"', "''", "\\'", '\\"')
+        for body in ("a", "a'b", 'a"b', "a\\'b", "a b", "a\\", "a'", 'a"')
+        for suffix in ("'", '"', "''", "\\'", "", "&x=1", " x")
+    ]
 
 
 @pytest.mark.sweep
 class TestQuotedValueSweep:
-    @pytest.mark.parametrize("text", _QUOTE_SWEEP_TEXTS)
-    def test_quoted_value_parity(self, text: str) -> None:
-        got = tors.scrub_log_text(text)
-        want = reference_scrub_log_text(text)
-        assert got == want, text
-        for name in _SINGLE_RULE_LANES:
-            _assert_one_round_parity(text, [name])
+    def test_quoted_value_parity(self) -> None:
+        texts = _quote_sweep_texts()
+        executed = 0
+        for text in texts:
+            got = tors.scrub_log_text(text)
+            want = reference_scrub_log_text(text)
+            assert got == want, text
+            for name in _SINGLE_RULE_LANES:
+                _assert_one_round_parity(text, [name])
+            executed += 1
+        assert executed == _QUOTE_SWEEP_TEXT_COUNT, (
+            f"expected {_QUOTE_SWEEP_TEXT_COUNT} sweep vectors, executed {executed}"
+        )
 
 
 # The OAuth value class is the second hand-rolled state machine: the regex
@@ -1302,22 +1398,32 @@ _OAUTH_ESCAPE_FRAMINGS = (
     "'client_secret': '{}', 'scope': 'read'",
     '\\"client_assertion\\": \\"{}\\"',
 )
-_OAUTH_ESCAPE_SWEEP_TEXTS: list[str] = [
-    framing.format("".join(tup))
-    for length in range(5)
-    for tup in itertools.product(_OAUTH_ESCAPE_ALPHABET, repeat=length)
-    for framing in _OAUTH_ESCAPE_FRAMINGS
-]
+
+
+def _oauth_escape_sweep_texts() -> list[str]:
+    """Built lazily: 29,524 cells that only the sweep lane consumes."""
+    return [
+        framing.format("".join(tup))
+        for length in range(5)
+        for tup in itertools.product(_OAUTH_ESCAPE_ALPHABET, repeat=length)
+        for framing in _OAUTH_ESCAPE_FRAMINGS
+    ]
 
 
 @pytest.mark.sweep
 class TestOauthEscapeSweep:
-    @pytest.mark.parametrize("text", _OAUTH_ESCAPE_SWEEP_TEXTS)
-    def test_oauth_escape_parity(self, text: str) -> None:
-        got = tors.scrub_log_text(text, ["oauth_tokens"])
-        want = reference_scrub_log_text(text, ["oauth_tokens"])
-        assert got == want, text
-        _assert_one_round_parity(text, ["oauth_tokens"])
+    def test_oauth_escape_parity(self) -> None:
+        texts = _oauth_escape_sweep_texts()
+        executed = 0
+        for text in texts:
+            got = tors.scrub_log_text(text, ["oauth_tokens"])
+            want = reference_scrub_log_text(text, ["oauth_tokens"])
+            assert got == want, text
+            _assert_one_round_parity(text, ["oauth_tokens"])
+            executed += 1
+        assert executed == _OAUTH_ESCAPE_SWEEP_TEXT_COUNT, (
+            f"expected {_OAUTH_ESCAPE_SWEEP_TEXT_COUNT} sweep vectors, executed {executed}"
+        )
 
 
 # --- the timing-lane wall cell: the needle-chain linearity contract ---------------------

@@ -482,6 +482,7 @@ def _min_wall_ms(op: Callable[[], object], samples: int = 3, warmup: int = 1) ->
 _SEARCH_1MIB_CEILING_MS = 80.0
 
 
+@pytest.mark.timing
 def test_find_patterns_absolute_wall_band_holds_at_1mib_dense() -> None:
     """The dense shape at 1 MiB (17 prose words, 107,032 matches): one native
     call: automaton build, scan, offset conversion (ASCII fast path), match

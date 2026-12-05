@@ -15,6 +15,7 @@ from pathlib import Path
 
 import peak_rss
 import pytest
+from test_rt_correctness import _write_exact_csv
 
 MiB = 1024 * 1024
 SNIFF_PREFIX = 64 * 1024  # the binding's SNIFF_PREFIX (tors-documents/src/lib.rs)
@@ -163,26 +164,23 @@ class TestH3ExplicitBudgetRaisesTheDefault:
     def test_40mib_csv_converts_under_64mib_budget(self, tmp_path: Path) -> None:
         """HYPOTHESIS (surface: path=, csv/anydoc lane, max_bytes=64 MiB):
         an explicit budget overrides the 32 MiB lane default UPWARD — a
-        40 MiB csv converts successfully (rc=0) and its last-row sentinel
-        reaches the output. The docs promise max_bytes 'overrides the
-        default in either direction'; a refusal here is a High
-        docs-contract break."""
+        40 MiB csv converts successfully (rc=0) as a CSV, and its last-row
+        sentinel is the output's last line. The docs promise max_bytes
+        'overrides the default in either direction'; a refusal here is a
+        High docs-contract break."""
         p = tmp_path / "big.csv"
-        with open(p, "wb") as f:
-            f.write(b"unit,status\n")
-            f.write(b"a,ok\n" * (8 * 1024 * 1024))  # 40 MiB of rows
-            f.write(b"zz-last-row-9q,ok\n")
+        _write_exact_csv(p, 40 * MiB, last_row=b"zz-last-row-9q,ok\n")
         code = (
-            "from tors_documents import to_text\n"
+            "from tors_documents import Format, to_text\n"
             f"_fmt, text = to_text(path={str(p)!r}, max_bytes={64 * MiB})\n"
-            "_ok = 'zz-last-row-9q' in text\n"
-            "print('CONVERTED', _ok, len(text))\n"
-            "raise SystemExit(0 if _ok else 3)\n"
+            "_sentinel_is_last = text.rstrip('\\n').split('\\n')[-1] == 'zz-last-row-9q | ok'\n"
+            "print('CONVERTED', _fmt, _sentinel_is_last, len(text))\n"
+            "raise SystemExit(0 if (_fmt == Format.CSV and _sentinel_is_last) else 3)\n"
         )
         done = _probe(code, timeout=60)
         assert done.returncode not in SIGNAL_RCS, f"signal death:\n{done.stderr}"
         assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-        assert "CONVERTED True" in done.stdout
+        assert "CONVERTED Format.CSV True" in done.stdout
 
 
 class TestH4PrefixBlindMeteredFile:

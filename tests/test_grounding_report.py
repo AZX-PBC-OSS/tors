@@ -324,6 +324,7 @@ class TestGilHeartbeat:
     heartbeat keeps ticking with worst gaps under the shared budgets
     while the whole report runs (tests/loop_harness.py's discipline)."""
 
+    @pytest.mark.timing
     def test_heartbeat_stays_clean_at_document_scale(self) -> None:
         sentence = "The quarterly oil sample interval was adjusted after the review. "
         # ~80 KB, ~1200 sentences: sized so the op's own wall clears the

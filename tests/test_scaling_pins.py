@@ -23,12 +23,10 @@ replace_many (#101's surface, unmasked), deeply-nested documents HTML,
 and the retrieval trio at their documented cost ceilings (#91's
 neighborhood).
 
-Cells that measure multi-millisecond walls are marked ``timing`` (the
-suite's slow/load-sensitive lane, run once in CI on the 3.12 leg;
-`make test` runs everything locally). Sub-millisecond large cells are
-left unmarked: their min-of-5 floor is only robust against noise
-because both sizes inflate together, and the absolute cost is
-microseconds.
+Every cell below carries the ``timing`` marker: each one is a wall-clock
+ratio band, a load-sensitive measurement cell by the marker's own
+definition regardless of how small its two walls are -- magnitude is not
+a reason to expose per-PR legs to scheduler noise.
 """
 
 from __future__ import annotations
@@ -171,6 +169,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     @pytest.mark.parametrize("surface", ["secrets", "pii"])
     @pytest.mark.parametrize(
         "unit",
@@ -194,6 +193,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         ("unit", "rules"),
         [("AccountKey=", "all"), ("whsec_+", ["aws_access_key"])],
@@ -218,6 +218,7 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
     def test_truncated_pem_flood_stays_linear(self) -> None:
         def shape(n: int) -> str:
             return "-----BEGIN PRIVATE KEY-----\n" * n
@@ -1121,12 +1122,13 @@ class TestFoldScaling:
         """`fold_with_offsets(mode="nfkc_invisible")` over prose with a
         zero-width space and a soft hyphen spliced in every few words: the
         non-identity lane (a fresh string plus the per-character offset
-        vector). Sweeps 0.5/1/2/4 MiB (3 doublings, 8x span): each input's
-        `origins: Vec<usize>` capacity (4/8/16/32 MiB) stays within 64-bit
-        Linux glibc's 32 MiB `DEFAULT_MMAP_THRESHOLD_MAX` so the sweep
-        measures the fold's scaling rather than the 32 -> 64 MiB `brk`-to-
-        `mmap` page-fault cliff (which became visible at 4 -> 8 MiB once the
-        per-char ASCII fast path cut fold compute ~4x)."""
+        vector). Sweeps 0.25/0.5/1/2 MiB (3 doublings, 8x span): each input's
+        `origins: Vec<usize>` capacity (2/4/8/16 MiB) stays strictly below
+        64-bit Linux glibc's 32 MiB `DEFAULT_MMAP_THRESHOLD_MAX` (at 4 MiB,
+        `3,615,750` kept chars double `Vec<usize>` to `32 MiB`, which with
+        glibc's 16-byte chunk header hits `>= 32 MiB` and triggers a `brk`-to-
+        `mmap` zero-page-fault cliff on every call) so the sweep measures the
+        fold's scaling rather than the allocator boundary."""
         words = "the quarterly sample interval changed after the bushing torque spec moved "
 
         def build(size_bytes: int) -> str:
@@ -1139,7 +1141,7 @@ class TestFoldScaling:
         _assert_linear_sweep(
             build,
             lambda text: tors.fold_with_offsets(text),
-            sizes=(0.5, 1, 2, 4),
+            sizes=(0.25, 0.5, 1, 2),
         )
 
     @pytest.mark.timing

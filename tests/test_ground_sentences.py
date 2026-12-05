@@ -595,6 +595,7 @@ class TestGilClaimAudit:
     """Both new surfaces claim py.detach end-to-end with no Python callback
     inside the detached pass.  Heartbeat at hostile sizes."""
 
+    @pytest.mark.timing
     def test_the_harness_detects_a_gil_held_pass(self):
         """Red side: a pure-Python CPU loop in a thread holds the GIL; the
         heartbeat must see it (proves the harness can fail)."""
@@ -609,8 +610,22 @@ class TestGilClaimAudit:
         assert wall > 0.1 and worst > 0.1, (worst, wall)
 
     @pytest.mark.timing
-    @pytest.mark.parametrize("units", [24_000, 96_000, 212_000])  # ~1 / 4 / 9.5 MiB
-    def test_ground_sentences_heartbeat_at_hostile_sizes(self, units):
+    @pytest.mark.parametrize(
+        ("units", "ratio_budget"),
+        [
+            # ~1 MiB (~40-45ms wall): the 10ms heartbeat cadence plus the
+            # O(24k) dict marshalling residue structurally reads ~28-35% of
+            # the wall (same 0.60 sub-50ms-wall budget precedent as
+            # test_finalize prose-12MiB and test_scrub_pii 12MiB in
+            # tests/test_gil_release.py); a lost detach holds ~100% and
+            # still fails loudly, and the 100ms ceiling holds ~6x over it.
+            (24_000, 0.60),
+            (96_000, 0.30),  # ~4 MiB (~158ms wall; 12-19% measured)
+            (212_000, 0.30),  # ~9.5 MiB (~348ms wall; 12-13% measured)
+        ],
+        ids=["24000", "96000", "212000"],
+    )
+    def test_ground_sentences_heartbeat_at_hostile_sizes(self, units, ratio_budget):
         big = _unit(units)
         # Detached pass + documented O(sentences) marshalling residue: the
         # shared verdict machinery (this file's local fork retired — it was
@@ -621,7 +636,8 @@ class TestGilClaimAudit:
         # printed record; a lost detach fails through every tier.
         asyncio.run(
             _assert_loop_stays_responsive(
-                lambda: asyncio.to_thread(tors.ground_sentences, big, "torque spec")
+                lambda: asyncio.to_thread(tors.ground_sentences, big, "torque spec"),
+                ratio_budget=ratio_budget,
             )
         )
 
@@ -876,6 +892,42 @@ def _f1_parts(q: list[str], c: list[str]) -> tuple[float, float, float]:
     return min(1.0, max(0.0, 2.0 * r * p / (r + p))), min(r, p)
 
 
+def _increasing_chains(cells: list[tuple[int, int]]):
+    """Every chain of the given ``(i, j)`` cells that strictly increases in
+    both coordinates: every monotone pairing of matched tokens."""
+    for idx, cell in enumerate(cells):
+        yield [cell]
+        rest = [nxt for nxt in cells[idx + 1 :] if nxt[0] > cell[0] and nxt[1] > cell[1]]
+        for tail in _increasing_chains(rest):
+            yield [cell, *tail]
+
+
+def _wlcs_by_matching_enumeration(q: list[str], c: list[str]) -> float:
+    """The definition of the WLCS optimum, enumerated outright: the maximum,
+    over every monotone matching, of the sum of ``f(run)`` over its maximal
+    consecutive diagonal runs. Usable only on tiny inputs.
+
+    ``f`` is summed once per maximal run, so the value does not lean on the
+    telescoping ``f(run) - f(run - 1)`` identity the DP oracle uses."""
+    cells = [(i, j) for i in range(len(q)) for j in range(len(c)) if q[i] == c[j]]
+    best = 0.0
+    for chain in _increasing_chains(cells):
+        value = 0.0
+        run = 0
+        prev: tuple[int, int] | None = None
+        for cell in chain:
+            continues = prev is not None and cell == (prev[0] + 1, prev[1] + 1)
+            if not continues and run:
+                value += _f(run)  # the run this cell does not continue
+                run = 0
+            run += 1
+            prev = cell
+        if run:
+            value += _f(run)
+        best = max(best, value)
+    return best
+
+
 _WORDS = ["ba", "ce", "di", "fo", "gu", "ha"]
 
 
@@ -1097,6 +1149,42 @@ class TestDpSecondOrder:
         assert substituted == pytest.approx(
             rouge_w_f1_ref(q, c, wlcs=wlcs_bruteforce), abs=1e-9
         ), (substituted, base)
+
+    def test_wlcs_bruteforce_oracle_is_exact_and_polynomial_at_hypothesis_scale(self):
+        """``wlcs_bruteforce`` must return the exact global optimum over all
+        monotone matchings — strictly above the greedy ``wlcs_max_on_match``
+        fill on the documented counterexample — and must finish in polynomial
+        time rather than O(3^(n+m)) unmemoized recursion. Pinned on two
+        deterministic vectors: the counterexample above, and n = m = 25,
+        where an unmemoized 3-way recursion would explore 3^50 states while
+        the memoized DP computes the exact optimum immediately."""
+        q_gap = ["ba", "ce", "ba", "ce", "ba"]
+        c_gap = ["ce", "ba", "ba", "ce", "ba"]
+        assert wlcs_bruteforce(q_gap, c_gap) == pytest.approx(1.0 + 3.0**1.2, abs=1e-12)
+        assert wlcs_bruteforce(q_gap, c_gap) > wlcs_max_on_match(q_gap, c_gap) + 1e-9
+
+        seq = ["ax"] * 25
+        got = wlcs_bruteforce(seq, seq)
+        assert got == pytest.approx(25.0**1.2, abs=1e-12)
+
+    def test_wlcs_bruteforce_matches_a_literal_matching_enumerator(self):
+        """Oracle fidelity: over every short sequence pair the memoized Pareto
+        DP must equal the definition itself -- the max over all monotone
+        matchings, enumerated here as increasing chains of matching cells.
+        Lengths 0-5 include shapes where the greedy max-on-match fill diverges
+        from the optimum, so the sweep covers the conserved-run states the DP
+        exists for, not just the unambiguous ones."""
+        tokens = ["ba", "ce"]
+        seqs = [list(t) for n in range(6) for t in itertools.product(tokens, repeat=n)]
+        diverged = 0
+        for q in seqs:
+            for c in seqs:
+                got = wlcs_bruteforce(q, c)
+                assert got == pytest.approx(
+                    _wlcs_by_matching_enumeration(q, c), abs=1e-12
+                ), (q, c)
+                diverged += got > wlcs_max_on_match(q, c) + 1e-12
+        assert diverged, "the sweep lost every shape where the greedy fill diverges"
 
     def test_query_monotonicity_does_NOT_hold_pinned(self):
         """Extending the query CAN lower a score (the F1 balance working as
