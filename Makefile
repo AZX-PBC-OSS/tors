@@ -376,16 +376,26 @@ gen-html-table:
 # with no documents surface behind them.
 FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms
 
+# Every fuzz run reads the target's gitignored writable corpus dir first
+# (libFuzzer writes newly discovered units only there) and, when the target
+# has one, the tracked read-only seed dir second: the curated seeds are what
+# make a short pass reach an exact 36-byte UUID, ISO date, or IPv4 shape an
+# unseeded campaign cannot synthesize (CONTRIBUTING.md's `## Fuzzing`).
+FUZZ_CORPUS_INIT := mkdir -p fuzz/corpus/$$t; seeds=""; \
+	if [ -d fuzz/seeds/$$t ]; then seeds="fuzz/seeds/$$t"; fi;
+
 fuzz-quick:
 	@for t in $(FUZZ_TARGETS); do \
 		echo "=== $$t (30s) ==="; \
-		cargo +nightly fuzz run $$t -- -max_total_time=30 -close_fd_mask=3 || exit 1; \
+		$(FUZZ_CORPUS_INIT) \
+		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds -- -max_total_time=30 -close_fd_mask=3 || exit 1; \
 	done
 
 fuzz:
 	@for t in $(FUZZ_TARGETS); do \
 		echo "=== $$t ==="; \
-		cargo +nightly fuzz run $$t || exit 1; \
+		$(FUZZ_CORPUS_INIT) \
+		cargo +nightly fuzz run $$t fuzz/corpus/$$t $$seeds || exit 1; \
 	done
 
 # Regenerate the deterministic document corpus (tests/corpus/): the five

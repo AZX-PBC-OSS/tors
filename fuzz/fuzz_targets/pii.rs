@@ -237,6 +237,58 @@ fn token_ends_at_chars(chars: &[char], pos: usize) -> bool {
         && chars[pos - TOKEN_HEX..pos].iter().all(|&c| is_token_hex(c))
 }
 
+/// The canonical RFC 4122 / 9562 UUID opening at `start`, as the char
+/// index one past it — the twin of the transform's
+/// `canonical_uuid_end_at`: `8-4-4-4-12` groups of ASCII hex, hyphen
+/// separated, bounded on both sides by a non-ASCII-alphanumeric char.
+/// The boundary test is ASCII-only (`char::is_ascii_alphanumeric`),
+/// matching the transform's byte check: `char::is_alphanumeric` is true
+/// for `é`, so the shorter spelling would reject a UUID the transform
+/// treats as bounded.
+fn canonical_uuid_end_at_chars(chars: &[char], start: usize) -> Option<usize> {
+    const GROUP_WIDTHS: [usize; 5] = [8, 4, 4, 4, 12];
+    if start > 0 && chars[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut i = start;
+    for (group, width) in GROUP_WIDTHS.iter().enumerate() {
+        if group > 0 {
+            if chars.get(i) != Some(&'-') {
+                return None;
+            }
+            i += 1;
+        }
+        let seg = chars.get(i..i + width)?;
+        if !seg.iter().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        i += width;
+    }
+    if chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(i)
+}
+
+/// The end of a canonical UUID covering `off` whose own start is at or
+/// after `min_start` — the twin of the transform's
+/// `canonical_uuid_containing` (only the 36-char window that could hold
+/// such a start is tried).
+fn canonical_uuid_containing_chars(chars: &[char], off: usize, min_start: usize) -> Option<usize> {
+    const UUID_LEN: usize = 36;
+    let lo = off.saturating_sub(UUID_LEN - 1).max(min_start);
+    let hi = off.min(chars.len().saturating_sub(1));
+    for start in lo..=hi {
+        if let Some(end) = canonical_uuid_end_at_chars(chars, start)
+            && start <= off
+            && off < end
+        {
+            return Some(end);
+        }
+    }
+    None
+}
+
 /// Whether `s` starts with `prefix` at char index `at` — the char-space
 /// prefix compare the key family table drives.
 fn starts_with_at(chars: &[char], at: usize, prefix: &str) -> bool {
@@ -855,6 +907,106 @@ fn intl_match_at(chars: &[char], start: usize) -> Option<usize> {
         .map(|idx| idx + 1)
 }
 
+/// Parse a two-ASCII-digit slice, char space (the twin of the
+/// transform's `parse_two_ascii_digits`).
+fn parse_two_ascii_digits_chars(s: &[char]) -> Option<u8> {
+    if s.len() == 2 && s[0].is_ascii_digit() && s[1].is_ascii_digit() {
+        Some((s[0] as u8 - b'0') * 10 + (s[1] as u8 - b'0'))
+    } else {
+        None
+    }
+}
+
+/// Whether `s` spells an ISO/log calendar date + hour prefix
+/// (`YYYY-MM-DD HH` or `YYYY.MM.DD HH`, one or more spaces before the
+/// two-digit hour) — the twin of the transform's `is_iso_date_hour`.
+fn is_iso_date_hour_chars(s: &[char]) -> bool {
+    if s.len() < 13 || !s[0..4].iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let sep = s[4];
+    if sep != '-' && sep != '.' {
+        return false;
+    }
+    let Some(month) = parse_two_ascii_digits_chars(&s[5..7]) else {
+        return false;
+    };
+    if s[7] != sep || !(1..=12).contains(&month) {
+        return false;
+    }
+    let Some(day) = parse_two_ascii_digits_chars(&s[8..10]) else {
+        return false;
+    };
+    if !(1..=31).contains(&day) {
+        return false;
+    }
+    let hour_start = s.len() - 2;
+    if hour_start <= 10 || !s[10..hour_start].iter().all(|&c| c == ' ') {
+        return false;
+    }
+    parse_two_ascii_digits_chars(&s[hour_start..]).is_some_and(|hour| hour <= 23)
+}
+
+/// Whether `s` is a dotted-quad IPv4 address or netmask — the twin of
+/// the transform's `ipv4` test in `is_non_phone_domestic_shape` (four
+/// octets of one to three ASCII digits, each `<= 255`).
+fn is_ipv4_dotted_quad_chars(s: &[char]) -> bool {
+    let parts: Vec<&[char]> = s.split(|&c| c == '.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            (1..=3).contains(&p.len())
+                && p.iter().all(|c| c.is_ascii_digit())
+                && p.iter()
+                    .fold(0u32, |v, &c| v * 10 + u32::from(c as u8 - b'0'))
+                    <= 255
+        })
+}
+
+/// Whether `s` is an ASCII TCP/UDP port number (`0..=65535`, 1..=5
+/// digits) — the twin of the transform's `is_ascii_port`.
+fn is_ascii_port_chars(s: &[char]) -> bool {
+    (1..=5).contains(&s.len())
+        && s.iter().all(|c| c.is_ascii_digit())
+        && s.iter()
+            .fold(0u32, |v, &c| v * 10 + u32::from(c as u8 - b'0'))
+            <= 65_535
+}
+
+/// Whether a domestic candidate is a non-phone technical shape — the
+/// twin of the transform's `is_non_phone_domestic_shape`: an ISO/log
+/// date + hour prefix (optionally behind a single `1 ` line/count
+/// prefix), a dotted-quad IPv4 address or netmask, or a dotted quad
+/// followed by space(s) and a port. The exclusion is what keeps the
+/// oracle from tokenizing a timestamp the transform declines.
+fn is_non_phone_domestic_shape_chars(candidate: &[char]) -> bool {
+    let lead = candidate
+        .iter()
+        .take_while(|c| matches!(c, '-' | '.' | '(' | ')' | ' '))
+        .count();
+    let core = &candidate[lead..];
+    if is_iso_date_hour_chars(core) {
+        return true;
+    }
+    if core.first() == Some(&'1') {
+        let rest = &core[1..];
+        let spaces = rest.iter().take_while(|&&c| c == ' ').count();
+        if spaces > 0 && is_iso_date_hour_chars(&rest[spaces..]) {
+            return true;
+        }
+    }
+    if is_ipv4_dotted_quad_chars(core) {
+        return true;
+    }
+    if let Some(sp) = core.iter().position(|&c| c == ' ') {
+        let port = &core[sp..];
+        let spaces = port.iter().take_while(|&&c| c == ' ').count();
+        if is_ipv4_dotted_quad_chars(&core[..sp]) && is_ascii_port_chars(&port[spaces..]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The width cut's group re-scan — char-space twin of the transform's
 /// `domestic_group_spans`: a maximal un-plussed run wider than the NANP
 /// shapes may be several numbers BRIDGED by a space
@@ -880,6 +1032,7 @@ fn domestic_group_spans_at(
     chars: &[char],
     run_start: usize,
     run_end: usize,
+    chained_uuid_tail: bool,
 ) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     // Group 1 starts where the single-run match would (leading spaces
@@ -911,7 +1064,7 @@ fn domestic_group_spans_at(
                 e += 1;
             }
             let bridged = e < run_end && chars[i..e].contains(&' ');
-            if complete && (e == run_end || bridged) {
+            if complete && (bridged || (e == run_end && !chained_uuid_tail)) {
                 // Candidate group [gs, i): trim its leading spaces, then
                 // the two cuts on the trimmed span.
                 let mut s = gs;
@@ -921,7 +1074,10 @@ fn domestic_group_spans_at(
                 let clean_start = s == 0
                     || !matches!(chars[s - 1], '~' | 'a'..='f')
                     || token_ends_at_chars(chars, s);
-                if chars[s..i].iter().any(|&c| is_phone_sep_char(c)) && clean_start {
+                if chars[s..i].iter().any(|&c| is_phone_sep_char(c))
+                    && clean_start
+                    && !is_non_phone_domestic_shape_chars(&chars[s..i])
+                {
                     spans.push((s, i));
                 }
                 // Spent: the next group starts past the bridge spaces.
@@ -965,9 +1121,13 @@ fn domestic_group_spans_at(
 /// exactly: the scan steps over `~` + 12-hex token spans (a run never
 /// forms from digest material, so a number following a token keeps its
 /// own clean run and matches), and a match starting exactly at a
-/// token's end is clean (the finished token is a word boundary). Char
-/// indices, never bytes: the grammars must agree on units with each
-/// other (never with the transform's byte offsets).
+/// token's end is clean (the finished token is a word boundary).
+/// Canonical UUIDs are domestic breakers on the same terms as the
+/// transform's: a run opening inside one is UUID material and the scan
+/// resumes past the UUID, a domestic run stops short of one instead of
+/// walking into its digits, and a number chained to one stays out.
+/// Char indices, never bytes: the grammars must agree on units with
+/// each other (never with the transform's byte offsets).
 fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
     let chars: Vec<char> = s.chars().collect();
     let mut found = Vec::new();
@@ -1000,16 +1160,36 @@ fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
             i = end;
             continue;
         }
-        // A class run starting at i (never at a `+`: those broke above).
+        // A run opening inside a canonical UUID is UUID material, not a
+        // number's head. The frontier bounds the search to UUIDs whose
+        // opening groups this pass has not already tokenized (`+`-led
+        // matches can consume them), which is what keeps phone-only
+        // strictly idempotent. A `+`-led run stays international
+        // territory and never takes the UUID path.
         let run_start = i;
+        let plussed = run_start > 0 && chars[run_start - 1] == '+';
+        let emitted = found.last().map_or(0, |&(_, end)| end);
+        if !plussed && let Some(end) = canonical_uuid_containing_chars(&chars, run_start, emitted) {
+            i = end;
+            continue;
+        }
+        // A class run starting at i (never at a `+`: those broke above),
+        // cut short of a canonical UUID's opening digit exactly as the
+        // transform's domestic scan cuts it.
         let mut j = i;
         let mut digits = 0;
         let mut first_digit: Option<char> = None;
         let mut last_digit_idx = None;
         let mut seen_non_space = false;
         let mut leading_spaces = 0;
+        let mut stopped_at_uuid = false;
         while j < chars.len() && is_phone_class_char(chars[j]) {
-            if oracle_is_nd(chars[j]) {
+            let nd = oracle_is_nd(chars[j]);
+            if nd && !plussed && canonical_uuid_end_at_chars(&chars, j).is_some() {
+                stopped_at_uuid = true;
+                break;
+            }
+            if nd {
                 digits += 1;
                 if first_digit.is_none() {
                     first_digit = Some(chars[j]);
@@ -1025,36 +1205,49 @@ fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
             }
             j += 1;
         }
-        let plussed = run_start > 0 && chars[run_start - 1] == '+';
-        if !plussed {
-            let nanp = digits == 10 || (digits == 11 && first_digit == Some('1'));
-            if nanp {
-                let start = run_start + leading_spaces;
-                let end = last_digit_idx.unwrap() + 1;
-                // The clean-boundary rule, exactly as the transform
-                // spells it: the match's first char not glued to a `~`
-                // or a lowercase a-f (the token-interior alphabet) —
-                // UNLESS the match starts exactly where a token span
-                // ends (the finished token is a word boundary).
-                let clean = start == 0
-                    || !matches!(chars[start - 1], '~' | 'a'..='f')
-                    || token_ends_at_chars(&chars, start);
-                if clean && chars[start..end].iter().any(|&c| is_phone_sep_char(c)) {
-                    found.push((start, end));
-                    i = end;
-                    continue;
-                }
-            }
-            // The width cut spent this run whole: the group re-scan
-            // emits every space-bridged number the run bridges (the
-            // bare/id/dash-chain neighbors stay out); the scan resumes
-            // after the run either way. A digit-less run (separators
-            // only) holds no group by construction.
-            if last_digit_idx.is_some() {
-                found.extend(domestic_group_spans_at(&chars, run_start, j));
+        if plussed {
+            // International territory: the grammar above either matched
+            // the run whole or the run is the ported non-match. The
+            // domestic arms must not fire here.
+            i = j;
+            continue;
+        }
+        // A digit-less run (separators only) holds no match and no group.
+        let Some(last_digit_idx) = last_digit_idx else {
+            i = j;
+            continue;
+        };
+        let run_end = j;
+        // A prefix chained to the UUID is part of that identifier, not a
+        // number: the twin of the transform's `chained_to_canonical_uuid`.
+        let chained = stopped_at_uuid && !chars[last_digit_idx + 1..run_end].contains(&' ');
+        let nanp = digits == 10 || (digits == 11 && first_digit == Some('1'));
+        if nanp && !chained {
+            let start = run_start + leading_spaces;
+            let end = last_digit_idx + 1;
+            // The clean-boundary rule, exactly as the transform
+            // spells it: the match's first char not glued to a `~`
+            // or a lowercase a-f (the token-interior alphabet) —
+            // UNLESS the match starts exactly where a token span
+            // ends (the finished token is a word boundary).
+            let clean = start == 0
+                || !matches!(chars[start - 1], '~' | 'a'..='f')
+                || token_ends_at_chars(&chars, start);
+            if clean
+                && chars[start..end].iter().any(|&c| is_phone_sep_char(c))
+                && !is_non_phone_domestic_shape_chars(&chars[start..end])
+            {
+                found.push((start, end));
+                i = end;
+                continue;
             }
         }
-        i = j; // a non-matching run is spent whole: no partial matches
+        // The width cut spent this run whole: the group re-scan
+        // emits every space-bridged number the run bridges (the
+        // bare/id/dash-chain neighbors stay out); the scan resumes
+        // after the run either way.
+        found.extend(domestic_group_spans_at(&chars, run_start, run_end, chained));
+        i = run_end;
     }
     found
 }
