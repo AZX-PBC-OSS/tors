@@ -725,10 +725,11 @@ impl CompiledRedactor {
     }
 
     /// `scrub_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
-    /// max_chars=None)`: fold the text, detect over the folded text, and
-    /// splice the ORIGINAL text (so the fold can only reveal a secret, never
-    /// rewrite the output). A lone surrogate folds as the non-printable
-    /// scalar it was (see [`Self::scrub`]), in every stage.
+    /// max_chars=None)`: fold the text, detect over the folded text AND the
+    /// raw text, and splice the ORIGINAL text (so the fold can only reveal a
+    /// secret, never rewrite the output or hide one: whatever `contains`
+    /// finds, `contains_folded` finds too). A lone surrogate folds as the
+    /// non-printable scalar it was (see [`Self::scrub`]), in every stage.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
     fn scrub_folded(
         &self,
@@ -754,9 +755,9 @@ impl CompiledRedactor {
     }
 
     /// `contains_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
-    /// max_chars=None)`: does any rule fire over the folded text? The fire
-    /// predicate behind `scrub_folded`, answered at the first surviving
-    /// candidate instead of splicing.
+    /// max_chars=None)`: does any rule fire over the folded text or the raw
+    /// text? The fire predicate behind `scrub_folded`, answered at the first
+    /// surviving candidate instead of splicing.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
     fn contains_folded(
         &self,

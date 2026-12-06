@@ -3294,15 +3294,15 @@ def test_compiled_redactor_scrub_folded_in_a_thread_keeps_the_event_loop_at_hear
     size_bytes: int,
 ) -> None:
     """The fold-then-detect path under one detach: ``scrub_folded`` folds the
-    whole text, scans the folded copy, maps every span back through the offset
-    map, and splices the ORIGINAL text -- all inside the single ``py.detach``
-    ``scrub_folded`` owns, returning one string. The corpus carries a
-    zero-width splice inside the hold token so the fold is never the identity
-    fast path and the offset map is materialized.
+    whole text, scans both the folded and raw lanes, maps folded spans back
+    through the offset map, and splices the ORIGINAL text -- all inside the
+    single ``py.detach`` ``scrub_folded`` owns, returning one string. The
+    corpus carries a zero-width splice inside the hold token so the fold is
+    never the identity fast path and the offset map is materialized.
 
-    Measured on the dev box (ambient load ~4, 3 samples): worst gaps 11-12ms
-    of 160-165ms walls (ratio 0.07). The shared budgets hold with ~4x ratio
-    margin; the 100ms ceiling holds ~8x over the worst gap."""
+    Measured on the dev box (3 samples): worst gaps 12-21ms of 270-565ms
+    walls (ratio 0.04). The shared 0.60 ratio budget holds with an order of
+    magnitude of margin; the 100ms ceiling holds ~5x over the worst gap."""
     redactor = _consumer_redactor()
     corpus = _redactor_corpus(size_bytes).replace("sk-", "sk-\u200b", 2000)
     asyncio.run(

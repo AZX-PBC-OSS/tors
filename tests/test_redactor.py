@@ -2035,6 +2035,43 @@ def test_contains_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions
     assert redactor.contains_folded("ｓｋ－abc12345") is True
 
 
+def test_folded_scan_is_monotonic_when_folding_drops_token_boundaries() -> None:
+    """Folding must never miss a secret that raw `contains`/`scrub` detects."""
+    jwt_redactor = tors.CompiledRedactor([tors.Rule.builtin("jwt_tokens", "log:jwt_tokens")])
+    aws_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("aws_access_key", "secret:aws_access_key")]
+    )
+    gh_redactor = tors.CompiledRedactor([tors.Rule.builtin("github_token", "secret:github_token")])
+
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A" * 43
+    gh = "ghp_" + "a" * 36
+
+    cases = [
+        (jwt_redactor, "x\t" + jwt, "x\t***"),
+        (aws_redactor, "label\nAKIAIOSFODNN7EXAMPLE", "label\n***"),
+        (gh_redactor, "foo\u00a0" + gh, "foo\u00a0***"),
+        (jwt_redactor, "user\r\n" + jwt, "user\r\n***"),
+        (jwt_redactor, "x\u200b" + jwt, "x\u200b***"),
+        (jwt_redactor, "™" + jwt, "™***"),
+    ]
+    for redactor, text, expected_raw in cases:
+        assert redactor.contains(text) is True
+        assert redactor.scrub(text) == expected_raw
+        for mode in _FOLD_MODES:
+            assert redactor.contains_folded(text, mode=mode) is True, (text, mode)
+            scrubbed = redactor.scrub_folded(text, mode=mode)
+            assert scrubbed != text, (text, mode)
+            assert "***" in scrubbed, (text, mode)
+    assert jwt_redactor.scrub_folded("x\t" + jwt, mode="nfkc_renderless") == "x\t***"
+
+    # Both secrets in one call: the raw lane keeps the tab-separated first one
+    # while the fold reveals the tab-split second one.
+    sk_redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=4)])
+    combined = "x\tsk-abc12345 sk-\tabc12345"
+    assert sk_redactor.scrub(combined) == "x\t*** sk-\tabc12345"
+    assert sk_redactor.scrub_folded(combined, mode="renderless") == "x\t*** ***"
+
+
 # Every fold mode `scrub_folded`/`contains_folded` accept. A token split by
 # an evasion is revealed only by the modes that drop or fold that scalar, so
 # the pair of answers is the mode's whole contract.
@@ -2632,8 +2669,17 @@ def test_scrub_folded_empty_capture_after_nfkc_expansion_stays_well_formed() -> 
 
     # U+FDFA expands to 18 folded scalars and the trailing zero-width space
     # is dropped. The empty capture must map to ONE original boundary, not
-    # clamp its start past its end and drop original bytes.
-    assert redactor.scrub_folded(text) == "id:\ufdfa***\u200b"
+    # clamp its start past its end and drop original bytes. The raw scan of
+    # this text matches a longer span of the same rule, so its capture wins and
+    # the folded answer stays identical to `scrub`'s.
+    assert redactor.scrub_folded(text) == "id:\ufdfa\u200b***"
+    assert redactor.scrub_folded(text) == redactor.scrub(text)
+
+    # Splitting the keyword with an invisible scalar leaves only the folded
+    # lane matching, which pins the mapped empty capture itself.
+    split = "i\u200bd:\ufdfa\u200b"
+    assert redactor.contains(split) is False
+    assert redactor.scrub_folded(split) == "i\u200bd:\ufdfa***\u200b"
 
 
 def test_max_spans_raises_instead_of_truncating() -> None:
@@ -2654,6 +2700,12 @@ def test_max_spans_raises_instead_of_truncating() -> None:
     folded_two = "sk-ab\u200bc12345 and sk-de\u200bf67890"
     with pytest.raises(ValueError, match="max_spans"):
         redactor.scrub_folded(folded_two, mode="ascii_printable")
+    # A raw-only secret and a fold-only one are two resolved spans, so the
+    # budget refuses rather than silently dropping the one the union exposed.
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.scrub_folded("sk-abc12345 sk-\u200bdef67890", mode="ascii_printable")
+    # The one secret both scans find is one span, charged once.
+    assert redactor.scrub_folded("sk-abc12345\u200b", mode="ascii_printable") == "***"
 
 
 # --- fail-closed specs -----------------------------------------------------

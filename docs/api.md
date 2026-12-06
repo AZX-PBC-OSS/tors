@@ -2892,7 +2892,9 @@ too. A `segment` or `kv` match wholly contained in an earlier survivor of
 the same rule is redundant and suppressed, but a later match that extends
 beyond it is still enumerated: same-rule and cross-rule partial overlaps
 alike resolve as [The pipeline](#the-pipeline) step 5 spells. Only an exempt
-region spends its whole span during enumeration.
+region spends its whole span during enumeration. A folded scan applies that
+exemption within its own lane and never suppresses a match the raw lane
+found — see [`scrub_folded`](#scrub_folded).
 
 **`CharsetSpec`** (a tail/run alphabet): one of the named sets `alnum`,
 `alpha`, `digits`, `hex`, `upper_alnum`, `token` (`[A-Za-z0-9_-]`),
@@ -3200,18 +3202,29 @@ warden.scrub("https://user:pass@host/v1/file.py")
 `scrub_folded` runs the fold → detect → unfold → splice-the-original
 path: it folds the input under `mode`/`fold_fullstop`/
 `max_chars` (`fold_with_offsets`'s arguments and errors), detects on the
-folded text, maps each candidate back with the offset map, then applies
-the allowlist/validator/resolution pipeline and splices the **original**
-text. That order is the correctness property: detection sees
-what a reader sees, while the output is the input with only the matched
-spans replaced — an invisibly-spliced token is removed whole, and the
-surrounding text is never folded away.
+folded text **and** on the unfolded text, maps each candidate back with the
+offset map, then applies the allowlist/validator/resolution pipeline and
+splices the **original** text. That order is the correctness property:
+detection sees what a reader sees, while the output is the input with only
+the matched spans replaced — an invisibly-spliced token is removed whole, and
+the surrounding text is never folded away.
+
+Detection spans both lanes because a fold is lossy, and a lossy fold can
+only destroy a match the raw bytes carried: dropping `\t`, `\n`, or a
+zero-width space, or expanding `™` to `TM`, can glue a secret to the scalar
+before it and break the word boundary the rule needs. So `scrub_folded` is
+**monotonic** over `scrub`: everything `scrub` redacts, `scrub_folded`
+redacts too, and the fold can only reveal more. Identity folds have no second
+lane to run — their bytes are the raw bytes.
 
 The allowlist and validator run against each candidate's mapped **original**
 text during enumeration, with the same consumption rules as a direct scan:
 an exempt `segment` region is skipped whole, while a validator-rejected
-match does not hide a valid overlapping match. Cennan's PAT shape (a
-zero-width or en-dash separator inside the key):
+match does not hide a valid overlapping match. The exemption is **per lane**:
+an exempt folded region skips what is nested inside it within the folded
+lane, but it never suppresses a match the raw lane found independently, so a
+fold that fuses an exempt path with a live one cannot exempt the live one.
+Cennan's PAT shape (a zero-width or en-dash separator inside the key):
 
 ```python
 import tors
@@ -3230,15 +3243,31 @@ cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
 # '***'
 ```
 
+Monotonicity over the raw scan, on a JWT the fold glues to a tab:
+
+```python
+import tors
+from tors import Rule
+
+jwt_rules = tors.CompiledRedactor([Rule.builtin("jwt", "log:jwt_tokens")])
+jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A" * 43
+jwt_rules.scrub("x\t" + jwt)
+# 'x\t***'
+jwt_rules.scrub_folded("x\t" + jwt, mode="renderless")
+# 'x\t***'  (the fold drops the tab; the raw lane still sees the boundary)
+```
+
 ### `contains_folded`
 
 `contains_folded` takes `scrub_folded`'s arguments and answers its **fire
 predicate**: `True` as soon as one candidate survives the allowlist and
-validator filters, `False` otherwise. It folds once and answers without
-splicing, so it is the cheap question when the caller only needs to know
-whether the text carries anything to redact. Parity with `scrub_folded` is
-exact, not a text difference: a rule whose replacement reproduces its match
-still answers `True`, and a candidate whose validator rejects the
+validator filters, `False` otherwise. It answers without splicing, and it is
+`contains`'s answer extended by the fold, never narrowed by it. It is
+cheaper than `scrub_folded` — no splice, no offset tables on an identity
+fold, and a raw match answers before the folded lane runs — though a clean
+input that the fold does mutate pays both scans. Parity with `scrub_folded`
+is exact, not a text difference: a rule whose replacement reproduces its
+match still answers `True`, and a candidate whose validator rejects the
 **original** text answers `False` (the validators never see the folded
 bytes). Two consequences worth naming:
 

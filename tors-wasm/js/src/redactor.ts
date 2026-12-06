@@ -213,8 +213,9 @@ export class CompiledRedactor implements Disposable {
   }
 
   /**
-   * Fold the text, detect over the folded text, and splice the ORIGINAL text, so the
-   * fold can only reveal a match, never rewrite unrelated bytes.
+   * Fold the text, detect over the folded AND the raw text, and splice the ORIGINAL
+   * text, so the fold can only reveal a match, never rewrite unrelated bytes or hide
+   * one: anything {@link contains} flags this flags too.
    *
    * `mode` is a fold mode; absent means `"ascii_printable"`. `maxChars` caps the folded
    * text: a valid cap that folding exceeds is `char_limit_exceeded`, while a limit that
@@ -236,7 +237,7 @@ export class CompiledRedactor implements Disposable {
   }
 
   /**
-   * Does at least one rule fire over the folded text?
+   * Does at least one rule fire over the folded text or the raw text?
    *
    * {@link scrubFolded}'s detection without the splice, taking `mode`, `maxChars` and
    * `foldFullstop` exactly as it does: a rule that fires answers `true` even when its
