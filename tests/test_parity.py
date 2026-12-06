@@ -4,15 +4,20 @@ tors ships its own tables (the ``unicode-normalization`` crate) precisely so its
 identical on every supported interpreter (3.12-3.14), the property that makes its hashes
 safe for hash-gated dedupe, and one CPython's per-version ``unicodedata`` cannot promise.
 These tests pin the other direction: parity with *each interpreter's own* tables, by
-exhausting every canonically-decomposable codepoint, every Hangul syllable, and every
-character of Python's ``str.isspace()`` set. Running on every CI matrix leg, each Python
-version pins its own version's parity: zero divergence on every codepoint that leg's ucd
-assigns, with the residual (mappings from newer UCDs than that leg's) confined to
-codepoints the leg leaves unassigned (measured per leg in the confinement test below).
+exhausting every canonically-decomposable codepoint, every Hangul syllable, every
+character of Python's ``str.isspace()`` set, and every non-surrogate codepoint's
+lowercase mapping. Case folding is the one table set that is not the crate's: tors
+lowercases through Rust ``std``, so that boundary moves with the ``rustc`` toolchain
+(and its UCD) rather than with ``Cargo.lock``. Running on every CI matrix leg, each
+Python version pins its own version's parity: zero divergence on every codepoint that
+leg's ucd assigns, with the residual (mappings from newer UCDs than that leg's) confined
+to codepoints the leg leaves unassigned (measured per leg in the confinement tests
+below).
 """
 
 from __future__ import annotations
 
+import functools
 import unicodedata
 from collections.abc import Callable
 
@@ -295,3 +300,218 @@ def test_form_divergences_are_confined_to_codepoints_the_interpreter_does_not_kn
         f"(gap {ucd_gap} to tors's {_TORS_UCD_MAJOR}.0 tables): {residual_counts}: "
         "a crate table defect or a UCD jump; inspect before adjusting anything"
     )
+
+
+# --- case folding (lowercasing) ---------------------------------------------
+#
+# tors lowercases through Rust ``std``'s tables (``str::to_lowercase`` /
+# ``char::to_lowercase``), whose Unicode version is the *toolchain's*, not the
+# ``unicode-normalization`` crate's: ``rustc`` 1.100 ships UCD 18.0 while the
+# crate pins 16.0. So this table boundary moves on a rustc bump as well as on
+# an interpreter UCD bump, and the two sides legitimately diverge wherever one
+# has codepoints the other has never heard of.
+
+# Every Unicode scalar value (surrogates are refused at the &str boundary by
+# contract; tests/test_forms.py's surrogate class); the sweep must cover them all.
+_NON_SURROGATE_CODEPOINTS = 0x110000 - 0x800
+
+# The two spellings Greek Final_Sigma can take; a sigma-context divergence is a
+# disagreement about which of these the trailing U+03A3 folds to.
+_SIGMA_FOLD = frozenset({"σ", "ς"})
+
+# Two-sided table-corruption guard over the whole non-surrogate range. Measured
+# single-character residuals, tors against the running interpreter's
+# ``str.lower``: 75 on CPython 3.12 (UCD 15.0), 75 on 3.13 (15.1), 48 on 3.14
+# (16.0) and 20 on 3.15 (17.0), all with ``rustc`` 1.100 (UCD 18.0); 28 on the
+# reverse leg (CPython 3.15, UCD 17.0, against an MSRV ``rustc`` 1.90, UCD
+# 16.0). Every one of those is an uppercase codepoint only the ahead side
+# assigns. Raise only when a UCD jump genuinely adds more uppercase codepoints
+# than the headroom covers: on a forward leg, a residual inside the bound but
+# on an ASSIGNED codepoint still fails the confinement assertions below.
+_MAX_SINGLE_CHAR_LOWERCASE_DIVERGENCES = 256
+
+# The MSRV (rustc 1.90) already ships UCD 16.0. On every supported interpreter
+# (CPython 3.12-3.14, UCD 15.0-16.0), an interpreter-ahead mapping is therefore
+# a defective fold, not legitimate version skew. Newer interpreters can still
+# exercise the reverse-leg allowances below against an older toolchain.
+_MSRV_UCD_MAJOR = 16
+
+# The only codepoint a FORWARD leg (toolchain UCD at or ahead of the
+# interpreter's) folds differently while the interpreter assigns it: U+0295
+# LATIN LETTER PHARYNGEAL VOICED FRICATIVE, assigned since Unicode 1.1, ``Ll``
+# (Cased) through UCD 16.0 and reclassified ``Lo`` (uncased) in UCD 17.0. It is
+# invisible on single characters and shows up only through Greek Final_Sigma on
+# a following U+03A3. Update when a rustc UCD release reclassifies another
+# assigned Cased codepoint.
+_KNOWN_FORWARD_CASED_RECLASSIFICATIONS = frozenset({0x0295})
+
+# Reverse legs (interpreter UCD ahead of the toolchain's) also diverge on
+# codepoints the toolchain never assigned, where its fold is the identity and
+# the interpreter's is not: measured 55 -- 1 around U+0295, the 28 UCD-17.0
+# uppercase letters, and 26 newly assigned cased lowercase/titlecase letters.
+# Raise only if a wider interpreter-ahead-of-MSRV gap lands.
+_MAX_REVERSE_FINAL_SIGMA_DIVERGENCES = 128
+
+
+@functools.lru_cache(maxsize=1)
+def _lowercase_divergences() -> tuple[frozenset[int], frozenset[int]]:
+    """Single-character lowercase divergences over every non-surrogate
+    codepoint, batched into one ``apply_pipeline`` call per 64K block:
+    ``(rust_ahead, python_ahead)`` codepoint sets. ``rust_ahead`` holds
+    codepoints tors folds and the interpreter leaves alone, ``python_ahead``
+    the mirror image.
+
+    Asserts the load-bearing invariant while sweeping: a divergence is always
+    one side folding the codepoint and the other leaving it untouched. Two
+    different non-identity folds for one codepoint would mean a wrong table,
+    not merely a newer one.
+
+    Cached for the session and returned immutable: the sweep reads 1.1M
+    codepoints and both case-folding tests want the same answer.
+    """
+    rust_ahead: set[int] = set()
+    python_ahead: set[int] = set()
+    checked = 0
+    for low in range(0, 0x110000, 0x10000):
+        chars = [
+            chr(cp) for cp in range(low, low + 0x10000) if not 0xD800 <= cp <= 0xDFFF
+        ]
+        tors_lowers = tors.apply_pipeline(chars, lowercase=True)
+        for char, tors_lower in zip(chars, tors_lowers, strict=True):
+            checked += 1
+            py_lower = char.lower()
+            if tors_lower == py_lower:
+                continue
+            assert tors_lower == char or py_lower == char, (
+                f"U+{ord(char):04X}: tors={tors_lower!r} py={py_lower!r}: two conflicting "
+                "case mappings, not a newer table on one side"
+            )
+            if tors_lower == char:
+                python_ahead.add(ord(char))
+            else:
+                rust_ahead.add(ord(char))
+    assert checked == _NON_SURROGATE_CODEPOINTS
+    if int(unicodedata.unidata_version.split(".")[0]) <= _MSRV_UCD_MAJOR:
+        assert not python_ahead, (
+            "the interpreter folds a codepoint that tors leaves unchanged on a supported "
+            f"CPython/UCD {unicodedata.unidata_version} leg, whose rustc >= 1.90 already "
+            "has UCD 16.0: "
+            + ", ".join(f"U+{cp:04X}" for cp in sorted(python_ahead)[:10])
+        )
+    return frozenset(rust_ahead), frozenset(python_ahead)
+
+
+def test_lowercase_divergences_are_confined_to_codepoints_the_interpreter_does_not_know() -> None:
+    """The exhaustive single-character lowercase pin: wherever tors's fold of a
+    codepoint differs from the running interpreter's ``str.lower``, that
+    interpreter must leave the codepoint unassigned (it is an uppercase letter
+    from a newer UCD that only tors's toolchain knows). Zero divergences on any
+    codepoint the interpreter assigns is the load-bearing per-leg parity
+    guarantee, true on every matrix leg regardless of UCD version, and it fails
+    loudly on a std table defect or a Unicode change that makes tors disagree
+    with an interpreter about a character that interpreter knows.
+
+    The bound is a two-sided corruption guard, not a parity allowance: the
+    residual must stay in the low tens (measured per pairing in the constant's
+    comment), so a table that suddenly starts mis-folding thousands of
+    codepoints fails here as well.
+    """
+    rust_ahead, python_ahead = _lowercase_divergences()
+    assigned_but_divergent = sorted(
+        cp for cp in rust_ahead if unicodedata.category(chr(cp)) != "Cn"
+    )
+    assert not assigned_but_divergent, (
+        "tors folds a codepoint the running interpreter already assigns, differently from "
+        "it: "
+        + ", ".join(f"U+{cp:04X}" for cp in assigned_but_divergent[:10])
+        + f" (tors's std UCD vs {unicodedata.unidata_version})"
+    )
+    total = len(rust_ahead) + len(python_ahead)
+    assert total <= _MAX_SINGLE_CHAR_LOWERCASE_DIVERGENCES, (
+        f"{total} single-character lowercase divergences against UCD "
+        f"{unicodedata.unidata_version} ({len(rust_ahead)} tors-ahead, "
+        f"{len(python_ahead)} interpreter-ahead) exceeds the table-corruption bound: "
+        "a std/crate table defect or a UCD jump; inspect before raising anything"
+    )
+
+
+def test_final_sigma_divergences_are_only_cased_reclassifications() -> None:
+    """The contextual half of the lowercase pin. ``str::to_lowercase`` applies
+    Greek Final_Sigma, so a disagreement about whether a character counts as
+    Cased is invisible on single characters and surfaces only next to a
+    U+03A3. Sweep every interpreter-assigned codepoint as ``c + U+03A3``.
+
+    The stable SpecialCasing rows are checked first, with no adjustment: they
+    exercise the multi-character and context-ignorable paths (U+0130's ``İ``,
+    U+1E9E's ``ẞ``, bare/medial/final sigma, a combining acute inside the sigma
+    context) and must agree outright on every leg.
+
+    Forward legs (toolchain UCD at or ahead of the interpreter's, detected by an
+    empty ``python_ahead``) may diverge only on
+    ``_KNOWN_FORWARD_CASED_RECLASSIFICATIONS``. Reverse legs additionally
+    diverge on codepoints the toolchain has never assigned, so they get a count
+    bound. Every divergence in either direction gets the same structural check:
+    each side's prefix is its own single-character fold, and the trailing
+    characters are valid ``σ``/``ς`` folds. When the base itself agrees, the
+    trailing sigma must flip exactly one way.
+
+    Both halves are guarded against vacuous green: the assigned domain must
+    stay in the hundreds of thousands, and the batching loop must have swept
+    every one of those codepoints.
+    """
+    for text in ("İ", "ẞ", "Σ", "ΑΣ", "ΑΣΑ", "Α\u0301Σ"):
+        assert tors.apply_pipeline([text], lowercase=True)[0] == text.lower(), text
+
+    _, python_ahead = _lowercase_divergences()
+    assigned = [
+        cp
+        for cp in range(0x110000)
+        if not 0xD800 <= cp <= 0xDFFF and unicodedata.category(chr(cp)) != "Cn"
+    ]
+    assert len(assigned) > 280_000
+    divergent: list[tuple[int, str, str]] = []
+    swept = 0
+    for low in range(0, len(assigned), 0x10000):
+        block = assigned[low : low + 0x10000]
+        texts = [chr(cp) + "\u03a3" for cp in block]
+        tors_outs = tors.apply_pipeline(texts, lowercase=True)
+        for cp, text, tors_out in zip(block, texts, tors_outs, strict=True):
+            swept += 1
+            py_out = text.lower()
+            if tors_out != py_out:
+                divergent.append((cp, tors_out, py_out))
+    assert swept == len(assigned)
+
+    if not python_ahead:
+        unexpected = sorted(
+            {cp for cp, _, _ in divergent} - _KNOWN_FORWARD_CASED_RECLASSIFICATIONS
+        )
+        assert not unexpected, (
+            "tors and the running interpreter disagree about Greek Final_Sigma after an "
+            "assigned codepoint that no single-character divergence explains: "
+            + ", ".join(f"U+{cp:04X}" for cp in unexpected[:10])
+        )
+    else:
+        assert len(divergent) <= _MAX_REVERSE_FINAL_SIGMA_DIVERGENCES, (
+            f"{len(divergent)} Final_Sigma divergences on an interpreter-ahead-of-toolchain "
+            "leg: inspect before raising the bound"
+        )
+    for cp, tors_out, py_out in divergent:
+        base = chr(cp)
+        assert tors_out[:-1] == tors.apply_pipeline([base], lowercase=True)[0], (
+            f"U+{cp:04X}: tors's prefix is not its own single-character fold "
+            f"({tors_out!r})"
+        )
+        assert py_out[:-1] == base.lower(), (
+            f"U+{cp:04X}: the interpreter's prefix is not its own single-character fold "
+            f"({py_out!r})"
+        )
+        assert tors_out[-1] in _SIGMA_FOLD and py_out[-1] in _SIGMA_FOLD, (
+            f"U+{cp:04X}: a Final_Sigma divergence must be about the sigma's case form, "
+            f"got tors={tors_out!r} py={py_out!r}"
+        )
+        if cp not in python_ahead:
+            assert {tors_out[-1], py_out[-1]} == _SIGMA_FOLD, (
+                f"U+{cp:04X}: an assigned-and-agreed base must flip exactly one way "
+                f"(tors={tors_out!r} py={py_out!r})"
+            )

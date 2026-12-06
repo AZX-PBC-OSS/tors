@@ -21,10 +21,15 @@ consistency-bearing integer active index), ``y = exp(r*(t - beta))``,
 minimizing ``a``, ties breaking to the lowest token hash (tokens sweep in
 ascending-(hash, weight) order -- the pinned deterministic order). Rows
 are the winner pair ``(hash, t)``, t as its f64 bit pattern; an empty
-multiset is the all-sentinel signature. No random entropy anywhere: the
-same input at the same parameters is the same signature across
-processes, machines, and versions (the fork-safety cell pins the absence
-of per-process state the way test_random.py's TestForkSafety does).
+multiset is the all-sentinel signature. No random entropy anywhere (the
+draws are hash-derived, the seed the only input): the same input at the
+same parameters is the same signature across processes on one build and
+platform (the fork-safety cell pins the absence of per-process state the
+way test_random.py's TestForkSafety does). Not claimed: bit identity
+across platforms or math-library versions -- ``ln``/``exp`` go through
+the platform C math library, which is not required correctly rounded, so
+a 1-ULP difference can cross the ``floor`` of the active index or flip
+the argmin.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ from hypothesis import strategies as st
 
 from loop_harness import assert_bounded, assert_heartbeat_clean
 from reference import (
+    CROSS_UCD_MINHASH_CASES,
     reference_minhash_tokens,
     reference_minhash_weighted_jaccard,
     reference_weighted_minhash_signature,
@@ -98,6 +104,15 @@ class TestOracleDifferential:
         assert weighted_minhash_signature(
             text, num_perm=num_perm, seed=seed
         ) == reference_weighted_minhash_signature(text, num_perm=num_perm, seed=seed)
+
+    @pytest.mark.parametrize(
+        "text",
+        [pytest.param(text, id=case_id) for case_id, text in CROSS_UCD_MINHASH_CASES],
+    )
+    def test_cross_ucd_casefold_rows_match_oracle(self, text: str) -> None:
+        assert weighted_minhash_signature(
+            text, num_perm=1, seed=0
+        ) == reference_weighted_minhash_signature(text, num_perm=1, seed=0)
 
     def test_tricky_rows_match(self) -> None:
         # The rows the random alphabets never draw: CJK scriptio continua,

@@ -86,9 +86,11 @@
 //! # The two spellings
 //!
 //! [`chunk_to_budget`] takes the measurement as a closure over a
-//! `&str` span (the Python binding's callback shape: the closure
-//! re-attaches the GIL per call (see `src/py/chunk_budget.rs`) while
-//! the packing between calls stays detached native work).
+//! `&str` span. Its native half (`prepare`) is split from its
+//! measuring half (`pack`) so a binding can run the O(text) grid and
+//! segmentation under one GIL release and then measure back-to-back
+//! (see `src/py/chunk_budget.rs`); the public spelling pairs them with
+//! [`segmentation_impl::word_bounds`] for the oversized-sentence re-cut.
 //! [`chunk_to_offsets`] takes pre-computed token spans
 //! `(start, end)` codepoint pairs (sorted, non-overlapping; gaps
 //! allowed: untokenized text such as whitespace between tokens simply
@@ -98,7 +100,6 @@
 //! `chunk_to_offsets` binding a single end-to-end `py.detach`.
 
 use crate::segmentation_impl;
-use crate::truncate_impl::char_count;
 
 /// Why a packing call failed: the caller's counter raised (Python; the
 /// binding re-raises the captured exception) or a measured count
@@ -176,6 +177,27 @@ impl<'a> TextSlices<'a> {
             Some(grid) => &self.text[grid[s] as usize..grid[e] as usize],
         }
     }
+
+    /// The text's codepoint length, O(1): the grid already carries one byte
+    /// offset per codepoint, and pure-ASCII text measures its own byte
+    /// length, so packing reads the answer instead of paying a second
+    /// O(text) scan.
+    fn codepoint_len(&self) -> usize {
+        match &self.grid {
+            None => self.text.len(),
+            Some(grid) => grid.len() - 1,
+        }
+    }
+}
+
+/// The O(text) native half of [`chunk_to_budget`], materialized once so a
+/// binding can run it under one GIL release: the codepoint→byte grid and
+/// the UAX #29 sentence segmentation, neither of which touches the
+/// caller's counter. Direct Rust callers go through [`chunk_to_budget`],
+/// which pairs it with [`pack`] in one call.
+pub(crate) struct PreparedPacking<'a> {
+    slices: TextSlices<'a>,
+    sentences: Vec<(usize, usize)>,
 }
 
 /// One packing segment for [`chunk_to_budget`]: a UAX #29 sentence that fits
@@ -233,6 +255,17 @@ struct OffsetSeg {
     right_tok: usize,
 }
 
+/// Run [`chunk_to_budget`]'s native half: the codepoint→byte grid and the
+/// UAX #29 sentence segmentation. Pure native work, so a binding can call
+/// it under a single GIL release before measuring anything.
+pub(crate) fn prepare(text: &str) -> Result<PreparedPacking<'_>, BudgetError> {
+    validate_grid_size(text.len() as u64)?;
+    Ok(PreparedPacking {
+        slices: TextSlices::new(text),
+        sentences: segmentation_impl::sentence_bounds(text),
+    })
+}
+
 /// Callback-spelling packing core: `count` measures one candidate
 /// `&str` span of `text`. Non-whitespace sentence counts of 0 (and
 /// non-empty text where every sentence measures 0) are rejected;
@@ -243,13 +276,35 @@ pub fn chunk_to_budget(
     text: &str,
     max_tokens: u64,
     overlap_tokens: u64,
-    mut count: impl FnMut(&str) -> Result<u64, BudgetError>,
+    count: impl FnMut(&str) -> Result<u64, BudgetError>,
 ) -> Result<Vec<(usize, usize)>, BudgetError> {
-    validate_grid_size(text.len() as u64)?;
+    let prepared = prepare(text)?;
+    pack(
+        &prepared,
+        max_tokens,
+        overlap_tokens,
+        count,
+        segmentation_impl::word_bounds,
+    )
+}
+
+/// [`chunk_to_budget`]'s measuring half: packs the prepared native input
+/// through `count`, re-cutting each oversized sentence with `word_bounds`.
+/// The hook exists so a binding can choose the GIL treatment of each
+/// re-cut (see `src/py/chunk_budget.rs`); the public spelling passes
+/// [`segmentation_impl::word_bounds`] straight through.
+pub(crate) fn pack(
+    prepared: &PreparedPacking<'_>,
+    max_tokens: u64,
+    overlap_tokens: u64,
+    mut count: impl FnMut(&str) -> Result<u64, BudgetError>,
+    mut word_bounds: impl FnMut(&str) -> Vec<(usize, usize)>,
+) -> Result<Vec<(usize, usize)>, BudgetError> {
+    let slices = &prepared.slices;
+    let text = slices.text;
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let slices = TextSlices::new(text);
 
     // Phase A: sentence segments with cached counts; an oversized
     // sentence is re-cut at word boundaries in place (its word
@@ -259,7 +314,7 @@ pub fn chunk_to_budget(
     let mut oversized_runs: Vec<OversizedSentenceRun> = Vec::new();
     let mut any_positive = false;
     let mut first_zero_sentence: Option<(usize, usize)> = None;
-    for (s, e) in segmentation_impl::sentence_bounds(text) {
+    for &(s, e) in &prepared.sentences {
         let sent = slices.slice(s, e);
         let sent_count = count(sent)?;
         if sent_count == 0 {
@@ -274,7 +329,7 @@ pub fn chunk_to_budget(
             any_positive = true;
         }
         if sent_count > max_tokens {
-            let words = segmentation_impl::word_bounds(sent);
+            let words = word_bounds(sent);
             let word_count = words.len();
             if word_count > 0 {
                 let first_seg = segs.len();
@@ -303,14 +358,14 @@ pub fn chunk_to_budget(
         }
     }
     if !any_positive {
-        let (s, e) = first_zero_sentence.unwrap_or((0, char_count(text)));
+        let (s, e) = first_zero_sentence.unwrap_or((0, slices.codepoint_len()));
         return Err(BudgetError::invalid(format!(
             "token_counter returned 0 for a non-empty sentence (codepoints {s}..{e}): \
              at least one sentence must measure at least one token"
         )));
     }
 
-    let total = char_count(text);
+    let total = slices.codepoint_len();
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut si = 0usize;
     let mut fallback_si = 0usize;
@@ -627,7 +682,7 @@ pub fn chunk_to_offsets(
 
     // Phase B: strictly linear two-pointer packing. Both `last_ptr` (chunk end)
     // and `overlap_ptr` (overlap start) advance monotonically across all chunks.
-    let total = char_count(text);
+    let total = slices.codepoint_len();
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut si = 0usize;
     let mut fallback_si = 0usize;

@@ -1209,6 +1209,10 @@ def dedent(text: str) -> str: ...
 # Xms > deadline_ms Yms"). The clock starts at the top of the call: the
 # fence pre-pass and the json.loads fast-path attempt burn the budget too
 # (a fast path that completes past the budget still returns its answer).
+# The parser-internal missing-opening-object-brace probe is metered as well:
+# it checks the clock when it starts and samples it across wide containers
+# and long strings/whitespace/digit runs, so both strict and non-strict
+# probes raise TimeoutError on expiry.
 # It is a DoS backstop for the quadratic parser shapes shared with upstream
 # json_repair (splice rescans and the backslash-run string scan); when a
 # schema is passed it also bounds the schema alignment layer (key-remap
@@ -1220,8 +1224,9 @@ def dedent(text: str) -> str: ...
 # whether or not a deadline is set. The bound is soft (the tight loops
 # sample the clock 1-in-256, re-tightened after every O(n) splice/scan)
 # and bounds CPU time, not native stack growth (runaway continuation
-# recursions are depth-guarded separately). Unset costs nothing on the
-# valid-JSON fast path and one predicted branch per parser dispatch turn
+# recursions are depth-guarded separately). With no deadline, the valid-JSON
+# fast path performs no clock reads (only predictable no-meter branches);
+# the repair parser pays one predicted branch per dispatch turn
 # (~+6% worst-case on a multi-MB skip_json_loads parse); set adds ≤2%.
 # Applies to all three spellings.
 def repair_json(
@@ -2028,18 +2033,19 @@ def chunk_hierarchical(
 # covering partition.
 #
 # GIL note: NOT GIL-free, and not documented as one -- the counter is
-# Python. The packing core runs under one py.detach and re-attaches the
-# GIL per counter call (Python::attach from inside the detach), so the
-# GIL is held only while the counter runs plus O(chunk) argument-string
-# construction, released for all native work between measurements. The
-# loop is schedulable between callbacks when each callback exceeds
-# sys.getswitchinterval() (5ms default) or the native windows between
-# them are substantial; a sub-switch-interval callback on a small text
-# can starve the loop for the whole call (the drop and re-acquire
-# outruns the woken loop thread -- gil_drop_request's fair handoff only
-# fires for callbacks that straddle the interval).
-# tors.aio.chunk_to_budget hops to a thread for the same reason, within
-# that boundary.
+# Python. The O(text) native half (the codepoint grid, the UAX #29
+# sentence segmentation, and each substantial oversized-sentence word
+# re-cut) runs under one py.detach; the counter is then invoked
+# back-to-back under a steadily held GIL (no per-callback detach churn),
+# so a slow counter dominates the call exactly as it would in pure
+# Python. Steady holding is what keeps an event loop schedulable:
+# CPython's own gil_drop_request handoff fires for bytecode counters,
+# and a periodic detached yield at max(2 * sys.getswitchinterval(),
+# 2 ms) covers counters that never enter the eval loop (builtins like
+# len). A counter that releases the GIL itself (blocking I/O, a native
+# extension using Py_BEGIN_ALLOW_THREADS) is schedulable on its own
+# released windows. tors.aio.chunk_to_budget adds the thread hop for
+# callers who cannot block the loop's own thread.
 def chunk_to_budget(
     text: str,
     token_counter: Callable[[str], int],
@@ -2121,12 +2127,16 @@ def chunk_quality(
 
 # GIL note: the whole tokenize (UAX #29 words) + FNV-1a hash + 64-bit vote
 # pass runs GIL-released; a single int return (no marshalling class).
-# Deterministic across processes (FNV-1a, not the per-process-seeded
-# DefaultHasher). Near-duplicate detection: Hamming distance
-# (a ^ b).bit_count(). Measured anchors: single-word edits at document
-# scale move it <= 4 bits, at sentence scale <= 14; unrelated sentences
-# sit >= 23 bits apart. Thresholds are corpus-dependent: calibrate per
-# deployment. Order-invariant (a bag-of-words vote).
+# Deterministic across processes, machines, and platforms within one tors
+# build (FNV-1a, not the per-process-seeded DefaultHasher); the tokenizer
+# reads the crate's UAX #29 segmentation tables plus std's White_Space
+# table, whose Unicode version is the rustc's, so re-baseline a persisted
+# fingerprint on every tors upgrade or rebuild. Near-duplicate detection:
+# Hamming distance (a ^ b).bit_count(). Measured anchors: single-word
+# edits at document scale move it <= 4 bits, at sentence scale <= 14;
+# unrelated sentences sit >= 23 bits apart. Thresholds are
+# corpus-dependent: calibrate per deployment. Order-invariant (a
+# bag-of-words vote).
 def simhash64(text: str) -> int: ...
 
 # GIL note: simhash64's classes exactly: the whole tokenize+hash+vote
@@ -2148,15 +2158,20 @@ def simhash128(text: str) -> int: ...
 # (a_i * x + b_i) mod (2^61 - 1), x the shingle's XXH64 (frozen-spec,
 # deterministic across processes/machines/versions), (a_i, b_i) derived
 # from seed by a pinned SplitMix64 stream. The signature is
-# deterministic given the segmentation tables: identical across
-# processes, machines, and platforms within one tors version, but a
-# release that bumps unicode-segmentation can change signatures (re-
-# fingerprinting every affected document) -- re-baseline persisted
-# signatures/LSH tables on upgrade. The agreement fraction of two
-# signatures estimates their shingle-set Jaccard similarity with standard
-# error sqrt(J(1-J)/num_perm) (~0.044 at 128). Empty text / whitespace
-# only / fewer tokens than shingle_size: every element 2**64 - 1 (the
-# empty-set sentinel, outside the affine range). num_perm in [1, 1024]
+# deterministic given the tokenizer's Unicode tables (the crate's UAX
+# #29 segmentation via unicode-segmentation, plus the Rust toolchain
+# std's White_Space and case folding): identical across processes,
+# machines, and platforms within one tors build, but a build with another
+# rustc or a release that bumps unicode-segmentation can assign,
+# reclassify, or drop a codepoint from a table and so change signatures
+# (re-fingerprinting every affected document) -- re-baseline persisted
+# signatures/LSH tables on every tors upgrade or rebuild (a wheel's rustc
+# UCD is not inspectable from the outside).
+# The agreement fraction of two signatures estimates their shingle-set
+# Jaccard similarity with standard error sqrt(J(1-J)/num_perm) (~0.044
+# at 128). Empty text / whitespace only / fewer tokens than
+# shingle_size: every element 2**64 - 1 (the empty-set sentinel,
+# outside the affine range). num_perm in [1, 1024]
 # and shingle_size >= 1, else ValueError (an in-range value out of
 # bounds); an int outside the i64 range the binding extracts raises
 # OverflowError instead (pyo3, the truncate_to_bounds-identical
@@ -2181,7 +2196,7 @@ def simhash128(text: str) -> int: ...
 # runtime check can catch (rows are opaque ints), so it is a
 # documentation contract. Each engine is deterministic and
 # self-consistent: identical text at identical parameters gives
-# identical rows, forever, within one tors version.
+# identical rows within one tors build.
 #
 # bits is b-bit compression (Li and König, WWW 2010): None (default)
 # returns the full u64 rows, byte-identical to the unmasked output; an
@@ -2260,11 +2275,19 @@ def minhash_jaccard(
 # Jaccard, and minhash_weighted_jaccard is the only estimator that reads
 # these rows. num_perm in [1, 1024] (ValueError; __index__ accepted,
 # bool rejected); seed is any int or None, None meaning the fixed
-# default seed 0 -- no random entropy anywhere, so the same input at the
-# same parameters is the same signature across processes, machines, and
-# versions. Mapping keys must be str and sequence elements str
-# (TypeError otherwise). Cost: O(tokens) hashing to count the multiset
-# plus O(num_perm * distinct_tokens) in the ICWS sweep. GIL: the input
+# default seed 0 -- no random entropy anywhere (the draws are
+# hash-derived), so the same input at the same parameters is the same
+# signature across processes on one build and platform. Not claimed:
+# bit identity across platforms or math-library versions (the engine
+# evaluates ln/exp through the platform C math library, not required
+# correctly rounded, so a 1-ULP difference can cross the floor of the
+# active index t or flip the argmin). A str input also rides the same
+# std/unicode-segmentation table boundary as minhash_signature (stated
+# there with its re-baseline rule); a list or mapping of tokens is
+# weighed exactly as given. Mapping keys
+# must be str and sequence elements str (TypeError otherwise). Cost:
+# O(tokens) hashing to count the multiset plus O(num_perm *
+# distinct_tokens) in the ICWS sweep. GIL: the input
 # walk and validation under the GIL, the count + sweep pass under one
 # detach, then the 2*num_perm-element int list.
 def weighted_minhash_signature(

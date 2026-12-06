@@ -520,6 +520,38 @@ fn scrub_folded_covers_non_ascii_fragments_at_credential_boundaries() {
 }
 
 #[test]
+fn folded_scans_are_monotonic_over_the_raw_scan() {
+    // Folding drops whitespace and invisibles, so it can destroy the token
+    // boundary the raw scan relied on. Detection must still see the raw match:
+    // what `scrub` redacts, `scrub_folded` redacts too.
+    let redactor = compiled(json!({"rules": [{
+        "kind": "builtin", "name": "jwt", "builtin": "log:jwt_tokens"
+    }]}));
+    let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{}", "A".repeat(43));
+    for (text, expected) in [
+        (format!("x\t{jwt}"), "x\t***"),
+        (format!("x\u{200B}{jwt}"), "x\u{200B}***"),
+    ] {
+        assert_eq!(redactor.scrub(&text).expect("a plain scan"), expected);
+        for mode in ["renderless", "ascii_printable"] {
+            assert!(
+                redactor
+                    .contains_folded(&text, Some(mode), None, None, &[])
+                    .expect("a folded scan"),
+                "contains_folded missed a raw match under {mode}"
+            );
+            assert_eq!(
+                redactor
+                    .scrub_folded(&text, Some(mode), None, None, &[])
+                    .expect("a folded scan"),
+                expected,
+                "scrub_folded missed a raw match under {mode}"
+            );
+        }
+    }
+}
+
+#[test]
 fn scrub_folded_detects_nfkc_lookalikes_and_folds_the_ideographic_full_stop() {
     let redactor = compiled(json!({"rules": [{
         "kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,

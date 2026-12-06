@@ -36,9 +36,11 @@ The properties pinned here:
 - GIL honesty: ``chunk_to_offsets`` passes the heartbeat budgets (its
   whole native pass is one ``py.detach``); ``chunk_to_budget`` is
   honestly NOT GIL-free (its counter is Python) and what IS true is
-  pinned here: the per-callback GIL handoffs keep the loop schedulable
-  between callbacks, including under counters that release the GIL
-  themselves or re-enter tors. The family's harness cells live in
+  pinned here: the counter runs under a steadily held GIL between
+  detached native passes, so the loop stays schedulable on the
+  interpreter's own terms (bounded by a small multiple of its switch
+  interval), including under counters that release the GIL themselves or
+  re-enter tors. The family's harness cells live in
   ``tests/test_gil_release.py``.
 
 Adversarial coverage beyond the base contract:
@@ -1694,39 +1696,28 @@ def test_gil_offsets_extraction_band_at_one_span_per_codepoint() -> None:
 # its_callbacks pins "the worst gap tracks the callbacks themselves, never
 # the whole call" with a busy counter time-budgeted at ~3x the GIL switch
 # interval per call, so every callback stays above sys.getswitchinterval()
-# (0.005s) on any supported interpreter. The mechanism: with a
-# callback-dominated wall on a small text (microsecond detach windows), a
-# callback shorter than the switch interval starves the event loop for the
-# WHOLE call (the worker drops and re-acquires the GIL faster than the
-# woken loop thread can take it, and gil_drop_request only fires for
-# callbacks that straddle the interval), while callbacks of ~8ms and up
-# measure a clean 3-6% worst gap. The Rust code's GIL claim itself holds
-# (detach-between-callbacks is real; the 8/16ms cells and the
-# fast-counter cell all pass): the loop is schedulable BETWEEN callbacks
-# for callback-dominated calls when each callback exceeds the switch
-# interval or the native windows between them are substantial, and the
-# sub-switch-interval starvation is the honest boundary documented on
-# every surface (docs/api.md, the .pyi, tors/aio.py, the binding
-# docstrings). The green cell below pins the qualified claim's own
-# boundary: super-interval callbacks on a small text are schedulable
-# between. The sub-interval shape is NOT asserted in either direction
-# (starvation is a timing property of the interpreter, not a contract);
-# it lives in the docs.
+# (0.005s) on any supported interpreter. The mechanism: the GIL is held
+# steadily across the back-to-back callbacks, so a callback that straddles
+# the switch interval sees CPython's fair handoff (gil_drop_request) fire
+# inside its own eval loop and yields; callbacks of ~8ms and up measure a
+# clean 3-6% worst gap. A detach/re-attach per callback, by contrast, bumps
+# switch_number faster than a waiting thread can escalate and starves the
+# loop for the whole pass; that regression is pinned by
+# test_gil_release.py's sub-interval cell. The green cell below pins the
+# super-interval side: callbacks above the switch interval on a small text
+# are schedulable between.
 
 
 @pytest.mark.timing
 def test_loop_schedulable_between_callbacks_above_the_switch_interval() -> None:
-    """The qualified claim's own boundary. A GIL-held callback
+    """The super-interval side of the band. A GIL-held callback
     time-budgeted at ~3x ``sys.getswitchinterval()`` (so it stays above
     the interval on every supported interpreter) straddles the interval
-    and fires ``gil_drop_request``'s fair handoff, so the loop stays
-    schedulable between callbacks on a SMALL text too: the worst gap
-    tracks the callbacks, never the whole call. The sub-switch-interval
-    caveat (a fast GIL-held callback on a small text CAN starve the loop
-    for the whole call) is the documented boundary (docs/api.md, the
-    ``.pyi``, and the binding docstrings), deliberately not asserted
-    here in either direction: it is a timing property of the
-    interpreter, not a contract."""
+    and fires ``gil_drop_request``'s fair handoff from its own eval loop,
+    so the loop stays schedulable between callbacks on a SMALL text too:
+    the worst gap tracks the callbacks, never the whole call. The
+    sub-switch-interval side (a fast bytecode counter must still hand off)
+    is pinned by ``tests/test_gil_release.py``'s sub-interval cell."""
 
     def busy(s: str) -> int:
         deadline = time.monotonic() + 3 * sys.getswitchinterval()
@@ -1798,13 +1789,14 @@ def _assert_run_clean(measured: tuple[float, float], k: int, runs: int) -> None:
 @pytest.mark.timing
 @pytest.mark.parametrize("interval", [0.001, 0.05])
 def test_heartbeat_budget_is_derived_from_switchinterval_at_runtime(interval: float) -> None:
-    """ATTACK: the 3x multiplier must be computed from
-    sys.getswitchinterval() AT RUNTIME. Monkeypatch the interval to 1ms
-    and 50ms and re-run the heartbeat cell: it must still pass. If the
-    3x were hardcoded in milliseconds (a 15ms constant), the 50ms run
-    would put every callback far BELOW the interval -- the exact
-    sub-interval starvation shape the cell claims to be above -- and
-    fail here."""
+    """The cells' busy counter budgets every call at 3x
+    ``sys.getswitchinterval()`` computed AT RUNTIME, and the binding derives
+    its periodic yield cadence from the same live value. Re-run the
+    heartbeat cell with the interval monkeypatched to 1ms and 50ms: it must
+    still pass. A budget or cadence hardcoded in milliseconds (a 15ms call,
+    a 10ms cadence) would be several times off the interval at one of these
+    settings, and the cell would report a starved loop instead of tracking
+    the interpreter's own scheduler."""
     old = sys.getswitchinterval()
     sys.setswitchinterval(interval)
     try:

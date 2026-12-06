@@ -26,7 +26,6 @@ import math
 import random
 import subprocess
 import sys
-import unicodedata
 from fractions import Fraction
 from itertools import product
 from math import nextafter
@@ -40,6 +39,11 @@ from hypothesis import strategies as st
 import tors
 import tors.aio
 from loop_harness import assert_bounded
+from reference import (
+    _WHITESPACE,
+    CROSS_UCD_CASEFOLD_PAIRS,
+    reference_char_fold,
+)
 
 _TEXT = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N", "Zs", "P"), max_codepoint=0x2FFF),
@@ -591,26 +595,24 @@ print(f"PEAK|{_kib}|{_src}")
 """
 
 
-# The pure-Python oracles (independent of the new core by construction)
+# The pure-Python oracles (independent of the near-dup core by construction)
 # ---------------------------------------------------------------------------
+# The one shared input, the case fold, comes from ``reference_char_fold``:
+# both sides of a fold must ride the same Unicode tables (Rust ``std``'s, not
+# the interpreter's ``unicodedata``), and ``tests/test_parity.py`` pins those
+# tables exhaustively. Tokenization rides ``tors.word_bounds`` as documented
+# below; exact token-tuple shingling and the partition sweep are reimplemented
+# here, while fingerprint hashing delegates to ``tors.simhash64`` and
+# ``tors.minhash_signature``.
 
 # The Unicode White_Space property (PropList.txt) — what Rust's
-# `char::is_whitespace` matches. Python's `str.isspace()` is deliberately
+# `char::is_whitespace` matches, as transcribed in ``reference._WHITESPACE``
+# (the single source of truth, pinned exhaustively by
+# ``tests/test_minhash.py``). Python's `str.isspace()` is deliberately
 # NOT used: it also reports C0 U+001C..U+001F as whitespace, which the
 # White_Space property does not, so an `isspace` oracle would diverge from
 # the tokenizer on those (a divergence this battery pins by including
 # U+001C in the corpus).
-_WHITE_SPACE = frozenset(
-    [*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B),
-     0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
-)
-
-
-def fold(text: str) -> str:
-    """The grounding layer's matching form: per-character lowercase
-    (NEVER ``str.lower()`` on the whole string — that applies the Greek
-    final-sigma context rule the core does not), then NFC."""
-    return unicodedata.normalize("NFC", "".join(ch.lower() for ch in text))
 
 
 def real_tokens(text: str) -> list[str]:
@@ -619,7 +621,7 @@ def real_tokens(text: str) -> list[str]:
     return [
         text[s:e]
         for s, e in tors.word_bounds(text)
-        if not all(ord(ch) in _WHITE_SPACE for ch in text[s:e])
+        if not all(ch in _WHITESPACE for ch in text[s:e])
     ]
 
 
@@ -627,7 +629,7 @@ def shingle_tuples(text: str, width: int) -> set[tuple[str, ...]]:
     """Exact token-tuple shingle set: no hashing, no 64-bit truncation."""
     if width <= 0:
         return set()
-    toks = [fold(t) for t in real_tokens(text)]
+    toks = [reference_char_fold(t) for t in real_tokens(text)]
     if len(toks) < width:
         return set()
     return {tuple(toks[i : i + width]) for i in range(len(toks) - width + 1)}
@@ -665,7 +667,13 @@ def oracle_pair_dup(a: str, b: str, threshold: float, method: str) -> bool:
     reproducing the empty-set conventions explicitly."""
     if method == "simhash":
         max_bits = int((1.0 - threshold) * 64)  # floor for t in [0, 1]
-        return oracle_hamming(tors.simhash64(fold(a)), tors.simhash64(fold(b))) <= max_bits
+        return (
+            oracle_hamming(
+                tors.simhash64(reference_char_fold(a)),
+                tors.simhash64(reference_char_fold(b)),
+            )
+            <= max_bits
+        )
     if method == "shingle":
         sa, sb = shingle_tuples(a, 3), shingle_tuples(b, 3)
         if not sa and not sb:
@@ -674,8 +682,12 @@ def oracle_pair_dup(a: str, b: str, threshold: float, method: str) -> bool:
             return threshold == 0.0
         return len(sa & sb) / len(sa | sb) >= threshold
     if method == "minhash":
-        sa = tors.minhash_signature(fold(a), num_perm=128, shingle_size=3, seed=0)
-        sb = tors.minhash_signature(fold(b), num_perm=128, shingle_size=3, seed=0)
+        sa = tors.minhash_signature(
+            reference_char_fold(a), num_perm=128, shingle_size=3, seed=0
+        )
+        sb = tors.minhash_signature(
+            reference_char_fold(b), num_perm=128, shingle_size=3, seed=0
+        )
         return sum(x == y for x, y in zip(sa, sb, strict=True)) / 128 >= threshold
     raise AssertionError(method)
 
@@ -1073,12 +1085,18 @@ class TestShingleOracleDifferential:
             assert (
                 tors.dedup_near_dup([a, b], threshold=1.0, method="shingle")["kept"] == [0]
             ) == expected, (a, b)
-            sim_expected = tors.simhash64(fold(a)) == tors.simhash64(fold(b))
+            sim_expected = tors.simhash64(reference_char_fold(a)) == tors.simhash64(
+                reference_char_fold(b)
+            )
             assert (
                 tors.dedup_near_dup([a, b], threshold=1.0, method="simhash")["kept"] == [0]
             ) == sim_expected, (a, b)
-            sig_a = tors.minhash_signature(fold(a), num_perm=128, shingle_size=3, seed=0)
-            sig_b = tors.minhash_signature(fold(b), num_perm=128, shingle_size=3, seed=0)
+            sig_a = tors.minhash_signature(
+                reference_char_fold(a), num_perm=128, shingle_size=3, seed=0
+            )
+            sig_b = tors.minhash_signature(
+                reference_char_fold(b), num_perm=128, shingle_size=3, seed=0
+            )
             assert (
                 tors.dedup_near_dup([a, b], threshold=1.0, method="minhash")["kept"] == [0]
             ) == (sig_a == sig_b), (a, b)
@@ -1180,6 +1198,37 @@ class TestShingleWidthExtremes:
 
 
 class TestDedupOracleDifferential:
+    @pytest.mark.parametrize(
+        ("upper", "lower"),
+        [
+            pytest.param(upper, lower, id=case_id)
+            for case_id, upper, lower in CROSS_UCD_CASEFOLD_PAIRS
+        ],
+    )
+    def test_cross_ucd_casefold_pairs_match_oracle(self, upper: str, lower: str) -> None:
+        assert tors.shingle_jaccard(upper, lower, width=1) == oracle_jaccard(upper, lower, 1)
+        assert tors.shingle_dice(upper, lower, width=1) == oracle_dice(upper, lower, 1)
+        assert tors.dedup_near_dup([upper, lower], threshold=1.0, method="simhash") == oracle_dedup(
+            [upper, lower], 1.0, "simhash"
+        )
+        assert tors.dedup_near_dup(
+            [f"{upper} a b", f"{lower} a b"], threshold=1.0, method="shingle"
+        ) == oracle_dedup([f"{upper} a b", f"{lower} a b"], 1.0, "shingle")
+
+    @pytest.mark.parametrize("method", _METHODS)
+    def test_final_sigma_pair_merges_under_per_character_fold(self, method: str) -> None:
+        # Greek Final_Sigma discriminates the fold POLICY. Per-character
+        # ``char::to_lowercase`` (the crate's fold) lowers the trailing U+03A3
+        # to medial U+03C3 whatever precedes it, so both texts fold to
+        # "ασ x y" and merge; the contextual ``str::to_lowercase`` rule a
+        # regression would reintroduce folds "ΑΣ x y" to "ας x y" and the pair
+        # stops merging under all three engines.
+        assert tors.dedup_near_dup(["ΑΣ x y", "Ασ x y"], threshold=1.0, method=method) == {
+            "kept": [0],
+            "dropped": [1],
+            "groups": [[0, 1]],
+        }, method
+
     @pytest.mark.parametrize("method", _METHODS)
     def test_adversarial_corpora_match_the_naive_reference_exactly(self, method: str) -> None:
         corpora = [
@@ -1275,7 +1324,10 @@ class TestThresholdExtremesAndBoundaries:
         assert tors.dedup_near_dup([base, upper], threshold=1.0, method="simhash")["kept"] == [0]
         # And a differing fingerprint does NOT merge at 1.0.
         other = "a completely different document about volcanic rock"
-        d = tors.simhash_distance(tors.simhash64(fold(base)), tors.simhash64(fold(other)))
+        d = tors.simhash_distance(
+            tors.simhash64(reference_char_fold(base)),
+            tors.simhash64(reference_char_fold(other)),
+        )
         if d > 0:
             kept = tors.dedup_near_dup([base, other], threshold=1.0, method="simhash")["kept"]
             assert kept == [0, 1]
@@ -1287,7 +1339,9 @@ class TestThresholdExtremesAndBoundaries:
         # exactly 127/128.
         a = "the lighthouse keeper walked the stone steps"
         assert tors.dedup_near_dup([a, a], threshold=1.0, method="minhash")["kept"] == [0]
-        sig_a = tors.minhash_signature(fold(a), num_perm=128, shingle_size=3, seed=0)
+        sig_a = tors.minhash_signature(
+            reference_char_fold(a), num_perm=128, shingle_size=3, seed=0
+        )
         assert len(set(sig_a)) > 64  # sanity: the corpus fixture is not degenerate
 
 
@@ -1661,7 +1715,7 @@ class TestDedupWidthMixingAndTokenFree:
         vocab = [f"w{i}" for i in range(60)]
         for _ in range(20_000):
             text = " ".join(rng.choice(vocab) for _ in range(rng.randint(1, 6)))
-            assert tors.simhash64(fold(text)).bit_count() > 6, text
+            assert tors.simhash64(reference_char_fold(text)).bit_count() > 6, text
 
     def test_fewer_tokens_than_the_width_is_token_free_only_for_the_shingle_method(self) -> None:
         # A 2-token text has an EMPTY trigram set (the empty-set convention)

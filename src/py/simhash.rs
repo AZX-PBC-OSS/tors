@@ -8,16 +8,20 @@ use crate::simhash_impl;
 /// DefaultHasher (a fingerprint that changes between runs breaks every
 /// cross-run/cross-machine dedupe use); each of the 64 bits is voted ±1
 /// across the tokens, and the bit is set iff the vote is positive (ties → 0).
-/// This gives near-duplicate detection that `finalize`'s exact hash cannot
-/// answer: Hamming distance `(a ^ b).bit_count()` grows slowly with edit
-/// distance, so near-dupes cluster within a few bits. Interpretation
-/// guidance is corpus-dependent and must be calibrated per deployment. The
-/// measured anchors (pinned in `src/simhash_impl.rs`'s tests):
-/// single-word edits at document scale (95-word bases) move the fingerprint
-/// ≤ 4 bits; at sentence scale (8-12-word bases) ≤ 14 bits; unrelated
-/// sentences sit ≥ 23 bits apart. Order-invariant: a bag-of-words vote, so
-/// permuted word order gives the same fingerprint (pinned). Empty or
-/// whitespace-only text → 0.
+/// Deterministic across processes, machines, and platforms within one tors
+/// build (FNV-1a has no per-process seed); the tokenizer reads the crate's
+/// UAX #29 segmentation tables plus std's `White_Space` table, whose
+/// Unicode version is the rustc's, so re-baseline a persisted fingerprint
+/// on every tors upgrade or rebuild. This gives near-duplicate detection
+/// that `finalize`'s exact hash cannot answer: Hamming distance
+/// `(a ^ b).bit_count()` grows slowly with edit distance, so near-dupes
+/// cluster within a few bits. Interpretation guidance is corpus-dependent
+/// and must be calibrated per deployment. The measured anchors (pinned in
+/// `src/simhash_impl.rs`'s tests): single-word edits at document scale
+/// (95-word bases) move the fingerprint ≤ 4 bits; at sentence scale
+/// (8-12-word bases) ≤ 14 bits; unrelated sentences sit ≥ 23 bits apart.
+/// Order-invariant: a bag-of-words vote, so permuted word order gives the
+/// same fingerprint (pinned). Empty or whitespace-only text → 0.
 ///
 /// GIL model: the whole tokenize+hash+vote pass under `py.detach`, then a
 /// single int return (no marshalling class, the `grapheme_count` extreme
@@ -36,10 +40,12 @@ pub fn simhash64(py: Python<'_>, text: &str) -> u64 {
 /// sentence scale 20 vs 14). The separation between the near-dup band and
 /// the unrelated floor widens, which is the property a corpus whose
 /// 64-bit bands overlap needs. Same contract otherwise:
-/// deterministic across processes (FNV-1a), order-invariant (a
-/// bag-of-words vote), empty/whitespace-only text → 0, `(a ^
-/// b).bit_count()` at the call site for the distance; thresholds are
-/// corpus-dependent, calibrated per deployment.
+/// deterministic across processes, machines, and platforms within one tors
+/// build (FNV-1a; the same table boundary and re-baseline rule as
+/// `simhash64`), order-invariant (a bag-of-words vote),
+/// empty/whitespace-only text → 0, `(a ^ b).bit_count()` at the call site
+/// for the distance; thresholds are corpus-dependent, calibrated per
+/// deployment.
 ///
 /// GIL model: the `simhash64` classes exactly. The whole
 /// tokenize+hash+vote pass under `py.detach`, then a single int return.

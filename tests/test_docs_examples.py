@@ -662,6 +662,15 @@ class TestCompiledRedactorExamples:
             == "***"
         )
 
+    def test_jwt_monotonic_folded_example(self) -> None:
+        # docs/api.md's scrub_folded monotonicity example, both literals
+        # pinned: the renderless fold drops the tab, so the raw lane is what
+        # keeps the boundary that makes the JWT a token.
+        jwt_rules = tors.CompiledRedactor([tors.Rule.builtin("jwt", "log:jwt_tokens")])
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A" * 43
+        assert jwt_rules.scrub("x\t" + jwt) == "x\t***"
+        assert jwt_rules.scrub_folded("x\t" + jwt, mode="renderless") == "x\t***"
+
     def test_cennan_contains_folded_example(self) -> None:
         cennan = tors.CompiledRedactor(
             [

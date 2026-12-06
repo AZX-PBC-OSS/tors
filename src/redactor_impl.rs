@@ -85,10 +85,16 @@
 //! `scrub_folded` runs that pipeline per stage: fold the stage input, detect
 //! over the folded text, map candidates back to the stage input's offsets,
 //! and only then filter, resolve and splice — so an evasion fold can reveal a
-//! secret but can never rewrite unrelated output. An identity fold skips the
-//! offset tables, but later stages still refold: an earlier replacement can
-//! introduce a scalar the argument did not carry.
-//! `contains_folded` is the same fold-then-detect lane answering only the
+//! secret but can never rewrite unrelated output. Detection is the union of
+//! that folded lane and a direct scan of the stage input, because a fold is
+//! lossy: it drops whitespace, controls, and invisible scalars and expands
+//! NFKC sequences, any of which can be the boundary, separator, or
+//! validator-clean span the raw text relied on. The folded scans are
+//! therefore monotonic over the raw ones — a fold can reveal a match, never
+//! hide one. An identity fold skips the offset tables and the second lane,
+//! but later stages still refold: an earlier replacement can introduce a
+//! scalar the argument did not carry.
+//! `contains_folded` is the same fold-then-detect union answering only the
 //! fire predicate: one fold serves every stage, because a stage that fires
 //! nothing splices nothing.
 //!
@@ -2699,6 +2705,10 @@ impl CompiledRedactor {
     /// [`Self::scrub`]; an unrelated non-ASCII scalar therefore cannot turn
     /// off stage ordering. Every splice targets the stage's input text, so an
     /// evasion fold can reveal a secret but can never rewrite other bytes.
+    ///
+    /// Detection unions the folded lane with a direct scan of the same stage
+    /// input, so this is monotonic over [`Self::scrub`]: every match the raw
+    /// scan finds survives the fold, and a fold can only reveal more.
     pub fn scrub_folded<'a>(
         &self,
         text: &'a str,
@@ -2768,30 +2778,7 @@ impl CompiledRedactor {
         fired: &mut usize,
         mask: PrintabilityMask<'_>,
     ) -> Result<(Option<String>, Vec<usize>)> {
-        let folded_text = folded.text.as_ref();
-        // Validators read the ORIGINAL capture. Build the offset tables on
-        // the first candidate, then map and filter during enumeration so a
-        // rejected segment cannot spend a span that hides a valid overlap.
-        let mut mapper = None;
-        let mut scan = ValidatorScan::default();
-        let mut surviving = Vec::new();
-        for (index, rule) in self.rules.iter().enumerate() {
-            if rule.stage != stage {
-                continue;
-            }
-            let mut covered = 0usize;
-            let mut keep = |candidate: &Candidate| {
-                let mapped = mapper
-                    .get_or_insert_with(|| FoldedMapper::new(text, &folded))
-                    .map(candidate);
-                let verdict = self.filter_uncontained(&mapped, text, &mut scan, &mut covered);
-                if verdict == Verdict::Keep {
-                    surviving.push(mapped);
-                }
-                verdict
-            };
-            let _ = rule_candidates(rule, index, folded_text, &self.salt, &mut keep);
-        }
+        let surviving = self.stage_candidates(text, stage, &folded);
         if surviving.is_empty() {
             // No splice means the next stage sees the same text AND the same
             // mask; dropping it here would make a later-stage secret visible
@@ -2827,16 +2814,109 @@ impl CompiledRedactor {
         Ok((Some(out), carried))
     }
 
+    /// One stage's surviving candidates, in ORIGINAL `text` byte coordinates:
+    /// the union of the folded lane and the raw lane.
+    ///
+    /// A mutated fold is lossy — it drops whitespace, controls, and invisible
+    /// scalars and expands NFKC sequences — so it can destroy the token
+    /// boundary, rule separator, or validator-clean span the raw text relied
+    /// on (`"x\t<jwt>"`, `"™<jwt>"`, `"\t4111111111111111"` under
+    /// `renderless`). Scanning only the folded text would let a fold hide a
+    /// match `scrub` finds; running both lanes is what makes the folded scans
+    /// monotonic over the raw ones. An identity fold runs one lane only: its
+    /// own bytes are the raw bytes.
+    fn stage_candidates(
+        &self,
+        text: &str,
+        stage: u8,
+        folded: &fold_impl::Folded<'_>,
+    ) -> Vec<Candidate> {
+        let mutated = folded.origins.is_some();
+        // Validators read the ORIGINAL capture. Build the offset tables on
+        // the first folded candidate, then map and filter during enumeration
+        // so a rejected segment cannot spend a span that hides a valid
+        // overlap.
+        let mut mapper = None;
+        let mut scan = ValidatorScan::default();
+        let mut surviving = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.stage != stage {
+                continue;
+            }
+            if mutated {
+                let mapper = &mut mapper;
+                self.collect_lane_survivors(
+                    rule,
+                    index,
+                    folded.text.as_ref(),
+                    |candidate| {
+                        mapper
+                            .get_or_insert_with(|| FoldedMapper::new(text, folded))
+                            .map(candidate)
+                    },
+                    text,
+                    &mut scan,
+                    &mut surviving,
+                );
+            }
+            // Raw lane with its own contained-candidate cursor: a later-offset
+            // folded survivor must not suppress an earlier-offset raw match, or
+            // vice versa. Exact `(span, rule)` ties between the two lanes are
+            // broken by capture width in `beats`, independent of lane order.
+            self.collect_lane_survivors(
+                rule,
+                index,
+                text,
+                |candidate| *candidate,
+                text,
+                &mut scan,
+                &mut surviving,
+            );
+        }
+        surviving
+    }
+
+    /// Collect one rule's survivors from one lane into `out`. `source` is the
+    /// lane's text and `map` translates its candidate spans into `text`'s byte
+    /// coordinates, so the allowlist and validator filters read the ORIGINAL
+    /// bytes in either lane — the raw lane's candidates are already in those
+    /// coordinates, which is why its map is the identity.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_lane_survivors(
+        &self,
+        rule: &CompiledRule,
+        index: usize,
+        source: &str,
+        mut map: impl FnMut(&Candidate) -> Candidate,
+        text: &str,
+        scan: &mut ValidatorScan,
+        out: &mut Vec<Candidate>,
+    ) {
+        let mut covered = 0usize;
+        let mut keep = |candidate: &Candidate| {
+            let mapped = map(candidate);
+            let verdict = self.filter_uncontained(&mapped, text, scan, &mut covered);
+            if verdict == Verdict::Keep {
+                out.push(mapped);
+            }
+            verdict
+        };
+        let _ = rule_candidates(rule, index, source, &self.salt, &mut keep);
+    }
+
     /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
     /// fire predicate without the splice: `fold_fullstop` and `max_chars` are
     /// enforced exactly as there, and the first surviving candidate answers.
     ///
     /// The fold runs once for stages `0..=3`: no surviving candidate means no
     /// stage spliced, so every later stage would fold the same bytes. The
-    /// offset map is built on the first candidate only, and that candidate is
-    /// mapped back onto the ORIGINAL `text` before its allowlist/validator
-    /// filter runs, so a validator that rejects on the original capture
-    /// answers `false` here exactly as it does in `scrub_folded`.
+    /// offset map is built on the first folded candidate only, and a
+    /// candidate is mapped back onto the ORIGINAL `text` before its
+    /// allowlist/validator filter runs, so a validator that rejects on the
+    /// original capture answers `false` here exactly as it does in
+    /// `scrub_folded`. An identity fold asks the direct predicate, and a
+    /// mutated fold asks it first: a raw match answers before the folded lane
+    /// runs, and only a clean raw scan pays for the fold-revealed lane.
     pub fn contains_folded(
         &self,
         text: &str,
@@ -2862,10 +2942,15 @@ impl CompiledRedactor {
         let folded =
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
                 .map_err(RedactorError::from_fold)?;
-        if folded.text.as_ref() == text {
+        if folded.origins.is_none() {
             // The identity fold: folded and original coordinates coincide, so
             // the direct fire predicate answers with no offset tables.
             return Ok(self.contains(text));
+        }
+        if self.contains(text) {
+            // The raw lane fires, so the union fires: answer before building
+            // the offset tables or scanning the folded text.
+            return Ok(true);
         }
         let folded_text = folded.text.as_ref();
         let mut mapper = None;
@@ -3099,8 +3184,9 @@ fn order_by_key(keys: &[usize]) -> Vec<usize> {
 /// Group overlapping candidates within one stage into fail-closed unions.
 fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> {
     // Start order only: the cluster below merges every equal-start and
-    // overlapping candidate, and `beats` is a total order, so the winner
-    // does not depend on the order inside a start.
+    // overlapping candidate, and `beats` breaks ties fail-closed down to
+    // capture width (`order_by_key` is also a stable sort, so identical-rank
+    // candidates stay deterministic).
     let starts: Vec<usize> = candidates.iter().map(|c| c.start).collect();
     let order = order_by_key(&starts);
     let mut out: Vec<Resolved> = Vec::new();
@@ -3130,8 +3216,16 @@ fn resolve(candidates: Vec<Candidate>, rules: &[CompiledRule]) -> Vec<Resolved> 
 }
 
 /// The winning candidate's ranking: priority desc, original span length
-/// desc, original start asc, rule index asc.
+/// desc, original start asc, rule index asc, capture length desc.
+/// Capture length breaks exact `(span, rule)` ties between the folded and
+/// raw lanes fail-closed: whichever lane's capture covers more original
+/// bytes wins (whether the folded lane absorbed a fold-dropped separator or
+/// the raw lane kept a scalar that NFKC folded into a separator).
 fn beats(candidate: &Candidate, current: &Candidate, rules: &[CompiledRule]) -> bool {
+    let cap_len = |c: &Candidate| {
+        c.cap
+            .map_or(c.end - c.start, |(start, end)| end.saturating_sub(start))
+    };
     let a = &rules[candidate.rule];
     let b = &rules[current.rule];
     let rank_a = (
@@ -3139,12 +3233,14 @@ fn beats(candidate: &Candidate, current: &Candidate, rules: &[CompiledRule]) -> 
         candidate.end - candidate.start,
         std::cmp::Reverse(candidate.start),
         std::cmp::Reverse(candidate.rule),
+        cap_len(candidate),
     );
     let rank_b = (
         b.priority,
         current.end - current.start,
         std::cmp::Reverse(current.start),
         std::cmp::Reverse(current.rule),
+        cap_len(current),
     );
     rank_a > rank_b
 }
@@ -5943,13 +6039,13 @@ mod tests {
         assert_eq!(
             redactor
                 .scrub_folded(
-                    "host/v1/ｆile.py",
+                    "host/v1/sub/ｆile.py",
                     fold_impl::Mode::AsciiPrintable,
                     false,
                     None,
                 )
                 .expect("folded scan runs"),
-            "host/v1/ｆile.py"
+            "host/v1/sub/ｆile.py"
         );
         assert_eq!(
             redactor
@@ -5961,6 +6057,47 @@ mod tests {
                 )
                 .expect("folded scan runs"),
             "host***"
+        );
+        // The exemption is per lane: a folded `Skip` never suppresses a match
+        // the raw lane found, so a fold that fuses an exempt path with a live
+        // one cannot exempt the live one. Dropping the line break must
+        // redact `/var/secret`, not exempt both paths through one region.
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "/v1/ok\n/var/secret",
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "/v1/ok\n***"
+        );
+        #[cfg(feature = "fold")]
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "/v1/ok\n/var/secret",
+                    fold_impl::Mode::NfkcRenderless,
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "/v1/ok\n***"
+        );
+        // The same narrowing where the fold reunites a path the raw text
+        // splits: the raw `/v1` fragment is redacted rather than exempted by
+        // the folded region that starts with it.
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "host/v1/ｆile.py",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None,
+                )
+                .expect("folded scan runs"),
+            "host***/ｆile.py"
         );
     }
 
@@ -6476,6 +6613,27 @@ mod tests {
             != text
     }
 
+    /// Every fold mode this build accepts.
+    fn fold_modes() -> Vec<fold_impl::Mode> {
+        #[cfg(feature = "fold")]
+        const NFKC: &[fold_impl::Mode] = &[
+            fold_impl::Mode::NfkcInvisible,
+            fold_impl::Mode::NfkcRenderless,
+        ];
+        #[cfg(not(feature = "fold"))]
+        const NFKC: &[fold_impl::Mode] = &[];
+        [
+            &[
+                fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+                fold_impl::Mode::Strip(fold_impl::StripMode::DefaultIgnorable),
+                fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                fold_impl::Mode::AsciiPrintable,
+            ][..],
+            NFKC,
+        ]
+        .concat()
+    }
+
     #[test]
     fn contains_folded_matches_scrub_folded_across_modes_and_stages() {
         let mut sk = prefix("sk", &["sk-"], 4);
@@ -6646,6 +6804,228 @@ mod tests {
                 .contains_folded(fullwidth, fold_impl::Mode::NfkcInvisible, true, None)
                 .expect("runs")
         );
+    }
+
+    #[test]
+    fn folded_scan_is_monotonic_over_raw_scan_across_boundary_dropping_modes() {
+        let jwt_redactor = compile(vec![rule(
+            "jwt_tokens",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Log(LogRule::JwtTokens),
+            },
+        )]);
+        let aws_redactor = compile(vec![rule(
+            "aws_access_key",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Secret(SecretRules::AWS_ACCESS_KEY),
+            },
+        )]);
+        let gh_redactor = compile(vec![rule(
+            "github_token",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Secret(SecretRules::GITHUB_TOKEN),
+            },
+        )]);
+        let mut luhn_card = rule(
+            "card",
+            RuleSpecKind::Segment {
+                segments: vec![run(Charset::Digits, 16, Some(16))],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        luhn_card.validator = Some(Validator::Luhn);
+        let luhn_redactor = compile(vec![luhn_card]);
+
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{}", "A".repeat(43));
+        let gh = format!("ghp_{}", "a".repeat(36));
+
+        let cases: Vec<(&CompiledRedactor, String, &str)> = vec![
+            (&jwt_redactor, format!("x\t{jwt}"), "x\t***"),
+            (
+                &aws_redactor,
+                "label\nAKIAIOSFODNN7EXAMPLE".to_owned(),
+                "label\n***",
+            ),
+            (&gh_redactor, format!("foo\u{00a0}{gh}"), "foo\u{00a0}***"),
+            (&jwt_redactor, format!("user\r\n{jwt}"), "user\r\n***"),
+            (&jwt_redactor, format!("x\u{200b}{jwt}"), "x\u{200b}***"),
+            (&jwt_redactor, format!("™{jwt}"), "™***"),
+            (&luhn_redactor, "\t4111111111111111".to_owned(), "\t***"),
+        ];
+
+        for (redactor, text, expected_raw) in &cases {
+            assert!(redactor.contains(text), "raw contains failed on {text:?}");
+            assert_eq!(scrub(redactor, text), *expected_raw);
+            for mode in fold_modes() {
+                assert!(
+                    redactor
+                        .contains_folded(text, mode, false, None)
+                        .expect("runs"),
+                    "contains_folded missed raw match on {text:?} in {mode:?}"
+                );
+                let scrubbed = redactor
+                    .scrub_folded(text, mode, false, None)
+                    .expect("runs");
+                assert_ne!(
+                    scrubbed,
+                    text.as_str(),
+                    "scrub_folded left secret intact on {text:?} in {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fold_revealed_match_never_hides_a_raw_one() {
+        // One string, two secrets from the same rule: the dropped tab starts
+        // the first `sk-` run inside a longer token in the folded lane (so
+        // that lane misses it), and the dropped zero-width space is what the
+        // second one needs the fold for (so the raw lane misses that one).
+        // Neither lane sees both, so stopping after the folded lane found
+        // something would leak the first secret.
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        let text = "x\tsk-abc12345 sk-\u{200b}def67890";
+        assert_eq!(scrub(&redactor, text), "x\t*** sk-\u{200b}def67890");
+        for mode in fold_modes() {
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, mode, false, None)
+                    .expect("runs"),
+                "x\t*** ***",
+                "a lane's own hit hid the other lane's match in {mode:?}"
+            );
+        }
+        // The same union where the fold is what reveals the second secret: the
+        // renderless mode drops the tab that split it, and the raw lane keeps
+        // the first secret that the same drop glued to `x`.
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "x\tsk-abc12345 sk-\tabc12345",
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                    false,
+                    None
+                )
+                .expect("runs"),
+            "x\t*** ***"
+        );
+    }
+
+    #[test]
+    fn a_fold_dropped_separator_stays_inside_the_replaced_capture() {
+        // Both lanes match the same frame, but the folded capture starts at
+        // the dropped zero-width space and the raw capture after it. `beats`
+        // breaks exact `(span, rule)` ties by capture length desc, so the
+        // wider capture wins fail-closed instead of leaking `\u{200b}`.
+        let tie = rule(
+            "token_value",
+            RuleSpecKind::Context {
+                phrases: vec!["token".to_owned()],
+                value_segments: vec![run(Charset::Token, 1, None)],
+                sep_chars: " \u{200b}".to_owned(),
+                max_sep_bytes: 4,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        );
+        let redactor = compile(vec![tie]);
+        let text = "token \u{200b}secret1234";
+        assert_eq!(scrub(&redactor, text), "token \u{200b}***");
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs"),
+            "token ***"
+        );
+    }
+
+    #[cfg(feature = "fold")]
+    #[test]
+    fn wider_raw_capture_wins_when_nfkc_folds_a_leading_value_scalar_into_a_separator() {
+        // Under NFKC, a leading value character that folds into a separator
+        // narrows the folded lane's capture while both lanes match the exact
+        // same outer `(start, end, rule)`. `beats` picks the wider capture
+        // fail-closed, so `scrub_folded` never leaks bytes that `scrub` hid.
+        let context_rule = rule(
+            "password_ctx",
+            RuleSpecKind::Context {
+                phrases: vec!["password".to_owned()],
+                value_segments: vec![run(Charset::NonWsDelim, 1, None)],
+                sep_chars: " :=".to_owned(),
+                max_sep_bytes: 4,
+                case_insensitive: true,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        );
+        let ctx_redactor = compile(vec![context_rule]);
+        let fullwidth = "password: \u{ff1d}secret123";
+        assert_eq!(scrub(&ctx_redactor, fullwidth), "password: ***");
+        assert_eq!(
+            ctx_redactor
+                .scrub_folded(fullwidth, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            "password: ***"
+        );
+
+        let kv_rule = rule(
+            "password_kv",
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Exact,
+                separators: "=".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: true,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                preserve_key: true,
+            },
+        );
+        let kv_redactor = compile(vec![kv_rule]);
+        let nbsp = "password=\u{00a0}secret123";
+        assert_eq!(scrub(&kv_redactor, nbsp), "password=***");
+        assert_eq!(
+            kv_redactor
+                .scrub_folded(nbsp, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            "password=***"
+        );
+    }
+
+    #[test]
+    fn one_span_is_charged_once_and_a_second_distinct_span_refuses() {
+        // The trailing invisible scalar makes the fold non-identity; the raw
+        // lane's and the folded lane's spans overlap into ONE resolved span
+        // (the folded one grows over the dropped scalar), so `max_spans=1` fits.
+        let redactor = CompiledRedactor::compile(vec![prefix("sk", &["sk-"], 4)], None, Some(1))
+            .expect("specs compile");
+        assert_eq!(
+            redactor
+                .scrub_folded(
+                    "sk-abc12345\u{200b}",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None
+                )
+                .expect("one span fits the budget"),
+            "***"
+        );
+        // A raw-only secret and a fold-only one are two spans: the budget
+        // refuses rather than silently dropping the one the union exposed.
+        let error = redactor
+            .scrub_folded(
+                "sk-abc12345 sk-\u{200b}def67890",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                None,
+            )
+            .expect_err("two spans exceed the budget");
+        assert_eq!(error.kind(), RedactorErrorKind::SpanLimitExceeded);
     }
 
     // --- neutralized lone surrogates (the FFI's printability mask) ----------

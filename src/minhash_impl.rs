@@ -67,20 +67,38 @@
 //!
 //! # The pinned arithmetic (determinism contract)
 //!
-//! Every element is fixed, documented arithmetic, platform-independent
-//! (integer ops only, no floats, no per-process state), so the same text
-//! at the same parameters produces the identical signature across
-//! processes, machines, and platforms within one tors version — the
-//! same stability requirement `simhash_impl` states for its FNV-1a (a
-//! fingerprint that changes between runs breaks every cross-run dedupe
-//! built on it). The boundary that claim stops at: the signature is a
-//! function of the crate's UAX #29 segmentation tables
-//! (`unicode-segmentation`, pinned in `Cargo.lock`) as well as of the
-//! frozen arithmetic, so a tors release bumping those tables can change
-//! signatures — re-fingerprinting every affected document; a caller
-//! persisting signatures or LSH tables across tors versions must
-//! re-baseline on upgrade (within a version the arithmetic and XXH64
-//! are frozen, nothing varying by process, machine, or platform):
+//! Every element is fixed, documented arithmetic, platform-independent,
+//! so the same text at the same parameters produces the identical
+//! signature across processes, machines, and platforms within one tors
+//! build — the same stability requirement `simhash_impl` states for its
+//! FNV-1a (a fingerprint that changes between runs breaks every
+//! cross-run dedupe built on it). What the arithmetic is per engine:
+//! `"xxh"` runs integer ops only, with no floats and no per-process
+//! state; `"superminhash"` (see [`superminhash_signature`]) runs exact
+//! basic IEEE-754 `f64` operations — `uniform_open_from_draw` with its
+//! single tie snap, `+`, `<`, `floor`, and `f64::to_bits`, with no
+//! per-process state and no platform C math library `ln`/`exp` calls
+//! (the caveat that applies to `weighted_signature_text`'s ICWS path,
+//! not here). The boundary that claim stops at: the signature is a
+//! function of three sets of Unicode tables as well as of the frozen
+//! arithmetic, each read through the tokenizer. `real_word_segments`
+//! (`segmentation_impl`) splits with the crate's UAX #29 tables
+//! (`unicode-segmentation`, pinned in `Cargo.lock`) and drops
+//! whitespace-only segments with the Rust toolchain `std`'s `White_Space`
+//! table (`char::is_whitespace`); the surviving tokens lowercase through
+//! `std`'s case-folding tables. The two `std` sets carry the toolchain's
+//! Unicode version, not the crate pins', and advance on `rustc`'s own
+//! schedule, so bumping `unicode-segmentation` and upgrading the
+//! toolchain are independent ways to move the boundary — either can
+//! assign, reclassify, or drop a codepoint from a table the previous
+//! version had, re-fingerprinting every affected document. Callers
+//! persisting signatures or LSH tables therefore re-baseline on every
+//! tors upgrade or rebuild: the `rustc` UCD inside a wheel is not
+//! inspectable from the outside, so a rebuild alone can move the tables
+//! (within one build the arithmetic and XXH64 are frozen, nothing varying
+//! by process, machine, or platform):
+//!
+//! For `"xxh"` (the default):
 //!
 //! - the shingle hash `x` is XXH64 with seed 0 (the frozen-spec
 //!   algorithm via twox-hash; see the Cargo.toml dependency note for the
@@ -105,6 +123,11 @@
 //!   in the tests);
 //! - `signature[i] = min` over the document's shingle hashes.
 //!
+//! These bullets are `"xxh"`-only: `"superminhash"` rides the same
+//! shingle hash and SplitMix64 foundation but sweeps Ertl's in-place
+//! permutation over exact IEEE-754 `f64` values (no prefix property —
+//! see [`superminhash_signature`]).
+//!
 //! This is fixture-grade determinism, not cryptography: nothing here
 //! resists an adversary crafting collisions, and nothing needs to (the
 //! signature compares documents a caller already holds).
@@ -114,11 +137,15 @@
 //! Empty text, whitespace-only text, or fewer tokens than
 //! `shingle_size` means no shingles, and the signature is `num_perm`
 //! copies of the u64 MAX sentinel (2^64 - 1): deterministic, seed-
-//! invariant, and unable to collide with any real minimum (the affine
-//! outputs live in `[0, 2^61 - 1)`, a disjoint range). Two empty
-//! documents agree at every position and two empty-vs-nonempty pairs at
-//! none, so the estimator's degenerate cases stay consistent; and an
-//! all-sentinel signature is a stable digest an LSH table can bucket
+//! invariant, and unable to collide with any real minimum. Why per
+//! engine: `"xxh"`'s affine outputs live in `[0, 2^61 - 1)`, a disjoint
+//! range; `"superminhash"`'s filled rows are finite f64 bit patterns of
+//! values in `[0, m)`, and no finite f64 has the all-ones bit pattern,
+//! so a filled row never equals the sentinel either (a document with no
+//! shingles fills no rows and is the sentinel by the convention itself).
+//! Two empty documents agree at every position and two empty-vs-nonempty
+//! pairs at none, so the estimator's degenerate cases stay consistent; and
+//! an all-sentinel signature is a stable digest an LSH table can bucket
 //! empty documents under.
 //!
 //! # GIL model
@@ -1488,10 +1515,10 @@ mod tests {
                 "row {v} decodes to {h}"
             );
         }
-        // The classic engine's num_perm prefix property does NOT hold:
-        // the permutation structure depends on m, so k=8 is not a prefix
-        // of k=128 (pinned so the documented difference cannot silently
-        // become an accidental equality claim).
+        // SuperMinHash has no num_perm prefix property (unlike the classic
+        // engine): the permutation structure depends on m, so k=8 is not a
+        // prefix of k=128 (pinned so the documented difference cannot
+        // silently become an accidental equality claim).
         assert_ne!(
             superminhash_signature(text, 8, 3, 0),
             superminhash_signature(text, 128, 3, 0)[..8]

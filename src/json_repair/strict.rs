@@ -1,5 +1,7 @@
 //! The strict fast path: `json.loads` byte-parity over whole inputs, plus
-//! the `raw_decode` suffix probe the repair parser drives. Not a
+//! the `raw_decode` suffix probe the repair parser drives, plus the
+//! zero-allocation object-body validator and zero-copy decoder the repair parser's
+//! missing-opening-object-brace probe drives. Not a
 //! json_repair file: a CPython-stdlib parity layer the port needs
 //! (json_repair.py's fast path calls `json.loads(json_str)`; json_parser's
 //! `_try_parse_valid_json_value` calls
@@ -39,11 +41,29 @@
 //!   through to the repair parser, whose own cap surfaces upstream's
 //!   normalized ValueError where CPython would raise an uncaught
 //!   RecursionError near its own limit (divergence §9.6). Depth is
-//!   decremented on the success exits only; every `Err` path abandons
+//!   decremented on the success exits only; every error path abandons
 //!   the Scanner for good (no caller reuses one after an error), so the
 //!   asymmetry is safe: pin it if a reuse ever appears.
+//!
+//! There is one grammar: [`validate_strict_object_body`] and
+//! [`loads_strict_object_body`] run the same scanner over a borrowed
+//! object body (as if the opening `{` was already consumed) for the
+//! repair parser's dropped-opening-brace probe. The validator materializes
+//! nothing, so a failed probe costs no transient `Value` tree and a
+//! `strict=True` probe never builds one at all; both accept exactly
+//! `loads_strict("{" + body)`.
 
-use super::{MAX_NESTING, ObjectBuilder, Value};
+use super::{DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, ObjectBuilder, Value};
+
+/// A strict-parse failure. `Invalid` is the ordinary syntax/limit failure
+/// (callers fall through to the repair parser); `DeadlineExceeded` carries
+/// the shared meter's sticky payload and must propagate as `TimeoutError`
+/// rather than being mistaken for "repair the input normally".
+#[derive(Debug)]
+pub(crate) enum StrictError {
+    Invalid,
+    DeadlineExceeded(String),
+}
 
 /// `json.loads(s)` parity over the whole input: leading/trailing
 /// whitespace (space/`\t`/`\n`/`\r` only) is fine, any trailing garbage
@@ -55,10 +75,10 @@ use super::{MAX_NESTING, ObjectBuilder, Value};
 // §3): there is no failure detail to carry, so () it stays.
 #[allow(clippy::result_unit_err)]
 pub fn loads_strict(s: &str) -> Result<Value, ()> {
-    let mut sc = Scanner::new(s);
-    sc.skip_ws();
-    let v = sc.parse_value()?;
-    sc.skip_ws();
+    let mut sc = Scanner::<true>::new(s, None);
+    sc.skip_ws().map_err(|_| ())?;
+    let v = sc.parse_value().map_err(|_| ())?;
+    sc.skip_ws().map_err(|_| ())?;
     if sc.i != sc.s.len() {
         // CPython's "Extra data": anything but whitespace after the value.
         return Err(());
@@ -82,34 +102,103 @@ pub fn loads_strict(s: &str) -> Result<Value, ()> {
 // Unit error type per the pinned contract, like loads_strict above.
 #[allow(clippy::result_unit_err)]
 pub fn raw_decode(s: &str, char_start: usize) -> Result<(Value, usize), ()> {
+    raw_decode_impl::<true>(s, char_start).map_err(|_| ())
+}
+
+/// Validation-only [`raw_decode`]: checks the same prefix grammar without
+/// allocating a transient `Value` tree or scanning for a codepoint offset
+/// on a late syntax failure.
+pub(crate) fn validate_raw_decode(s: &str, char_start: usize) -> Result<(), ()> {
+    raw_decode_impl::<false>(s, char_start)
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
+fn raw_decode_impl<const BUILD: bool>(
+    s: &str,
+    char_start: usize,
+) -> Result<(Value, usize), StrictError> {
     // `s[char_start..]` is a codepoint slice in Python; find the byte
     // offset of that codepoint (past the end behaves like Python's
     // clamping slice: an empty suffix).
     let byte_start = s.char_indices().nth(char_start).map_or(s.len(), |(b, _)| b);
     let t = &s[byte_start..];
-    let mut sc = Scanner::new(t);
-    sc.skip_ws();
+    let mut sc = Scanner::<BUILD>::new(t, None);
+    sc.skip_ws()?;
     let v = sc.parse_value()?;
     // The end index is in codepoints relative to the slice start (the
-    // unit of upstream's parser.index), whitespace included.
-    Ok((v, t[..sc.i].chars().count()))
+    // unit of upstream's parser.index), whitespace included. Skip the
+    // linear char count in validation-only mode where callers discard it.
+    let end = if BUILD { t[..sc.i].chars().count() } else { 0 };
+    Ok((v, end))
+}
+
+/// Strict-validate an object body: `s` as if the opening `{` was just
+/// consumed, to the end of `s`. Exactly `loads_strict("{" + s)`'s grammar
+/// and acceptance, but it materializes nothing, so the repair parser's
+/// dropped-opening-brace probe can reject a candidate without paying for a
+/// transient `Value` tree. `deadline` bounds the walk mid-scan.
+pub(crate) fn validate_strict_object_body(
+    s: &str,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<(), StrictError> {
+    strict_object_body::<false>(s, deadline).map(|_| ())
+}
+
+/// Strict-decode an object body: `s` as if the opening `{` was just
+/// consumed, to the end of `s`. Exactly `loads_strict("{" + s)`'s value,
+/// built from the caller's borrowed slice with no `"{" + s` copy. Only
+/// call it after [`validate_strict_object_body`] accepted the same bytes.
+pub(crate) fn loads_strict_object_body(
+    s: &str,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<Value, StrictError> {
+    strict_object_body::<true>(s, deadline)
+}
+
+fn strict_object_body<const BUILD: bool>(
+    s: &str,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<Value, StrictError> {
+    let mut sc = Scanner::<BUILD>::new(s, deadline);
+    // The implicit `{` counts as depth 1, exactly like `loads_strict`'s
+    // `parse_object` entering on the prepended brace.
+    sc.enter_depth()?;
+    let value = sc.parse_object_body()?;
+    sc.depth -= 1;
+    sc.skip_ws()?;
+    if sc.i != sc.s.len() {
+        return Err(StrictError::Invalid);
+    }
+    Ok(value)
 }
 
 /// A byte-cursor JSON scanner over a `&str` slice. All structural bytes
 /// are ASCII; multibyte UTF-8 is payload that never matches a delimiter,
 /// so byte-level scanning is exact (and fast) over `&str` input.
-struct Scanner<'a> {
+///
+/// `BUILD` selects what the scanner materializes: `true` builds the
+/// [`Value`] tree (`loads_strict`, `raw_decode`, the probe's decode pass),
+/// `false` only walks the identical grammar and returns `Value::Null`
+/// placeholders (the probe's zero-allocation validation pass). The branches
+/// on `BUILD` are resolved at compile time, so neither mode pays for the
+/// other.
+struct Scanner<'a, const BUILD: bool> {
     s: &'a [u8],
     i: usize,
     depth: usize,
+    /// The shared deadline meter: `None` on the unbounded fast path, where
+    /// every deadline check below is a single `is_none` that compiles out.
+    deadline: Option<&'a DeadlineMeter>,
 }
 
-impl<'a> Scanner<'a> {
-    fn new(s: &'a str) -> Scanner<'a> {
+impl<'a, const BUILD: bool> Scanner<'a, BUILD> {
+    fn new(s: &'a str, deadline: Option<&'a DeadlineMeter>) -> Scanner<'a, BUILD> {
         Scanner {
             s: s.as_bytes(),
             i: 0,
             depth: 0,
+            deadline,
         }
     }
 
@@ -117,32 +206,71 @@ impl<'a> Scanner<'a> {
         self.s.get(self.i).copied()
     }
 
-    /// CPython's whitespace set, and only it.
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
+    /// The sampled check: container iterations and long-scan chunk
+    /// boundaries call it. With no meter this is one predictable branch.
+    #[inline]
+    fn check_deadline(&self) -> Result<(), StrictError> {
+        match self.deadline {
+            Some(meter) => meter.check().map_err(StrictError::DeadlineExceeded),
+            None => Ok(()),
         }
     }
 
-    fn enter_depth(&mut self) -> Result<(), ()> {
+    /// Force and perform a clock read after one O(n)-scale scan chunk, so a
+    /// single multi-MB string, whitespace run, or digit run cannot run
+    /// un-metered.
+    #[inline]
+    fn check_deadline_now(&self) -> Result<(), StrictError> {
+        match self.deadline {
+            Some(meter) => {
+                meter.force_check();
+                meter.check().map_err(StrictError::DeadlineExceeded)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// CPython's whitespace set, and only it. The armed path reads the clock
+    /// once per [`DEADLINE_FORCE_SCAN_CHARS`]-sized chunk; the unbounded path
+    /// is the bare byte loop.
+    fn skip_ws(&mut self) -> Result<(), StrictError> {
+        if self.deadline.is_none() {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                self.i += 1;
+            }
+            return Ok(());
+        }
+        let mut chunk = self.i;
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+            if self.i - chunk >= DEADLINE_FORCE_SCAN_CHARS {
+                self.check_deadline_now()?;
+                chunk = self.i;
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_depth(&mut self) -> Result<(), StrictError> {
         self.depth += 1;
         if self.depth > MAX_NESTING {
             // See the module docs: a plain failure here so the repair
             // parser's own cap raises the normalized ValueError.
-            Err(())
+            Err(StrictError::Invalid)
         } else {
             Ok(())
         }
     }
 
-    fn parse_value(&mut self) -> Result<Value, ()> {
+    fn parse_value(&mut self) -> Result<Value, StrictError> {
         match self.peek() {
-            None => Err(()),
+            None => Err(StrictError::Invalid),
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
             Some(b'"') => {
                 self.i += 1;
-                Ok(Value::Str(self.parse_string_body()?))
+                let body = self.parse_string_body()?;
+                Ok(if BUILD { Value::Str(body) } else { Value::Null })
             }
             Some(b't') => self.expect_literal("true", Value::Bool(true)),
             Some(b'f') => self.expect_literal("false", Value::Bool(false)),
@@ -156,19 +284,39 @@ impl<'a> Scanner<'a> {
                 Ok(Value::Float(f64::NEG_INFINITY))
             }
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
-            _ => Err(()),
+            _ => Err(StrictError::Invalid),
         }
     }
 
-    fn expect_literal(&mut self, word: &str, value: Value) -> Result<Value, ()> {
+    fn expect_literal(&mut self, word: &str, value: Value) -> Result<Value, StrictError> {
         if self.s[self.i..].starts_with(word.as_bytes()) {
             self.i += word.len();
             Ok(value)
         } else {
             // "tru"/"True"/"nan"/...: no candidate matches, and the
             // number regex cannot either.
-            Err(())
+            Err(StrictError::Invalid)
         }
+    }
+
+    /// Advance over a run of ASCII digits, reading the clock per chunk when
+    /// armed (a multi-MB integer literal must not run un-metered).
+    fn scan_digits(&mut self) -> Result<(), StrictError> {
+        if self.deadline.is_none() {
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+            return Ok(());
+        }
+        let mut chunk = self.i;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.i += 1;
+            if self.i - chunk >= DEADLINE_FORCE_SCAN_CHARS {
+                self.check_deadline_now()?;
+                chunk = self.i;
+            }
+        }
+        Ok(())
     }
 
     /// The scanner's number regex, `-?(0|[1-9][0-9]*)(\.[0-9]+)?
@@ -176,7 +324,7 @@ impl<'a> Scanner<'a> {
     /// optional group that lacks its required digits is not consumed at
     /// all: that is what turns "01" into "0" + garbage and "1e" into "1"
     /// + garbage, CPython's "Extra data").
-    fn parse_number(&mut self) -> Result<Value, ()> {
+    fn parse_number(&mut self) -> Result<Value, StrictError> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -185,20 +333,14 @@ impl<'a> Scanner<'a> {
             // "0" matches only itself; a following digit is left as
             // trailing garbage ("01" fails downstream, like CPython).
             Some(b'0') => self.i += 1,
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.i += 1;
-                }
-            }
-            _ => return Err(()),
+            Some(b'1'..=b'9') => self.scan_digits()?,
+            _ => return Err(StrictError::Invalid),
         }
         let mut is_float = false;
         if self.peek() == Some(b'.') && matches!(self.s.get(self.i + 1), Some(b'0'..=b'9')) {
             is_float = true;
             self.i += 1;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
+            self.scan_digits()?;
         }
         if matches!(self.peek(), Some(b'e') | Some(b'E')) {
             let mut j = self.i + 1;
@@ -208,20 +350,25 @@ impl<'a> Scanner<'a> {
             if matches!(self.s.get(j), Some(b'0'..=b'9')) {
                 is_float = true;
                 self.i = j;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.i += 1;
-                }
+                self.scan_digits()?;
             }
+        }
+        if !BUILD {
+            // Validation mode: the grammar scan above already carries every
+            // rejection rule; constructing the value would only allocate.
+            return Ok(Value::Null);
         }
         // The consumed bytes are grammar-ASCII by construction; the
         // from_utf8/map_err pair just keeps the scanner panic-free.
-        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| ())?;
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| StrictError::Invalid)?;
         if is_float {
             // Only well-formed `-?d+(.d+)?(e[+-]?d+)?` shapes reach the
             // f64 parser, every one of them accepted by Rust (verified:
             // Rust, like CPython's float(), is the more lenient of the
             // two grammars here).
-            Ok(Value::Float(text.parse::<f64>().map_err(|_| ())?))
+            Ok(Value::Float(
+                text.parse::<f64>().map_err(|_| StrictError::Invalid)?,
+            ))
         } else {
             match text.parse::<i64>() {
                 Ok(n) => Ok(Value::Int(n)),
@@ -235,12 +382,19 @@ impl<'a> Scanner<'a> {
 
     /// The string body after the opening `"`. Raw bytes < 0x20 are
     /// rejected (the strict scanner's control-character rule); UTF-8
-    /// payload bytes (all >= 0x80) are copied verbatim in runs.
-    fn parse_string_body(&mut self) -> Result<String, ()> {
+    /// payload bytes (all >= 0x80) are copied verbatim in runs when a value
+    /// is being built, and skipped in validation mode.
+    fn parse_string_body(&mut self) -> Result<String, StrictError> {
         let mut out = String::new();
+        let armed = self.deadline.is_some();
         loop {
+            // One unit per iteration bounds a string made entirely of
+            // escapes, which never enters the ordinary-run scan below.
+            if armed {
+                self.check_deadline()?;
+            }
             let Some(&b) = self.s.get(self.i) else {
-                return Err(()); // unterminated
+                return Err(StrictError::Invalid); // unterminated
             };
             match b {
                 b'"' => {
@@ -249,44 +403,75 @@ impl<'a> Scanner<'a> {
                 }
                 b'\\' => {
                     self.i += 1;
-                    self.parse_escape(&mut out)?;
+                    self.parse_escape(if BUILD { Some(&mut out) } else { None })?;
                 }
-                0x00..=0x1f => return Err(()),
+                0x00..=0x1f => return Err(StrictError::Invalid),
                 _ => {
-                    // Copy the run of ordinary bytes up to the next
+                    // The run of ordinary bytes up to the next
                     // quote/backslash/control; multibyte sequences never
                     // contain those (their bytes are all >= 0x80), so the
                     // run ends on a char boundary and is valid UTF-8 by
                     // construction (the slice came from a &str).
                     let seg_start = self.i;
-                    self.i += 1;
-                    while let Some(&b) = self.s.get(self.i) {
-                        if b == b'"' || b == b'\\' || b < 0x20 {
-                            break;
-                        }
-                        self.i += 1;
+                    self.scan_ordinary_string_run()?;
+                    if BUILD {
+                        out.push_str(
+                            std::str::from_utf8(&self.s[seg_start..self.i])
+                                .map_err(|_| StrictError::Invalid)?,
+                        );
                     }
-                    out.push_str(std::str::from_utf8(&self.s[seg_start..self.i]).map_err(|_| ())?);
                 }
             }
         }
     }
 
+    /// Advance over a run of ordinary string bytes (anything but `"`, `\`,
+    /// or a raw control byte), reading the clock per
+    /// [`DEADLINE_FORCE_SCAN_CHARS`]-sized chunk when armed, so one
+    /// multi-MB string cannot run un-metered.
+    fn scan_ordinary_string_run(&mut self) -> Result<(), StrictError> {
+        // The run always contains at least the byte that entered it.
+        self.i += 1;
+        if self.deadline.is_none() {
+            while let Some(&b) = self.s.get(self.i) {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.i += 1;
+            }
+            return Ok(());
+        }
+        let mut chunk = self.i;
+        while let Some(&b) = self.s.get(self.i) {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                break;
+            }
+            self.i += 1;
+            if self.i - chunk >= DEADLINE_FORCE_SCAN_CHARS {
+                self.check_deadline_now()?;
+                chunk = self.i;
+            }
+        }
+        Ok(())
+    }
+
     /// One escape after the backslash (cursor on the escape character).
-    fn parse_escape(&mut self, out: &mut String) -> Result<(), ()> {
+    /// `out` is `None` in validation mode: the escape is validated exactly
+    /// the same, but no character is appended.
+    fn parse_escape(&mut self, mut out: Option<&mut String>) -> Result<(), StrictError> {
         let Some(&b) = self.s.get(self.i) else {
-            return Err(()); // trailing backslash
+            return Err(StrictError::Invalid); // trailing backslash
         };
         self.i += 1;
         match b {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{08}'),
-            b'f' => out.push('\u{0c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
+            b'"' => Self::emit(&mut out, '"'),
+            b'\\' => Self::emit(&mut out, '\\'),
+            b'/' => Self::emit(&mut out, '/'),
+            b'b' => Self::emit(&mut out, '\u{08}'),
+            b'f' => Self::emit(&mut out, '\u{0c}'),
+            b'n' => Self::emit(&mut out, '\n'),
+            b'r' => Self::emit(&mut out, '\r'),
+            b't' => Self::emit(&mut out, '\t'),
             b'u' => {
                 let cp = u32::from(self.parse_hex4()?);
                 if (0xd800..=0xdbff).contains(&cp) {
@@ -303,38 +488,46 @@ impl<'a> Scanner<'a> {
                         let lo = u32::from(self.parse_hex4()?);
                         if (0xdc00..=0xdfff).contains(&lo) {
                             let c = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-                            out.push(char::from_u32(c).ok_or(())?);
+                            Self::emit(&mut out, char::from_u32(c).ok_or(StrictError::Invalid)?);
                         } else {
                             self.i = save;
-                            out.push('\u{fffd}');
+                            Self::emit(&mut out, '\u{fffd}');
                         }
                     } else {
-                        out.push('\u{fffd}');
+                        Self::emit(&mut out, '\u{fffd}');
                     }
                 } else if (0xdc00..=0xdfff).contains(&cp) {
                     // A lone low surrogate.
-                    out.push('\u{fffd}');
+                    Self::emit(&mut out, '\u{fffd}');
                 } else {
-                    out.push(char::from_u32(cp).ok_or(())?);
+                    Self::emit(&mut out, char::from_u32(cp).ok_or(StrictError::Invalid)?);
                 }
             }
-            _ => return Err(()), // CPython's "Invalid \escape"
+            _ => return Err(StrictError::Invalid), // CPython's "Invalid \escape"
         }
         Ok(())
     }
 
+    /// Append `c` when a value is being built; validation mode's `None`
+    /// sink pays nothing.
+    fn emit(out: &mut Option<&mut String>, c: char) {
+        if let Some(s) = out.as_mut() {
+            s.push(c);
+        }
+    }
+
     /// Exactly four hex digits (both cases, like CPython's scanner).
-    fn parse_hex4(&mut self) -> Result<u16, ()> {
+    fn parse_hex4(&mut self) -> Result<u16, StrictError> {
         let mut v: u16 = 0;
         for _ in 0..4 {
             let Some(&b) = self.s.get(self.i) else {
-                return Err(());
+                return Err(StrictError::Invalid);
             };
             let d = match b {
                 b'0'..=b'9' => b - b'0',
                 b'a'..=b'f' => b - b'a' + 10,
                 b'A'..=b'F' => b - b'A' + 10,
-                _ => return Err(()),
+                _ => return Err(StrictError::Invalid),
             };
             self.i += 1;
             v = v * 16 + u16::from(d);
@@ -342,64 +535,92 @@ impl<'a> Scanner<'a> {
         Ok(v)
     }
 
-    fn parse_object(&mut self) -> Result<Value, ()> {
+    fn parse_object(&mut self) -> Result<Value, StrictError> {
         self.enter_depth()?;
         self.i += 1; // '{'
+        let value = self.parse_object_body()?;
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    /// The object body after the opening `{` (depth already entered). Shared
+    /// by a real object and the missing-opening-brace probe's implicit one,
+    /// so both accept exactly the same grammar.
+    fn parse_object_body(&mut self) -> Result<Value, StrictError> {
         // The builder's side index keeps duplicate-key updates O(1):
-        // the linear object_insert scan is O(n²) on large objects.
+        // the linear object_insert scan is O(n²) on large objects. `new()`
+        // allocates nothing, so validation mode pays no tree cost.
         let mut obj = ObjectBuilder::new();
-        self.skip_ws();
+        self.skip_ws()?;
         if self.peek() == Some(b'}') {
             self.i += 1;
-            self.depth -= 1;
-            return Ok(obj.finish());
+            return Ok(if BUILD { obj.finish() } else { Value::Null });
         }
+        let armed = self.deadline.is_some();
         loop {
-            self.skip_ws();
+            // One register test per member on the unbounded fast path.
+            if armed {
+                self.check_deadline()?;
+            }
+            self.skip_ws()?;
             // Keys must be double-quoted strings ("Expecting property
-            // name enclosed in double quotes").
+            // name enclosed in double quotes"); the validator checks the
+            // opening key the same way.
             if self.peek() != Some(b'"') {
-                return Err(());
+                return Err(StrictError::Invalid);
             }
             self.i += 1;
             let key = self.parse_string_body()?;
-            self.skip_ws();
+            self.skip_ws()?;
             if self.peek() != Some(b':') {
-                return Err(());
+                return Err(StrictError::Invalid);
             }
             self.i += 1;
-            self.skip_ws();
+            self.skip_ws()?;
             let value = self.parse_value()?;
-            // CPython dict semantics: a duplicate key updates the value
-            // in place at its first-occurrence position.
-            obj.insert(key, value);
-            self.skip_ws();
+            if BUILD {
+                // CPython dict semantics: a duplicate key updates the value
+                // in place at its first-occurrence position.
+                obj.insert(key, value);
+            }
+            self.skip_ws()?;
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
-                    self.depth -= 1;
-                    return Ok(obj.finish());
+                    return Ok(if BUILD { obj.finish() } else { Value::Null });
                 }
-                _ => return Err(()),
+                _ => return Err(StrictError::Invalid),
             }
         }
     }
 
-    fn parse_array(&mut self) -> Result<Value, ()> {
+    fn parse_array(&mut self) -> Result<Value, StrictError> {
         self.enter_depth()?;
         self.i += 1; // '['
         let mut items = Vec::new();
-        self.skip_ws();
+        self.skip_ws()?;
         if self.peek() == Some(b']') {
             self.i += 1;
             self.depth -= 1;
-            return Ok(Value::Array(items));
+            return Ok(if BUILD {
+                Value::Array(items)
+            } else {
+                Value::Null
+            });
         }
+        let armed = self.deadline.is_some();
         loop {
-            self.skip_ws();
-            items.push(self.parse_value()?);
-            self.skip_ws();
+            // One register test per element on the unbounded fast path.
+            if armed {
+                self.check_deadline()?;
+            }
+            self.skip_ws()?;
+            let value = self.parse_value()?;
+            if BUILD {
+                items.push(value);
+            }
+            self.skip_ws()?;
             match self.peek() {
                 // A trailing comma leaves ']' where a value is expected:
                 // rejected, exactly like CPython.
@@ -407,9 +628,13 @@ impl<'a> Scanner<'a> {
                 Some(b']') => {
                     self.i += 1;
                     self.depth -= 1;
-                    return Ok(Value::Array(items));
+                    return Ok(if BUILD {
+                        Value::Array(items)
+                    } else {
+                        Value::Null
+                    });
                 }
-                _ => return Err(()),
+                _ => return Err(StrictError::Invalid),
             }
         }
     }
@@ -642,6 +867,117 @@ mod tests {
         assert_eq!(loads_strict(&"[".repeat(250)), Err(()));
     }
 
+    /// The object-body entry points must accept exactly `loads_strict("{" +
+    /// body)` and, when accepted, decode the same value: they exist only to
+    /// drop the transient tree and the `"{" + s` copy, never to change the
+    /// grammar.
+    fn assert_object_body_parity(body: &str) {
+        let candidate = format!("{{{body}");
+        match loads_strict(&candidate) {
+            Ok(expected) => {
+                assert!(
+                    validate_strict_object_body(body, None).is_ok(),
+                    "validator rejected {body:?}"
+                );
+                assert_eq!(
+                    crate::json_repair::dumps(
+                        &loads_strict_object_body(body, None).unwrap(),
+                        false
+                    ),
+                    crate::json_repair::dumps(&expected, false),
+                    "decoder diverged on {body:?}"
+                );
+            }
+            Err(()) => {
+                assert!(
+                    validate_strict_object_body(body, None).is_err(),
+                    "validator accepted {body:?}"
+                );
+                assert!(
+                    loads_strict_object_body(body, None).is_err(),
+                    "decoder accepted {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn object_body_matches_prepended_brace_decoding() {
+        for body in [
+            r#""": 0}"#,
+            r#""a": [1, 2.5, true, null]}"#,
+            r#""a": {"b": "\u00e9"}}"#,
+            r#""é": "😀"}"#,
+            r#""\ud83d\ude00": 1}"#,
+            r#""\ud800": 1}"#,
+            r#""\ud83d\u0041": 1}"#,
+            r#""\ud83d\u12g4": 1}"#,
+            r#""a": NaN, "b": Infinity, "c": -Infinity}"#,
+            r#""big": 9223372036854775808}"#,
+            // Duplicate keys: the decoded object keeps the first position.
+            r#""a": 1, "b": 2, "a": 3}"#,
+            // ASCII whitespace is fine around tokens; non-ASCII is not.
+            "  \"a\" \t:\r\n 1 \n}",
+            "\u{a0}\"a\": 1}",
+            // A body that already opens a container is not the probe's shape.
+            r#"{"a": 1}"#,
+            // Missing colon / trailing comma / trailing garbage / no close.
+            r#""a" 1}"#,
+            r#""a": 1,}"#,
+            r#""a": 1} x"#,
+            r#""a": 1"#,
+            "",
+        ] {
+            assert_object_body_parity(body);
+        }
+    }
+
+    #[test]
+    fn object_body_depth_counts_the_implicit_brace() {
+        let nested =
+            |arrays: usize| format!(r#""a": {}0{}}}"#, "[".repeat(arrays), "]".repeat(arrays));
+        // 199 nested arrays plus the implicit outer object is exactly the
+        // cap; 200 arrays is one over.
+        assert_object_body_parity(&nested(199));
+        assert_object_body_parity(&nested(200));
+    }
+
+    #[test]
+    fn object_body_aborts_mid_scan_when_deadline_expires() {
+        // A zero budget is live on entry but expired at the first actual
+        // clock read. The initial sampled checks deliberately do not read
+        // it, so each case proves that its own container/scan loop notices
+        // expiry; an already-expired clock would abort before reaching the
+        // scan and would stay green if that scan's metering were deleted.
+        let live_at_entry = || {
+            let meter = DeadlineMeter::default();
+            meter.set(std::time::Instant::now(), 0.0);
+            meter
+        };
+        let cases = [
+            // Sampled per-value checks bound a wide container.
+            format!(r#""a": [{}0]}}"#, "0,".repeat(200_000)),
+            // Each long inner scan must force its own clock reads too,
+            // including escape-only strings that bypass ordinary-run scanning.
+            format!(r#""a": "{}"}}"#, "x".repeat(200_000)),
+            format!(r#""a": "{}"}}"#, "\\n".repeat(200_000)),
+            format!(r#""a":{}0}}"#, " ".repeat(200_000)),
+            format!(r#""a": {}}}"#, "1".repeat(200_000)),
+        ];
+        for body in cases {
+            let meter = live_at_entry();
+            assert!(matches!(
+                validate_strict_object_body(&body, Some(&meter)),
+                Err(StrictError::DeadlineExceeded(_))
+            ));
+            let meter = live_at_entry();
+            assert!(matches!(
+                loads_strict_object_body(&body, Some(&meter)),
+                Err(StrictError::DeadlineExceeded(_))
+            ));
+        }
+    }
+
     #[test]
     fn raw_decode_offsets() {
         // The end index is in codepoints relative to char_start and
@@ -675,6 +1011,11 @@ mod tests {
         assert_eq!(raw_decode("zz", 0), Err(()));
         assert_eq!(raw_decode("[1]   ", 3), Err(()));
         assert_eq!(raw_decode("[1]", 99), Err(()));
+        // The validation-only prefix check shares acceptance without building a tree.
+        assert_eq!(validate_raw_decode("junk{\"a\":1}", 4), Ok(()));
+        assert_eq!(validate_raw_decode("  42 rest", 0), Ok(()));
+        assert_eq!(validate_raw_decode("[1,]", 0), Err(()));
+        assert_eq!(validate_raw_decode("[1]", 99), Err(()));
     }
 
     #[test]

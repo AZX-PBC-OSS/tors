@@ -23,7 +23,8 @@ across that whole surface:
 - folded detection: ``scrub_folded``/``contains_folded`` fold a neutralized
   surrogate as non-printable under ``renderless``/``nfkc_renderless``/
   ``ascii_printable``, so a secret split by one is revealed — while a literal
-  ``U+FFFD`` stays printable under the modes that keep it;
+  ``U+FFFD`` stays printable under the modes that keep it, and a secret the raw
+  scan still sees is never hidden by the drop;
 - key matching: ``CompiledKeyMatcher.{matching_key,is_sensitive}`` are total;
   the surrogate is neutralized before matching and is never a separator, so it
   cannot close a ``token`` segment.
@@ -230,6 +231,19 @@ class TestFoldedRedaction:
         assert redactor.contains(text) is False
         assert redactor.contains_folded(text, mode=mode) is True
         assert redactor.scrub_folded(text, mode=mode) == "***"
+
+    @pytest.mark.parametrize("mode", _MODES)
+    def test_a_free_standing_secret_survives_the_surrogates_removal(self, mode: str) -> None:
+        # Dropping the neutralized surrogate glues `x` onto the key, which is
+        # exactly the boundary the raw scan still sees. Folding must not hide a
+        # secret `contains`/`scrub` redacts, and the neutralized surrogate stays
+        # where it was.
+        redactor = _redactor()
+        text = "x" + _HIGH + _KEY
+        assert redactor.contains(text) is True
+        assert redactor.scrub(text) == "x\ufffd***"
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.scrub_folded(text, mode=mode) == "x\ufffd***"
 
     @pytest.mark.parametrize("mode", ["renderless", "nfkc_renderless"])
     def test_a_literal_replacement_stays_printable(self, mode: str) -> None:

@@ -680,7 +680,8 @@ impl Redactor {
 
     /// Fold the text under `mode`, redact what the folded text reveals, and
     /// splice the ORIGINAL text, so the fold can only reveal a secret, never
-    /// rewrite unrelated bytes.
+    /// rewrite unrelated bytes or hide one: detection also scans the raw text,
+    /// so anything `scrub` redacts this redacts too.
     ///
     /// `mode` is one of the six fold modes; absent means `"ascii_printable"`.
     /// `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
@@ -705,7 +706,7 @@ impl Redactor {
             .map_err(scan_error)
     }
 
-    /// Does at least one rule fire over the folded text?
+    /// Does at least one rule fire over the folded text or the raw text?
     ///
     /// [`Self::scrub_folded`]'s fire predicate without the splice: the same
     /// `mode`, `fold_fullstop` and `max_chars` apply, so a rule that fires

@@ -8,6 +8,16 @@ against each interpreter's own Unicode tables. ``reference_finalize`` appends th
 SHA-256 tail a normalize-then-hash dedupe gate computes. The corpus builders are
 deterministic (no rng), so every gap/wall number quoted in the test docstrings is
 reproducible byte-for-byte.
+
+Division of labour, so nobody "fixes" an oracle back to interpreter calls: the
+normalization oracles above ride the interpreter's own tables on purpose (that is the
+parity question they answer), while the oracles built on the tokenizer
+(``reference_minhash_tokens``, ``reference_char_fold``) delegate their Unicode-sensitive
+case folding and NFC primitives to tors. An interpreter-side fold would
+compare two different UCDs and call it an algorithmic disagreement;
+``tests/test_segmentation.py`` pins the UAX #29 segmentation rules and
+structural properties instead, and ``tests/test_parity.py`` pins the
+normalization and case-folding tables exhaustively.
 """
 
 from __future__ import annotations
@@ -33,6 +43,33 @@ _NBSP = chr(0x00A0)
 _LINE_SEP = chr(0x2028)
 _PARA_SEP = chr(0x2029)
 _IDEOGRAPHIC_SPACE = chr(0x3000)
+
+# Cross-UCD case-fold pairs: single characters whose case mapping arrives in a
+# Unicode version newer than one side of a ``rustc``/CPython pairing knows, so
+# the two sides legitimately disagree about them (``tests/test_parity.py`` pins
+# those tables exhaustively). Each entry is ``(case_id, upper, lower)``:
+# ``upper`` lowercases to ``lower`` only on the ahead side, and both stay
+# unassigned on the behind side, where the grounding tokenizer's alphanumeric
+# filter drops them. Naming the pairs here keeps the codepoint literals and the
+# UCD rationale in one place instead of restating them per test module.
+CROSS_UCD_CASEFOLD_PAIRS: tuple[tuple[str, str, str], ...] = (
+    # U+16EA0 (Beria Erfe Capital Letter Arkab) -> U+16EBB: assigned in UCD 17.0.
+    ("beria-erfe-arkab", "\U00016ea0", "\U00016ebb"),
+    # U+1DF40 -> U+1DF41: assigned in UCD 18.0.
+    ("cased-1df40", "\U0001df40", "\U0001df41"),
+)
+
+# The minhash-family rows: one representative character per cross-UCD pair
+# (derived from the pairs above, never re-typed), plus the Final_Sigma case a
+# cased-property reclassification moves. U+0295 (LATIN LETTER PHARYNGEAL
+# VOICED FRICATIVE, assigned since Unicode 1.1) is ``Ll`` (Cased) through UCD
+# 16.0 and ``Lo`` (uncased) in UCD 17.0, so a following U+03A3 folds to U+03C2
+# (final sigma) or U+03C3 (medial) depending on the table version -- invisible
+# on a single character, visible on the pair.
+CROSS_UCD_MINHASH_CASES: tuple[tuple[str, str], ...] = (
+    *((case_id, upper) for case_id, upper, _ in CROSS_UCD_CASEFOLD_PAIRS),
+    ("pharyngeal-final-sigma", "\u0295\u03a3"),
+)
 
 _BLANK_RUN = re.compile(r"\n{3,}")
 _TRAILING_WS = re.compile(r"[ \t]+\n")
@@ -1747,15 +1784,17 @@ def _joined(parts: list[str], whole: str | list[str]) -> bool:
 # the pinned contract in ``src/minhash_impl.rs``'s module docs, so agreement
 # between the two is evidence about that contract, not a shared bug.
 #
-# One deliberate non-self-containment, named here: the token stream comes
-# from ``tors.word_bounds`` (the UAX #29 segmentation) rather than a pure
-# Python reimplementation. UAX #29 word segmentation has no stdlib spelling
-# and hand-deriving it would duplicate the unicode-segmentation tables; the
-# segmentation surface carries its own independent contract gate
-# (tests/test_segmentation.py), so the oracle stands on it and pins
-# everything DOWNSTREAM: the whitespace-segment skip, the lowercase fold,
-# the shingle join, the XXH64 shingle hash, and the whole
-# SplitMix64-to-affine permutation pipeline.
+# The deliberate non-self-containment, named here: the Unicode primitives come
+# from tors rather than a pure Python reimplementation -- ``tors.word_bounds``
+# for the UAX #29 segmentation (no stdlib spelling exists, and hand-deriving it
+# would duplicate the unicode-segmentation tables) and ``apply_pipeline`` for
+# the lowercase fold (an interpreter-side fold would compare two different
+# UCDs; the module docstring's division of labour). Each primitive carries its
+# own independent gate -- tests/test_segmentation.py for segmentation,
+# tests/test_parity.py's exhaustive case-folding and normalization pins for the
+# tables -- so what this oracle pins is everything DOWNSTREAM: the
+# whitespace-segment skip, shingle framing, the XXH64 shingle hash, and the
+# whole SplitMix64-to-affine permutation pipeline.
 
 # The Mersenne prime the affine permutations live over: h_i(x) = (a_i * x +
 # b_i) mod p, p = 2^61 - 1, the standard MinHash field.
@@ -1803,24 +1842,47 @@ def reference_minhash_tokens(text: str) -> list[str]:
     """The token stream ``minhash_signature`` shingles: ``tors.word_bounds``
     segments, segments made entirely of White_Space codepoints skipped
     (Rust's ``char::is_whitespace`` set, the module comment's parity note),
-    each lowercased with Python's full Unicode ``str.lower`` (the same full
-    case mapping, SpecialCasing included, Rust's ``str::to_lowercase``
-    implements).
+    each lowercased with Rust's contextual ``str::to_lowercase`` -- the exact
+    call ``tokenize_impl::normalized_word_tokens_stream`` makes -- batched
+    into one ``tors.apply_pipeline(..., lowercase=True)`` call per document.
 
-    Known skew, named: the two lowercasings ride different Unicode tables
-    (the interpreter's own vs the ``unicode-segmentation``-era tables the
-    crate pins), so a future SpecialCasing revision could fold one exotic
-    token differently on the two sides. The oracle differential (astral
-    draws included) and the tricky-unicode rows are the tripwire; a
-    divergence fails there, not silently."""
+    The lowercasing is delegated deliberately, exactly as the UAX #29
+    segmentation above already is: tors rides the Rust toolchain's ``std``
+    case tables, the interpreter's ``str.lower`` rides ``unicodedata``, and
+    the two legitimately disagree wherever one side has not caught up with
+    the other's UCD (measured on all 1,112,064 non-surrogate codepoints:
+    20-75 single-character divergences across CPython 3.12-3.15 against
+    ``rustc`` 1.100, plus the contextual ``U+0295`` UCD-17.0 ``Cased``
+    reclassification that moves Greek Final_Sigma). That is a Unicode-table
+    question, not the algorithmic one this oracle answers, and
+    ``tests/test_parity.py`` pins the tables exhaustively instead."""
     import tors
 
-    tokens: list[str] = []
-    for start, end in tors.word_bounds(text):
-        segment = text[start:end]
-        if not all(ch in _WHITESPACE for ch in segment):
-            tokens.append(segment.lower())
-    return tokens
+    segments = [
+        text[start:end]
+        for start, end in tors.word_bounds(text)
+        if not all(ch in _WHITESPACE for ch in text[start:end])
+    ]
+    return tors.apply_pipeline(segments, lowercase=True)
+
+
+def reference_char_fold(text: str) -> str:
+    """The matching form shared by ``near_dup_impl::fold_text`` and
+    ``grounding_impl::fold``: every character lowercased independently
+    (Rust's ``char::to_lowercase``, so no Greek Final_Sigma context rule --
+    NEVER ``str.lower`` on the whole string), then NFC.
+
+    Both halves ride tors: one ``apply_pipeline(..., lowercase=True)`` call
+    over the character list yields the per-character fold (a one-character
+    text has no preceding cased letter, so ``str::to_lowercase`` reduces
+    exactly to ``char::to_lowercase``), and ``tors.nfc`` is the crate-pinned
+    ``unicode-normalization`` table. See ``reference_minhash_tokens`` for why
+    the interpreter's own ``str.lower`` / ``unicodedata.normalize`` are the
+    wrong side of this boundary."""
+    import tors
+
+    lowered = "".join(tors.apply_pipeline(list(text), lowercase=True))
+    return tors.nfc(lowered)
 
 
 def _splitmix64(state: int) -> tuple[int, int]:

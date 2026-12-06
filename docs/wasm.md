@@ -310,15 +310,20 @@ redactor.containsFolded("sk-\u200babc12345"); // true — the fold sees past the
 ```
 
 `scrubFolded(text, mode?, maxChars?, foldFullstop?)` folds the text, detects
-over the folded text, and splices the *original*, so a fold can only reveal a
-match, never rewrite unrelated bytes. `containsFolded(text, mode?, maxChars?,
-foldFullstop?)` is the same detection without the splice: it folds once and
-answers `true` as soon as one candidate survives, so it is the cheap question
-when a caller only needs to know whether the text carries anything to redact.
-It answers `true` for any rule that fires — even one whose replacement
-reproduces the match — and takes `mode`, `maxChars` and `foldFullstop` exactly
-as `scrubFolded` does. Both take the six fold modes above; absent means
-`"ascii_printable"`.
+over the folded *and* the raw text, and splices the *original*, so a fold can
+only reveal a match, never rewrite unrelated bytes or hide one: it is
+monotonic over `scrub`, redacting everything `scrub` redacts and whatever else
+the fold reveals. The folded allowlist exemption is per lane — an exempt
+region still skips what is nested inside it, but a folded exemption never
+suppresses a match the raw scan found on its own. `containsFolded(text, mode?,
+maxChars?, foldFullstop?)` is the same detection without the splice: it folds
+once and answers `true` as soon as one candidate survives, so it saves the
+splice and the offset tables (an identity fold runs only the raw scan, and a
+raw match answers before the folded lane runs), though a clean input the fold
+does mutate pays both scans. It answers `true` for any rule that fires — even
+one whose replacement reproduces the match — and takes `mode`, `maxChars` and
+`foldFullstop` exactly as `scrubFolded` does. Both take the six fold modes
+above; absent means `"ascii_printable"`.
 
 ## Sensitive keys
 

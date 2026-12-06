@@ -2892,7 +2892,9 @@ too. A `segment` or `kv` match wholly contained in an earlier survivor of
 the same rule is redundant and suppressed, but a later match that extends
 beyond it is still enumerated: same-rule and cross-rule partial overlaps
 alike resolve as [The pipeline](#the-pipeline) step 5 spells. Only an exempt
-region spends its whole span during enumeration.
+region spends its whole span during enumeration. A folded scan applies that
+exemption within its own lane and never suppresses a match the raw lane
+found — see [`scrub_folded`](#scrub_folded).
 
 **`CharsetSpec`** (a tail/run alphabet): one of the named sets `alnum`,
 `alpha`, `digits`, `hex`, `upper_alnum`, `token` (`[A-Za-z0-9_-]`),
@@ -3200,18 +3202,29 @@ warden.scrub("https://user:pass@host/v1/file.py")
 `scrub_folded` runs the fold → detect → unfold → splice-the-original
 path: it folds the input under `mode`/`fold_fullstop`/
 `max_chars` (`fold_with_offsets`'s arguments and errors), detects on the
-folded text, maps each candidate back with the offset map, then applies
-the allowlist/validator/resolution pipeline and splices the **original**
-text. That order is the correctness property: detection sees
-what a reader sees, while the output is the input with only the matched
-spans replaced — an invisibly-spliced token is removed whole, and the
-surrounding text is never folded away.
+folded text **and** on the unfolded text, maps each candidate back with the
+offset map, then applies the allowlist/validator/resolution pipeline and
+splices the **original** text. That order is the correctness property:
+detection sees what a reader sees, while the output is the input with only
+the matched spans replaced — an invisibly-spliced token is removed whole, and
+the surrounding text is never folded away.
+
+Detection spans both lanes because a fold is lossy, and a lossy fold can
+only destroy a match the raw bytes carried: dropping `\t`, `\n`, or a
+zero-width space, or expanding `™` to `TM`, can glue a secret to the scalar
+before it and break the word boundary the rule needs. So `scrub_folded` is
+**monotonic** over `scrub`: everything `scrub` redacts, `scrub_folded`
+redacts too, and the fold can only reveal more. Identity folds have no second
+lane to run — their bytes are the raw bytes.
 
 The allowlist and validator run against each candidate's mapped **original**
 text during enumeration, with the same consumption rules as a direct scan:
 an exempt `segment` region is skipped whole, while a validator-rejected
-match does not hide a valid overlapping match. Cennan's PAT shape (a
-zero-width or en-dash separator inside the key):
+match does not hide a valid overlapping match. The exemption is **per lane**:
+an exempt folded region skips what is nested inside it within the folded
+lane, but it never suppresses a match the raw lane found independently, so a
+fold that fuses an exempt path with a live one cannot exempt the live one.
+Cennan's PAT shape (a zero-width or en-dash separator inside the key):
 
 ```python
 import tors
@@ -3230,15 +3243,31 @@ cennan.scrub_folded("cn-123456\u2014789012." + "b" * 43, mode="ascii_printable")
 # '***'
 ```
 
+Monotonicity over the raw scan, on a JWT the fold glues to a tab:
+
+```python
+import tors
+from tors import Rule
+
+jwt_rules = tors.CompiledRedactor([Rule.builtin("jwt", "log:jwt_tokens")])
+jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "A" * 43
+jwt_rules.scrub("x\t" + jwt)
+# 'x\t***'
+jwt_rules.scrub_folded("x\t" + jwt, mode="renderless")
+# 'x\t***'  (the fold drops the tab; the raw lane still sees the boundary)
+```
+
 ### `contains_folded`
 
 `contains_folded` takes `scrub_folded`'s arguments and answers its **fire
 predicate**: `True` as soon as one candidate survives the allowlist and
-validator filters, `False` otherwise. It folds once and answers without
-splicing, so it is the cheap question when the caller only needs to know
-whether the text carries anything to redact. Parity with `scrub_folded` is
-exact, not a text difference: a rule whose replacement reproduces its match
-still answers `True`, and a candidate whose validator rejects the
+validator filters, `False` otherwise. It answers without splicing, and it is
+`contains`'s answer extended by the fold, never narrowed by it. It is
+cheaper than `scrub_folded` — no splice, no offset tables on an identity
+fold, and a raw match answers before the folded lane runs — though a clean
+input that the fold does mutate pays both scans. Parity with `scrub_folded`
+is exact, not a text difference: a rule whose replacement reproduces its
+match still answers `True`, and a candidate whose validator rejects the
 **original** text answers `False` (the validators never see the folded
 bytes). Two consequences worth naming:
 
@@ -3565,14 +3594,20 @@ Repairs malformed JSON from LLMs, APIs, logs, and user input, returning the
 repaired document as a JSON string: a Rust port of the Python library
 json_repair (Stefano Baccianella, MIT,
 [github.com/mangiucugna/json_repair](https://github.com/mangiucugna/json_repair)),
-with parity pinned to json-repair==0.63.4: the upstream behavior corpus
+based on upstream 0.63.4 plus 0.64.2's missing-opening-object-brace
+recovery, with the differential parity oracle pinned to
+json-repair==0.64.2: the upstream behavior corpus
 is ported into `tests/test_json_repair_{core,schema,parity}.py`, and a
 differential suite runs tors and json_repair over the same inputs, so the
 pin is proven, not asserted. The repair parser handles the failure modes model output actually
 exhibits: missing and trailing commas, unquoted keys and values,
 single-quoted and curly-quoted strings, truncated containers, comments,
 stray prose around the payload, Python-isms (`None`/`True`/`False`, tuple
-literals), doubled quotes, and broken escapes. In the default mode it
+literals), doubled quotes, and broken escapes. A top-level object missing
+its opening `{` (`"": 0}` to `{"": 0}`) is recovered by prepending one
+`{` when the whole input then decodes strict-valid (in `strict=True` that
+raises `ValueError("Missing opening object brace in strict mode.")`
+instead). In the default mode it
 repairs instead of raising, whatever the input looks like.
 
 **The fast path.** Unless `skip_json_loads`, a strict `json.loads`-parity
@@ -3606,9 +3641,10 @@ fences, closers longer than their openers, and indented fences are handled
 by the grammar rather than by the repair parser's garbage-skip reaching the
 same answer by accident, and fenced-but-valid JSON takes the fast path
 instead of the repair parser. The pre-pass also recovers fenced top-level
-scalars (a fence wrapping just `"hi"` yields `"hi"`) where upstream returns
-`""`: its one behavior change beyond parity, listed with the divergences
-below. A response with prose around a fence, or multiple blocks, is not the
+scalars (a fence wrapping just `"hi"` yields `"hi"`) and composes with
+missing-opening-brace recovery (a fence wrapping `"a": 1}` yields
+`{"a": 1}`, or raises in `strict=True`) where upstream does not, listed
+with the divergences below. A response with prose around a fence, or multiple blocks, is not the
 single-block case; compose with `tors.extract_code_blocks` for those:
 
 ```python
@@ -3629,7 +3665,8 @@ know the input is broken. It does not skip the parser-internal suffix
 probe: after a prose prefix, once a top-level container starts, the parser
 still tries a targeted strict decode of the value from that point; that
 probe is part of the repair parser proper and stays on, exactly as
-upstream behaves.
+upstream behaves. Nor does it skip the missing-opening-object-brace probe
+(described above), which is likewise parser-internal.
 
 **`ensure_ascii`** is the one `json.dumps` serialization knob carried over:
 `True` (the default) escapes every non-ASCII codepoint as `\uXXXX` (astral
@@ -3638,8 +3675,9 @@ other pass-through kwargs (`indent`, `sort_keys`, ...) are not ported.
 
 **`strict`** flips the documented leniencies into `ValueError`s at the
 first structural ambiguity instead of repairing past them: duplicate keys,
-empty keys, a missing `:` after a key, an empty parsed value, an object
-that parses empty but still carries characters, multiple top-level
+empty keys, a missing `:` after a key, a missing opening `{` that a single
+insertion would fix, an empty parsed value, an object that parses empty
+but still carries characters, multiple top-level
 elements, doubled quotes. The mode for input that should be valid and whose
 first real defect you want named rather than patched. `strict=True`
 together with `schema` raises
@@ -3674,7 +3712,12 @@ validated up front, `TimeoutError` on expiry. The clock starts at the top of
 the call: the fence pre-pass and the `json.loads` fast-path attempt burn
 the budget too, and a fast path that *completes* past the budget still
 returns its answer (the deadline stops further work; it does not nullify
-done work). It is a DoS backstop for the pathological O(n²) parser shapes
+done work). The parser-internal missing-opening-object-brace probe is
+metered too: it checks the clock when it starts and then samples it across
+wide containers and long strings, whitespace, and digit runs, so an expired
+budget raises `TimeoutError` in both `strict` and non-strict modes instead
+of finishing the whole-document probe first. It is a DoS backstop for the
+pathological O(n²) parser shapes
 `tors` shares with upstream `json_repair` (duplicate-key-in-array splices,
 empty-object splices, and a backslash-run string scan): a bounded *abort*,
 not a speed-up, since a completing parse is
@@ -3725,8 +3768,9 @@ caller's budget inside the unwrap instead of restarting unbounded. And
 it bounds CPU *time*, not native stack growth: a runaway continuation
 recursion can still overflow the stack before the budget expires; that
 class is depth-guarded separately (`MAX_NESTING`), not time-bounded.
-Cost when unset: nothing on the valid-JSON fast path, and one predicted
-branch per dispatch turn in the repair parser (measured ~+6% worst-case
+Cost when unset: no clock reads on the valid-JSON fast path (only
+predictable no-meter branches), and one predicted branch per dispatch turn
+in the repair parser (measured ~+6% worst-case
 on a multi-MB `skip_json_loads=True` parse). Cost when set: ≤2% on
 top of that (the checks are sampled).
 
@@ -3748,13 +3792,23 @@ the list-returning search functions document (see `tors.find_patterns_iter`'s
 O(matches) note and [Performance](performance.md)).
 
 **Divergences from upstream json_repair**, the complete list; the
-differential suite pins everything else to json-repair==0.63.4:
+differential suite pins everything else to json-repair==0.64.2:
 
 - **Not ported**: `stream_stable`, the text repair log (superseded by
   `tors.repair_json_diagnostics`), the file and CLI flavors
   (`json_fd`/`load`/`from_file` and the CLI module), `json.dumps`
   pass-through kwargs beyond `ensure_ascii`, and the `schema_repair_mode`
   string (the `salvage=` bool instead).
+- **`prefixItems` array repair guidance**: draft 2020-12 tuple schemas do
+  not steer repair through `prefixItems`; only `items` is consulted when
+  coercing or filling array members. Validation still honors
+  `prefixItems` (through `prepare_for_validation` and the Rust
+  `jsonschema` crate), so a tuple schema is enforced on the repaired value;
+  only the repair hints are missing.
+- **`x-json-repair-property-aliases`**: upstream 0.64.2's field-name
+  lookup through the annotation a pydantic `ConfigDict(populate_by_name=True)`
+  model carries is not ported; a schema is looked up by its `properties`
+  keys alone.
 - **Lone surrogates**: a `\uXXXX` escape that decodes to an unpaired
   surrogate becomes U+FFFD (a Rust string cannot hold a lone surrogate,
   and pyo3 could not return one anyway). Input text containing literal lone
@@ -3767,8 +3821,22 @@ differential suite pins everything else to json-repair==0.63.4:
   to repair on both sides; a non-ASCII digit leading ASCII digits
   (`"²5"`) makes upstream abandon the value where tors skips the mark and
   parses the digits, the one mixed-run shape where the classes differ.
-- **Fenced top-level scalars** are recovered where upstream returns `""`
-  (the fence pre-pass above).
+- **Fenced top-level scalars and missing-opening-brace objects**: the fence
+  pre-pass unwraps a single fenced block before parsing, so fenced top-level
+  scalars recover where upstream returns `""`, and fenced objects missing
+  their opening `{` (e.g. ```` ```\n"": 0}\n``` ````, `~~~\n"a": [1]}\n~~~`,
+  ```` ```\n"a": {"b": 1}}\n``` ````) recover the whole object (and raise
+  `ValueError` under `strict=True`) where upstream does not compose fence
+  unwrapping with missing-opening-brace recovery.
+- **Oversized integers**: the strict decode (the fast path and the
+  missing-opening-brace recovery) has no CPython
+  `sys.set_int_max_str_digits` cap, so `repair_json` emits the exact
+  integer digits. Upstream's `json.loads`/`raw_decode` raises instead: its
+  ordinary repair lane quotes the digits as a string, while its
+  missing-opening-brace recovery returns `""` because the insertion is
+  insufficient. The object-returning `repair_json_loads` and
+  `repair_json_diagnostics` spellings still honor the interpreter's current
+  digit cap when marshalling the exact integer to a Python `int`.
 - **The validation boundary**: schema validation runs on the Rust
   `jsonschema` crate, so failure-message wording is that crate's, not
   Python `jsonschema`'s; a constrained schema position — an `enum` member
@@ -4258,7 +4326,11 @@ re-synchronization (it terminates a damaged string at a structural closer:
 whole-text-only, the stream closing strings at the delimiter or at `end`;
 the engine's in-container comment consumes the value after it
 (`{"a": /*x*/ 1}` to `{"a": ""}`) where the stream skips the comment and
-parses the value; multiple top-level values keep the first (the engine may
+parses the value; whole-document missing-opening-brace recovery
+(`"": 0}` to `{"": 0}`) needs lookahead to the end of the input to prove
+one `{` insertion strict-valid, so the stream does not perform it (feed
+whole documents to `repair_json` when that recovery matters); multiple
+top-level values keep the first (the engine may
 array-wrap: compose with `repair_json` when that matters); the fence
 pre-pass is not streamed (feed unwrapped text, or compose with
 `tors.extract_code_blocks`); a missing colon inserts one and keeps the
@@ -5899,20 +5971,24 @@ any work runs, rather than silently truncating offsets.
 
 GIL model, stated honestly because the two spellings differ: **`chunk_to_budget` is NOT
 GIL-free**: its counter is Python and can only run under the GIL. The
-packing core runs under one `py.detach` and re-attaches the GIL per counter
-call, so the GIL is held only while the counter runs (plus O(chunk)
-argument construction), released for all native work between measurements.
-One measured caveat, because the doctrine forbids false GIL claims: the
-loop is schedulable between callbacks when each callback holds the GIL
-longer than `sys.getswitchinterval()` (5ms by default) or the native
-windows between them are substantial: a callback that straddles the
-switch interval forces CPython's fair GIL handoff (`gil_drop_request`). A
-GIL-held callback SHORTER than the switch interval on a small text
-(microsecond detach windows) can starve the loop for the whole call: the
-worker drops and re-acquires the GIL faster than the woken loop thread can
-take it. `tests/test_gil_release.py` pins the schedulable band for
-super-interval callbacks; for a fast counter on a small text, run the
-packing on a thread you control or use the GIL-free spelling below.
+O(text) native half (the codepoint grid, the UAX #29 sentence segmentation,
+and each substantial oversized-sentence word re-cut) runs under
+`py.detach`; the counter is then invoked back-to-back under a steadily held
+GIL, so a slow counter dominates the call and holds the GIL for its
+duration, exactly as it would in pure Python. Holding it steadily is
+deliberate: re-acquiring the GIL per callback increments CPython's
+`switch_number` faster than a waiting thread can escalate to
+`gil_drop_request`, which starves a co-resident event loop for the whole
+callback pass. Steady holding leaves CPython's own fair handoff working for
+bytecode counters, and a periodic detached yield at
+`max(2 * sys.getswitchinterval(), 2 ms)` covers counters that never enter
+the eval loop (builtins such as `len`, native tokenizers), so the worst
+heartbeat gap tracks a small multiple of the interpreter's switch interval
+rather than the call. A counter that releases the GIL itself (blocking I/O,
+a native extension using `Py_BEGIN_ALLOW_THREADS`) is schedulable on its own
+released windows. `tests/test_gil_release.py` pins both bands; for a call
+that must not touch the loop's thread at all, run the packing on a thread
+you control (`tors.aio.chunk_to_budget`) or use the GIL-free spelling below.
 **`chunk_to_offsets` is the GIL-free choice for
 hot paths**: the O(tokens) argument walk under the GIL, then the whole pack
 detached end to end, with the family's usual O(chunks) 2-tuple marshalling
@@ -6912,8 +6988,11 @@ Calibrate any "probable near-duplicate" threshold per deployment against
 known near-dup and known-far pairs: do not import a textbook rule of
 thumb unchanged.
 
-Deterministic across processes, versions, and machines (FNV-1a has no
-per-process seed). `O(n)` in the length of `text` with `O(1)` extra memory
+Deterministic across processes, machines, and platforms within one tors
+build (FNV-1a has no per-process seed); the tokenizer reads the crate's UAX #29
+segmentation tables plus `std`'s `White_Space` table, whose Unicode version
+is the `rustc`'s, so re-baseline a persisted fingerprint on every tors
+upgrade or rebuild. `O(n)` in the length of `text` with `O(1)` extra memory
 beyond the 64 vote counters: no intermediate token list is materialized.
 
 ```python
@@ -6950,10 +7029,12 @@ what a corpus whose 64-bit bands overlap needs. The same calibration caveat
 applies: there is no universal cutoff, and thresholds must be measured
 against known near-dup and known-far pairs for the corpus at hand.
 
-Same contract otherwise: deterministic across processes and machines
-(FNV-1a has no per-process seed), order-independent (a bag-of-words vote),
-empty or whitespace-only text fingerprints to `0`, and `(a ^ b).bit_count()`
-at the call site gives the Hamming distance.
+Same contract otherwise: deterministic across processes, machines, and
+platforms within one tors build (FNV-1a has no per-process seed; the same
+segmentation/`White_Space` table boundary and re-baseline rule as
+`simhash64`), order-independent (a bag-of-words vote), empty or
+whitespace-only text fingerprints to `0`, and `(a ^ b).bit_count()` at the
+call site gives the Hamming distance.
 
 ```python
 tors.simhash128("the quick brown fox jumps over the lazy dog")
@@ -7082,19 +7163,35 @@ or a swapped word shifts character k-grams wholesale while word k-grams
 survive, which is what recall at corpus scale needs.
 
 **The pinned arithmetic (the determinism contract).** Every element is
-fixed, documented arithmetic, platform-independent (integer ops only), so
-the same text at the same parameters produces the identical signature
-across processes, machines, and platforms within one tors version — the
-same stability requirement the simhash family states for its FNV-1a. The
-boundary that claim stops at: the signature is a function of the crate's
-UAX #29 segmentation tables (`unicode-segmentation`, pinned in
-`Cargo.lock`) as well as of the frozen arithmetic, so a tors release that
-bumps those tables can change signatures — re-fingerprinting every
-affected document. This surface's advertised use is persisted signatures
-and LSH tables at corpus scale, where a re-fingerprinting upgrade
-silently invalidates the table: a caller persisting either across tors
-versions must re-baseline on upgrade (within a version nothing varies —
-the arithmetic and XXH64 are frozen):
+fixed, documented arithmetic, platform-independent, so the same text at
+the same parameters produces the identical signature across processes,
+machines, and platforms within one tors build — the same stability
+requirement the simhash family states for its FNV-1a. What the arithmetic
+is per engine: `"xxh"` runs integer ops only, with no floats and no
+per-process state; `"superminhash"` runs exact basic IEEE-754 `f64`
+operations — the uniform draw `uniform_open_from_draw` with its single
+tie snap, `+`, `<`, `floor`, and `f64::to_bits`, with no per-process
+state and no platform C math library `ln`/`exp` calls (the caveat that
+applies to `tors.weighted_minhash_signature`, not here). The
+boundary that claim stops at: the signature is a function of three sets of
+Unicode tables as well as of the frozen arithmetic, each read through the
+tokenizer — the crate's UAX #29 segmentation tables
+(`unicode-segmentation`, pinned in `Cargo.lock`), the Rust toolchain
+`std`'s `White_Space` table (the whitespace-only segments the tokenizer
+drops, `char::is_whitespace`), and `std`'s case-folding tables. The two
+`std` sets carry the Unicode version of the `rustc` that built the
+release, which advances on its own schedule and is independent of the
+crate pins, so bumping `unicode-segmentation` and upgrading the toolchain
+are independent ways to move the boundary: either can assign, reclassify,
+or drop a codepoint from a table the previous version had, and every
+affected document re-fingerprints. This surface's advertised use is
+persisted signatures and LSH tables at corpus scale, where re-fingerprinting
+invalidates the table, so re-baseline persisted signatures and LSH tables
+on every tors upgrade or rebuild — the `rustc` UCD inside a wheel is not
+inspectable from the outside, so a rebuild alone can move the tables
+(within one build nothing varies — the arithmetic and XXH64 are frozen):
+
+For `"xxh"` (the default):
 
 - each shingle is hashed with XXH64, seed 0: the frozen-spec algorithm
   (final since xxHash 0.7.0 — the digest for a given seed and byte stream
@@ -7105,7 +7202,9 @@ the arithmetic and XXH64 are frozen):
   in `[1, p-1]` (a zero multiplier would collapse the permutation to a
   constant), `b_i` in `[0, p-1)`, two draws per permutation in
   permutation order (so a smaller `num_perm` yields a prefix of a larger
-  signature at the same seed). `rand` is deliberately not involved: it is
+  signature at the same seed — an `"xxh"`-only property; the
+  `"superminhash"` rows described under **The two engines (`method=`).**
+  above have no prefix property). `rand` is deliberately not involved: it is
   not in tors's dependency tree and its stream internals are not a
   semver-stable contract, while the ~8-line SplitMix64 derivation is
   golden-pinned on both the Rust and Python sides
@@ -7117,8 +7216,12 @@ an adversary crafting collisions, and nothing needs to.
 **The empty-shingle-set convention.** Empty text, whitespace-only text,
 or fewer tokens than `shingle_size` yields `num_perm` copies of the u64
 MAX sentinel (`2**64 - 1`): deterministic, seed-invariant, and unable to
-collide with any real minimum (the affine outputs live in
-`[0, 2**61 - 1)`, a disjoint range). Two empty documents agree at every
+collide with any real minimum. Why per engine: `"xxh"`'s affine outputs
+live in `[0, 2**61 - 1)`, a disjoint range; `"superminhash"`'s filled
+rows are f64 bit patterns of real values in `[0, m)`, and no finite f64
+has the all-ones bit pattern, so a filled row never equals the sentinel
+either (a document with no shingles fills no rows and is the sentinel by
+the convention itself). Two empty documents agree at every
 position, an empty-vs-nonempty pair at none, and an all-sentinel
 signature is a stable digest an LSH table can bucket empty documents
 under.
@@ -7504,12 +7607,19 @@ no cross-compatibility with the binary engines' signatures: the
 generalized Jaccard is a different quantity than the Jaccard, and
 `minhash_weighted_jaccard` is the only estimator that reads these rows.
 
-**The determinism contract** carries over whole: no random entropy
-anywhere (the draws are hash-derived, the seed the only input), so the
+**The determinism contract** carries over where it can: no random
+entropy anywhere (the draws are hash-derived, the seed the only input),
+and, for a `str` input, the same tokenization and case-folding table
+boundary as `minhash_signature` above (with its re-baseline rule) — so the
 same multiset at the same parameters is the same signature across
-processes, machines, and platforms within one tors version, the
-segmentation-table boundary included. `seed=None` (the default) IS
-`seed=0` -- the fixed default seed, not a random draw.
+processes on one build and platform. What it does NOT claim is bit
+identity across platforms or math-library versions:
+`weighted_signature_from_weights` evaluates `ln` and `exp` through the
+platform C math library, which is not required to be correctly rounded to
+0.5 ULP, and a 1-ULP difference can cross the `.floor()` of the active
+index `t` or flip the argmin's near-tie — a different row. A list or
+mapping of tokens is weighed exactly as given. `seed=None` (the default)
+IS `seed=0` -- the fixed default seed, not a random draw.
 
 Empty text, an empty list, an empty mapping, or all-zero weights is the
 empty-multiset convention: every row the u64 MAX sentinel

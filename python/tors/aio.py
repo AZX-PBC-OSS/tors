@@ -152,21 +152,15 @@ _WRAPPED = (
     "chunk_hierarchical",
     "chunk_quality",
     "chunk_text",
-    # chunk_to_budget is the one wrapped function that is not a single
-    # detached native pass: its token_counter is a Python callable that
-    # can only run under the GIL. The hop still helps when the loop can
-    # take the GIL between callbacks -- the packing core runs detached
-    # and re-attaches the GIL per counter call, so the worker's
-    # per-callback handoffs interleave with the event loop's thread
-    # (tests/test_gil_release.py pins the gap tracking the callbacks,
-    # never the call) -- where the sync spelling run inline would hold
-    # the GIL for the whole packing. Honest caveat, measured (finding
-    # R1): the interleave needs each callback to exceed
-    # sys.getswitchinterval() (5ms default) or substantial native
-    # windows between them; a sub-switch-interval callback on a small
-    # text can starve the loop for the whole call (the drop and
-    # re-acquire outruns the woken loop thread), for this hop exactly as
-    # for the sync spelling in a worker thread.
+    # chunk_to_budget is the one wrapped function with a Python callable
+    # inside the native pass, so it is honestly NOT GIL-free: its O(text)
+    # native half detaches, then the counter runs back-to-back under a
+    # steadily held GIL (no per-callback detach churn), with a periodic
+    # detached yield at max(2 * sys.getswitchinterval(), 2 ms) covering
+    # counters that never enter the eval loop. The hop keeps that
+    # GIL-held stretch off the event loop's own thread; a counter that
+    # holds the GIL for one long stretch still blocks the loop for that
+    # stretch, exactly as it would inline.
     "chunk_to_budget",
     "chunk_to_offsets",
     "count_matches",

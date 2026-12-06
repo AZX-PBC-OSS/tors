@@ -3294,15 +3294,15 @@ def test_compiled_redactor_scrub_folded_in_a_thread_keeps_the_event_loop_at_hear
     size_bytes: int,
 ) -> None:
     """The fold-then-detect path under one detach: ``scrub_folded`` folds the
-    whole text, scans the folded copy, maps every span back through the offset
-    map, and splices the ORIGINAL text -- all inside the single ``py.detach``
-    ``scrub_folded`` owns, returning one string. The corpus carries a
-    zero-width splice inside the hold token so the fold is never the identity
-    fast path and the offset map is materialized.
+    whole text, scans both the folded and raw lanes, maps folded spans back
+    through the offset map, and splices the ORIGINAL text -- all inside the
+    single ``py.detach`` ``scrub_folded`` owns, returning one string. The
+    corpus carries a zero-width splice inside the hold token so the fold is
+    never the identity fast path and the offset map is materialized.
 
-    Measured on the dev box (ambient load ~4, 3 samples): worst gaps 11-12ms
-    of 160-165ms walls (ratio 0.07). The shared budgets hold with ~4x ratio
-    margin; the 100ms ceiling holds ~8x over the worst gap."""
+    Measured on the dev box (3 samples): worst gaps 12-21ms of 270-565ms
+    walls (ratio 0.04). The shared 0.60 ratio budget holds with an order of
+    magnitude of margin; the 100ms ceiling holds ~5x over the worst gap."""
     redactor = _consumer_redactor()
     corpus = _redactor_corpus(size_bytes).replace("sk-", "sk-\u200b", 2000)
     asyncio.run(
@@ -4886,28 +4886,30 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
 #   gaps).
 # - chunk_to_budget's counter is Python and can ONLY run under the GIL:
 #   the function is honestly NOT GIL-free, and the suite's claim for it
-#   is the architecture claim from src/py/chunk_budget.rs: the packing
-#   core runs detached and re-attaches the GIL per counter call, so the
-#   loop is schedulable BETWEEN callbacks and the worst gap tracks the
-#   callbacks themselves, never the whole call. QUALIFIED, measured:
-#   schedulability between callbacks requires each callback to exceed
-#   sys.getswitchinterval() (5ms default) or the native windows between
-#   them to be substantial (a
-#   straddling callback fires gil_drop_request, the fair handoff); a
-#   sub-switch-interval callback on a small text (microsecond detach
-#   windows) starves the loop for the whole call, so that boundary is
-#   documented on the surfaces, not claimed by a cell. Two cells pin the
-#   two directions the claim does make: a fast counter on a LARGE corpus
-#   (substantial native windows between callbacks: worst gap at the ping
-#   floor, ratio 0.07-0.11 measured, the function behaves like any
-#   detached native pass) and a deliberately slow GIL-held counter
-#   (time-budgeted at ~3x the switch interval per call, so the held
-#   window stays above the interval on any interpreter speed): the worst
-#   gap is a few coalesced callbacks, where a regression that moved the
-#   whole pack under a held GIL shows gap ~= wall and fails both budgets.
-#   The cell
-#   cannot and does not claim the callbacks are free; it claims
-#   everything between them is.
+#   is the architecture claim from src/py/chunk_budget.rs: the O(text)
+#   native half (grid, sentence segmentation, substantial word re-cuts)
+#   runs detached, while the counter is invoked back-to-back under a
+#   steadily held GIL. Holding it steadily is what makes the loop
+#   schedulable: no per-callback detach churn to bump CPython's
+#   `switch_number` ahead of a waiting thread's `gil_drop_request`, plus
+#   a periodic detached yield at max(2 * sys.getswitchinterval(), 2 ms)
+#   for counters that never enter the eval loop. Four cells pin the
+#   resulting bands: a fast bytecode counter on a LARGE (12 MiB) corpus
+#   (tick gaps at the interpreter's switch interval, 5-6ms, with one
+#   whole-handoff window where a release lands between the waiter's
+#   timeout and its re-acquire — ping period + switch interval + one
+#   cadence, measured worst 30-31ms of 263-273ms walls, ratio 0.11-0.12),
+#   a built-in counter over minimal sentences (no eval-loop check of its
+#   own, so only the binding's periodic yield can release the callback
+#   pass), a deliberately slow GIL-held counter (time-budgeted at ~3x the
+#   switch interval per call, so its own eval-loop check yields and the
+#   gap stays a small multiple of the callbacks), and a sub-switch-interval
+#   counter (the regression cell: a per-callback detach/re-attach
+#   livelocked the loop for the whole callback pass). The cells cannot
+#   and do not claim the callbacks themselves are free; they claim
+#   everything between the held windows is, and that the held windows are
+#   bounded by a small multiple of the interpreter's switch interval,
+#   never by the call.
 
 
 def _budget_token_spans(corpus: str) -> list[tuple[int, int]]:
@@ -4924,14 +4926,10 @@ def _busy_token_counter(text: str) -> int:
 
     The time budget (not a fixed iteration count) keeps every callback
     comfortably above ``sys.getswitchinterval()`` (5ms) on any supported
-    interpreter. The mechanism: a sub-interval callback starves the loop
-    for the whole call, because the worker drops and re-acquires the GIL
-    faster than the woken loop thread can take it, and
-    ``gil_drop_request``'s fair handoff only fires for callbacks that
-    straddle the interval. Keeping every callback comfortably above the
-    interval on any supported interpreter is what makes the handoff the
-    cell needs the one the mechanism actually gives, in isolation and
-    under load."""
+    interpreter, so CPython's own fair handoff (a callback that straddles
+    the interval checks ``eval_breaker`` and drops the GIL) bounds the
+    worst gap by a few coalesced callbacks rather than letting one
+    unyielding stretch run for the whole call."""
 
     def count(_text: str) -> int:
         deadline = time.monotonic() + 3 * sys.getswitchinterval()
@@ -4964,14 +4962,18 @@ def test_chunk_to_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
 
 
 def test_chunk_to_budget_fast_counter_keeps_the_loop_at_heartbeat_granularity() -> None:
-    """The callback spelling with a cheap counter (``len(s.split())``):
-    the GIL is re-attached per counter call and released for the native
-    work between measurements, so the worst gap sits at the ping floor
-    (measured 10-11ms of 149-152ms walls, ratio 0.07-0.11). This is the
-    cell that would catch a regression moving the pack loop under one
-    held GIL: the whole ~150ms call would surface as one gap."""
+    """The callback spelling with a cheap bytecode counter
+    (``len(s.split())``) on the 12 MiB corpus: the counter's own eval-loop
+    check yields the GIL at CPython's switch interval (5-6ms gaps), with one
+    whole-handoff window per call (ping period + switch interval + one yield
+    cadence, measured worst 30-31ms of 263-273ms walls, ratio 0.11-0.12; the
+    0.30 ratio budget sits ~2.5x above that band, and a native half left
+    under the GIL reads ~0.5 of the wall, a whole-call hold ~1.0). This is
+    the cell that catches a regression moving the O(text) preparation or the
+    callback pass under one held GIL: either would surface as one gap
+    covering most of the call."""
     unit = "speaker: message with a few words and a number 42.\n"
-    corpus = unit * (2 * 1024 * 1024 // len(unit))
+    corpus = unit * (12 * 1024 * 1024 // len(unit))
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(
@@ -4981,26 +4983,64 @@ def test_chunk_to_budget_fast_counter_keeps_the_loop_at_heartbeat_granularity() 
     )
 
 
+def test_chunk_to_budget_native_counter_yields_without_bytecode_eval_loop() -> None:
+    """A built-in counter never enters CPython's bytecode eval loop, so it
+    cannot service ``gil_drop_request`` itself. The binding's periodic
+    detached yield must still keep the loop responsive across the callback
+    pass. Minimal sentences make that pass dominate the wall; longer prose
+    sentences let the detached preparation mask a missing yield."""
+    text = "A. " * 3_000_000
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.chunk_to_budget, text, len, max_tokens=200),
+        )
+    )
+
+
 def test_chunk_to_budget_slow_counter_blocks_only_for_its_callbacks() -> None:
     """The honesty cell: a counter that holds the GIL for ~3x the GIL
     switch interval per call (time-budgeted; see ``_busy_token_counter``
-    for why the held window must stay above the interval on any
-    interpreter speed) makes the worst
-    gap a run of coalesced callbacks, never the whole call. The claim is
-    the architecture's QUALIFIED form: a callback that
-    straddles the switch interval fires ``gil_drop_request``'s fair GIL
-    handoff, so the loop is schedulable between callbacks and everything
-    between them is released native packing. The sub-switch-interval
-    caveat (a fast GIL-held callback on a small text can starve the
-    loop for the whole call) is the documented boundary (docs/api.md,
-    the ``.pyi`` and binding docstrings), stated there because it is a
-    timing property of the interpreter, not a contract this cell can
-    pin in either direction."""
+    for why the held window stays above the interval on any interpreter
+    speed) makes the worst gap a few coalesced callbacks, never the whole
+    call: a callback that straddles the switch interval checks
+    ``eval_breaker`` and yields through ``gil_drop_request``'s fair
+    handoff, so the loop stays schedulable across the callback pass."""
     text = "One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. Eleven. Twelve."
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(
                 tors.chunk_to_budget, text, _busy_token_counter, max_tokens=2, overlap=1
+            ),
+        )
+    )
+
+
+def _sub_interval_token_counter(text: str) -> int:
+    """A GIL-held counter time-budgeted well below ``sys.getswitchinterval()``
+    (5% of the interval, ~250us at the 5ms default): models a fast Python
+    tokenizer callable invoked back-to-back across many sentences."""
+    deadline = time.monotonic() + 0.05 * sys.getswitchinterval()
+    acc = 0
+    i = 0
+    while time.monotonic() < deadline:
+        i += 1
+        acc += i * i
+    return max(len(text.split()), 1)
+
+
+def test_chunk_to_budget_sub_interval_counter_avoids_gil_switch_livelock() -> None:
+    """Back-to-back callbacks shorter than ``sys.getswitchinterval()`` must
+    leave the loop schedulable: with the GIL held steadily across them, a
+    waiting thread times out with an unchanged ``switch_number`` and
+    CPython's own ``gil_drop_request`` handoff fires. A detach/re-attach per
+    callback (the shape this pins against) wakes that waiter early with
+    ``timed_out == 0`` and a bumped ``switch_number``, so it never
+    escalates and loses every re-acquire race for the whole callback pass."""
+    text = "One. " * 1_000
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(
+                tors.chunk_to_budget, text, _sub_interval_token_counter, max_tokens=200
             ),
         )
     )

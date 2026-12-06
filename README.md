@@ -187,7 +187,11 @@ edge cases are in the [API reference](docs/api.md).
   the pure-Python equivalent holds it for 92-108 ms. (The one exception:
   `utf8_byte_len` deliberately does not detach — its whole body is the
   borrow, and a detach bracketing no work starves a co-resident loop's
-  heartbeat; see [API reference](docs/api.md).) Full measured tables:
+  heartbeat; see [API reference](docs/api.md). `tors.chunk_to_budget` is the
+  other shape: it calls your Python `token_counter` under the GIL between
+  detached native passes, with a periodic yield at twice the interpreter's
+  switch interval, so a slow counter blocks the loop for its own duration;
+  `tors.chunk_to_offsets` is its GIL-free twin.) Full measured tables:
   [Performance](docs/performance.md).
 - **Async where it matters.** `tors.aio` wraps exactly the large-input
   functions in `asyncio.to_thread`, unconditionally, with no size-based
