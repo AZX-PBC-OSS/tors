@@ -1006,7 +1006,7 @@ class TestShingleOracleDifferential:
         )
 
     def test_turkish_and_cedilla_rows_match_the_fold_oracle(self) -> None:
-        # The core's fold observed through the merge probe (threshold
+        # The core's fold observed through the merge check (threshold
         # 1.0, shingle method: merge <=> equal folded shingle sets).
         # Rows have >= 3 tokens so the width-3 shingle sets are
         # non-empty (two token-free-for-the-width texts merge trivially
@@ -1708,7 +1708,7 @@ class TestGilHeartbeat:
     def test_aio_shingle_jaccard_keeps_the_loop_responsive(self) -> None:
         # Sized into the judgeable band (~140ms under thin-LTO release wheels;
         # * 8_000 sped up to ~35ms, where a single unblocked 11ms heartbeat
-        # interval reads 31% > 30% — the sub-ping artifact fixed in #235).
+        # interval reads 31% > 30% — a sub-ping ratio artifact).
         text_a = ("the quarterly oil sample interval for field outages " * 32_000).strip()
         text_b = text_a.replace("quarterly", "QUARTERLY", 1)
 

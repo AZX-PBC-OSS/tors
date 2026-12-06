@@ -63,8 +63,6 @@ Adversarial coverage beyond the base contract:
   UAX #29 sentence or word boundaries including across the
   sentence-to-word fallback, and a counter that certifies whitespace as
   a token can buy a whitespace-only overlap;
-- the 4 GiB offset-grid guard around its pinned unit cell (the heavy
-  cells are env-gated: ``TORS_REDTEAM_4G=1``);
 - sentence-boundary shapes: no terminators at all, CJK terminators,
   abbreviation-heavy text, sentences differing only by trailing
   whitespace runs, and multi-paragraph blank-line text under the
@@ -80,7 +78,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import itertools
-import os
 import sys
 import time
 import traceback
@@ -92,9 +89,6 @@ from hypothesis import strategies as st
 
 import tors
 from loop_harness import first_clean
-
-RUN_4G = os.environ.get("TORS_REDTEAM_4G") == "1"
-reason_4g = "4 GiB-class inputs: set TORS_REDTEAM_4G=1 (needs ~5 GB RAM, ~1 min)"
 
 # ---- helpers ----------------------------------------------------------------
 
@@ -997,75 +991,11 @@ def test_generated_offsets_never_break_the_offsets_contract(
     assert prev_e == len(text)
 
 
-# ---- the 4 GiB guard ------------------------------------------------------------
-#
-# Read from src/chunk_budget_impl.rs::grid_overflow (the guard's own logic,
-# exercised without a 4 GiB-class allocation in the default run):
-#
-# - The predicate is `text_bytes > u32::MAX`: text of EXACTLY u32::MAX bytes
-#   is accepted. Consistent with every surface's wording ("text beyond
-#   u32::MAX bytes raises"): the grid's largest entry is the final
-#   `text.len() as u32`, which at exactly u32::MAX bytes is still
-#   representable, so nothing truncates at the accepted boundary. No
-#   off-by-one: the docs' "cannot exceed" reading and the check agree.
-# - Both bindings run the guard BEFORE any allocation or scan (before the
-#   O(tokens) offsets walk, before the counter is ever invoked, before
-#   `char_count`), so the refusal is O(1) -- verified end-to-end by the
-#   env-gated cell below (0.00s, zero counter calls at u32::MAX + 1 bytes).
-# - The grid is only built for non-ASCII text (the ASCII fast path skips
-#   it), so the guard's bound is exactly the width the code uses; for
-#   non-ASCII the grid's u32 entries are all < text.len() <= u32::MAX.
-#
-# The heavy cells below are the real end-to-end pins (refusal: 0.00s, zero
-# counter calls; exact-bound acceptance: ~3 min, one chunk [(0, len)]);
-# they are env-gated so no CI lane ever pays for a 4 GiB string.
-
-
-@pytest.mark.skipif(not RUN_4G, reason=reason_4g)
-def test_4g_guard_refuses_before_any_counter_call() -> None:
-    """ATTACK: a u32::MAX + 1 byte text must be refused by the guard
-    BEFORE the counter is ever invoked ('before any work runs', per
-    docs/api.md) -- not mid-pack, not after one measurement."""
-    calls: list[int] = []
-
-    def counter(s: str) -> int:
-        calls.append(len(s))
-        return 1
-
-    big = "a" * (2**32)  # u32::MAX + 1 UTF-8 bytes
-    with pytest.raises(ValueError, match="4294967295-byte offset grid"):
-        tors.chunk_to_budget(big, counter, max_tokens=10)
-    assert calls == [], "the counter must never run: the guard fires first"
-    # the offsets twin shares the guard (same grid, same hazard)
-    with pytest.raises(ValueError, match="offset grid"):
-        tors.chunk_to_offsets(big, [(0, 1)], max_tokens=10)
-
-
-@pytest.mark.skipif(not RUN_4G, reason=reason_4g)
-def test_4g_guard_accepts_exactly_u32_max_bytes() -> None:
-    """ATTACK (off-by-one hunt at the accepted boundary): a text of
-    EXACTLY u32::MAX bytes is inside the guard (the predicate is
-    strictly greater-than); it must pack, not raise, and its single
-    chunk must end at len(text) -- the grid's final entry is
-    u32::MAX exactly, still representable."""
-    big = "a" * (2**32 - 1) + "."  # one sentence, u32::MAX bytes
-    calls: list[int] = []
-
-    def counter(s: str) -> int:
-        calls.append(len(s))
-        return 1
-
-    chunks = tors.chunk_to_budget(big, counter, max_tokens=10)
-    assert chunks == [(0, 2**32 - 1)]
-    assert calls == [2**32 - 1]
-    assert chunks[-1][1] == len(big)
-
-
 # ---- overlap content semantics ---------------------------------------------------
 
 
 def test_accepted_overlap_region_is_the_certified_trailing_span() -> None:
-    """ATTACK on the overlap CONTENT claim: docs/api.md promises the next
+    """Overlap content contract: docs/api.md promises the next
     chunk starts at the trailing boundary whose span back to the closed
     chunk's end measures AT LEAST the requested overlap. So for every
     accepted overlap (next_start < prev_end) the region

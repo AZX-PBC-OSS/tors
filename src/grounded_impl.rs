@@ -902,9 +902,10 @@ mod tests {
     fn fuzzy_deadline_exceeded_is_reported() {
         let claim = "x".repeat(2000);
         let source = "y".repeat(200_000);
-        let err = is_grounded_fuzzy(&claim, &source, 1.0, Some(0.001))
-            .expect_err("an effectively-zero budget must expire");
-        assert_eq!(err.deadline_ms, 0.001);
+        let budget = 1e-9;
+        let err = is_grounded_fuzzy(&claim, &source, 1.0, Some(budget))
+            .expect_err("zero-duration budget must expire");
+        assert_eq!(err.deadline_ms, budget);
         assert!(err.message().contains("deadline"));
     }
 

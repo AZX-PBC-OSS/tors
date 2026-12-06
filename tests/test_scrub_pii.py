@@ -1370,9 +1370,8 @@ class TestApiKeyZoo:
         assert scrub_pii(text, salt="") is text
 
     def test_jwt_segments_beyond_the_third_survive_verbatim(self) -> None:
-        # The grammar is exactly three maximal segments (the residual-risk
-        # red-team pin, in the contract gate): a 4-segment spell keeps
-        # `.d`, a 5-part JWE keeps `.d.e`.
+        # The grammar matches exactly three maximal segments: a 4-segment
+        # token keeps `.d`, and a 5-part JWE keeps `.d.e`.
         assert scrub_pii("Bearer eyJa.b.c.d", ["api_keys"], salt="") == (
             f"Bearer~{_hex12('Bearer eyJa.b.c')}.d"
         )
@@ -1482,10 +1481,9 @@ class TestApiKeyZoo:
         )
 
     def test_a_key_glued_to_contact_material_is_mid_token(self) -> None:
-        # The boundary rule's reach past words (red-team pin, landed
-        # behavior): a key glued with ZERO separator to a phone number's
-        # last digit, an email domain's last letter, or a prior token's
-        # digest hex is mid-token exactly the way `xak-` is — the keys
+        # Boundary rule past word boundaries: a key glued with zero
+        # separator to a phone number's last digit, an email domain's last
+        # letter, or a prior token's digest hex is mid-token exactly the way `xak-` is — the keys
         # pass leaves it WHOLE, and no later pass can recover it (the
         # contact passes still scrub their own matches). Pinned so any
         # future widening of the boundary rule is a deliberate grammar
@@ -1822,10 +1820,10 @@ class TestGitlabDocumentedPrefixSet:
     — ``glpat-``, ``glagent-``, ``glsoat-``, ``glrtr-``, ``glcbt-``,
     ``glptt-``, ``glimt-``, ``gloas-``, ``glft-``, ``gldt-``, ``glrt-``
     — one row per prefix over the same conservative 20-char shared tail,
-    so a sibling prefix is a table row, never a reopened ticket. The
-    red-team matrix below embeds every prefix in the exact shapes that
-    hid the set: behind each escape spelling, and glued to ``-`` and
-    ``_`` runs on both the tail side (one maximal match) and the head
+    so a sibling prefix is a table row, never a separate code path. The
+    boundary matrix below embeds every prefix in the shapes that test
+    escaping and adjacency: behind each escape spelling, and glued to ``-``
+    and ``_`` runs on both the tail side (one maximal match) and the head
     side (the documented mid-token cut)."""
 
     def _key(self, prefix: str) -> str:
@@ -3002,11 +3000,10 @@ class TestScrubPiiReport:
         assert _reconstruct(text, rep["spans"], "") == rep["text"]
 
     def test_report_spans_over_adversarial_pem_shapes(self) -> None:
-        # The #92/#93 corner: multibyte body bytes, a skipped
-        # non-ASCII-word END, nested markers — the PEM matcher's
-        # adversarial orderings — flowing through the report's span-dict
-        # closure. Spans are codepoint indices into the INPUT (é世 is
-        # two codepoints, three bytes), and the reconstruction must hold.
+        # Multibyte PEM body bytes, a skipped non-ASCII-word END, and nested
+        # markers flowing through the report's span-dict closure. Spans are
+        # codepoint indices into the input (é世 is two codepoints, five UTF-8
+        # bytes), and the reconstruction must hold.
         text = (
             "-----BEGIN RSA PRIVATE KEY-----é世\n"
             "-----END R\u00e9S PRIVATE KEY-----\n"
@@ -3138,11 +3135,10 @@ class TestNdExhaustive:
 
 
 class TestBoundedSequenceExtraction:
-    """`rules=`/`families=` never size their argument from `__len__` (issue
-    #112): pyo3's `Option<Vec<String>>` extraction reserved
-    `Vec::with_capacity(__len__())` before iterating, so a `Sequence`
-    whose `__len__` lied (2**62) died as a `PanicException` (capacity
-    overflow) — `except Exception` cannot catch it. The parameters now
+    """`rules=`/`families=` never size their argument from `__len__`: pyo3's
+    `Option<Vec<String>>` extraction reserved `Vec::with_capacity(__len__())`
+    before iterating, so a `Sequence` whose `__len__` lied (2**62) died as a
+    `PanicException` (capacity overflow) — `except Exception` cannot catch it. The parameters now
     extract through a bounded manual walk (`bounded_str_list`, the
     `borrow_str_sequence` pattern), and every pre-existing boundary
     behavior is preserved byte-identically: the accepted surface (list,

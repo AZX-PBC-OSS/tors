@@ -681,11 +681,10 @@ class TestRefEscapesAndUnions:
 
 
 class TestConstrainedBigintRefusal:
-    """Issue #119: a constrained schema position carrying an integer beyond
-    u64 used to compile into the validator as f64, whose neighbors alias —
-    ``enum: [10**25, 10**25 + 10**10]`` accepted ``10**25 + 5`` and
-    ``minimum: 10**25`` accepted ``10**25 - 1`` (silent wrong-accept, the
-    sharp direction). The fail-closed contract now: the schema refuses with
+    """A constrained schema position carrying an integer beyond u64 must not
+    silently narrow to f64, whose neighbors alias — ``enum: [10**25, 10**25 + 10**10]``
+    accepted ``10**25 + 5`` and ``minimum: 10**25`` accepted ``10**25 - 1``
+    (silent wrong-accept). The fail-closed contract: the schema refuses with
     a catchable ``ValueError`` naming the position's JSON pointer, at any
     depth, ``allOf``/``$ref``-reachable positions included. Honest integers
     (the exact i64/u64 span), floats, and the document's own huge integers
@@ -774,7 +773,7 @@ class TestConstrainedBigintRefusal:
         assert repair_json_loads(str(_BIG + 5), schema={"type": "integer"}) == _BIG + 5
 
     def test_property_names_big_int_value_is_not_the_gates_refusal(self) -> None:
-        # The red-team shape: a huge integer AS the propertyNames value.
+        # Edge case: a huge integer as the propertyNames value itself.
         # It is not a constrained position, so the gate stays silent — the
         # call may still fail later for a pre-existing reason (a scalar
         # subschema does not compile today; if that behavior changed to

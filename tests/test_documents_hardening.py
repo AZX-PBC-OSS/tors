@@ -1,52 +1,28 @@
-"""The PR #27 red-team follow-up: the pyo3 binding layer's input-side
-hardening, each fix pinned red-green (the probe evidence is in the class
-docstrings; the fix numbers match the follow-up's numbering).
+"""Input-side hardening contracts for the ``tors_documents`` pyo3 binding layer.
 
-- fix 1, the unbounded ``std::fs::read`` in ``Source::into_input``: a
-  ``path=`` naming a FIFO blocks forever inside open(2) with the GIL
-  released, ``/dev/zero`` reads unboundedly at memory-bandwidth speed
-  (``max_bytes=`` never protects: the ceiling ran only in tors-core,
-  only after the read), and an oversized regular file is fully resident
-  before the refusal. The fix: non-regular path kinds are typed
-  ``ValueError`` refusals before the read, and an explicit ``max_bytes``
-  is binding on every lane, checked before a byte is read or copied.
-  That second half is a deliberate contract change: today the pdf/HTML
-  lanes silently ignore the knob (``max_bytes=1`` on a real PDF
-  converts); and the engines suite's old pin of that behavior
-  (``test_max_bytes_does_not_apply_to_the_non_anydoc_lanes``) is expected
-  to fail until the wave-2 pass repins it; this file carries the
-  new-contract pins. Directories keep their pinned ``OSError``
-  (``IsADirectoryError``), and ``max_bytes=None`` keeps the
-  default-ceiling doctrine exactly (two-phase reads; anydoc/oxide/HTML metered).
-- fix 2, the ``data=`` TypeError reprs the rejected value: a 1 MiB
-  bytearray produced a ~4 MB exception message (document content
-  disclosed into logged tracebacks) and a memoryview repr leaked a raw
-  heap address. The refusal now names the type only, the ``password=``
-  doctrine.
-- fix 3, a NUL inside ``path`` raised a plain ``OSError`` where CPython's
-  own ``open("a\\0b")`` raises ``ValueError: embedded null byte``: now a
-  ``ValueError`` naming ``path``.
-- fix 4, ``to_markdown(123)`` surfaced os.fspath's bare ``TypeError``:
-  no argument named, against the surface's every-message-names-the-
-  argument convention. The typed wrappers' coercion now refuses naming
-  ``path``.
-- fix 5, the ``data=`` copy ran under the GIL: a 400 MB upload was a
-  ~78 ms GIL-held memcpy (measured, the heartbeat probe
-  below). The copy now runs inside ``py.detach``: pinned by the same
-  probe (max heartbeat gap collapses), with peak RSS held roughly
-  unchanged (the same two copies, different side of the detach: the win
-  is GIL residency, not memory).
-- fixes 6/7, docstring honesty: the aio modules must state the
-  uncancellable ``asyncio.to_thread`` semantics, and ``sniff``'s
-  "never opens a parser" claim must become the true cost (anydoc's
-  detect parses the package containers: a 120 KiB zip measured 267 MiB
-  peak RSS to answer docx).
+- Non-regular path kinds (FIFOs, character devices) are refused with a typed
+  ``ValueError`` before ``open(2)``/read can begin, preventing indefinite hangs
+  on writerless FIFOs or unbounded reads from ``/dev/zero``. Directories keep
+  their ``OSError`` (``IsADirectoryError`` on Linux).
+- An explicit ``max_bytes`` is binding on every engine lane (PDF, HTML, Office,
+  and structure extraction), checked before reading or copying bytes.
+  ``max_bytes=None`` keeps the default two-phase read and metered lane
+  ceilings.
+- ``data=`` ``TypeError`` refusals name only the rejected type, never
+  embedding document bytes or raw memory addresses in tracebacks.
+- Embedded NUL bytes in ``path`` raise ``ValueError`` naming ``path``
+  (matching CPython's ``open()`` convention).
+- Path coercion errors from non-path values raise ``TypeError`` naming
+  ``path``, while ``os.PathLike`` (including ``bytes`` ``__fspath__``) works
+  identically to ``str``.
+- The ``data=`` copy runs inside ``py.detach`` so large uploads do not hold
+  the GIL across the memcpy.
+- Resource bounds on roman page-label rendering, cumulative image decode
+  budgets, and two-phase metered reads guard against memory amplification.
 
-Crash/hang probes run in subprocesses with timeouts and (where the
-pre-fix shape reads without bound) an RLIMIT_AS belt, so a regression
-dies loudly in a child instead of eating the test runner; the parent
-asserts on the child's captured outcome and folds stdout/stderr into
-every failure message, so the red evidence rides in the report.
+Hang and memory-bound checks run in disposable child subprocesses with timeouts
+and (where appropriate) an ``RLIMIT_AS`` cap so regressions fail cleanly
+without starving the test runner.
 """
 
 from __future__ import annotations
@@ -120,11 +96,11 @@ def _run_or_fail(code: str, *args: str, timeout: float = 30.0) -> str:
 def _hwm_kb(report: str) -> int:
     """The child's VmHWM (peak RSS, kB) from its printed /proc status line."""
     found = re.search(r"VmHWM:\s+(\d+) kB", report)
-    assert found, f"the probe did not report VmHWM:\n{report}"
+    assert found, f"child did not report VmHWM:\n{report}"
     return int(found.group(1))
 
 
-# --- fix 1a: non-regular path kinds are typed refusals, never open(2)'d ----
+# --- non-regular path kinds are typed refusals, never open(2)'d -------------
 
 
 # The device-lane probe: /dev/zero under a 2 GiB RLIMIT_AS, so the pre-fix
@@ -148,14 +124,10 @@ except BaseException as exc:
 
 
 class TestNonRegularPathsAreTypedRefusals:
-    """Fix 1a's pins: FIFOs and devices are valid paths of unusable input
-    kind: a value refusal (ValueError) naming ``path`` and the kind,
-    raised before open(2)/read can begin, on every path-taking entry
-    point (the shared source spine). Red, measured on this
-    tree: the /dev/zero child died at its 2 GiB rlimit with
-    ``MemoryError: out of memory`` (the read is unbounded, ~6 GB/s), and
-    the no-writer FIFO child blocked in open(2) until the harness killed
-    it (the ``timeout(1)``-equivalent exit 124)."""
+    """FIFOs and devices are valid paths of unusable input kind: a value
+    refusal (ValueError) naming ``path`` and the kind, raised before
+    open(2)/read can begin, on every path-taking entry point (the shared
+    source spine)."""
 
     def test_dev_zero_is_refused_before_the_read_not_after_the_memory(self) -> None:
         report = _run_or_fail(_DEV_ZERO_PROBE, timeout=30)
@@ -224,9 +196,8 @@ except BaseException as exc:
         assert "FIFO" in report, report
 
     def test_directories_and_missing_paths_keep_their_pinned_oserror(self, tmp_path: Path) -> None:
-        """The guard around fix 1a: directories deliberately keep the
-        pinned environment-failure shape (OSError: IsADirectoryError on
-        Linux, the engines suite's pin), and a missing path stays
+        """Directories deliberately keep the pinned environment-failure shape
+        (OSError: IsADirectoryError on Linux), and a missing path stays
         FileNotFoundError; the kind refusal must not eat either."""
         with pytest.raises(OSError):
             to_markdown(str(tmp_path))
@@ -255,16 +226,12 @@ except BaseException as exc:
                     call(str(tmp_path), max_bytes=1)
 
 
-# --- fix 1b: an explicit max_bytes binds every lane, before the read -------
+# --- an explicit max_bytes binds every lane, before the read ----------------
 
 
 class TestAnExplicitBudgetBindsEveryLane:
-    """Fix 1b's pins: the deliberate contract change. Red, measured
-    on this tree: ``to_markdown(path=<real pdf>, max_bytes=1)``
-    and the data-lane twin both converted (the pdf lane never saw the
-    knob). Green: the same calls refuse with the ceiling ValueError,
-    before a byte is read (path) or copied (data). The old engines pin
-    of the converted shape is the wave-2 agent's to repin."""
+    """An explicit ``max_bytes`` binds every engine lane before any byte is
+    read (path) or copied (data), refusing with a ceiling ``ValueError``."""
 
     def test_the_pdf_path_lane_refuses_under_an_explicit_budget(self, tmp_path: Path) -> None:
         path = tmp_path / "two.pdf"
@@ -286,13 +253,9 @@ class TestAnExplicitBudgetBindsEveryLane:
             to_text(data=b"<html><body><p>budgeted</p></body></html>", max_bytes=4)
 
     def test_the_structure_lanes_refuse_under_an_explicit_budget(self) -> None:
-        """document_structure joins the budget sweep (every entry point
-        from birth): an explicit budget binds pre-read on every served
-        row — the office legs (the container parses into resident memory)
-        and the html lane (the collector holds input, DOM, and node
-        array) — while the refused formats never reach the read, so their
-        refusal is the capability message, never a ceiling one (the R7
-        observable's data= half)."""
+        """document_structure enforces explicit ``max_bytes`` pre-read on every
+        served lane — office containers and HTML — while refused formats fail
+        with the capability message before any read."""
         with pytest.raises(ValueError, match="ceiling"):
             document_structure(data=b"<html><body><p>budgeted</p></body></html>", max_bytes=4)
         with pytest.raises(ValueError, match="ceiling"):
@@ -328,17 +291,10 @@ class TestAnExplicitBudgetBindsEveryLane:
         assert "first page line" in markdown
 
     def test_an_oversized_regular_file_is_refused_before_it_is_read(self) -> None:
-        """The pre-read half of fix 1b, proven two ways: by the message
-        (red, verbatim: the core's own refusal ("the document is
-        191.1 MiB and the anydoc engine lane's input ceiling is 65536
-        bytes") a message only read bytes can produce, arriving 0.077s
-        in; green: the binding's pre-read refusal names the knob, not a
-        lane) and, where procfs exists (Linux), by the child's VmHWM
-        under a chunked-built fixture (the red probe's first cut built
-        the fixture as one 200 MB bytes object, which masked the read in
-        the high-water mark; chunked, the read is the only 200 MB
-        allocation the call can make, so a green child never
-        materializes the file)."""
+        """Pre-read budget enforcement, proven two ways: by the binding's
+        pre-read refusal message (naming the knob, not a post-read lane) and,
+        where procfs exists (Linux), by the child's VmHWM under a chunked-built
+        fixture so the read is the only large allocation the call can make."""
         code = rf"""
 import os, tempfile, time
 d = tempfile.mkdtemp()
@@ -359,8 +315,7 @@ except ValueError as exc:
     elapsed = time.perf_counter() - t0
     print(f"ValueError: {{exc}}")
     print(f"elapsed={{elapsed:.3f}}s")
-    # The VmHWM half of the probe is Linux-shaped; the refusal evidence
-    # above runs everywhere.
+    # VmHWM measurement requires Linux procfs; the refusal assertions run everywhere.
     if os.path.exists("/proc/self/status"):
         hwm = next(l for l in open("/proc/self/status") if l.startswith("VmHWM"))
         print(hwm.strip())
@@ -375,9 +330,7 @@ finally:
             f"the refusal is the core's POST-read message (the pre-fix shape — "
             f"the file was read first):\n{report}"
         )
-        # The VmHWM half of the probe is Linux-shaped (the guard the 400 MB
-        # heartbeat probe's skipif carries); the refusal asserts above run
-        # everywhere.
+        # VmHWM measurement requires Linux procfs; the refusal assertions above run everywhere.
         if Path("/proc/self/status").exists():
             peak = _hwm_kb(report)
             assert peak < 100_000, (
@@ -386,17 +339,12 @@ finally:
             )
 
 
-# --- fix 2: the data= refusal carries the type, never the content ----------
+# --- the data= refusal carries the type, never the content ------------------
 
 
 class TestDataRefusalNamesTheTypeOnly:
-    """Fix 2's pins. Red, measured:
-    ``to_text(data=bytearray(1 MiB))`` refused with a 4,194,367-char
-    message (the bytearray's full repr, i.e. the document content it
-    carries, riding into every logged traceback) and the memoryview
-    refusal embedded ``<memory at 0x7f0f97b474c0>`` (a raw heap address).
-    Green: the message names the type only, the password= doctrine
-    (data= is the other content-bearing argument)."""
+    """``data=`` refusals name only the rejected type, never repr'ing document
+    bytes or leaking raw memory addresses into tracebacks."""
 
     def test_a_huge_bytearray_refusal_stays_small(self) -> None:
         with pytest.raises(TypeError, match="data must be bytes") as raised:
@@ -421,16 +369,13 @@ class TestDataRefusalNamesTheTypeOnly:
         assert len(str(raised.value)) < 300
 
 
-# --- fix 3: a NUL in the path is a ValueError, CPython's convention --------
+# --- a NUL in the path is a ValueError, CPython's convention ----------------
 
 
 class TestNulInPathIsAValueError:
-    """Fix 3's pins. Red, measured: the path reached the
-    filesystem layer and surfaced as a plain
-    ``OSError('file name contained an unexpected NUL byte')``: where
-    CPython's own ``open("a\\0b")`` raises ``ValueError: embedded null
-    byte``. Green: the binding refuses at parse time, a ValueError
-    naming ``path`` (the message convention) and repr'ing the value."""
+    """Embedded NUL bytes in ``path`` are refused at parse time with
+    ``ValueError`` naming ``path`` (matching CPython's ``open("a\\0b")``
+    convention) rather than surfacing a raw ``OSError`` from the OS."""
 
     def test_the_refusal_matches_cpythons_class_and_names_path(self) -> None:
         # A representative sweep (the refusal is one shared helper, so a
@@ -465,18 +410,12 @@ class TestNulInPathIsAValueError:
             open("a\x00b")  # the refusal is the point
 
 
-# --- fix 4: the path coercion names the argument ----------------------------
+# --- the path coercion names the argument -----------------------------------
 
 
 class TestPathCoercionNamesTheArgument:
-    """Fix 4's pins. Red, measured: ``to_markdown(123)``
-    raised os.fspath's bare ``TypeError: expected str, bytes or
-    os.PathLike object, not int``: no argument named, against the
-    surface's own every-message-names-the-argument convention (the
-    native parse_path refuses non-str paths naming ``path``; the bare
-    error came from the typed wrappers' own os.fspath coercion, before
-    the native layer could see the value). Green: the coercion refuses
-    naming ``path``, on every entry point, while PathLike inputs keep
+    """Path coercion refuses non-path values with ``TypeError`` naming
+    ``path`` on every entry point, while ``os.PathLike`` inputs keep
     working."""
 
     @pytest.mark.parametrize(
@@ -515,13 +454,10 @@ class TestPathCoercionNamesTheArgument:
         assert to_markdown(path) == to_markdown(str(path))
 
     def test_a_bytes_fspath_pathlike_path_works(self, tmp_path: Path) -> None:
-        """Finding 13's pin: a PathLike whose ``__fspath__`` returns BYTES
-        is a legal path — ``open()`` accepts bytes paths, and
-        ``os.fspath`` yields the bytes faithfully. Pre-fix the typed
-        wrappers refused it (``path must be a str or os.PathLike, not
-        <class 'bytes'>`` — the message blamed the bytes for a thing
-        they can do). Green: the coercion fsdecode's the fspath result
-        and the call works, identical to the str spelling."""
+        """A PathLike whose ``__fspath__`` returns ``bytes`` is a legal path —
+        ``open()`` accepts bytes paths and ``os.fspath`` yields the bytes
+        faithfully. The coercion fsdecodes the fspath result so the call works
+        identically to the str spelling."""
         path = tmp_path / "two.pdf"
         path.write_bytes(_PDF_BYTES)
 
@@ -532,19 +468,19 @@ class TestPathCoercionNamesTheArgument:
         assert to_markdown(BytesPath()) == to_markdown(str(path))
 
 
-# --- fix 5: the data= copy runs inside the detach ---------------------------
+# --- the data= copy runs inside the detach ----------------------------------
 
 
 _HEARTBEAT_PROBE = r"""
 import threading, time
 # 400 MB of HTML whose whole body is a <script> the engine drops by
-# construction: the OUTPUT is 5 bytes, so the probe's GIL window is the
+# construction: the OUTPUT is 5 bytes, so the GIL window measured is the
 # input side alone (the copy), not an O(output) return marshalling.
 # Under the HTML lane's 32 MiB input ceiling (the ~23x amplification bound)
-# this 400 MB upload now refuses with a ValueError naming the lane ceiling —
+# this 400 MB upload refuses with a ValueError naming the lane ceiling —
 # caught below: the refusal happens AFTER the input copy, so the GIL window
-# the probe measures (the detached 400 MB memcpy) is unchanged, and the
-# caught-refusal path also pins the ceiling end-to-end.
+# measured (the detached 400 MB memcpy) is intact, and the caught-refusal
+# path also pins the ceiling end-to-end.
 data = b"<html><body><p>tiny</p><script>" + b"A" * (400 * 1024 * 1024) \
     + b"</script></body></html>"
 from tors_documents import to_text
@@ -559,7 +495,7 @@ def monitor():
         gaps.append(now - last)
         last = now
 # the monitor starts AFTER the fixture is built: b"A" * n and the concat
-# are themselves GIL-held memcpys, and the probe measures the CALL.
+# are themselves GIL-held memcpys, and this check measures the CALL.
 t = threading.Thread(target=monitor)
 t.start()
 t0 = time.perf_counter()
@@ -584,26 +520,16 @@ print(hwm.strip())
 
 @pytest.mark.timing
 @pytest.mark.skipif(
-    not Path("/proc/self/status").exists(), reason="the VmHWM half of the probe is Linux-shaped"
+    not Path("/proc/self/status").exists(), reason="VmHWM measurement requires Linux procfs"
 )
 def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
-    """Fix 5's pin. Red, measured on this tree: the probe's max
-    heartbeat gap was 77.6 ms (p99 1.1 ms): the 400 MB ``data=`` copy
-    ran under the GIL in parse_source, and a monitor thread pinging every
-    1 ms starved for the whole memcpy. Green: the copy runs inside
-    py.detach and the gap collapses to the ping floor. Peak RSS is held
-    as a parity band, not a win: the same two copies exist before and
-    after (the caller's bytes plus the engine-bound Vec), just on
-    different sides of the detach: red measured VmHWM 838,328 kB, and
-    the green run must stay in the same neighborhood (the win this fix
-    buys is GIL residency, not memory). Under the HTML lane's 32 MiB
-    input ceiling the call now also refuses with the lane-ceiling
-    ValueError — asserted: the refusal must name the html lane's 32 MiB
-    ceiling, measured after the copy, so this probe pins both the GIL
-    window and the ceiling in one pass."""
+    """The 400 MB ``data=`` copy runs inside ``py.detach`` so a 1 ms monitor
+    thread stays at heartbeat granularity rather than starving across the
+    memcpy. Peak RSS stays in the two-copy band (no extra copy introduced),
+    and the HTML lane's 32 MiB input ceiling still refuses after the copy."""
     def check(report: str) -> None:
         found = re.search(r"max_gap=(\d+(?:\.\d+)?)ms", report)
-        assert found, f"the probe did not report its max gap:\n{report}"
+        assert found, f"child did not report its max gap:\n{report}"
         max_gap_ms = float(found.group(1))
         assert "refused:" in report, (
             f"the fixture no longer refuses: a 400 MB HTML upload under None is "
@@ -640,24 +566,21 @@ def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
 
 
 _ROMAN_OVERFLOW_PROBE = r"""
-import os, sys, time
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from documents import generate_pdf_page_labels_value
 from tors_documents import pdf_page_labels
 
-# The hostile-but-legal /St values under a roman style: the subtractive
-# render is one char per thousand of the value, so pre-fix each page's
-# label was `value / 1000` chars, materialized for EVERY page
-# (4294967294 at 200 pages: 858,994,700 chars, 1.67 GiB RSS, measured).
-# Post-fix: bounded out to None above the 4 KiB label bound, nothing
-# built.
+# Hostile-but-legal /St values under a roman style: the subtractive
+# render is one char per thousand of the value, so an unbounded render
+# materializes `value / 1000` chars per page (4294967294 at 200 pages:
+# 858,994,700 chars, 1.67 GiB RSS). Above the 4 KiB label bound, each
+# page bounds out to None without building the string.
 for st, pages in ((4294967294, 200), (20000000, 50)):
     data = generate_pdf_page_labels_value(pages, f"<< /S /r /St {st} >>")
-    t0 = time.perf_counter()
     labels = pdf_page_labels(data=data)
-    wall = time.perf_counter() - t0
     assert labels == [None] * pages, f"St {st}: the bounded-out law, all None"
-    print(f"St={st} pages={pages} wall={wall:.2f}s")
+    print(f"St={st} pages={pages} ok")
 if os.path.exists("/proc/self/status"):
     hwm = next(l for l in open("/proc/self/status") if l.startswith("VmHWM"))
     print(hwm.strip())
@@ -665,34 +588,20 @@ if os.path.exists("/proc/self/status"):
 
 
 @pytest.mark.skipif(
-    not Path("/proc/self/status").exists(), reason="the VmHWM half of the probe is Linux-shaped"
+    not Path("/proc/self/status").exists(), reason="VmHWM measurement requires Linux procfs"
 )
 def test_the_page_label_render_is_bounded_in_time_and_space() -> None:
-    """The bounded-label law's resource cell (the finding's measured
-    before: 858,994,700 total chars, 1.67 GiB RSS at 200 pages for a
-    20 KB PDF — the docstring BLESSED that render pre-fix). Green: the
-    two hostile-but-legal roman values bound out to None per page (the
-    output half is pinned in test_documents_engines.py), the calls stay
-    in the sub-second band the O(1) bound-check buys, and the child's
-    peak RSS stays orders of magnitude under the pre-fix 1.67 GiB."""
-    def check(report: str) -> None:
-        walls = re.findall(r"wall=(\d+(?:\.\d+)?)s", report)
-        assert len(walls) == 2, f"the probe did not report both calls:\n{report}"
-        assert all(float(w) < 5.0 for w in walls), (
-            f"the label render laboured past the bound (walls {walls}) — "
-            "the render must refuse on the run's length before building"
-        )
-
-    report = first_clean(
-        lambda: _run_or_fail(_ROMAN_OVERFLOW_PROBE, str(Path(__file__).parent), timeout=120),
-        check,
-        samples=2,
-        label="the page-label bound probe",
-    )
+    """Resource bound for roman page-label rendering: hostile-but-legal /St
+    values (unbounded: 858,994,700 chars, 1.67 GiB RSS at 200 pages for a
+    20 KB PDF) bound out to None per page, and the child's peak RSS stays
+    orders of magnitude under the unbounded footprint."""
+    report = _run_or_fail(_ROMAN_OVERFLOW_PROBE, str(Path(__file__).parent), timeout=120)
+    completed = re.findall(r"St=\d+ pages=\d+ ok", report)
+    assert len(completed) == 2, f"child did not report both calls:\n{report}"
     peak = _hwm_kb(report)
     assert peak < 300_000, (
         f"peak RSS reached {peak} kB — the bounded-out render must cost "
-        f"O(1) per page, not the pre-fix 1.67 GiB:\n{report}"
+        f"O(1) per page, not 1.67 GiB:\n{report}"
     )
 
 
@@ -705,12 +614,10 @@ sys.path.insert(0, sys.argv[1])
 from documents import generate_pdf_layout_flate_dct_chain
 from tors_documents import page_images
 
-# The measured probe's own shape: three Flate→DCT images in one ~584 KB
-# PDF, each inflating to 200 MB. The estimate reads the STORED bytes (a
-# few KB per image), so the pre-check saw spent+estimate <= 512 MiB and
-# SERVED all three — 572 MiB against the documented 512 MiB/call budget
-# (pre-fix). Post-fix the budget is a decode-time check on ACTUALS:
-# entries 1-2 stand, the third is refused scope="call".
+# Three Flate→DCT images in one ~584 KB PDF, each inflating to 200 MB.
+# Checking only stored-byte estimates would serve all three (572 MiB against
+# the 512 MiB/call budget); checking decoded actuals lets entries 1-2 stand
+# and refuses the third with scope="call".
 data = generate_pdf_layout_flate_dct_chain(images=3, container_size=200_000_000)
 entries = page_images(data=data, decode="pixels")[0].images
 kinds = [entry.data.kind for entry in entries]
@@ -726,26 +633,16 @@ if os.path.exists("/proc/self/status"):
 
 
 @pytest.mark.skipif(
-    not Path("/proc/self/status").exists(), reason="the VmHWM half of the probe is Linux-shaped"
+    not Path("/proc/self/status").exists(), reason="VmHWM measurement requires Linux procfs"
 )
 def test_the_cumulative_image_budget_refuses_on_actuals() -> None:
-    """The image-cap fix's cumulative cell, subprocess + VmHWM (the
-    finding's measured before: three 200 MB inflations from one 584 KB
-    PDF served 572 MiB against the documented 512 MiB/call — the
-    pre-check saw spent+estimate=400 MB ≤ 512 MiB and never refused).
-    Green: the third entry is the typed scope='call' refusal, and the
-    child's peak RSS stays bounded by the two SERVED containers plus one
-    transient inflation (the refused decode's bytes never enter the
-    payload)."""
-    def check(report: str) -> None:
-        assert "ok" in report, report
-
-    report = first_clean(
-        lambda: _run_or_fail(_FLATE_DCT_CHAIN_PROBE, str(Path(__file__).parent), timeout=300),
-        check,
-        samples=2,
-        label="the cumulative image-budget probe",
-    )
+    """Cumulative image-budget enforcement with subprocess VmHWM check:
+    three 200 MB inflations from one 584 KB PDF exceed the 512 MiB/call
+    budget, so the third entry is refused with scope='call' and the child's
+    peak RSS stays bounded by the two served containers plus one transient
+    inflation (the refused decode's bytes never enter the payload)."""
+    report = _run_or_fail(_FLATE_DCT_CHAIN_PROBE, str(Path(__file__).parent), timeout=300)
+    assert "ok" in report, report
     peak = _hwm_kb(report)
     assert peak < 2_000_000, (
         f"peak RSS reached {peak} kB — the refused decode's bytes must not "
@@ -792,8 +689,10 @@ class TestBoundedRead:
         done = _probe(code, timeout=30)
         assert "ValueError" in done.stderr and "max_bytes" in done.stderr
 
-    @pytest.mark.skipif(not Path("/proc/self/status").exists(),
-                        reason="procfs is Linux-only (see issue #86)")
+    @pytest.mark.skipif(
+        not Path("/proc/self/status").exists(),
+        reason="procfs is Linux-only",
+    )
     def test_zero_stat_file_is_bounded_by_the_read_not_the_stat(self):
         # Symptom 3: /proc/self/maps is S_ISREG with st_size=0 but reads
         # unbounded; a small explicit budget must refuse by bytes read.

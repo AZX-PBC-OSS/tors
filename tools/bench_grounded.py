@@ -7,7 +7,7 @@ ratio reaches the threshold; no exact-containment floor and no refinement
 pass: neither exists in the naive composition, and the verbatim cells
 price exactly that difference. One deliberate divergence: the naive lane
 scores its truncated tail window with difflib's own shorter-denominator
-ratio -- the exact inflation issue #40 removed from tors -- because that
+ratio -- the tail-window inflation tors avoids -- because that
 is what the naive composition naturally writes; it is a timing baseline,
 never a verdict target).
 

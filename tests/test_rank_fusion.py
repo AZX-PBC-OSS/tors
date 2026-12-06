@@ -39,14 +39,6 @@ from hypothesis import strategies as st
 
 import tors
 from loop_harness import first_clean
-
-# The nDCG oracle differential needs scikit-learn, which is an optional
-# oracle dependency: the class skips itself when it is absent, and the
-# rest of the file never depends on it.
-try:
-    from sklearn.metrics import ndcg_score as _sk_ndcg_score
-except ImportError:  # pragma: no cover - exercised only without sklearn
-    _sk_ndcg_score = None
 from tors import mrr, ndcg_at_k, precision_at_k, rank_fuse, recall_at_k
 
 # Ids: arbitrary hashable text, CJK/emoji included (the fusion and the
@@ -992,14 +984,57 @@ class TestRRFVsPaper:
 
 
 # ---------------------------------------------------------------------------
-# 2. nDCG vs the sklearn oracle (+ the >1.0 hunt)
+# 2. nDCG vs the closed-form reference oracle (+ the >1.0 hunt)
 # ---------------------------------------------------------------------------
 
 
-def _tors_equivalent_of_sklearn_case(
+def _reference_scored_dcg(
+    y_true: list[float],
+    y_score: list[float],
+    *,
+    k: int | None = None,
+    ignore_ties: bool = False,
+) -> float:
+    """Closed-form DCG@k (Järvelin & Kekäläinen / sklearn.metrics.dcg_score)."""
+    n = len(y_true)
+    limit = n if k is None else min(k, n)
+    order = sorted(range(n), key=lambda i: -y_score[i])
+    if ignore_ties:
+        return sum(y_true[idx] / math.log2(rank + 2) for rank, idx in enumerate(order[:limit]))
+
+    dcg = 0.0
+    rank = 0
+    while rank < limit:
+        score = y_score[order[rank]]
+        end = rank + 1
+        while end < n and y_score[order[end]] == score:
+            end += 1
+        group_size = end - rank
+        mean_gain = sum(y_true[order[i]] for i in range(rank, end)) / group_size
+        discount_sum = sum(1.0 / math.log2(pos + 2) for pos in range(rank, min(end, limit)))
+        dcg += mean_gain * discount_sum
+        rank = end
+    return dcg
+
+
+def _reference_scored_ndcg(
+    y_true: list[float],
+    y_score: list[float],
+    *,
+    k: int | None = None,
+    ignore_ties: bool = False,
+) -> float:
+    """Closed-form nDCG@k matching sklearn.metrics.ndcg_score's definition."""
+    idcg = _reference_scored_dcg(y_true, y_true, k=k, ignore_ties=True)
+    if idcg == 0.0:
+        return 0.0
+    return _reference_scored_dcg(y_true, y_score, k=k, ignore_ties=ignore_ties) / idcg
+
+
+def _tors_equivalent_of_scored_case(
     y_true: list[float], y_score: list[float], k: int | None
 ) -> float:
-    """Build the tors spelling of a sklearn (y_true, y_score) sample:
+    """Build the tors spelling of a scored (y_true, y_score) sample:
     ids ordered by score descending, every judged doc carrying its gain
     in `gains` (relevant empty; gains is the complete judged pool)."""
     ids = [f"d{i}" for i in range(len(y_score))]
@@ -1009,7 +1044,7 @@ def _tors_equivalent_of_sklearn_case(
     return ndcg_at_k(ranked, set(), gains=gains, k=k)
 
 
-class TestNdcgAgainstSklearn:
+class TestNdcgAgainstReference:
     @pytest.mark.parametrize(
         ("y_true", "y_score", "k"),
         [
@@ -1023,25 +1058,21 @@ class TestNdcgAgainstSklearn:
             ([0.5, 0.5, 0.5], [3.0, 2.0, 1.0], None),
         ],
     )
-    def test_matches_sklearn_ndcg_score_exactly(
+    def test_matches_reference_ndcg_exactly(
         self, y_true: list[float], y_score: list[float], k: int | None
     ) -> None:
-        if _sk_ndcg_score is None:
-            pytest.skip("scikit-learn not installed")
-        sk = _sk_ndcg_score([y_true], [y_score], k=k)
-        t = _tors_equivalent_of_sklearn_case(y_true, y_score, k)
-        assert t == pytest.approx(sk, abs=1e-9)
+        expected = _reference_scored_ndcg(y_true, y_score, k=k)
+        actual = _tors_equivalent_of_scored_case(y_true, y_score, k)
+        assert actual == pytest.approx(expected, abs=1e-9)
 
-    def test_all_zero_ideal_is_zero_like_sklearn(self) -> None:
-        if _sk_ndcg_score is None:
-            pytest.skip("scikit-learn not installed")
-        assert _sk_ndcg_score([[0.0, 0.0]], [[1.0, 2.0]]) == 0.0
+    def test_all_zero_ideal_is_zero_like_reference(self) -> None:
+        assert _reference_scored_ndcg([0.0, 0.0], [1.0, 2.0]) == 0.0
         assert ndcg_at_k(["a", "b"], set(), gains={"a": 0.0, "b": 0.0}) == 0.0
 
     def test_gains_referencing_ids_absent_from_ranked_only_tighten_the_ideal(
         self,
     ) -> None:
-        # tors-only pool shape (sklearn's y_true/y_score are always
+        # tors-only pool shape (scored-array nDCG keeps y_true/y_score
         # co-extensive): a gains entry for an id the ranking never
         # surfaces joins the IDEAL pool, never the DCG, so it can only
         # lower the score, and only when its gain exceeds the ranked
@@ -1053,14 +1084,12 @@ class TestNdcgAgainstSklearn:
         assert with_ghost == pytest.approx(1.0 / 5.0)
         assert with_ghost < perfect
 
-    def test_sklearn_agrees_when_the_ghost_doc_is_ranked_last(self) -> None:
-        if _sk_ndcg_score is None:
-            pytest.skip("scikit-learn not installed")
-        # The sklearn encoding of "judged but never surfaced": ranked
+    def test_reference_agrees_when_the_ghost_doc_is_ranked_last(self) -> None:
+        # The scored-array encoding of "judged but never surfaced": ranked
         # dead last. k=1 sees only the top hit on both sides.
-        sk = _sk_ndcg_score([[1.0, 1.0]], [[3.0, 0.001]], k=1, ignore_ties=True)
-        t = _tors_equivalent_of_sklearn_case([1.0, 1.0], [3.0, 0.001], 1)
-        assert sk == 1.0 and t == pytest.approx(sk, abs=1e-9)
+        expected = _reference_scored_ndcg([1.0, 1.0], [3.0, 0.001], k=1, ignore_ties=True)
+        actual = _tors_equivalent_of_scored_case([1.0, 1.0], [3.0, 0.001], 1)
+        assert expected == 1.0 and actual == pytest.approx(expected, abs=1e-9)
 
 
 class TestNdcgUnitIntervalHunt:

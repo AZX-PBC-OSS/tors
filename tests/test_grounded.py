@@ -15,12 +15,14 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded
 from reference import (  # noqa: I001 -- the shared oracle module (tests/reference.py)
     _lcs_len,
     reference_is_grounded_fuzzy,
 )
 from tors import is_grounded
+
+_EXPIRED_DEADLINE_MS = 1e-9
+_GENEROUS_DEADLINE_MS = 1e9
 
 _TEXT = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N", "Zs"), max_codepoint=0x2FFF),
@@ -44,7 +46,7 @@ def _spliced(draw):
 @st.composite
 def _tail_evidence(draw):
     """Partial evidence flush with a source's end: the claim's first k chars
-    (k in [3L/4, L-1], issue #40's trigger band), padded with a filler
+    (k in [3L/4, L-1], the tail-truncation trigger band), padded with a filler
     guaranteed absent from the claim (U+4E00 sits above `_TEXT`'s
     `max_codepoint=0x2FFF`, so it can never match a claim char and inflate
     M beyond the evidence), at a lead past the ``n <= L``
@@ -228,7 +230,9 @@ class TestFuzzy:
         assert claim in source  # the splice is verbatim by construction
         for threshold in (1.0, 0.85, 0.5):
             assert is_grounded(claim, source, fuzzy=True, threshold=threshold)
-        assert is_grounded(claim, source, fuzzy=True, threshold=1.0, deadline_ms=_DEADLINE_MS)
+        assert is_grounded(
+            claim, source, fuzzy=True, threshold=1.0, deadline_ms=_EXPIRED_DEADLINE_MS
+        )
 
     @given(claim=_TEXT, source=_TEXT)
     @settings(max_examples=300, deadline=None)
@@ -325,9 +329,9 @@ class TestFuzzy:
         region needing it). The flush variant (region ending exactly at
         the source's end, start = n - L = 79) grounds directly through the
         tail window's own region score (35/41 = 0.854, its 40 chars of the
-        region against the full denominator: the legit tail match keeps
-        its verdict under the #40 fix), pinned alongside so the two tail
-        geometries stay distinguishable."""
+        region against the full denominator: legitimate tail matches keep
+        their verdict under full-denominator tail scoring), pinned alongside
+        so the two tail geometries stay distinguishable."""
         claim = "the bushing torque specifications changed"
         near = "".join("Z" if i in (3, 11, 19, 27, 35) else c for i, c in enumerate(claim))
         near_tail = ("q" * 76) + near + ("q" * 3)
@@ -405,16 +409,15 @@ class TestFuzzy:
             assert is_grounded(claim, long_source, fuzzy=True) is True, lead
 
     def test_partial_evidence_at_the_end_scores_like_the_same_evidence_mid_source(self) -> None:
-        """Issue #40's repro, pinned. The same 31-of-41 chars of evidence
-        must produce the same verdict wherever it sits: the pre-fix
-        truncated tail window was scored with the difflib
-        ``2*M/(len(claim) + len(window))`` denominator, so a source that
-        just ended partway through the evidence scored ``2*31/(41+31) =
-        0.861`` -- clearing the 0.85 default -- while the identical evidence
-        mid-source scored ``2*31/(41+41) = 0.756`` and was rejected: same
-        evidence, same matched chars, different answer depending on where
-        it sits. The tail window is now scored as the claim-length region
-        it truncates (the missing chars are mismatches: ``M/L``), so all
+        """The same 31-of-41 chars of evidence must produce the same verdict
+        wherever it sits: previously a truncated tail window was scored with
+        the difflib ``2*M/(len(claim) + len(window))`` denominator, so a
+        source that just ended partway through the evidence scored
+        ``2*31/(41+31) = 0.861`` -- clearing the 0.85 default -- while the
+        identical evidence mid-source scored ``2*31/(41+41) = 0.756`` and was
+        rejected: same evidence, same matched chars, different answer depending
+        on where it sits. The tail window is now scored as the claim-length
+        region it truncates (the missing chars are mismatches: ``M/L``), so all
         three placements score 0.756 and agree: ungrounded at the default.
         ``threshold=1.0`` was never affected (nothing but containment
         scores 1.0) and stays pinned alongside."""
@@ -510,7 +513,7 @@ class TestFuzzy:
     # live in tests/test_grounded_performance.py, the timing lane.
     @settings(max_examples=150, deadline=None)
     def test_partial_tail_evidence_is_position_invariant(self, tail_evidence) -> None:
-        """Issue #40's class as a property: evidence shorter than the claim,
+        """Position invariance as a property: evidence shorter than the claim,
         flush with the source's end, must score exactly like the same
         evidence with the source continuing in filler. The end's truncated
         tail window is scored as the claim-length region it truncates
@@ -547,7 +550,7 @@ class TestFuzzy:
     @given(pair=_windowed_pair())
     @settings(max_examples=100, deadline=None)
     def test_the_windowed_score_never_exceeds_the_ideal_region_score(self, pair) -> None:
-        """Issue #40's class pinned from above, semantics-independently of
+        """Upper-bound invariant, semantics-independently of
         the oracle (which models the scan, not the ideal): in the windowed
         regime the best score tors can report is bounded by the ideal
         region score -- the max, over every claim-length window start
@@ -674,24 +677,19 @@ class TestArgumentContract:
 
 # --- deadline_ms (bounding the windowed fuzzy scan's worst case) --------------------
 
-_DEADLINE_MS = 0.001
-
 
 class TestDeadline:
     def test_an_effectively_zero_budget_raises_timeout_error(self) -> None:
         claim = "x" * 2_000
         source = "y" * 200_000
-
-        def fire() -> None:
-            with pytest.raises(TimeoutError, match="deadline") as excinfo:
-                is_grounded(claim, source, fuzzy=True, threshold=1.0, deadline_ms=_DEADLINE_MS)
-            message = str(excinfo.value)
-            assert type(excinfo.value) is TimeoutError
-            assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the deadline-bounded abort.
-        assert_bounded(fire, 2.0, samples=3, label="the effectively-zero-budget abort")
+        with pytest.raises(TimeoutError, match="deadline") as excinfo:
+            is_grounded(
+                claim, source, fuzzy=True, threshold=1.0, deadline_ms=_EXPIRED_DEADLINE_MS
+            )
+        message = str(excinfo.value)
+        assert type(excinfo.value) is TimeoutError
+        assert re.search(r"deadline_ms 0\.000ms\b", message), message
+        assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
 
     def test_a_generous_deadline_never_expires(self) -> None:
         # A near-match, deliberately not a verbatim substring, so the scan
@@ -703,7 +701,7 @@ class TestDeadline:
                 "the cat sat on the mat",
                 fuzzy=True,
                 threshold=0.5,
-                deadline_ms=60_000.0,
+                deadline_ms=_GENEROUS_DEADLINE_MS,
             )
             is True
         )
@@ -716,7 +714,10 @@ class TestDeadline:
         claim = "x" * 2_000
         source = ("y" * 200_000) + claim + ("y" * 200_000)
         assert (
-            is_grounded(claim, source, fuzzy=True, threshold=1.0, deadline_ms=_DEADLINE_MS) is True
+            is_grounded(
+                claim, source, fuzzy=True, threshold=1.0, deadline_ms=_EXPIRED_DEADLINE_MS
+            )
+            is True
         )
 
     def test_the_refinement_pass_respects_a_generous_deadline(self) -> None:
@@ -725,8 +726,13 @@ class TestDeadline:
         # refinement's per-window deadline checks must all pass and the
         # verdict arrive: the deadline plumbing on the refinement path,
         # which the zero-budget test above never reaches (it expires at the
-        # coarse stage). 60s against microsecond work is machine-immune.
+        # coarse stage).
         claim = "the bushing torque specifications changed"
         near = "the bushing torqxe specifications changed"
         source = ("q" * 10) + near + ("q" * 60)
-        assert is_grounded(claim, source, fuzzy=True, threshold=0.85, deadline_ms=60_000.0) is True
+        assert (
+            is_grounded(
+                claim, source, fuzzy=True, threshold=0.85, deadline_ms=_GENEROUS_DEADLINE_MS
+            )
+            is True
+        )

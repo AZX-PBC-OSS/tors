@@ -474,13 +474,11 @@ MALFORMED = [
     '{"a": [1, 2}',
     '{"a": 1]',
     '[{"a": 1]',
-    # the object-lane comma-glue's rewind SPLIT (the crash-artifact
-    # class, crash-4114e3f094e25e9854fe273a65273690fba07f79): a number
-    # run that absorbed an object-lane comma rewinds at an alphabetic
-    # char, and the `:` proving the post-comma text a key splits the
-    # run at the comma -- the value renders up to it, the post-comma
-    # text re-enters the key lane (the engine's own
-    # classify_object_value_comma member split)
+    # Object-lane comma-glue rewind split: a number run that absorbed an
+    # object-lane comma rewinds at an alphabetic char, and the `:` proving
+    # the post-comma text a key splits the run at the comma -- the value
+    # renders up to it, the post-comma text re-enters the key lane (the
+    # engine's own classify_object_value_comma member split)
     '{Z7:8,7Z:8',
     '{"a": 1,b: 2}',
     '{"a": 1,7Z:8}',
@@ -1304,29 +1302,25 @@ class TestOpenStringEscapeDrain:
         assert r2.end() == '{"k": "a b"}'
 
 
-# --- the escaped own-delimiter family (the round-5 blocker) ----------------------
+# --- escaped own-delimiter spans -------------------------------------------------
 
 
 class TestEscapedOwnDelimiterSpans:
-    """The review round's blocker family: the machine's streaming decode
-    never decoded an escaped OWN delimiter (`\'` in a `'`-delimited
-    string fell through to the invalid-escape arm, the backslash
-    standing where the engine's active-delimiter arm drops it -- the
-    stream `["e\\u201eb\\"c\\\\'"]` where the engine `["e\\u201eb\\"c'"]`),
-    and the repair-lane walk's low smart-quote span over-stayed at the
-    lib's SECOND pop arm -- the check-point `"` whose predecessor took
-    the DEFAULT-APPEND path (`_scan_string_body`'s low-span `"` arm at
-    the loop tail, examining the char AFTER the appended one), so every
-    later span-sensitive re-decision (the odd run's own delimiter, a
-    further pop) diverged. The streaming decode now carries the
-    `'`-delimited strings' span machinery whole (the push gates, the
-    `”`/`\\\"`/check-point pops, the span-active close absorption) and
-    the walk mirrors the default-append classification exactly: the
-    family is byte-exact against the engine AND the oracle at every
-    split + one-push."""
+    """Escaped own-delimiter decoding and smart-quote span tracking: the
+    machine's streaming decode must decode an escaped own delimiter (`\'` in
+    a `'`-delimited string drops the backslash to match the active-delimiter
+    arm -- e.g. `["e\\u201eb\\"c'"]`), and the repair-lane walk's low
+    smart-quote span must pop at the check-point `"` whose predecessor took
+    the default-append path (`_scan_string_body`'s low-span `"` arm at the
+    loop tail, examining the char after the appended one), so later
+    span-sensitive re-decisions stay aligned. The streaming decode carries
+    the `'`-delimited strings' span machinery whole (push gates,
+    `”`/`\\\"`/check-point pops, span-active close absorption) and mirrors
+    the default-append classification: byte-exact against the engine and
+    the oracle at every split and one-push."""
 
     FAMILY = [
-        # the reviewer's minimal repro
+        # minimal escaped own-delimiter inside a smart-quote span
         ('[\'e„b"c\\\'', '["e\\u201eb\\"c\'"]'),
         # the run-3 collapse takes the escaped own delim in
         ('[\'e„b"c\\\\\\\'', '["e\\u201eb\\"c\'"]'),
@@ -1516,17 +1510,15 @@ class TestDocumentedDecisions:
         assert r2.end() == '{"a": 1}'
 
     def test_the_strictly_empty_drops_are_local_to_their_array(self) -> None:
-        """THE ROUND-5 CONTRACT (docs/api.md and the module docs): the
-        strictly-empty element's deferred drop is LOCAL to its own
-        array's closing shape -- it drops iff that array closed on a
-        trailing separator (a `,` where a value was required), the
-        stream cut with the element pending, or the paren taint holds;
-        it keeps when the array closed properly -- a valid document or
-        a valid root with trailing garbage alike. The review round's
-        four breaks, pinned at every chunking (and the valid-keeps
-        neighbors with them): the streamed shape at every split set,
-        and the engine's own answer with it (except the one documented
-        divergence below, pinned to its engine shape)."""
+        """Per-array locality of strictly-empty element drops (see docs/api.md
+        and the module docs): a strictly-empty element's deferred drop is
+        local to its own array's closing shape -- it drops iff that array
+        closed on a trailing separator (a `,` where a value was required),
+        the stream cut with the element pending, or the paren taint holds;
+        it keeps when the array closed properly -- a valid document or a
+        valid root with trailing garbage alike. Each case is verified at
+        every chunking against the engine's own answer (except the one
+        documented divergence below, pinned to its engine shape)."""
         for text, want, engine in [
             # break 1 (+2): a valid OBJECT keeps its strictly-empty
             # element -- the whole document is strict-valid, the
@@ -1585,11 +1577,11 @@ class TestDocumentedDecisions:
                 assert got == want, f"splits {list(range(k))} of {text!r}: {got!r} != {want!r}"
 
     def test_empty_trailing_container_heal_matches_the_engine(self) -> None:
-        """The heal class the review round caught: a still-open empty
-        container drops whole at an item position and closes at a
-        member-value position or the root, and an array's trailing
-        strictly-empty member drops — all byte-identical to the
-        whole-text engine (and through it the oracle)."""
+        """Trailing empty-container healing: a still-open empty container
+        drops whole at an item position and closes at a member-value
+        position or the root, and an array's trailing strictly-empty member
+        drops — all byte-identical to the whole-text engine (and through it
+        the oracle)."""
         for text, want in [
             ("[[", "[]"),
             ("[[{", "[]"),
@@ -1741,27 +1733,22 @@ class TestDocumentedDecisions:
             assert one == stream_shape, f"{text!r}: {one!r} != {stream_shape!r}"
 
     def test_the_comma_glue_rewind_split_matches_the_engine(self) -> None:
-        """The fuzz crash artifact's class
-        (crash-4114e3f094e25e9854fe273a65273690fba07f79, the
-        json_repair_streaming target's engine-parity assert, exit 77):
-        an object-lane number run absorbs a comma (the currency shape),
-        rewinds at an alphabetic char, and the `:` proving the
-        post-comma text a key splits the run at the comma -- the value
-        renders up to it, the post-comma text re-enters the key lane,
-        and the whole class reaches the engine's
-        classify_object_value_comma member split at EVERY split
-        position (the machine decides at the `:`, no lookahead). The
-        residual (the engine's recoverable-value check needs the
-        post-colon value's tail) is pinned to its documented divergence
-        in DIVERGENCES above."""
+        """Object-lane comma-glue rewind split parity: an object-lane number
+        run absorbs a comma (the currency shape), rewinds at an alphabetic
+        char, and the `:` proving the post-comma text a key splits the run
+        at the comma -- the value renders up to it, the post-comma text
+        re-enters the key lane, and the whole class reaches the engine's
+        classify_object_value_comma member split at every split position
+        (the machine decides at the `:`, no lookahead). The residual (the
+        engine's recoverable-value check needs the post-colon value's tail)
+        is pinned to its documented divergence in DIVERGENCES above."""
         crash = "{Z7:8,7Z:8"
         want = tors.repair_json(crash)
         assert want == '{"Z7": "8", "7Z": 8}'
         for k in range(1, len(crash)):
             _, got = stream(crash, [k])
             assert got == want, f"split {k}: {got!r} != {want!r}"
-        # the finding's second repro: the comma glued, the key directly
-        # alphabetic
+        # Comma glued directly before an alphabetic key
         assert tors.repair_json('{"a": 1,b: 2}') == '{"a": "1", "b": 2}'
         for k in range(1, len('{"a": 1,b: 2}')):
             _, got = stream('{"a": 1,b: 2}', [k])

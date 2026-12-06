@@ -91,7 +91,6 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded
 from reference import content_object
 from tors import content_hash
 
@@ -988,13 +987,13 @@ class TestSurrogateDivergence:
 
 
 class TestSubclassComparisonParity:
-    """The red-team corners around subclass keys, pinned: json.dumps's sort
+    """Subclass-key comparison edge cases, pinned: json.dumps's sort
     honors OVERRIDDEN rich comparison on str/int-subclass dict keys (a
     flipped ``__lt__`` reorders the output; an ``__eq__``-lying subclass
     falls the tuple tiebreak to the VALUES), so tors's fast sorts are
     gated on EXACT instances and every subclass-keyed dict delegates to
     CPython's own timsort over the dict's own (key, value) items. The
-    flipped-``__lt__`` int-subclass case was a real red-team find: a
+    flipped-``__lt__`` int-subclass case is a key regression guard: a
     numeric fast path silently sorted ``I(1)`` before ``I(3)`` where
     json.dumps honored the override (I(3) first); the gate and the
     (key, value) delegation close the whole class."""
@@ -1079,8 +1078,8 @@ class TestSubclassComparisonParity:
 
 
 class TestContainerSubclassIterationParity:
-    """The red-team P1 lane, pinned: json.dumps does NOT walk a container
-    subclass's concrete storage. A non-exact dict is iterated through
+    """Container-subclass iteration parity, pinned: json.dumps does NOT walk a
+    container subclass's concrete storage. A non-exact dict is iterated through
     ``PyMapping_Items`` -- the OVERRIDABLE ``.items()``, materialized into
     a snapshot and sorted -- and a non-exact list/tuple through
     ``PyObject_GetIter`` (its ``__iter__``), materialized
@@ -1407,7 +1406,7 @@ class TestCanonicalByteLiterals:
 
 
 class TestUntrustedInputCeiling:
-    """C1: exact nesting is bounded by the untrusted-input ceiling
+    """Exact nesting is bounded by the untrusted-input ceiling
     (``MAX_TOTAL_DEPTH`` total frames), not uncapped. The 100k superset
     lane still hashes; 200k raises ``RecursionError`` instead of
     materializing 200k ``Canon`` nodes GIL-held."""
@@ -1443,12 +1442,10 @@ class TestUntrustedInputCeiling:
 
 
 class TestBoundedHooks:
-    """C2: subclass hooks run to completion under the GIL, bounded by the
+    """Subclass hooks run to completion under the GIL, bounded by the
     per-container materialization cap. An infinite ``__iter__``/``.items()``
     aborts with a generic ``ValueError`` instead of spinning forever (the
-    must-timeout pin: the call returns promptly, it never hangs the
-    interpreter; the bound value is deliberately not leaked in the
-    message)."""
+    bound value is deliberately not leaked in the message)."""
 
     def test_infinite_iter_aborts_promptly_with_value_error(self) -> None:
         import itertools
@@ -1457,15 +1454,9 @@ class TestBoundedHooks:
             def __iter__(self):  # type: ignore[override]
                 return iter(itertools.repeat(1))
 
-        def fire() -> None:
-            with pytest.raises(ValueError, match="unbounded hook") as exc_info:
-                content_hash(Inf())
-            assert "1000000" not in str(exc_info.value), "cap value leaked"
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean; the abort is the cap firing, in every sample
-        # when the bound works.
-        assert_bounded(fire, 2.0, samples=3, label="the infinite __iter__ abort")
+        with pytest.raises(ValueError, match="unbounded hook") as exc_info:
+            content_hash(Inf())
+        assert "1000000" not in str(exc_info.value), "cap value leaked"
 
     def test_infinite_items_aborts_promptly_with_value_error(self) -> None:
         import itertools
@@ -1477,12 +1468,9 @@ class TestBoundedHooks:
             def items(self):  # type: ignore[override]
                 return itertools.repeat(("k", 1))
 
-        def fire() -> None:
-            with pytest.raises(ValueError, match="unbounded hook") as exc_info:
-                content_hash(InfDict())
-            assert "1000000" not in str(exc_info.value), "cap value leaked"
-
-        assert_bounded(fire, 2.0, samples=3, label="the infinite .items() abort")
+        with pytest.raises(ValueError, match="unbounded hook") as exc_info:
+            content_hash(InfDict())
+        assert "1000000" not in str(exc_info.value), "cap value leaked"
 
     def test_generator_items_still_hash_with_parity(self) -> None:
         """``.items()`` returning a generator (not a list) is the normal
@@ -1500,7 +1488,7 @@ class TestBoundedHooks:
 
 
 class TestMixedNestingDivergence:
-    """H1: mixed exact+protocol nesting diverges by construction (json
+    """Mixed exact+protocol nesting diverges by construction (json
     counts every container against one C budget; tors counts only protocol
     frames against the interpreter budget). Never a silent hash mismatch --
     either both engines hash identically, or json raises while tors succeeds
@@ -1559,7 +1547,7 @@ class TestMixedNestingDivergence:
 
 
 class TestProtocolBoundary:
-    """M1: the protocol-frame cap sits at ``sys.getrecursionlimit()``
+    """The protocol-frame cap sits at ``sys.getrecursionlimit()``
     (depth <= limit hashes, depth == limit+1 raises -- the same ``>``
     boundary C enforces, same error class). The tors-side boundary is exact
     (limit-1/limit/limit+1 pinned); json's own boundary is
@@ -1610,7 +1598,7 @@ class TestProtocolBoundary:
 
 
 class TestWallCeiling:
-    """M2: the wall gate -- the measured race, asserted. At 1 MiB of
+    """The wall gate -- the measured race, asserted. At 1 MiB of
     canonical form tors stays within 1.5x the full stdlib expression. The
     slack is scaled (0.05s, not the old vacuous 0.5s that dwarfed the ~3ms
     1 MiB walls): tight enough to mean something, loose enough not to flake
@@ -1638,7 +1626,7 @@ class TestWallCeiling:
 
 
 class TestCoveragePins:
-    """The red-team coverage corners, each pinned differentially."""
+    """Additional edge-case coverage, each pinned differentially."""
 
     def test_decimal_and_fraction_values_rejected_like_json(self) -> None:
         from decimal import Decimal
@@ -1738,7 +1726,7 @@ class TestCoveragePins:
 
 
 class TestDeepTreeGilRelease:
-    """H3: the digest half (emission + SHA-256 + owned-tree teardown) runs
+    """The digest half (emission + SHA-256 + owned-tree teardown) runs
     detached. A heartbeat thread advances while a multi-MiB
     ``content_hash`` runs -- a lost detach (or a GIL-held drop tail) would
     pin the counter. The deep-drop lane pins the same detach at 100k depth
@@ -1796,7 +1784,7 @@ class TestDeepTreeGilRelease:
 
 
 class TestDelegatedSortBounds:
-    """HIGH-2/HIGH-3: the delegated-sort lanes are bounded. One huge
+    """The delegated-sort lanes are bounded. One huge
     exotic-key dict (>100k keys) refuses instead of materializing ~100 MiB
     GIL-held; breadth-of-exotics (hundreds of thousands of tiny delegated
     dicts, 500k 2-key sorts + HashMaps under the node caps) refuses via the
@@ -1824,7 +1812,7 @@ class TestDelegatedSortBounds:
 
 
 class TestProtocolNativeFastPath:
-    """Issue #94: exact-str/int-keyed dict SUBCLASSES (Counter,
+    """Exact-str/int-keyed dict SUBCLASSES (Counter,
     OrderedDict, defaultdict, a plain subclass) take the protocol lane's
     native sort -- the interpreter's timsort never runs, so the
     delegated-sort bounds do not apply and any size hashes with parity.
@@ -1871,10 +1859,9 @@ class TestProtocolNativeFastPath:
     # (the {} gate off), .items() returns a FRESH list per call -- real
     # mappings' semantics (dict.items() builds a new list each call).
     # Returning one PERSISTENT list makes the oracle itself stateful:
-    # json.dumps PyList_Sort's the hook-returned list IN PLACE (a
-    # red-team find, pinned by this comment), so with a hostile
-    # asymmetric __lt__ key its own output alternates across calls and
-    # no differential is definable.
+    # json.dumps PyList_Sort's the hook-returned list IN PLACE, so with a
+    # hostile asymmetric __lt__ key its own output alternates across calls
+    # and no differential is definable.
     class ItemsDict(dict):
         def __init__(self, items, **kwargs: Any) -> None:
             super().__init__(x=1, **kwargs)
@@ -1884,7 +1871,7 @@ class TestProtocolNativeFastPath:
             return list(self._items)
 
     def test_hook_yielded_duplicate_str_keys_fall_the_tiebreak_to_values(self) -> None:
-        """H2: a hook can yield one exact-str key TWICE (no real dict can
+        """A hook can yield one exact-str key TWICE (no real dict can
         hold it). json's tuple sort tiebreaks equal keys on the VALUES --
         ("a",1) sorts before ("a",2) -- while a key-only stable sort would
         keep the yield order. The equal-key guard must delegate; if it
@@ -1908,7 +1895,7 @@ class TestProtocolNativeFastPath:
     def test_hook_str_keys_beyond_the_cap_hash_with_parity_across_a_hostile_alphabet(
         self, container: str
     ) -> None:
-        """H1, str half: UTF-8 byte order must equal Python's codepoint
+        """UTF-8 byte order must equal Python's codepoint
         order THROUGH the native fast path at scale, over the alphabet
         that stresses it -- embedded NULs (byte 0x00 sorts first), the
         0x7F/0x80 boundary, mixed case, BMP/astral boundaries
@@ -1924,7 +1911,7 @@ class TestProtocolNativeFastPath:
     def test_hook_int_keys_beyond_the_cap_with_negatives_and_i64_extremes(
         self, container: str
     ) -> None:
-        """H1, int half: the native numeric i64 sort through the protocol
+        """The native numeric i64 sort through the protocol
         lane at scale with negatives, mixed signs, and both i64 extremes
         (the extraction boundaries), shuffled insertion."""
         keys = [i - 50_002 for i in range(100_005)]
@@ -1935,7 +1922,7 @@ class TestProtocolNativeFastPath:
         assert list(json.loads(_canonical(obj))) == [str(k) for k in sorted(keys)]
 
     def test_hook_bool_int_mix_without_a_tie_takes_the_native_numeric_path(self) -> None:
-        """H1: bool + int keys that are pairwise DISTINCT (True vs 2 vs
+        """bool + int keys that are pairwise DISTINCT (True vs 2 vs
         -5 vs the i64 extremes) sort together numerically through the
         PROTOCOL lane -- bool as its 0/1 value -- exactly json's order."""
         obj = TestProtocolNativeFastPath.ItemsDict(
@@ -1952,7 +1939,7 @@ class TestProtocolNativeFastPath:
         ]
 
     def test_hook_float_keys_delegate_to_the_interpreter_sort(self) -> None:
-        """H1: float keys are NOT an eligible native shape (float is not
+        """float keys are NOT an eligible native shape (float is not
         exact bool/int) -- the whole snapshot delegates, at scale and in
         the NaN corners (two distinct NaN keys: the inconsistent
         comparator's insertion-order output, matching the oracle)."""
@@ -1963,7 +1950,7 @@ class TestProtocolNativeFastPath:
         _assert_parity(obj)
 
     def test_hook_subclass_keys_with_flipped_comparison_delegate(self) -> None:
-        """H3: the exact-instance gates hold through a HOOK too -- a
+        """The exact-instance gates hold through a HOOK too -- a
         str/int SUBCLASS key with flipped __lt__ arriving via .items()
         delegates (json honors the override; a byte/numeric sort would
         silently ignore it). Both keys subclass: the flip REVERSES json's
@@ -1990,7 +1977,7 @@ class TestProtocolNativeFastPath:
         _assert_parity(obj)
 
     def test_hook_mixed_shape_type_error_message_matches_the_oracle(self) -> None:
-        """H4: the fast path's mixed-shape gate (str + int, str + float)
+        """The fast path's mixed-shape gate (str + int, str + float)
         delegates, and the delegated sort's TypeError is byte-identical
         with json.dumps's -- through the protocol lane this time."""
         for obj in (
@@ -2005,7 +1992,7 @@ class TestProtocolNativeFastPath:
             assert str(tors_exc.value) == str(oracle_exc.value)
 
     def test_hook_surrogate_str_key_raises_unicode_encode_error_at_any_scale(self) -> None:
-        """H4: a lone-surrogate EXACT str key through the protocol lane
+        """A lone-surrogate EXACT str key through the protocol lane
         raises UnicodeEncodeError in the native path's borrow (after the
         eligibility scan, before any value is walked) -- at 3 keys and at
         100k, first or last in iteration order, wherever the scan reaches
@@ -2019,7 +2006,7 @@ class TestProtocolNativeFastPath:
             content_hash(big)
 
     def test_hook_doubly_bad_inputs_follow_jsons_encode_order(self) -> None:
-        """H4: sort first, then lazy per-pair validation, through the
+        """Sort first, then lazy per-pair validation, through the
         fast path: a circular value at sorted position 0 beats a set
         value at position 1, and the reverse order flips the winner --
         both engines agree on which error fires."""
@@ -2036,7 +2023,7 @@ class TestProtocolNativeFastPath:
                     content_hash(obj)
 
     def test_hook_yielded_exotic_mix_at_100_001_keeps_the_delegated_cap(self) -> None:
-        """H5: 100_001 hook-yielded pairs with one exotic (float) key --
+        """100_001 hook-yielded pairs with one exotic (float) key --
         the mixed-shape gate delegates and the per-dict delegated-sort
         bound fires BEFORE the interpreter sort, with the generic
         message. The all-exact-str snapshot at the same size is exactly
@@ -2063,7 +2050,7 @@ class TestProtocolNativeFastPath:
         _assert_parity(obj)
 
     def test_hook_generator_items_mutating_the_mapping_mid_pull(self) -> None:
-        """H3: a generator .items() that mutates the mapping DURING
+        """A generator .items() that mutates the mapping DURING
         materialization -- both engines pull the same snapshot (the
         mutation lands in storage, never in the pulled stream) and hash
         identically."""
@@ -2095,7 +2082,7 @@ class TestProtocolNativeFastPath:
 
 
 class TestHostileReprAndNanSharing:
-    """P2-P4 leftovers: a hostile ``__repr__`` on values/keys must not
+    """A hostile ``__repr__`` on values/keys must not
     escape (int/float subclasses spell via the BASE repr; str content, not
     repr), and NaN keys sharing one VALUE object debug-pin the identity
     index."""

@@ -44,7 +44,7 @@ class TestApiReferenceExamples:
     def test_chunk_text_and_chunk_text_iter_overlap_examples(self) -> None:
         # docs/api.md's chunk_text section, both output literals pinned
         # byte-exact: the lossless default and the overlap=3 shape whose
-        # snapped starts (5, 14, 23) all survived #83's decline-the-snap
+        # snapped starts (5, 14, 23) all survive the decline-the-snap
         # lookahead unchanged (each transition's re-cut ends strictly past
         # the predecessor's end, so none of the three snaps is declined).
         text = "cats are cute and cats are fun"
@@ -1601,9 +1601,8 @@ class TestDocumentStructureExamples:
 
 
 class TestPageContentExamples:
-    """docs/api.md's page_images / page_text_chars section examples (the
-    #205/#206 content surfaces' worked examples), re-derived against the
-    built extension."""
+    """docs/api.md's page_images / page_text_chars section examples,
+    re-derived against the built extension."""
 
     def test_page_images_container_and_pixel_examples(self) -> None:
         import sys

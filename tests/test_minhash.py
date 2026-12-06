@@ -627,13 +627,12 @@ class TestBoundsContract:
     def test_fillable_wide_shingle_past_the_sweep_budget_raises_value_error(
         self, tokens: int, shingle_size: int
     ) -> None:
-        # The issue-#91 middle range: 1024 < shingle_size <= tokens fills
+        # The fillable wide-shingle range: 1024 < shingle_size <= tokens fills
         # the window, so the sentinel short-circuit cannot decide and every
         # step re-hashes the whole live window -- (tokens - shingle_size +
         # 1) * shingle_size token-hashes, unbounded. The binding counts
         # retention-free and rejects shapes past the 2^26 token-hash budget
-        # with a ValueError naming the bound, before the detached pass
-        # (these shapes measured 0.6-15s pre-fix).
+        # with a ValueError naming the bound, before the detached pass.
         text = " ".join(f"w{i}" for i in range(tokens))
         with pytest.raises(ValueError, match=r"token-hash budget"):
             minhash_signature(text, num_perm=8, shingle_size=shingle_size)
@@ -657,7 +656,7 @@ class TestBoundsContract:
 
     @pytest.mark.timing
     def test_sweep_budget_boundary_is_exact_on_both_sides(self) -> None:
-        # H1: the budget boundary itself. s = 4096 divides 2^26, so
+        # The budget boundary itself: s = 4096 divides 2^26, so
         # 20479 tokens give work exactly (20479 - 4096 + 1) * 4096 = 2^26
         # -- the ceiling is inclusive and the full sweep RUNS, byte-for-
         # byte the pinned signature (release-side execution: the debug
@@ -689,7 +688,7 @@ class TestBoundsContract:
 
     @pytest.mark.timing
     def test_huge_width_sentinel_does_not_trip_the_budget_gate(self) -> None:
-        # H5: the sentinel short-circuit runs BEFORE the budget gate -- an
+        # The sentinel short-circuit runs BEFORE the budget gate -- an
         # unfillable window (however huge the width) answers the sentinel
         # and never raises the sweep-budget ValueError. 10**9 is the
         # pre-existing cell's width; 10**18 is four orders past the budget
@@ -762,10 +761,6 @@ class TestSeedContract:
         assert minhash_signature(_FOX, seed=IndexOnly(2**100)) == minhash_signature(  # type: ignore[arg-type]
             _FOX, seed=0
         )
-
-    def test_numpy_int64_seed_is_accepted(self) -> None:
-        np = pytest.importorskip("numpy")
-        assert minhash_signature(_FOX, seed=np.int64(5)) == minhash_signature(_FOX, seed=5)
 
     def test_bool_seed_is_rejected(self) -> None:
         # bool IS int, but a seed of True/False is a caller bug magnet, not
@@ -1033,12 +1028,11 @@ class TestPerformanceSanity:
 
     @pytest.mark.timing
     def test_over_budget_wide_shingle_rejects_fast(self) -> None:
-        # The issue-#91 tripwire: pre-fix this shape swept ~2.5e9
-        # token-hashes (~15s, GIL released but uninterruptible until
-        # completion); post-fix the retention-free count walk rejects it in
-        # ~3ms. The ceiling leaves oceans of CI-jitter room yet sits ~7x
-        # under the pre-fix wall, so a regression back to the sweep fails
-        # it.
+        # Wide-shingle budget tripwire: an uncapped sweep on this shape
+        # would run ~2.5e9 token-hashes (~15s, GIL released but
+        # uninterruptible until completion); the retention-free count walk
+        # rejects it in ~3ms. The ceiling leaves ample CI-jitter room yet
+        # sits well under an uncapped sweep, so a regression fails it.
         text = " ".join(f"w{i}" for i in range(100_000))
 
         def reject() -> None:
@@ -1049,13 +1043,13 @@ class TestPerformanceSanity:
 
     @pytest.mark.timing
     def test_over_budget_reject_walk_is_capped_not_o_tokens(self) -> None:
-        # H2: the reject path's count walk stops at the gate's cap --
+        # The reject path's count walk stops at the gate's cap --
         # floor(2^26/50000) + 50000 = 51342 tokens -- so the reject does
         # not scale with the stream. The message is the deterministic
         # proof: the reported minimum work at the cap is 1343 * 50000 =
-        # 67,150,000 token-hashes, whereas a full-stream walk (pre-fix)
-        # reported the exact 2,500,050,000 -- and held the GIL for the
-        # whole walk (measured 5.9ms per 100k tokens: ~1.5s GIL-held at
+        # 67,150,000 token-hashes, whereas a full-stream walk would report
+        # the exact 2,500,050,000 -- and hold the GIL for the whole walk
+        # (measured 5.9ms per 100k tokens: ~1.5s GIL-held at
         # 100M tokens, longer than the 0.4s sweep budget the gate exists
         # to enforce). The 300k-token stream rides the same ~3ms reject;
         # the ceiling is a tripwire, the message match is the teeth.

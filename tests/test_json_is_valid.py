@@ -1,4 +1,4 @@
-"""Contract gate for ``tors.json_is_valid`` (#61): the one-shot RFC 8259
+"""Contract gate for ``tors.json_is_valid``: the one-shot RFC 8259
 validity scan with no Python object tree, GIL-released — the
 validate-and-discard gate's primitive (bytes parsed once and thrown away,
 where ~95% of a full parse is constructing objects nobody reads).
@@ -29,8 +29,8 @@ the scanner module's docs cite.
 
 The GIL-release claim gets its own pin: a co-resident asyncio heartbeat must
 keep ticking at ~10ms granularity while 1 MiB documents scan in a worker
-thread (tests/test_gil_release.py's shared verdict machinery — the #225
-port: pass-on-first-clean over the heartbeat budgets, the tiered
+thread (tests/test_gil_release.py's shared verdict machinery:
+pass-on-first-clean over the heartbeat budgets, the tiered
 starvation/wall-pin excuses separating a loaded runner's runqueue stalls
 from a lost GIL release, the scan being sub-millisecond so the flat
 assertions are the machinery's budgets plus the 1s scan loop's own
@@ -50,14 +50,13 @@ import asyncio
 import json
 import time
 
+import orjson
 import pytest
 
 import tors
 
-orjson = pytest.importorskip("orjson")
-
 # ---------------------------------------------------------------------------
-# The differential corpus: the adversarial classes from #61's red-team list,
+# The differential corpus: adversarial RFC 8259 and parser edge cases,
 # one entry per input shape. The same corpus drives the orjson equality above
 # and the stdlib seam classification below.
 # ---------------------------------------------------------------------------
@@ -441,10 +440,9 @@ def test_str_holding_a_raw_lone_surrogate_answers_false_not_a_raise() -> None:
     # contract (the docstring) is "nothing raises for invalid input; the
     # only error path is the wrong-type refusal", and its acceptance-set
     # reference (orjson) RAISES on any surrogate-bearing str, so the
-    # gate's "would loads raise" answer is False. (The red-team pass
-    # flipped this from the str-in borrow family's UnicodeEncodeError: a
-    # raise here was the one lane where invalid input escaped the boolean
-    # contract — safe direction, but a contract breach all the same.)
+    # gate's "would loads raise" answer is False — returning False rather
+    # than raising UnicodeEncodeError keeps invalid input inside the
+    # boolean-only contract.
     # The escape TEXT stays ordinary string content and answers False
     # through the normal gate.
     lone = "\ud800"

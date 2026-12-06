@@ -2998,12 +2998,12 @@ mod tests {
 
     #[test]
     fn a_param_mask_can_unblock_a_userinfo_match_on_a_later_round() {
-        // A cross-rule non-idempotence class (CI fuzz-found,
-        // crash-a2d92f3d): round 1's param value eats the `/` capping the
-        // userinfo user run, so round 2's user class spans the `***` and
-        // the `&` and the userinfo rule fires; round 3 re-matches the
-        // already-`***` password to itself — the fixed point. The public
-        // call absorbs every round, so its FIRST result is the stable one.
+        // Cross-rule multi-pass convergence: the first pass's param value
+        // eats the `/` capping the userinfo user run, so the second pass's
+        // user class spans the `***` and the `&` and the userinfo rule
+        // fires; the third pass re-matches the already-`***` password to
+        // itself — the fixed point. The public call absorbs every pass, so
+        // its first result is already stable.
         let text = "x://u?pwd=a/b&:pw@h";
         assert_eq!(
             scrub_log_text_once(text, RuleSet::ALL),

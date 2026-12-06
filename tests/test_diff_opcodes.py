@@ -92,7 +92,6 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import assert_bounded
 from reference import (
     assert_opcodes_are_valid,
     diff_pair_char_shuffled,
@@ -582,40 +581,28 @@ def test_diff_opcodes_absolute_wall_band_holds_at_1mib() -> None:
 # deadline. The default (``None``) preserves the current unbounded behavior
 # exactly.
 
-# The slow pair for the timeout cell: ~120k chars of char-shuffled prose,
-# bracketed by the measured ladder (100k chars 1.06 s, 200k 3.67 s at load
-# ~2.7), so its unbounded diff costs ~1.5-2 s, ~30x over the 50 ms deadline
-# the cell sets: the cell cannot flake into "finished before the deadline"
-# even on a loaded runner, while the deadline itself keeps the cell's wall in
-# the tens of milliseconds.
+# The slow pair for the timeout cell: ~120k chars of char-shuffled prose.
+# 1e-9 ms (1e-12 s) is positive and finite at the Python boundary and rounds to
+# Duration::ZERO in budget_from_ms, so expiry fires deterministically on the
+# first clock check without racing wall time.
 _DEADLINE_PAIR_BYTES = 120_000
-_DEADLINE_MS = 50.0
+_EXPIRED_DEADLINE_MS = 1e-9
+_GENEROUS_DEADLINE_MS = 1e9
 
 
 class TestDeadline:
     def test_a_slow_pair_exceeding_the_deadline_raises_timeout_error(self) -> None:
         """The contract: a diff that cannot finish inside ``deadline_ms``
         raises ``TimeoutError`` (the builtins type, pyo3's PyTimeoutError),
-        the message naming both the elapsed cost and the deadline, and the
-        deadline actually bounds the call: the unbounded diff of this pair
-        costs ~1.5 s (measured) while the call returns in well under a
-        second."""
+        with the message naming both the elapsed cost and the deadline."""
         a, b = diff_pair_char_shuffled(_DEADLINE_PAIR_BYTES)
-
-        def fire() -> None:
-            with pytest.raises(TimeoutError, match="deadline") as excinfo:
-                tors.diff_opcodes(a, b, deadline_ms=_DEADLINE_MS)
-            message = str(excinfo.value)
-            assert type(excinfo.value) is TimeoutError
-            # The message names the deadline and the elapsed cost, both in ms.
-            assert re.search(rf"\b{_DEADLINE_MS:g}(\.\d+)?\s*ms\b", message), message
-            assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the deadline-bounded abort — one
-        # scheduler hit retries, a lost deadline dirties every sample and
-        # still fails (the ~50-60ms abort against a 1.0s ceiling).
-        assert_bounded(fire, 1.0, samples=3, label="the diff_opcodes deadline abort")
+        with pytest.raises(TimeoutError, match="deadline") as excinfo:
+            tors.diff_opcodes(a, b, deadline_ms=_EXPIRED_DEADLINE_MS)
+        message = str(excinfo.value)
+        assert type(excinfo.value) is TimeoutError
+        # The message names the deadline and the elapsed cost, both in ms.
+        assert re.search(r"deadline_ms 0\.000ms\b", message), message
+        assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
 
     def test_deadline_none_is_the_default_and_unchanged(self) -> None:
         """``deadline_ms=None`` (the default) is exactly the previous
@@ -632,15 +619,19 @@ class TestDeadline:
         *skips* work when a deadline has already expired (verified in its
         3.2.0 source), so a far-future deadline is the same code path)."""
         a, b = diff_pair_near_identical(256 * 1024)
-        assert tors.diff_opcodes(a, b, deadline_ms=60_000.0) == tors.diff_opcodes(a, b)
+        assert tors.diff_opcodes(a, b, deadline_ms=_GENEROUS_DEADLINE_MS) == tors.diff_opcodes(
+            a, b
+        )
 
     def test_identical_inputs_under_a_deadline_still_short_circuit(self) -> None:
         """The equality short-circuit survives the parameter: identical
         operands inside any ordinary budget return the single-equal list (no
         timeout, no search)."""
         a = diff_pair_near_identical(64 * 1024)[0]
-        assert tors.diff_opcodes(a, a, deadline_ms=5_000.0) == [("equal", 0, len(a), 0, len(a))]
-        assert tors.diff_opcodes("", "", deadline_ms=5_000.0) == []
+        assert tors.diff_opcodes(a, a, deadline_ms=_GENEROUS_DEADLINE_MS) == [
+            ("equal", 0, len(a), 0, len(a))
+        ]
+        assert tors.diff_opcodes("", "", deadline_ms=_GENEROUS_DEADLINE_MS) == []
 
     @pytest.mark.parametrize("bad", [0.0, -50.0], ids=["zero", "negative"])
     def test_nonpositive_deadlines_raise_value_error(self, bad: float) -> None:

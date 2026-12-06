@@ -356,9 +356,9 @@ class TestCorpusStrings:
         assert repair_json(raw, skip_json_loads=True) == '{"key": "value"}'
 
     def test_parse_object_escaped_splice_keeps_bracket_in_value_str(self) -> None:
-        # issue #39: the escaped-key normalization splice (an empty-object
-        # reparse) must not leave a stale lookahead-memo entry behind; the
-        # bracket in the value stays in the value (upstream's answer)
+        # The escaped-key normalization splice (an empty-object reparse)
+        # must not leave a stale lookahead-memo entry behind; the bracket
+        # in the value stays in the value (upstream's answer).
         assert (
             repair_json('[{\\"\\":]w]"', skip_json_loads=True)
             == '[{"": "w]"}]'
@@ -1098,8 +1098,8 @@ class TestCorpusLoads:
         assert repair_json_loads("[{5}s ", skip_json_loads=True) == [[5]]
 
     def test_escaped_splice_keeps_bracket_in_value_loads(self) -> None:
-        # issue #39 (loads spelling): the value keeps the bracket a stale
-        # lookahead-memo entry after the escaped-key splice dropped
+        # Escaped-key splice (loads path): the value keeps the bracket that
+        # a stale lookahead-memo entry after the splice would otherwise drop.
         _assert_loads_both('[{\\"\\":]w]"', [{"": "w]"}])
         _assert_loads_both('x [{\\"\\":]w]"', [{"": "w]"}])
         _assert_loads_both('[[{\\"\\":]w]"', [[{"": "w]"}]])

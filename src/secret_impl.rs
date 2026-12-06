@@ -1206,10 +1206,9 @@ mod tests {
             "xoxr-1-2-abc123xyz",
             "xoxs-1-2-abc123xyz",
             "xoxo-1-2-abc123xyz",
-            // Digit-led FINAL sections: the cited grammar's final
-            // `[a-z0-9]+` class consumes digits (RT-SLACK-1). The third
-            // is the modern bot-token layout with a digit-led 32-char
-            // secret — the leak direction.
+            // Digit-led final sections: the cited grammar's final
+            // `[a-z0-9]+` class consumes digits. The third is the modern
+            // bot-token layout with a digit-led 32-char secret.
             "xoxb-1-23",
             "xoxb-123-456-789012",
             concat!("xox", "b-123456789012-1234567890123-9f8e7d6c5b4a3211f00d"),

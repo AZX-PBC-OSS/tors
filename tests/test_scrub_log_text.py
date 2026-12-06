@@ -14,13 +14,10 @@ What this gate pins, oracle-derived literal by literal:
   consumed up to (not including) the escaped separator or the repr tail —
   a quote followed by the run of ``)``/``]`` closers ``repr()`` ends with
   (``')`` plain, ``')])`` inside an ExceptionGroup's list), preserving it.
-  The lookahead's final bare ``$`` leg is FAIL-CLOSED (#107's security-policy
-  change, inverting 0.7.0's pinned "unterminated run is left alone"): an
-  escaped DETAIL with no delimiter after it — no closing quote, or a quote
-  with more text behind it — scrubs THROUGH END OF LINE. The consumer
-  chain's own stated policy: a delimiter miss must delete more text, never
-  less of the secret. The two shapes 0.7.0 pinned as left-alone non-matches
-  are subsumed by that leg and are pinned here scrubbing.
+  The lookahead's final bare ``$`` leg is fail-closed: an escaped DETAIL
+  with no delimiter after it — no closing quote, or a quote with more text
+  behind it — scrubs through end of line. A delimiter miss must delete more
+  text, never less of the secret.
 - uri_userinfo: ``scheme://user:password@host`` -> ``scheme://user:***@host``
   (empty username handled, password ends at the last ``@`` within the
   authority component — before ``/``, ``?``, ``#``, whitespace, or EOF, per
@@ -203,7 +200,7 @@ class TestPgDetailEscaped:
         assert scrub_log_text(text) is text
 
     def test_the_exception_group_gutters_are_absorbed(self) -> None:
-        # #107: one `| `/`+ ` layer per ExceptionGroup nesting level in
+        # One `| `/`+ ` layer per ExceptionGroup nesting level in
         # traceback.format_exception's rendering; a non-DETAIL header line
         # through the same gutters stays.
         assert scrub_log_text("    +   | DETAIL: row-848") == ""
@@ -212,10 +209,9 @@ class TestPgDetailEscaped:
         assert scrub_log_text("  | ExceptionGroup: x\n") == "  | ExceptionGroup: x\n"
 
     def test_no_terminator_is_fail_closed_through_end_of_line(self) -> None:
-        # #107's fail-closed leg, inverting 0.7.0's pinned non-match: a
-        # delimiter miss (no closing quote, no trailing escaped newline)
-        # scrubs THROUGH END OF LINE — a lookahead miss must delete more
-        # text, never less of the secret.
+        # Fail-closed leg: a delimiter miss (no closing quote, no trailing
+        # escaped newline) scrubs through end of line — a lookahead miss must
+        # delete more text, never less of the secret.
         assert scrub_log_text("E('a\\nDETAIL: leaks") == "E('a"
 
     def test_real_newline_termination_is_fail_closed_too(self) -> None:
@@ -367,22 +363,21 @@ class TestUriQueryCreds:
         )
 
     def test_names_are_case_insensitive(self) -> None:
-        # #107: libpq parameter names are case-insensitive and operators'
-        # DSNs echo back whatever casing was written; 0.7.0 matched exact
-        # lowercase and shipped every other casing's value verbatim.
+        # libpq parameter names are case-insensitive and operators' DSNs
+        # echo back whatever casing was written.
         assert scrub_log_text("?Password=x&PASSWORD=y&passwords=z&passw=w") == (
             "?Password=***&PASSWORD=***&passwords=z&passw=w"
         )
 
     def test_sslpassword_is_a_credential_name(self) -> None:
-        # #107: the client-TLS key's passphrase joined the name set.
+        # Client-TLS key passphrases are part of the credential name set.
         assert scrub_log_text("postgresql://h/db?sslpassword=p") == (
             "postgresql://h/db?sslpassword=***"
         )
 
     def test_value_runs_to_whitespace_or_ampersand_at_rides_along(self) -> None:
-        # #107: the value class no longer stops at `@` — a password may
-        # legally carry one, and 0.7.0 left the tail riding after the mask.
+        # The value class does not stop at `@` — a password may legally
+        # carry one, so it runs to whitespace or `&`.
         assert scrub_log_text("?password=a b?pwd=c@d&passwd=e") == (
             "?password=*** b?pwd=***&passwd=***"
         )
@@ -600,7 +595,7 @@ class TestUriQueryCredsExtended:
 
     def test_value_spanning_to_end_of_string(self) -> None:
         # The token leg runs to whitespace/`&` — end of text included —
-        # and a value may carry `=`/`@` (the #107 class).
+        # and a value may carry `=`/`@`.
         assert scrub_log_text("?sig=to_end_of_string", ["uri_query_creds_extended"]) == (
             "?sig=***"
         )
@@ -1497,8 +1492,8 @@ class TestCanonicalOrder:
         )
 
     def test_param_only_leaves_the_embedded_param_visible_masked(self) -> None:
-        # #107: the value runs through the `@` now (a password may legally
-        # carry one), so the mask claims `zz@host` whole.
+        # The value runs through `@` (a password may legally carry one), so
+        # the mask claims `zz@host` whole.
         assert (
             scrub_log_text("scheme://user:pa?password=zz@host", URI_QUERY)
             == "scheme://user:pa?password=***"
@@ -1516,12 +1511,10 @@ class TestCanonicalOrder:
         assert scrub_log_text(text, PG) == "pg://u:p')"
 
     def test_escaped_detail_fail_closed_eats_the_password_before_userinfo_sees_it(self) -> None:
-        # Order interaction, post-#107: the fail-closed DETAIL deletion
-        # scrubs the unterminated run through end of line — the tail (the
-        # userinfo password included) is already gone when the userinfo
-        # rule runs, so nothing is left for it to mask. (0.7.0 left the run
-        # alone here and the userinfo mask claimed the password instead;
-        # the current chain deletes more, the fail-closed direction.)
+        # Rule-order interaction: the fail-closed DETAIL deletion scrubs the
+        # unterminated run through end of line — the tail (including the
+        # userinfo password) is already gone when the userinfo rule runs, so
+        # nothing is left for it to mask.
         text = "a://u:p\\nDETAIL:x@h"
         assert scrub_log_text(text) == "a://u:p"
         assert scrub_log_text(text, URI_USER) == "a://u:***@h"
@@ -1587,9 +1580,9 @@ class TestRulesParameter:
 
 
 class LyingHugeLen(collections.abc.Sequence):
-    """The #112 bomb: a Sequence whose ``__len__`` reports 2**62. pyo3's
-    ``Option<Vec<String>>`` extraction sized the Vec from that and died in
-    ``Vec::with_capacity`` as an UNCAATCHABLE
+    """A Sequence whose ``__len__`` reports 2**62. pyo3's
+    ``Option<Vec<String>>`` extraction sized the Vec from ``__len__`` and
+    died in ``Vec::with_capacity`` with an uncatchable
     ``pyo3_runtime.PanicException: capacity overflow`` (PanicException
     derives from BaseException, so ``except Exception`` never sees it).
     The bounded walk (``src/py/_borrow.rs``'s ``bounded_str_list``) never
@@ -1639,21 +1632,21 @@ class MidIterationBoom(collections.abc.Sequence):
 
 
 class TestRulesExtractionBoundedWalk:
-    """The ``rules=`` extraction's DoS cap and its byte-preservation pins
-    (issue #112's residue). The parameter extracts through a bounded
-    manual walk (``src/py/_borrow.rs``'s ``bounded_str_list``, the twin of
+    """The ``rules=`` extraction's DoS cap and byte-preservation pins.
+    The parameter extracts through a bounded manual walk
+    (``src/py/_borrow.rs``'s ``bounded_str_list``, the twin of
     ``scrub_pii``'s in ``src/py/pii.rs``) instead of pyo3's
     ``Option<Vec<String>>``: same accepted surface, same refusal bytes,
-    and the lying-``__len__`` bomb dies as a catchable ``ValueError``
-    instead of the uncatchable PanicException."""
+    and a lying-``__len__`` sequence fails with a catchable ``ValueError``
+    at the cap instead of an uncatchable PanicException."""
 
     def test_the_len_bomb_walks_and_never_panics(self) -> None:
-        # The #112 repro argument: pyo3's extraction panicked (uncatchable
-        # PanicException) on this exact object; the walk ignores __len__,
-        # takes the two honest items, and the scrub succeeds. A PanicException
-        # derives from BaseException, so this returning normally IS the
-        # never-panics pin; the catchable-ValueError refusal path is pinned
-        # by the endless and 100_001 rows below.
+        # Unbounded pyo3 Vec extraction panicked (uncatchable PanicException)
+        # on this object; the bounded walk ignores __len__, takes the two
+        # honest items, and the scrub succeeds. A PanicException derives
+        # from BaseException, so returning normally pins the never-panics
+        # contract; the catchable ValueError refusal path is pinned by the
+        # endless and 100_001 rows below.
         assert (
             scrub_log_text("postgres://u:pw@h", rules=LyingHugeLen())
             == scrub_log_text("postgres://u:pw@h", ["uri_userinfo", "pg_detail_lines"])
@@ -1814,11 +1807,11 @@ def _legal_credential_payload(s: str) -> str:
 
 def _legal_conninfo_value(s: str) -> str:
     """A char run the conninfo value's UNQUOTED token class accepts: no
-    Python whitespace, no ``&`` (the class stops there — ``@`` rides along
-    since #107), and no backslash (the escaped-DETAIL interaction, as
-    above). Quotes ride the token leg except at position zero; the property
-    below strips a leading quote run so it exercises that leg in isolation,
-    while retaining mid-token and trailing quotes of both kinds."""
+    Python whitespace, no ``&`` (the class stops there — ``@`` rides along),
+    and no backslash (the escaped-DETAIL interaction, as above). Quotes ride
+    the token leg except at position zero; the property below strips a
+    leading quote run so it exercises that leg in isolation, while retaining
+    mid-token and trailing quotes of both kinds."""
     return "".join(ch for ch in s if not ch.isspace() and ch not in "&\\")
 
 
@@ -1919,13 +1912,12 @@ class TestHypothesisInvariants:
             assert scrub_log_text(f"?{name}={payload}&x=1") == f"?{name}=***&x=1", name
 
     def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
-        """A documented cross-rule interaction, now absorbed by one call:
-        the round-1 param value eats the ``/`` that was capping the userinfo
-        user run (``u?pwd=a`` stops at the ``/``), so a later internal round's
+        """Cross-rule multi-pass interaction absorbed by one call: the
+        first-pass param value eats the ``/`` that was capping the userinfo
+        user run (``u?pwd=a`` stops at the ``/``), so a later internal pass's
         user class spans the ``***`` and the ``&`` (``u?pwd=***&``) and the
-        userinfo rule fires — the same shape CI's fuzz-smoke found
-        (crash-9268942a). The public value is the fixed point: a second call
-        returns it unchanged, and the oracle agrees."""
+        userinfo rule fires. The public value is the fixed point: a second
+        call returns it unchanged, and the oracle agrees."""
         text = "x://u?pwd=a/b&:pw@h"
         once = scrub_log_text(text)
         assert once == "x://u?pwd=***&:***@h"

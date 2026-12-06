@@ -1671,15 +1671,12 @@ mod tests {
 
     #[test]
     fn fence_indent_trim_never_splits_a_multibyte_whitespace_char() {
-        // Fuzz-found (cargo-fuzz gfm_strip, artifact
-        // crash-bce7ac6e): a fence opened at indent 3 with a content line
-        // whose leading whitespace run is two ASCII spaces plus the
-        // two-byte next line char \u{85} made the byte-budgeted machinery
-        // trim slice at byte 3 (inside \u{85}'s bytes 2..4) and panic
-        // ("byte index 3 is not a char boundary"). The trim now consumes
-        // only whole leading whitespace chars while they fit the budget:
-        // a char the budget cannot fit is the code's own content, kept
-        // verbatim.
+        // A fence opened at indent 3 with a content line whose leading
+        // whitespace run is two ASCII spaces plus the two-byte next-line
+        // char `\u{85}`: byte-budgeted trimming must consume only whole
+        // leading whitespace chars while they fit the budget (never slice
+        // inside `\u{85}`'s UTF-8 bytes), keeping any char that does not
+        // fit verbatim as code content.
         let markdown = concat!("   ```\n", "  \u{85}x\n", "   ```\n");
         assert_eq!(strip(markdown), "\u{85}x\n");
     }

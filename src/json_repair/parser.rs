@@ -1527,13 +1527,14 @@ mod tests {
         }
         raw.push_str("0]}");
         let mut p = Parser::new(&raw, false, None);
-        // Arm the clock after Parser::new so the pre-probe check sees a live
-        // budget; only a deadline-aware probe aborts mid-scan instead of
-        // decoding all 200k elements un-metered.
-        p.set_deadline(std::time::Instant::now(), 0.05);
+        // Zero budget (Duration::ZERO) guarantees expiry on the first clock
+        // check without racing CPU speed; mid-scan expiry inside
+        // validate_strict_object_body / loads_strict_object_body is also
+        // pinned deterministically in strict.rs.
+        p.set_deadline(std::time::Instant::now(), 0.0);
         let err = p
             .parse()
-            .expect_err("mid-scan expiry inside missing-opening-brace probe must abort");
+            .expect_err("expired deadline inside missing-opening-brace probe must abort");
         assert!(
             err.starts_with(DEADLINE_TAG),
             "expected deadline abort, got: {err:?}"

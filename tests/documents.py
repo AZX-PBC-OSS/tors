@@ -856,8 +856,8 @@ def generate_pptx_rich() -> bytes:
 # above: the macro-enabled (docm/xlsm) and slide-show (ppsx) variants are
 # the same packages with the one main-document override respelled: the
 # only difference between the containers. The rewrite is byte-stable (a
-# no-op rewrite round-trips the base bytes exactly, probed), so the
-# committed fixtures hold the same determinism contract as their bases.
+# no-op rewrite round-trips the base bytes exactly), so the committed
+# fixtures hold the same determinism contract as their bases.
 
 
 def _ooxml_alias_container(raw: bytes, base_ct: str, alias_ct: str) -> bytes:
@@ -1127,7 +1127,7 @@ def generate_html_rich() -> bytes:
     return HTML_DOCUMENT.encode("utf-8")
 
 
-# --- the document-structure fixtures (issues #209/#210/#211) -----------
+# --- the document-structure fixtures -----------------------------------
 #
 # The structure surface reads the RAW layers (office_oxide's
 # DocxDocument/XlsxDocument, the html-to-markdown-rs structure collector),
@@ -2129,11 +2129,10 @@ def generate_pdf_layout_two_images() -> bytes:
     )
 
 
-# --- the page_images fixtures (issue #205; the probe's measured bytes) ------
+# --- the page_images fixtures -----------------------------------------------
 
-# A committed 301-byte 8×8 JPEG (ImageMagick, 2026-10-29; the probe's
-# tiny.jpg, base64-inlined so the fixture is byte-deterministic): the
-# DCT-container fixtures' payload.
+# A committed 301-byte 8×8 JPEG (ImageMagick, 2026-10-29; base64-inlined so
+# the fixture is byte-deterministic): the DCT-container fixtures' payload.
 _TINY_JPEG = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
     "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
@@ -2309,10 +2308,9 @@ def generate_pdf_layout_jpx(kind: str = "jp2") -> bytes:
 
 
 def generate_pdf_layout_ccitt() -> bytes:
-    """The CCITT fixture: G4 (K -1) 8×8, 1 bpc, the probe's 9 packed
-    bytes — decode() returns the stream VERBATIM (in == out, measured),
-    so the payload's seven /DecodeParms fields are the only way a
-    consumer can decode it."""
+    """The CCITT fixture: G4 (K -1) 8×8, 1 bpc, 9 packed bytes — decode()
+    returns the stream verbatim (in == out), so the payload's seven
+    /DecodeParms fields are the only way a consumer can decode it."""
     payload = bytes(range(9))
     return generate_pdf_layout(
         b"q 100 0 0 100 50 600 cm /Im1 Do Q",
@@ -2418,7 +2416,7 @@ def _r2_encrypted_image_pdf(
     """An R2/V1-encrypted (RC4-40) one-page PDF carrying an image XObject
     and the content stream that draws it — both streams RC4-encrypted
     with their per-object keys (MD5(file_key ‖ obj# 3LE ‖ gen# 2LE),
-    truncated to 10 bytes at n=5). The probe's enc.pdf shape."""
+    truncated to 10 bytes at n=5)."""
 
     pad = bytes(
         [
@@ -2637,22 +2635,17 @@ def generate_pdf_layout_dangling_contents() -> bytes:
     )
 
 
-# --- the page-tables fixtures (standalone, on demand: the layout
-# --- fixtures' precedent; every content stream is the probe crate's
-# --- measured fixture verbatim — /tmp/opencode/probe-tables out.txt and
-# --- out2-out7.txt are the preserved oracle) --------------------------------
+# --- the page-tables fixtures (standalone, on demand) -----------------------
 
 
 def generate_pdf_table_ruled(rotate: int | None = None, cropbox: str | None = None) -> bytes:
-    """The ruled 2×2 intersection grid (the probe's fixture verbatim):
-    verticals x ∈ {100, 300, 500} spanning y 600..800, horizontals
-    y ∈ {600, 700, 800} spanning x 100..500, one glyph per cell (A/B/C/D
-    at (120,750)/(320,750)/(120,650)/(320,650)). The engine's cells are
-    the RULING rectangles — A (100,700,200,100) etc. at rotation 0
-    (measured out.txt) — so the render-anchored oracle checks the cell
-    edges against the rendered ruling positions. The top rule rides 8pt
-    above the 792pt page (y=800): the cells' boxes are unclipped, the
-    unclipped law's own fixture shape."""
+    """Ruled 2×2 intersection grid: verticals x ∈ {100, 300, 500} spanning
+    y 600..800, horizontals y ∈ {600, 700, 800} spanning x 100..500, one
+    glyph per cell (A/B/C/D at (120,750)/(320,750)/(120,650)/(320,650)).
+    The engine's cells are the ruling rectangles — A (100,700,200,100) etc.
+    at rotation 0 — so the render-anchored oracle checks the cell edges
+    against the rendered ruling positions. The top rule rides 8pt above the
+    792pt page (y=800): the cells' boxes are unclipped."""
     content = (
         b"0.5 w 100 600 m 100 800 l S\n"
         b"0.5 w 300 600 m 300 800 l S\n"
@@ -2669,13 +2662,12 @@ def generate_pdf_table_ruled(rotate: int | None = None, cropbox: str | None = No
 
 
 def generate_pdf_table_symmetric(rotate: int | None = None) -> bytes:
-    """The 180-symmetric ruled 2×2 (the probe's sym_grid verbatim): the
-    grid centered on (306, 396) is invariant under (x, y) → (612−x,
-    792−y), so on /Rotate 180 the detector DOES find a grid — with every
-    cell's text 180°-swapped (measured out2: r0c0 = "D" where the raw
-    top-left cell held "A"). The gate's regression fixture: the refusal
-    is a content law, not the vanished-table accident. At rotation 0
-    (the control) it serves with the upright cells."""
+    """180-symmetric ruled 2×2: the grid centered on (306, 396) is invariant
+    under (x, y) → (612−x, 792−y), so on /Rotate 180 the detector does find
+    a grid — with every cell's text 180°-swapped (r0c0 = "D" where the raw
+    top-left cell held "A"). Verifies that the refusal is a content-frame
+    invariant rather than an empty-table coincidence. At rotation 0 it serves
+    with the upright cells."""
     content = (
         b"0.5 w 206 346 m 206 446 l S\n"
         b"0.5 w 306 346 m 306 446 l S\n"
@@ -2692,10 +2684,9 @@ def generate_pdf_table_symmetric(rotate: int | None = None) -> bytes:
 
 
 def generate_pdf_table_sideways_ruled(rotate: int) -> bytes:
-    """Sideways (rotated-Tm) text inside a ruled 2×2 (the probe's
-    sideways_ruled verbatim): the 90/270-with-rulings-and-mapped-spans
-    class — the detector's text and ruling inputs share no frame
-    (measured out2: tables: 0)."""
+    """Sideways (rotated-Tm) text inside a ruled 2×2: the
+    90/270-with-rulings-and-mapped-spans class where the detector's text
+    and ruling inputs share no frame (0 tables detected)."""
     content = (
         b"0.5 w 100 600 m 100 800 l S\n"
         b"0.5 w 300 600 m 300 800 l S\n"
@@ -2712,9 +2703,9 @@ def generate_pdf_table_sideways_ruled(rotate: int) -> bytes:
 
 
 def generate_pdf_table_text_only(rotate: int | None = None) -> bytes:
-    """The text-only 4×2 (the probe's fixture verbatim): two x-columns
-    (100/300), four baselines (700/650/600/550), no rulings anywhere —
-    the text-branch detection (span-union cells)."""
+    """Text-only 4×2 table: two x-columns (100/300), four baselines
+    (700/650/600/550), no rulings anywhere — exercises text-branch
+    detection (span-union cells)."""
     content = (
         b"BT /F1 12 Tf 100 700 Td (Region) Tj ET\n"
         b"BT /F1 12 Tf 300 700 Td (Value) Tj ET\n"
@@ -2772,10 +2763,9 @@ def generate_pdf_table_mixed_spans(rotate: int) -> bytes:
 
 
 def generate_pdf_table_stack_disjoint() -> bytes:
-    """Two ruled grids stacked with disjoint x-ranges and a 20pt y gap
-    (the probe's stacked_disjoint verbatim): the vertical MERGE path's
-    fixture — one merged table whose rows are BOTTOM-GROUP-FIRST
-    (measured out2), every cell a ruling-rect box."""
+    """Two ruled grids stacked with disjoint x-ranges and a 20pt y gap:
+    exercises the vertical merge path — one merged table whose rows are
+    bottom-group-first, every cell a ruling-rect box."""
     content = (
         b"0.5 w 100 600 m 100 800 l S\n"
         b"0.5 w 200 600 m 200 800 l S\n"
@@ -2802,12 +2792,11 @@ def generate_pdf_table_stack_disjoint() -> bytes:
 
 
 def generate_pdf_table_cluster_shared_x() -> bytes:
-    """Two ruled grids stacked with SHARED x and a 20pt gap, the bottom
-    one 3-column (the probe's stacked_grids verbatim): the CLUSTER
-    path's fixture — one table, TOP-GROUP-FIRST (measured out2),
-    has_header TRUE (the cluster branch's second header source), the
-    bbox the cluster's line-extent × row-extent, and the 2-col group
-    padded with `"" None` cells."""
+    """Two ruled grids stacked with shared x and a 20pt gap, the bottom one
+    3-column: exercises the cluster path — one table, top-group-first,
+    has_header True (the cluster branch's second header source), bbox equal
+    to the cluster's line-extent × row-extent, and the 2-col group padded
+    with `"" None` cells."""
     content = (
         b"0.5 w 100 600 m 100 800 l S\n"
         b"0.5 w 300 600 m 300 800 l S\n"

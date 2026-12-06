@@ -480,7 +480,7 @@ print(f"PEAK|{_kib}|{_src}")
 
 
 class TestAdversarialPins:
-    """The red-team cells: hostile row values, shape edges, cross-process
+    """Adversarial edge cases: hostile row values, shape edges, cross-process
     determinism, and the S-curve's extremes, pinned green exactly as the
     core behaves. The pair-SET contract under permutation is pinned above
     (test_candidate_relation_survives_input_permutation); these hold the

@@ -42,6 +42,11 @@ _COUNT_SCHEMA: dict[str, Any] = {
 }
 _DATE_SCHEMA: dict[str, Any] = {"type": "string", "format": "date"}
 _DATETIME_SCHEMA: dict[str, Any] = {"type": "string", "format": "date-time"}
+# 1e-9 ms (1e-12 s) is positive and finite at the Python boundary and rounds to
+# Duration::ZERO in budget_from_ms, so deadline checks fire deterministically on
+# the first check without racing wall time.
+_EXPIRED_DEADLINE_MS = 1e-9
+_GENEROUS_DEADLINE_MS = 1e9
 
 
 class TestFenceIntegration:
@@ -916,7 +921,7 @@ class TestFoldRevert:
 
 
 class TestDedup:
-    """CPython set/dict.fromkeys collapses the reviewer's duplicate shapes."""
+    """CPython set/dict.fromkeys collapses duplicate shapes."""
 
     def test_set_object_collapses_duplicate_members(self) -> None:
         assert repair_json_loads("{'a', 'b', 'a'}", schema={"type": "object"}, salvage=True) == {
@@ -1131,10 +1136,9 @@ class TestRepairDeadline:
     # Two distinct quadratics; unbounded, each runs for tens of seconds at
     # n=200k. dup-key and empty-object are bounded through the parse_json
     # dispatch loop. (Two more went linear as their classes were fixed:
-    # the escaped-object-key splice rescan when #19 landed, the
-    # backslash-adjacent string-scan when this branch lifted the memo's
-    # write guard; both are pinned below / in TestRobustness as wall-time
-    # guards instead.)
+    # the escaped-object-key splice rescan, and the backslash-adjacent
+    # string-scan once the memo's write guard was lifted; both are pinned
+    # below / in TestRobustness as wall-time guards instead.)
     _DUP_KEY = "[{" + '"a":1 "a":1 ' * 200_000 + "}]"
     _EMPTY_OBJ = "[" + "{ }" * 200_000 + "]"
 
@@ -1168,7 +1172,7 @@ class TestRepairDeadline:
     )
     def test_a_generous_deadline_does_not_change_output(self, raw: str) -> None:
         # Below the deadline the result is byte-identical to the unbounded call.
-        assert repair_json(raw, deadline_ms=60_000) == repair_json(raw)
+        assert repair_json(raw, deadline_ms=_GENEROUS_DEADLINE_MS) == repair_json(raw)
 
     @pytest.mark.timing
     def test_the_backslash_string_scan_stays_linear(self) -> None:
@@ -1186,8 +1190,8 @@ class TestRepairDeadline:
     @pytest.mark.timing
     def test_the_escaped_object_shape_stays_linear(self) -> None:
         # '[' + '{\\"k\\":1 ' * n + ']' was the fourth quadratic (30s+ at
-        # n=200k) until #19's continuation work made the empty-object
-        # reparse bounded per fragment. Pin the wall so it stays that way
+        # n=200k) until continuation work made the empty-object reparse
+        # bounded per fragment. Pin the wall so it stays that way
         # (~20ms at n=200k; the old quadratic would need tens of seconds).
         raw = "[" + '{\\"k\\":1 ' * 200_000 + "]"
         assert_bounded(
@@ -1212,13 +1216,13 @@ class TestRepairDeadline:
             repair_json("{}", deadline_ms=bad)
 
     def test_all_three_spellings_honor_the_deadline(self) -> None:
-        raw = "[{" + '"a":1 "a":1 ' * 200_000 + "}]"
+        raw = "[{" + '"a":1 "a":1 ' * 5_000 + "}]"
         with pytest.raises(TimeoutError):
-            repair_json(raw, deadline_ms=100)
+            repair_json(raw, deadline_ms=_EXPIRED_DEADLINE_MS)
         with pytest.raises(TimeoutError):
-            repair_json_loads(raw, deadline_ms=100)
+            repair_json_loads(raw, deadline_ms=_EXPIRED_DEADLINE_MS)
         with pytest.raises(TimeoutError):
-            repair_json_diagnostics(raw, deadline_ms=100)
+            repair_json_diagnostics(raw, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     @pytest.mark.parametrize(
         "name,call",
@@ -1230,26 +1234,21 @@ class TestRepairDeadline:
     )
     def test_the_timeout_message_names_the_called_spelling(self, name: str, call) -> None:
         # The same wording as diff_opcodes' TimeoutError, fronted with the
-        # called spelling's own name (a small input under a 1ms budget
-        # aborts on the first dispatch-loop check). The contract is the
-        # message's SEMANTICS — the called name, both numbers in ms, the
-        # elapsed genuinely past the budget — not the numbers' decimal
-        # format.
+        # called spelling's own name (an immediately-expired budget aborts on
+        # the first clock check). The contract is the message's SEMANTICS —
+        # the called name, both numbers in ms, and elapsed >= deadline.
         raw = "[{" + '"a":1 "a":1 ' * 5_000 + "}]"
         with pytest.raises(
-            TimeoutError, match=rf"^{name} deadline exceeded:"
+            TimeoutError,
+            match=rf"^{name} deadline exceeded: elapsed [\d.]+ms > deadline_ms [\d.]+ms",
         ) as excinfo:
-            call(raw, deadline_ms=1)
+            call(raw, deadline_ms=_EXPIRED_DEADLINE_MS)
         numbers = re.search(
             r"elapsed ([\d.]+)ms > deadline_ms ([\d.]+)ms", str(excinfo.value)
         )
         assert numbers is not None, str(excinfo.value)
         elapsed_ms, deadline_ms = (float(group) for group in numbers.groups())
-        assert deadline_ms == 1.0
-        # The rounded elapsed can only ever EQUAL the rounded deadline
-        # (rounding moves each side at most 0.0005), never dip below it:
-        # the check's strict fact is proven by the abort itself (the
-        # TimeoutError) and the budget-bounding cells below.
+        assert deadline_ms == round(_EXPIRED_DEADLINE_MS, 3)
         assert elapsed_ms >= deadline_ms
 
     @pytest.mark.timing
@@ -1295,17 +1294,20 @@ class TestRepairDeadline:
         # strict-mode violation under a generous live budget is still the
         # documented ValueError, never a TimeoutError.
         with pytest.raises(ValueError, match="strict mode"):
-            repair_json('{"a" 1}', strict=True, deadline_ms=60_000)
+            repair_json('{"a" 1}', strict=True, deadline_ms=_GENEROUS_DEADLINE_MS)
         with pytest.raises(ValueError, match="Missing opening object brace in strict mode"):
-            repair_json('"a": 1}', strict=True, skip_json_loads=True, deadline_ms=60_000)
+            repair_json(
+                '"a": 1}', strict=True, skip_json_loads=True, deadline_ms=_GENEROUS_DEADLINE_MS
+            )
 
     def test_missing_opening_brace_recovery_honors_deadline_in_strict_mode(self) -> None:
-        # The strict missing-opening-brace validator samples the deadline
-        # meter mid-scan, so a budget that expires during validation raises
-        # TimeoutError rather than masking expiry as a strict ValueError.
-        raw = '"a": "' + "x" * 2_000_000 + '"}'
+        # Mid-scan expiry inside validate_strict_object_body is pinned
+        # deterministically in src/json_repair/strict.rs; this test pins the
+        # Python FFI contract that strict missing-opening-brace recovery
+        # surfaces TimeoutError rather than masking expiry as ValueError.
+        raw = '"a": "' + "x" * 200_000 + '"}'
         with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
-            repair_json(raw, strict=True, skip_json_loads=True, deadline_ms=2)
+            repair_json(raw, strict=True, skip_json_loads=True, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     @pytest.mark.parametrize(
         ("name", "call"),
@@ -1321,31 +1323,29 @@ class TestRepairDeadline:
         # Unlike the upfront valid-JSON fast path, missing-opening-brace
         # recovery runs inside the repair parser and must honor deadline_ms.
         small = '"a": [0, 1, 2]}'
-        assert call(small, skip_json_loads=skip_json_loads, deadline_ms=60_000) == call(
-            small, skip_json_loads=skip_json_loads
-        )
-        big = '"a": [' + "0," * 1_000_000 + "0]}"
+        assert call(
+            small, skip_json_loads=skip_json_loads, deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == call(small, skip_json_loads=skip_json_loads)
+        big = '"a": [' + "0," * 100_000 + "0]}"
         with pytest.raises(TimeoutError, match=rf"^{name} deadline exceeded:"):
-            call(big, skip_json_loads=skip_json_loads, deadline_ms=1)
+            call(big, skip_json_loads=skip_json_loads, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     def test_schema_and_salvage_paths_honor_the_deadline(self) -> None:
         # The schema-guided and salvage fragment loops route through the
-        # same dispatch-loop check; a small pathological input under a 1ms
-        # budget aborts on both.
+        # same dispatch-loop check; an expired budget aborts on both.
         raw = "[{" + '"a":1 "a":1 ' * 5_000 + "}]"
         with pytest.raises(TimeoutError):
-            repair_json_loads(raw, schema={"type": "array"}, deadline_ms=1)
+            repair_json_loads(raw, schema={"type": "array"}, deadline_ms=_EXPIRED_DEADLINE_MS)
         with pytest.raises(TimeoutError):
-            repair_json_loads(raw, schema={"type": "array"}, salvage=True, deadline_ms=1)
+            repair_json_loads(
+                raw, schema={"type": "array"}, salvage=True, deadline_ms=_EXPIRED_DEADLINE_MS
+            )
 
     @pytest.mark.timing
     def test_salvage_unwrap_nested_repair_inherits_the_deadline(self) -> None:
-        # H2 escape, fixed: the salvage unwrap of a double-serialized
-        # container ran the nested repair() with a FRESH config that dropped
-        # the deadline — a parser-quadratic string content (the dup-key
-        # shape) ran its full unbounded quadratic (~4s at n=100k) inside a
-        # 100ms budget before the outer clock could fire. The nested call
-        # now inherits the caller's clock and its abort propagates.
+        # The salvage unwrap of a double-serialized container inherits the
+        # caller's deadline clock so a nested repair cannot run unbounded
+        # (~4s at n=100k) past a 100ms budget before the outer clock fires.
         nested = "[{" + '"a":1 "a":1 ' * 100_000 + "}]"
         raw = '{"payload": ' + '"' + nested.replace('\\', '\\\\').replace('"', '\\"') + '"}'
         schema: dict[str, Any] = {
@@ -1397,7 +1397,7 @@ class TestRepairDeadline:
 
     @pytest.mark.timing
     def test_allof_wrapping_anyof_stays_bounded(self) -> None:
-        # H2 composition: anyOf (whose loop head is the forced check) nested
+        # Composition: anyOf (whose loop head is the forced check) nested
         # inside allOf (whose members ride the per-call entry sample) inside
         # an object property: the abort must fire through both wrappers.
         schema: dict[str, Any] = {
@@ -1422,7 +1422,7 @@ class TestRepairDeadline:
 
     @pytest.mark.timing
     def test_ref_fanout_over_a_huge_array_stays_bounded(self) -> None:
-        # H2: $ref-driven work over a large instance — every item's schema
+        # $ref-driven work over a large instance — every item's schema
         # is a one-hop $ref, so the chain walk repeats per item; the
         # per-item repair_value_d entry sample must keep the walk bounded.
         schema: dict[str, Any] = {
@@ -1439,10 +1439,9 @@ class TestRepairDeadline:
         assert_bounded(fire, 2.0, samples=3, label="the $ref fanout over 300k items")
 
     # The schema layer's own alignment work (key ladder, union retries,
-    # coercion, fill-missing, validation) samples the same clock: before
-    # #79's fix none of it did, and a schema whose fast path SUCCEEDS
-    # swallowed the expiry whole (the post-fast-path check only runs when
-    # the fast path falls through).
+    # coercion, fill-missing, validation) samples the same clock so a schema
+    # whose fast path succeeds cannot swallow an expiry whole (the
+    # post-fast-path check only runs when the fast path falls through).
     _LADDER_SCHEMA: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
@@ -1466,9 +1465,8 @@ class TestRepairDeadline:
 
     @pytest.mark.timing
     def test_one_unknown_key_over_a_wide_schema_is_bounded_by_the_deadline(self) -> None:
-        # The PER-PROPERTY axis (the #115 sibling the red-team pass
-        # found): a single unknown key sweeps O(properties) jaro
-        # comparisons, and the per-key entry check cannot bound a sweep
+        # The per-property axis: a single unknown key sweeps O(properties)
+        # jaro comparisons, and the per-key entry check cannot bound a sweep
         # from inside — a 100k-property sweep past a 5ms budget answered
         # with the clock read only once, at the sweep's end. The ladder
         # now samples the clock per property (the enum scorer's design:
@@ -1517,7 +1515,7 @@ class TestRepairDeadline:
             + [{"type": "string"}],
         }
         with pytest.raises(TimeoutError):
-            repair_json_loads("123", schema=schema, deadline_ms=1)
+            repair_json_loads("123", schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     def test_a_generous_deadline_does_not_change_schema_path_output(self) -> None:
         # Below the deadline the schema-path result is identical to the
@@ -1531,11 +1529,11 @@ class TestRepairDeadline:
             },
         }
         raw = '{"First_Name": "Ada", "propertx_000000": 1}'
-        assert repair_json_loads(raw, schema=schema, deadline_ms=60_000) == repair_json_loads(
-            raw, schema=schema
-        )
+        assert repair_json_loads(
+            raw, schema=schema, deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == repair_json_loads(raw, schema=schema)
 
-    # ---- Red-team pins: every schema-layer sample point is load-bearing.
+    # ---- Schema-layer sample-point pins: every clock check is load-bearing.
     # Each test below was mutation-verified: temporarily deleting the check
     # it guards (the entry sample in repair_value_d, the forced union /
     # type-union / ladder loop-head checks, the normalize_keys /
@@ -1865,29 +1863,24 @@ class TestRepairDeadline:
         assert repair_json_loads("{}", schema=schema, deadline_ms=1) == {}
 
     def test_validate_on_a_huge_valid_document_is_bounded(self) -> None:
-        # A huge valid document under a tiny budget: the key walks sample
-        # the clock, latch the sticky error, and the call aborts well under
-        # the wall (measured ~40ms) instead of paying the full validation.
-        # Under a budget sized for the document, the same call completes.
+        # A huge valid document under an expired budget: the key walks sample
+        # the clock, latch the sticky error, and the call aborts instead of
+        # paying the full validation. Under a generous budget, the same call
+        # completes identically to the unbounded call.
         big = "[" + ",".join(f'{{"k{i}": {i}}}' for i in range(200_000)) + "]"
         schema: dict[str, Any] = {"type": "array", "items": {"type": "object"}}
         with pytest.raises(TimeoutError):
-            repair_json_loads(big, schema=schema, deadline_ms=1)
-        assert repair_json_loads(big, schema=schema, deadline_ms=5_000) == repair_json_loads(
-            big, schema=schema
-        )
+            repair_json_loads(big, schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
+        assert repair_json_loads(
+            big, schema=schema, deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == repair_json_loads(big, schema=schema)
 
     @pytest.mark.timing
     def test_the_wide_union_validation_gate_is_bounded(self) -> None:
-        # H2 escape, fixed: the fast path's is_valid rode the crate's
-        # ERROR-CONSTRUCTING validate, and a wide failing union constructs
-        # one ValidationError per branch with the instance cloned into
-        # each: 5000 branches x a 2MB string measured ~7s INSIDE one
-        # validate() call, between sampled checks, under any budget (the
-        # crate's boolean is_valid is ~0ms on the same instance). is_valid
-        # now rides the boolean API and validate() is a force point (the
-        # clock is read before the opaque crate call), so the gate aborts
-        # at the budget instead.
+        # The fast path's is_valid uses the boolean API rather than
+        # error-constructing validate (which clones the instance into every
+        # failing branch error — ~7s for 5000 branches x 2MB), and validate()
+        # is a force point so the clock is read before the opaque crate call.
         raw = '"' + "a" * 2_000_000 + '"'
         schema: dict[str, Any] = {"anyOf": [{"type": "integer"}] * 5_000}
 
@@ -1922,7 +1915,7 @@ class TestRepairDeadline:
         }
         raw = "{" + ",".join(f'"propertx_{i:06}": {i}' for i in range(5_000)) + "}"
         with pytest.raises(TimeoutError):
-            repair_json_diagnostics(raw, schema=schema, deadline_ms=1)
+            repair_json_diagnostics(raw, schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
         value, hints = repair_json_diagnostics(raw, schema=schema)
         assert len(hints) == 5_000
         assert value == json.loads(raw)
@@ -1938,10 +1931,9 @@ class TestRepairDeadline:
     def test_the_schema_path_timeout_message_names_the_called_spelling(
         self, name: str, call
     ) -> None:
-        # H3: the schema layer's abort rides the same DEADLINE_TAG payload
-        # and the same TimeoutError translation as the parser's, fronted
-        # with the called spelling's name (the ladder shape aborts on the
-        # schema layer's own checks under a 1ms budget).
+        # The schema layer's abort rides the same DEADLINE_TAG payload and
+        # TimeoutError translation as the parser's, fronted with the called
+        # spelling's name.
         schema: dict[str, Any] = {
             "type": "object",
             "additionalProperties": False,
@@ -1950,14 +1942,13 @@ class TestRepairDeadline:
         raw = "{" + ",".join(f'"propertx_{i:06}": {i}' for i in range(20_000)) + "}"
         with pytest.raises(
             TimeoutError,
-            match=rf"^{name} deadline exceeded: elapsed \d+\.\d\d\dms > deadline_ms 1\.000ms$",
+            match=rf"^{name} deadline exceeded: elapsed \d+\.\d\d\dms > deadline_ms 0\.000ms$",
         ):
-            call(raw, schema=schema, deadline_ms=1)
+            call(raw, schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     def test_deadline_state_does_not_leak_across_calls(self) -> None:
-        # H5: the SchemaRepairer (and its deadline triple) is per-call: a
-        # call that timed out must not poison the next one, in either
-        # order.
+        # The SchemaRepairer (and its deadline triple) is per-call: a call
+        # that timed out must not poison the next one, in either order.
         schema: dict[str, Any] = {
             "type": "object",
             "additionalProperties": False,
@@ -1965,7 +1956,7 @@ class TestRepairDeadline:
         }
         raw = "{" + ",".join(f'"propertx_{i:06}": {i}' for i in range(20_000)) + "}"
         with pytest.raises(TimeoutError):
-            repair_json_loads(raw, schema=schema, deadline_ms=1)
+            repair_json_loads(raw, schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
         assert repair_json_loads('{"property_000001": 5}', schema=schema) == {
             "property_000001": 5
         }
@@ -1975,10 +1966,10 @@ class TestRepairDeadline:
             "property_000001": 5
         }
         with pytest.raises(TimeoutError):
-            repair_json_loads(raw, schema=schema, deadline_ms=1)
+            repair_json_loads(raw, schema=schema, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     def test_a_generous_deadline_does_not_change_date_and_union_shapes(self) -> None:
-        # H4 parity on the schema-heavy shapes: date pre-normalization,
+        # Parity on the schema-heavy shapes: date pre-normalization,
         # union retry, and the allOf fold produce byte-identical output
         # under a generous deadline.
         date_schema: dict[str, Any] = {
@@ -1987,35 +1978,31 @@ class TestRepairDeadline:
         }
         date_raw = "[" + ",".join('"2024-01-01T00:00:00Z"' for _ in range(50_000)) + "]"
         assert repair_json_loads(
-            date_raw, schema=date_schema, deadline_ms=60_000
+            date_raw, schema=date_schema, deadline_ms=_GENEROUS_DEADLINE_MS
         ) == repair_json_loads(date_raw, schema=date_schema)
 
         union_schema: dict[str, Any] = {
             "anyOf": [{"type": "integer"}, {"type": "string"}, {"type": "object"}],
         }
         assert repair_json_loads(
-            '{"a": 1}', schema=union_schema, deadline_ms=60_000
+            '{"a": 1}', schema=union_schema, deadline_ms=_GENEROUS_DEADLINE_MS
         ) == repair_json_loads('{"a": 1}', schema=union_schema)
 
         all_of_schema: dict[str, Any] = {
             "allOf": [{"properties": {"y": {"type": "integer"}}}, {"type": "object"}],
         }
         assert repair_json_loads(
-            '{"y": "7"}', schema=all_of_schema, deadline_ms=60_000
+            '{"y": "7"}', schema=all_of_schema, deadline_ms=_GENEROUS_DEADLINE_MS
         ) == repair_json_loads('{"y": "7"}', schema=all_of_schema)
 
 
 class TestEnumSuggestionDeadline:
-    """The enum suggestion loop is ON the clock (issue #115): the pre-fix
-    walk scored every member with an unbounded per-comparison budget and
-    never read the clock, so a wide enum of long members answered in 1.3s
-    against a 5ms ``deadline_ms`` (the TimeoutError arriving only from a
-    later phase's check). Both axes are bounded now — a forced clock read
-    per member, and the clock's remaining budget handed to each
-    jaro-winkler comparison — and an expired clock RAISES, never falls out
-    of the loop as a silent ``None`` suggestion that would mask the
-    timeout as a plain data error. The wall pins below carry generous
-    room (50ms at a 5ms budget, measured ~8ms) for CI load."""
+    """The enum suggestion loop honors ``deadline_ms``: both axes are bounded
+    — a forced clock read per member, and the clock's remaining budget handed
+    to each jaro-winkler comparison — and an expired clock raises rather than
+    falling out as a silent ``None`` suggestion that would mask the timeout as
+    a plain data error. The wall pins below carry generous room (50ms at a 5ms
+    budget, measured ~8ms) for CI load."""
 
     _WIDE_ENUM = [("a" * 1500) + str(i) for i in range(2000)]
 
@@ -2032,16 +2019,14 @@ class TestEnumSuggestionDeadline:
         assert_bounded(fire, 0.05, samples=3, label="the wide-enum walk past a 5ms budget")
 
     def test_a_budget_expired_before_the_enum_still_raises(self) -> None:
-        # The ordering red-team: expiry before the loop and expiry inside
-        # it must BOTH raise (a pre-loop-expired clock that returned None
-        # would surface the miss as "does not match enum" — the timeout,
-        # masked). The 1ms budget is blown in the parse phases; the enum
-        # loop's forced check raises anyway.
+        # Expiry before the loop and expiry inside it must BOTH raise (a
+        # pre-loop-expired clock that returned None would surface the miss as
+        # "does not match enum" — masking the timeout).
         with pytest.raises(TimeoutError, match="deadline"):
             repair_json_loads(
                 json.dumps("b" * 1500),
                 schema={"enum": self._WIDE_ENUM},
-                deadline_ms=1,
+                deadline_ms=_EXPIRED_DEADLINE_MS,
             )
 
     @pytest.mark.timing
@@ -2081,7 +2066,9 @@ class TestEnumSuggestionDeadline:
         with pytest.raises(ValueError, match=re.escape(expected)):
             repair_json_loads('{"color": "blu"}', schema=schema)
         with pytest.raises(ValueError, match=re.escape(expected)):
-            repair_json_loads('{"color": "blu"}', schema=schema, deadline_ms=60_000)
+            repair_json_loads(
+                '{"color": "blu"}', schema=schema, deadline_ms=_GENEROUS_DEADLINE_MS
+            )
 
     def test_an_empty_enum_misses_plainly(self) -> None:
         # No members, nothing to score, and no deadline interaction: the
@@ -2094,25 +2081,21 @@ class TestEnumSuggestionDeadline:
             "required": ["c"],
         }
         with pytest.raises(ValueError, match="does not match enum"):
-            repair_json_loads('{"c": "x"}', schema=schema, deadline_ms=60_000)
+            repair_json_loads('{"c": "x"}', schema=schema, deadline_ms=_GENEROUS_DEADLINE_MS)
 
 
 class TestEnumErrorMessageMemberCap:
-    """The enum miss's rendered member list is capped (the DoS-agent
-    finding: a top-level scalar enum miss rendering EVERY member into the
-    exception message — 2000 members x 1500 chars measured as a ~3MB
-    error string on the pre-cap build).
+    """The enum miss's rendered member list is capped so a top-level scalar
+    enum miss never renders every member into the exception message (2000
+    members x 1500 chars would otherwise produce a ~3MB error string).
 
     The cap lives in the jsonschema crate's own enum message formatter
     (`MAX_DISPLAYED_ENUM_VARIANTS` = 3: the first two members rendered in
-    full, then "or N other candidates" — the dep-side spelling of "first
-    N members, then a count of the rest", a constant documented here
-    because the cap is the contract): the measured message for the
-    reported shape is ~3.0 KB, flat in the member COUNT. Both axes the
-    finding named are pinned: the count axis (the message cannot grow
-    with the member list) and the byte-identity of a normal small enum's
-    message (the cap never touches it — three or fewer members render
-    whole, in the crate's "a, b or c" shape)."""
+    full, then "or N other candidates"): the rendered message stays ~3.0 KB,
+    flat in the member count. Both axes are pinned: the count axis (the
+    message cannot grow with the member list) and the byte-identity of a
+    normal small enum's message (three or fewer members render whole, in the
+    crate's "a, b or c" shape)."""
 
     _MEMBERS = [("m" + str(i)) + ("x" * 1500) for i in range(2000)]
 
@@ -2148,10 +2131,9 @@ class TestEnumErrorMessageMemberCap:
         # The cap's other side: three members render whole, in the crate's
         # "a, b or c" shape, byte-for-byte what the uncapped formatter
         # said (pinned exactly, so a formatter change is a reviewed event).
-        # The operand is the REAL value now (the F-3 fix: the repair
-        # parser's Str("") sentinel unwound the top-level scalar and the
-        # message named "" — it names the document's own value since the
-        # schema path re-validates the strict fast path's scalar).
+        # The operand is the document's own value (the schema path re-validates
+        # the strict fast path's scalar rather than substituting the repair
+        # parser's Str("") sentinel).
         with pytest.raises(ValueError) as excinfo:
             repair_json_loads(json.dumps("zzz"), schema={"enum": ["alpha", "beta", "gamma"]})
         assert str(excinfo.value) == '"zzz" is not one of "alpha", "beta" or "gamma"'

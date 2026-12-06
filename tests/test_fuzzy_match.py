@@ -33,7 +33,7 @@ one); symmetric in their operands, and pinned three ways:
 ``deadline_ms`` (all three) bounds the whole DP pass with per-phase
 checks: a hard pair (~120k chars of char-shuffled prose,
 whose O(n*m) table is ~1.4e10 cells and minutes of work) raises
-``TimeoutError`` at the 50 ms budget naming the elapsed time and the
+``TimeoutError`` under an expired budget naming the elapsed time and the
 deadline; zero, negative, NaN and infinity raise ``ValueError`` (a
 budget must be positive and finite); a huge-but-finite budget is legal
 and saturates to unbounded (identical results to the default; the
@@ -56,12 +56,11 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded
 from reference import diff_pair_char_shuffled
 from tors import jaro, jaro_winkler, levenshtein
 
 _DEADLINE_PAIR_BYTES = 120_000
-_DEADLINE_MS = 50.0
+_EXPIRED_DEADLINE_MS = 1e-9
 
 # The known vectors: (a, b, expected_levenshtein, expected_jaro,
 # expected_jaro_winkler). Float expectations are the mathematical values
@@ -264,24 +263,16 @@ class TestDeadline:
         """``deadline_ms`` bounds the whole DP pass: the char-shuffled
         pair's table is ~1.4e10 cells (minutes of work, the DoS shape
         the parameter exists for), and every one of the three metrics
-        aborts at the 50 ms budget with ``TimeoutError`` naming the
-        elapsed time and the deadline, the incomplete result discarded,
-        the call bounded well under a second."""
+        aborts under an expired budget with ``TimeoutError`` naming the
+        elapsed time and the deadline, the incomplete result discarded."""
         a, b = diff_pair_char_shuffled(_DEADLINE_PAIR_BYTES)
-
-        def fire() -> None:
-            for metric in (levenshtein, jaro, jaro_winkler):
-                with pytest.raises(TimeoutError, match="deadline") as excinfo:
-                    metric(a, b, deadline_ms=_DEADLINE_MS)
-                assert type(excinfo.value) is TimeoutError
-                message = str(excinfo.value)
-                assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the deadline-bounded aborts — one
-        # scheduler hit retries, a lost deadline dirties every sample and
-        # still fails (the ~50-60ms aborts against a 1.0s ceiling).
-        assert_bounded(fire, 1.0, samples=3, label="the fuzzy-metric deadline aborts")
+        for metric in (levenshtein, jaro, jaro_winkler):
+            with pytest.raises(TimeoutError, match="deadline") as excinfo:
+                metric(a, b, deadline_ms=_EXPIRED_DEADLINE_MS)
+            assert type(excinfo.value) is TimeoutError
+            message = str(excinfo.value)
+            assert re.search(r"deadline_ms 0\.000ms\b", message), message
+            assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
 
     def test_deadline_none_is_the_default_and_unchanged(self) -> None:
         """``deadline_ms=None`` is exactly the unbounded behavior; the

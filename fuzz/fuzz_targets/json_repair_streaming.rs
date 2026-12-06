@@ -1423,21 +1423,15 @@ impl Scan {
 }
 
 fuzz_target!(|s: &str| {
-    // The regression seeds: the crash corpus's repro inputs, replayed
-    // through the SAME parity gate on every invocation (CI's 15s smoke
-    // included -- no seed-directory infrastructure to drift). The first
-    // is the minimized crash artifact
-    // (artifacts/json_repair_streaming/crash-4114e3f094e25e9854fe273a65273690fba07f79):
-    // the object-lane comma-glue run rewinding at an ALPHABETIC char one
-    // digit-run later (`8,7` then `Z`), the class the rewind-split fix
-    // closed (the machine re-enters the key lane at the `:`);
-    // `{"a": 1,b: 2}` is the finding's second repro (the comma glued,
-    // the key directly alphabetic), and the last two pin the split's
-    // OPTIMISTIC residual -- the engine's recoverable-value check needs
-    // the post-colon value's tail (`{"a": 1,b: x"y}`: a quote before the
-    // object's `}` flips the engine to keep-the-comma) and the cut
-    // (`{"a": 1,b: x`: no `}` ever comes) -- both Scan-flagged, both
-    // asserted here only to stay valid JSON (the documented divergence).
+    // Regression seeds replayed through the same parity gate on every
+    // invocation (CI's 15s smoke included, with no external seed directory
+    // to drift):
+    // - object-lane comma-glue run rewinding at an alphabetic char one
+    //   digit-run later (`8,7` then `Z`), re-entering the key lane at `:`;
+    // - glued comma before an alphabetic key (`{"a": 1,b: 2}`);
+    // - optimistic streaming residuals where recoverable-value lookahead
+    //   needs the post-colon tail (`{"a": 1,b: x"y}` and `{"a": 1,b: x}`):
+    //   both Scan-flagged and asserted here only to remain valid JSON.
     for seed in [
         "{Z7:8,7Z:8",
         "{\"a\": 1,b: 2}",

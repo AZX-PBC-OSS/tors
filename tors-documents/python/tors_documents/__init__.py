@@ -253,14 +253,10 @@ def _coerce_path(path: str | os.PathLike[str] | None) -> str | None:
     repr'ing the value); os.fspath's own bare ``expected str, bytes or
     os.PathLike object, not int`` names neither the argument nor the
     function, against the every-message-names-the-argument convention the
-    native layer already holds (probed once: ``to_markdown(123)`` died
-    in the wrapper before the native parse_path could refuse it properly).
-    A PathLike whose ``__fspath__`` returns BYTES is decoded (``os.fsdecode``)
-    rather than refused: ``open()`` accepts bytes paths, so a refusal would
-    blame the bytes for a thing they can do (finding 13's pin) — a
-    bytes-path is a real filesystem spelling (surrogate-escaped names
-    cannot round-trip through str faithfully), and fsdecode is the lossy
-    view ``open`` itself effectively accepts."""
+    native layer holds. A PathLike whose ``__fspath__`` returns bytes is
+    decoded (``os.fsdecode``) rather than refused: ``open()`` accepts bytes
+    paths, so decoding preserves filesystem path compatibility (including
+    surrogate-escaped names)."""
     if path is None:
         return None
     try:
@@ -827,8 +823,8 @@ def document_structure(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
 ) -> DocumentStructure:
-    """The structure surface (issues #209/#210/#211; the full contract is
-    the native function's docstring): one report whose ``format``
+    """Extract structured document content (the full contract is in the
+    native function's docstring): one report whose ``format``
     discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure`
     — narrow with ``isinstance(report.payload, ...)``. docx: the body's

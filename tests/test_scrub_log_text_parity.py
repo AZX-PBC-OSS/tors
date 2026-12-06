@@ -580,9 +580,9 @@ _CORPUS: list[str] = [
     "Traceback (most recent call last):\nJobError('dup\\nDETAIL: K=(v)')\nafter",
     "x\\nDETAIL: y\\nDETAIL: z') tail\\nDETAIL: w')",
     "a\\nDETAIL: b\\r\\nDETAIL: c')",
-    # ExceptionGroup gutters (#107): one `| `/`+ ` layer per nesting level
-    # in traceback.format_exception's group rendering; a non-DETAIL header
-    # line through the same gutters stays.
+    # ExceptionGroup gutters: one `| `/`+ ` layer per nesting level in
+    # traceback.format_exception's group rendering; a non-DETAIL header line
+    # through the same gutters stays.
     "    +   | DETAIL: row-848",
     "  | DETAIL: v\nnext",
     "+\\t+ DETAIL: v",
@@ -595,8 +595,7 @@ _CORPUS: list[str] = [
     "E('m\\nDETAIL: v)]')",
     "E('m\\nDETAIL: v')])')",
     "E('m\\nDETAIL: v|x",
-    # The fail-closed leg (#107's policy change): delimiter misses scrub
-    # through end of line — the two shapes 0.7.0 pinned as left-alone.
+    # Fail-closed leg: delimiter misses scrub through end of line.
     "E('m\\nDETAIL: v",
     "E('a\\nDETAIL: v')  tail",
     # userinfo: the mask itself.
@@ -657,10 +656,10 @@ _CORPUS: list[str] = [
     "a?password=1?pwd=2",
     "&password=1&pwd=2&password=3",
     "x?passphrase=a?b&passwd=",
-    # conninfo credentials (#107): the libpq keyword anchor, IGNORECASE
-    # names, `sslpassword`, `@` allowed inside values, single-quoted
-    # values (spaces, escaped quotes/backslashes, unterminated),
-    # end-of-line `=`-adjacent edges.
+    # conninfo credentials: libpq keyword anchor, case-insensitive names,
+    # `sslpassword`, `@` allowed inside values, single-quoted values
+    # (spaces, escaped quotes/backslashes, unterminated), end-of-line
+    # `=`-adjacent edges.
     "host=h password=p",
     "host=db PASSWORD='hun ter2'",
     "host='db host' password='p w' user=u",
@@ -894,7 +893,7 @@ _ESCAPED_GRID_TERMINATOR = [
     "\n",
     "\\n\\n",
     "x'",
-    # The `)`/`]` closer runs a nested repr's tail is made of (#107).
+    # `)`/`]` closer runs at the tail of a nested repr.
     "')])",
     "']])",
     "']) ')",
@@ -922,7 +921,7 @@ _PARAM_GRID_NAME = [
     "passwd",
     "pwd",
     "sslpassword",
-    # Case permutations (the #107 IGNORECASE grammar) and near misses.
+    # Case permutations (case-insensitive libpq names) and near misses.
     "Password",
     "PASSWORD",
     "PaSsWd",
@@ -965,8 +964,8 @@ _PARAM_GRID_VALUE = [
     "***",
     "a\\nb",
     "x://y:z",
-    # Quoted values (the #107 libpq grammar): spaces, escaped quote and
-    # backslash, unterminated, empty quotes.
+    # Quoted libpq values: spaces, escaped quote and backslash,
+    # unterminated, empty quotes.
     "'a b'",
     "'a\\'b'",
     "'a\\\\'",
@@ -1452,10 +1451,9 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
     sharing one line, then a 200k trailing-whitespace run) scrubs inside
     60ms. Derivation: the memoized pass is linear and measures ~0.4ms on
     this box (min-of-7, release), so 60ms is a ~140x sanity margin that only a
-    complexity regression can reach — the shape is the red-team P1 repro
-    whose PRE-fix cost was ~350ms here (per-needle line-state
-    recomputation, O(K*M) on exactly this input), so a return to the
-    superlinear scan overshoots the ceiling ~6x while any linear
+    complexity regression can reach — without memoization, per-needle
+    line-state recomputation was O(K*M) (~350ms on this exact input), so a
+    return to the superlinear scan overshoots the ceiling ~6x while any linear
     implementation — even one two orders of magnitude slower per byte —
     stays under. A timing-lane cell: the load-sensitive wall measurement
     CI's matrix legs deselect (``-m "not timing and not sweep"``), one 3.12

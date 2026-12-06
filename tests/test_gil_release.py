@@ -299,7 +299,7 @@ cores, ambient load ~6-17, 3 samples per cell, corpora from
   the loop at the floor at all, and the wall cells in
   tests/test_unescaped_scan.py carry the throughput side.
 
-utf8_byte_len cells (the byte-count companion, #52; measured on the
+utf8_byte_len cells (the byte-count companion; measured on the
 calibration box, macOS, 16 cores, ambient load ~10-18, 3 samples per
 cell, corpora from ``reference``: plain prose for the ASCII lane,
 ``decomposed`` with a FRESH object per sample for the non-ASCII
@@ -329,13 +329,13 @@ first-call lane):
   the GIL-held materialization), which is why this leg is ceiling-only
   like the D-form fast-path cell, not because the wall is sub-floor.
 
-utf16_byte_len cell (the interop twin, #52; same corpus shapes and
+utf16_byte_len cell (the interop twin; same corpus shapes and
 fresh-object-per-sample design): both legs ceiling-only for the twin's
 two reasons, with the one honest structural difference — this core's
 detach carries REAL work (the O(n) byte-class scan, ~30 GB/s, ~0.4ms
 at 12 MiB — an order under the ping floor), which is why it keeps its
-detach where the utf8 twin's nominal one was removed (#108: a detach
-must bracket the real work). The ASCII leg's whole call is the
+detach where the utf8 twin's nominal one was removed (a detach must
+bracket real work). The ASCII leg's whole call is the
 zero-copy alias
 borrow plus the detached scan, sub-floor end to end; the non-ASCII
 first-call leg's worst gap is the same GIL-held materialization as the
@@ -424,7 +424,7 @@ prose corpus, 1,284,724 matches; measured on the dev box, ambient load 4.4,
   marshalling) blow through both budgets.
 
 chunking-family cells (the ``chunk_*`` GIL-model claim pinned directly
-for the first time, #30 item 5: ``chunk_text``, ``chunk_by_words`` (+
+for the first time: ``chunk_text``, ``chunk_by_words`` (+
 ``_iter``), ``chunk_by_sentences``, ``chunk_by_paragraphs`` (+
 ``_iter``), ``chunk_by_lines`` (+ ``_iter``), and ``chunk_hierarchical``
 with both the default hierarchy and the line-first ``["\n", None]``
@@ -656,7 +656,7 @@ _FUSION_BAND_RATIO_TOP = 0.74
 # the 100ms budget is attainable here. The streaming sibling
 # (word_bounds_iter, cell below) does meet the shared budgets; this cell
 # keeps the list shape's band pinned. (Recalibrated from 1.0s: a
-# sustained-2x-load probe of the CI-runner class drove the op wall to
+# sustained-2x-load run of the CI-runner class drove the op wall to
 # 958ms — inside the old ceiling's 1.04x — while the gap/wall ratio
 # stayed in band; the ceiling, not the ratio, was the flake. The ratio
 # budget below remains the detach-regression discriminator.)
@@ -677,7 +677,7 @@ _WORD_BOUNDS_RATIO_BUDGET = 0.85
 # ratio share (0.72-0.74). The gate's bound: a GIL-signature strike is
 # excused only under 4 x 497ms = 1.99s of gap AND under
 # max(0.85, 1.15 x 0.74) = 0.851 of ratio. The ratio axis is the binding
-# one here -- the lost-detach probe's gap (370-400ms) sits INSIDE the
+# one here -- a lost-detach run's gap (370-400ms) sits INSIDE the
 # by-design gap band, and only its ratio (1.00 vs the band's 0.72-0.74)
 # separates the shapes; a strike at/above the bound raises even in this
 # advisory cell (``_excuse_band_or_raise``).
@@ -759,7 +759,7 @@ _LSH_RATIO_BUDGET = 0.75
 _LSH_BAND_GAP_TOP_S = 0.053
 _LSH_BAND_RATIO_TOP = 0.61
 
-# The line-heavy corpus for the chunking family's cells (#30 item 5): the
+# The line-heavy corpus for the chunking family's cells: the
 # chat-thread/log shape the streaming twins' own docstrings justify
 # themselves with ("a line-oriented corpus (a multi-MiB log or transcript)
 # ... chunking into hundreds of thousands of pieces", chunk_by_lines_iter)
@@ -993,8 +993,8 @@ _ADVISORY_RATIO_BUDGET = 0.75
 #   extreme "several times" language is the deschedule class, which tier 2
 #   owns by its runqueue signature. 4x is principled headroom over the
 #   observed stretch while sitting far under every lost-detach shape
-#   measured here (~10-40x a floor band; the word_bounds probe, 0.37-0.40s
-#   at ratio 1.0, convicts on the ratio axis below).
+#   measured here (~10-40x a floor band; a word_bounds lost-detach run,
+#   0.37-0.40s at ratio 1.0, convicts on the ratio axis below).
 # - ratio magnitude: a strike's gap must stay under
 #   ``_BAND_RATIO_MULTIPLE`` x the cell's by-design ratio-band top (the
 #   measured gap/wall share). 1.15 is the suite's own budget-derivation
@@ -1004,7 +1004,7 @@ _ADVISORY_RATIO_BUDGET = 0.75
 #   wobble and the bound lands between the by-design band and the ratio
 #   ~1.0 a lost detach shows -- which is the ONLY axis that separates them
 #   when the by-design band's gap already approaches the held wall's gap
-#   (word_bounds: 428-497ms by design vs the probe's 370-400ms held).
+#   (word_bounds: 428-497ms by design vs a lost-detach 370-400ms held).
 #
 # A cell whose by-design band is the suite's ping floor passes no band
 # arguments: the default band top below puts the gap bound (4 x 15ms = 60ms)
@@ -2278,8 +2278,8 @@ def test_b64_decode_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 def test_repair_json_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
 ) -> None:
-    """The json-repair claim: the whole repair pass (fence pre-pass, strict
-    probe, repair parser, serializer) runs under ``py.detach``, and the
+    """The json-repair claim: the whole repair pass (fence pre-pass, strict-JSON
+    check, repair parser, serializer) runs under ``py.detach``, and the
     return is one string, so the loop stays at heartbeat granularity while
     megabytes of damaged JSON are repaired. Measured on the dev box
     (ambient load ~3, 3 samples per cell): prose 12 MiB of structurally
@@ -2354,7 +2354,7 @@ def test_word_bounds_marshalling_band_is_pinned_against_regression(
     ratio 0.72-0.74, while a detach regression (the segmentation itself
     GIL-held) holds essentially the whole wall (ratio ~1.0) with a gap of
     only ~0.4-0.6s at this size, which the 1.0s ceiling alone would let
-    through; a simulated-regression probe measured exactly that
+    through; a simulated-regression run measured exactly that
     (0.37-0.40s gaps at ratio 100%, passing the old ceiling-only assertion
     and failing this one).
 
@@ -2573,13 +2573,12 @@ def test_utf8_byte_len_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     the borrow is O(1) (a field read) and the return is a single int, so
     there is no marshalling class and no error path past the borrow's own
     ``UnicodeEncodeError`` on lone surrogates. The call is GIL-HELD end to
-    end, deliberately detached from nothing: #108 measured that the
-    pre-fix nominal ``py.detach`` around the O(1) core starved a
-    co-resident event loop completely — every nanosecond detach/re-attach
-    bumped ``switch_number`` inside a waiting thread's ``take_gil`` window,
-    so the loop never escalated its switch request (zero heartbeat ticks
-    in a 2 s window) — so the detach was removed; see the starvation pin
-    below and the wrapper's GIL-model docs.
+    end, deliberately detached from nothing: a nominal ``py.detach`` around
+    the O(1) core starved a co-resident event loop completely — every
+    nanosecond detach/re-attach bumped ``switch_number`` inside a waiting
+    thread's ``take_gil`` window, so the loop never escalated its switch
+    request (zero heartbeat ticks in a 2 s window) — so the detach was
+    removed; see the starvation pin below and the wrapper's GIL-model docs.
 
     Two legs, both ceiling-only:
 
@@ -2622,10 +2621,10 @@ def test_utf8_byte_len_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
         )
 
 
-# The #108 starvation probe's shape, pinned: a FRESH large non-ASCII str per
+# Fresh-object starvation shape, pinned: a FRESH large non-ASCII str per
 # op (``s[1:]`` — never the cached object), looped in a worker thread, against
 # a 1ms heartbeat on the co-resident loop. Deterministic content (seeded rng,
-# no hypothesis): the probe is a timing shape, not a data-shape one — every
+# no hypothesis): this is a timing check, not a data-shape one — every
 # non-ASCII char class materializes the UTF-8 view the same way.
 _STARVE_PROBE_TEXT = "".join(
     random.Random(7).choice("abc déf ü 日本語 🙂 ñ") for _ in range(65536)
@@ -2634,24 +2633,23 @@ _STARVE_PROBE_SECONDS = 2.0
 
 
 def test_utf8_byte_len_fresh_object_worker_thread_does_not_starve_the_heartbeat() -> None:
-    """#108's signature, pinned with a huge margin for CI noise. PRE-fix,
-    this probe reproduced the issue's starvation 2/2 times: the worker's
-    GIL-held UTF-8-cache materialization followed by a nanosecond
-    ``py.detach``/re-attach bumped ``switch_number`` inside the loop
+    """Event-loop starvation guard for tight ``utf8_byte_len`` loops, pinned
+    with a huge margin for CI noise. With a nominal ``py.detach`` around the
+    O(1) core, the worker's GIL-held UTF-8-cache materialization followed by
+    a nanosecond detach/re-attach bumped ``switch_number`` inside the loop
     thread's ``take_gil`` window on every call, so the loop never escalated
     its switch request and the 1ms heartbeat delivered ONE tick in a 2s
-    window (first tick at 2.001s, both repetitions). POST-fix (no detach:
-    the whole call was GIL-held anyway, so the detach bracketed no work and
-    was pure cost) the heartbeat ticks ~continuously — measured first tick
-    1-2ms, p99 gap ~1ms, the pure-GIL-held class exactly.
+    window (first tick at 2.001s). Without that no-op detach (the whole call
+    is GIL-held anyway, so the detach bracketed no work and was pure cost)
+    the heartbeat ticks ~continuously — measured first tick 1-2ms, p99 gap
+    ~1ms, the pure-GIL-held class exactly.
 
     The assertion is the FIRST tick only, and generous: the starvation
     signature is a multi-second first tick, so 500ms sits two-plus orders
-    of magnitude above the healthy band (~1-12ms, the pure-GIL reference
-    rows in the issue's table) while leaving a loaded CI runner every
-    advantage. The tick-count floor below is a belt against a partial
-    regression (first tick lucky, then starvation), not a throughput
-    pin: ~250 ticks is the pure-GIL-held worst shape (the ``encode``
+    of magnitude above the healthy band (~1-12ms for pure-GIL-held calls)
+    while leaving a loaded CI runner every advantage. The tick-count floor
+    below is a belt against a partial regression (first tick lucky, then
+    starvation), not a throughput pin: ~250 ticks is the pure-GIL-held worst shape (the ``encode``
     reference row), so 10 is nowhere near any healthy regime's floor.
     The sibling lanes are NOT pinned here — ``utf16_byte_len``/
     ``utf8_is_valid``/``decode_utf8`` keep their detaches because theirs
@@ -2683,8 +2681,8 @@ def test_utf8_byte_len_fresh_object_worker_thread_does_not_starve_the_heartbeat(
     asyncio.run(probe())
     assert len(ticks) > 10, f"heartbeat starved: {len(ticks)} ticks in {_STARVE_PROBE_SECONDS}s"
     assert ticks[0] < 0.5, (
-        f"heartbeat first tick at {ticks[0]:.3f}s (the #108 starvation "
-        f"signature is a multi-second first tick; {len(ticks)} ticks delivered)"
+        f"heartbeat first tick at {ticks[0]:.3f}s (no-op detach starvation "
+        f"produces a multi-second first tick; {len(ticks)} ticks delivered)"
     )
 
 
@@ -2703,9 +2701,9 @@ def test_utf16_byte_len_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     utf8 twin's: the detach around this core carries REAL work (the
     O(n) byte-class scan, ~30 GB/s — measured ~0.4ms at 12 MiB, an
     order under the 10ms ping floor), which is why it keeps its
-    ``py.detach`` — #108 removed the utf8 twin's only because ITS detach
-    bracketed no work (an O(1) field read behind the borrow), the
-    starvation mechanism the twin is structurally immune to. The
+    ``py.detach`` — the utf8 twin dropped its detach only because that
+    detach bracketed no work (an O(1) field read behind the borrow), the
+    starvation mechanism this twin is structurally immune to. The
     GIL-held residue is the same
     borrow class: the cold-cache first call's materialization of the
     UTF-8 view (there is no way to fill an object's cache without
@@ -3378,8 +3376,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     ``chunk_by_words``" (the whole segmentation/window pass under one
     ``py.detach``, the return marshalling O(chunks) 2-tuples of ints under
     the GIL), and until this cell that claim was pinned only by
-    inheritance from tested siblings (#30 item 5): no ``chunk_*``
-    function had a cell of its own, before or after #28. One parametrized
+    inheritance from tested siblings: each ``chunk_*`` surface now carries
+    its own direct loop-responsiveness cell. One parametrized
     cell over the family's members (the ``test_utf8_is_valid`` cell's
     corpus-kind parametrize grain, applied to API members), every member
     over the same line-heavy chatlog corpus at 12 MiB: the

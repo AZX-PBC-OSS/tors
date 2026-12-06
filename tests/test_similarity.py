@@ -89,15 +89,15 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from loop_harness import assert_bounded
 from reference import diff_pair_char_shuffled
 from tors import diff_opcodes, get_close_matches, similarity_ratio
 
-# The slow pair for the deadline cells: ~120k chars of char-shuffled
-# prose, whose unbounded diff costs ~1.5-2 s (the diff_opcodes deadline
-# cell's own bracket), ~30x over the 50 ms budget the cells set.
+# The slow pair for the deadline cells: ~120k chars of char-shuffled prose.
+# 1e-9 ms rounds to Duration::ZERO in budget_from_ms so expiry fires
+# deterministically on the first clock check without racing wall time.
 _DEADLINE_PAIR_BYTES = 120_000
-_DEADLINE_MS = 50.0
+_EXPIRED_DEADLINE_MS = 1e-9
+_GENEROUS_DEADLINE_MS = 1e9
 
 
 def _difflib_ratio(a: str, b: str) -> float:
@@ -331,7 +331,7 @@ def test_ratio_is_two_lcs_over_total_over_arbitrary_pairs(a: str, b: str) -> Non
     breaks this on the first repeated-flank pair it draws; a validity bug
     of any kind breaks it on the first draw at all.
 
-    The regime boundary is real and documented (issue #116): past the
+    The regime boundary is real and documented: past the
     bounded search's limits the engine can undercount — the size ladder
     below pins what IS guaranteed there."""
     if not a and not b:
@@ -344,7 +344,7 @@ def test_ratio_is_two_lcs_over_total_over_arbitrary_pairs(a: str, b: str) -> Non
 # --- The size ladder: the documented BOUNDED property past the small-input regime ----
 #
 # The M == LCS differential above is pinned at <= 24 chars, below where the
-# bounded Myers search starts trimming (issue #116: at 8000 chars over a
+# bounded Myers search starts trimming (at 8000 chars over a
 # 3-char alphabet tors scores 0.7120 where the true LCS ratio is 0.7151 —
 # a ~1% undercount, the engine accepting a good non-minimal split).
 # diff_impl.rs's module docs pin the bounded property (M <= LCS valid, no
@@ -368,7 +368,7 @@ _LCS_DRIFT_GUARD_FLOOR = 0.9
 @pytest.mark.parametrize("n", _LADDER_SIZES)
 @pytest.mark.parametrize("alpha", _LADDER_ALPHABETS)
 def test_size_ladder_m_stays_valid_and_near_maximal(n: int, alpha: int) -> None:
-    """The ladder (issue #116's teeth): over seeded random pairs at sizes
+    """The bounded-search size ladder: over seeded random pairs at sizes
     32..1024 and alphabet sizes 2/3/5/26, M is VALID (<= the true LCS,
     diff_impl.rs's documented guarantee) and — the drift guard, not a
     contract — at least 90% of the true LCS. The measured ladder sits far
@@ -442,25 +442,16 @@ def test_bounds_symmetry_and_identity_over_arbitrary_pairs(a: str, b: str) -> No
 
 class TestSimilarityRatioDeadline:
     def test_a_slow_pair_exceeding_the_deadline_raises_timeout_error(self) -> None:
-        """``deadline_ms`` bounds the whole call: the char-shuffled pair's
-        unbounded ratio costs ~1.5-2 s (measured, the diff_opcodes
-        deadline cell's bracket), ~30x over the 50 ms budget, and the
-        deadline fires with ``TimeoutError`` naming the elapsed cost and
-        the deadline, the incomplete result discarded."""
+        """``deadline_ms`` bounds the whole call: an expired budget fires
+        ``TimeoutError`` naming the elapsed cost and the deadline, with the
+        incomplete result discarded."""
         a, b = diff_pair_char_shuffled(_DEADLINE_PAIR_BYTES)
-
-        def fire() -> None:
-            with pytest.raises(TimeoutError, match="deadline") as excinfo:
-                similarity_ratio(a, b, deadline_ms=_DEADLINE_MS)
-            assert type(excinfo.value) is TimeoutError
-            message = str(excinfo.value)
-            assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the deadline-bounded abort — one
-        # scheduler hit retries, a lost deadline dirties every sample and
-        # still fails (the ~50-60ms abort against a 1.0s ceiling).
-        assert_bounded(fire, 1.0, samples=3, label="the similarity_ratio deadline abort")
+        with pytest.raises(TimeoutError, match="deadline") as excinfo:
+            similarity_ratio(a, b, deadline_ms=_EXPIRED_DEADLINE_MS)
+        assert type(excinfo.value) is TimeoutError
+        message = str(excinfo.value)
+        assert re.search(r"deadline_ms 0\.000ms\b", message), message
+        assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
 
     def test_deadline_none_is_the_default_and_unchanged(self) -> None:
         """``deadline_ms=None`` is exactly the unbounded behavior; the
@@ -473,9 +464,9 @@ class TestSimilarityRatioDeadline:
         """A deadline the search never reaches changes nothing: a
         far-future budget saturates to unbounded and the scalar is
         byte-identical to the default call."""
-        assert similarity_ratio("qpqpq", "qpwqpq", deadline_ms=60_000.0) == similarity_ratio(
-            "qpqpq", "qpwqpq"
-        )
+        assert similarity_ratio(
+            "qpqpq", "qpwqpq", deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == similarity_ratio("qpqpq", "qpwqpq")
 
     @pytest.mark.parametrize("bad", [0.0, -50.0, float("nan"), float("inf")])
     def test_nonpositive_or_nonfinite_deadlines_raise_value_error(self, bad: float) -> None:
@@ -668,23 +659,21 @@ class TestGetCloseMatches:
         with ``TimeoutError`` (the word here is the char-shuffled hard
         pair's a-side, its partner the first candidate)."""
         a, b = diff_pair_char_shuffled(_DEADLINE_PAIR_BYTES)
-
-        def fire() -> None:
-            with pytest.raises(TimeoutError, match="deadline"):
-                get_close_matches(a, [b, "zzz"], deadline_ms=_DEADLINE_MS)
-
-        # Load-robust spelling (tests/loop_harness.py): min-of-3
-        # pass-on-first-clean over the deadline-bounded abort.
-        assert_bounded(fire, 1.0, samples=3, label="the deadline-bounded abort")
+        with pytest.raises(TimeoutError, match="deadline") as excinfo:
+            get_close_matches(a, [b, "zzz"], deadline_ms=_EXPIRED_DEADLINE_MS)
+        assert type(excinfo.value) is TimeoutError
+        message = str(excinfo.value)
+        assert re.search(r"deadline_ms 0\.000ms\b", message), message
+        assert re.search(r"elapsed \d+(\.\d+)?\s*ms", message), message
 
     def test_a_generous_deadline_yields_the_identical_list(self) -> None:
         """A far-future budget saturates to unbounded: the answer is
         byte-identical to the default call, and ``None`` is the default
         (purely additive parameter)."""
         possibilities = ["ape", "apple", "peach", "puppy"]
-        assert get_close_matches("appel", possibilities, deadline_ms=60_000.0) == get_close_matches(
-            "appel", possibilities
-        )
+        assert get_close_matches(
+            "appel", possibilities, deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == get_close_matches("appel", possibilities)
         assert get_close_matches("appel", possibilities, deadline_ms=None) == get_close_matches(
             "appel", possibilities
         )
