@@ -94,22 +94,30 @@ def test_check_version_passes_on_the_unmodified_tree() -> None:
 @pytest.mark.parametrize(
     ("relative", "old", "new"),
     [
-        ("pyproject.toml", f'version = "{BASE_VERSION}"', f'version = "{DRIFT_VERSION}"'),
-        ("Cargo.toml", f'version = "{BASE_VERSION}"', f'version = "{DRIFT_VERSION}"'),
+        (
+            "pyproject.toml",
+            f'\nversion = "{BASE_VERSION}"\n',
+            f'\nversion = "{DRIFT_VERSION}"\n',
+        ),
+        (
+            "Cargo.toml",
+            f'\nversion = "{BASE_VERSION}"\n',
+            f'\nversion = "{DRIFT_VERSION}"\n',
+        ),
         (
             "tors-documents/pyproject.toml",
-            f'version = "{BASE_VERSION}"',
-            f'version = "{DRIFT_VERSION}"',
+            f'\nversion = "{BASE_VERSION}"\n',
+            f'\nversion = "{DRIFT_VERSION}"\n',
         ),
         (
             "tors-documents/Cargo.toml",
-            f'version = "{BASE_VERSION}"',
-            f'version = "{DRIFT_VERSION}"',
+            f'\nversion = "{BASE_VERSION}"\n',
+            f'\nversion = "{DRIFT_VERSION}"\n',
         ),
         (
             "tors-wasm/Cargo.toml",
-            f'version = "{BASE_VERSION}"',
-            f'version = "{DRIFT_VERSION}"',
+            f'\nversion = "{BASE_VERSION}"\n',
+            f'\nversion = "{DRIFT_VERSION}"\n',
         ),
         (
             "tors-wasm/js/package.json",
