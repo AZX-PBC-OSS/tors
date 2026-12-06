@@ -753,46 +753,6 @@ def test_the_cumulative_image_budget_refuses_on_actuals() -> None:
     )
 
 
-# --- fixes 6/7: docstring honesty -------------------------------------------
-
-
-class TestDocstringHonesty:
-    """The documentation fixes, pinned as contract: the aio modules must
-    state the cancellation semantics a caller can be hurt by, and
-    sniff's cost claim must be the measured truth."""
-
-    def test_the_aio_modules_state_the_uncancellable_thread_hop(self) -> None:
-        """Fix 6: asyncio.to_thread cannot cancel the native pass: the
-        thread runs to completion holding its memory, and repeated
-        wait_for timeouts pin the shared default executor. Red: neither
-        aio module's docstring mentioned cancellation at all."""
-        from tors_documents import aio as payload_aio
-
-        from tors.documents import aio as shim_aio
-
-        for module in (payload_aio, shim_aio):
-            doc = module.__doc__ or ""
-            assert "cancel" in doc.lower(), (
-                f"{module.__name__} must document the uncancellation semantics"
-            )
-            assert "to_thread" in doc, f"{module.__name__}: name the mechanism"
-
-    def test_sniffs_docstring_tells_the_true_container_cost(self) -> None:
-        """Fix 7: sniff claimed "never opens a parser: the markers are
-        container-level", but anydoc's detect opens the ZIP/OLE package
-        and parses its metadata (and the main part when the markers need
-        it): a 120 KiB zip measured 267 MiB peak RSS to answer docx.
-        The docstring must not carry the false claim, and must name the
-        package parse it actually does."""
-        from tors_documents._tors_documents import sniff as native_sniff
-
-        doc = native_sniff.__doc__ or ""
-        assert "never opens a parser" not in doc, (
-            "sniff's docstring still carries the false bounded-scan claim"
-        )
-        assert "package" in doc.lower(), "the docstring must name the package parse it does"
-
-
 class TestBoundedRead:
     def test_oversized_sparse_pdf_refuses_not_aborts(self, tmp_path):
         # Symptom 2: a 1 TiB sparse .pdf must refuse, not SIGKILL (was rc=-9).

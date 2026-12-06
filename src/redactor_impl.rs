@@ -2881,7 +2881,10 @@ impl CompiledRedactor {
     /// coordinates, so the allowlist and validator filters read the ORIGINAL
     /// bytes in either lane — the raw lane's candidates are already in those
     /// coordinates, which is why its map is the identity.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading borrowed lane text, coordinate map, validator state, and output buffer"
+    )]
     fn collect_lane_survivors(
         &self,
         rule: &CompiledRule,

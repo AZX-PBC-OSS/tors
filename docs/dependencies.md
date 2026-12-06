@@ -39,7 +39,7 @@ Every base crate below is an optional dependency owned by a cargo feature
 (`Cargo.toml`'s `[features]`, `src/lib.rs`'s "Cargo features" section):
 `redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four engines
-(plus memchr), and `full` owns the rest of the base set. That split is what
+(plus html5ever, flate2, and memchr), and `full` owns the rest of the base set. That split is what
 makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
 binding ships) a WASM-safe pure-Rust graph. Only the engines' rows
 name their feature (the `*(optional, ...)*` marks); every normal-dependency
@@ -49,14 +49,14 @@ rows remain non-optional within the host-only test/bench dependency table.
 | crate | version | license | role |
 |---|---|---|---|
 | pyo3 | 0.30.1 | MIT OR Apache-2.0 | the CPython extension layer (abi3-py310) |
-| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 16.0.0); HELD at 0.1.25 `--precise` in all four locks (#215): 0.1.26 ships UCD 17.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
+| unicode-normalization | 0.1.25 | MIT OR Apache-2.0 | NFC/NFD/NFKC/NFKD tables (Unicode 16.0.0); HELD at 0.1.25 `--precise` in all four locks: 0.1.26 ships UCD 17.0.0's tables, which breaks tests/test_parity.py's residual budget until its `_TORS_UCD_MAJOR` moves with the bump (Cargo.toml's seal comment has the lift condition; dependabot ignores the crate on every cargo lane) |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | UAX #29 grapheme/word tables (Unicode 17.0.0) |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | finalize's and content_hash's SHA-256, and (with the rest of the RustCrypto family below) the one-shot hashing surface's sha256/sha512 engines and hmac's inner hash |
 | const-hex | 1.20.0 | MIT OR Apache-2.0 | digest hex encoding (`finalize`/`finalize_utf8`, `merkle_root`/`merkle_diff`); no longer in the random family — `random_hex` char-samples its output since the length-first refactor (see `random_impl.rs`) |
 | md-5 | 0.11.0 | MIT OR Apache-2.0 | `md5_hex`'s engine (checksum/ETag/legacy-interop only, never security); already resolved in the lock as the documents tree's (pdf_oxide/lopdf) dependency before the hashing surface made it direct, so the direct edge added no new package — the aho-corasick/encoding_rs precedent |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | `sha1_hex`'s engine (checksum/legacy-interop only, never security); default-features off (the digest computation needs none of the crate's std conveniences) |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | `hmac_sha256_hex`'s RFC 2104 HMAC construction over the sha2 engine (the request-signing primitive); default-features off; accepts keys of any length (its `KeyInit::new` cannot fail for HMAC, verified against the vendored source), pulling ctutils/cmov (digest 0.11's constant-time utilities, Apache-2.0 OR MIT) — the lock's only additions from the hashing surface, 4 packages total incl. sha1 and hmac themselves |
-| base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode/decode core (`b64_encode_bytes`/`b64_decode`'s `STANDARD` engine); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`), `simd-unsafe` feature enabled (the crate's own AVX2/NEON kernels, runtime-detected with a scalar fallback: already-shipped, widely-exercised unsafe code upstream, not written in tors) |
+| base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode/decode core (`b64_encode_bytes`/`b64_decode`'s `STANDARD` engine); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`); `default-features = false`, `features = ["std"]` only (`simd-unsafe` is NOT enabled — the `general_purpose` engine never invokes the crate's SIMD kernels, so keeping it off avoids shipping unused upstream `unsafe` code) |
 | memchr | 2.8.3 | Unlicense OR MIT | SIMD sentinel scans |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | SIMD UTF-8 validity scan |
 | similar | 3.2.1 | Apache-2.0 | Myers diff engine for diff_opcodes |
@@ -81,6 +81,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | office_oxide *(optional, `documents`)* | 0.1.17 | MIT OR Apache-2.0 | the payload's caller-selectable `backend="oxide"` lane; already compiled in via pdf_oxide's tree, so the direct edge adds no new package |
 | html-to-markdown-rs *(optional, `documents`)* | 3.19.1 | MIT | the payload's HTML engine; default-features off (its optional HTTP/MCP stack stays out) |
 | html5ever *(optional, `documents`)* | 0.40.1 | MIT OR Apache-2.0 | the HTML lane's `<title>` parser (the WHATWG HTML5 tree-construction algorithm, driven as a zero-DOM sink in `src/documents_impl.rs`); already in the lock as html-to-markdown-rs's own transitive, so the direct edge adds no new package (the aho-corasick/flate2 precedent) |
+| flate2 *(optional, `documents`)* | 1.1.11 | MIT OR Apache-2.0 | FlateDecode stream inflation for the PDF depth pre-scan's compressed `/ObjStm` and `/XRef` streams (`src/pdf_impl.rs`); `default-features = false`, `features = ["zlib-rs"]` only; already in the lock as pdf_oxide's own decoder, so the direct edge adds no new package |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
@@ -124,16 +125,15 @@ rows remain non-optional within the host-only test/bench dependency table.
 
 ## Transitive closure
 
-At the current lock state (365 `Cargo.lock` entries including tors-core
-itself, i.e. 364 dependency packages incl. dev and the documents engine
-tree, re-derived with `cargo metadata --all-features` over the current
-lock; the previous figure recorded here had drifted five entries behind
-the lock before the hashing surface re-derived it):
-178 `MIT OR Apache-2.0`, 63 MIT (fastcdc, strsim, anydoc, and twox-hash
+At the current lock state (359 `Cargo.lock` entries including tors-core
+itself, i.e. 358 dependency packages incl. dev and the documents engine
+tree, derived with `cargo metadata --all-features --locked` over the current
+lock):
+175 `MIT OR Apache-2.0`, 63 MIT (fastcdc, strsim, anydoc, and twox-hash
 among them), 29
 `Apache-2.0 OR MIT` (chardetng, autocfg, uuid, and the hashing surface's
 ctutils/cmov arrivals), 18 `Unicode-3.0` (the unicode-rs table crates),
-11 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
+8 `Unlicense OR MIT` (aho-corasick, memchr, jiff)
 and 4 `Unlicense/MIT` (csv, same-file, walkdir), 10 `MIT/Apache-2.0`
 (version_check, winapi, siphasher) plus 2 `Apache-2.0/MIT`
 (rs_merkle, bytecount) and 1 `Apache-2.0 / MIT` (fnv), three more spellings
@@ -142,7 +142,7 @@ soundex/metaphone's crate, among them), 6 BSD-3-Clause (the brotli
 alloc-no-stdlib/alloc-stdlib pairs, both majors, and tiny-skia/
 tiny-skia-path), 2 `Apache-2.0 WITH LLVM-exception
 OR Apache-2.0 OR MIT` (wasip2, wit-bindgen), 3 `Zlib OR Apache-2.0 OR MIT`
-(tinyvec, bytemuck), 3 `MIT OR Apache-2.0 OR Zlib` (tinyvec_macros, the
+(tinyvec, bytemuck), 2 `MIT OR Apache-2.0 OR Zlib` (tinyvec_macros, the
 zune image crates) and 2 `MIT OR Zlib OR Apache-2.0` (miniz_oxide, both
 versions), 3 Zlib (foldhash, slotmap, zlib-rs: engine-tree arrivals), 2
 `BSD-2-Clause OR Apache-2.0 OR MIT` (zerocopy), 2 `BSD-3-Clause OR
@@ -157,7 +157,7 @@ the singles: `0BSD OR MIT OR Apache-2.0` (adler2, a miniz_oxide dependency in
 the engine tree), `MIT-0` (borrow-or-share), `BSD-2-Clause` (arrayref),
 `CC0-1.0 OR MIT-0 OR Apache-2.0` (constant_time_eq, zip 9's
 constant-time comparison), `Apache-2.0 WITH
-LLVM-exception` (target-lexicon), `(MIT OR Apache-2.0) AND BSD-3-Clause`
+LLVM-exception` (target-lexicon), `(Apache-2.0 OR MIT) AND BSD-3-Clause`
 (encoding_rs, a
 direct dependency), `CC0-1.0` (tiny-keccak, the documents-tree addition),
 `Apache-2.0 OR BSL-1.0` (ryu, the csv crate's float formatter in anydoc's
@@ -188,18 +188,6 @@ getrandom 0.3 was already in the base runtime graph via jsonschema's ahash),
 all of them `MIT OR Apache-2.0`/`Apache-2.0 OR MIT` and all already
 license-gated in their dev/engine positions.
 
-Pre-existing, flagged — not fixed by the random-generation branch (review
-notes, no action taken here): getrandom majors coexist in the lock (0.3/0.4
-via the rand_core and uuid/dev paths — a future consolidation review, not
-this branch's scope); rand has since moved to the 0.10 line for the family's
-`sys_rng` edge (rand_core 0.10's split moved the OS handle into rand as
-`SysRng`); the dev-dependency `uuid v4` feature unifies only into
-test/bench builds, never the published crate's zero-feature graph
-(`cargo tree -e normal --no-default-features --features full` shows uuid with
-no children); and VM snapshot/restore replay is out of scope — the fork-safety
-contract covers `fork()` (fresh OS draw per call, no userspace state), not a
-hypervisor restoring pre-draw state.
-
 The four `documents` engines are the same story one feature later:
 feature-gated (default OFF), so they are absent from the base wheel's build
 and present in the payload's.
@@ -209,8 +197,8 @@ and present in the payload's.
 `make deny` and CI's cargo-deny step run at the repo root and cover the full
 engine tree: `deny.toml`'s `[graph] all-features = true` resolves every cargo
 feature of the workspace into the checked graph, `documents` included. The
-root lock's 365 entries carry
-pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever and their transitive trees,
+root lock's 359 entries carry
+pdf_oxide/anydoc/office_oxide/html-to-markdown-rs/html5ever/flate2 and their transitive trees,
 resolution is metadata-only (nothing links), and the check passes over all of
 them.
 

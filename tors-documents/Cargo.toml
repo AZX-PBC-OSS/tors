@@ -38,7 +38,7 @@ crate-type = ["cdylib"]
 # `full` keeps this wheel's tors-core on the same Rust surface as the base
 # wheel's (only the document engines differ), so a payload-only test can never
 # pass against a library shape the base wheel does not ship.
-tors-core = { path = "..", features = ["full", "documents"] }
+tors-core = { path = "..", default-features = false, features = ["full", "documents"] }
 pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
 
 # This independent manifest owns the payload wheel's release profile; the

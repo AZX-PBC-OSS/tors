@@ -19,6 +19,7 @@ from tors import (
     FoldedText,
     GroundingReport,
     GroundingResult,
+    JsonSchemaModel,
     LogRuleName,
     PiiRuleName,
     RepairAction,
@@ -124,7 +125,7 @@ async def repair_json(
     ensure_ascii: bool = True,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -135,7 +136,7 @@ async def repair_json_loads(
     skip_json_loads: bool = False,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -146,7 +147,7 @@ async def repair_json_diagnostics(
     skip_json_loads: bool = False,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -324,7 +325,7 @@ async def precision_at_k(
 async def score_fuse(
     scored_lists: list[list[tuple[Hashable, float]]],
     *,
-    method: str = "combmnz",
+    method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
 ) -> list[tuple[Hashable, float]]: ...

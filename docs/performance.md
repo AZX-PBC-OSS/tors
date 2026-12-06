@@ -9,9 +9,15 @@ scripts in `tools/` (corpus construction and methodology included there).
 `tors.finalize` over 12 MiB of prose in a background thread holds the asyncio
 event loop's worst heartbeat gap to 10-14 ms; the pure-Python pipeline
 (`unicodedata.normalize` + `str.replace` + `re.sub` + `hashlib.sha256`) holds
-it for 92-108 ms, ~6-12x worse. At 32 MiB: 16-21 ms vs 250-272 ms. Every
-function holds the same discipline: one `py.detach` around the whole native
-pass, only the argument borrow and the return marshalling under the GIL.
+it for 92-108 ms, ~6-12x worse. At 32 MiB: 16-21 ms vs 250-272 ms. Nearly
+every function holds the same discipline: one `py.detach` around the whole
+native pass, only the argument borrow and the return marshalling under the
+GIL. The two documented exceptions are `utf8_byte_len` (deliberately
+un-detached: its whole body is the borrow, and a detach bracketing no work
+starves a co-resident loop's heartbeat) and `chunk_to_budget` (its O(text)
+native half detaches, then the caller's Python `token_counter` runs under
+the GIL with a periodic detached yield; `chunk_to_offsets` is its GIL-free
+twin).
 `minhash_signature`'s marshalling is bounded by contract (`num_perm` ints,
 ≤ 1024): 11 ms worst gaps over ~460 ms walls at 12 MiB, the ping floor plus
 that bounded list, with no streaming twin warranted.
@@ -91,7 +97,7 @@ otherwise use:
   object just to count it; `tors` reads the count off the borrowed UTF-8
   view — flat ~0.1 µs from 1 KiB to 12 MiB on ASCII (compact ASCII is its
   own UTF-8, a zero-copy alias; the expression pays ~0.9 µs at 64 KiB, the
-  the 64 KiB result-cap size, and ~180 µs at 12 MiB) and ~0.1 µs on repeat calls
+  64 KiB result-cap size, and ~180 µs at 12 MiB) and ~0.1 µs on repeat calls
   over a cached non-ASCII object, where even the warm expression pays a full
   copy out of the same cache (~196 µs at 12 MiB). The honest lanes,
   recorded: a fresh non-ASCII object's first call — the cold-cache case — is
@@ -103,7 +109,7 @@ otherwise use:
   12 MiB instead of ~4.9 ms — but a prior `encode` fills nothing, so the
   first `utf8_byte_len` after an encode still pays the full materialization
   (measured ~3.8-4.8 ms at 12 MiB; observed on CPython 3.12 here, expected
-  from the sources on 3.10–3.14 — see `docs/cache-proof.md` for the
+  from the sources on 3.12–3.14 — see `docs/cache-proof.md` for the
   per-version `Objects/unicodeobject.c` links. Semantic pins are the
   contract; timing is not). That first-call
   materialization is the function's one GIL-held O(n) pass (~5 ms at
@@ -241,7 +247,9 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   (formerly ~350 ms: the eager build paid the sentence and word walks no
   window consulted). Budgets that genuinely descend pay the walks they use:
   ~190 ms at a 600-codepoint budget (paragraph plus sentence), ~400 ms at
-  100 (all three walks plus a denser chunk loop).
+  100 (all four levels of the default hierarchy — heading, paragraph,
+  sentence, and word; heading is gated on `#` bytes and skipped when absent
+  — plus a denser chunk loop).
 - A custom hierarchy that never matches, under a whole-document budget, is
   one codepoint count and nothing else: no window consults a level, so not
   even the literal's scan runs.

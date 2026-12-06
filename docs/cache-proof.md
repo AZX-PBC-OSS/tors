@@ -8,7 +8,7 @@ checkable rather than asserted.
 
 ## What to look for
 
-In every `Objects/unicodeobject.c` from 3.10 through 3.14:
+In every supported CPython `Objects/unicodeobject.c` (3.12 through 3.14):
 
 - `unicode_fill_utf8` is the ONLY writer of the `utf8` cache field. It is
   reachable solely from `PyUnicode_AsUTF8AndSize` (the str-in borrow —
@@ -33,8 +33,6 @@ without assigning it.
 (`main` links rot; prefer the version tag matching the interpreter under
 test. Observed on CPython 3.12 here; expected from the sources on the rest.)
 
-- 3.10: https://github.com/python/cpython/blob/v3.10.0/Objects/unicodeobject.c
-- 3.11: https://github.com/python/cpython/blob/v3.11.0/Objects/unicodeobject.c
 - 3.12: https://github.com/python/cpython/blob/v3.12.0/Objects/unicodeobject.c
 - 3.13: https://github.com/python/cpython/blob/v3.13.0/Objects/unicodeobject.c
 - 3.14: https://github.com/python/cpython/blob/v3.14.0/Objects/unicodeobject.c

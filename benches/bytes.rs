@@ -4,8 +4,7 @@
 //! (decode + normalize + sha256 in one pass), and `b64_impl::encode`. Corpora are
 //! the same deterministic recipes as `benches/normalize.rs` and the Python suite
 //! (`tests/reference.py`) rendered to UTF-8 bytes — the shared recipes live once
-//! in `benches/common/mod.rs` and the identity (including this rendering) is
-//! enforced by `tests/test_bench_corpus_parity.py`. Ladder: prose at
+//! in `benches/common/mod.rs`. Ladder: prose at
 //! 1 KiB / 1 MiB / 12 MiB / 100 MiB, plus the decomposed-accent and CRLF variants
 //! at 12 MiB.
 //!

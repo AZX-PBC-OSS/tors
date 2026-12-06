@@ -8,9 +8,9 @@ about and safe to call from anywhere: no handle to manage, no invalidation to
 think about, no stale cache.
 
 `CompiledLemmaDict` is one narrow exception; `CompiledPatterns` (a fixed
-pattern list compiled once) and the redaction pair `CompiledRedactor` /
-`CompiledKeyMatcher` (a declarative rule spec compiled once) are the other
-two. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
+pattern list compiled once), the redaction pair `CompiledRedactor` /
+`CompiledKeyMatcher` (a declarative rule spec compiled once), and
+`JsonRepairer` (a single-stream incremental JSON repairer) are the others. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
 caller-supplied `lemma_dict`: a
 `word -> lemma` map. A raw `dict[str, str]` is re-materialized into a Rust
 `HashMap` on every call, and for a realistic multi-thousand-entry lemma table
@@ -43,6 +43,14 @@ vocabulary is the closed, declarative one the API reference documents (no
 regex syntax, no backreferences, no lookaround — see the next section), and
 a rule shape that cannot be expressed stays inexpressible rather than
 growing a syntax.
+
+The fourth exception is `JsonRepairer`, the single-stream incremental JSON
+repairer for LLM token streams. Unlike the three compiled handles above,
+`JsonRepairer` holds mutable per-stream parser state (`push`, `snapshot`,
+`end`, `reset`) and is single-thread-owned like a file object. It exists
+for one measured algorithmic cost: feeding a token stream chunk-by-chunk
+into whole-text `repair_json` is O(n²), whereas an incremental state machine
+keeps every `push` O(chunk) and total work linear across the stream.
 
 The random-generation family is the doctrine's strongest case, not an
 exception: even its entropy source is stateless. The unseeded spelling draws
@@ -101,8 +109,9 @@ The cuts below are decisions, not oversights:
   contract and the key families are their own evidence-backed closed set
   (five private consumers; a follow-up contract that landed as its own
   pinned rule, not a silent widening of the ported one), the same way C1
-  controls are a follow-up to `strip_controls` rather than a widening of
-  it. The doctrine holds at the key-set scale too: the ops-standard
+  controls and non-printable display sanitization landed on `strip_controls`
+  as the explicit opt-in `mode="nonprintable"` rather than a silent widening
+  of the default `mode="c0"` contract. The doctrine holds at the key-set scale too: the ops-standard
   credential query parameters (`sig=`, `api_key=`, `sas_token=`, ...)
   arrived as the NEW named rule `uri_query_creds_extended` (the same
   `[?&]` anchor over a wider closed key set, the shared five included,

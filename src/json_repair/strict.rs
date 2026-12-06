@@ -71,9 +71,10 @@ pub(crate) enum StrictError {
 /// the scanner grammar in the module docs. `Err(())` on any failure:
 /// callers distinguish nothing, exactly like upstream catching
 /// `json.JSONDecodeError` and falling through to the repair parser.
-// The unit error type is the pinned cross-module contract (design doc
-// §3): there is no failure detail to carry, so () it stays.
-#[allow(clippy::result_unit_err)]
+#[expect(
+    clippy::result_unit_err,
+    reason = "callers treat any strict parse failure uniformly as fall-through to repair"
+)]
 pub fn loads_strict(s: &str) -> Result<Value, ()> {
     let mut sc = Scanner::<true>::new(s, None);
     sc.skip_ws().map_err(|_| ())?;
@@ -99,8 +100,10 @@ pub fn loads_strict(s: &str) -> Result<Value, ()> {
 /// `{`/`[`, so the skip is unobservable through the repair flow and makes
 /// the probe self-contained for other call sites; the design doc pins the
 /// skipping form.
-// Unit error type per the pinned contract, like loads_strict above.
-#[allow(clippy::result_unit_err)]
+#[expect(
+    clippy::result_unit_err,
+    reason = "callers treat any raw_decode failure uniformly as non-JSON prefix"
+)]
 pub fn raw_decode(s: &str, char_start: usize) -> Result<(Value, usize), ()> {
     raw_decode_impl::<true>(s, char_start).map_err(|_| ())
 }

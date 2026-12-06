@@ -1281,14 +1281,13 @@ mod tests {
 
     #[test]
     fn escaped_object_splice_clears_the_parser_lookahead_memo() {
-        // issue #39: repair_empty_object_result's normalization splice
-        // rewrites the char buffer in place, so a parser-level lookahead
-        // memo entry (absolute positions) that survives it steers a later
-        // ']' scan at a stale offset and silently drops the bracket from
-        // the spliced object's value. The shape needs all three
-        // ingredients: escaped object keys (enter the splice path), a
-        // bracket wrapper (give the ']' scan its context), and a bracket
-        // in the value (the cached target). Upstream keeps the bracket.
+        // repair_empty_object_result's normalization splice rewrites the char
+        // buffer in place, so a parser-level lookahead memo entry (absolute
+        // positions) that survives it steers a later ']' scan at a stale offset
+        // and silently drops the bracket from the spliced object's value. The
+        // shape needs all three ingredients: escaped object keys (enter the
+        // splice path), a bracket wrapper (give the ']' scan its context), and
+        // a bracket in the value (the cached target). Upstream keeps the bracket.
         assert_eq!(parse_ok(r#"[{\"\":]w]""#), a(vec![obj(&[("", s("w]"))])]));
         assert_eq!(parse_ok(r#"[{\"\":]w}""#), a(vec![obj(&[("", s("w}"))])]));
         assert_eq!(parse_ok(r#"[{\"\":w]}""#), a(vec![obj(&[("", s("w]}"))])]));

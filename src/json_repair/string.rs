@@ -1811,7 +1811,7 @@ impl Parser<'_> {
                 // tors's cached_skip_to_character: every caller of a key
                 // is anchored, so backslash-adjacent matches memoize
                 // exactly and `'["' + ']'*n + '\\\\' + '" x'` is linear
-                // here too (upstream stays O(n^2) on it; see #13).
+                // here too (where upstream stays O(n^2)).
                 let i = self.cached_skip_to_character(&[outer], 0);
                 if self.get(i as isize).is_none() {
                     break;

@@ -24,9 +24,8 @@
 //! docs/performance.md's table, not here; racing the same sha2 crate
 //! through a second spelling would be a fake opponent.
 //!
-//! Corpora: the shared prose recipe (`benches/common/mod.rs`, pinned
-//! byte-identical to `tests/reference.py` by
-//! tests/test_bench_corpus_parity.py), hashed as its UTF-8 bytes — the
+//! Corpora: the shared prose recipe (`benches/common/mod.rs`, matching
+//! `tests/reference.py`), hashed as its UTF-8 bytes — the
 //! same bytes the Python-side cells measure via `reference.corpus_utf8`.
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench hashing`.

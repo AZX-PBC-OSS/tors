@@ -658,10 +658,9 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
     // dict plays.
     let schema_value = cfg.schema.clone();
     // The constructor is fallible: the fail-closed schema-constraint gate
-    // (issue #119) refuses the schema outright, and the refusal fails the
-    // whole call (a catchable ValueError at the py boundary) — the sharp
-    // direction it guards (silent wrong-accept) is exactly what laziness
-    // would leave in place.
+    // refuses unsupported schemas outright, and the refusal fails the whole
+    // call (a catchable ValueError at the py boundary) so invalid schemas
+    // never silently accept bad values.
     let mut repairer = match schema_value
         .clone()
         .map(|root| SchemaRepairer::new(root, cfg.salvage, cfg.diagnostics, cfg.locale))
@@ -751,7 +750,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
         parser.set_deadline(started, ms);
     }
     let (value, diagnostics) = match schema_value.as_ref() {
-        Some(_) => {
+        Some(root_schema) => {
             let value = parser.parse_with_schema()?;
             // Upstream validates the parsed value against the root schema
             // after parse_with_schema returns, with the ValueError
@@ -761,10 +760,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
             let rep = parser
                 .take_repairer()
                 .expect("the schema path always carries the repairer");
-            if let Err(message) = rep.validate(
-                &value,
-                schema_value.as_ref().expect("schema path implies a schema"),
-            ) {
+            if let Err(message) = rep.validate(&value, root_schema) {
                 // The repair parser's Str("") sentinel refusing a top-level
                 // SCALAR: the parser's grammar skips top-level digits (and
                 // unwinds inline-repaired scalars) outside containers, so
@@ -784,7 +780,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
                 if sentinel
                     && let Ok(fast) = loads_strict(text)
                     && !matches!(fast, Value::Array(_) | Value::Object(_))
-                    && let Err(real) = rep.validate(&fast, schema_value.as_ref().unwrap())
+                    && let Err(real) = rep.validate(&fast, root_schema)
                 {
                     return Err(real);
                 }

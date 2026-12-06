@@ -125,7 +125,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     lines = source.split("\n")
     # The body is collected first so the import header can react to it:
     # `Any` travels only when a translated signature actually spells it
-    # (the repair family's `dict[str, Any] | bool | type[Any]` schema
+    # (the repair family's `dict[str, Any] | bool | JsonSchemaModel` schema
     # annotations); an unused import in the stub is as stale as a missing
     # one, and ruff's F401/F821 gates read this file.
     body: list[str] = []
@@ -156,6 +156,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
         for type_name in (
             "CandidatePairs",
             "JSONValue",
+            "JsonSchemaModel",
             "Span",
             "ScrubPiiReport",
             "ScrubSecretsReport",

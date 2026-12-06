@@ -14,24 +14,36 @@ Which functions, and why only these: thread dispatch through
 next to a millisecond-or-slower native pass over a real corpus or
 document, real overhead next to a microsecond-scale call over a short
 string. So the module's surface is the large-input functions, where
-the thread-hop cost is reliably negligible: the
-chunking family, the retrieval/scoring primitives, the diff engine, the
-batch pipeline, the fuzzy-matching, near-duplicate, and JSON-repair
-families (``levenshtein``/``jaro``/``jaro_winkler``,
-``similarity_ratio``/``get_close_matches``, ``is_grounded``, the
-grounding pair ``ground_sentences``/``grounding_coverage``, the
-grounding-report composition ``grounding_report`` and the chunk-quality
-metrics ``chunk_quality``, both linear passes at document scale, the
-``repair_json*`` trio: quadratic and linear native passes whose
-documented measurements reach seconds and minutes on large inputs), and
-the input-scaling text/byte pipeline codecs
+the thread-hop cost is reliably negligible: the chunking family
+(``chunk_text``, ``chunk_by_words``, ``chunk_by_sentences``,
+``chunk_by_paragraphs``, ``chunk_by_lines``, ``chunk_cdc``,
+``chunk_hierarchical``, ``chunk_to_budget``, ``chunk_to_offsets``,
+``chunk_quality``), the retrieval/scoring and fusion primitives
+(``tf_idf``, ``bm25_rank``, ``rank_fuse``, ``score_fuse``,
+``ndcg_at_k``, ``mrr``, ``recall_at_k``, ``precision_at_k``), the diff
+engine (``diff_opcodes``, ``diff_opcodes_lines``), the batch pipeline
+(``apply_pipeline``), the fuzzy-matching, grounding, near-duplicate,
+MinHash/LSH, and JSON-repair families
+(``levenshtein``/``jaro``/``jaro_winkler``,
+``similarity_ratio``/``get_close_matches``, ``is_grounded``,
+``highlight``, ``ground_sentences``/``grounding_coverage``/
+``grounding_report``, ``shingle_jaccard``/``shingle_dice``/
+``dedup_near_dup``, ``minhash_signature``/
+``weighted_minhash_signature``/``lsh_candidates``, and the
+``repair_json``/``repair_json_loads``/``repair_json_diagnostics`` trio:
+quadratic and linear native passes whose documented measurements reach
+seconds and minutes on large inputs), the input-scaling text/byte
+pipeline codecs and scrubbers
 (``normalize``/``finalize``, ``decode_utf8``/``finalize_utf8``/
 ``decode_utf16``, ``b64_encode_bytes``/``b64_decode``,
-both truncate spellings, ``strip_controls``, ``scrub_log_text``,
-``scrub_pii``/``scrub_pii_report``, the bounds reporters
-``word_bounds``/``sentence_bounds``, the search/replace family
-``find_patterns``/``count_matches``/``replace_many``/
-``replace_many_masked``, and the code-block family
+``truncate_ellipsis``/``truncate_to_bounds``, ``strip_controls``,
+``scrub_log_text``, ``scrub_pii``/``scrub_pii_report``,
+``scrub_secrets``/``scrub_secrets_report``, the bounds reporters
+``word_bounds``/``sentence_bounds``, the O(n) document-scale counters
+and SimHash fingerprinters ``word_count``/``sentence_count``/
+``grapheme_count``/``simhash64``/``simhash128``, the search/replace
+family ``find_patterns``/``count_matches``/``replace_many``/
+``replace_many_masked``, the code-block family
 ``extract_code_blocks``/``strip_code_fences``, and the evasion-folding
 pair ``strip_invisible``/``fold_with_offsets``: one detached pass over
 the whole text that can allocate an output string, and for
@@ -117,28 +129,34 @@ __all__: list[str] = []
 
 # The curated large-input subset, named explicitly rather than inferred
 # from tors.__all__ by exclusion (see the module docstring for why the
-# rest of tors intentionally has no async twin): the chunking family, the
-# retrieval/scoring primitives, the diff engine, the batch pipeline, the
-# fuzzy-matching, grounding, and JSON-repair families (quadratic/linear native passes
-# whose docs measure seconds-to-minutes on large inputs), and the
-# input-scaling text/byte pipeline codecs (normalize/finalize,
-# decode_utf8/finalize_utf8/decode_utf16, b64_encode_bytes/b64_decode,
-# both truncate spellings, strip_controls, scrub_log_text, scrub_pii (and
-# its report twin), word_bounds/sentence_bounds, the search/replace family
-# (find_patterns, count_matches, replace_many, replace_many_masked), the
-# code-block family (extract_code_blocks, strip_code_fences), and the
-# evasion-folding pair (strip_invisible, fold_with_offsets; the second
-# can allocate an O(text) offset vector beside the folded text): each a
-# native call whose cost scales with its input (scrub_log_text: the canonical
+# rest of tors intentionally has no async twin): the chunking family
+# (including chunk_quality), the retrieval/scoring and fusion primitives
+# (tf_idf, bm25_rank, rank_fuse, score_fuse, ndcg_at_k, mrr, recall_at_k,
+# precision_at_k), the diff engine, the batch pipeline, the fuzzy-matching,
+# grounding (is_grounded, highlight, ground_sentences, grounding_coverage,
+# grounding_report), near-duplicate and MinHash/LSH families
+# (shingle_jaccard, shingle_dice, dedup_near_dup, minhash_signature,
+# weighted_minhash_signature, lsh_candidates), the JSON-repair family
+# (quadratic/linear native passes whose docs measure seconds-to-minutes on
+# large inputs), and the input-scaling text/byte pipeline codecs and
+# scrubbers (normalize/finalize, decode_utf8/finalize_utf8/decode_utf16,
+# b64_encode_bytes/b64_decode, both truncate spellings, strip_controls,
+# scrub_log_text, scrub_pii/scrub_pii_report, scrub_secrets/
+# scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
+# counters and SimHash fingerprinters word_count/sentence_count/
+# grapheme_count/simhash64/simhash128, the search/replace family
+# find_patterns/count_matches/replace_many/replace_many_masked, the
+# code-block family extract_code_blocks/strip_code_fences, and the
+# evasion-folding pair strip_invisible/fold_with_offsets): each a native
+# call whose cost scales with its input (scrub_log_text: the canonical
 # multi-rule scan chain + splice, repeated over bounded rounds to its fixed
 # point, under one py.detach), the 12 MiB-document shape this module exists
-# for). Microsecond-scale calls over short strings (the normalization
+# for. Microsecond-scale calls over short strings (the normalization
 # forms, html_unescape, quote/unquote, the utf8/utf16 validity booleans and
 # json_is_valid (whose 1 MiB ceiling scans sub-millisecond, the
 # utf8_is_valid class), detect_encoding's guess, the random generators — a block-buffered
 # syscall plus sampling/formatting at every realistic token/key size) stay
-# sync-only: the thread
-# hop would cost more than the call itself.
+# sync-only: the thread hop would cost more than the call itself.
 _WRAPPED = (
     "apply_pipeline",
     "b64_decode",

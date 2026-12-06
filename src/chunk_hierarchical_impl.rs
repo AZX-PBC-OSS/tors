@@ -19,12 +19,12 @@
 //! [`crate::segmentation_impl::word_bounds`]) rather than the naive literal
 //! guesses (`"\n\n"`, `". "`, `" "`) LangChain's own default falls back to:
 //! tors already has real UAX #29 segmentation, so the default hierarchy
-//! uses it. The heading level (#63) sits above the paragraph level: a
+//! uses it. The heading level sits above the paragraph level: a
 //! document's heading structure bounds chunks so a section's content never
 //! merges across a heading of higher rank. It is gated (see the
 //! `LevelSpec::Heading` docs): its spec is always in the list, but a
 //! provably heading-free text never realizes it and never pays its scan,
-//! so heading-free input chunks exactly as the pre-#63 hierarchy did.
+//! so heading-free input chunks identically to a heading-free hierarchy.
 //!
 //! Custom hierarchy (`separators = Some(list)`): a caller-supplied list of
 //! literal strings (not regex, a documented scope line: literals are
@@ -53,31 +53,26 @@
 //! `separators = None`. Cost: every level (each of the three default
 //! walks, each distinct custom literal) pays its one whole-text walk at
 //! most once per call, and only when a window
-//! actually consults it (#30's lazy levels: the splice contributes
-//! three level specs, not three whole-text walks, a literal's slot
-//! waits unbuilt the same way, and realization happens on first
-//! consultation, the same at-most-once-per-call memoization #24's
-//! lazy bitmap applies), so `["\n", None]` over a thread whose every
-//! line fits the budget builds none of the spliced levels, and one
-//! whose oversized lines fall to the sentence level pays sentence's
-//! walk once and word's never. Duplicate entries (a second or later
-//! `None`, a repeated literal) are recognized at slot construction
-//! and skipped, inert by the `find_map` dominance argument (identical
-//! levels can never change the answer: the first occurrence of a level
-//! always dominates its duplicate), so neither `[None; 100]` nor
-//! `[" "; 100]` is the caller-controlled unbounded cost the per-entry
-//! spelling made them (every duplicate re-paid the walks plus a full
-//! cut vector, ~45 MiB per duplicate on a 6 MiB document: an OOM
-//! shape); the dedups close both spellings under the #21
-//! pathological-input discipline, memoized like #24's lazy bitmap. The
-//! former spellings were eager on both axes on top of that: the
-//! pre-#31 one re-paid all three walks per `None` entry outright, and
-//! #31's dedup still paid the three walks once per call even when no
-//! window ever consulted them (a single-chunk budget over 6 MiB spent
-//! ~176 ms and ~45 MiB on levels that supplied zero cuts); the lazy
-//! realization removes the paid-for-nothing cost.
+//! actually consults it (lazy levels: the splice contributes three level
+//! specs, not three whole-text walks; a literal's slot waits unbuilt the
+//! same way, and realization happens on first consultation with
+//! at-most-once-per-call memoization, just like the lazy grapheme bitmap),
+//! so `["\n", None]` over a thread whose every line fits the budget builds
+//! none of the spliced levels, and one whose oversized lines fall to the
+//! sentence level pays sentence's walk once and word's never. Duplicate
+//! entries (a second or later `None`, a repeated literal) are recognized
+//! at slot construction and skipped, inert by the `find_map` dominance
+//! argument (identical levels can never change the answer: the first
+//! occurrence of a level always dominates its duplicate), so neither
+//! `[None; 100]` nor `[" "; 100]` is a caller-controlled unbounded cost
+//! (without dedup, every duplicate would re-pay the walks plus a full cut
+//! vector, ~45 MiB per duplicate on a 6 MiB document: an OOM shape). Eager
+//! construction would also pay all three walks once per call even when no
+//! window ever consults them (a single-chunk budget over 6 MiB would spend
+//! ~176 ms and ~45 MiB on levels that supply zero cuts); lazy realization
+//! eliminates that wasted work.
 //!
-//! The heading level (#63), precisely: one cut per ATX heading line, the
+//! The heading level, precisely: one cut per ATX heading line, the
 //! cut pair `(gap_start, heading_start)` — the chunk before the heading
 //! ends where the newline run between it and the heading begins (dropped
 //! between chunks, the paragraph gap's own convention; when the heading
@@ -113,8 +108,8 @@
 //! gated on a cheap necessary condition, memoized per call: no `#`
 //! byte anywhere in the text (`memchr`, one pass) means no ATX
 //! heading line can exist, so the heading slot is provably inert and
-//! is never realized — heading-free text keeps the pre-#63 zero-build
-//! contract exactly. A heading cut blocks the whole-document
+//! is never realized — heading-free text keeps the zero-build
+//! contract intact. A heading cut blocks the whole-document
 //! chunk too: the final-chunk-runs-untrimmed exception is a SIZE
 //! concession (don't chop a fitting remainder for budget reasons),
 //! while a heading cut is the level's structural contract, so a
@@ -153,7 +148,7 @@
 //!
 //! Performance: every consulted level's candidate cut-position list is
 //! computed at most once per call, at the first window that consults it
-//! (#30's lazy levels: one scan per distinct level (`paragraph_bounds`/
+//! (lazy levels: one scan per distinct level (`paragraph_bounds`/
 //! `sentence_bounds`/`word_bounds` for the default levels, one `memmem`
 //! pass per custom literal), never re-scanned per chunk, never scanned
 //! at all for a level no window descends to, and never repeated for a
@@ -178,10 +173,10 @@
 //! spelling paid an unconditional `Vec<char>` collect plus a
 //! `HashSet<usize>` of every grapheme boundary in the document before
 //! anything else could run, which dominated document-scale cost and was
-//! superlinear on top of it (#22: a 12 MiB document spent ~1.2 s in
+//! superlinear on top of it (a 12 MiB document spent ~1.2 s in
 //! ~12.6M hashed inserts regardless of chunk budget or separator
-//! presence); until #30, every level was additionally built, and every
-//! non-empty one filtered, before the first window, so a budget that
+//! presence); eager level construction additionally built and filtered
+//! every non-empty level before the first window, so a budget that
 //! never consulted them paid for them anyway. Forward progress is pinned
 //! the same way [`crate::chunk_impl::chunk_text_overlapping`]'s is: a hard
 //! iteration-count assertion in the tests, not just a slow-test timeout.
@@ -201,7 +196,7 @@ use crate::truncate_impl::{GraphemeIndex, char_count};
 /// content is dropped between chunks (paragraph gaps, custom literal
 /// separators, the heading level's pre-heading newline run).
 ///
-/// `bounding` is #63's heading-level semantics: a BOUNDING level cuts at
+/// `bounding` encodes heading-level semantics: a BOUNDING level cuts at
 /// its FIRST candidate past `after` (in budget), where the candidate
 /// levels cut at their LARGEST in-budget one. The distinction is the
 /// level's contract: a heading bounds the chunk — a section's content
@@ -220,8 +215,8 @@ struct Level {
     /// ones. A start inside another match's span is never a CUT candidate
     /// ([`Self::best_cut`] never sees it — a chunk boundary there leaks
     /// the earlier match's material into the chunk), but a snap-landed
-    /// window start can sit on one, and the #103 skip must fire wherever
-    /// a match begins. Same `(end, next)` shape and the same grapheme
+    /// window start can sit on one, and the leading-separator skip must fire
+    /// wherever a match begins. Same `(end, next)` shape and the same grapheme
     /// filter as `cuts`.
     skip_starts: Vec<(usize, usize)>,
     /// The heading level's own flag: the FIRST in-range cut wins (a chunk
@@ -250,7 +245,7 @@ impl Level {
     /// The level's `(cut_end, next_start)` for the window `(after,
     /// limit)`: a candidate level answers its LARGEST cut with
     /// `cut_end <= limit` and `cut_end > after` (genuine forward
-    /// progress); a bounding level (#63's heading level) its FIRST cut
+    /// progress); a bounding level (the heading level) its FIRST cut
     /// in `(after, limit]` (a chunk may not span a heading cut — see
     /// [`Level`]'s `bounding` doc). `None` if the level has no such
     /// candidate for the window.
@@ -347,8 +342,8 @@ fn level_from_paragraph_bounds(bounds: Vec<(usize, usize)>) -> Level {
 /// forward walk (no second pass).
 ///
 /// The enumeration is OVERLAPPING, one char boundary per recorded match —
-/// `memmem::find_iter`'s non-overlapping resume is the #103 relapse the
-/// smoke fuzzer found: with separator `"%%"` over `"%%%%%"`, `find_iter`
+/// `memmem::find_iter`'s non-overlapping resume misses overlapping matches:
+/// with separator `"%%"` over `"%%%%%"`, `find_iter`
 /// sees matches at 0 and 2 and misses the one at 3 (chars 3-4); an
 /// overlap-snap-landed window start at 3 then consulted the cut list,
 /// found no match, and the final exit pushed `(3, 5)` — a chunk that IS
@@ -360,7 +355,7 @@ fn level_from_paragraph_bounds(bounds: Vec<(usize, usize)>) -> Level {
 /// rows are pure skip candidates — the walk's `next_start` stays
 /// strictly monotone, its chunk spans stay disjoint).
 fn level_from_literal(text: &str, separator: &str) -> Level {
-    if separator.is_empty() {
+    let Some(first_char) = separator.chars().next() else {
         // An empty literal matches everywhere and cuts nothing meaningful
         // (LangChain's own trailing "" sentinel means "raw character
         // fallback," which this crate provides unconditionally via the
@@ -371,7 +366,8 @@ fn level_from_literal(text: &str, separator: &str) -> Level {
             skip_starts: Vec::new(),
             bounding: false,
         };
-    }
+    };
+    let first_char_len = first_char.len_utf8();
     // Every match of a literal needle is the needle: its char length is a
     // loop-invariant, counted once.
     let sep_chars = separator.chars().count();
@@ -405,7 +401,6 @@ fn level_from_literal(text: &str, separator: &str) -> Level {
         char_idx += text[byte_idx..byte_start].chars().count();
         skip_starts.push((char_idx, char_idx + sep_chars));
         char_idx += 1;
-        let first_char_len = text[byte_start..].chars().next().unwrap().len_utf8();
         byte_idx = byte_start + first_char_len;
         pos = byte_idx;
     }
@@ -416,7 +411,7 @@ fn level_from_literal(text: &str, separator: &str) -> Level {
     }
 }
 
-/// The #63 heading level's scan: one cut per ATX heading line, the cut
+/// The heading level's scan: one cut per ATX heading line, the cut
 /// `(gap_start, heading_start)` — the chunk before the heading ends where
 /// the newline run between it and the heading begins, the next chunk
 /// resumes AT the heading line's first codepoint (the heading rides with
@@ -428,8 +423,8 @@ fn level_from_literal(text: &str, separator: &str) -> Level {
 /// ([`Level`]'s `bounding`): each window's cut is the FIRST heading in
 /// range, never a later one — no chunk spans a heading cut. The cut pair
 /// is strictly gap-dropping (`next > cut_end`: at least the previous
-/// line's terminator lies between them), so the #103 skip machinery
-/// treats a window opening on the dropped run like a paragraph gap's
+/// line's terminator lies between them), so the leading-separator skip
+/// machinery treats a window opening on the dropped run like a paragraph gap's
 /// (the run is skipped, the window resumes at the heading) — the skip
 /// never eats the heading itself: `skip_cut` at the heading's own
 /// codepoint finds no cut whose end equals it (the cut's end is the gap
@@ -584,7 +579,7 @@ fn is_atx_heading_line(line: &str) -> bool {
 /// never here; building a spec list walks no text at all.
 #[derive(Clone, Copy)]
 enum LevelSpec<'a> {
-    /// The ATX heading-line walk (#63), cuts at heading starts, nothing
+    /// The ATX heading-line walk: cuts at heading starts, nothing
     /// dropped between chunks. Gated: realized only when the text carries
     /// a `#` byte at all (the cheap necessary condition, memoized per
     /// call — see [`chunk_hierarchical`]'s gate), so heading-free text
@@ -603,9 +598,9 @@ enum LevelSpec<'a> {
 /// One hierarchy position: the spec waiting to be realized, plus the
 /// memoized [`Level`] once a window has consulted it. `level` stays
 /// `None` until the first `best_cut` consultation and holds the build
-/// for the rest of the call, the same at-most-once-per-call
-/// memoization #24's lazy grapheme bitmap applies, extended (#30) from
-/// the bitmap to the levels themselves: a level no window ever
+/// for the rest of the call, applying the same at-most-once-per-call
+/// memoization as the lazy grapheme bitmap to the levels themselves: a
+/// level no window ever
 /// descends to is never walked, never filtered, never allocated, which
 /// is what removes the eager spelling's paid-for-nothing cost (a
 /// single-chunk budget over 6 MiB spent ~176 ms and ~45 MiB building
@@ -619,7 +614,7 @@ impl LevelSlot<'_> {
     /// The slot's built [`Level`], realizing the spec on first
     /// consultation and memoizing the build for every later window:
     /// at most one realization per slot per call (`get_or_insert_with`
-    /// on the slot, the same memoization idiom #24's lazy grapheme
+    /// on the slot, the same memoization idiom the lazy grapheme
     /// bitmap uses, extended to the levels themselves). Realization is
     /// the level's one whole-text walk or scan, then, for a level with
     /// cuts, the grapheme cut filter, exactly the filter semantics the
@@ -681,10 +676,10 @@ impl LevelSlot<'_> {
 /// The default hierarchy's specs, in coarsest-first order: the splice a
 /// `None` entry in a custom `separators` list inserts at its position,
 /// and the whole hierarchy when `separators` is `None`. `with_heading`
-/// gates the #63 heading level in or out: `separators = None` always
+/// gates the heading level in or out: `separators = None` always
 /// includes it (its own per-call `#`-byte gate decides whether the
-/// level is ever realized — a heading-free text keeps the pre-#63
-/// zero-build contract), while a `None` splice omits it when the list
+/// level is ever realized — a heading-free text keeps the zero-build
+/// contract), while a `None` splice omits it when the list
 /// already spelled the `"heading"` sentinel earlier, the same
 /// once-per-call dedup every other level's duplicate gets. Specs, not
 /// levels: no text is walked here, which is the point; the walks happen
@@ -733,8 +728,8 @@ fn default_level_specs<'a>(with_heading: bool) -> Vec<LevelSlot<'a>> {
 /// walk plus a full cut vector (~45 MiB per duplicate `None` on a
 /// 6 MiB document, the same for a repeated literal that matches often
 /// (`[" "; 100]` was the OOM shape `[None; 100]` was)), a
-/// caller-controlled unbounded cost the #21 pathological-input
-/// discipline closes here, memoized like #24's lazy bitmap. No level
+/// caller-controlled unbounded cost closed by deduplication here,
+/// alongside lazy realization. No level
 /// is built here; the whole list is specs, realized per slot on
 /// first consultation.
 fn custom_level_specs<'a>(seps: &[Option<&'a str>]) -> Vec<LevelSlot<'a>> {
@@ -765,21 +760,18 @@ fn custom_level_specs<'a>(seps: &[Option<&'a str>]) -> Vec<LevelSlot<'a>> {
                 // Skipping still matters under the lazy spelling: a
                 // duplicate slot a window reached would realize (pay
                 // its walk a second time) before returning the same
-                // None its original just did, and the pre-#31 eager
-                // spelling re-paid the three whole-text walks and
-                // their ~45 MiB of cut vectors (on a 6 MiB document)
-                // per duplicate outright, a caller-controlled
-                // unbounded cost (`[None; 100]` is an OOM shape), the
-                // same pathological-input discipline #21 established:
-                // contribute once per call, memoized like #24's lazy
-                // bitmap.
+                // None its original just did, and eager construction would
+                // re-pay the three whole-text walks and their ~45 MiB of cut
+                // vectors (on a 6 MiB document) per duplicate outright — a
+                // caller-controlled unbounded cost (`[None; 100]` is an OOM
+                // shape), closed by deduplicating once per call.
             }
             // Dropped before the seen-set: an empty literal never
             // produces a slot, so it must not occupy a seen-set entry
             // either (a later non-empty literal is still first-seen,
             // and any number of empty literals stays a no-op).
             Some("") => {}
-            // The #63 sentinel: the reserved literal "heading" is the
+            // The heading sentinel: the reserved literal "heading" selects the
             // heading level (an ATX-heading cut list), not a literal
             // split on the word — the documented opt-in for custom
             // hierarchies (see the module docs; `docs/api.md` carries
@@ -824,8 +816,8 @@ fn custom_level_specs<'a>(seps: &[Option<&'a str>]) -> Vec<LevelSlot<'a>> {
 /// "at most once per call, only when a call actually needs it" is one
 /// line to read (and the test seam below counts every build). The
 /// former spelling built the whole per-codepoint structure
-/// unconditionally before anything else could run, which is the
-/// document-scale cost #22 measured.
+/// unconditionally before anything else could run, which dominated
+/// document-scale cost.
 fn grapheme_index<'g>(
     graphemes: &'g mut Option<GraphemeIndex>,
     text: &str,
@@ -838,27 +830,26 @@ fn grapheme_index<'g>(
     })
 }
 
-/// The #63 heading gate, read (and computed, once per call) at every
+/// The heading gate, read (and computed, once per call) at every
 /// heading-slot consultation site: the window-verdict search, the overlap
 /// lookahead, and the final-window demotion check all funnel through
 /// here. `false` — no `#` byte anywhere in the text — is the provable
 /// no-heading answer (every ATX heading line contains one), so a closed
 /// gate skips the heading slot without realizing it: no scan, no
 /// allocation, the zero-build contract intact for heading-free text. The
-/// probe is the one whole-text pass a default-hierarchy call adds (#63's
-/// own cost: ~0.24 ms at 12 MiB, measured; inside the whole-document
-/// budget cells' 0.8 ms ceilings, which are pinned on heading-FREE
-/// corpora and say so).
+/// check is the one whole-text pass a default-hierarchy call adds (~0.24 ms
+/// at 12 MiB, measured; inside the whole-document budget cells' 0.8 ms
+/// ceilings, which are pinned on heading-FREE corpora and say so).
 fn heading_gate_open(text: &str, gate: &mut Option<bool>) -> bool {
     *gate.get_or_insert_with(|| memchr::memchr(b'#', text.as_bytes()).is_some())
 }
 
-/// The #103 final-exit pre-test: could a separator match OPEN at
+/// Final-exit separator pre-test: could a separator match OPEN at
 /// codepoint index `at`, i.e. could any level's [`Level::skip_cut`]
 /// fire there? A necessary-condition scan over the level SPECS — no
 /// level is realized here, which is the whole point: the final-chunk
-/// exit must answer the skip question (#103) without costing the #30
-/// zero-build contract its headline (a whole-document budget over 12 MiB
+/// exit must answer the skip question without breaking the lazy
+/// zero-build contract (a whole-document budget over 12 MiB
 /// is pinned at < 0.8 ms by tests/test_performance.py; a paragraph walk
 /// or one literal scan blows it). Soundness per arm:
 ///
@@ -867,8 +858,8 @@ fn heading_gate_open(text: &str, gate: &mut Option<bool>) -> bool {
 /// * an unrealized LITERAL can carry a cut at `at` only if an occurrence
 ///   of the literal begins there. At `at == 0` that is byte-checkable
 ///   exactly (codepoint 0 IS byte 0) and cheap: `starts_with`. At
-///   `at > 0` there is no O(1) byte mapping for a codepoint index (the
-///   whole-text structure this module refuses to build, the #22 sin), so
+///   `at > 0` there is no O(1) byte mapping for a codepoint index (a
+///   whole-text structure this module refuses to build), so
 ///   the arm answers "maybe" — the caller descends to the search, which
 ///   realizes the level once (memoized) and answers exactly from then
 ///   on. Over-approximating is output-invisible: the search decides.
@@ -891,7 +882,7 @@ fn heading_gate_open(text: &str, gate: &mut Option<bool>) -> bool {
 /// * the contiguous levels (sentence, word) are structurally incapable:
 ///   their cuts have `next == cut_end`, and `skip_cut` requires
 ///   `next > cut_end` — no realization, no maybe, ever.
-/// * the heading level (#63) is NOT structurally incapable, and this
+/// * the heading level is NOT structurally incapable, and this
 ///   comment is the tripwire that says so: its cut is
 ///   `(gap_start, heading_start)` with a newline run strictly between
 ///   them whenever content precedes the heading, so `skip_cut` answers
@@ -903,7 +894,7 @@ fn heading_gate_open(text: &str, gate: &mut Option<bool>) -> bool {
 ///   is open, so this arm answers from the memoized level, never the
 ///   bare `false`. Reordering that check behind this pre-test, or
 ///   calling this pre-test from a non-demotion path, would unsound the
-///   #103 final-exit contract through this arm — the differential
+///   final-exit skip contract through this arm — the differential
 ///   sweeps (the reference oracle runs the bare search) are the net.
 ///
 /// Every `false` is therefore provably no-skip (the final-chunk exit
@@ -926,13 +917,13 @@ fn separator_may_open(slots: &[LevelSlot<'_>], text: &str, at: usize) -> bool {
     })
 }
 
-/// The #63 demotion's predicted cut for a final window at `after` under
+/// Heading demotion's predicted cut for a final window at `after` under
 /// budget `limit`, in two gated steps:
 ///
 /// * (a) the STRUCTURAL TRIGGER: the heading level's own in-range cut
 ///   ([`Level::best_cut`]'s bounding answer, gate-gated). No heading
 ///   slot, a closed `#`-byte gate (provably no heading line), or no
-///   heading cut in range — `None`, the pre-#63 untrimmed exit: the
+///   heading cut in range — `None`, keeping the untrimmed exit: the
 ///   demotion exists for the heading contract, and heading-free text
 ///   keeps it byte-for-byte (an earlier slot's cut must never demote on
 ///   its own — that would split heading-free whole-document budgets at
@@ -947,9 +938,9 @@ fn separator_may_open(slots: &[LevelSlot<'_>], text: &str, at: usize) -> bool {
 ///   window actually emits — the fuzz-discovered case: `[Some(" "),
 ///   None]` over `"_. \u{c}._\n#"`, whose `" "` cut outranked the
 ///   heading cut and, fed to the snap acceptance as the next window's
-///   end, accepted a snap whose chunk was contained in its predecessor
-///   (the #83 violation). A Skip verdict predicts "no push at all"
-///   (the search skips the window; the demotion question is moot) —
+///   end, would accept a snap whose chunk was contained in its predecessor
+///   (violating strict end advancement). A Skip verdict predicts "no push
+///   at all" (the search skips the window; the demotion question is moot) —
 ///   `None`.
 ///
 /// The PROGRESS gate itself is the callers' — both sites (the loop
@@ -1000,7 +991,7 @@ fn demotion_predicted_cut(
     None
 }
 
-/// #47's word snap: the largest word-bounds cut at or before `snapped`
+/// Word-aware overlap snap: the largest word-bounds cut at or before `snapped`
 /// (the grapheme candidate), or `snapped` itself when the word-bounds
 /// level has no boundary there (a dense-script run or one long token
 /// with no internal boundary — the documented fallback to the plain
@@ -1009,7 +1000,7 @@ fn demotion_predicted_cut(
 /// copy): realized at the first snap that consults it, memoized, and
 /// SHARED with any window that descends to it — the word level is never
 /// built twice and never built for a call whose snaps (and windows) never
-/// reach it, the #30 laziness discipline. A hierarchy with no word level
+/// reach it, preserving lazy realization. A hierarchy with no word level
 /// at all (an all-literal custom list) builds the one-off
 /// [`word_fallback`] level at the first snap instead, exactly the build a
 /// Word slot's realization produces (the UAX #29 word walk, the cuts
@@ -1024,7 +1015,7 @@ fn demotion_predicted_cut(
 /// first codepoint; mid-space-run targets snap to the run's start, a
 /// UAX #29 word boundary like any other segment edge). The candidate
 /// returned here is NOT the final start: the caller's decline-the-snap
-/// lookahead (#83) runs on it unchanged, so a candidate reaching back to
+/// lookahead runs on it unchanged, so a candidate reaching back to
 /// or past the previous chunk's start, or one whose own chunk would not
 /// advance past the just-emitted end, is declined exactly as a grapheme
 /// candidate would be.
@@ -1065,7 +1056,7 @@ fn word_snap_back(
     }
 }
 
-/// Where the overlap snap may land the next chunk's start (#47). The
+/// Where the overlap snap may land the next chunk's start. The
 /// default is the historical behavior, so every existing caller is
 /// unaffected; `Word` is the opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1103,7 +1094,7 @@ pub enum OverlapBoundary {
 /// landing there): its "chunk" would be empty, so the window skips the
 /// match and resumes at its end BEFORE searching for a cut; no window
 /// ever opens on a separator, so the raw-cut fallback can never fill a
-/// window with the separator itself. Since #103 that includes the
+/// window with the separator itself. That includes the
 /// final-chunk exit: the skip question is answered before the whole
 /// remainder is emitted whole, so a window that opens on a separator
 /// match never comes back as a chunk even there — a trailing separator
@@ -1125,7 +1116,7 @@ pub enum OverlapBoundary {
 /// trailing chunk, or a run of tight hard-cuts), or a snapped start whose
 /// own chunk would end at or before the just-emitted chunk's end (a span
 /// strictly contained in its predecessor, the same text re-embedded;
-/// #83's decline-the-snap lookahead, the same rule
+/// the decline-the-snap lookahead, the same rule
 /// [`crate::chunk_impl::chunk_text_overlapping`] applies). Either way the
 /// next chunk's end strictly advances past the current one's.
 pub fn chunk_hierarchical(
@@ -1149,8 +1140,8 @@ pub fn chunk_hierarchical(
     // vectorizes outright), non-ASCII text pays the branchless count of
     // non-continuation bytes, instead of the former whole-text `Vec<char>`
     // collect (4 bytes per codepoint materialized before anything else
-    // could run, the same O(source) allocation class #17 removed from
-    // `is_grounded_fuzzy` and `chunk_text`'s grapheme grid before that).
+    // could run, the same O(source) allocation class avoided in
+    // `is_grounded_fuzzy` and `chunk_text`'s grapheme grid).
     // `total` was the only thing that collect was ever read for; see
     // `char_count`'s own docs for the fast-path split's rationale.
     let total = char_count(text);
@@ -1158,8 +1149,8 @@ pub fn chunk_hierarchical(
     // The hierarchy as specs: no walk paid yet. Every slot is realized
     // by the first window that consults it ([`LevelSlot::realize`], at
     // most once per call per slot), so a budget whose windows never
-    // open a level pays nothing for it: the #30 lazy-level extension of
-    // #24's lazy-bitmap idiom. The former spelling built every level,
+    // open a level pays nothing for it (lazy level realization, matching the
+    // lazy grapheme bitmap). Eager construction built every level,
     // and filtered every non-empty one, building the grapheme bitmap,
     // before the first window, so even a single-chunk budget
     // (`max_chars >= total`, this loop's own first-iteration exit) paid
@@ -1174,7 +1165,7 @@ pub fn chunk_hierarchical(
     // (after at most 3 leading spaces), so a `#`-free text has a provably
     // empty heading level — the slot is skipped without realizing it,
     // never scanned, never allocated, and heading-free text keeps the
-    // pre-#63 zero-build contract exactly (the gate's own pass is the one
+    // zero-build contract intact (the gate's own pass is the one
     // cost a default-hierarchy call adds, at its first heading-site
     // consultation). Computed lazily at the first site that needs it, the
     // same get_or_insert_with idiom the levels and the grapheme index use.
@@ -1184,13 +1175,13 @@ pub fn chunk_hierarchical(
     // filter, the raw-cut fallback, or the overlap snap, every site one
     // [`grapheme_index`] call). The former spelling built the whole
     // per-codepoint structure unconditionally before anything else
-    // could run, which is the document-scale cost #22 measured.
+    // could run, which dominated document-scale cost.
     let mut graphemes: Option<GraphemeIndex> = None;
 
     let mut chunks = Vec::with_capacity(total / max_chars + 1);
     let mut start = 0usize;
     let mut iterations = 0usize;
-    // #47's word-bounds fallback for hierarchies with no word level at
+    // Word-bounds fallback for hierarchies with no word level at
     // all (an all-literal custom list): built by the first word snap that
     // needs it, at most once per call, exactly the build a Word slot's
     // own realization produces (the same walk, the same grapheme cut
@@ -1207,7 +1198,7 @@ pub fn chunk_hierarchical(
         );
         let remaining = total - start;
         let limit = start.saturating_add(max_chars);
-        // #63's final-window demotion: a heading cut in range bounds the
+        // Final-window heading demotion: a heading cut in range bounds the
         // final chunk. The `remaining <= max_chars` exit runs the chunk
         // to the end untrimmed — the right answer for a SIZE question
         // (don't chop a fitting remainder) and the wrong one for the
@@ -1224,7 +1215,7 @@ pub fn chunk_hierarchical(
         // end past the previous chunk's end demotes nothing (the
         // untrimmed exit keeps the ends advancing), and heading-free
         // text answers no without ever building the level — the gate
-        // closes before any realization, so the pre-#63 exit is intact.
+        // closes before any realization, so the untrimmed exit is intact.
         let mut final_window = remaining <= max_chars;
         if final_window {
             let prev_end = chunks.last().map(|&(_, end)| end).unwrap_or(0);
@@ -1245,11 +1236,11 @@ pub fn chunk_hierarchical(
                 final_window = false;
             }
         }
-        // The final-chunk exit — but #103's skip question is answered
+        // The final-chunk exit — with the leading-separator skip answered
         // first: a window that OPENS on a separator match is skipped even
         // here (a trailing separator run survives only as a suffix of a
         // content-bearing chunk; an all-separator document chunks to zero
-        // chunks). Answering it must not cost the #30 zero-build contract
+        // chunks). Answering it must not break the lazy zero-build contract
         // its headline (a whole-document budget over 12 MiB is pinned at
         // < 0.8 ms by tests/test_performance.py — a paragraph walk or one
         // literal scan blows it), so the cheap pre-test below answers
@@ -1286,7 +1277,7 @@ pub fn chunk_hierarchical(
         //   Forward progress is unconditional (`skip_cut` answers a
         //   `next_start` strictly past `start`) and the loop-head
         //   iteration counter still bounds the skips by `total + 1`.
-        //   Since #103 the skip also preempts the final-chunk exit: the
+        //   The skip also preempts the final-chunk exit: the
         //   exit runs only after this search (when the pre-test above
         //   could not rule the skip out), so the whole-remainder push
         //   below happens only for a window that does not open on a
@@ -1294,11 +1285,11 @@ pub fn chunk_hierarchical(
         // * Cut: the slot's largest in-budget cut past `start`, exactly
         //   as this search always ran.
         let verdict = levels.iter_mut().find_map(|slot| {
-            // The heading gate (#63): a closed gate's slot is provably
+            // The heading gate: a closed gate's slot is provably
             // inert — no `#` byte, no heading line, no cut — so it is
             // skipped unrealized, exactly as if the spec were absent
-            // (heading-free text chunks as the pre-#63 hierarchy did,
-            // including every seam count). An open gate realizes the
+            // (heading-free text chunks identically to a heading-free
+            // hierarchy, including every seam count). An open gate realizes the
             // slot like any other: consultation, not success, pays the
             // scan, once per call.
             if matches!(slot.spec, LevelSpec::Heading)
@@ -1338,7 +1329,7 @@ pub fn chunk_hierarchical(
         if final_window {
             // The final-chunk exit: the whole remainder fits the budget,
             // and the window does not open on a separator match (the
-            // pre-test plus this search would have skipped it — #103), so
+            // pre-test plus this search would have skipped it), so
             // the chunk runs to the end untrimmed, the same
             // final-chunk-runs-untrimmed exception `chunk_text`
             // documents. The search's own cut is discarded here: the
@@ -1353,7 +1344,7 @@ pub fn chunk_hierarchical(
             let target = cut.0.saturating_sub(overlap);
             let g = grapheme_index(&mut graphemes, text, total);
             let snapped = g.last_at_or_before(target);
-            // #47's word snap, second in the composition order: the
+            // Word snap, second in the composition order: the
             // grapheme candidate above lands first (never mid-cluster),
             // then the word snap moves it further back to the nearest
             // word-bounds cut at or before it, and the decline-the-snap
@@ -1378,7 +1369,7 @@ pub fn chunk_hierarchical(
             } else {
                 snapped
             };
-            // Decline-the-snap with lookahead (#83): accept the candidate
+            // Decline-the-snap with lookahead: accept the candidate
             // only when it starts past this chunk's own start, ends before
             // this chunk's end, and the chunk cut from there ends strictly
             // past this chunk's end. `next_end` is the loop body's own cut
@@ -1398,14 +1389,14 @@ pub fn chunk_hierarchical(
             // overlap (the documented degradation), never emit a wrong or
             // stalled chunk.
             let next_end = if total - snapped <= max_chars {
-                // The next window would be final — but #63's demotion may
+                // The next window would be final — but heading demotion may
                 // cut it at a heading before the untrimmed exit, and the
                 // acceptance condition below needs the end the window
                 // would ACTUALLY take: a lookahead that answered `total`
                 // while the window demoted to a heading cut would accept
                 // a snap whose own chunk ends at the heading cut the
                 // predecessor already honored — a chunk contained in its
-                // predecessor, the exact #83 violation (the heading
+                // predecessor, violating strict end advancement (the heading
                 // corpus reproduces it). The mirror is the same
                 // progress-gated query the loop head runs, so the two
                 // can never disagree.
@@ -1496,10 +1487,10 @@ mod build_seam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The differential oracle below is the pre-#22 implementation verbatim,
-    // which is why the tests module re-imports the three spellings the
-    // production code no longer uses: the `Vec<char>` collect's total, the
-    // `grapheme_boundary_chars` + `HashSet<usize>` filter, and
+    // The differential oracle below is a straightforward reference
+    // implementation, which is why the tests module re-imports the three
+    // spellings the production code no longer uses: the `Vec<char>` collect's
+    // total, the `grapheme_boundary_chars` + `HashSet<usize>` filter, and
     // `grapheme_safe_hard_cut` over the usize grid.
     use std::collections::HashSet;
 
@@ -1507,11 +1498,10 @@ mod tests {
     use crate::truncate_impl::grapheme_boundary_chars;
 
     /// The tests module's grapheme-default spelling: the historical
-    /// four-argument shape with `overlap_boundary = Grapheme`, the mode
-    /// every pre-#47 pin means (the shadowing definition beats the glob
-    /// import, so this module's existing call sites read unchanged).
-    /// Word-mode tests call the five-argument production function through
-    /// `super::chunk_hierarchical`.
+    /// four-argument shape with `overlap_boundary = Grapheme` (the shadowing
+    /// definition beats the glob import, so this module's existing call sites
+    /// read unchanged). Word-mode tests call the five-argument production
+    /// function through `super::chunk_hierarchical`.
     #[allow(unused)]
     fn chunk_hierarchical(
         text: &str,
@@ -1536,11 +1526,11 @@ mod tests {
             .collect()
     }
 
-    /// #63's heading-cut oracle scan, the reference spelling the
+    /// Heading-cut oracle scan, the reference spelling the
     /// differential pin compares production's byte-level
     /// [`level_from_heading_starts`] against: a whole-text `Vec<char>`
-    /// collect (the oracle's own idiom — the pre-#22 spelling this
-    /// module keeps), a plain char walk with the same line-ending set
+    /// collect (the oracle's own idiom), a plain char walk with the same
+    /// line-ending set
     /// (LF, CRLF, lone CR), an independently spelled ATX shape test
     /// (1-3 leading spaces, 1-6 `#`, then space/tab/EOL), and an
     /// independently spelled CommonMark §4.5 fence state machine (a
@@ -1666,32 +1656,18 @@ mod tests {
         hashes <= 6 && (i >= chars.len() || chars[i] == ' ' || chars[i] == '\t')
     }
 
-    /// The pre-#22 implementation, kept verbatim as the differential
-    /// oracle for the bitmap/lazy rewrite: every behavior-affecting line
-    /// of the former code (the whole-text `Vec<char>` collect, the
-    /// unconditional `grapheme_boundary_chars` + `HashSet<usize>` filter
-    /// over every level, `grapheme_safe_hard_cut` over the usize grid, the
-    /// `partition_point` overlap snap) runs against the new spelling over
-    /// a corpus × budget × overlap × hierarchy sweep below. The rewrite
-    /// claims bit-identical output; this is the pin. Three deliberate
-    /// post-verbatim edits, mirrored on both sides in lockstep: the
-    /// decline-the-snap lookahead in the overlap branch (the oracle's
-    /// snap carried the same contained-chunk defect the production loop
-    /// did), so the pin compares fixed machine against fixed machine; the
-    /// separator-at-the-window-start skip in the window loop (the
-    /// oracle shared the raw-cut-fallback defect that let a separator
-    /// whose match begins exactly at a window start come back as a chunk
-    /// of its own), skipped identically on both sides; and since #103 the
-    /// final-chunk shortcut moved AFTER the skip question — a window that
-    /// opens on a separator match is skipped even at the whole-remainder
-    /// exit, on both sides (the oracle runs the bare search there; the
-    /// production loop's spec pre-test is an output-invisible laziness
-    /// guard, and the sweeps below hold the two spellings equal). #47's
-    /// word snap is mirrored too: the oracle builds its word-bounds level
-    /// up front (eager) — the boundary set is the same list the
-    /// production snap reads through the hierarchy's Word slot or its
-    /// one-off fallback (the same UAX #29 walk, the same grapheme cut
-    /// filter), so the two need not track which slot carried it.
+    /// Straightforward reference implementation kept as the differential
+    /// oracle for the bitmap/lazy production code: whole-text `Vec<char>`
+    /// collect, unconditional `grapheme_boundary_chars` + `HashSet<usize>`
+    /// filter over every level, `grapheme_safe_hard_cut` over the usize grid,
+    /// and `partition_point` overlap snap, compared against production over
+    /// a corpus × budget × overlap × hierarchy sweep below. Both sides mirror
+    /// the same semantics in lockstep: the decline-the-snap lookahead in the
+    /// overlap branch, the separator-at-the-window-start skip in the window
+    /// loop (including at the final-chunk exit, where the oracle runs the
+    /// bare search and production's spec pre-test is an output-invisible
+    /// laziness guard), and word-aware overlap snapping (built eagerly up
+    /// front in the oracle, matching production's Word slot or fallback).
     fn chunk_hierarchical_reference(
         text: &str,
         max_chars: usize,
@@ -1712,20 +1688,19 @@ mod tests {
         // spelling's output against this eager one, the exact pin that
         // lazy == eager, the same way it pins the bitmap machinery:
         // extended for the `None` entry in the former code's own inline
-        // style. #63's heading level rides the same construction: built
+        // style. The heading level rides the same construction: built
         // eagerly exactly when the hierarchy SPELLS the level
         // (`separators = None`, a `None` splice, or the `"heading"`
         // sentinel — tracked by `spelled` below) AND the production's
         // `#`-byte gate would ever realize the slot
-        // (`text.contains('#')`, the memchr probe's oracle spelling — a
+        // (`text.contains('#')`, the oracle spelling of the memchr check — a
         // gate-closed call never realizes the heading slot, so the
         // oracle must not carry the level either). Duplicates are
         // inert, so every spelling after the first re-pushes an
         // identical level, and the demotion check below reads the one
         // held-out copy. A hierarchy that spells no heading level (an
         // all-literal list without the sentinel) carries none whatever
-        // the text looks like: `demotion_cuts` stays None there, the
-        // pre-#63 behavior.
+        // the text looks like: `demotion_cuts` stays None there.
         let heading_cuts = if text.contains('#') {
             Some(heading_cuts_reference(text))
         } else {
@@ -1819,7 +1794,7 @@ mod tests {
         } else {
             None
         };
-        // #47's word-bounds level for the "word" snap mode: built up front
+        // Word-bounds level for the "word" snap mode: built up front
         // (eager, the oracle's idiom) with the same cut filter every level
         // gets. Only built when the mode can consult it.
         let word_level = if overlap_boundary == OverlapBoundary::Word {
@@ -1842,16 +1817,15 @@ mod tests {
                 "chunk_hierarchical: forward-progress invariant violated"
             );
             let remaining = total - start;
-            // #63's final-window demotion, mirrored from the production
+            // Final-window heading demotion, mirrored from the production
             // loop in lockstep (the same structural-contract-beats-
             // untrimmed-exit rule, and the same progress gate): a
             // heading cut in range demotes the final window ONLY when
             // the cut can end strictly past the previous chunk's end
             // (a demotion that cannot advance would emit a chunk
-            // contained in its predecessor — the #83 violation; the
-            // untrimmed exit keeps the ends advancing). A gate-closed
-            // oracle carries no heading level, so the check is inert
-            // for heading-free text — the pre-#63 exit.
+            // contained in its predecessor; the untrimmed exit keeps the
+            // ends advancing). A gate-closed oracle carries no heading
+            // level, so the check is inert for heading-free text.
             let mut final_window = remaining <= max_chars;
             if final_window {
                 let prev_end = chunks.last().map(|&(_, end)| end).unwrap_or(0);
@@ -1893,7 +1867,7 @@ mod tests {
             // slot's own genuine cuts, and the first slot with a verdict
             // wins; a window that opens on a separator skips it before
             // any cut is searched (the separator is dropped between
-            // chunks, never emitted as one). Since #103 this includes the
+            // chunks, never emitted as one). This includes the
             // final window: the whole-remainder exit below runs only when
             // the search did not answer Skip.
             let verdict = levels.iter().find_map(|level| {
@@ -1922,7 +1896,7 @@ mod tests {
                 }
             };
             if final_window {
-                // The final-chunk exit (#103): the search above has
+                // The final-chunk exit: the search above has
                 // already answered the skip question — a Skip verdict
                 // preempted this exit — and its cut is discarded: the
                 // final chunk runs to the end untrimmed.
@@ -1936,7 +1910,7 @@ mod tests {
                 let target = cut.0.saturating_sub(overlap);
                 let ghi = grapheme_starts.partition_point(|&g| g <= target);
                 let snapped = if ghi > 0 { grapheme_starts[ghi - 1] } else { 0 };
-                // #47's word snap, second in the composition order,
+                // Word snap, second in the composition order,
                 // mirrored from the production snap: the grapheme
                 // candidate lands first, then the largest word-bounds cut
                 // at or before it (or the grapheme candidate back when
@@ -1950,7 +1924,7 @@ mod tests {
                     }
                     None => snapped,
                 };
-                // The production snap's decline-the-snap lookahead (#83),
+                // The production snap's decline-the-snap lookahead,
                 // spelled against this oracle's own eager levels: kept in
                 // verbatim lockstep with chunk_hierarchical's, or the
                 // differential sweep below diverges exactly where one side
@@ -1958,7 +1932,7 @@ mod tests {
                 // the oracle loop's own computation run from `snapped`.
                 let next_end = if total - snapped <= max_chars {
                     // The next window would be final — mirrored from the
-                    // production lookahead: the #63 demotion may cut it
+                    // production lookahead: heading demotion may cut it
                     // at a heading first, and the acceptance condition
                     // needs the end the window would actually take (the
                     // same two-step prediction the oracle's loop head
@@ -2044,7 +2018,7 @@ mod tests {
             "abcdefghijklmnopqrstuvwxyz".repeat(8),
             "\u{4E2D}\u{6587}\u{6587}\u{672C}\u{FF0C}\u{6D4B}\u{8BD5}".to_string(),
             "mixed 0\u{0E33} ascii \u{1F600} \u{4E2D}\u{6587} tail".to_string(),
-            // The #103 shapes: trailing and leading separator runs — the
+            // Leading and trailing separator runs — the
             // final-chunk exit's skip question is exactly what these
             // stress (a trailing window opening on a match, a document
             // that is all matches, a run spanning several skips).
@@ -2053,7 +2027,7 @@ mod tests {
             "\n\n\n\n".to_string(),
             "a\n\n\n\n".to_string(),
             "ab\n\n\ncd".to_string(),
-            // The #63 shapes: heading-dense documents in both gate
+            // Heading-dense documents in both gate
             // states — the '#' byte present with real ATX structure
             // (cuts exist; the bounding first-cut semantics, the
             // demotion check, and the fence state machine all have
@@ -2091,7 +2065,7 @@ mod tests {
             Some(vec![Some("\n"), None]),
             Some(vec![Some("\n## "), None, Some("\n")]),
             Some(vec![Some(""), None]),
-            // The #63 heading level: the sentinel alone (heading → raw
+            // Heading level: the sentinel alone (heading → raw
             // cut), sentinel + splice (== default with heading), the
             // sentinel mid-list, and the sentinel under a line literal.
             Some(vec![Some("heading")]),
@@ -2118,7 +2092,7 @@ mod tests {
                         // pure grapheme-candidate refinement, so the sweep
                         // pins the word machinery against the oracle's own
                         // word level on every cell the grapheme sweep
-                        // already ran (#47).
+                        // already ran.
                         for boundary in [OverlapBoundary::Grapheme, OverlapBoundary::Word] {
                             let new = super::chunk_hierarchical(
                                 &text,
@@ -2148,9 +2122,9 @@ mod tests {
 
     #[test]
     fn lookahead_memoized_levels_match_the_eager_oracle_over_every_overlap() {
-        // H3, attacked: #83's lookahead re-consults the level slots
-        // (`realize` + `best_cut`) for the snapped candidate's window
-        // before the production cut for that window ever runs, so the
+        // Memoization check: the decline-the-snap lookahead re-consults the
+        // level slots (`realize` + `best_cut`) for the snapped candidate's
+        // window before the production cut for that window ever runs, so the
         // question is whether realize-then-query through the lookahead can
         // mutate the memoized state (a level built at lookahead time,
         // filtered differently, or the grapheme index built early) in a
@@ -2163,7 +2137,7 @@ mod tests {
         // the lookahead decides is per-transition, and only the full
         // overlap range walks every branch of it) over the differential
         // corpus x three hierarchy shapes. Overlap > 0 transitions also
-        // re-assert #83's ends-advance invariant independently of the
+        // re-assert the ends-advance invariant independently of the
         // oracle, so a lockstep bug on both sides of the differential
         // cannot hide here.
         let separator_cases: Vec<Option<Vec<Option<&str>>>> =
@@ -2215,15 +2189,15 @@ mod tests {
         }
     }
 
-    // ---- #63: the heading level ----
+    // ---- heading level ----
 
     #[test]
     fn a_heading_bearing_document_under_a_whole_document_budget_comes_back_as_its_sections() {
-        // The demotion check's headline: the pre-#63 machine answered a
-        // whole-document budget with one untrimmed chunk (the
-        // final-chunk exit), which merges every section — exactly what
-        // the heading level exists to prevent. Each heading cut now
-        // demotes its final window, so the sections come back separate,
+        // The demotion check's headline: without demotion, a whole-document
+        // budget would exit with one untrimmed chunk (the final-chunk exit),
+        // merging every section — exactly what the heading level exists to
+        // prevent. Each heading cut demotes its final window, so the sections
+        // come back separate,
         // every chunk starting at a heading line's first codepoint (the
         // heading rides with the section that follows it; the blank run
         // before a heading stays a suffix of the previous section's
@@ -2254,11 +2228,11 @@ mod tests {
     fn heading_free_text_keeps_the_whole_document_exit_exactly() {
         // The demotion must be provably inert where no heading can
         // exist: the `#`-byte gate answers no without realizing the
-        // level, and the whole-remainder exit is byte-for-byte the
-        // pre-#63 one — including the paragraph-gap run the final exit
-        // keeps (the default hierarchy's own `the_default_hierarchys_
-        // final_exit_is_unchanged` pin, restated here so the heading
-        // machinery's presence is visibly not what changed it).
+        // level, and the whole-remainder exit stays untrimmed — including
+        // the paragraph-gap run the final exit keeps (the default hierarchy's
+        // own `the_default_hierarchys_final_exit_is_unchanged` pin, restated
+        // here so the heading machinery's presence is visibly not what changed
+        // it).
         assert_eq!(chunk_hierarchical("ab\n\n\ncd", 100, None, 0), vec![(0, 7)]);
         // A '#' in ordinary prose content (not a heading line) opens the
         // gate — the scan runs, finds no heading line, and the exit is
@@ -2271,7 +2245,7 @@ mod tests {
 
     #[test]
     fn the_heading_gate_is_the_only_cost_a_heading_free_text_pays() {
-        // The seam pin, #63's side of the #30 contract: heading-FREE
+        // Seam pin for the lazy zero-build contract: heading-FREE
         // text under a whole-document budget builds NO levels and NO
         // grapheme index (the gate closes before any realization), and
         // a text whose only '#' shapes are non-headings builds exactly
@@ -2316,9 +2290,8 @@ mod tests {
         // the first window's demotion check (shared with the search),
         // then paragraph and sentence at the LAST window — the final
         // exit's skip pre-test answers "maybe" for the paragraph arm at
-        // `at > 0` (the pre-#63 behavior, unchanged), so the final
-        // window's search realizes them; the word level is never
-        // consulted (the find_map short-circuit stops at sentence's
+        // `at > 0`, so the final window's search realizes them; the word level
+        // is never consulted (the find_map short-circuit stops at sentence's
         // cut). The bitmap builds once (the heading level's filter).
         assert_eq!(build_seam::levels_built(), 3);
         assert_eq!(build_seam::grapheme_index_built(), 1);
@@ -2333,7 +2306,7 @@ mod tests {
 
     #[test]
     fn heading_lines_inside_fenced_code_blocks_are_not_headings() {
-        // The red-team battery's anchor: `# comment` inside a fence is
+        // Fenced code exclusion: `# comment` inside a fence is
         // code. The fence state machine tracks the block across the
         // whole document (an unclosed fence runs to the end), so neither
         // the whole-document demotion nor any window's cut fires on it.
@@ -2507,10 +2480,10 @@ mod tests {
 
     #[test]
     fn heading_cuts_compose_with_overlap_snaps() {
-        // Overlap over heading-bearing text: ends strictly advance (the
-        // #83 invariant), no chunk is exactly a heading line's would-be
-        // separator shape (headings are content — they appear at chunk
-        // STARTS), and the swept cells never stall.
+        // Overlap over heading-bearing text: ends strictly advance, no chunk
+        // is exactly a heading line's would-be separator shape (headings are
+        // content — they appear at chunk STARTS), and the swept cells never
+        // stall.
         let text = "# a\nalpha beta gamma delta epsilon\n\n## b\nzeta eta theta iota kappa\n\n## c\nmore words here now";
         for max_chars in [8usize, 12, 20] {
             for overlap in 1..max_chars {
@@ -2666,20 +2639,18 @@ mod tests {
         }
     }
 
-    // ---- #103, reopened: the final-chunk exit answers the skip question ----
+    // ---- final-chunk exit separator skip ----
 
     #[test]
     fn a_trailing_window_opening_on_a_separator_is_skipped_even_at_the_final_exit() {
-        // The reopened ticket's two repros: the `remaining <= max_chars`
-        // shortcut used to run BEFORE the separator-at-the-window-start
-        // skip, so a trailing window that opens on a match was emitted
-        // whole — `'\n\n'` came back as `[(0, 2)]` (the whole chunk the
-        // separator), `'aa\n\n\n\n'` as `[(0, 2), (4, 6)]` with `(4, 6)`
-        // pure separator. The contract the fix pins: a window that OPENS
-        // on a separator match is skipped wherever the skip applies,
-        // INCLUDING the final-chunk exit; a trailing separator run
-        // survives only as a suffix of a content-bearing chunk; an
-        // all-separator document chunks to zero chunks.
+        // The `remaining <= max_chars` shortcut must not bypass the
+        // separator-at-the-window-start skip: otherwise a trailing window that
+        // opens on a match would be emitted whole — `'\n\n'` as `[(0, 2)]`
+        // (pure separator), `'aa\n\n\n\n'` as `[(0, 2), (4, 6)]` with `(4, 6)`
+        // pure separator. Contract: a window that OPENS on a separator match is
+        // skipped wherever the skip applies, INCLUDING the final-chunk exit; a
+        // trailing separator run survives only as a suffix of a content-bearing
+        // chunk; an all-separator document chunks to zero chunks.
         assert_eq!(
             super::chunk_hierarchical(
                 "\n\n",
@@ -2756,9 +2727,9 @@ mod tests {
         // codepoint. A hierarchy with a fine level left unrealized by
         // the `find_map` short-circuit (here: the `"\n"` level under the
         // `"\n\n"` verdicts) then pushed final windows that OPEN on a
-        // match: `"\n"*5` chunked to `[(4, 5)]` (a pure-separator chunk,
-        // the #103 relapse) and `"XaX\nbb"` lost the `"\n"` skip at the
-        // final exit. The arm answers "maybe" at `at > 0` (the caller
+        // match: `"\n"*5` would chunk to `[(4, 5)]` (a pure-separator chunk)
+        // and `"XaX\nbb"` would lose the `"\n"` skip at the final exit. The
+        // arm answers "maybe" at `at > 0` (the caller
         // descends to the exact, memoized search — the same
         // over-approximate discipline the PARAGRAPH arm has always
         // used), so every shape below matches the bare-search oracle.
@@ -2778,8 +2749,8 @@ mod tests {
         // contract's headline is a whole-document window at `at == 0`).
         assert!(!separator_may_open(&slots, "abc", 0));
         assert!(separator_may_open(&slots, "\nabc", 0));
-        // End-to-end: the red-team repros, each previously diverging
-        // from the bare-search reference oracle.
+        // End-to-end unrealized-level skip cases, checked against the
+        // bare-search reference oracle.
         assert_eq!(
             super::chunk_hierarchical(
                 "\n\n\n\n\n",
@@ -2832,14 +2803,14 @@ mod tests {
 
     #[test]
     fn the_final_exit_skip_holds_under_every_separator_shape() {
-        // The red-team matrix over the final-exit skip, as a battery:
+        // Matrix over the final-exit skip:
         // length-1 separators (a match at every separator codepoint),
         // separators wider than the window, runs spanning several
         // windows, custom empty-string separators (a no-op level that
         // must not resurrect the shortcut), and overlap > 0 with
         // separator-final documents (a declined snap landing on a match
         // must not hand the NEXT iteration's final exit a separator
-        // chunk — the skip preempts it, #103's lookahead corner). The
+        // chunk — the skip preempts it). The
         // contract, per cell: no chunk's slice is exactly a separator
         // the caller asked to split on, and under overlap the ends
         // strictly advance.
@@ -2895,15 +2866,14 @@ mod tests {
 
     #[test]
     fn a_snap_landing_on_a_separator_is_skipped_by_the_next_window_not_emitted() {
-        // The #103 corner the overlap lookahead leaves open BY DESIGN
+        // The corner the overlap lookahead leaves open BY DESIGN
         // (the lookahead reads the levels' direct cuts only — a separator
-        // match at `snapped` is not consulted there): with the fix at the
-        // loop head, the window that eventually runs from an accepted
-        // `snapped` applies the skip itself, so an overlap transition
-        // whose snap lands exactly on a separator match can never emit
-        // the match as a chunk. The battery walks every legal overlap
-        // over separator-run texts where snaps land on and beside
-        // matches; the output never carries the separator alone.
+        // match at `snapped` is not consulted there): at the loop head, the
+        // window that eventually runs from an accepted `snapped` applies the
+        // skip itself, so an overlap transition whose snap lands exactly on a
+        // separator match can never emit the match as a chunk. The sweep walks
+        // every legal overlap over separator-run texts where snaps land on and
+        // beside matches; the output never carries the separator alone.
         let text = "abcdefgh\n\nijklmnop\n\nqrstuvwx\n\nyz012345";
         for max_chars in 4..=16 {
             for overlap in 1..max_chars {
@@ -2932,10 +2902,10 @@ mod tests {
 
     #[test]
     fn the_default_hierarchys_final_exit_is_unchanged() {
-        // The default hierarchy never skipped at a final exit before
-        // #103 (a paragraph gap is a cut whose resume is the next
-        // paragraph's start, never a second match), and must not start:
-        // the whole-remainder exit is unchanged for it, gap runs included.
+        // The default hierarchy does not skip paragraph gaps at a final exit
+        // (a paragraph gap is a cut whose resume is the next paragraph's
+        // start, never a second match): the whole-remainder exit is unchanged
+        // for it, gap runs included.
         assert_eq!(
             super::chunk_hierarchical("ab\n\n\ncd", 2, None, 0, OverlapBoundary::Grapheme),
             vec![(0, 2), (5, 7)]
@@ -2960,13 +2930,13 @@ mod tests {
         }
     }
 
-    // ---- #47: the word-aware overlap snap ----
+    // ---- word-aware overlap snap ----
 
     #[test]
     fn word_mode_snaps_the_overlap_tail_to_a_word_boundary() {
-        // The issue's own motivating shape: the grapheme snap starts the
-        // tail mid-word ("uter Interaction"); the word snap moves the
-        // candidate back to the word's first codepoint ("Computer ...").
+        // Motivating shape: the grapheme snap starts the tail mid-word
+        // ("uter Interaction"); the word snap moves the candidate back to the
+        // word's first codepoint ("Computer ...").
         let text = "...Bachelor of Arts in Human-Computer Interaction, Lakeside \
                     College, 2018\n\nCapstone project: designing a better chunker \
                     for embedding pipelines and retrieval.";
@@ -3075,7 +3045,7 @@ mod tests {
     fn word_mode_never_snaps_before_the_previous_chunk_or_contained_in_it() {
         // Constraint (a): the word snap may push the candidate back past
         // the just-emitted chunk's own start; the decline-the-snap
-        // lookahead (#83) runs AFTER the word snap (the composition
+        // lookahead runs AFTER the word snap (the composition
         // order) and declines exactly that — the transition degrades to
         // zero overlap, no chunk is emitted from a candidate at or before
         // its predecessor's start, and no chunk is ever strictly contained
@@ -3140,10 +3110,10 @@ mod tests {
     }
 
     #[test]
-    fn word_mode_snap_at_a_separator_run_boundary_composes_with_the_103_skip() {
-        // The #103/#47 interaction: a word snap landing on (or inside) a
-        // separator run, under a budget whose final window then opens on
-        // a match — the skip must preempt the final exit exactly as it
+    fn word_mode_snap_at_a_separator_run_boundary_composes_with_separator_skip() {
+        // Word-snap + final-exit skip interaction: a word snap landing on (or
+        // inside) a separator run, under a budget whose final window then opens
+        // on a match — the skip must preempt the final exit exactly as it
         // does in grapheme mode, and the word boundary the snap lands on
         // must not resurrect the separator as a chunk. Swept: separator
         // run texts × every legal overlap × both boundary modes, no
@@ -3192,7 +3162,7 @@ mod tests {
 
     #[test]
     fn word_mode_realizes_the_word_level_lazily_and_at_most_once() {
-        // The seam pins, #47's performance constraint: the word level is
+        // Seam pins for lazy word-level realization: the word level is
         // realized only when a snap consults it — never eagerly, never
         // twice. (a) grapheme mode with overlap (snap sites galore)
         // realizes no word level; (b) word mode with overlap realizes it
@@ -3229,11 +3199,10 @@ mod tests {
         );
         assert_eq!(zero_word, zero_grapheme);
 
-        // The grapheme-mode cost is unchanged by the feature existing:
-        // the same call the pre-#47 pins ran builds the same levels —
-        // the word-bounds walk is behind the mode flag, not in the
-        // grapheme path (the whole-document-budget pin above continues
-        // to hold: zero builds).
+        // Grapheme-mode cost is unchanged by word mode existing: the same call
+        // builds the same levels — the word-bounds walk is behind the mode
+        // flag, not in the grapheme path (the whole-document-budget pin above
+        // continues to hold: zero builds).
         build_seam::reset();
         let _ = super::chunk_hierarchical(text, 70, None, 0, OverlapBoundary::Grapheme);
         assert_eq!(build_seam::levels_built(), 0);
@@ -3246,7 +3215,7 @@ mod tests {
         );
     }
 
-    // ---- The lazy levels (#30): seam-counted structural pins. The
+    // ---- lazy levels: seam-counted structural pins. The
     // differential sweep above pins lazy == eager output; these pin the
     // laziness itself: which levels a call builds, how often, and
     // whether the grapheme bitmap is built at all, through the
@@ -3254,14 +3223,14 @@ mod tests {
 
     #[test]
     fn whole_document_budget_builds_no_levels_and_no_grapheme_index() {
-        // The issue's own headline cell: a single-chunk budget
-        // (`max_chars >= total`) pays no level walk at all: the eager
-        // spelling built all three default levels (and the grapheme
-        // bitmap, via the pre-loop cut filter) before the loop's first
-        // iteration could take its own `remaining <= max_chars` exit,
-        // ~176 ms and ~45 MiB over a 6 MiB document for levels that
-        // supplied zero cuts. Every hierarchy spelling of the same call
-        // is equally lazy: default, custom literal, and None-spliced.
+        // Headline laziness case: a single-chunk budget (`max_chars >= total`)
+        // pays no level walk at all: eager construction would build all three
+        // default levels (and the grapheme bitmap, via the pre-loop cut filter)
+        // before the loop's first iteration could take its own
+        // `remaining <= max_chars` exit (~176 ms and ~45 MiB over a 6 MiB
+        // document for levels that supply zero cuts). Every hierarchy spelling
+        // of the same call is equally lazy: default, custom literal, and
+        // None-spliced.
         let text = "Para one.\n\nPara two.\n\nPara three.\n\nPara four.";
         let total = text.chars().count();
         for seps in [
@@ -3805,10 +3774,10 @@ mod tests {
 
     #[test]
     fn overlapped_chunk_is_never_strictly_inside_its_predecessor() {
-        // #83's hierarchical shape, pinned: the snapped start used to
-        // resolve back to the same cut, emitting (2, 4) strictly inside
-        // (0, 4). The decline-the-snap lookahead now drops the overlap for
-        // exactly that transition (start = cut.1).
+        // Pinned non-containment shape: a snapped start that would resolve
+        // back to the same cut — emitting (2, 4) strictly inside (0, 4) — is
+        // rejected by the decline-the-snap lookahead, which drops the overlap
+        // for that transition (start = cut.1).
         assert_eq!(
             chunk_hierarchical("aaa bbbbbbbb", 5, None, 2),
             vec![(0, 4), (4, 9), (7, 12)]
@@ -3855,7 +3824,7 @@ mod tests {
         // priority order: the first slot with ANY verdict wins), and
         // the untrimmed final push emits the chunk. The oracle runs the
         // bare search and must agree — the residual is the machine's
-        // own precedence, not a #63 regression.
+        // own precedence, not a heading-level regression.
         let seps: &[Option<&str>] = &[None, Some("#")];
         for overlap in [0usize, 850] {
             let new = super::chunk_hierarchical(

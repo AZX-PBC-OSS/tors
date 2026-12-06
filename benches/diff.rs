@@ -7,9 +7,7 @@
 //! (the difflib race).
 //!
 //! Corpus shapes, both built from the shared prose recipe in
-//! `benches/common/mod.rs` (byte-identical to `tests/reference.py`'s — the
-//! constants the two sides share are pinned by
-//! `tests/test_bench_corpus_parity.py`):
+//! `benches/common/mod.rs` (matching `tests/reference.py`):
 //!
 //! - `near-identical`: the prose corpus vs itself with six scattered
 //!   line-level edits (four word-swapped replacement lines, one deleted

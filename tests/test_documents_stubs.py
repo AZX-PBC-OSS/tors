@@ -381,12 +381,9 @@ def _stub_class(path: Path, name: str) -> ast.ClassDef:
 
 
 def test_the_payload_classes_report_the_family_module() -> None:
-    """Finding 12's pin: every type the native module exposes reports the
-    extension module's family (`__module__ == '_tors_documents'`,
-    matching NeedsOcrError, which always did) — pre-fix the pyclasses
-    reported `builtins` (pyo3's default with no `module=`): a class the
-    repl prints as `builtins.PageGeometry`, an unpicklable-looking
-    family beside its own exception."""
+    """Every type the native module exposes reports the extension module's
+    family (`__module__ == '_tors_documents'`, matching NeedsOcrError),
+    never pyo3's default `builtins`."""
     from tors_documents import _tors_documents as native
 
     exposed = {

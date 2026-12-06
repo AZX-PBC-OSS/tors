@@ -109,7 +109,7 @@ fn lines(text: &str) -> Vec<Line<'_>> {
 /// (3+), `indent` (0-3 leading ASCII spaces, stripped from content lines),
 /// and `language`.
 ///
-/// `pub(crate)` since #63: `chunk_hierarchical_impl`'s heading-level scan
+/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
 /// reuses this exact CommonMark §4.5 state machine to keep heading-shaped
 /// lines inside fenced code blocks from cutting (`# comment` inside a
 /// fence is code, not a heading).
@@ -126,7 +126,7 @@ pub(crate) struct OpenFence {
 /// contain anything): a line that looks like a fence but violates this is
 /// ordinary content, not an opener.
 ///
-/// `pub(crate)` since #63: `chunk_hierarchical_impl`'s heading-level scan
+/// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
 /// reuses this exact CommonMark §4.5 predicate (see [`OpenFence`]).
 pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence> {
     let indent = line.chars().take_while(|&c| c == ' ').count().min(3);
@@ -168,8 +168,7 @@ pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence> {
 /// like `` "```\r" `` needs `\r` treated as trailing blank here or every
 /// CRLF document would fail to close its fences at all.
 ///
-/// `pub(crate)` since #63: the heading-level scan's twin (see
-/// [`match_open_fence`]).
+/// `pub(crate)`: the heading-level scan's twin (see [`match_open_fence`]).
 pub(crate) fn is_closing_fence(line: &str, open: &OpenFence) -> bool {
     let indent = line.chars().take_while(|&c| c == ' ').count().min(3);
     if line.chars().take(indent).any(|c| c != ' ') {

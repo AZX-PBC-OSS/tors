@@ -60,9 +60,8 @@ default-features = false
 # module on the feature that owns its dependencies, so the whole surface the
 # targets reach has to be named here. Without `documents` the document-parsing
 # surface (documents_impl/pdf_impl/gfm_strip_impl) is cfg-gated out of every
-# fuzz binary, unreachable from any target — the red-team finding behind the
-# documents_markdown/gfm_strip targets. The engines compile into every
-# target's binary (cargo features are crate-wide, not per-target), the same
+# fuzz binary, unreachable from `documents_markdown`/`gfm_strip`. The engines
+# compile into every target's binary (cargo features are crate-wide, not per-target), the same
 # lean-base trade the tors-documents payload wheel makes in the opposite
 # direction.
 features = ["full", "documents"]
@@ -434,6 +433,20 @@ bench = false
 [[bin]]
 name = "documents_inspect"
 path = "fuzz_targets/documents_inspect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzzy"
+path = "fuzz_targets/fuzzy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "documents_nonpdf"
+path = "fuzz_targets/documents_nonpdf.rs"
 test = false
 doc = false
 bench = false

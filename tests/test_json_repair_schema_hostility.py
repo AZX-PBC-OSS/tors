@@ -184,6 +184,7 @@ class TestSharedReferenceNodeCap:
     cap never gets a chance to fire on it — pinned so neither bound can
     regress to a hang or a stack overflow."""
 
+    @pytest.mark.timing
     def test_the_reported_shared_list_repro_refuses_quickly(self) -> None:
         x = None
         for _ in range(48):
@@ -198,6 +199,7 @@ class TestSharedReferenceNodeCap:
         # pass-on-first-clean, measured ~0.2s, ceiling 5s.
         assert_bounded(fire, 5.0, samples=3, label="the shared-list refusal")
 
+    @pytest.mark.timing
     def test_shared_dict_refs_refuse_the_same_way(self) -> None:
         # The dict branch composes with its own mutation-snapshot fix: the
         # counter rides past the snapshot, per VISIT, so the same 2^n
@@ -218,6 +220,7 @@ class TestSharedReferenceNodeCap:
         with pytest.raises(ValueError, match="recursion depth"):
             repair_json("{}", schema={"enum": x})
 
+    @pytest.mark.timing
     def test_a_legitimately_large_flat_schema_still_converts(self) -> None:
         # The ceiling's other side, at the same node count the exponential
         # cannot fake: ~1.9M real leaves (plus their containers) under the

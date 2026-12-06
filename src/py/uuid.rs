@@ -1,6 +1,6 @@
 //! `tors.uuid7_timestamp_ms`, `tors.uuid_version`, `tors.uuid_parse`:
-//! the pyo3 bindings of the UUIDv7 helper trio (issue #54), the pure-Rust
-//! cores in `crate::uuid_impl`.
+//! the pyo3 bindings of the UUIDv7 helper trio, with pure-Rust cores in
+//! `crate::uuid_impl`.
 //!
 //! # GIL shape (the honest sizing, pinned)
 //!

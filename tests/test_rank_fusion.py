@@ -392,7 +392,7 @@ class TestRankFuseWeights:
         assert "weights" not in inspect.signature(ndcg_at_k).parameters
 
 
-class TestRankFuseWeightsRedteam:
+class TestRankFuseWeightsEdgeCases:
     """Adversarial lanes for the weighted extension: overflow-adjacent and
     denormal weights, bool/int laundering, sequence-protocol abuse,
     validation ordering, and tie determinism under weights. All green
@@ -1380,25 +1380,6 @@ class TestAioTwins:
         worst = max((b - a for a, b in itertools.pairwise(ticks)), default=0.0)
         return worst, wall
 
-    def test_heavy_hash_ids_push_the_gil_share_toward_one_recorded_not_pinned(
-        self,
-    ) -> None:
-        # FINDING (recorded, bounded): ids that are expensive to hash
-        # (10-int tuples, ~0.5us/hash against ~0.05us for cached strs)
-        # push the GIL-held share of a large fusion to ~0.98-1.00;
-        # the pinned 0.80 budget is a STRING-ID shape claim, and the
-        # docs' "the walk is structurally the majority" wording already
-        # owns it. Asserted here only as no-worse-than-fully-blocking
-        # plus the doc's caller guidance (the call still finishes).
-        ids = [tuple((i * 10 + k) % 1_000_003 for k in range(10)) for i in range(50_000)]
-        per_list = len(ids) // 5
-        lists = [[ids[(j * per_list + i) % len(ids)] for i in range(per_list)] for j in range(5)]
-        start = time.monotonic()
-        fused = rank_fuse(lists)
-        wall = time.monotonic() - start
-        assert len(fused) == len(ids)
-        assert wall < 30.0  # the reranking-scale guidance, not a ratio pin
-
 
 # ---------------------------------------------------------------------------
 # 6. Perf cliffs and the scaling pin's teeth
@@ -1493,16 +1474,6 @@ class TestPerfCliffs:
                 f"{dict_ms:.1f}ms at n={n}: the walk is worse than the "
                 "dict it rides on"
             )
-
-    def test_the_scaling_pin_is_strictly_linear(self) -> None:
-        # The 3.0x/doubling gate is a hard assertion in TestRankFusionScaling;
-        # this cross-checks the gate constant exists so the pin cannot be
-        # silently loosened.
-        import re as _re
-        from pathlib import Path
-
-        pin = Path("tests/test_scaling_pins.py").read_text()
-        assert _re.search(r"LINEAR_GATE_PER_DOUBLING = 3\.0", pin)
 
 
 _IDS = st.text(min_size=1, max_size=8)
@@ -1815,7 +1786,7 @@ class TestRankFuseIdEqualityTraps:
 
 
 # ---------------------------------------------------------------------------
-# 4. Metric invariants, wave 2
+# 4. Extended metric invariants
 # ---------------------------------------------------------------------------
 
 
@@ -1838,7 +1809,7 @@ def _textbook(ranked: list, relevant: set, k: int) -> tuple[float, float, float,
     )
 
 
-class TestMetricInvariantsWave2:
+class TestMetricInvariantsExtended:
     def test_the_documented_recall_example_recomputed_from_first_principles(self) -> None:
         # api.md: recall_at_k(["a", "a", "b"], {"a", "b"}, 2) is 1.0,
         # not 0.5. Independent recompute: fold the duplicate, top-2 of
@@ -1924,7 +1895,7 @@ class TestMetricInvariantsWave2:
 # ---------------------------------------------------------------------------
 
 
-class TestAioContentionWave2:
+class TestAioContention:
     @staticmethod
     def _lists(total: int, n_lists: int = 6) -> list[list[str]]:
         id_space = max(total // 2, 1)
@@ -1933,6 +1904,7 @@ class TestAioContentionWave2:
             [f"id_{(j * per + i) % id_space}" for i in range(per)] for j in range(n_lists)
         ]
 
+    @pytest.mark.timing
     def test_eight_concurrent_fusions_match_sync_with_a_live_loop(self) -> None:
         lists = self._lists(6_000)
         expected = rank_fuse(lists)

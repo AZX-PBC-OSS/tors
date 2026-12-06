@@ -258,7 +258,7 @@ class TestScoreInvariantTorture:
         assert c == pytest.approx(a, abs=1e-9)  # WLCS symmetric, denominator differs
 
 
-class TestGroundingCoverageWave2:
+class TestGroundingCoverageEdgeCases:
     def test_asymmetry_pinned_numerically(self):
         """coverage(source, text) normalizes by the SOURCE; swapped operands
         give a different number (recall of a different denominator).  The

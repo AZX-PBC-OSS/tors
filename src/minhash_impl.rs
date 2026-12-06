@@ -346,12 +346,8 @@ pub(crate) const SHINGLE_SWEEP_BUDGET: u128 = 1 << 26;
 /// never fires on the no-knob path and no token is ever dropped or added.
 /// This spelling walks `&str` slices with zero allocation, so the
 /// huge-window short-circuit holds only the interpreter + input string
-/// resident. The CI #74 memory saga ended with the finding that the
-/// ~570-615MB readings once attributed to a glibc RSS peak were a
-/// workload-invariant `resource.getrusage` fiction on the ubuntu runners
-/// (true peaks ~15-38MB by `/proc` VmHWM; no retaining allocation exists)
-/// -- the gate in `tests/test_minhash.py` now reads the kernel high-water
-/// mark, and this zero-alloc spelling is what it pins.
+/// resident (verified via `/proc/self/status` VmHWM in `tests/test_minhash.py`,
+/// avoiding `resource.getrusage` watermark artifacts).
 fn token_count_up_to(text: &str, limit: usize) -> usize {
     if limit == 0 {
         return 0;

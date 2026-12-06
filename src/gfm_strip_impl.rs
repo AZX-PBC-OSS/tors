@@ -942,18 +942,13 @@ fn find_equal_run(runs: &[(usize, Vec<usize>)], from: usize, len: usize) -> Opti
 
 /// The recursion-depth cap for [`strip_emphasis_and_links`]: the inline
 /// pass recurses once per nesting level of a link label, an image label,
-/// or emphasis content, and that recursion is otherwise unbounded.
-/// Measured (PR #27 red-team follow-up): a docx whose
-/// paragraph text is `[[[…]]()…]()` ~30,000 deep (~120 KB) drove it into
-/// a stack overflow: SIGSEGV, exit -11, uncatchable in any binding (the
-/// recursion runs on the caller's stack, whatever thread that is). 256 is
-/// the document engines' own nesting convention, adopted for the same
-/// role here: anydoc caps XML depth at 256, and office_oxide 0.1.10's
-/// `MAX_NESTING_DEPTH` is 256: empirically calibrated by its authors
-/// against a dedicated 16 MB parse stack (their table: the release cliff
-/// is 3,000-4,000 levels there, 512-1,024 on a bare 2 MiB thread). This
-/// pass has no dedicated stack, so 256 carries the same 2x margin against
-/// the 2 MiB figure while sitting far past any real engine output (no
+/// or emphasis content, and that recursion is otherwise unbounded: a docx
+/// whose paragraph text is `[[[…]]()…]()` ~30,000 deep (~120 KB) drives
+/// it into a stack overflow (SIGSEGV, uncatchable in any binding) because
+/// the recursion runs on the caller's stack. 256 is the document engines'
+/// own nesting convention, adopted for the same role here: anydoc and
+/// office_oxide both cap XML nesting depth at 256 (calibrated against a
+/// 2 MiB thread stack), sitting far past any real engine output (no
 /// engine nests labels more than 2-3 deep: the module docs' input
 /// contract). Past the cap the remainder degrades to literal text (see
 /// [`strip_emphasis_and_links_at_depth`]).
@@ -1993,17 +1988,11 @@ mod tests {
 
     #[test]
     fn a_line_of_increasing_backtick_runs_strips_byte_identically_and_linearly() {
-        // The reported O(n²) shape (issue #111), end to end: backtick runs
+        // Pathological O(n²) backtick shape, end to end: backtick runs
         // of length 1..=12, each followed by a letter — every run an exact
-        // closer candidate for every earlier opener of the same length, so
-        // the pre-index lifter rescanned to end-of-line per opener. The
-        // bytes are pinned to the pre-fix engine output (the line passes
-        // through verbatim: no run finds a later partner at the same
-        // length) so the linearization cannot quietly change them, and the
-        // strip of 4,000 runs (~8 MB of line) sits under a generous wall
-        // budget the old code cannot meet (measured pre-fix: 4x per
-        // doubling, ~0.6 s at 400 runs in the full documents pipeline —
-        // the rescan alone is ~16 G steps here, quadratic from there; the
+        // closer candidate for every earlier opener of the same length. The
+        // line passes through verbatim (no run finds a later partner at the
+        // same length), and stripping 4,000 runs (~8 MB of line) stays linear.
         // budget only has to separate those curves).
         let line: String = (1..=12).map(|k| "`".repeat(k) + "x").collect();
         assert_eq!(strip(&line), format!("{line}\n"));

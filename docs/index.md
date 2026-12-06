@@ -62,6 +62,8 @@ actually return.
   cases, and examples.
 - [Documents](documents.md): PDF/Office/HTML extraction, the engine matrix,
   and the second wheel.
+- [Node and Bun (WASM)](wasm.md): `@azx-pbc/tors`, the WebAssembly build of
+  the redaction, scrubbing, and folding cores.
 - [Async use](async.md): `tors.aio` and when to reach for it.
 - [Performance](performance.md): the measured GIL, wall-time, and throughput
   tables.
@@ -76,6 +78,8 @@ Worked, end-to-end pipelines composing several functions together:
 
 - [Ingesting a real document](recipe-ingest.md): arbitrary bytes to clean,
   chunked text.
+- [Evidence-grounded extraction with page coordinates](recipe-evidence.md):
+  bounding boxes, tables, page labels, security, and office/HTML structure.
 - [A lightweight retrieval/reranking pipeline](recipe-retrieval.md): a
   small-corpus, no-embeddings search pipeline.
 - [Chunking threads and transcripts](recipe-transcripts.md): chat threads and

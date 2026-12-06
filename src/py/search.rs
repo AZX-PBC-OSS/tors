@@ -217,8 +217,8 @@ pub fn find_patterns_iter(
 /// Output ceiling (`search_impl::MAX_OUTPUT_BYTES`, docs/api.md): the
 /// spliced output's byte size is computed before anything is allocated
 /// and refused past the documented 32 MiB ceiling with a catchable
-/// `ValueError` naming the size (the short-key-huge-value amplification,
-/// issue #114); a sub-ceiling allocator refusal is the same catchable
+/// `ValueError` naming the size (bounding short-key-huge-value
+/// amplification); a sub-ceiling allocator refusal is the same catchable
 /// error (`try_reserve`, never an abort). The ceiling precedes the
 /// identity contract's borrowed return, so an over-ceiling identity
 /// replace raises too (documented price); the masked spelling is

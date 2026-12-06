@@ -2121,3 +2121,51 @@ class TestHostileReprAndNanSharing:
         nan_a, nan_b = float("nan"), float("nan")
         shared: list[Any] = [1]
         _assert_parity({nan_a: shared, nan_b: shared})
+
+
+class TestNanKeyParity:
+    """Distinct NaN keys never compare equal, so delegated timsort order
+    depends on insertion order; ``content_hash`` matches ``json.dumps``
+    byte-for-byte for every ordering, while NaN-free dicts remain
+    insertion-order invariant."""
+
+    def test_each_nan_key_ordering_hashes_exactly_as_the_json_oracle_spells_it(self) -> None:
+        n = float("nan")
+        for obj in (
+            {n: 0, 1: 1},
+            {1: 1, n: 0},
+            {n: 0, 1: 1, 2: 3},
+            {2: 3, 1: 1, n: 0},
+            {n: 0, 2.5: "x"},
+            {2.5: "x", n: 0},
+        ):
+            assert content_hash(obj) == _oracle(obj), obj
+
+    def test_a_nan_key_mixed_with_str_keys_raises_the_sort_error_on_both_sides(self) -> None:
+        n = float("nan")
+        for obj in ({n: 0, "a": 1}, {"a": 1, n: 0}):
+            with pytest.raises(TypeError):
+                content_hash(obj)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                _oracle(obj)
+
+    def test_distinct_nan_keys_can_coexist_and_hash_like_the_oracle(self) -> None:
+        nan_a = float("nan")
+        nan_b = float("nan")
+        assert nan_a != nan_b
+        obj = {nan_a: "first", nan_b: "second"}
+        assert len(obj) == 2
+        assert content_hash(obj) == _oracle(obj)
+
+    def test_non_nan_keys_keep_the_any_order_same_hash_promise(self) -> None:
+        for a, b in (
+            ({1: "x", 2: "y", 10: "z"}, {10: "z", 2: "y", 1: "x"}),
+            ({"a": "x", "b": "y", "c": "z"}, {"c": "z", "b": "y", "a": "x"}),
+            ({1.5: "x", 0.5: "y"}, {0.5: "y", 1.5: "x"}),
+        ):
+            assert content_hash(a) == content_hash(b) == _oracle(a), (a, b)
+
+    def test_equal_nan_values_hash_like_the_oracle_too(self) -> None:
+        a = {"k": float("nan")}
+        b = {"k": float("nan")}
+        assert content_hash(a) == content_hash(b) == _oracle(a)

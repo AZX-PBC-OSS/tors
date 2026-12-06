@@ -430,7 +430,7 @@ pub fn pdf_page_count(
 /// all, or the page sits before the tree's first range (gaps exist only
 /// there; the list is always the page count long, page order) — and is
 /// the caller's fabricate-an-ordinal signal: no label is ever
-/// fabricated here (the #207 law). A declared label is always `Some`,
+/// fabricated here. A declared label is always `Some`,
 /// including the empty string: a styleless range (`/S` absent) with no
 /// prefix declares the empty label, and a styleless range WITH a prefix
 /// yields that same string for every page it covers (constant labels, a
@@ -1404,7 +1404,10 @@ impl PageGeometry {
     pages = None,
     max_bytes = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn page_layout(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -1526,8 +1529,8 @@ impl TextSpan {
     /// The run's own content rotation in degrees — non-zero means the
     /// box is the engine's flattened approximation and MUST NOT be used
     /// as a highlight box (transposed or mis-anchored at every non-zero
-    /// content rotation, on any page). Verified NOT to cover vertical
-    /// writing (T9, probed): a WMode-1 run (tategaki) carries
+    /// content rotation, on any page). Note that this does not cover
+    /// vertical writing: a WMode-1 run (tategaki) carries
     /// `rotation_degrees == 0` — the angle is the text matrix's, the
     /// writing mode plays no part in it — while its box is the flattened
     /// fiction at its worst (the vertical advance flattened onto x as a
@@ -1812,8 +1815,8 @@ impl PageLayout {
         // each list formatted via its class's own Python shape — never the
         // Rust Debug of the inner structs (`LayoutSpan { … }` is not a
         // shape a Python consumer recognizes) — through the ONE capped
-        // list renderer (finding 14: an uncapped repr printed every
-        // element; a 4,288-char page's repr was 511,468 chars — the repr
+        // list renderer (an uncapped repr printed every element;
+        // a 4,288-char page's repr was 511,468 chars — the repr
         // of a container is a shape preview, not a serialization).
         format!(
             "PageLayout(page_index={}, format={:?}, geometry={}, spans={}, lines={}, images={})",
@@ -1835,8 +1838,8 @@ impl PageLayout {
 /// backend=None, pages=None, max_bytes=None) -> list[PageTables]` (or
 /// `page_tables(data=...)`): the per-cell table-box probe — one entry per
 /// selected page, the page's detected tables with per-cell text and boxes,
-/// all in the page's declared render space. Builds on #203 (`page_layout`):
-/// the SAME render space, the SAME transform, the SAME spine.
+/// all in the page's declared render space. Builds on `page_layout`:
+/// the same render space, the same transform, the same spine.
 ///
 /// The boxes: every `Some` bbox rides the one forward rule
 /// (`map_box_forward` — translate to the visible box, rotate, swap), the
@@ -1926,7 +1929,10 @@ impl PageLayout {
     pages = None,
     max_bytes = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn page_tables(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -2317,27 +2323,27 @@ impl PageTables {
 
 /// `tors.documents.page_images(path=None, data=None, format=None,
 /// password=None, backend=None, pages=None, max_bytes=None, decode=None,
-/// max_image_bytes=None) -> list[PageImagesData]`: the image-bytes probe
-/// (issue #205) — per unit of the resolved format's geometry lane, the
-/// unit's geometry plus — PDF pages only — the page's image handles
-/// (the unfiltered Phase-1 walk: no 8×8 gate, no max-pixels filter,
-/// paint order; NEVER `extract_images`, which silently drops sub-8×8
-/// images and swallows per-image decode errors) with each image's
-/// evidence, and — only under `decode` — the bytes behind the handles.
+/// max_image_bytes=None) -> list[PageImagesData]`: per unit of the
+/// resolved format's geometry lane, the unit's geometry plus — PDF pages
+/// only — the page's image handles (unfiltered walk: no 8×8 gate, no
+/// max-pixels filter, paint order; never `extract_images`, which silently
+/// drops sub-8×8 images and swallows per-image decode errors) with each
+/// image's evidence, and — only under `decode` — the bytes behind the
+/// handles.
 ///
 /// The entry (per image): `bbox` (the mapped box, the same
 /// `map_box_forward` call `page_layout` gives its image boxes — image
 /// handles are always raw user space; `None` when the page's box cannot
-/// be read: [R11], the bytes must not drop for a frame reason),
-/// `width_px`/`height_px` (the DICTIONARY's), `rotation_degrees` (the
+/// be read so image bytes are never dropped for a frame error),
+/// `width_px`/`height_px` (the dictionary's), `rotation_degrees` (the
 /// CTM angle, evidence not an instruction), `paint_order` (the
-/// page-local identity — the same order `page_layout`'s `images` list),
+/// page-local identity — the same order as `page_layout`'s `images` list),
 /// `color_space` + `color_space_declared` + `indexed_base`,
-/// `bits_per_component` (the DICTIONARY's — R22), `byte_size_compressed`,
-/// `filters` (spelled, outermost first, `Other(k)` keeping its raw name
-/// — R20), `is_inline`, and `data` — the ALWAYS-PRESENT four-arm sum
-/// (R6/F9): `kind == "not_requested"` (no decode asked, or a
-/// containers-only selection left this image out — `filters` say which)
+/// `bits_per_component` (the dictionary's), `byte_size_compressed`,
+/// `filters` (spelled, outermost first, unlisted filters keeping their raw
+/// PDF name), `is_inline`, and `data` — the always-present four-arm sum:
+/// `kind == "not_requested"` (no decode asked, or a containers-only
+/// selection left this image out — `filters` say which)
 /// | `"container"` (`bytes` + `container`: `"jpeg" | "jp2" |
 /// "j2k_codestream"`) | `"raw"` (decoded samples that describe
 /// themselves: `pixels`, the payload's own `width_px`/`height_px`/
@@ -2345,61 +2351,54 @@ impl PageTables {
 /// `samples_are_raw`, `decode_folded_in`, `icc`, `ccitt`) | `"error"`
 /// (`error_kind`: `"decode" | "unsupported" | "size_cap"`, `message`,
 /// and `scope`/`limit_bytes`/`needed_bytes` for a size cap). Every arm
-/// getter is None unless `kind` names it (F9) — "no bytes" is never two
+/// getter is `None` unless `kind` names it — "no bytes" is never two
 /// different things.
 ///
-/// `decode` (R3 as amended): `None` = metadata only, decodes nothing;
+/// `decode`: `None` = metadata only, decodes nothing;
 /// `"container"` = decode, containers only — a DCT filter anywhere in
-/// the chain serves its container bytes via the engine's decode()
-/// passthrough (DECRYPTION INCLUDED — F1/R1: raw stream bytes are
-/// ciphertext on an unlocked encrypted PDF, and `raw_compressed_bytes()`
-/// never feeds this surface), a bare `/JPXDecode` stream serves its
-/// container sniffed from the stream's own bytes (the 12-byte JP2
-/// signature box → `"jp2"`, the SOC marker → `"j2k_codestream"`; the
-/// shipped build cannot decode JPX at all (R2, feature-gated) so the
-/// container is the only JPX content this surface can ever serve) —
-/// served ONLY when the image is inline or the document is unencrypted,
-/// else the typed `"unsupported"` error naming the cause (F1); anything
-/// else stays `not_requested`. `"pixels"` = decode every image to the
-/// engine's own classification: Raw — or the typed errors; on the
-/// shipped build a JBIG2/JPX decode is the engine's `Unsupported`
-/// verbatim (R2, feature-gated), a `rendering`/`jpeg2000` build decodes
-/// them (build-dependent, documented). Anything else is the pinned
+/// the chain serves its container bytes via the engine's `decode()`
+/// passthrough (decryption included: raw stream bytes are ciphertext on an
+/// unlocked encrypted PDF, and `raw_compressed_bytes()` never feeds this
+/// surface), a bare `/JPXDecode` stream serves its container sniffed from
+/// the stream's own bytes (the 12-byte JP2 signature box → `"jp2"`, the
+/// SOC marker → `"j2k_codestream"`; the default build cannot decode JPX at
+/// all so the container is the only JPX content it serves) — served only
+/// when the image is inline or the document is unencrypted, else the typed
+/// `"unsupported"` error naming the cause; anything else stays
+/// `not_requested`. `"pixels"` = decode every image to the engine's own
+/// classification: Raw — or the typed errors; on the default build a
+/// JBIG2/JPX decode surfaces the engine's `Unsupported` verbatim, while a
+/// `rendering`/`jpeg2000` build decodes them. Anything else raises
 /// `ValueError`.
 ///
-/// Caps (R7): 256 MiB per image (the chain-aware pre-decode estimate —
+/// Caps: 256 MiB per image (the chain-aware pre-decode estimate —
 /// the container's own size for a DCT chain, the packed bits for CCITT,
 /// the unpacked one-byte-per-component arithmetic otherwise, the base's
 /// components for Indexed), 512 MiB per call cumulative (estimates
 /// checked before each decode, actuals accumulated after), the over-cap
 /// image a typed `size_cap` entry (`scope: "image" | "call"`,
-/// `limit_bytes`, `needed_bytes`) — refused, NEVER truncated (a
-/// truncated image is a wrong image with no marker). `max_image_bytes=`
-/// overrides the per-image ceiling; raising it past the ENGINE's
-/// env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
+/// `limit_bytes`, `needed_bytes`) — refused, never truncated.
+/// `max_image_bytes=` overrides the per-image ceiling; raising it past the
+/// engine's env-read `PDF_OXIDE_MAX_DECOMPRESS_MB` (the flate/unpack/Indexed
 /// ceilings it governs) cannot make the engine decode more — the
-/// over-ceiling refusal just moves into the engine's own error (F8).
+/// over-ceiling refusal moves into the engine's own error.
 ///
-/// Honesty laws (R8), stated where the engine leaves them: an image
-/// XObject with a missing or non-positive /Width·/Height yields NO
-/// handle at all (measured: 0 handles — this surface cannot see it); a
-/// Form-XObject subtree's error is dropped by the engine's own
-/// `if let Ok`; a missing or unparseable /ColorSpace reports
+/// Engine limitations: an image XObject with a missing or non-positive
+/// /Width·/Height yields no handle at all; a Form-XObject subtree's error
+/// is dropped by the engine; a missing or unparseable /ColorSpace reports
 /// `DeviceRGB` with `color_space_declared: false`. A caller who needs
 /// certainty about the paint count must compare `len(images)` with the
-/// render's — no completeness is provable beyond the three gaps above.
-/// A decode failure is a VISIBLE TYPED ENTRY (`data.kind == "error"`),
-/// siblings intact; a content-stream failure is `images: []` with the
-/// geometry intact (the engine's empty-on-error law — a scanned page is
-/// the same shape); a DOCX's images are real and are NOT served (the
-/// office row: `images: []` with `format` provenance — R24); the
-/// no-geometry formats answer one `geometry=None` entry.
+/// render's. A decode failure is a visible typed entry
+/// (`data.kind == "error"`), siblings intact; a content-stream failure is
+/// `images: []` with geometry intact; a DOCX's images are not served
+/// (`images: []` with `format` provenance); no-geometry formats return one
+/// `geometry=None` entry.
 ///
-/// The identity key (page_index, paint_order) pairs with `page_layout`'s
+/// The identity key `(page_index, paint_order)` pairs with `page_layout`'s
 /// `images` list — the two surfaces are separate opens over the bytes
-/// (nothing cached across them, R12): a changed file between the calls
-/// breaks the pairing. Bytes decode EVERY selected image of every
-/// selected page — there is no per-image selection in v1 (R12).
+/// (nothing cached across them): a changed file between calls breaks the
+/// pairing. Bytes decode every selected image of every selected page —
+/// there is no per-image selection.
 ///
 /// `format`/`password`/`backend`/`max_bytes`/`pages=` and the refusal
 /// order are `page_layout`'s exactly (the capability refusal under the
@@ -2425,7 +2424,10 @@ impl PageTables {
     decode = None,
     max_image_bytes = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn page_images(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -2492,7 +2494,7 @@ pub fn page_images(
         .collect())
 }
 
-/// The `decode=` argument's parse (R3): `None` → the handles-only mode;
+/// The `decode=` argument's parse: `None` → the handles-only mode;
 /// `"container"` / `"pixels"` the two decode modes. A non-str is a
 /// `TypeError` and a non-vocabulary str a `ValueError`, both naming the
 /// argument and repr'ing the value (parse_backend's convention).
@@ -2525,8 +2527,8 @@ fn parse_image_decode(decode: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_i
     }
 }
 
-/// The `max_image_bytes=` argument's parse (the per-image decode cap's
-/// override, R7): a positive int, `parse_max_bytes_on`'s type-vs-value
+/// The `max_image_bytes=` argument's parse (the per-image decode cap
+/// override): a positive int, `parse_max_bytes_on`'s type-vs-value
 /// convention, `ZeroRefusal::Binding` (a zero cap could never serve an
 /// image; refused at the parse, naming the argument).
 fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
@@ -2560,14 +2562,13 @@ fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult
 
 /// `tors.documents.page_text_chars(path=None, data=None, format=None,
 /// password=None, backend=None, pages=None, max_bytes=None) ->
-/// list[PageCharsData]`: the char-boxes probe (issue #206) — per unit of
-/// the resolved format's geometry lane, the unit's geometry plus — PDF
-/// pages only — the page's per-character boxes from the CACHED SPAN PARSE
-/// ONLY (`extract_spans` → `TextSpan::to_chars()` per span; never
-/// `extract_chars` as the source — it is raw-only and includes content
-/// the span path drops at the crop; R13: the span parse already runs the
-/// char extractor under the stamp, so this is the consistency choice, not
-/// a parse-independence one).
+/// list[PageCharsData]`: per unit of the resolved format's geometry lane,
+/// the unit's geometry plus — PDF pages only — the page's per-character
+/// boxes from the cached span parse only (`extract_spans` →
+/// `TextSpan::to_chars()` per span; never `extract_chars`, which is
+/// raw-only and includes content the span path drops at the crop; the
+/// span parse already runs the char extractor under the stamp, so this is
+/// the consistency choice).
 ///
 /// The char (per entry, a flat list in reading order — span order ×
 /// in-span order): `char` (one Unicode scalar — Python string indices,
@@ -2588,26 +2589,23 @@ fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult
 /// origins — drift ≈ the 0.5 pt tolerance + sub-point interpolation;
 /// `false` = the prefix-sum/uniform arm — the TJ-kerning drift class,
 /// bounded only by measurement: the engine folds Tc/Tw/Tz/TJ into the
-/// widths, so measured drift on every probe fixture is 0.000, and the
-/// analytic bound is `|Σ TJ adjustments before i| × font_size/1000` pt;
-/// a highlight box built from `x_measured: false` chars is APPROXIMATE).
-/// The flags are SPAN-CONSTANT (pinned); `x_measured` mirrors to_chars'
-/// OWN gate (R9), never `!offsets.is_empty()`.
+/// widths, so the analytic bound is `|Σ TJ adjustments before i| ×
+/// font_size/1000` pt; a highlight box built from `x_measured: false`
+/// chars is approximate). The flags are span-constant; `x_measured`
+/// mirrors `to_chars`' own gate, never `!offsets.is_empty()`.
 ///
-/// The R4 mirror fix: on a page whose rotation the engine applied to a
-/// span, the pass derives the chars from the span's UNMAPPED box and maps
-/// each char box forward — the mapped frame's glyph order runs
-/// right-to-left while to_chars prefix-sums left-to-right, so the
-/// unmapped derivation is the only one that lands the boxes where the
-/// render draws the ink (measured pre-fix: ~35 pt displaced, chars
-/// overlapping).
+/// On a page whose rotation the engine applied to a span, the pass
+/// derives the chars from the span's unmapped box and maps each char box
+/// forward — the mapped frame's glyph order runs right-to-left while
+/// `to_chars` prefix-sums left-to-right, so the unmapped derivation is
+/// the only one that lands the boxes where the render draws the ink.
 ///
 /// Failure semantics: a page whose box read fails is `geometry: None` +
-/// `chars: []` (no frame to map into — page_layout's law); a content
-/// parse failure is `chars: []`, geometry intact (the engine's
-/// empty-on-error law); office rows carry `chars: []` with `format`
-/// provenance (R24); the `pages=`/`backend=`/`password=`/`max_bytes=`
-/// contracts and the refusal order are `page_layout`'s exactly.
+/// `chars: []` (no frame to map into — `page_layout`'s law); a content
+/// parse failure is `chars: []`, geometry intact; office rows carry
+/// `chars: []` with `format` provenance; the
+/// `pages=`/`backend=`/`password=`/`max_bytes=` contracts and refusal
+/// order match `page_layout`.
 ///
 /// GIL model: page_tables' shape (the O(pages × chars) nested
 /// construction is the getters', on access, post-detach). ⚠ A malformed
@@ -2623,7 +2621,10 @@ fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult
     pages = None,
     max_bytes = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn page_text_chars(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -2710,8 +2711,8 @@ impl PageImagesData {
 
     /// The page's declared render box (the `page_geometry` entry): `None`
     /// where the page's box cannot be read or declares no positive
-    /// extent — the images are STILL enumerated ([R11]: the bytes must
-    /// not drop for a frame reason), their `bbox` None.
+    /// extent — images are still enumerated so bytes are not dropped for
+    /// a frame reason, with their `bbox` set to `None`.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
         self.inner.geometry.map(|box_| PageGeometry {
@@ -2890,9 +2891,9 @@ impl PageImageEntry {
     /// The image's axis-aligned box, `(x, y, w, h)`: points, bottom-left
     /// origin of the page's render space — the same mapped box
     /// `page_layout`'s `ImageBox` carries. `None` when the page has no
-    /// USABLE frame to map into — the box cannot be read, or it declares
-    /// a degenerate (zero/non-finite) extent ([R11]: the bytes are still
-    /// served either way; only the BOX is frame-gated).
+    /// usable frame to map into — the box cannot be read, or it declares
+    /// a degenerate (zero/non-finite) extent (image bytes are still
+    /// served either way; only the box is frame-gated).
     #[getter]
     fn bbox(&self) -> Option<(f32, f32, f32, f32)> {
         self.inner.bbox
@@ -2935,7 +2936,7 @@ impl PageImageEntry {
         &self.inner.color_space
     }
 
-    /// Whether the resolved color space is engine-verified (R8): the
+    /// Whether the resolved color space is engine-verified: the
     /// engine falls back to `DeviceRGB` when a dictionary's /ColorSpace
     /// is absent or unparseable (and decode() then fails on that same
     /// dictionary), so a `DeviceRGB` entry whose decode was not attempted
@@ -2954,7 +2955,7 @@ impl PageImageEntry {
         self.inner.indexed_base.clone()
     }
 
-    /// /BitsPerComponent — the DICTIONARY's value (R22); the decoded
+    /// /BitsPerComponent — the dictionary's value; the decoded
     /// buffer's own depth rides `data` (a consumer computing a stride
     /// from this field's 16 would read an 8-byte buffer).
     #[getter]
@@ -2970,7 +2971,7 @@ impl PageImageEntry {
     }
 
     /// The filter chain, outermost first, spelled (`"FlateDecode"`, …);
-    /// an unlisted filter keeps its raw PDF name (R20).
+    /// an unlisted filter keeps its raw PDF name.
     #[getter]
     fn filters(&self) -> Vec<String> {
         self.inner.filters.clone()
@@ -2982,7 +2983,7 @@ impl PageImageEntry {
         self.inner.is_inline
     }
 
-    /// The decode result — the ALWAYS-PRESENT four-arm sum (R6/F9):
+    /// The decode result — the always-present four-arm sum:
     /// `kind` is `"not_requested" | "container" | "raw" | "error"` and
     /// every other getter is None unless `kind` names it. A fresh native
     /// object per access — a clone of the entry's own arm (the
@@ -3006,9 +3007,9 @@ impl PageImageEntry {
 }
 
 /// The opt-in decode result ([`PageImageEntry.data`]): the always-present
-/// four-arm sum (R6). `kind` discriminates (`"not_requested" |
-/// "container" | "raw" | "error"`); every arm getter is None unless
-/// `kind` names it (F9) — "no bytes" is never two different things.
+/// four-arm sum. `kind` discriminates (`"not_requested" | "container" |
+/// "raw" | "error"`); every arm getter is None unless `kind` names it —
+/// "no bytes" is never two different things.
 ///
 /// Exposed DIRECTLY; `==` is structural (the whole arm).
 #[pyclass(module = "_tors_documents")]
@@ -3022,9 +3023,9 @@ impl ImageBytes {
     /// selection left this image out — the entry's `filters` say which),
     /// `"container"` (the container bytes: the engine's decode()
     /// passthrough — decryption included; `"jp2"`/`"j2k_codestream"` for
-    /// a bare JPX stream, F1's sniff), `"raw"` (decoded samples that
-    /// describe themselves), or `"error"` (a typed refusal: decode,
-    /// unsupported, or size cap).
+    /// a bare JPX stream), `"raw"` (decoded samples that describe
+    /// themselves), or `"error"` (a typed refusal: decode, unsupported,
+    /// or size cap).
     #[getter]
     fn kind(&self) -> &str {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3036,7 +3037,7 @@ impl ImageBytes {
         }
     }
 
-    /// The container bytes — None unless `kind == "container"` (F9).
+    /// The container bytes — None unless `kind == "container"`.
     /// Each access COPIES the bytes into a fresh Python object (no
     /// aliasing, no caching: the getters are pure functions of the arm,
     /// and a caller mutating the returned `bytes` can never reach the
@@ -3052,7 +3053,7 @@ impl ImageBytes {
     }
 
     /// What the container bytes are: `"jpeg" | "jp2" |
-    /// "j2k_codestream"` — None unless `kind == "container"` (F9).
+    /// "j2k_codestream"` — None unless `kind == "container"`.
     #[getter]
     fn container(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3073,7 +3074,7 @@ impl ImageBytes {
         }
     }
 
-    /// The sample bytes — None unless `kind == "raw"` (F9). Each access
+    /// The sample bytes — None unless `kind == "raw"`. Each access
     /// COPIES the pixels into a fresh Python object (no aliasing, no
     /// caching: the `bytes` getter's copy law).
     #[getter]
@@ -3134,9 +3135,9 @@ impl ImageBytes {
     }
 
     /// The engine's display tag for the buffer: `"rgb" | "grayscale" |
-    /// "cmyk"` — a 1/3/4-byte tag that can LIE about the stride (R16:
-    /// Lab → `"rgb"` over Lab samples; an `ICCBased(2)` → `"rgb"` over a
-    /// packed 2-component buffer): `components`/`bpc` are the honest
+    /// "cmyk"` — a 1/3/4-byte tag that can disagree with the actual stride
+    /// (e.g. Lab → `"rgb"` over Lab samples; `ICCBased(2)` → `"rgb"` over
+    /// a packed 2-component buffer): `components`/`bpc` are the true
     /// stride. None unless `kind == "raw"`.
     #[getter]
     fn pixel_format(&self) -> Option<&'static str> {
@@ -3159,7 +3160,7 @@ impl ImageBytes {
     }
 
     /// Whether the samples are still the values the image dictionary's
-    /// own entries are expressed in — TRUE is the COMMON case (R25: an
+    /// own entries are expressed in — `True` is the common case (an
     /// 8-bpc image with no non-default /Decode in a 1/3/4-component
     /// space keeps it; it means "nothing transformed this buffer", never
     /// "undecoded"). None unless `kind == "raw"`.
@@ -3175,10 +3176,9 @@ impl ImageBytes {
     }
 
     /// Whether a non-default `/Decode` array is already mapped into the
-    /// samples — strictly narrower than `!samples_are_raw` (R6's
-    /// un-collapsed pair): a consumer that applies `/Decode` itself
-    /// (separation-plate routing) must read this one. None unless
-    /// `kind == "raw"`.
+    /// samples — strictly narrower than `!samples_are_raw`: a consumer
+    /// that applies `/Decode` itself (separation-plate routing) must read
+    /// this one. None unless `kind == "raw"`.
     #[getter]
     fn decode_folded_in(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3190,10 +3190,10 @@ impl ImageBytes {
         }
     }
 
-    /// Whether an ICC profile rode the decode — NAME-ONLY (R23): the
-    /// profile's bytes are deliberately not carried (they can be hundreds
-    /// of KiB and are shared per document); the space is named by the
-    /// entry's `color_space`/`indexed_base`. None unless `kind == "raw"`.
+    /// Whether an ICC profile rode the decode — flag-only: the profile's
+    /// bytes are deliberately not carried (they can be hundreds of KiB
+    /// and are shared per document); the space is named by the entry's
+    /// `color_space`/`indexed_base`. None unless `kind == "raw"`.
     #[getter]
     fn icc(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3204,14 +3204,16 @@ impl ImageBytes {
     }
 
     /// The CCITT parameters the packed codestream cannot be decoded
-    /// without (R10/F6: the packed stream is served VERBATIM — the
-    /// consumer has no PDF to read /DecodeParms from): the tuple
-    /// `(k, columns, rows, black_is_1, end_of_line, encoded_byte_align,
-    /// end_of_block)` — all seven fields the engine carries; `rows` is
-    /// None when undeclared. None for every non-CCITT image and unless
-    /// `kind == "raw"`.
+    /// without (the packed stream is served verbatim — the consumer has
+    /// no PDF to read `/DecodeParms` from): the tuple `(k, columns, rows,
+    /// black_is_1, end_of_line, encoded_byte_align, end_of_block)` — all
+    /// seven fields the engine carries; `rows` is None when undeclared.
+    /// None for every non-CCITT image and unless `kind == "raw"`.
     #[getter]
-    #[allow(clippy::type_complexity)] // the seven params ride one tuple
+    #[expect(
+        clippy::type_complexity,
+        reason = "the seven CCITT decode parameters are returned as one flat Python tuple"
+    )]
     fn ccitt(&self) -> Option<(i64, u32, Option<u32>, bool, bool, bool, bool)> {
         use tors::pdf_impl::ImageBytes as IB;
         match &self.inner {
@@ -3236,7 +3238,7 @@ impl ImageBytes {
     /// cannot decode — retrying cannot fix it; the message is the
     /// engine's feature-naming string verbatim on the shipped build), or
     /// `"size_cap"` (this seam's ceiling refused BEFORE decoding — see
-    /// `scope`). None unless `kind == "error"` (F9).
+    /// `scope`). None unless `kind == "error"`.
     #[getter]
     fn error_kind(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3248,11 +3250,10 @@ impl ImageBytes {
         }
     }
 
-    /// The failure's message (the engine's own text, or the composed F1
+    /// The failure's message (the engine's own text, or the composed
     /// refusal for an encrypted image whose container cannot be served) —
-    /// None unless `kind == "error"`. The size-cap message names the
-    /// scope (finding 11: a call-scope refusal is not an image-size
-    /// story — the two ceilings are different sentences).
+    /// None unless `kind == "error"`. The size-cap message names its
+    /// scope (image vs. call).
     #[getter]
     fn message(&self) -> Option<String> {
         use tors::pdf_impl::ImageBytes as IB;
@@ -3394,8 +3395,8 @@ impl PageCharsData {
     }
 
     fn __repr__(&self) -> String {
-        // the capped list renderer (finding 14: an uncapped repr printed
-        // every char of the page — a 4,288-char page repr'd 511,468 chars)
+        // the capped list renderer (an uncapped repr printed every char
+        // of the page — a 4,288-char page repr'd 511,468 chars)
         format!(
             "PageCharsData(page_index={}, format={:?}, geometry={}, chars={})",
             self.inner.page_index,
@@ -3500,9 +3501,9 @@ impl TextChar {
 
 /// `tors.documents.document_structure(path, data=None, format=None,
 /// backend=None, max_bytes=None) -> DocumentStructure`: or
-/// `document_structure(data=...)`: the structure surface (issues
-/// #209/#210/#211) — one report whose resolved `format` discriminates and
-/// whose `payload` is exactly one of the three per-format structures:
+/// `document_structure(data=...)`: one report whose resolved `format`
+/// discriminates and whose `payload` is exactly one of the three
+/// per-format structures:
 ///
 /// - **docx** (`DocxStructure`): the body's blocks in document order from
 ///   the office_oxide RAW layer — headings (`level` clamped 1..=6 plus
@@ -3643,7 +3644,7 @@ pub fn document_structure(
     if let Some(refusal) = probe_structure_refusal(&source, format, backend) {
         return Err(document_error(py, refusal)?);
     }
-    // There is no password= parameter to parse (F25): no served format
+    // There is no password= parameter to parse: no served format
     // accepts one, and the core's own check keeps the Rust seam honest.
     // The zero value threads through (`parse_max_bytes_on`): the core's
     // sequenced check is this surface's zero refusal.
@@ -4677,27 +4678,18 @@ impl XlsxCell {
     fn value(&self, py: Python<'_>) -> Py<PyAny> {
         match &self.inner.value {
             None => py.None().into_any(),
-            Some(documents_impl::XlsxScalar::Bool(value)) => value
-                .into_pyobject(py)
-                .unwrap()
-                .as_any()
-                .clone()
-                .unbind()
-                .into_any(),
-            Some(documents_impl::XlsxScalar::Number(value)) => value
-                .into_pyobject(py)
-                .unwrap()
-                .as_any()
-                .clone()
-                .unbind()
-                .into_any(),
-            Some(documents_impl::XlsxScalar::Text(value)) => value
-                .into_pyobject(py)
-                .unwrap()
-                .as_any()
-                .clone()
-                .unbind()
-                .into_any(),
+            Some(documents_impl::XlsxScalar::Bool(value)) => {
+                let Ok(obj) = value.into_pyobject(py);
+                obj.to_owned().into_any().unbind()
+            }
+            Some(documents_impl::XlsxScalar::Number(value)) => {
+                let Ok(obj) = value.into_pyobject(py);
+                obj.into_any().unbind()
+            }
+            Some(documents_impl::XlsxScalar::Text(value)) => {
+                let Ok(obj) = value.into_pyobject(py);
+                obj.into_any().unbind()
+            }
         }
     }
 
@@ -5376,11 +5368,6 @@ pub fn pdf_link_uris(
 /// pages: validation and normalization) under the GIL, the whole
 /// read+sniff+convert pass under one `py.detach`, then the two-string
 /// tuple marshalling, O(output).
-// pyo3's #[pyfunction] needs the Python signature flat: one Rust
-// parameter per Python argument, no struct grouping possible, so the
-// Rust-side argument count is the Python surface's count by construction
-// (8 here: a caller-visible API shape, not a design smell).
-#[allow(clippy::too_many_arguments)]
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -5391,6 +5378,10 @@ pub fn pdf_link_uris(
     max_bytes = None,
     exclude_tags = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn to_markdown(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -5433,8 +5424,6 @@ pub fn to_markdown(
 ///
 /// Same arguments, same errors, same GIL model as `to_markdown` (the strip
 /// runs inside the same detached pass).
-// to_markdown's flat-signature rationale, verbatim.
-#[allow(clippy::too_many_arguments)]
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -5445,6 +5434,10 @@ pub fn to_markdown(
     max_bytes = None,
     exclude_tags = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn to_text(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -5503,7 +5496,10 @@ type CoreConvert = for<'a> fn(
 /// contract docstrings stay per-function: they are the surface callers
 /// read. (The argument count mirrors the two pyfunction signatures it
 /// marshals: see to_markdown's allow rationale.)
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared marshalling helper mirroring the flat to_markdown and to_text pyfunction signatures"
+)]
 fn convert(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -5847,8 +5843,7 @@ pub fn sniff(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Option<&'stati
 /// POSIX-only tool) as a `UnicodeEncodeError` about 'utf-8' that reads
 /// like a conversion bug in the document engine, and a NUL-bearing path
 /// as a plain `OSError` from the filesystem layer where CPython's own
-/// `open("a\0b")` raises `ValueError: embedded null byte` (all probed on
-/// the 0.5.0 wheel / the PR #27 red-team pass).
+/// `open("a\0b")` raises `ValueError: embedded null byte`.
 fn parse_path(path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
     let string = path.cast::<PyString>().map_err(|_| {
         PyTypeError::new_err(format!(
@@ -5952,11 +5947,10 @@ impl Source<'_> {
     /// `Some(limit)` is binding here, before a byte is read or copied,
     /// on every lane: the engine lane is unknowable before the
     /// container sniff that these very bytes feed, so an explicit budget
-    /// cannot wait for the lane to be known (the red-team findings:
-    /// `max_bytes=65536` on `/dev/zero` read forever because the ceiling
-    /// ran only post-read in the core, and a caller budgeting on a PDF
-    /// got the full parse: that lane never saw the
-    /// knob). `None` keeps the core's post-read 32 MiB check on the
+    /// cannot wait for the lane to be known (otherwise `max_bytes=65536`
+    /// on `/dev/zero` would read forever before a post-read check ran,
+    /// and a caller budgeting on a PDF would still get a full read).
+    /// `None` keeps the core's post-read 32 MiB check on the
     /// amplified lanes (anydoc, office_oxide, and now HTML, which
     /// measures ~23x input) exactly as before; the pdf lane runs no
     /// lane-specific policy, but reads under
@@ -6250,9 +6244,9 @@ fn refuse_over_ceiling(
     }
     // A zero LIMIT is never a size refusal: on the geometry surface the
     // zero value threads through to the core's sequenced value refusal
-    // (§6: after the capability and password-kind checks — the red-team
-    // probe had the binding's pre-emption masking the anydoc refusal on a
-    // docx), and on every other surface `parse_max_bytes` refuses zero
+    // (after the capability and password-kind checks so binding-side
+    // pre-emption never masks a backend capability refusal on a docx),
+    // and on every other surface `parse_max_bytes` refuses zero
     // binding-side before a budget exists. Skipping keeps the zero case
     // out of the ceiling vocabulary entirely ("must be positive" names
     // it, never a 0-byte ceiling).
@@ -6486,14 +6480,12 @@ fn parse_max_bytes(max_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
 /// Whether a zero budget is refused at the parse or threaded through.
 /// Every surface but one refuses it here (the house rule: a nonsense
 /// argument never reaches the engines). The exception is the geometry
-/// surfaces (`page_geometry`, `page_layout`): their zero VALUE refusal
-/// is a max_bytes-class refusal
-/// whose locked §6 position is core-side, AFTER the capability and
-/// password-kind checks — the binding's pre-emption would fire it first
-/// (the red-team probe: `page_geometry(data=docx, backend="anydoc",
-/// max_bytes=0)` answered the max_bytes error where the capability
-/// refusal is the truth), so the zero threads through as `Some(0)` and
-/// the core's own zero check (already sequenced) names it.
+/// surfaces (`page_geometry`, `page_layout`): their zero value refusal
+/// is a max_bytes-class refusal sequenced core-side after the capability
+/// and password-kind checks (so e.g. `page_geometry(data=docx,
+/// backend="anydoc", max_bytes=0)` reports the capability refusal rather
+/// than the max_bytes error), so zero threads through as `Some(0)` and
+/// the core's own zero check names it.
 #[derive(Clone, Copy)]
 enum ZeroRefusal {
     /// Refuse zero at the parse (every surface but the geometry

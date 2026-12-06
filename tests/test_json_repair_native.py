@@ -689,6 +689,7 @@ class TestRobustness:
             "b": [0],
         }
 
+    @pytest.mark.timing
     def test_escaped_delimiter_run_in_a_string_body_is_not_quadratic(self) -> None:
         # `{` + `{\"k\": 1}` * n + `}` puts 2n escaped quotes through
         # scan_string_body's escape normalizer; every pop-then-push repair
@@ -752,6 +753,7 @@ class TestRobustness:
             except ValueError:
                 pass  # the capped, documented outcome for runaway chains
 
+    @pytest.mark.timing
     def test_backslash_run_before_array_close_is_not_quadratic(self) -> None:
         # `'["' + ']'*n + '\\\\' + '" x'` (an even backslash run makes the
         # close backslash-adjacent) still drove O(n^2) after the memoized
@@ -773,6 +775,7 @@ class TestRobustness:
         # the even run halves to nothing, the close survives as content.
         assert result == [("]" * n) + '" x']
 
+    @pytest.mark.timing
     def test_objval_close_run_with_delimiter_gap_is_not_quadratic(self) -> None:
         # `'{"a": "' + '}'*n + '"' + 'y'*n + '"z'`: every `}` in the run ran
         # the `}`-branch's UNmemoized `skip_to_character(&[lstring_delimiter])`
@@ -790,6 +793,7 @@ class TestRobustness:
         )
         assert result == {"a": ("}" * n) + '"' + ("y" * n) + '"z'}
 
+    @pytest.mark.timing
     def test_regex_character_class_quote_run_is_not_quadratic(self) -> None:
         # `'{"a": "[' + 'x"'*n + '"}'`: with a regex character class open and
         # no `]` anywhere ahead, every closing-quote candidate ran
@@ -808,6 +812,7 @@ class TestRobustness:
         # every pair as content: `{"a": "[" + 'x"'*n}`.
         assert result == {"a": "[" + ('x"' * n)}
 
+    @pytest.mark.timing
     def test_object_key_colon_run_is_not_quadratic(self) -> None:
         # `'{' + 'a:b,'*n + '}'`: unquoted object keys put the scan in
         # ObjectKey context, where every `:` ran two UNmemoized
@@ -824,6 +829,7 @@ class TestRobustness:
         )
         assert result == {"a": "b"}
 
+    @pytest.mark.timing
     def test_internal_quote_run_in_array_string_is_not_quadratic(self) -> None:
         # `'["' + 'a"'*n + '"]'`: every internal quote candidate in an
         # array-context string body walked handle_right_delimiter_candidate's
@@ -840,6 +846,7 @@ class TestRobustness:
         )
         assert result == ['a"' * n]
 
+    @pytest.mark.timing
     def test_interleaved_close_and_escape_run_is_not_quadratic(self) -> None:
         # `'["' + (']' + '\\\\')*k + '" x'`: the interleaved even-backslash
         # runs made the escape normalizer rewrite the accumulator tail once
@@ -1131,6 +1138,7 @@ class TestRepairDeadline:
     _DUP_KEY = "[{" + '"a":1 "a":1 ' * 200_000 + "}]"
     _EMPTY_OBJ = "[" + "{ }" * 200_000 + "]"
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         "raw",
         [_DUP_KEY, _EMPTY_OBJ],
@@ -1162,6 +1170,7 @@ class TestRepairDeadline:
         # Below the deadline the result is byte-identical to the unbounded call.
         assert repair_json(raw, deadline_ms=60_000) == repair_json(raw)
 
+    @pytest.mark.timing
     def test_the_backslash_string_scan_stays_linear(self) -> None:
         # `'["' + ']'*n + '\\\\' + '" x'` was the third bounded quadratic
         # (tens of seconds at n=200k) until the lookahead memo's write
@@ -1174,6 +1183,7 @@ class TestRepairDeadline:
             lambda: repair_json(raw), 2.0, samples=3, label="the backslash string scan at n=200k"
         )
 
+    @pytest.mark.timing
     def test_the_escaped_object_shape_stays_linear(self) -> None:
         # '[' + '{\\"k\\":1 ' * n + ']' was the fourth quadratic (30s+ at
         # n=200k) until #19's continuation work made the empty-object
@@ -1187,6 +1197,7 @@ class TestRepairDeadline:
             label="the escaped-object shape at n=200k",
         )
 
+    @pytest.mark.timing
     def test_a_large_valid_input_does_not_trip_a_generous_deadline(self) -> None:
         # The deadline distinguishes pathological shape from benign size: a
         # multi-MB well-formed document parses far under a generous budget
@@ -1241,6 +1252,7 @@ class TestRepairDeadline:
         # TimeoutError) and the budget-bounding cells below.
         assert elapsed_ms >= deadline_ms
 
+    @pytest.mark.timing
     def test_the_budget_includes_the_strict_fast_path(self) -> None:
         # The clock starts at the top of repair(), so the strict fast path
         # (json.loads attempt) burns the budget too: a multi-MB document
@@ -1326,6 +1338,7 @@ class TestRepairDeadline:
         with pytest.raises(TimeoutError):
             repair_json_loads(raw, schema={"type": "array"}, salvage=True, deadline_ms=1)
 
+    @pytest.mark.timing
     def test_salvage_unwrap_nested_repair_inherits_the_deadline(self) -> None:
         # H2 escape, fixed: the salvage unwrap of a double-serialized
         # container ran the nested repair() with a FRESH config that dropped
@@ -1350,6 +1363,7 @@ class TestRepairDeadline:
         # min-of-3 pass-on-first-clean (tests/loop_harness.py).
         assert_bounded(fire, 1.5, samples=3, label="the nested salvage unwrap")
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         "name,call",
         [
@@ -1381,6 +1395,7 @@ class TestRepairDeadline:
             fire, 1.5, samples=3, label=f"the salvage unwrap escape via {name}"
         )
 
+    @pytest.mark.timing
     def test_allof_wrapping_anyof_stays_bounded(self) -> None:
         # H2 composition: anyOf (whose loop head is the forced check) nested
         # inside allOf (whose members ride the per-call entry sample) inside
@@ -1405,6 +1420,7 @@ class TestRepairDeadline:
             fire, 2.0, samples=3, label="the allOf-wrapping-anyOf composition"
         )
 
+    @pytest.mark.timing
     def test_ref_fanout_over_a_huge_array_stays_bounded(self) -> None:
         # H2: $ref-driven work over a large instance — every item's schema
         # is a one-hop $ref, so the chain walk repeats per item; the
@@ -1434,6 +1450,7 @@ class TestRepairDeadline:
     }
     _LADDER_KEYS = 20_000
 
+    @pytest.mark.timing
     def test_the_schema_key_ladder_is_bounded_by_the_deadline(self) -> None:
         # A 1000-property schema with near-miss keys drives the fuzzy
         # ladder (an O(properties) jaro sweep + sort per unknown key)
@@ -1447,6 +1464,7 @@ class TestRepairDeadline:
 
         assert_bounded(fire, 1.0, samples=3, label="the 20k-key fuzzy ladder")
 
+    @pytest.mark.timing
     def test_one_unknown_key_over_a_wide_schema_is_bounded_by_the_deadline(self) -> None:
         # The PER-PROPERTY axis (the #115 sibling the red-team pass
         # found): a single unknown key sweeps O(properties) jaro
@@ -1524,6 +1542,7 @@ class TestRepairDeadline:
     # prenormalize_dates / suggest_scan walk samples) makes exactly one of
     # these fail, so a future refactor cannot silently disarm the clock.
 
+    @pytest.mark.timing
     def test_the_allof_member_fold_is_bounded_by_the_deadline(self) -> None:
         # A long allOf member list whose fold work per member is trivial
         # (boolean-true members) and whose branch bodies fire no other
@@ -1541,6 +1560,7 @@ class TestRepairDeadline:
 
         assert_bounded(fire, 2.0, samples=3, label="the allOf member fold")
 
+    @pytest.mark.timing
     def test_the_allof_fold_is_bounded_on_the_parser_path_too(self) -> None:
         # The fold pin above rides the fast path, where the advisory walkers'
         # own samples cover the same walk; with skip_json_loads=True the
@@ -1562,6 +1582,7 @@ class TestRepairDeadline:
 
         assert_bounded(fire, 2.0, samples=3, label="the allOf fold on the parser path")
 
+    @pytest.mark.timing
     def test_the_allof_fold_over_a_huge_value_is_bounded_on_the_parser_path(self) -> None:
         # The discriminator the 100k-member pin above cannot be: there the
         # mutant is caught by the validator-compilation cost tripping the
@@ -1586,6 +1607,7 @@ class TestRepairDeadline:
         # hundred MB walked). 1.5s clears both margins.
         assert_bounded(fire, 1.5, samples=3, label="the allOf fold over the huge value")
 
+    @pytest.mark.timing
     def test_union_branch_clones_cannot_stampede_past_the_budget(self) -> None:
         # The forced union loop-head check bounds the loop past expiry to
         # a small slice of the clone+repair+validate work: measured on a
@@ -1620,6 +1642,7 @@ class TestRepairDeadline:
             f"{unit:.0f}ms: the forced loop-head check is not bounding the clones"
         )
 
+    @pytest.mark.timing
     def test_the_union_head_check_keeps_expired_branches_free(self) -> None:
         # Mutation pin for the union loop head's CHECK half (the force half
         # is pinned by the stampede test above): the head check must fire
@@ -1642,6 +1665,7 @@ class TestRepairDeadline:
 
         first_clean(fire, check, samples=3, label="the union head check's abort")
 
+    @pytest.mark.timing
     def test_the_type_union_head_check_keeps_expired_branches_free(self) -> None:
         # The repair_type_union mirror of the pin above: removing only the
         # loop head's CHECK (keeping the force) still aborts one check
@@ -1664,6 +1688,7 @@ class TestRepairDeadline:
             fire, check, samples=3, label="the type-union head check's abort"
         )
 
+    @pytest.mark.timing
     def test_the_type_union_branch_loop_is_bounded_by_the_deadline(self) -> None:
         # repair_type_union's loop head (force + check) with branch bodies
         # that fire no other check (coerce fails before validate, and the
@@ -1685,6 +1710,7 @@ class TestRepairDeadline:
             fire, check, samples=3, label="the type-union branch loop's abort"
         )
 
+    @pytest.mark.timing
     def test_the_ladder_sweep_cannot_stampede_past_the_budget(self) -> None:
         # key_ladder's forced check bounds the loop past expiry to a
         # sampled slice of the sweep, not the whole of it: measured on a
@@ -1728,6 +1754,7 @@ class TestRepairDeadline:
         )
         assert elapsed < 60.0  # hang backstop, not a performance gate
 
+    @pytest.mark.timing
     def test_the_key_walk_cannot_sweep_a_huge_object_past_the_budget(self) -> None:
         # The rename pass's per-key sample (the walker's top-of-function
         # check fires once per CALL, so it cannot bound a single object's
@@ -1769,6 +1796,7 @@ class TestRepairDeadline:
         )
         assert elapsed < 60.0  # hang backstop, not a performance gate
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         "items_schema",
         [{"type": "string"}, {"type": "string", "format": "date-time"}],
@@ -1800,6 +1828,7 @@ class TestRepairDeadline:
             fire, 2.0, samples=3, label="the schema array walks' abort"
         )
 
+    @pytest.mark.timing
     def test_the_date_prenormalize_walk_stops_within_the_budget(self) -> None:
         # Tightness pin for prenormalize_dates' own top-of-call sample
         # (mutation-verified: the array-walks pin above passes even with
@@ -1848,6 +1877,7 @@ class TestRepairDeadline:
             big, schema=schema
         )
 
+    @pytest.mark.timing
     def test_the_wide_union_validation_gate_is_bounded(self) -> None:
         # H2 escape, fixed: the fast path's is_valid rode the crate's
         # ERROR-CONSTRUCTING validate, and a wide failing union constructs
@@ -1989,6 +2019,7 @@ class TestEnumSuggestionDeadline:
 
     _WIDE_ENUM = [("a" * 1500) + str(i) for i in range(2000)]
 
+    @pytest.mark.timing
     def test_the_reported_wide_enum_raises_within_the_budget(self) -> None:
         def fire() -> None:
             with pytest.raises(TimeoutError, match="deadline"):
@@ -2013,6 +2044,7 @@ class TestEnumSuggestionDeadline:
                 deadline_ms=1,
             )
 
+    @pytest.mark.timing
     def test_a_single_million_char_member_is_bounded_by_the_comparison_budget(self) -> None:
         # The one-very-long-comparison axis: the remaining-budget handoff
         # into jaro_winkler bounds the member's materialization and scan.

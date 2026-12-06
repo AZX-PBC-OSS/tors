@@ -58,7 +58,10 @@ use crate::tokenize_impl::parse_stemmer_algorithm;
     texts, *, nfd = false, lowercase = false, strip_accents = false,
     stemmer = None, lemma_dict = None, collapse_whitespace = false
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn apply_pipeline(
     py: Python<'_>,
     texts: Bound<'_, PyList>,

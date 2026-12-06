@@ -23,7 +23,7 @@ updates:
       rust-minor-patch:
         update-types: ["minor", "patch"]
     # unicode-normalization is HELD at 0.1.25 --precise in every cargo lock
-    # (root Cargo.toml's seal comment, #215), here and in the two lanes below:
+    # (root Cargo.toml's seal comment), here and in the three cargo lanes below:
     # 0.1.26 ships UCD 17.0, which
     # breaks tests/test_parity.py's residual budget until _TORS_UCD_MAJOR
     # moves with it. Without the ignore, any rust-minor-patch PR
@@ -52,7 +52,7 @@ updates:
       rust-minor-patch:
         update-types: ["minor", "patch"]
     # unicode-normalization is HELD at 0.1.25 --precise in this lock too
-    # (root Cargo.toml's seal comment, #215); ignored here so a
+    # (root Cargo.toml's seal comment); ignored here so a
     # re-resolution on this lane cannot silently lift the hold.
     ignore:
       - dependency-name: "unicode-normalization"
@@ -62,12 +62,12 @@ updates:
   # so neither cargo entry above sees its bumps; libfuzzer-sys and arbitrary
   # ride this lane. The tors-core line is a path dependency (".."), not a
   # registry dep, so it is never bumpable here either (the same reason the
-  # /tors-documents entry never sees its own tors-core line). The three
-  # ORACLE pins (sha2, const-hex, unicode-segmentation) are deliberately
-  # hand-synced to the root Cargo.toml's own versions (fuzz/Cargo.toml's
-  # oracle comment): dependabot bumps toward latest, not toward
-  # "match the root crate", so an automated bump of any of the three would
-  # silently break that sync; they are ignored here and ride the root's
+  # /tors-documents entry never sees its own tors-core line). The five
+  # ORACLE pins (sha2, const-hex, unicode-segmentation, memchr, twox-hash) are
+  # deliberately hand-synced to the root Cargo.toml's own versions
+  # (fuzz/Cargo.toml's oracle comments): dependabot bumps toward latest, not
+  # toward "match the root crate", so an automated bump of any of the five
+  # would silently break that sync; they are ignored here and ride the root's
   # bumps, which need the matching fuzz edit by hand anyway.
   - package-ecosystem: cargo
     directory: /fuzz
@@ -79,16 +79,51 @@ updates:
       rust-minor-patch:
         update-types: ["minor", "patch"]
     ignore:
-      # The three ORACLE pins: hand-synced to the root Cargo.toml's own
-      # versions (fuzz/Cargo.toml's oracle comment); dependabot bumps
+      # The five ORACLE pins: hand-synced to the root Cargo.toml's own
+      # versions (fuzz/Cargo.toml's oracle comments); dependabot bumps
       # toward latest, not toward "match the root crate".
       - dependency-name: "sha2"
       - dependency-name: "const-hex"
       - dependency-name: "unicode-segmentation"
+      - dependency-name: "memchr"
+      - dependency-name: "twox-hash"
       # HELD at 0.1.25 --precise in this lock too (root Cargo.toml's seal
-      # comment, #215): 0.1.26 = UCD 17.0 breaks tests/test_parity.py's
+      # comment): 0.1.26 = UCD 17.0 breaks tests/test_parity.py's
       # residual budget until _TORS_UCD_MAJOR moves with it.
       - dependency-name: "unicode-normalization"
+
+  # The WASM binding crate is the FOURTH independent manifest
+  # (tors-wasm/Cargo.toml's header): not a cargo workspace member, resolving
+  # its own tors-wasm/Cargo.lock for the lean graph the npm package ships.
+  # The tors-core line is a path dependency (".."), never bumpable here;
+  # serde, serde_json, and wasm-bindgen ride this lane.
+  - package-ecosystem: cargo
+    directory: /tors-wasm
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps-rust)"
+    groups:
+      rust-minor-patch:
+        update-types: ["minor", "patch"]
+    # unicode-normalization is HELD at 0.1.25 --precise in this lock too
+    # (root Cargo.toml's seal comment; ci.yml's lean-graph gate pins
+    # `unicode-normalization v0.1.25` in tors-wasm/Cargo.lock).
+    ignore:
+      - dependency-name: "unicode-normalization"
+
+  # The `@azx-pbc/tors` npm wrapper package (`tors-wasm/js/package.json` and
+  # `package-lock.json`): keeps TypeScript and @types/node devDependencies
+  # current on the same weekly cadence as the other ecosystems.
+  - package-ecosystem: npm
+    directory: /tors-wasm/js
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps-js)"
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
 
   # `uv` is a first-class Dependabot ecosystem (understands pyproject.toml and uv.lock
   # natively), not `pip`, which reads pyproject.toml but doesn't maintain uv.lock.

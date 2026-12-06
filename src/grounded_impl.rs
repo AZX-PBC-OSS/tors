@@ -37,8 +37,8 @@
 //! end are mismatches, never the discounted `len(claim) + len(window)`
 //! denominator, which would inflate a source that just ends partway
 //! through the evidence above the same evidence sitting mid-source and
-//! make the verdict depend on where the evidence sits (issue #40: a
-//! 31-of-41-char tail scored 0.861 flush with the end, 0.756 in the
+//! make the verdict depend on where the evidence sits (a 31-of-41-char
+//! tail would otherwise score 0.861 flush with the end vs 0.756 in the
 //! interior). The one deliberate exception is the no-windowing regime,
 //! `source` shorter than `claim`: there is nothing to window over, so the
 //! whole source is the evidence and the score is one direct difflib
@@ -82,8 +82,8 @@
 //! candidate is re-scanned at a fine stride (`L / REFINE_STRIDE_DIV`)
 //! across its neighborhood. The guarantee, from the grid arithmetic and
 //! validated by a brute-force differential geometry search (see
-//! `fuzzy_the_guarantee_band_survives_the_tail_region_score`'s comment for
-//! the post-#40 re-validation): a same-length source region with aligned
+//! `fuzzy_the_guarantee_band_survives_the_tail_region_score`'s comment):
+//! a same-length source region with aligned
 //! ratio `r` is detected at any offset whenever
 //! `r >= max(0.75, threshold + 1/32)`: one substitution clears the 0.85
 //! default for any claim of 9+ characters, wherever it sits. Below
@@ -268,8 +268,8 @@ fn ratio(a: &[char], b: &[char], deadline: Option<Instant>) -> f64 {
 /// truncates: the chars the source fails to provide past its end are
 /// mismatches, never a discounted denominator, which would inflate a
 /// source that just ends partway through the evidence above the same
-/// evidence sitting mid-source (issue #40: a 31-of-41-char tail scored
-/// 0.861 flush with the end and 0.756 in the interior, flipping the
+/// evidence sitting mid-source (a 31-of-41-char tail would otherwise
+/// score 0.861 flush with the end vs 0.756 in the interior, flipping the
 /// verdict at the 0.85 default on position alone). Position-invariance is
 /// the point: the verdict depends on the evidence, not on where the source
 /// stops.
@@ -1088,19 +1088,16 @@ mod tests {
 
     #[test]
     fn fuzzy_partial_tail_evidence_scores_position_invariant() {
-        // Issue #40's repro, pinned: the same 31-of-41 chars of evidence
-        // must produce the same verdict wherever it sits. The pre-fix
-        // truncated tail window was scored with the difflib
-        // `2*M/(len(claim) + len(window))` denominator, so a source that
-        // just ended partway through the evidence scored
+        // Position invariance: the same 31-of-41 chars of evidence must
+        // produce the same verdict wherever it sits. Scoring a truncated tail
+        // window with the difflib `2*M/(len(claim) + len(window))` denominator
+        // would give a source ending partway through the evidence
         // `2*31/(41+31)` = 0.861 (clearing the 0.85 default) while the
-        // identical evidence mid-source scored `2*31/(41+41)` = 0.756 and
-        // was rejected. The tail window is now scored as the claim-length
-        // region it truncates (missing chars are mismatches: `M/L`), so
-        // every placement scores 0.756: ungrounded at the default, and a
-        // 37-of-41 tail (0.902) grounded at every placement alike: the
-        // legit tail match keeps its verdict, only the position-dependent
-        // inflation loses its.
+        // identical evidence mid-source scores `2*31/(41+41)` = 0.756 and is
+        // rejected. Scoring the tail window as the claim-length region it
+        // truncates (missing chars are mismatches: `M/L`) makes every
+        // placement score 0.756 (ungrounded at the default) and a 37-of-41
+        // tail (0.902) grounded at every placement alike.
         let claim = "the bushing torque specifications changed"; // 41 chars
         assert_eq!(claim.chars().count(), 41);
         for k in [31usize, 37] {
@@ -1128,11 +1125,11 @@ mod tests {
         // The trigger band swept: evidence of k of the claim's 41 chars
         // (k = 29..40) flush with the source's end (lead 60 lands the tail
         // window exactly on the evidence for every k <= 40) vs the same
-        // evidence mid-source. Post-fix both placements score exactly
-        // `k/41`, so the verdict is `k/41 >= 0.85` at every position:
-        // k = 31..34 (0.756..0.829) flip from grounded-at-the-end to
-        // ungrounded everywhere (pre-fix `2*34/(41+34)` = 0.907), k >= 35
-        // (0.854+) stays grounded everywhere.
+        // evidence mid-source. Both placements score exactly `k/41`, so the
+        // verdict is `k/41 >= 0.85` at every position: k = 31..34
+        // (0.756..0.829) are ungrounded everywhere (avoiding the inflated
+        // `2*34/(41+34)` = 0.907 tail denominator), while k >= 35 (0.854+)
+        // stays grounded everywhere.
         let claim = "the bushing torque specifications changed";
         for k in 29..=40usize {
             let frag: String = claim.chars().take(k).collect();
@@ -1173,22 +1170,21 @@ mod tests {
 
     #[test]
     fn fuzzy_the_guarantee_band_survives_the_tail_region_score() {
-        // Post-#40 re-validation of the refinement guarantee under the tail
-        // window's region score: the deflation could in principle have
-        // starved end-flush regions of their candidate entry, but the entry
-        // arithmetic holds -- the tail window and the last full grid window
-        // between them always clear the 0.5 entry bound for r >= 0.75 (the
-        // two windows' region overlaps tile 3L/2 of the region, so at least
-        // one holds >= (r - 1/4) * L matched chars), and every candidate's
-        // fine range is clamped to reach n - L, whose window [n - L, n)
-        // contains any sub-L suffix of the source: end-truncated evidence
-        // scores exactly like the same evidence mid-source. Brute-force
-        // sweep, the shape of the pre-#40 6k-geometry search: 5 claim
+        // Validation of the refinement guarantee under the tail window's
+        // region score: the deflation could in principle have starved
+        // end-flush regions of their candidate entry, but the entry arithmetic
+        // holds -- the tail window and the last full grid window between them
+        // always clear the 0.5 entry bound for r >= 0.75 (the two windows'
+        // region overlaps tile 3L/2 of the region, so at least one holds
+        // >= (r - 1/4) * L matched chars), and every candidate's fine range is
+        // clamped to reach n - L, whose window [n - L, n) contains any sub-L
+        // suffix of the source: end-truncated evidence scores exactly like the
+        // same evidence mid-source. Brute-force 6k-geometry sweep: 5 claim
         // lengths x 4 thresholds x two typo densities x every lead 0..=40,
         // three geometries each -- the region interior, flush with the
-        // source's end, and truncated by it (k = L - 1 of the region's
-        // chars as the whole evidence, with its interior twin agreeing:
-        // the position-invariance the fix bought). Every row must ground.
+        // source's end, and truncated by it (k = L - 1 of the region's chars
+        // as the whole evidence, with its interior twin agreeing). Every row
+        // must ground.
         for l in [12usize, 17, 25, 33, 41] {
             // A claim over an alphabet disjoint from the 'q' pad and 'Z'
             // typo chars, so matched chars are exactly the region's.

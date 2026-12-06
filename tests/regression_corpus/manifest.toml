@@ -1,0 +1,169 @@
+# Regression corpus: minimal repro payloads for verified defects and
+# resource/correctness invariants across tors surfaces.
+#
+# status vocabulary:
+#   "fixed-on-main" — the invariant holds today and must keep holding; a
+#     failure is a regression.
+#   "live"          — the invariant is currently violated on main (open
+#     defect); a violation folds into a documented xfail.
+#
+# Runner: tests/test_regression_corpus.py.
+# Generator: tests/regression_corpus/generate.py.
+#
+# Splice convention: full-shape vendor tokens in payloads or needles are
+# spelled with a `%%` marker right after the prefix head (`gho_%%...`,
+# `glpat-%%...`, `AIza%%...`) so committed blobs never carry contiguous
+# tokens; the runner splices `%%` out before calling the scanner.
+
+[[cases]]
+id = "minhash-wide-shingle-budget"
+issue = 91
+file = "minhash-shingle-flood.txt"
+surface = "minhash_signature"
+params = { shingle_size = 10000, num_perm = 8, under_ceiling_shingle_size = 1000 }
+invariant = "a shingle_size that fills the window past the documented 2^26 token-hash budget refuses with a catchable ValueError; a size under the ceiling completes with bounded wall (<5s)"
+status = "fixed-on-main"
+
+[[cases]]
+id = "scrub-pii-pem-header-flood"
+issue = 92
+file = "scrub-pii-pem-flood.txt"
+surface = "scrub_pii"
+params = { wall_limit_s = 2.0 }
+invariant = "the all-different-words PEM flood (no verifying END) scrubs in bounded wall without quadratic/cubic memo misses"
+status = "fixed-on-main"
+
+[[cases]]
+id = "scrub-pii-vendor-credentials"
+issue = 99
+file = "scrub-pii-credentials.txt"
+surface = "scrub_pii"
+params = { needles = ["gho_%%16C7y42VZ6TyZwTEZwZ0Czfs6k5F9wJZ0RZ8x", "ghu_%%16C7y42VZ6TyZwTEZwZ0Czfs6k5F9wJZ0RZ8x", "ghs_%%16C7e42F292c6912E7710c838347Ae178B4a1", "ghr_%%16C7y42VZ6TyZwTEZwZ0Czfs6k5F9wJZ0RZ8x", "glpat-%%abcdefghij0123456789", "lQdGBGX"] }
+invariant = "none of the five credential shapes nor the PGP block survives the scrub verbatim"
+status = "fixed-on-main"
+
+[[cases]]
+id = "scrub-pii-escape-glued-keys"
+issue = 100
+file = "scrub-pii-escaped-newline.txt"
+surface = "scrub_pii_multi"
+params = { files = ["scrub-pii-escaped-newline.txt", "scrub-pii-uXXXX-escape.txt", "scrub-pii-pctXX-escape.txt"], needles = ["sk-proj-abcdefghijklmnopqrstuvwx", "sk-proj-abcdefghijklmnopqrstuvwx", "AIza%%aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }
+invariant = "a key glued after each recognized escape spelling (backslash-n, \\uXXXX, %XX) is redacted, not skipped as mid-token"
+status = "fixed-on-main"
+
+[[cases]]
+id = "replace-many-masked-dense-matches"
+issue = 101
+file = "replace-many-masked-dense.txt"
+surface = "replace_many_masked"
+params = { key = "a", value_char = "x", value_repeat = 400000, mask = "*", wall_limit_s = 2.0 }
+invariant = "the masked variant stays length-preserving on a match-dense input and its per-match cost does not rescan the value (wall < 2s at 400k matches x a 400k-char value)"
+status = "fixed-on-main"
+
+[[cases]]
+id = "chunk-text-overlap-whitespace-run"
+issue = 102
+file = "chunk-text-whitespace-run.txt"
+surface = "chunk_text_overlap"
+params = { wall_limit_s = 5.0 }
+invariant = "the high-overlap whitespace run chunks into exactly n - m + 1 windows in bounded wall"
+status = "fixed-on-main"
+
+[[cases]]
+id = "chunk-hierarchical-separator-cut"
+issue = 103
+file = "chunk-hierarchical-separator-cut.txt"
+surface = "chunk_hierarchical"
+params = { max_chars = 2, separators = ["\n\n"], overlap = 0 }
+invariant = "no emitted chunk consists entirely of separator material (the separator is dropped between chunks)"
+status = "fixed-on-main"
+
+[[cases]]
+id = "utf8-byte-len-fresh-string-gil-fairness"
+issue = 108
+file = "utf8-byte-len-fresh-nonascii.txt"
+surface = "utf8_byte_len_starve"
+params = { seconds = 1.5, heartbeat_ms = 1.0, max_gap_ms = 500.0 }
+invariant = "a worker thread looping utf8_byte_len over fresh (uncached) large non-ASCII slices leaves a co-resident heartbeat thread at heartbeat granularity (max gap < 500ms)"
+status = "fixed-on-main"
+
+[[cases]]
+id = "scrub-pii-glued-pem-blocks"
+issue = 110
+file = "scrub-pii-glued-pem.txt"
+surface = "scrub_pii"
+params = { needles = ["-----BEGIN RSA PRIVATE KEY-----"] }
+invariant = "a PEM block glued to a preceding block's END marker (the dash-run boundary) is redacted, not read as mid-token"
+status = "fixed-on-main"
+
+[[cases]]
+id = "documents-html-backtick-runs"
+issue = 111
+file = "documents-html-backticks.html"
+surface = "documents_to_text"
+params = { format = "html", wall_limit_s = 2.0 }
+invariant = "the code-span lifter stays near-linear in backtick-run count (wall < 2s at 800 runs)"
+status = "fixed-on-main"
+
+[[cases]]
+id = "sequence-lying-len-catchable"
+issue = 112
+file = "sequence-lying-len.txt"
+surface = "lying_len"
+params = { claimed_len = 4611686018427387904, surfaces = ["scrub_pii_rules", "chunk_hierarchical_separators"] }
+invariant = "a Sequence with a lying __len__ produces a catchable exception (an Exception subclass, e.g. ValueError) — never an uncatchable PanicException"
+status = "fixed-on-main"
+
+[[cases]]
+id = "repair-json-shared-ref-schema-dag"
+issue = 113
+file = "repair-json-shared-ref-schema.txt"
+surface = "shared_ref_schema"
+params = { doublings = 26, timeout_s = 20.0 }
+invariant = "a schema built from shared references (26 doublings; depth-tiny, walk-2^26) terminates within the walk caps and raises a catchable ValueError past the node ceiling"
+status = "fixed-on-main"
+
+[[cases]]
+id = "replace-many-output-amplification"
+issue = 114
+file = "replace-many-amplification.txt"
+surface = "replace_many_amplify"
+params = { value_char = "y", value_repeat = 125000, peak_ceiling_x_input = 100 }
+invariant = "a short key matched 1000 times against a 125KB value refuses with a catchable ValueError before allocating; peak RSS stays within 100x the input bytes"
+status = "fixed-on-main"
+
+[[cases]]
+id = "repair-json-enum-deadline-bound"
+issue = 115
+file = "repair-json-enum-deadline.txt"
+surface = "deadline_enum"
+params = { member_count = 2000, member_len = 1500, deadline_ms = 5.0, overshoot_limit_x = 10.0 }
+invariant = "an enum-miss repair with an armed deadline_ms raises TimeoutError within a small multiple of the budget"
+status = "fixed-on-main"
+
+[[cases]]
+id = "scrub-pii-hex-octal-escape-glued-keys"
+issue = 0
+file = "scrub-pii-hex-octal-glued.txt"
+surface = "scrub_pii_multi"
+params = { files = ["scrub-pii-hex-octal-glued.txt"], needles = ["sk-abcdefghijklmnopqrstuvwx"] }
+invariant = "a key glued after \\xHH hex or \\NNN octal escapes is redacted; the boundary rule treats each escape's tail byte as formatting, not word material"
+status = "fixed-on-main"
+
+[[cases]]
+id = "chunk-hierarchical-separator-remainder"
+issue = 0
+file = "chunk-hierarchical-separator-remainder.txt"
+surface = "chunk_hierarchical"
+params = { max_chars = 2, separators = ["aa"], overlap = 0 }
+invariant = "no emitted chunk consists entirely of separator material — including through the remainder/hard-cut path"
+status = "fixed-on-main"
+
+[[cases]]
+id = "repair-json-wide-schema-properties"
+issue = 0
+file = "repair-json-wide-schema.txt"
+surface = "wide_schema"
+params = { properties = 2500, doc_properties = 2500, wall_limit_s = 0.2 }
+invariant = "the schema-aware repair stays near-linear in the property count (wall < 0.2s at 2500 properties)"
+status = "fixed-on-main"

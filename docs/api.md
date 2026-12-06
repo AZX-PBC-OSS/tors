@@ -941,17 +941,14 @@ Eleven names, one closed set:
   `PostgresError('msg')`).
 
   > [!WARNING]
-  > SECURITY POLICY, changed in this release (issue #107), inverting the
-  > 0.7.0 behavior: the repr-flattened run's lookahead is FAIL-CLOSED. A
+  > SECURITY POLICY: the repr-flattened run's lookahead is FAIL-CLOSED. A
   > run whose tail matches neither safe delimiter — an unterminated repr
   > (no closing quote), or one with more text behind the quote — scrubs
-  > THROUGH END OF LINE. 0.7.0 left such runs alone (a pinned non-match);
-  > the consumer chain's stated policy is that a delimiter miss must
-  > delete MORE text, never less of the secret, and tors follows it. The
-  > deletion can now also eat text a userinfo mask would have needed
-  > (`scrub("a://u:p\\nDETAIL:x@h")` is `"a://u:p"` — the DETAIL deletion
-  > takes the whole tail); run `uri_userinfo` separately when credential
-  > removal must outrank DETAIL parity.
+  > THROUGH END OF LINE: a delimiter miss deletes MORE text, never less of
+  > the secret. Because the deletion takes the whole tail, it can also eat
+  > text a userinfo mask would have needed (`scrub("a://u:p\\nDETAIL:x@h")`
+  > is `"a://u:p"`); run `uri_userinfo` separately when credential removal
+  > must outrank DETAIL parity.
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim, empty
   username handled, splitting userinfo at the last `@` within the authority
@@ -962,17 +959,11 @@ Eleven names, one closed set:
   the five shared credential names, the grammar shared with
   `libpq_conninfo_creds` below: `[?&]name=value` → `[?&]name=***`.
 
-  > [!WARNING]
-  > SECURITY-POLICY CHANGE (the weighted-RRF-and-secret-params release),
-  > widening the default chain: `uri_query_creds_extended` is new, and
-  > the full chain (`rules=None` included) now runs the EXTENDED key
-  > set. A text that carries `?sig=`/`?api_key=`/`?token=`/`?key=` (and
-  > the rest of the extended names) scrubbed differently before this
-  > release: the query value is masked where 0.x left it verbatim —
-  > over-redaction, never under (a delimiter miss must delete MORE
-  > text, never less of the secret). The shared five's behavior is
-  > byte-identical everywhere; `uri_query_creds` selected EXPLICITLY
-  > keeps the exact five-name contract.
+  > [!NOTE]
+  > The default chain (`rules=None`) runs `uri_query_creds_extended`, which
+  > masks the extended credential-key set (`?sig=`, `?api_key=`, `?token=`,
+  > `?key=`, and the rest below) in addition to the shared five. Select
+  > `uri_query_creds` explicitly when you want only the five-name contract.
 - `uri_query_creds_extended` — the SAME `[?&]` anchor over the EXTENDED
   credential-key set: the shared five plus the ops-standard
   query-parameter names and the evidenced cloud, webhook, OAuth, and
@@ -1758,7 +1749,7 @@ invalid-codepoints-to-empty quirk, out-of-range to U+FFFD, the greedy-decimal
 remainder). On text the unescape leaves unchanged it returns the input object itself
 (CPython's own no-`&` fast-path idiom).
 
-**Raises `ValueError` on CPython 3.11+** when a decimal numeric reference's digit run
+**Raises `ValueError`** when a decimal numeric reference's digit run
 exceeds `sys.get_int_max_str_digits()` (default 4300): the stdlib's own integer string
 conversion limit, with its exact message (`"Exceeds the limit (4300 digits) for integer
 string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase
@@ -1766,7 +1757,6 @@ the limit"`). Leading zeros count toward the run; the raise precedes every
 classification; the limit is read from the running interpreter once per call, so
 `sys.set_int_max_str_digits()` changes are honored on the next call. Hex references are
 exempt (base 16 is a power of two: the limit applies only to non-power-of-two bases).
-CPython 3.10 has no limit at all, and tors matches it there: nothing raises.
 
 ```python
 tors.html_unescape("Tom &amp; Jerry &#233;")
@@ -1911,7 +1901,7 @@ and data after a completed pad sequence is decoded, not silently dropped
 (`'Zg==Zg=='` → `b'f\x06`'`). CPython before that fix truncated the trailing data
 there, a parser differential it fixed as a security issue, and tors ships the fixed
 machine on every interpreter it supports rather than matching each stdlib it happens
-to run under (pre-fix stdlibs, and 3.10's distinct regex validator, are documented
+to run under (older CPython patch releases before gh-145264 are documented
 divergences). `validate=True` is the default (decode-side callers want invalid input
 to fail loudly); a non-ASCII `str` (including one holding lone surrogates) raises the
 stdlib's own plain `ValueError`; non-`str` input raises `TypeError`.
@@ -2008,8 +1998,8 @@ succeed — one linear scan over the raw bytes, no object tree, GIL-released.
 Built for the validate-and-discard gate, bytes that are parsed once and
 thrown away: on a 64 KiB list-of-small-dicts document, ~95% of a full
 `orjson.loads` is constructing objects nobody reads, and the scan alone is
-a 4-5x cheaper pass at these sizes (64 KiB ~40 µs, 1 MiB ~0.7 ms; issue
-#61's measured prototype table). The scanner is hand-rolled and iterative —
+a 4-5x cheaper pass at these sizes (64 KiB ~40 µs, 1 MiB ~0.7 ms). The
+scanner is hand-rolled and iterative —
 no recursion, no heap, an O(1) fixed stack — so pathological inputs cost
 the same linear pass.
 
@@ -2037,8 +2027,8 @@ seams, each pinned in tests/test_json_is_valid.py:
   escape must be immediately followed by `\u` + a low surrogate — and so
   does a UTF-8-*encoded* surrogate (`"\xed\xa0\x80"`); the stdlib builds
   lone surrogates from both. This is the class that makes a looser
-  validator the unsafe direction for a gate (serde's `IgnoredAny`, #61's
-  rejected alternative, accepted both).
+  validator the unsafe direction for a gate (serde's `IgnoredAny`
+  accepted both).
 - **Depth cap 1024** (orjson's): the 1025th open container rejects, objects
   and arrays counting against one shared cap. It is an answer (`False`),
   not an exception — a validity gate is a boolean question.
@@ -2559,7 +2549,7 @@ lane table is in `tests/test_performance.py`):
   lane at all: the first `utf8_byte_len` after an encode still pays the full
   materialization (measured ~3.8-4.8 ms at 12 MiB on fresh objects, the cold
   class exactly; observed on CPython 3.12 here, expected from the sources
-  on 3.10–3.14 — see `docs/cache-proof.md` for the per-version
+  on 3.12–3.14 — see `docs/cache-proof.md` for the per-version
   `Objects/unicodeobject.c` links — where the encode path reads the cache
   and only the `PyUnicode_AsUTF8AndSize` borrow writes it). Semantic pins
   (same object, same answer) are the contract; timing is not — the cache
@@ -2650,7 +2640,7 @@ lane table is in `tests/test_performance.py`):
   borrow materializes and caches the UTF-8 view first (the utf8 twin's
   cold class — encode-parity cost, GIL-held, and a prior `encode` does
   not warm it; observed on CPython 3.12 here, expected from the sources
-  on 3.10–3.14 — see `docs/cache-proof.md`), then the scan runs
+  on 3.12–3.14 — see `docs/cache-proof.md`), then the scan runs
   detached. Measured 376 µs at 1 MiB against the utf-16 expression's own
   cold 146 µs — the one lane the expression wins, because it never
   touches UTF-8 at all; `utf16_byte_len` is NOT recommended for one-shot
@@ -2779,7 +2769,14 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: str = "nfkc_invisible",
+        mode: Literal[
+            "nfkc_invisible",
+            "nfkc_renderless",
+            "renderless",
+            "default_ignorable",
+            "minimal",
+            "ascii_printable",
+        ] = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
@@ -2787,7 +2784,14 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: str = "nfkc_invisible",
+        mode: Literal[
+            "nfkc_invisible",
+            "nfkc_renderless",
+            "renderless",
+            "default_ignorable",
+            "minimal",
+            "ascii_printable",
+        ] = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> bool: ...
@@ -3583,7 +3587,7 @@ def repair_json(
     skip_json_loads: bool = False,
     ensure_ascii: bool = True,
     strict: bool = False,
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -3890,7 +3894,7 @@ def repair_json_loads(
     *,
     skip_json_loads: bool = False,
     strict: bool = False,
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -3925,7 +3929,7 @@ def repair_json_diagnostics(
     *,
     skip_json_loads: bool = False,
     strict: bool = False,
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -5070,7 +5074,7 @@ sorts after `ca`, so `get_close_matches("ab", ["ac", "ca"], 2, 0.5)` returns `["
 "ac"]`). Returned elements are the original candidate objects, not copies. `n <= 0`
 and a `cutoff` outside `[0.0, 1.0]` raise `ValueError` with difflib's exact
 message, the offending value interpolated (`"n must be > 0: 0"`, `"cutoff must
-be in [0.0, 1.0]: -0.5"`, measured against the running stdlib on 3.10–3.15;
+be in [0.0, 1.0]: -0.5"`, measured against the running stdlib on 3.12–3.15;
 `n` is taken signed at the pyo3 boundary precisely so every `n <= 0` case lands
 in `except ValueError` identically to difflib's own). An empty `possibilities`
 list returns `[]`.
@@ -5250,8 +5254,8 @@ the budget, a documented degradation under the one invariant that never breaks:
 forward progress (the chunk count can never exceed the codepoint count). The
 overlap is declined the same way — zero overlap for that one transition — when
 taking it would not buy new context: if the re-cut from the snapped start would
-land a span strictly inside the previous chunk (the same text embedded twice,
-the failure mode #83 fixed), the next chunk starts at the previous chunk's end
+land a span strictly inside the previous chunk (the same text embedded twice),
+the next chunk starts at the previous chunk's end
 instead, so a chunk is never contained in its predecessor.
 
 The 2026 systematic chunking study prices this knob end to end: across paired
@@ -5621,7 +5625,7 @@ it reuses the same UAX #29 segmenters `chunk_by_sentences`/
 `chunk_by_words` do, rather than LangChain's own naive literal guesses
 (`"\n\n"`, `". "`, `" "`).
 
-The heading level (#63) is what makes this structure-aware for markdown:
+The heading level is what makes this structure-aware for markdown:
 its cuts sit at ATX heading lines, so **a section's content never merges
 across a heading of higher rank**. Each cut lands *before* the heading —
 the heading itself rides with the section that follows it (the chunk that
@@ -5648,8 +5652,8 @@ ordinary content, and a heading-shaped line inside a fenced code block
 (``` fences, CommonMark §4.5's own state machine, shared with
 `extract_code_blocks`) is code. The level is gated: text with no `#` byte
 anywhere never realizes it (a one-pass `memchr` probe is the only cost
-heading-free input adds), so heading-free text chunks exactly as the
-pre-#63 hierarchy did. Precedence is budget > heading > paragraph >
+heading-free input adds), so heading-free text chunks identically to
+paragraph → sentence → word. Precedence is budget > heading > paragraph >
 sentence > word: the heading level bounds sections, the budget still
 bounds oversized sections (split at the finer levels), and the
 grapheme-safe raw cut stays the unconditional last fallback.
@@ -5706,24 +5710,18 @@ consulted them, a single-chunk budget over 6 MiB spending ~176 ms building
 levels that supplied zero cuts. Both closed, by the construction-time dedup
 and the first-consultation deferral.
 
-**Rust API note**: 0.6.0 changes the public `tors-core` crate's
-`chunk_hierarchical(text, max_chars, separators, overlap)` signature:
-`separators` moved from `Option<&[&str]>` to `Option<&[Option<&str>]>`,
-the type the `None`-entry splice requires, which is breaking for direct
-Rust consumers of the separately-published crate at 0.x. Python callers
-are unaffected: an all-literal list behaves identically under either
-spelling. The merge that introduced it (#28) landed as a plain `feat:`
-with no `BREAKING CHANGE:` footer, which release-please would not have
-surfaced on its own, so the footer is restated on the follow-up fix
-commit (#31), which release-please carried into the 0.6.0 changelog
-(released 2026-09-10); this note is the docs-side record.
+**Rust API note**: `tors-core` 0.6.0 changed the public Rust
+`chunk_hierarchical(text, max_chars, separators, overlap)` signature so
+`separators` takes `Option<&[Option<&str>]>` (the type the `None`-entry
+splice requires) instead of `Option<&[&str]>`. Python callers are
+unaffected: an all-literal list behaves identically under either spelling.
 
 **Unlike `chunk_text`, this is not a lossless covering partition**: at
 every level except the raw cut, the separator itself is dropped between
 chunks: the chunk ends where the separator starts, the next chunk begins
 where it ends, the same convention `chunk_by_paragraphs` already applies
 to blank-line runs. A caller splitting on a marker wants it gone, not
-duplicated. Since #103 that holds at the end of the document too: the
+duplicated. That holds at the end of the document too: the
 final-chunk shortcut (the whole remainder fits the budget, so the chunk
 runs to the end untrimmed) answers the separator-skip question first, so
 a window that OPENS on a separator match is never emitted — not even as
@@ -5750,7 +5748,7 @@ overlap against its exact `1/(1-r)` index inflation, arXiv 2601.14123,
 Finding F1; `overlap=0` is the family default and
 `tors.chunk_overlap_cost` prices the factor.)
 
-`overlap_boundary="word"` opts the snap into word-aware tails (#47) for
+`overlap_boundary="word"` opts the snap into word-aware tails for
 exactly the embedding-pipeline shape a mid-word tail start is a rough
 edge for. The composition order is: grapheme snap, then word snap, then
 the decline-the-snap lookahead. The grapheme candidate lands first (never
@@ -5786,7 +5784,7 @@ it: the default hierarchy's paragraph/sentence/word walks, or one literal
 search per distinct custom separator), so levels no window descends to are
 never scanned at all: a custom hierarchy that never matches under a
 whole-document budget is one codepoint count and nothing else, so not even
-the literal's own scan runs. Since #103 the final-chunk exit answers one
+the literal's own scan runs. The final-chunk exit answers one
 extra question — could a separator match open at the exit's start — and a
 cheap necessary-condition pre-test over the unrealized level specs keeps
 that answer free whenever no separator could possibly open there (a text
@@ -5794,7 +5792,7 @@ that does not begin with one of the literal separators, under the default
 hierarchy always: a paragraph-gap cut cannot begin at codepoint 0), so the
 whole-document cells below keep their zero-build exit; a text that DOES
 open with a separator match pays the hierarchy's first search there (the
-skip question needs the level), once, memoized. Since #63 the default
+skip question needs the level), once, memoized. The default
 hierarchy adds one more lazily-paid pass: the heading level's `#`-byte
 gate probe (~0.12 ms at 12 MiB, `memchr`, once per call at the first
 heading-site consultation — a level realization, the scan itself, or a
@@ -5813,15 +5811,11 @@ and costs ~0.1 ms whatever the hierarchy, default, custom, or `None`-spliced
 windows are all served by the paragraph level costs ~1.2 ms (formerly ~350 ms:
 the eager build paid the sentence and word walks no window consulted); budgets
 that genuinely descend pay the walks they use, ~190 ms at a 600-codepoint
-budget (paragraph plus sentence), ~400 ms at 100 (all three levels plus a 20x
+budget (paragraph plus sentence), ~400 ms at 100 (all four levels of the
+default hierarchy — heading, paragraph, sentence, word — plus a 20x
 denser chunk loop: the word walk ~130 ms plus sentence walk ~190 ms, the
 accurate UAX #29 segmentation the function exists to provide). The laziness
-prices consultation, it does not skip walks the answer needs. Before #22 an
-unconditional `Vec<char>` collect plus a `HashSet` of every grapheme boundary
-in the document ran before anything else (~1.0-1.2 s for the never-matching
-case regardless of budget, ~3.0 s for the default hierarchy, superlinear in
-input size), and until the lazy levels every level was built before the first
-window, consulted or not.
+prices consultation, it does not skip walks the answer needs.
 
 No retrieval or LLM-quality claim is made for any chunking strategy in
 this family: tors guarantees the mechanical contract (correct boundaries,
@@ -6304,8 +6298,8 @@ literals: `NaN`, `Infinity`, `-Infinity`.
 `-(2**63)`..`2**63-1` (a storage read plus fixed-buffer decimal digits;
 measured 4.8ns per int against 29.3ns for the repr call, ~6x), and
 everything beyond falls back to Python's own `int`->`str`, so the
-interpreter's `sys.set_int_max_str_digits` limit raises identically on
-both sides (`ValueError` on 3.11+; on 3.10, no limit, both sides hash).
+interpreter's `sys.set_int_max_str_digits` limit raises `ValueError`
+identically on both sides.
 
 **Why the emitter is hand-written.** No maintained crate emits this byte
 format: `serde_json` and `orjson` both output raw UTF-8 for non-ASCII
@@ -6349,12 +6343,11 @@ tree still holds tens of MiB GIL-held before the ceiling fires.
 
 **Protocol nesting past ~1000 is unsupported.** Subclass containers are
 counted against `sys.getrecursionlimit()` and raise `RecursionError` at the
-cap. On 3.10/3.11 that matches `json.dumps`'s own boundary; on 3.12+ the
-stdlib C-stack budget is looser (a legit 2k-deep subclass chain hashes under
-`json.dumps` at ~100k frames on 3.14 while tors raises at ~1000) — a
-deliberate conservative divergence, same error class, tighter boundary,
-never a silent hash. Exact nesting is the deep lane (100k levels hash);
-protocol nesting is the parity lane up to the interpreter limit.
+cap. CPython 3.12+'s stdlib C-stack budget is looser (a legit 2k-deep subclass
+chain hashes under `json.dumps` at ~100k frames on 3.14 while tors raises at
+~1000) — a deliberate conservative divergence, same error class, tighter
+boundary, never a silent hash. Exact nesting is the deep lane (100k levels
+hash); protocol nesting is the parity lane up to the interpreter limit.
 
 **Delegated sorts are bounded.** Exotic-key dicts (any float/big-int/
 mixed/NaN/subclass key) sort by delegating to CPython's own `list.sort`
@@ -7267,15 +7260,11 @@ so a repeated-token document rides its handful of distinct shingles
 rather than its thousands of occurrences. Resident memory is the live
 `shingle_size`-deep token window — `O(min(tokens, shingle_size))` —
 plus the distinct-hash set plus the `num_perm` coefficients: the token
-list is streamed, never retained
-(the pre-fix shape held the whole `Vec<String>` across the sweep, a
-measured ~77 MB transient at 12 MB of prose: 133 MB peak vs 56 MB after,
-same interpreter and corpus baseline). Past 1024 tokens of width the
+list is streamed, never retained (~56 MB peak at 12 MB of prose). Past 1024 tokens of width the
 short stream never materializes at all: a retention-free token count
 decides "fewer tokens than the width" first, so a huge `shingle_size`
 over a large text answers the sentinel at the tokenizer transient
-(~13.5 MB at width 10⁹ peaks ~30 MB, not the ~145 MB the retaining
-shape held, same dev box). There is no
+(~13.5 MB at width 10⁹ peaks ~30 MB). There is no
 `deadline_ms` on this call (unlike `diff_opcodes`): the sweep has no
 superlinear shape, only the linear ones above, so the lever is the
 caller's own input size — bound it before calling (truncate, chunk, or
@@ -7287,10 +7276,6 @@ huge widths the sentinel short-circuit already absorbs — and past the
 sweep budget of 2^26 token-hashes (~0.4 s) the call raises `ValueError`
 naming the bound, the same two-sided pattern as `num_perm`'s cap
 (pinned in `tests/test_minhash.py`). The gate's own token count is
-capped at `⌊budget/shingle_size⌋ + shingle_size` tokens (≤ ~66.5k for
-every admissible width), so a huge stream is rejected in constant time
-without a GIL-held walk of the whole input, and the error reports the
-*minimum* provable spend past the cap ("at least N token-hashes"). The gate's own token count is
 capped at `⌊budget/shingle_size⌋ + shingle_size` tokens (≤ ~66.5k for
 every admissible width), so a huge stream is rejected in constant time
 without a GIL-held walk of the whole input, and the error reports the
@@ -8419,7 +8404,7 @@ tors.ndcg_at_k(ranked, relevant, gains={"cat-a": 3.0, "bird-c": 1.0})
 def score_fuse(
     scored_lists: list[list[tuple[Hashable, float]]],
     *,
-    method: str = "combmnz",
+    method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
 ) -> list[tuple[Hashable, float]]: ...
@@ -8432,7 +8417,7 @@ table, the same first-appearance tie-break, the same one-pair-per-id
 emission, but the input consumes raw similarity scores instead of ranks
 -- `(id, score)` pairs (a BM25 output, a cosine similarity, a click
 count), the other half of the fusion problem. Three methods: CombMNZ and the linear pattern are the two score-based
-baselines of Cormack, Clarke & Buüttcher's SIGIR 2009 comparison (the
+baselines of Cormack, Clarke & Büttcher's SIGIR 2009 comparison (the
 RRF paper's own baseline set,
 <https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf>, where CombMNZ is
 the strongest score-based baseline they report); linear is
@@ -9365,7 +9350,7 @@ length/uniqueness/subset algebra that makes the family coherent
 and is held to `tors.__all__` by the same drift guard as every function
 (tests/test_pyi_drift.py).
 
-## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
+## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.PII_RULES_*` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
 
 ```python
 tors.CHARSET_B62: str
@@ -9374,17 +9359,22 @@ tors.CHARSET_HEX_LOWER: str
 tors.CHARSET_HEX_MIXED: str
 tors.CHARSET_HEX_UPPER: str
 tors.KEY_FAMILIES: tuple[str, ...]
-tors.SECRET_RULES_DEFAULT: tuple[str, ...]
-tors.SECRET_RULES_ALL: tuple[str, ...]
-tors.LOG_RULES_DEFAULT: tuple[str, ...]
-tors.LOG_RULES_ALL: tuple[str, ...]
+tors.PII_RULES_DEFAULT: tuple[PiiRuleName, ...]
+tors.PII_RULES_STRUCTURED: tuple[PiiRuleName, ...]
+tors.PII_RULES_ALL: tuple[PiiRuleName, ...]
+tors.SECRET_RULES_DEFAULT: tuple[SecretRuleName, ...]
+tors.SECRET_RULES_ALL: tuple[SecretRuleName, ...]
+tors.LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
+tors.LOG_RULES_ALL: tuple[LogRuleName, ...]
 ```
 
-Ten published module data constants: the five pinned alphabets the
+Thirteen published module data constants: the five pinned alphabets the
 batch validators consume, the canonical key-family tuple the credential
-scrubber consumes, and the four rule presets documented under
-`scrub_secrets` (`SECRET_RULES_*`) and `scrub_log_text`
-(`LOG_RULES_*`). They are data, not functions, on purpose
+scrubber consumes, and the seven rule presets documented under
+`scrub_pii` (`PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`,
+`PII_RULES_ALL`), `scrub_secrets` (`SECRET_RULES_DEFAULT`,
+`SECRET_RULES_ALL`), and `scrub_log_text` (`LOG_RULES_DEFAULT`,
+`LOG_RULES_ALL`). They are data, not functions, on purpose
 (the [Common alphabets](#common-alphabets) subsection under
 `first_invalid_charset` records the scope decision): named per-alphabet
 validator wrappers would each delegate to the same core for zero
@@ -9394,7 +9384,7 @@ transcription risk of re-spelling a 62-character alphabet (a wrong
 closed family set by hand, at every call site. Being data, they carry
 no argument contract, no GIL story (nothing runs), and no `tors.aio`
 twin (`aio` wraps functions; a constant read is not a call to hide).
-All ten sit in `tors.__all__`, and the stub is held to it by the same
+All thirteen sit in `tors.__all__`, and the stub is held to it by the same
 drift guard as every function (`tests/test_pyi_drift.py`).
 
 The five alphabets are plain `str` literals defined in the package's
@@ -9531,9 +9521,9 @@ suite that pins them is `tests/test_documents_engines.py`):
 | format family | engine | why (measured) |
 |---|---|---|
 | PDF | pdf_oxide 0.3.78 | two-column layouts come back as separate reading-order blocks (not interleaved), `/Link` annotations render as `[text](uri)`, heading detection on |
-| HTML | html-to-markdown-rs 3.12 | drops `<script>`/`<style>` by construction (the disqualifying failure of the alternatives, which leak CSS/JS text into the body); padded GFM tables, indented nested lists, clean code fences |
-| office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.4 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
-| `backend="oxide"` (caller-selectable) | office_oxide 0.1.10 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: 512 MiB per-part caps, no total-across-parts or output cap; the measured cases are in the `max_bytes=` paragraph below) |
+| HTML | html-to-markdown-rs 3.19.1 | drops `<script>`/`<style>` by construction (the disqualifying failure of the alternatives, which leak CSS/JS text into the body); padded GFM tables, indented nested lists, clean code fences |
+| office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.5 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
+| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: seam decompression audit refusing containers whose parts inflate past 512 MiB in total — declared sizes summed, then parts re-inflated under a hard per-part bound — with office_oxide's own 512 MiB per-part cap underneath; details in the `max_bytes=` paragraph below) |
 
 **The input is `path` OR `data`**: every path-taking function also accepts the
 document as `data=` bytes, the in-memory caller's entry, so an upload already held
@@ -9653,14 +9643,13 @@ format, or `backend="anydoc"` on a PDF, raises `ValueError`):
 - a 2-tuple `(start, stop)`: a half-open range of 0-based page indices (`(0, 2)` on a
   two-page document is both pages; `(1, 3)` selects the pages at indices 1 and 2).
 
-The refusals split by Python's own convention, and the suite's red-team lane pins
-the split: a wrong type is `TypeError`, a bool, float, or str where a page index
-belongs (`pages=[True]`, `[1.5]`, `["a"]`, `(True, 2)`; `range(1.0)` and `seq[1.5]`
-raise `TypeError` in the stdlib too, and a bool would otherwise launder through
-pyo3's i64 extraction as page 0 or 1); a wrong value or shape is `ValueError`, a
-negative index, an empty list, an empty or backwards range, a tuple that is not the
-`(start, stop)` pair, an int too large for the i64 the binding extracts
-(`pages=[2**70]`). Both classes raise under the GIL, before any native work runs,
+The refusals follow Python's own convention: a wrong type raises `TypeError`
+(a bool, float, or str where a page index belongs, e.g. `pages=[True]`, `[1.5]`, `["a"]`, `(True, 2)`; `range(1.0)` and `seq[1.5]`
+raise `TypeError` in the stdlib too, and a bool would otherwise coerce through
+pyo3's i64 extraction as page 0 or 1); a wrong value or shape raises `ValueError`
+(a negative index, an empty list, an empty or backwards range, a tuple that is not a
+`(start, stop)` pair, or an int too large for the i64 the binding extracts,
+e.g. `pages=[2**70]`). Both classes raise under the GIL, before any native work runs,
 each repr'ing the offending value; bounds are validated against the
 real page count inside the detached pass. The selection is deduped into document
 order (caller-supplied order and repeats are normalized away), the per-page
@@ -9674,10 +9663,8 @@ on a lane that cannot know; a non-str `password=` is the same `TypeError`
 convention as every argument here). Without it, an encrypted PDF fails closed on
 every entry: the door check raises at open, `ValueError`, "PDF is encrypted and
 requires a password", never empty output masquerading as "no content" (the
-pre-fix shape, measured on an RC4-128 fixture: `to_markdown`/`pdf_extract` returned
-`""` on a locked document while `pdf_classify` raised, the two entries disagreeing
-about the same bytes; the check now raises at open for all — the one carve-out is
-`pdf_security`, which reports the state instead of raising). A wrong password is its
+one carve-out is `pdf_security`, which reports the state instead of raising).
+A wrong password is its
 own clean `ValueError`, "the password did not unlock this PDF". The unlock rides
 the pdf_oxide lane, the default `auto` and forced `oxide` both; `backend="anydoc"`
 on a PDF has no unlock and refuses encrypted documents outright.
@@ -9710,20 +9697,20 @@ ceiling: ~146x of 100 MiB is ~14 GiB of RSS headroom on the converting worker
 (benign csv shapes measure far lower, ~36x; budget for the worst case, not the
 benign one).
 
-The opt-in `backend="oxide"` lane's decompression posture, measured on
-office_oxide 0.1.10 (locked): per-part caps of 512 MiB, declared and actual,
-refused pre-decompression (a 600 MiB declared part is refused with
-"decompression limit exceeded: part 'word/document.xml'
-expands to more than 536870912 bytes"), plus an XML nesting cap of 256 on a
-16 MiB parse stack. It has no total-across-parts cap and no output cap: a
-399 KiB zip carrying a 400 MiB `word/document.xml` (under the per-part cap)
-converts at ~1.6 GiB peak RSS, emitting ~400 MiB of markdown, so
-multi-part and output blowups remain the caller's risk on that lane, which is
-one reason it is never the default. (The older "333 KiB zip-bomb docx →
-1.7 GiB" figure was office_oxide 0.1.9, before the per-part caps, and is
-history, not current posture. anydoc, by contrast, caps decompression engine-side:
+The opt-in `backend="oxide"` lane's decompression posture (office_oxide
+0.1.17, locked): the seam runs a decompression audit before office_oxide
+parses anything, refusing any container whose parts inflate past 512 MiB in
+total (declared sizes summed first, then the parts themselves re-inflated
+under a hard per-part bound so a lying header cannot bypass it) with
+`ValueError` naming the ceiling. Underneath that seam audit stand
+office_oxide's own 512 MiB per-part caps (declared and actual), inflate-ratio
+and embedded-OOXML recursion bounds, and an XML nesting cap of 256 on a
+16 MiB parse stack. Output size itself has no separate cap beyond those
+decompression bounds: a 399 KiB zip carrying a 400 MiB `word/document.xml`
+(under the 512 MiB total ceiling) converts at ~1.6 GiB peak RSS, emitting
+~400 MiB of markdown. anydoc caps decompression engine-side as well:
 128 MiB per entry, 512 MiB total; a zip-bomb fixture lane in the suite pins
-both engines' caps firing.)
+both engines' caps firing.
 
 `exclude_tags=` is the HTML element-tree filter, `to_markdown`/`to_text` and
 [`html_extract`](#torsdocumentshtml_extract) only: each entry must be one tag
@@ -10043,20 +10030,22 @@ images off, Tagged-PDF structure-tree reading order falling back to XY-Cut on
 untagged documents, `/Link` annotations rendered as `[text](uri)`.
 
 **The PDF family's engine lanes and input budget**: `backend=` and `max_bytes=`
-on all four PDF-only functions, the same vocabulary the conversion pair takes.
+on all six PDF-only functions, the same vocabulary the conversion pair takes.
 `backend="auto"` (the default) and `backend="oxide"` both run pdf_oxide, the same
 mapping the routing table makes for PDF ("oxide" is the oxide-family engine for
 this format), byte-identical output either way. `backend="anydoc"` is refused
 before any work runs with a named `ValueError`: a capability refusal, not the
 format-level one (PDF+anydoc converts on `to_markdown`/`to_text`), because
 anydoc's entire PDF surface is whole-document markdown (`to_markdown(bytes)` is
-the one function its PDF module exposes, ~anydoc-0.2.4/src/formats/pdf.rs), and
-its only per-page knowledge is the `NeedsOcr` refusal, while these four calls
+the one function its PDF module exposes, ~anydoc-0.2.5/src/formats/pdf.rs), and
+its only per-page knowledge is the `NeedsOcr` refusal, while these six calls
 are the probe-rich ones: `pdf_extract`'s per-page plain text is the OCR-routing
 signal (an image-only page comes back as an empty string, the caller's
 route-to-OCR witness), `pdf_page_count` walks the page tree (a count its
-reader never returns on success), `pdf_classify` classifies per page,
-and `pdf_link_uris` walks `/Annots` (anydoc has no annotation surface at all).
+reader never returns on success), `pdf_page_labels` reads the numbering tree,
+`pdf_security` inspects `/Encrypt` and `/P` permissions, `pdf_classify`
+classifies per page, and `pdf_link_uris` walks `/Annots` (anydoc has no
+annotation surface at all).
 Whole-document markdown from anydoc is one `to_markdown(path, backend="anydoc")`
 call away. `max_bytes=` is the input budget: an explicit value binds pre-read
 exactly as on the conversion pair, the `path=`'s size at open, the `data=`
@@ -10484,7 +10473,7 @@ non-zero content rotation, on any page); `is_artifact` is typed-BDC-only —
 `is_artifact == false` is NOT evidence of body text; and image boxes are
 never visibility-filtered — an image wholly outside the visible box is
 still returned with out-of-range coordinates, so the consumer clips.
-Verified edge (T9, probed): the `rotation_degrees` flag does NOT cover
+Verified edge: the `rotation_degrees` flag does NOT cover
 vertical writing — a WMode-1 run (tategaki; a Type0 font whose `/Encoding`
 CMap name ends in `-V`, e.g. `/Identity-V`) carries
 `rotation_degrees == 0.0` while its box is the flattened fiction at its
@@ -10637,7 +10626,7 @@ def page_images(
 ) -> list[PageImagesData]: ...
 ```
 
-The image-bytes probe ([#205](https://github.com/…/issues/205)): per PDF page, the
+The image-bytes probe: per PDF page, the
 page's image handles — the **unfiltered** walk (no 8×8 gate, no max-pixels filter,
 paint order; never `extract_images`, which silently drops sub-8×8 images and
 swallows per-image decode errors) — with each image's evidence in the page's
@@ -10722,7 +10711,7 @@ def page_text_chars(
 ) -> list[PageCharsData]: ...
 ```
 
-The char-boxes probe ([#206](https://github.com/…/issues/206)): per PDF page, the
+The char-boxes probe: per PDF page, the
 page's per-character boxes from the **cached span parse** (`extract_spans` →
 `TextSpan::to_chars()` per span — never `extract_chars`, which is raw-only and
 includes content the span path drops at the crop), a flat list in reading order.
@@ -10911,7 +10900,7 @@ def document_structure(
 ) -> DocumentStructure: ...
 ```
 
-The structure surface (issues #209/#210/#211): one report whose resolved
+The structure surface: one report whose resolved
 `format` discriminates and whose `payload` is exactly one of
 [`DocxStructure`](#torsdocumentsdocxstructure) /
 [`XlsxStructure`](#torsdocumentsxlsxstructure) /
@@ -11235,8 +11224,8 @@ evidence, `==` structural (the eight fields). Attributes:
 - `rotation_degrees: float` — the run's own content rotation. **Non-zero
   means the box is the engine's flattened approximation and MUST NOT be
   used as a highlight box** (transposed or mis-anchored at every non-zero
-  content rotation, on any page). Verified NOT to cover vertical writing
-  (T9, probed): a WMode-1 run (tategaki) carries `rotation_degrees == 0`
+  content rotation, on any page). Verified NOT to cover vertical writing:
+  a WMode-1 run (tategaki) carries `rotation_degrees == 0`
   — the angle is the text matrix's, the writing mode plays no part in it
   — while its box is the flattened fiction at its worst (measured:
   `(300, 700, -48, 24)` for a 24pt 2-glyph `/Identity-V` run whose ink is

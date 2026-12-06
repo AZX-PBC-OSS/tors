@@ -1023,10 +1023,13 @@ fn is_non_phone_domestic_shape_chars(candidate: &[char]) -> bool {
 /// fires mid-spelling: a 4-digit credit-card group's count passes
 /// through 10 only inside a digit run, and a dash-chained id has
 /// digits after every completing digit whose separator run holds no
-/// space. Overshoot re-anchors at the last space since the group
-/// start (or here, when the segment holds none), rewinding the walk —
-/// the re-walked segment holds no space (the anchor IS the last one),
-/// so the next overshoot cannot rewind again and the pass stays
+/// space. Overshoot re-anchors at the first space after a digit since
+/// the group start (discarding only the leading residue token without
+/// skipping internal spaces of a following phone), or advances forward
+/// past the unspaced token to the next space (or `run_end`) when none
+/// was seen so dash-chained identifiers never re-anchor mid-token.
+/// Every rewind discards at least one digit and every attempt scans at
+/// most 12 digits before cutting or overshooting, so the pass stays
 /// linear.
 fn domestic_group_spans_at(
     chars: &[char],
@@ -1044,7 +1047,7 @@ fn domestic_group_spans_at(
     }
     let mut count = 0usize;
     let mut first: Option<char> = None;
-    let mut last_space: Option<usize> = None;
+    let mut first_space: Option<usize> = None;
     let mut i = gs;
     while i < run_end {
         let c = chars[i];
@@ -1055,54 +1058,68 @@ fn domestic_group_spans_at(
                 first = Some(c);
             }
             let complete = count == 10 || (count == 11 && first == Some('1'));
-            // The separator run after the completing digit, up to the
-            // next digit or the run's end (the transform's own cut
-            // rule: the idempotence contract — see
-            // domestic_group_spans_at's doc).
-            let mut e = i;
-            while e < run_end && !oracle_is_nd(chars[e]) {
-                e += 1;
-            }
-            let bridged = e < run_end && chars[i..e].contains(&' ');
-            if complete && (bridged || (e == run_end && !chained_uuid_tail)) {
-                // Candidate group [gs, i): trim its leading spaces, then
-                // the two cuts on the trimmed span.
-                let mut s = gs;
-                while s < i && chars[s] == ' ' {
-                    s += 1;
+            if complete {
+                // The separator run after the completing digit, up to the
+                // next digit or the run's end (the transform's own cut
+                // rule: the idempotence contract — see
+                // domestic_group_spans_at's doc).
+                let mut e = i;
+                while e < run_end && !oracle_is_nd(chars[e]) {
+                    e += 1;
                 }
-                let clean_start = s == 0
-                    || !matches!(chars[s - 1], '~' | 'a'..='f')
-                    || token_ends_at_chars(chars, s);
-                if chars[s..i].iter().any(|&c| is_phone_sep_char(c))
-                    && clean_start
-                    && !is_non_phone_domestic_shape_chars(&chars[s..i])
-                {
-                    spans.push((s, i));
+                let bridged = e < run_end && chars[i..e].contains(&' ');
+                if bridged || (e == run_end && !chained_uuid_tail) {
+                    // Candidate group [gs, i): trim its leading spaces, then
+                    // the two cuts on the trimmed span.
+                    let mut s = gs;
+                    while s < i && chars[s] == ' ' {
+                        s += 1;
+                    }
+                    let clean_start = s == 0
+                        || !matches!(chars[s - 1], '~' | 'a'..='f')
+                        || token_ends_at_chars(chars, s);
+                    if chars[s..i].iter().any(|&c| is_phone_sep_char(c))
+                        && clean_start
+                        && !is_non_phone_domestic_shape_chars(&chars[s..i])
+                    {
+                        spans.push((s, i));
+                    }
+                    // Spent: the next group starts past the bridge spaces.
+                    let mut j = i;
+                    while j < run_end && chars[j] == ' ' {
+                        j += 1;
+                    }
+                    gs = j;
+                    i = j;
+                    count = 0;
+                    first = None;
+                    first_space = None;
+                    continue;
                 }
-                // Spent: the next group starts past the bridge spaces.
-                let mut j = i;
-                while j < run_end && chars[j] == ' ' {
-                    j += 1;
-                }
-                gs = j;
-                i = j;
-                count = 0;
-                first = None;
-                last_space = None;
-                continue;
             }
             if count == 12 || (count == 11 && first != Some('1')) {
-                let anchor = last_space.unwrap_or(i);
+                let mut anchor = match first_space {
+                    Some(sp) => sp,
+                    None => {
+                        let mut k = i;
+                        while k < run_end && chars[k] != ' ' {
+                            k += 1;
+                        }
+                        k
+                    }
+                };
+                while anchor < run_end && chars[anchor] == ' ' {
+                    anchor += 1;
+                }
                 gs = anchor;
                 i = anchor;
                 count = 0;
                 first = None;
-                last_space = None;
+                first_space = None;
             }
         } else if is_phone_sep_char(c) {
-            if c == ' ' {
-                last_space = Some(i + 1);
+            if c == ' ' && count > 0 && first_space.is_none() {
+                first_space = Some(i + 1);
             }
             i += 1;
         } else {
@@ -1549,7 +1566,8 @@ fuzz_target!(|s: &str| {
     // shape rules off, so a span can only come from one of the four
     // validators. No oracle transcribes a checksum; what is asserted is
     // that whatever fires is a valid candidate, that the accounting is
-    // the text, and that the pass converges in one run.
+    // the text, that neither credit_card nor iban overlaps any bounded
+    // canonical UUID, and that the pass converges in one run.
     let structured_only = PiiRules {
         email: false,
         phone: false,
@@ -1557,6 +1575,16 @@ fuzz_target!(|s: &str| {
         key_families: KEY_FAMILY_MASK_ALL,
         structured: StructuredRules::ALL,
     };
+    let char_indices: Vec<(usize, char)> = s.char_indices().collect();
+    let chars: Vec<char> = char_indices.iter().map(|&(_, c)| c).collect();
+    let uuid_spans: Vec<(usize, usize)> = (0..chars.len())
+        .filter_map(|i| {
+            let end_char = canonical_uuid_end_at_chars(&chars, i)?;
+            let u_start = char_indices[i].0;
+            let u_end = char_indices.get(end_char).map_or(s.len(), |&(b, _)| b);
+            Some((u_start, u_end))
+        })
+        .collect();
     for salt in ["", tors::pii_impl::DEFAULT_SALT] {
         let out = scrub_pii(s, structured_only, salt);
         let rep = scrub_pii_report(s, structured_only, salt);
@@ -1583,6 +1611,18 @@ fuzz_target!(|s: &str| {
                 valid,
                 "{rule:?} emitted an invalid span {matched:?} on {s:?}"
             );
+            if matches!(rule, StructuredRule::CreditCard | StructuredRule::Iban) {
+                for &(u_start, u_end) in &uuid_spans {
+                    assert!(
+                        !(span.start < u_end && u_start < span.end),
+                        "{rule:?} span {matched:?} ({}..{}) overlapped canonical UUID {:?} \
+                         ({u_start}..{u_end}) on {s:?}",
+                        span.start,
+                        span.end,
+                        &s[u_start..u_end]
+                    );
+                }
+            }
         }
         assert!(
             matches!(

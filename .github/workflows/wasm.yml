@@ -33,6 +33,7 @@ jobs:
     # (PEP 783 PyEmscripten tags on PyPI, or the pyodide package registry)
     # is deliberately out of scope, and so is the node-side smoke run).
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -53,7 +54,7 @@ jobs:
         # entry point ships as a dependency of pyodide-build itself.
         # Pinned: this tool dictates the Rust and Emscripten toolchains, so a
         # floating resolution could silently change the cross-compilation
-        # pair mid-release — bump it deliberately, like pyright below.
+        # pair mid-release — bump it deliberately, like ci.yml's pyright pin.
         id: pyodide
         run: |
           echo "rust-toolchain=$(uvx --from pyodide-build==0.39.4 pyodide config get rust_toolchain)" >> "$GITHUB_OUTPUT"

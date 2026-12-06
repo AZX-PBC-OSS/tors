@@ -1,10 +1,8 @@
 //! Two scan-family cores live in this module: the escape-parity byte scan
 //! (the pure-Rust core of `tors.contains_unescaped` and
-//! `tors.find_unescaped`, #50) and the UTF-8 byte-length measurement (the
-//! core of `tors.utf8_byte_len`, #52) — the pinned companion that shipped
-//! beside it in the same binding module. The scan sections below are
-//! #50's; the measurement section at the end is #52's; they share only the
-//! binding module (`src/py/scan.rs`) and the harness patterns, not logic.
+//! `tors.find_unescaped`) and the UTF-8/UTF-16 byte-length measurements
+//! (`tors.utf8_byte_len`, `tors.utf16_byte_len`), sharing the binding
+//! module (`src/py/scan.rs`).
 //!
 //! Escape-parity byte scan, the pure-Rust core of `tors.contains_unescaped`
 //! and `tors.find_unescaped`: find the first occurrence of a needle that is
@@ -119,7 +117,7 @@
 //! and the `bool`/`int` return marshalling (see the crate GIL model in
 //! `src/lib.rs`).
 //!
-//! # utf8_byte_len: the measurement companion (#52)
+//! # utf8_byte_len: the measurement companion
 //!
 //! `tors.utf8_byte_len(s)` answers `len(s.encode("utf-8"))` without
 //! building the bytes object: the count a caller wants when a size cap
@@ -135,11 +133,11 @@
 //!
 //! # Why the core is one expression, and why that is the point
 //!
-//! The issue's sketch proposed hand-rolled per-range arithmetic over
-//! CPython's internal UCS1/UCS2/UCS4 storage: 1/2/3/4 bytes per codepoint
-//! by range, surrogate pairs in UCS2 folding into one 4-byte sequence,
-//! behind unsafe FFI walks of `PyUnicode_KIND`/data. This implementation
-//! rejects that route. The wrapper performs the repo's standard str-in
+//! Hand-rolled per-range arithmetic over CPython's internal
+//! UCS1/UCS2/UCS4 storage (1/2/3/4 bytes per codepoint by range,
+//! surrogate pairs in UCS2 folding into one 4-byte sequence, behind
+//! unsafe FFI walks of `PyUnicode_KIND`/data) is intentionally avoided.
+//! The wrapper performs the repo's standard str-in
 //! borrow (pyo3 `to_str`, `PyUnicode_AsUTF8AndSize` — the same
 //! zero-copy-or-materialize-once borrow every str-argument tors function
 //! uses) and hands this core a Rust `&str`, whose `len()` IS its UTF-8
@@ -187,14 +185,13 @@
 //! vacuous, and negative value in the wired lists it would have to
 //! occupy.
 //!
-//! # utf16_byte_len: the interop twin (#52)
+//! # utf16_byte_len: the interop twin
 //!
 //! `tors.utf16_byte_len(s)` answers `len(s.encode("utf-16-le"))` — the
 //! UTF-16 byte length, 2 bytes per BMP codepoint and 4 per astral
 //! codepoint (the surrogate pair) — without building the 2n `bytes`
-//! object. The maintainer's framing: a util to convert a UTF8/UTF16
-//! python `len()` into bytes for the API, because backend devs need
-//! byte caps for storage AND interop — UTF-16 is the code-unit world of
+//! object. This provides UTF-8/UTF-16 byte counts for storage and
+//! interop: UTF-16 is the code-unit world of
 //! JavaScript, Java, Windows, and .NET, where column caps
 //! (`NVARCHAR`), wire caps, and size checks count UTF-16 units, and the
 //! Python spelling of the count allocates the whole copy. It ships as
@@ -243,13 +240,13 @@
 //! the view under the GIL (encode-parity cost; `encode` reads that
 //! cache and never fills it); repeat calls borrow it zero-copy and pay
 //! only this scan, which runs detached (real O(n) work — which is why
-//! this twin keeps its `py.detach` where the utf8 twin dropped its
-//! nominal one (#108: a detach must bracket the real work or it
-//! starves the co-resident loop thread; see the wrapper's docs).
+//! this twin keeps its `py.detach`, unlike the O(1) utf8 twin, since a
+//! detach should bracket real work so it does not starve the co-resident
+//! loop thread; see the wrapper's docs).
 //! Lone surrogates never reach this function either (the borrow raises
 //! first); the stdlib relation there is REFUSAL PARITY with the
-//! replaced expression, not the asymmetry a first draft assumed — the
-//! strict `encode("utf-16-le")` refuses lone surrogates exactly like
+//! replaced expression: the strict `encode("utf-16-le")` refuses lone
+//! surrogates exactly like
 //! the utf-8 codec does, so both twins refuse the same strings their
 //! replaced expressions refuse, the borrow's utf-8-flavored error and
 //! the stdlib's surrogatepass acceptance mode being the two honest
@@ -304,7 +301,7 @@ pub fn find_unescaped(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-// --- #52: the UTF-8 byte-length measurement --------------------------------------------
+// --- UTF-8 byte-length measurement -----------------------------------------------------
 //
 // The companion core, separated from the scan above. See the module docs'
 // "utf8_byte_len" section for the borrow-not-arithmetic decision, the
@@ -318,7 +315,7 @@ pub fn find_unescaped(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The body is one expression, deliberately: a Rust `&str` IS its UTF-8
 /// bytes (valid by construction), so its `len()` is the UTF-8 byte length
 /// by the language's own rules — the mechanism is dried into the language
-/// rather than reimplemented (the module docs' section on why the issue's
+/// rather than reimplemented (see the module docs on why hand-rolled
 /// per-range UCS arithmetic was rejected). The cost model lives at the
 /// borrow, not here: ASCII inputs are zero-copy aliases, a non-ASCII
 /// input's first call materializes and caches the UTF-8 view on the
@@ -331,7 +328,7 @@ pub fn utf8_byte_len(s: &str) -> usize {
     s.len()
 }
 
-// --- #52: the UTF-16 byte-length interop twin -----------------------------------------
+// --- UTF-16 byte-length interop twin ---------------------------------------------------
 //
 // The arithmetic core, the utf8 twin's sibling. See the module docs'
 // "utf16_byte_len" section for the derivation (the identity, the two
@@ -459,7 +456,7 @@ pub fn utf16_byte_len(s: &str) -> Option<usize> {
     // (`0xF5..=0xFF` never occur in a `&str`), and the closed range
     // fails safe — a stray high byte is refused rather than counted.
     //
-    // Accumulator widths (MEDIUM-4, stated once): `u64`, not `usize`.
+    // Accumulator widths: `u64`, not `usize`.
     // Per-chunk `+=` on `usize` would wrap in release before the final
     // checked step on 32-bit past ~4 GiB of counted units; `u64`
     // cannot wrap for any real `&str` (byte length < isize::MAX, so
@@ -694,7 +691,7 @@ mod utf16_byte_len_tests {
 
     #[test]
     fn combine_counts_answers_the_doubled_sum_and_refuses_overflow() {
-        // HIGH-2 injectable unit (runs on 64-bit CI, no gigabyte
+        // Injectable unit test (runs on 64-bit CI without a gigabyte
         // allocation): synthetic counts through the same combine step
         // the core uses. Happy path answers; boundary counts return
         // None instead of wrapping.
@@ -719,8 +716,8 @@ mod utf16_byte_len_tests {
 
     #[test]
     fn fallible_core_answers_some_on_real_inputs() {
-        // HIGH-1: the core is fallible (Option), not panicking — real
-        // inputs answer Some, the None leg is the combine test above.
+        // The core is fallible (Option), not panicking — real
+        // inputs answer Some, and the None leg is the combine test above.
         assert_eq!(utf16_byte_len(""), Some(0));
         assert_eq!(utf16_byte_len("a"), Some(2));
         assert_eq!(utf16_byte_len("\u{1f600}"), Some(4));

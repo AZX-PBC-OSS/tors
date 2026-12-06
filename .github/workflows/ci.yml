@@ -263,14 +263,15 @@ jobs:
         run: uvx pyright@1.1.414
 
   msrv:
-    # The declared MSRV (Cargo.toml's rust-version = "1.90", and
-    # tors-documents/Cargo.toml's own "1.90") is otherwise verified nowhere:
-    # every other job runs stable, and the wasm job's 1.93.0 clears it
-    # incidentally. A dependency bump that quietly raised the resolved
-    # tree's rust-version floor would otherwise publish a rust-version lie
-    # that only a user on exactly 1.90 hits. cargo refuses to build any
-    # graph whose packages demand a newer rustc, so a check per graph is
-    # the whole gate: base, documents engine tree, and the payload crate.
+    # The declared MSRV (Cargo.toml's rust-version = "1.90",
+    # tors-documents/Cargo.toml's own "1.90", and tors-wasm/Cargo.toml's own
+    # "1.90") is otherwise verified nowhere: every other job runs stable, and
+    # the wasm job's 1.93.0 clears it incidentally. A dependency bump that
+    # quietly raised the resolved tree's rust-version floor would otherwise
+    # publish a rust-version lie that only a user on exactly 1.90 hits. cargo
+    # refuses to build any graph whose packages demand a newer rustc, so a
+    # check per graph is the whole gate: base, documents engine tree, the
+    # payload crate, and the wasm crate.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -285,10 +286,10 @@ jobs:
 
       - name: Cache cargo
         # Same choice as the lint job's cache step (rationale there); the
-        # workspaces list covers the payload crate's own target dir.
+        # workspaces list covers the payload and wasm crates' own target dirs.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> target"
+          workspaces: ". -> target\ntors-documents -> target\ntors-wasm -> target"
 
       - name: Cargo check (base graph)
         # Every module is feature-gated, so this is the empty library plus its
@@ -307,6 +308,12 @@ jobs:
 
       - name: Cargo check (documents payload crate)
         run: cargo check --locked --manifest-path tors-documents/Cargo.toml
+
+      - name: Cargo check (wasm crate)
+        # Host-target check over tors-wasm's own lockfile: compiles the full
+        # wasm-bindgen shell and its pure-Rust cores without needing a wasm32
+        # target, verifying tors-wasm/Cargo.toml's rust-version = "1.90".
+        run: cargo check --locked --manifest-path tors-wasm/Cargo.toml
 
   test:
     # Cheap signals first: a fmt or clippy
@@ -383,15 +390,13 @@ jobs:
     # into their own parallel job: the sweep + timing lanes, the Rust unit
     # tests (both feature configs — the Makefile's documented discipline:
     # the base config compiles the non-documents cfg gates the documents
-    # config never sees), and the compile-guard bench build. Measured on
-    # PR #118's run 35377811676: these steps total ~11.5 min of
-    # version-independent work, which made the 3.12 leg (22m26s) the
-    # critical path at 2x its siblings (~11m), the shared fast lane
-    # verified version-invariant (319.99s on 3.12 vs 311.98s on 3.13 —
-    # noise). In their own job the matrix legs run the Python surface
-    # (~11m) while this job pays the heavy half next to them, and a
-    # timing-lane failure surfaces in its own red cell instead of the
-    # 3.12 leg's.
+    # config never sees), and the compile-guard bench build. These steps
+    # total ~11.5 min of version-independent work, which otherwise made the
+    # 3.12 leg (~22m) the critical path at 2x its siblings (~11m), while the
+    # shared fast lane is version-invariant (~5m per leg). In their own job
+    # the matrix legs run the Python surface (~11m) while this job pays the
+    # heavy half in parallel, and a timing-lane failure surfaces in its own
+    # red cell instead of the 3.12 leg's.
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -612,7 +617,7 @@ jobs:
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf; do
             echo "=== $t ==="
             mkdir -p "corpus/$t"
             seeds=()

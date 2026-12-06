@@ -249,9 +249,12 @@ test: dev
 bench:
 	cargo bench --locked --no-default-features --features full
 
-# Fix formatting (`lint` checks it).
+# Fix formatting across all four manifests (`lint` checks all four).
 fmt:
 	cargo fmt
+	cargo fmt --manifest-path tors-documents/Cargo.toml
+	cargo fmt --manifest-path fuzz/Cargo.toml
+	cargo fmt --manifest-path tors-wasm/Cargo.toml
 
 # The licensing gate (the ci.yml lint job's four Cargo deny steps): the
 # permissive-only license allowlist, and the advisory, ban, and source
@@ -328,11 +331,11 @@ gen-html-table:
 # (unit-pinned + both crash artifacts re-run clean + a 120s/1.37M-run
 # smoke clean).
 #
-# unescaped joined with the escape-parity scan surface (issue #50): the
+# unescaped joined with the escape-parity scan surface: the
 # contains_unescaped/find_unescaped core over backslash-dense folded
 # bytes, differential-pinned against a naive parity walk in the target.
 #
-# json_is_valid joined with the RFC 8259 validity scanner (issue #61):
+# json_is_valid joined with the RFC 8259 validity scanner:
 # raw arbitrary bytes into the hand-rolled iterative parser (no oracle in
 # this crate to differential against — the orjson-facing equality is the
 # Python suite's), pinning "never panics" over the SWAR plain-run skip,
@@ -374,7 +377,7 @@ gen-html-table:
 # the compiled spec's span/report/identity contract plus checked max_spans
 # over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
 # with no documents surface behind them.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

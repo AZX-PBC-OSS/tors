@@ -668,9 +668,9 @@ struct EscapeMark {
 /// closer. `never_defers` is the PAREN TAINT: the element is itself a
 /// paren-derived empty group, or some enclosing frame is a paren -- the
 /// tuple grammar is never strict-valid, so no fast path can cover the
-/// element and the repair lane always decides: the drop fires on the
-/// first char whatever it is (round 3's immediate semantics), keeping
-/// only for a `,`/closer that arrives DIRECTLY.
+/// element and the repair lane always decides: the drop fires immediately
+/// on the first char whatever it is, keeping only for a `,`/closer that
+/// arrives directly.
 struct EmptyPending {
     start: usize,
     end: usize,
@@ -1335,8 +1335,7 @@ impl StreamingRepairer {
                 // The PAREN TAINT: a paren-derived or paren-enclosed
                 // element never defers -- the tuple grammar is never
                 // strict-valid, so the repair lane always decides --
-                // the drop fires now, on the first char whatever it is
-                // (round 3's semantics, which matched the engine).
+                // the drop fires immediately on the first char.
                 if self.frames.last().is_some() {
                     self.drop_marked_member(pending.start);
                 } else if pending.start <= self.out.len() {
@@ -4317,7 +4316,7 @@ mod tests {
             "{\"a\": [[] ,]}",
             "{\"a\": [1, [] ,]}",
             "[[] ,] x",
-            // the paren-taint drops (round 3's immediate semantics)
+            // immediate paren-taint drops
             "[(,)]",
             "[( , )]",
             "[1, (,)]",

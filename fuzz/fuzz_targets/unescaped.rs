@@ -12,6 +12,11 @@
 //! oracle at this level (the core has one scan; the exported pair's
 //! agreement is pinned at the Python level, where the two spellings are
 //! distinct functions).
+//!
+//! Also checks `scan_impl::{utf8_byte_len, utf16_byte_len}` against `str::len`
+//! and `str::encode_utf16` on arbitrary UTF-8 strings (both structured `text`
+//! inputs and lossily decoded `haystack` bytes, exercising the ASCII fast path
+//! and chunked non-ASCII path alike).
 
 #![no_main]
 
@@ -27,6 +32,8 @@ struct Input {
     // fragments the 4-symbol fold can never spell (arbitrary bytes are
     // in-contract input).
     raw: bool,
+    // Arbitrary UTF-8 text for `utf8_byte_len` and `utf16_byte_len` checks.
+    text: String,
 }
 
 // Map arbitrary bytes onto a 4-symbol backslash-dense alphabet: uniform
@@ -68,7 +75,23 @@ fn oracle_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+fn check_byte_lens(s: &str) {
+    assert_eq!(
+        tors::scan_impl::utf8_byte_len(s),
+        s.len(),
+        "utf8_byte_len diverged from str::len"
+    );
+    let expected_utf16 = s.encode_utf16().count() * 2;
+    assert_eq!(
+        tors::scan_impl::utf16_byte_len(s),
+        Some(expected_utf16),
+        "utf16_byte_len diverged from encode_utf16 oracle"
+    );
+}
+
 fuzz_target!(|input: Input| {
+    check_byte_lens(&input.text);
+
     // The empty needle is the wrapper's ValueError("empty needle"), not
     // this target's contract (the core documents it as a precondition);
     // everything else is fair game, all-backslash haystacks included.
@@ -77,6 +100,9 @@ fuzz_target!(|input: Input| {
     } else {
         fold_dense(input.haystack)
     };
+    let lossy = String::from_utf8_lossy(&haystack);
+    check_byte_lens(&lossy);
+
     let needle = if input.raw {
         input.needle
     } else {

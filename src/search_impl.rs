@@ -358,12 +358,10 @@ pub fn replace_many<'a>(
 /// * [`ReplaceError::Build`]: the automaton build hit an engine limit
 ///   (the pre-ceiling failure, unchanged).
 /// * [`ReplaceError::OutputOverCeiling`]: the spliced output's byte size,
-///   computed BEFORE anything is allocated (saturating arithmetic over
-///   the match spans), over [`MAX_OUTPUT_BYTES`]. This is the #114 fix:
-///   the pre-fix splice built whatever the match count times the values
-///   asked for — `"a"*1000` with `{"a": "y"*40_000_000}` asked for ~40GB,
-///   a 40GB string on a roomy host, an uncatchable allocator ABORT on a
-///   constrained one.
+///   computed before anything is allocated (saturating arithmetic over
+///   the match spans), exceeds [`MAX_OUTPUT_BYTES`]. Without this ceiling,
+///   `"a"*1000` with `{"a": "y"*40_000_000}` would attempt a ~40 GB
+///   allocation and abort on constrained hosts.
 /// * [`ReplaceError::ReservationRefused`]: the allocator refused a
 ///   SUB-ceiling reservation (`try_reserve`, not `with_capacity`, so the
 ///   refusal is this catchable error, never an abort).
@@ -407,10 +405,9 @@ impl From<BuildError> for ReplaceError {
 
 /// The replace output's byte ceiling: `scan_replace` computes the
 /// spliced output's size first and refuses over this with a catchable
-/// `ValueError` ([`ReplaceError::OutputOverCeiling`]) — the #114 fix, the
-/// short-key-huge-value amplification (`"a"*1000` with a 40MB value asked
-/// for ~40GB in one allocation: a 40GB string on a roomy host, an
-/// uncatchable allocator abort on a constrained one). The value is the
+/// `ValueError` ([`ReplaceError::OutputOverCeiling`]), bounding
+/// short-key-huge-value amplification (`"a"*1000` with a 40 MB value
+/// would otherwise request ~40 GB in one allocation). The value is the
 /// documents layer's own byte contract (`DEFAULT_ANYDOC_INPUT_LIMIT`,
 /// 32 MiB, src/documents_impl.rs): the largest input this crate
 /// documentarily handles, adopted here for the largest output it will
@@ -431,8 +428,8 @@ impl From<BuildError> for ReplaceError {
 /// character is at most 4 UTF-8 bytes, the truncation branch spending the
 /// whole budget — one 4-byte value character per 1-byte span), so a short
 /// key cannot amplify a bounded input into an unbounded output; the
-/// per-match TIME bound is the only other resource the masked splice
-/// consumes (issue #101's lane).
+/// per-match time bound is the only other resource the masked splice
+/// consumes.
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The shared splice of the replace side: [`replace_many`]'s scan over a
@@ -443,7 +440,7 @@ pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// the free spelling and the compiled one, with the identity-return
 /// contract (the `Cow` convention) intact on both lanes.
 ///
-/// Bounded (the #114 fix): the output's byte size is computed FIRST — one
+/// Bounded output: the output's byte size is computed FIRST — one
 /// pass over the matches with saturating adds, gap bytes plus value
 /// bytes plus the tail — and refused past [`MAX_OUTPUT_BYTES`] with
 /// [`ReplaceError::OutputOverCeiling`] BEFORE anything is allocated; the
@@ -2054,7 +2051,7 @@ mod tests {
         }
     }
 
-    // --- the output ceiling (issue #114) --------------------------------
+    // --- the output ceiling ---------------------------------------------
     //
     // The splice's size is computed before anything is allocated and
     // refused past MAX_OUTPUT_BYTES; a sub-ceiling allocator refusal is a
@@ -2111,11 +2108,10 @@ mod tests {
 
     #[test]
     fn multibyte_values_land_whole_at_the_ceiling() {
-        // The Unicode red-team: the ceiling is in BYTES (the scan's unit),
-        // and no value is ever truncated mid-character — values are
-        // written whole or the call is refused. A multibyte-value map
-        // whose computed size lands exactly on the ceiling splices
-        // byte-exactly and the output stays valid UTF-8.
+        // The ceiling is in bytes (the scan's unit), and no value is ever
+        // truncated mid-character — values are written whole or the call
+        // is refused. A multibyte-value map whose computed size lands
+        // exactly on the ceiling splices byte-exactly and stays valid UTF-8.
         let pairs = 16_777_216usize; // 32MiB / 2
         let text = "é".repeat(pairs); // 2 bytes per key
         // A 2-byte value that differs from its key: the splice lands

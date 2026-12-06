@@ -101,13 +101,9 @@ pub fn scrub_log_text(
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // The list param extracts through the bounded manual walk
-    // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
-    // lying `__len__` was the uncatchable capacity-overflow class (#112's
-    // residue — `scrub_log_text("x", rules=LyingLenSequence())`). The
-    // walk's per-item `push` closure carries the `String` element here
-    // (the same element type `src/py/pii.rs`'s call sites fold in — see
-    // that file's dedup note).
+    // Extract through the bounded manual walk ([`bounded_str_list`]) so a
+    // lying `__len__` on `rules=` cannot trigger an uncatchable Vec
+    // capacity overflow.
     let rules = match rules {
         None => None,
         Some(any) => {

@@ -40,7 +40,7 @@ use memchr::memchr2;
 /// O(n), the membership question answered O(1) by the shared
 /// [`GraphemeIndex`] bitmap (the former `HashSet<usize>` built from the
 /// whole boundary list cost ~12.6M hashed inserts (~1.2 s) on a 12 MiB
-/// document, the same #22 pathology `chunk_hierarchical` fixed).
+/// document, the same pathology `chunk_hierarchical` avoids).
 fn merge_mid_cluster_boundaries(
     bounds: Vec<(usize, usize)>,
     graphemes: &GraphemeIndex,
@@ -75,7 +75,7 @@ fn merge_mid_cluster_boundaries(
 /// carrying at least one non-whitespace codepoint: as one streaming
 /// decode pass over `text` instead of the former whole-text `Vec<char>`
 /// collect (4 bytes per codepoint materialized just to random-access
-/// slice each segment, the same #22 allocation class). `merged` is a
+/// slice each segment). `merged` is a
 /// contiguous covering partition of `[0, total)` (word_bounds' own
 /// contract, preserved by the merge), so a single forward decode crosses
 /// every segment edge in sequence: each decoded codepoint folds into the
@@ -476,8 +476,8 @@ pub(crate) fn paragraph_bounds(text: &str) -> Vec<(usize, usize)> {
     // between break bytes, each inter-break segment's codepoint count
     // through the sliding ASCII certificate ([`AsciiCert`]: byte length
     // on the certified path, the continuation-byte predicate otherwise,
-    // no decode, no whole-text `Vec<char>` collect, the #22 allocation
-    // class stays retired, and certification batched one 4 KiB
+    // no decode, no whole-text `Vec<char>` collect,
+    // and certification batched one 4 KiB
     // `is_ascii` stride per ~50 segments, never the per-segment
     // `char_count` slice call), and each break run
     // walked unit-by-unit at byte level with the CRLF pairing done by
@@ -1034,7 +1034,7 @@ pub fn chunk_by_lines(text: &str, lines_per_chunk: usize, overlap: usize) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The differential oracles below are the pre-#22 spellings verbatim
+    // The differential oracles below are straightforward reference spellings
     // (whole-text `Vec<char>` collects, `HashSet<usize>` boundary sets,
     // the random-access paragraph scan), which is why the tests module
     // re-imports what production no longer uses.
@@ -1138,7 +1138,7 @@ mod tests {
     /// scanner has: CRLF pairs, mixed \n\r, trailing and leading runs),
     /// Thai SARA AM (the merge's reason to exist), whitespace-only and
     /// whitespace-heavy text (the token filter's drop-everything and
-    /// ride-along cases), degenerate runs, and the #30 non-ASCII shapes
+    /// ride-along cases), degenerate runs, and non-ASCII shapes
     /// (precomposed and combining accents, NBSP, an astral char, CJK)
     /// that pin the byte-path scanners' per-segment non-ASCII fallback
     /// and codepoint-offset bookkeeping: NBSP-only lines are blank to
@@ -1254,7 +1254,7 @@ mod tests {
                 "divergence on {text:?}"
             );
         }
-        // The #30 byte-scan extension. The same soup discipline over a
+        // Non-ASCII byte-scan extension. The same soup discipline over a
         // non-ASCII alphabet: a precomposed accent, a combining mark
         // (also right after breaks, the documented orphan-cluster
         // non-issue), NBSP (White_Space above 0x7F), an astral char
@@ -1728,8 +1728,8 @@ mod tests {
 
     // ---- chunk_by_lines / line_bounds ----
 
-    /// The random-access `line_bounds` oracle: the whole-text `Vec<char>`
-    /// collect with a one-codepoint CRLF lookahead, the pre-#22 spelling
+    /// The random-access `line_bounds` oracle: a whole-text `Vec<char>`
+    /// collect with a one-codepoint CRLF lookahead, the same reference
     /// style `paragraph_bounds_reference` keeps: the differential pin for
     /// the streaming state machine above.
     fn line_bounds_reference(text: &str) -> Vec<(usize, usize)> {
@@ -1822,7 +1822,7 @@ mod tests {
                 }
             }
         }
-        // The #30 byte-scan extension, the paragraph soup's twin: the
+        // Non-ASCII byte-scan extension, the paragraph soup's twin: the
         // same discipline over a non-ASCII alphabet (with ' ' kept in, so
         // ASCII whitespace and NBSP hit the filter from the same texts),
         // pinning the non-ASCII fallback path (NBSP blank, accents and
@@ -1871,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // the pre-PR long-run sweep: `cargo test -- --ignored` (or `cargo nextest run --run-ignored only`) runs it
+    #[ignore] // long-run sweep: `cargo test -- --ignored` (or `cargo nextest run --run-ignored only`) runs it
     fn both_scanners_survive_a_200k_case_whitespace_bearing_newline_soup() {
         // The committed long-run artifact for the byte scans: a
         // long-run claim needs a committed test, not a prose note.
@@ -2032,29 +2032,23 @@ mod tests {
         );
     }
 
-    // ---- the committed audit harnesses ----
+    // ---- systematic differential harnesses ----
     //
-    // The red-team differential audit (~1.2M probe cases) ran its
-    // harnesses as adhoc /tmp scripts against the installed extension;
-    // zero divergences found, but zero-divergence coverage that lives
-    // outside the repo protects nothing after /tmp is wiped. The tests
-    // below convert the audit's harness shapes into committed gates over
-    // the same two random-access oracles the corpus and soups already
-    // use: exhaustive short-string enumeration (every string over a
-    // break-bearing alphabet up to a length budget), certificate-boundary
-    // surgicals (non-ASCII bytes at exact CERT_CHUNK-multiple offsets on
-    // multi-KiB texts, the region the sub-4096-byte corpus cannot reach),
-    // a window-phase/density sweep, and the systematic White_Space zoo.
-    // The runtime budgets are measured, not guessed: the whole block is
-    // sized to keep `cargo test`'s debug-build wall time in the same
-    // ballpark as the suite it joins.
+    // Committed differential tests over the same two random-access oracles
+    // the corpus and soups use: exhaustive short-string enumeration (every
+    // string over a break-bearing alphabet up to a length budget),
+    // certificate-boundary surgicals (non-ASCII bytes at exact
+    // CERT_CHUNK-multiple offsets on multi-KiB texts, the region the
+    // sub-4096-byte corpus cannot reach), a window-phase/density sweep, and
+    // the systematic White_Space zoo. The runtime budgets are sized to keep
+    // `cargo test`'s debug-build wall time in the same ballpark as the rest
+    // of the suite.
 
-    /// The audit's exhaustive-alphabet walker: every string over
-    /// `alphabet` from length 0 through `max_len`, shortlex order:
-    /// for {'\r','\n'} at 16 that is 2^0 + ... + 2^16 = 131,071
-    /// strings, the exact count the audit's A-exh-CR-LF probe ran. The
-    /// buffer is reused across cases so the sweep's own allocation cost
-    /// stays out of the differential measurement.
+    /// Exhaustive-alphabet walker: every string over `alphabet` from length
+    /// 0 through `max_len`, shortlex order (for {'\r','\n'} at 16 that is
+    /// 2^0 + ... + 2^16 = 131,071 strings). The buffer is reused across
+    /// cases so the sweep's own allocation cost stays out of the
+    /// differential measurement.
     fn for_each_string_over(alphabet: &[char], max_len: usize, mut case: impl FnMut(&str)) {
         let mut buf = String::new();
         for len in 0..=max_len {
@@ -2083,8 +2077,8 @@ mod tests {
         }
     }
 
-    /// The one assertion every audit shape reduces to: both byte
-    /// scanners against their random-access oracles.
+    /// Core differential assertion: both byte scanners match their
+    /// random-access oracles.
     fn assert_both_scanners_match_the_references(text: &str) {
         assert_eq!(
             line_bounds(text),
@@ -2101,8 +2095,8 @@ mod tests {
     /// The unit-count windowers against `chunk_by_segments` over the
     /// oracle bounds, the same differential spelling the corpus sweep
     /// uses (the windower is shared, already-swept code; the scanner is
-    /// the thing under test), over the audit's per_chunk 1..=3 with
-    /// overlap 0 and per-1.
+    /// the thing under test), over per_chunk 1..=3 with overlap 0 and
+    /// per-1.
     fn assert_windowing_matches_over_oracle_bounds(text: &str) {
         let lines = line_bounds_reference(text);
         let paras = paragraph_bounds_reference(text);
@@ -2127,7 +2121,7 @@ mod tests {
         }
     }
 
-    /// The audit's surgical-event builder: `events` are (byte offset,
+    /// Surgical-event text builder: `events` are (byte offset,
     /// token) pairs at strictly increasing byte offsets with 'a' fill
     /// between them and up to `total`, so a two-byte 'é' placed at
     /// offset k*4096 starts at exactly that byte, the placement
@@ -2147,8 +2141,8 @@ mod tests {
 
     #[test]
     fn both_scanners_match_the_references_on_every_cr_lf_string_up_to_16_codepoints() {
-        // The audit's A-exh-CR-LF shape, every string over the two break
-        // bytes through length 16: every CRLF-pairing case (\r\n vs
+        // Exhaustive check of every string over the two break bytes through
+        // length 16: every CRLF-pairing case (\r\n vs
         // \n\r vs \r\r), every 2+-unit run-qualification case, leading
         // and trailing runs, runs ending at end of text, so any
         // unit-counting mutation with a witness of 16 codepoints or
@@ -2172,7 +2166,7 @@ mod tests {
 
     #[test]
     fn both_scanners_match_the_references_on_every_three_symbol_string_up_to_9_codepoints() {
-        // The audit's B-exh-3 shape, every string over {\r, \n, x}
+        // Exhaustive check of every string over {\r, \n, x}
         // through length 9 (29,524 cases): the CR/LF alphabet with one
         // content byte, so break runs and content segments interleave at
         // every adjacency, including the content-bearing single-unit
@@ -2191,7 +2185,7 @@ mod tests {
 
     #[test]
     fn both_scanners_match_the_references_on_every_four_symbol_string_up_to_7_codepoints() {
-        // The audit's C-exh-4 shape, every string over {\r, \n, x, VT}
+        // Exhaustive check of every string over {\r, \n, x, VT}
         // through length 7 (21,845 cases): VT joins the alphabet
         // because it is the one ASCII_WS member whose omission from the
         // fold table is the corpus's own cited mutation pin, and here it
@@ -2212,8 +2206,8 @@ mod tests {
 
     #[test]
     fn both_scanners_match_the_references_on_two_five_symbol_alphabets_up_to_6_codepoints() {
-        // The audit's C-exh-4 extension the runtime budget allows: the
-        // four-symbol alphabet grown to five twice, once with FF (the
+        // Five-symbol exhaustive sweeps: the four-symbol alphabet grown to
+        // five twice, once with FF (the
         // other ASCII_WS member below 0x20 the table must carry) and
         // once with ' ' (the member at 0x20, so the fold answers from a
         // different table cell than the 0x09..=0x0D run), at length 6,
@@ -2243,7 +2237,7 @@ mod tests {
         // certify batch ends on, so the batch fails, the locating scan
         // runs, and the reset-to-past-the-bad-byte (or the p >= b
         // early-true) branch fires at every alignment a 4 KiB stride
-        // has, the audit's X-structured sweep, scaled to several k: k=1
+        // has, scaled to several k: k=1
         // and k=2 are the first and second batch boundaries, k=31 puts
         // the straddle ~128 KiB deep, past 31 batch boundaries the
         // sliding range crossed by extension and reset in turn. Breaks
@@ -2272,7 +2266,7 @@ mod tests {
     #[test]
     fn both_scanners_match_the_references_on_certificate_reset_and_alternation_surgicals() {
         // The certificate's reset/restart and alternation regimes at
-        // multi-KiB scale, the audit's S4/S5/S6/S7/S8 shapes:
+        // multi-KiB scale:
         // (1) the p >= b extend path: a long pure-ASCII segment
         // certifies past the break, so the very next segment starts
         // inside the certified range and its é must fail `covers` and
@@ -2282,7 +2276,7 @@ mod tests {
         // é, 8192 a's, a break, then two more é's 4104 bytes apart,
         // each rep forcing a failed batch, a reset, and a restart
         // against a range the previous rep left behind;
-        // (3) alternation at the period the audit found interesting:
+        // (3) periodic alternation:
         // é every 4104 bytes (4096+8, one batch plus the window) and
         // every 4097, sustained for 32 periods (~131 KiB) so the
         // certificate fails, resets, and re-derives continuously;
@@ -2384,15 +2378,13 @@ mod tests {
         // first 8 window bytes (offsets 0..=9, both sides of the
         // window's edge) with the break ~4200 bytes beyond, so the hot
         // fold raises `saw_non_ascii` and the cold path's certificate
-        // must then fail the very range the window already folded, the
-        // audit's third X-structured sweep. Then non-ASCII immediately
-        // after a break run at cert scale (the first byte of the
-        // post-run segment is the bad byte, the certificate starts its
-        // very first batch on it), the short-segment-after-p shape (a
+        // must then fail the very range the window already folded. Then
+        // non-ASCII immediately after a break run at cert scale (the first
+        // byte of the post-run segment is the bad byte, the certificate starts
+        // its very first batch on it), the short-segment-after-p shape (a
         // 10-byte segment squeezed between two 5000-byte ones), and the
         // cover-p/cover-p-para shapes: a query whose segment ends
-        // exactly at a known-bad byte (line) and its paragraph twin
-        // (the audit's S14/S14b/S14c/S14d).
+        // exactly at a known-bad byte (line) and its paragraph twin.
         for off in 0..=9usize {
             let text = format!(
                 "{}\u{00E9}{}\n{}",
@@ -2431,11 +2423,9 @@ mod tests {
 
     #[test]
     fn both_scanners_survive_an_eight_mib_single_line_with_surgical_non_ascii_bytes() {
-        // The one multi-MiB case the audit budget allows (the probe's
-        // S11 20-MiB family cut to 8 MiB, the mission budget's floor:
-        // measured to keep this test under ~1 s in a debug build): a
-        // single unbroken line, no break byte anywhere, so the line
-        // scanner pays one window, one memchr2 hop over 8 MiB, and
+        // Multi-MiB single-line check (8 MiB, sized to stay under ~1 s in a
+        // debug build): a single unbroken line, no break byte anywhere, so the
+        // line scanner pays one window, one memchr2 hop over 8 MiB, and
         // 2048 certify batches; the paragraph scanner the same, with
         // three surgical é's at 2 MiB+4095, 4 MiB+1 and 6 MiB+4097:
         // two batch boundaries the sliding range must reset on, with
@@ -2507,7 +2497,7 @@ mod tests {
 
     #[test]
     fn line_bounds_classifies_the_full_white_space_zoo_and_its_content_lookalikes() {
-        // The systematic White_Space zoo, the audit's WS-ZOO category:
+        // The systematic White_Space zoo:
         // each of the 25 Unicode White_Space codepoints as a line's
         // sole content is a blank line (dropped by the real-line
         // filter; the ASCII_WS table answers below 0x7F, the

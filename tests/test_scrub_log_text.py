@@ -1372,7 +1372,7 @@ class TestProtocolAdversarialDifferential:
             assert scrub_log_text(text) == reference_scrub_log_text(text), text
 
 
-class TestConninfoPassRedteam:
+class TestConninfoPassEdgeCases:
     """Adversarial lanes for the conninfo pass under its three names
     (the extended key set included): near-miss names, the value grammar's
     documented swallow seam, bit algebra, and the identity discipline.

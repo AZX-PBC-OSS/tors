@@ -417,9 +417,10 @@ mod tests {
         assert_eq!(py_float_repr(5e-324), "5e-324");
     }
 
-    // The tie literals are exact dyadics written out in full on purpose:
-    // the "excess" digit the lint would strip is the tie itself.
-    #[allow(clippy::excessive_precision)]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "exact dyadic tie literals written out in full to test decimal tie-breaking"
+    )]
     #[test]
     fn py_float_repr_breaks_decimal_ties_like_cpython() {
         // Exact value 1851373832709168.25: the 17-digit candidates ...82
@@ -437,8 +438,10 @@ mod tests {
         assert_eq!(py_float_repr(2.5), "2.5");
     }
 
-    // Exact dyadic literals, full spelling deliberate (see the tie test).
-    #[allow(clippy::excessive_precision)]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "exact dyadic literals written out in full to test decimal formatting"
+    )]
     #[test]
     fn py_float_repr_round_trips_every_pin() {
         for f in [

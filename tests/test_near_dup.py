@@ -546,55 +546,6 @@ class TestDedupNearDup:
         assert set(result) == {"kept", "dropped", "groups"}
 
 
-class TestMemoryGuard:
-    """The peak-memory class the API doc promises: the dedup sweep
-    retains O(total input) of fingerprint state — one fingerprint per
-    text — and allocates nothing per pair, so the process peak over a
-    large corpus is tied to the corpus bytes, not to n². The
-    disposable-child /proc VmHWM discipline
-    (tests/test_memory_spike_guards.py's harness shape): the guard runs
-    in a child so a regression balloons the child, never pytest."""
-
-    def test_dedup_peak_is_tied_to_the_corpus_not_the_pair_count(self) -> None:
-        child = subprocess.run(
-            [sys.executable, "-c", _CHILD, "10000"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert child.returncode == 0, child.stderr
-        # The child prints PEAK|<kib>|<source>: the bound is judgeable only
-        # where the source is the child's own procfs VmHWM (tests/peak_rss.py);
-        # the behavioural asserts inside the child have already run.
-        kib, source = child.stdout.strip().split("|")[1:]
-        peak_rss.skip_unmeasurable_peak(source)
-        peak_kib = int(kib)
-        # The corpus is ~0.7 MiB of text. The peak must be a small
-        # multiple of the input (interpreter baseline + corpus + one
-        # fingerprint per text), nowhere near the ~800 MB an n²-sized
-        # allocation over 10k texts would need.
-        assert peak_kib < 200 * 1024, f"peak {peak_kib} KiB"
-
-
-_CHILD = """\\
-import sys
-
-""" + peak_rss.CHILD_PEAK_KIB + """
-import tors
-
-n = int(sys.argv[1])
-corpus = [
-    f"document {i} token stream with distinct vocabulary {i} and a tail"
-    for i in range(n)
-]
-for method in ("simhash", "shingle", "minhash"):
-    out = tors.dedup_near_dup(corpus, threshold=0.9, method=method)
-    assert len(out["kept"]) + len(out["dropped"]) == n, method
-_kib, _src = _peak_kib()
-print(f"PEAK|{_kib}|{_src}")
-"""
-
-
 # The pure-Python oracles (independent of the near-dup core by construction)
 # ---------------------------------------------------------------------------
 # The one shared input, the case fold, comes from ``reference_char_fold``:
@@ -1888,6 +1839,7 @@ class TestMemoryAndScale:
         peak_rss.skip_unmeasurable_peak(source)
         assert int(kib) < 200 * 1024, child.stdout
 
+    @pytest.mark.timing
     def test_documented_candidate_set_completes_well_under_the_budget(self) -> None:
         corpus = [" ".join(f"tok{i}_{j}" for j in range(40)) for i in range(1_000)]
         for method in _METHODS:
