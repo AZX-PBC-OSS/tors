@@ -1473,8 +1473,9 @@ def is_grounded(
 # f64 rounding of the DP's accumulation, within 1e-9); disjoint, token-free,
 # or empty operands are exactly 0.0 (TRACe's ratio is 0/0 there; 0.0 is the
 # conservative reading). Cost: the classic
-# weighted-LCS DP, O(|S|*|T|) time with O(min(|S|, |T|)) memory (two rows,
-# never an n*m matrix); at most the first 16384 tokens of each operand are
+# weighted-LCS DP, O(|S|*|T|) time with O(max(|S|, |T|)) DP scratch memory
+# (four reused row buffers plus a min-sized shaping table, never an n*m
+# matrix); at most the first 16384 tokens of each operand are
 # scanned, the denominator being the source tokens actually scanned.
 #
 # GIL note: the two argument borrows under the GIL, the whole
@@ -2338,12 +2339,13 @@ def shingle_jaccard(a: str, b: str, *, width: int = 3) -> float: ...
 def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 
 # Greedy keep-first near-duplicate dedup over a list of strings, the
-# small-candidate-set scope the doctrine allows (O(n^2) pair checks with
-# the per-method early exits, O(total input) retained, NO persistent
-# index -- the LSH banding table a corpus-scale pipeline builds on these
-# signatures is caller state, docs/design.md's scope cut; beyond tens of
-# thousands of candidates, generate candidates from minhash_signature
-# output with lsh_candidates, then score them here). All
+# small-candidate-set scope the doctrine allows (O(n^2) worst case:
+# simhash/minhash score every pair, shingle uses an exact in-call prefix
+# filter; O(total input) retained, NO persistent index -- the LSH banding
+# table a corpus-scale pipeline builds on these signatures is caller
+# state, docs/design.md's scope cut; beyond tens of thousands of
+# candidates, generate candidates from minhash_signature output with
+# lsh_candidates, then score them here). All
 # three methods share the grounding normalization policy (lowercase +
 # NFC), so a method switch cannot silently change what "same text"
 # means:

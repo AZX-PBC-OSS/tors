@@ -166,10 +166,11 @@ fn bench_grounding(c: &mut Criterion) {
 
     // --- grounding_coverage: the recall twin. Its DP is the PRODUCT of
     // the two operands' token streams (documented O(|S|·|T|) time,
-    // O(min) memory), so the cells are symmetric pairs: 500x500 /
-    // 2000x2000 / 8000x8000 (the product's 16x ladder), an identical-
-    // operands cell (the 1.0 fast lane through the same fill), and a
-    // realistic-RAG cell (4k-token context vs a 300-word response).
+    // O(max(|S|, |T|)) DP scratch — never an n·m matrix), so the cells
+    // are symmetric pairs: 500x500 / 2000x2000 / 8000x8000 (the
+    // product's 16x ladder), an identical-operands cell (the 1.0 fast
+    // lane through the same fill), and a realistic-RAG cell (4k-token
+    // context vs a 300-word response).
     let mut group = c.benchmark_group("grounding_coverage");
     for tokens in [500usize, 2_000, 8_000] {
         let source = latin_chunk(tokens);

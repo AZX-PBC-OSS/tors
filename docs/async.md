@@ -37,7 +37,7 @@ arithmetic, the random-generators' exclusion class), the
 fuzzy-matching, near-duplicate, and JSON-repair families
 (`levenshtein`/`jaro`/`jaro_winkler`, `similarity_ratio`/
 `get_close_matches`, `is_grounded`, `shingle_jaccard`/`shingle_dice`/
-`dedup_near_dup` (the O(n²) pair sweep the near-dup docs pin), and the
+`dedup_near_dup` (the O(n²)-worst-case pair sweep the near-dup docs pin), and the
 `repair_json*` trio:
 quadratic and linear native passes whose documented measurements reach
 seconds and minutes on large inputs, exactly the calls that starve a loop

@@ -82,11 +82,13 @@
 //!    the DP; the rest are discarded, which bounds the total DP work
 //!    independently of how match-dense an adversarial text is.
 //! 5. **Scoring**: each candidate's token sequence against `Q` through the
-//!    ROUGE-W F1 DP — two score rows and one run-length row, each
-//!    `|C|+1` wide, allocated ONCE and reused across candidates. The DP is
-//!    the classic O(|Q|·|C|) recurrence; `|C|` is bounded by the tokens a
-//!    `max_chars` span can hold, so no allocation is ever proportional to
-//!    n·m (the full-matrix LCS this module must not be — see below).
+//!    ROUGE-W F1 DP — a pair of score rows and a pair of run-length rows,
+//!    each `|C|+1` wide, allocated ONCE and reused across candidates (plus
+//!    the lazily-grown `shape_table`, `min(|Q|,|C|)+1`; the full inventory
+//!    is `Scratch`'s doc). The DP is the classic O(|Q|·|C|) recurrence;
+//!    `|C|` is bounded by the tokens a `max_chars` span can hold, so no
+//!    allocation is ever proportional to n·m (the full-matrix LCS this
+//!    module must not be — see below).
 //! 6. **Selection**: candidates sort by `(score desc, start asc)`, a greedy
 //!    pass accepts only non-overlapping CHARACTER spans up to
 //!    `max_snippets` (multiple snippets are the attribution-report shape —
@@ -102,13 +104,15 @@
 //! longest common subsequences"): Hirschberg's divide-and-conquer exists to
 //! RECOVER the subsequence itself in O(min(n,m)) space, at roughly twice
 //! the fill's time. This module never needs the subsequence — spans are
-//! already anchored and the DP produces a scalar score — so the two-row
-//! fill delivers O(min) DP space without the recursion. Hunt–Szymanski
-//! wins when matching PAIRS are sparse, O((r+n)·log n) in their count r;
-//! step 3's anchor pre-filter is the same insight applied one level up
-//! (only dense-match regions reach the DP at all), in the regime that
-//! actually holds here: a short query (10-60 tokens) against a long chunk
-//! (up to ~2k tokens), the asymmetric case Myers' O((N+M)·D) diff (Myers
+//! already anchored and the DP produces a scalar score — so a rolling
+//! row-buffer fill (a constant number of `|c|+1`-wide rows, `Scratch`'s
+//! inventory) delivers linear DP space without the recursion.
+//! Hunt–Szymanski wins when matching PAIRS are sparse, O((r+n)·log n) in
+//! their count r; step 3's anchor pre-filter is the same insight applied
+//! one level up (only dense-match regions reach the DP at all), in the
+//! regime that actually holds here: a short query (10-60 tokens) against
+//! a long chunk (up to ~2k tokens), the asymmetric case Myers'
+//! O((N+M)·D) diff (Myers
 //! 1986, "An O(ND) difference algorithm and its variations") also targets —
 //! but a diff produces an edit script for aligning two whole texts, not a
 //! score for ranking candidate spans, and the maintained diff engine
@@ -134,9 +138,10 @@
 //! normalization, which needs the scalar WLCS alongside `f(|Q|)` and `f(|C|)`
 //! to produce an F1 in `[0, 1]` — a summary no diff-script API exposes. (3)
 //! The calling shape: up to `MAX_CANDIDATES` candidate spans scored against
-//! ONE short query with a single reused two-row scratch
-//! (`Scratch`) — a fill per candidate, not one fill per document pair.
-//! The custom two-row fill stays.
+//! ONE short query with a single reused rolling-row scratch
+//! (`Scratch`: four row buffers over the candidate plus the lazily-grown
+//! shaping table) — a fill per candidate, not one fill per document pair.
+//! The custom rolling-row fill stays.
 
 //!
 //! A candidate scoring 0 (no shared token) is never a snippet: no overlap,
@@ -404,8 +409,8 @@ fn shape_inv(x: f64) -> f64 {
 }
 
 /// ROUGE-W F1 between the query's normalized terms `q` and one candidate's
-/// normalized terms `c`: the weighted-LCS fill (two score rows + one
-/// run-length row, each `c.len() + 1` wide, over `q`'s rows — the caller's
+/// normalized terms `c`: the weighted-LCS fill (two score rows + two
+/// run-length rows, each `c.len() + 1` wide, over `q`'s rows — the caller's
 /// reusable scratch, so repeated calls never reallocate), then Lin's
 /// recall/precision shaping and their F1 (`2RP/(R+P)`, β = 1).
 ///
@@ -426,10 +431,11 @@ fn shape_inv(x: f64) -> f64 {
 /// weighted-LCS optimum over alignments: the two-row DP cannot represent
 /// Pareto (value, trailing-run) states, so a brute-force oracle beats it on
 /// rare inputs, a documented, deliberate deviation, pinned in the test
-/// suite), and it reduces to Figure 3's value on every
-/// contiguous-run shape, which is what the shaping rewards. Only the
-/// score matters (never the alignment; see the module docs), so two
-/// rows suffice; no allocation is proportional to `q.len() * c.len()`.
+/// suite), and it reduces to Figure 3's value on every contiguous-run
+/// shape, which is what the shaping rewards. Only the score matters (never
+/// the alignment; see the module docs), so a constant number of rolling
+/// row buffers suffices (the `Scratch` inventory); no allocation is
+/// proportional to `q.len() * c.len()`.
 fn rouge_w_f1(q: &[String], c: &[&str], scratch: &mut Scratch) -> f64 {
     if q.is_empty() || c.is_empty() {
         return 0.0;
@@ -477,7 +483,7 @@ pub(crate) fn rouge_w_wlcs_ids(q: &[u32], c: &[u32], scratch: &mut Scratch) -> f
 /// The weighted-LCS fill itself (the recurrence above, Lin 2004 §3.2's
 /// WLCS fill in the max-on-match spelling, see [`rouge_w_f1`]'s docs for
 /// why not Figure 3's forced diagonal), shared by the F1 and recall
-/// spellings: two score rows + one run-length row, each
+/// spellings: two score rows + two run-length rows, each
 /// `c.len() + 1` wide, over `q`'s rows, the caller's reusable scratch, so
 /// repeated calls never reallocate. Generic over the token pair because
 /// two callers score with it: the in-module spellings pass the query's
@@ -499,47 +505,79 @@ where
     scratch.run_a.resize(width, 0);
     scratch.run_b.clear();
     scratch.run_b.resize(width, 0);
+    // Lazily grow the shaping table to cover every run length a match cell
+    // can reach: `run` is at most min(|q|, |c|), so indices 0..=that cover
+    // both `run` and `run - 1`. Entries are `shape(k)` itself, and the
+    // table never shrinks (it is reused across candidates), so extending
+    // only the new indices is safe. This is what keeps `f64::powf` off the
+    // O(|q| * |c|) inner loop — the only remaining calls are these O(n)
+    // fills.
+    let max_run = q.len().min(c.len());
+    if scratch.shape_table.len() <= max_run {
+        for k in scratch.shape_table.len()..=max_run {
+            scratch.shape_table.push(shape(k as f64));
+        }
+    }
+    // Fixed-length views hoisted out of the inner loop (the fields are
+    // disjoint, so the borrows coexist); rows swap by swapping the slice
+    // references, never the Vec buffers.
+    let shape_table = &scratch.shape_table[..=max_run];
+    let (mut score_a, mut score_b) = (&mut scratch.score_a[..width], &mut scratch.score_b[..width]);
+    let (mut run_a, mut run_b) = (&mut scratch.run_a[..width], &mut scratch.run_b[..width]);
     for x in q {
         // Row i-1 in score_a/run_a, row i accumulates into score_b/run_b.
         for (j, y) in c.iter().enumerate() {
-            let (up, left) = (scratch.score_a[j + 1], scratch.score_b[j]);
+            let (up, left) = (score_a[j + 1], score_b[j]);
             let val = if x == y {
-                let run = scratch.run_a[j] + 1; // diagonal run length + 1
-                let ext = scratch.score_a[j] + shape(run as f64) - shape(run as f64 - 1.0);
+                let run = run_a[j] + 1; // diagonal run length + 1
+                // The exact left-to-right order `(score + f(run)) - f(run-1)`
+                // is load-bearing: the table lookup replaces the powf calls
+                // without reassociating the arithmetic, so the DP is bit-for-bit
+                // the scalar spelling.
+                let ext = score_a[j] + shape_table[run] - shape_table[run - 1];
                 if up > ext || left > ext {
                     // The skip options beat the run extension: take them
                     // and reset the run (the max-on-match spelling; see
                     // `rouge_w_f1`'s docs for why the forced diagonal is
                     // not an option).
-                    scratch.run_b[j + 1] = 0;
+                    run_b[j + 1] = 0;
                     up.max(left)
                 } else {
-                    scratch.run_b[j + 1] = run;
+                    run_b[j + 1] = run;
                     ext
                 }
             } else {
-                scratch.run_b[j + 1] = 0;
+                run_b[j + 1] = 0;
                 up.max(left)
             };
-            scratch.score_b[j + 1] = val;
+            score_b[j + 1] = val;
         }
-        std::mem::swap(&mut scratch.score_a, &mut scratch.score_b);
-        std::mem::swap(&mut scratch.run_a, &mut scratch.run_b);
+        // The buffer holding row i becomes score_a for the next row.
+        std::mem::swap(&mut score_a, &mut score_b);
+        std::mem::swap(&mut run_a, &mut run_b);
     }
-    scratch.score_a[c.len()]
+    score_a[c.len()]
 }
 
 /// The reused DP scratch (see [`rouge_w_f1`]): allocated once per
 /// `highlight` call, reused across every candidate. `pub(crate)` so
 /// `grounded_impl`'s coverage core can drive the same fill with its own
 /// scratch, the fields stay private to this module, the fill is the only
-/// thing that touches them.
+/// thing that touches them. The inventory: four reused row buffers
+/// (`score_a`/`score_b` and `run_a`/`run_b`, each `c.len() + 1` wide —
+/// ~512 KiB on 64-bit at the 16,384-token cap) plus the `shape_table`
+/// (`min(|q|, |c|) + 1` entries — ~128 KiB at the cap), linear scratch
+/// on every path, never a materialized `n·m` matrix. The `shape_table`
+/// carries `shape(k)` for every run length the largest fill so far could
+/// reach (lazily grown, never shrunk), so a batch reuses one table
+/// instead of paying `powf` per matching cell.
 #[derive(Default)]
 pub(crate) struct Scratch {
     score_a: Vec<f64>,
     score_b: Vec<f64>,
     run_a: Vec<usize>,
     run_b: Vec<usize>,
+    shape_table: Vec<f64>,
 }
 
 /// One candidate span: the token range `[tok_s, tok_e)` it scores over,
@@ -1391,6 +1429,76 @@ mod tests {
         assert!((got - want).abs() < 1e-12, "{got} vs {want}");
         // No shared term scores exactly 0.
         assert_eq!(rouge_w_f1(&q, &["x", "y"], &mut s), 0.0);
+    }
+
+    #[test]
+    fn the_shape_table_is_bit_identical_to_scalar_powf() {
+        // The table replaces two `shape()` (powf) calls per matching cell
+        // with lookups; the contract is BIT equality with the scalar
+        // spelling, not closeness, because callers pin exact f64
+        // accumulation. One Scratch is reused across growing, shrinking
+        // and long-run operands (the table never shrinks), which is the
+        // reuse the batch call sites get.
+        fn scalar_reference(q: &[u32], c: &[u32]) -> f64 {
+            let width = c.len() + 1;
+            let mut score_a = vec![0.0f64; width];
+            let mut score_b = vec![0.0f64; width];
+            let mut run_a = vec![0usize; width];
+            let mut run_b = vec![0usize; width];
+            for &x in q {
+                for (j, &y) in c.iter().enumerate() {
+                    let (up, left) = (score_a[j + 1], score_b[j]);
+                    let val = if x == y {
+                        let run = run_a[j] + 1;
+                        let ext = score_a[j] + shape(run as f64) - shape(run as f64 - 1.0);
+                        if up > ext || left > ext {
+                            run_b[j + 1] = 0;
+                            up.max(left)
+                        } else {
+                            run_b[j + 1] = run;
+                            ext
+                        }
+                    } else {
+                        run_b[j + 1] = 0;
+                        up.max(left)
+                    };
+                    score_b[j + 1] = val;
+                }
+                std::mem::swap(&mut score_a, &mut score_b);
+                std::mem::swap(&mut run_a, &mut run_b);
+            }
+            score_a[c.len()]
+        }
+        let mut scratch = Scratch::default();
+        for n in [1usize, 2, 3, 7, 40, 5] {
+            let q: Vec<u32> = (0..n as u32).map(|i| i % 3).collect();
+            for extra in 0..4usize {
+                let mut c = q.clone();
+                c.extend((0..extra as u32).map(|i| (i + n as u32) % 3));
+                let table = rouge_w_wlcs_ids(&q, &c, &mut scratch);
+                let scalar = scalar_reference(&q, &c);
+                assert_eq!(table.to_bits(), scalar.to_bits(), "n {n}, extra {extra}");
+            }
+        }
+        // The longest contiguous all-match run: the shape the table exists
+        // for, and the row where per-cell powf dominated.
+        let all: Vec<u32> = vec![0; 256];
+        assert_eq!(
+            rouge_w_wlcs_ids(&all, &all, &mut scratch).to_bits(),
+            scalar_reference(&all, &all).to_bits()
+        );
+        // Empty operands and a query longer than the candidate are valid
+        // through the ids entry point and the highlight path respectively.
+        for (q, c) in [
+            (vec![0, 1, 0, 2], vec![0, 1]),
+            (vec![0, 1], Vec::new()),
+            (Vec::new(), vec![0, 1]),
+        ] {
+            assert_eq!(
+                rouge_w_wlcs_ids(&q, &c, &mut scratch).to_bits(),
+                scalar_reference(&q, &c).to_bits()
+            );
+        }
     }
 
     #[test]

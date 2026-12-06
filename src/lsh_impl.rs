@@ -1,10 +1,11 @@
 //! MinHash LSH banding: the pure-Rust core of `tors.lsh_candidates`,
 //! `tors.lsh_probability`, and `tors.lsh_threshold` — the near-duplicate
 //! candidate generator `docs/design.md` names as the banding companion
-//! to `minhash_signature`. `dedup_near_dup` scores every pair of a SMALL
-//! candidate list (its O(n²) sweep is documented, budget-pinned design);
-//! banding is the recall-side complement for LARGER corpora: cut each
-//! signature into `b` bands of `r` rows, bucket the band hashes, and a
+//! to `minhash_signature`. `dedup_near_dup` scores a SMALL candidate
+//! list in one call (all pairs for simhash/minhash, exact prefix-filtered
+//! candidates for shingle, with a documented, budget-pinned O(n²) worst
+//! case); banding is the recall-side complement for LARGER corpora: cut
+//! each signature into `b` bands of `r` rows, bucket the band hashes, and a
 //! pair of documents is a candidate exactly when one band's buckets
 //! collide. One stateless pass over the signatures, no table held across
 //! calls, no model data: the persistent banding table a corpus-scale

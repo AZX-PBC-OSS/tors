@@ -23,19 +23,30 @@
 //!   with a tuned threshold and human spot-checks) — the operating
 //!   procedure `dedup_near_dup(method=...)`'s three methods slot into.
 //!
-//! # Scope: small candidate sets, no index (the doctrine)
+//! # Scope: small candidate sets, no persistent index (the doctrine)
 //!
-//! `dedup_near_dup` is O(n²) pairwise BY DESIGN and DOCUMENTED — the
-//! same small-candidate-set posture as `bm25_rank` (docs/design.md's
-//! scope cuts): every call recomputes everything from scratch, holds no
-//! table across calls, and exists for the "tens to tens-of-thousands of
-//! documents in hand" shape. A corpus-scale near-dup pipeline bands
-//! MinHash signatures into an LSH table to avoid paying all pairs; that
-//! banding table and candidate store are exactly the persistent index
-//! the doctrine cuts out of this crate, so they stay caller state. The
-//! quadratic wall is pinned with an explicit budget in
-//! `tests/test_scaling_pins.py` and benchmarked at n=100/1k/10k in
-//! `benches/near_dup.rs` — documented cost, not a hidden one.
+//! `dedup_near_dup` sweeps in ONE call and holds nothing across calls;
+//! the same small-candidate-set posture as `bm25_rank` (docs/design.md's
+//! scope cuts): every call recomputes everything from scratch and exists
+//! for the "tens to tens-of-thousands of documents in hand" shape. A
+//! corpus-scale near-dup pipeline bands MinHash signatures into an LSH
+//! table to avoid paying all pairs; that banding table and candidate
+//! store are exactly the persistent index the doctrine cuts out of this
+//! crate, so they stay caller state.
+//!
+//! Within the call, the simhash and minhash methods still score every
+//! pair (their checks are O(1) popcount and a 128-slot early-aborting
+//! compare), while the shingle method runs an EXACT in-call prefix filter
+//! (Bayardo, Ma & Srikant, WWW 2007) over the sorted shingle vectors:
+//! only the prefix of each kept document the threshold provably requires
+//! is indexed, so after the per-document sorts a disjoint corpus's
+//! candidate sweep is linear in the total shingle count, and a corpus
+//! whose pairs share prefix shingles degrades to the O(n²) wall. It is
+//! an ephemeral index built and dropped inside the call — not an
+//! approximate LSH band, and never persisted. The worst-case wall is
+//! pinned with an explicit budget in `tests/test_scaling_pins.py` and
+//! benchmarked at n=100/1k/10k in `benches/near_dup.rs` — documented
+//! cost, not a hidden one.
 //!
 //! # Tokenization and normalization (the house policy)
 //!
@@ -82,7 +93,7 @@
 //! (`minhash_impl`) lands on the same answers: two sentinels agree at
 //! every position, a sentinel against a real signature at none.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -117,29 +128,66 @@ fn folded_word_tokens(text: &str) -> Vec<String> {
 
 /// The set of `width`-token shingle HASHES of `text` (the empty set when
 /// `text` yields fewer than `width` tokens — the module doc's empty-set
-/// convention). Each window rides the MinHash core's injective framing
-/// hash, so a shingle's identity is a function of the window alone.
-pub(crate) fn shingle_hashes(text: &str, width: usize) -> HashSet<u64> {
-    let mut set = HashSet::new();
+/// convention), as an ascending deduplicated `Vec<u64>`. Each window rides
+/// the MinHash core's injective framing hash, so a shingle's identity is a
+/// function of the window alone. The ascending order is load-bearing: the
+/// exact prefix filter in [`dedup_shingles`] and the two-pointer merge in
+/// [`intersection_size`] both need a global total order over the elements,
+/// and a contiguous `Vec` costs no SipHash probe on an already-64-bit hash.
+pub(crate) fn shingle_hashes(text: &str, width: usize) -> Vec<u64> {
     if width == 0 {
-        return set;
+        return Vec::new();
     }
     let tokens = folded_word_tokens(text);
     if tokens.len() < width {
-        return set;
+        return Vec::new();
     }
-    for window in tokens.windows(width) {
-        set.insert(hash_tokens(width as u64, window.iter().map(String::as_str)));
-    }
-    set
+    let mut hashes: Vec<u64> = tokens
+        .windows(width)
+        .map(|window| hash_tokens(width as u64, window.iter().map(String::as_str)))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+/// The order contract every raw `&[u64]` shingle slice in this module
+/// carries: strictly ascending, which also excludes duplicates
+/// (`w[0] == w[1]` fails `w[0] < w[1]`). Production callers get it from
+/// `shingle_hashes`' final `sort_unstable(); dedup()`; the type system
+/// cannot see it, so debug and test builds assert it at the entry points
+/// (zero release cost) instead of letting a malformed slice corrupt a
+/// two-pointer merge silently.
+fn strictly_ascending(slice: &[u64]) -> bool {
+    slice.windows(2).all(|w| w[0] < w[1])
 }
 
 /// The shared scoring core of both set similarities: the intersection
-/// size of two shingle-hash sets. The callers supply the degenerate-case
-/// conventions (which differ: see below), this only counts.
-fn intersection_size(a: &HashSet<u64>, b: &HashSet<u64>) -> usize {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    small.iter().filter(|h| large.contains(*h)).count()
+/// size of two ascending deduplicated shingle vectors (a two-pointer
+/// merge, one machine-word compare per step). The callers supply the
+/// degenerate-case conventions (which differ: see below), this only
+/// counts. Both operands must be strictly ascending
+/// ([`strictly_ascending`]); the assert lives here rather than in
+/// [`set_jaccard`]/[`set_dice`] so their empty-set conventions never
+/// scan a slice twice.
+fn intersection_size(a: &[u64], b: &[u64]) -> usize {
+    debug_assert!(
+        strictly_ascending(a) && strictly_ascending(b),
+        "intersection_size requires strictly ascending deduplicated slices"
+    );
+    let (mut i, mut j, mut inter) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    inter
 }
 
 /// The Jaccard index of the two texts' `width`-token word-shingle sets:
@@ -154,9 +202,10 @@ pub fn shingle_jaccard(a: &str, b: &str, width: usize) -> f64 {
     set_jaccard(&sa, &sb)
 }
 
-/// [`shingle_jaccard`] over precomputed sets (the dedup sweep's spelling:
-/// each text's shingle set is computed once and compared many times).
-pub(crate) fn set_jaccard(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
+/// [`shingle_jaccard`] over precomputed ascending shingle vectors (the
+/// dedup sweep's spelling: each text's shingle set is computed once and
+/// compared many times).
+pub(crate) fn set_jaccard(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
@@ -180,8 +229,9 @@ pub fn shingle_dice(a: &str, b: &str, width: usize) -> f64 {
     set_dice(&sa, &sb)
 }
 
-/// [`shingle_dice`] over precomputed sets (the dedup sweep's spelling).
-pub(crate) fn set_dice(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
+/// [`shingle_dice`] over precomputed ascending shingle vectors (the dedup
+/// sweep's spelling).
+pub(crate) fn set_dice(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
@@ -267,20 +317,17 @@ const SIMHASH_BITS: f64 = 64.0;
 /// want the knob).
 const SHINGLE_WIDTH: usize = 3;
 
-/// One text's dedup fingerprint: the precomputed per-text state the pair
-/// sweep scores. The sweep is O(n²) PAIR CHECKS but each text's
-/// fingerprint is computed exactly once — O(total input) retained, never
-/// O(n²) state (the memory pin in `tests/test_near_dup.py` holds the
-/// line).
+/// One text's dedup fingerprint: the precomputed per-text state the
+/// simhash/minhash pair sweep scores. (The shingle method holds sorted
+/// shingle vectors instead — [`dedup_shingles`] indexes their prefixes,
+/// so it never needs a fingerprint type.) The sweep is O(n²) PAIR CHECKS
+/// but each text's fingerprint is computed exactly once — O(total input)
+/// retained, never O(n²) state (the memory pin in `tests/test_near_dup.py`
+/// holds the line).
 #[derive(Debug)]
 enum Fingerprint {
     /// The 64-bit simhash of the folded text.
     Sim(u64),
-    /// The folded text's shingle-hash set (the `HashSet` rides the std
-    /// `RandomState` hasher like `minhash_impl`'s distinct set; only set
-    /// membership and cardinality escape the sweep — both
-    /// order-independent — so the outcome stays deterministic).
-    Shingle(HashSet<u64>),
     /// The folded text's 128-permutation MinHash signature.
     MinHash(Vec<u64>),
 }
@@ -289,22 +336,28 @@ impl Fingerprint {
     fn compute(text: &str, method: DedupMethod) -> Self {
         match method {
             DedupMethod::SimHash => Fingerprint::Sim(simhash64(&fold_text(text))),
-            DedupMethod::Shingle => Fingerprint::Shingle(shingle_hashes(text, SHINGLE_WIDTH)),
             DedupMethod::MinHash => Fingerprint::MinHash(crate::minhash_impl::signature(
                 &fold_text(text),
                 MINHASH_PERMS,
                 MINHASH_SHINGLE_SIZE,
                 MINHASH_SEED,
             )),
+            // The shingle method's per-text state is its sorted shingle
+            // vector, swept by `dedup_shingles` (which never builds a
+            // Fingerprint); no pairwise fingerprint comparison exists for it.
+            DedupMethod::Shingle => {
+                unreachable!("the shingle method sweeps sorted shingle vectors, not fingerprints")
+            }
         }
     }
 
     /// Is `self` a near-duplicate of `other` at `threshold`? The pair
     /// check every method's semantics reduce to, with each method's
     /// early-exit where one exists (the simhash popcount is O(1) by
-    /// construction; the shingle check's cardinality bound skips the
-    /// intersection it cannot pass; the MinHash count aborts the moment
-    /// the remaining positions cannot reach the required agreement).
+    /// construction; the MinHash count aborts the moment the remaining
+    /// positions cannot reach the required agreement). The shingle
+    /// method's pair contract is [`shingle_sets_are_duplicate`], shared
+    /// with its prefix-filtered sweep.
     fn is_duplicate(&self, other: &Fingerprint, threshold: f64) -> bool {
         match (self, other) {
             (Fingerprint::Sim(a), Fingerprint::Sim(b)) => {
@@ -313,26 +366,6 @@ impl Fingerprint {
                 // equality), threshold 0.0 -> 64 (everything matches).
                 let max_bits = ((1.0 - threshold) * SIMHASH_BITS).floor() as u32;
                 fingerprint_hamming(u128::from(*a), u128::from(*b)) <= max_bits
-            }
-            (Fingerprint::Shingle(a), Fingerprint::Shingle(b)) => {
-                // Early exit: Jaccard is at most min/max (and Dice at
-                // most 2*min/(|a|+|b|)), so a cardinality ratio already
-                // under threshold decides the pair without touching the
-                // sets — the shared-sliver-heavy corpus's cheap reject.
-                // Both-empty is the 1.0 case (always a duplicate at any
-                // admissible threshold); exactly-one-empty scores 0.0,
-                // a duplicate only at threshold 0.0 — both pinned below.
-                if a.is_empty() && b.is_empty() {
-                    return true;
-                }
-                if a.is_empty() || b.is_empty() {
-                    return threshold == 0.0;
-                }
-                let bound = a.len().min(b.len()) as f64 / a.len().max(b.len()) as f64;
-                if bound < threshold {
-                    return false;
-                }
-                set_jaccard(a, b) >= threshold
             }
             (Fingerprint::MinHash(a), Fingerprint::MinHash(b)) => {
                 // agreement >= threshold  <=>  matches >= ceil(threshold * k).
@@ -360,6 +393,113 @@ impl Fingerprint {
     }
 }
 
+/// The shingle method's exact pair check over two ascending deduplicated
+/// shingle vectors: is the pair a duplicate at `threshold`? Threshold 0.0
+/// admits everything (Jaccard is never negative) and the empty-set
+/// conventions follow (two token-free texts are duplicates; exactly one
+/// is a duplicate only at threshold 0.0, handled above), then the
+/// cardinality-ratio early reject (Jaccard is at most `min/max`), then a
+/// two-pointer merge with the `needed` early accept and the
+/// remaining-elements early abort. The comparison is the same rounded
+/// f64 division [`set_jaccard`] makes, so this is the exact
+/// `Jaccard >= threshold` predicate, not an approximation of it. Both
+/// operands must be strictly ascending ([`strictly_ascending`]),
+/// asserted before every early return so a malformed slice is never
+/// masked by a degenerate-case exit.
+fn shingle_sets_are_duplicate(a: &[u64], b: &[u64], threshold: f64) -> bool {
+    debug_assert!(
+        strictly_ascending(a) && strictly_ascending(b),
+        "shingle_sets_are_duplicate requires strictly ascending deduplicated slices"
+    );
+    // Jaccard is never negative, so threshold 0.0 admits every pair —
+    // including the empty/non-empty case — without touching the vectors.
+    if threshold == 0.0 {
+        return true;
+    }
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (na, nb) = (a.len(), b.len());
+    if na.min(nb) as f64 / (na.max(nb) as f64) < threshold {
+        return false;
+    }
+    let needed = needed_intersection(na, nb, threshold);
+    let (mut i, mut j, mut inter) = (0, 0, 0);
+    loop {
+        // Even matching every remaining element cannot reach `needed`.
+        if inter + (na - i).min(nb - j) < needed {
+            return false;
+        }
+        if i >= na || j >= nb {
+            return false;
+        }
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                if inter >= needed {
+                    return true;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+}
+
+/// The smallest intersection size a pair with cardinalities `na`, `nb`
+/// needs to reach `threshold`: the smallest `k` in `1..=min(na, nb)` with
+/// `k as f64 / (na + nb - k) as f64 >= threshold`, i.e. the same rounded
+/// division [`set_jaccard`] compares, so "Jaccard reaches the threshold"
+/// and "intersection >= needed" are the same predicate bit for bit. The
+/// caller's cardinality-ratio guard guarantees `k = min(na, nb)`
+/// qualifies (`min/max` is the identical expression), so `needed` always
+/// exists in range.
+fn needed_intersection(na: usize, nb: usize, threshold: f64) -> usize {
+    let sum = na + nb;
+    let cap = na.min(nb);
+    let passes = |k: usize| k as f64 / (sum - k) as f64 >= threshold;
+    debug_assert!(passes(cap), "the cardinality guard admits k = min(na, nb)");
+    let mut needed = ((threshold * sum as f64) / (1.0 + threshold)).ceil() as usize;
+    needed = needed.clamp(1, cap);
+    while needed > 1 && passes(needed - 1) {
+        needed -= 1;
+    }
+    while !passes(needed) {
+        needed += 1;
+    }
+    needed
+}
+
+/// The smallest `k` in `1..=n` with `k as f64 / n as f64 >= threshold`:
+/// the number of shared shingles a length-`n` document needs at least for
+/// a pair to reach the threshold. Checked directly against the f64
+/// division (not a multiplied closed form) so rounding cannot shift it.
+fn min_shared_shingles(n: usize, threshold: f64) -> usize {
+    let passes = |k: usize| k as f64 / n as f64 >= threshold;
+    let mut k = ((threshold * n as f64).ceil() as usize).clamp(1, n);
+    while k > 1 && passes(k - 1) {
+        k -= 1;
+    }
+    while !passes(k) {
+        k += 1;
+    }
+    k
+}
+
+/// The prefix slice length of a length-`n` shingle vector the exact prefix
+/// filter indexes: `n - min_k + 1`. A pair reaching the threshold shares
+/// at least `min_k` elements, so its SMALLEST shared element has at least
+/// `min_k - 1` elements above it and therefore sits inside the vector's
+/// first `n - min_k + 1` entries (pigeonhole over the sort order).
+fn shingle_prefix_len(n: usize, threshold: f64) -> usize {
+    n - min_shared_shingles(n, threshold) + 1
+}
+
 /// The dedup outcome: three parallel views of one greedy keep-first
 /// sweep, all indices into the INPUT order (the result-object style the
 /// report surfaces share — every key present every time):
@@ -384,30 +524,43 @@ pub struct DedupOutcome {
 
 /// The greedy keep-first near-duplicate dedup over `texts` at
 /// `threshold` (in [0, 1]; the pyo3 boundary validates and the core
-/// asserts): O(n²) pair checks worst case with the per-method early
-/// exits, O(total input) retained — the small-candidate-set scope the
-/// module doc states honestly (no LSH banding index; the doctrine
-/// forbids one and this core builds none). Deterministic: the same
-/// input always yields the same outcome (no hash-order or thread
-/// variance), input order is the tie-break, all-identical input keeps
-/// exactly the first text, and the empty corpus returns the empty
-/// outcome.
+/// asserts), dispatching each method to the sweep that owns its pair
+/// contract: the simhash/minhash fingerprints to an all-pairs scan, the
+/// shingle vectors to the exact prefix-filtered sweep. O(total input)
+/// retained on every path — the small-candidate-set scope the module doc
+/// states honestly (no LSH banding index; the doctrine forbids one and
+/// this core builds none). Deterministic: the same input always yields
+/// the same outcome (no hash-order or thread variance), input order is
+/// the tie-break, all-identical input keeps exactly the first text, and
+/// the empty corpus returns the empty outcome.
 pub fn dedup_near_dup(texts: &[String], threshold: f64, method: DedupMethod) -> DedupOutcome {
     assert!(
         threshold.is_finite() && (0.0..=1.0).contains(&threshold),
         "threshold {threshold} outside [0, 1] (the pyo3 binding rejects this before the core)"
     );
+    if method == DedupMethod::Shingle {
+        let sets: Vec<Vec<u64>> = texts
+            .iter()
+            .map(|text| shingle_hashes(text, SHINGLE_WIDTH))
+            .collect();
+        return dedup_shingles(&sets, threshold);
+    }
     let fingerprints: Vec<Fingerprint> = texts
         .iter()
         .map(|text| Fingerprint::compute(text, method))
         .collect();
+    dedup_pairs(&fingerprints, threshold)
+}
+
+/// The simhash/minhash greedy keep-first sweep: every text against every
+/// kept representative, in ascending representative order. Claimed by the
+/// FIRST kept text it matches, which makes input order the tie-break —
+/// deterministic by construction, not by hash luck.
+fn dedup_pairs(fingerprints: &[Fingerprint], threshold: f64) -> DedupOutcome {
     let mut kept: Vec<usize> = Vec::new();
     let mut dropped: Vec<usize> = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, fp) in fingerprints.iter().enumerate() {
-        // Claimed by the FIRST kept text it matches: scanning `kept` in
-        // ascending order makes input order the tie-break, so the sweep
-        // is deterministic by construction, not by hash luck.
         let mut claimed: Option<usize> = None;
         for (ki, &rep) in kept.iter().enumerate() {
             if fp.is_duplicate(&fingerprints[rep], threshold) {
@@ -431,6 +584,145 @@ pub fn dedup_near_dup(texts: &[String], threshold: f64, method: DedupMethod) -> 
         dropped,
         groups,
     }
+}
+
+/// The shingle method's greedy keep-first sweep with EXACT prefix
+/// filtering (Bayardo, Ma & Srikant, "Scaling Up All Pairs Similarity
+/// Search", WWW 2007) over the documents' ascending shingle vectors.
+///
+/// Each kept representative indexes only the prefix its length requires
+/// (see [`shingle_prefix_len`]); a query probes its own prefix and so can
+/// only meet candidates that share a necessarily-shared element. Every
+/// surviving candidate is still scored by [`shingle_sets_are_duplicate`],
+/// so the filter never changes an outcome — it only skips pairs that
+/// cannot reach the threshold. On a disjoint corpus the posting lists are
+/// empty and the sweep is linear in the total shingle count; when pairs do
+/// share prefix shingles it degrades toward the pairwise scan.
+///
+/// The tie-break is the naive sweep's: the minimum matching kept index.
+/// Posting lists ascend with the kept index (representatives are appended
+/// in input order), so a list stops as soon as it reaches the best match
+/// found so far, and a generation-stamped `seen` vector scores each
+/// candidate once. `threshold == 0.0` is the degenerate every-pair-matches
+/// case, decided directly.
+fn dedup_shingles(sets: &[Vec<u64>], threshold: f64) -> DedupOutcome {
+    dedup_shingles_counted(sets, threshold).0
+}
+
+/// [`dedup_shingles`] with the candidate-evaluation count the prefix
+/// filter's deterministic verification needs: the `usize` counts the
+/// [`shingle_sets_are_duplicate`] calls the sweep let through — zero on
+/// a disjoint corpus (the filter skipped every pair), exactly one per
+/// dropped document on an all-duplicates corpus. Debug builds assert
+/// every input slice is strictly ascending ([`strictly_ascending`]),
+/// the third raw-slice entry point the contract covers.
+fn dedup_shingles_counted(sets: &[Vec<u64>], threshold: f64) -> (DedupOutcome, usize) {
+    for set in sets {
+        debug_assert!(
+            strictly_ascending(set),
+            "dedup_shingles requires strictly ascending deduplicated shingle vectors"
+        );
+    }
+    let mut evaluations = 0usize;
+    let mut kept: Vec<usize> = Vec::new();
+    let mut dropped: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    if sets.is_empty() {
+        return (
+            DedupOutcome {
+                kept,
+                dropped,
+                groups,
+            },
+            evaluations,
+        );
+    }
+    if threshold == 0.0 {
+        // Jaccard is at least 0 for every pair, and the empty-set
+        // conventions admit the empty/non-empty pair at threshold 0.0
+        // too, so every text after the first is claimed by index 0.
+        kept.push(0);
+        groups.push((0..sets.len()).collect());
+        dropped.extend(1..sets.len());
+        return (
+            DedupOutcome {
+                kept,
+                dropped,
+                groups,
+            },
+            evaluations,
+        );
+    }
+    // Prefix shingle -> ascending kept representatives holding it.
+    let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
+    // `seen[ki] == i + 1` means candidate `ki` was already scored for
+    // query document `i` (document indices are unique, so they are the
+    // generation stamps; no counter to reset).
+    let mut seen: Vec<usize> = vec![0; sets.len()];
+    let mut first_empty_ki: Option<usize> = None;
+    for (i, set) in sets.iter().enumerate() {
+        if set.is_empty() {
+            // Empty sets match only each other above threshold 0.0, so
+            // the first empty text is the one representative they share.
+            match first_empty_ki {
+                Some(ki) => {
+                    dropped.push(i);
+                    groups[ki].push(i);
+                }
+                None => {
+                    first_empty_ki = Some(kept.len());
+                    kept.push(i);
+                    groups.push(vec![i]);
+                }
+            }
+            continue;
+        }
+        let prefix_len = shingle_prefix_len(set.len(), threshold);
+        let mut best_ki: Option<usize> = None;
+        let stamp = i + 1;
+        for &hash in &set[..prefix_len] {
+            let Some(candidates) = postings.get(&hash) else {
+                continue;
+            };
+            for &ki in candidates {
+                // Postings ascend with `ki`: once one reaches the best
+                // match so far, no later entry in this list can beat it.
+                if best_ki.is_some_and(|best| ki >= best) {
+                    break;
+                }
+                if seen[ki] == stamp {
+                    continue;
+                }
+                seen[ki] = stamp;
+                evaluations += 1;
+                if shingle_sets_are_duplicate(set, &sets[kept[ki]], threshold) {
+                    best_ki = Some(ki);
+                }
+            }
+        }
+        match best_ki {
+            Some(ki) => {
+                dropped.push(i);
+                groups[ki].push(i);
+            }
+            None => {
+                let ki = kept.len();
+                kept.push(i);
+                groups.push(vec![i]);
+                for &hash in &set[..prefix_len] {
+                    postings.entry(hash).or_default().push(ki);
+                }
+            }
+        }
+    }
+    (
+        DedupOutcome {
+            kept,
+            dropped,
+            groups,
+        },
+        evaluations,
+    )
 }
 
 #[cfg(test)]
@@ -476,6 +768,29 @@ mod tests {
         }
         let inter = sa.intersection(&sb).count();
         2.0 * inter as f64 / (sa.len() + sb.len()) as f64
+    }
+
+    /// The shingle method's pair truth, spelled naively: the textbook
+    /// score comparison over the sorted shingle vectors, with no
+    /// prefix-filter predicate in the way. `set_jaccard`'s empty-set
+    /// conventions (1.0 for two empty sets, 0.0 for exactly one) reduce
+    /// to the same booleans the sweep defines, so `>= threshold` is the
+    /// whole contract.
+    fn naive_shingle_duplicate(a: &str, b: &str, threshold: f64) -> bool {
+        set_jaccard(
+            &shingle_hashes(a, SHINGLE_WIDTH),
+            &shingle_hashes(b, SHINGLE_WIDTH),
+        ) >= threshold
+    }
+
+    /// The pair-level truth per method: the shingle oracle above, the
+    /// fingerprint comparison for the other two.
+    fn pair_is_duplicate(method: DedupMethod, a: &str, b: &str, threshold: f64) -> bool {
+        match method {
+            DedupMethod::Shingle => naive_shingle_duplicate(a, b, threshold),
+            _ => Fingerprint::compute(a, method)
+                .is_duplicate(&Fingerprint::compute(b, method), threshold),
+        }
     }
 
     /// The battery: every string over {a, b, space} up to length 5 plus
@@ -644,6 +959,41 @@ mod tests {
         let _ = dedup_near_dup(&["a b c".to_string()], 1.5, DedupMethod::SimHash);
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "intersection_size requires strictly ascending")]
+    fn intersection_size_rejects_unsorted_slice_in_debug() {
+        let _ = intersection_size(&[2, 1], &[1, 2]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "intersection_size requires strictly ascending")]
+    fn intersection_size_rejects_duplicate_slice_in_debug() {
+        let _ = intersection_size(&[1, 2], &[1, 1]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "shingle_sets_are_duplicate requires strictly ascending")]
+    fn shingle_sets_are_duplicate_rejects_unsorted_slice_in_debug() {
+        let _ = shingle_sets_are_duplicate(&[2, 1], &[1, 2], 0.9);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "shingle_sets_are_duplicate requires strictly ascending")]
+    fn shingle_sets_are_duplicate_rejects_duplicate_slice_in_debug() {
+        let _ = shingle_sets_are_duplicate(&[1, 2], &[1, 1], 0.9);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "dedup_shingles requires strictly ascending")]
+    fn shingle_prefix_sweep_rejects_unsorted_sets_before_threshold_fast_path() {
+        let _ = dedup_shingles(&[vec![2, 1]], 0.0);
+    }
+
     #[test]
     fn dedup_pins_the_structural_contract() {
         // Empty corpus -> the empty outcome.
@@ -686,9 +1036,8 @@ mod tests {
     fn dedup_matches_a_naive_pairwise_reference() {
         // The differential pin: the greedy sweep must agree with the
         // naive O(n²) reference that re-scores each pair from the texts
-        // directly (fresh fingerprints per pair, no shared precompute),
-        // over a mixed corpus at several thresholds and all three
-        // methods.
+        // directly (no shared per-text precompute), over a mixed corpus
+        // at several thresholds and all three methods.
         let corpus: Vec<String> = [
             "the lighthouse keeper walked the stone steps every morning",
             "The Lighthouse keeper walked the stone steps every morning!",
@@ -716,8 +1065,7 @@ mod tests {
                 let mut naive_groups: Vec<Vec<usize>> = Vec::new();
                 for i in 0..corpus.len() {
                     let claimed = naive_kept.iter().position(|&r| {
-                        Fingerprint::compute(&corpus[i], method)
-                            .is_duplicate(&Fingerprint::compute(&corpus[r], method), threshold)
+                        pair_is_duplicate(method, &corpus[i], &corpus[r], threshold)
                     });
                     match claimed {
                         Some(ki) => {
@@ -737,6 +1085,258 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn min_shared_shingles_matches_a_brute_force_search() {
+        // The prefix filter's completeness rests on this count, and it is
+        // computed from a float ceil then corrected against the exact f64
+        // division. Pin it against the brute-force definition at every
+        // fraction k/n and its f64 neighbour below, where a rounded
+        // closed form is likeliest to land one off.
+        for n in 1..=64usize {
+            let mut thresholds = vec![1.0f64];
+            for k in 1..=n {
+                let exact = k as f64 / n as f64;
+                thresholds.extend([exact, f64::from_bits(exact.to_bits() - 1)]);
+            }
+            for threshold in thresholds {
+                let brute = (1..=n)
+                    .find(|&k| k as f64 / n as f64 >= threshold)
+                    .expect("k = n always reaches a threshold in (0, 1]");
+                assert_eq!(
+                    min_shared_shingles(n, threshold),
+                    brute,
+                    "n {n}, threshold {threshold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shingle_pair_check_matches_the_exact_jaccard_threshold() {
+        // The early-abort predicate is a different computation from the
+        // plain score comparison: a `needed` count derived from the
+        // cardinalities plus a two-pointer merge that exits early. Pin it
+        // to `set_jaccard(..) >= threshold` bit for bit (the boolean over
+        // the exact same f64 division) across the whole battery and the
+        // threshold edges the API documents, including the dust cells a
+        // rounded closed form could shift.
+        let texts = battery();
+        let sets: Vec<Vec<u64>> = texts
+            .iter()
+            .map(|text| shingle_hashes(text, SHINGLE_WIDTH))
+            .collect();
+        let thresholds = [0.0f64, 1e-12, 0.5, 0.5 + 1e-12, 3.0 / 13.0, 0.9, 1.0];
+        for (i, sa) in sets.iter().enumerate() {
+            for (j, sb) in sets.iter().enumerate() {
+                for &threshold in &thresholds {
+                    assert_eq!(
+                        shingle_sets_are_duplicate(sa, sb, threshold),
+                        set_jaccard(sa, sb) >= threshold,
+                        "{:?} vs {:?} at threshold {threshold}",
+                        texts[i],
+                        texts[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shingle_prefix_sweep_matches_a_naive_pairwise_reference() {
+        // The prefix filter replaces the all-pairs scan with an ephemeral
+        // index of each kept document's provably-required prefix. The
+        // differential: the sweep's kept/dropped/groups must equal the
+        // naive O(n²) sweep that scores every pair against the textbook
+        // Jaccard threshold — over near-duplicate families (varied
+        // prefixes and lengths), disjoint rows, and token-free rows, at
+        // every threshold edge the API accepts.
+        let heads = [
+            "shared alpha core",
+            "shared beta core",
+            "shared gamma core",
+            "shared delta core",
+        ];
+        let mut corpus: Vec<String> = Vec::new();
+        for (family, head) in heads.iter().enumerate() {
+            for member in 0..6 {
+                corpus.push(match member {
+                    0 => format!("{head} the identical family row"),
+                    1 => format!("{head} the identical family row with one extra trailing word"),
+                    2 => format!("the identical family row {head} reordered"),
+                    3 => format!("{head} a distinctly different continuation {member}"),
+                    _ => format!(
+                        "{head} the identical family row plus unique tail {family} {member}"
+                    ),
+                });
+            }
+        }
+        corpus.extend(
+            [
+                "completely unrelated vocabulary about quantum chemistry bonds",
+                "totally separate words here for the disjoint document",
+                "",
+                "   ",
+                "",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        for threshold in [
+            0.0f64,
+            1e-12,
+            0.3,
+            0.5,
+            0.5 + 1e-12,
+            3.0 / 13.0,
+            0.6,
+            0.8,
+            0.9,
+            1.0,
+        ] {
+            let out = dedup_near_dup(&corpus, threshold, DedupMethod::Shingle);
+            let mut naive_kept: Vec<usize> = Vec::new();
+            let mut naive_dropped: Vec<usize> = Vec::new();
+            let mut naive_groups: Vec<Vec<usize>> = Vec::new();
+            for i in 0..corpus.len() {
+                let claimed = naive_kept
+                    .iter()
+                    .position(|&rep| naive_shingle_duplicate(&corpus[i], &corpus[rep], threshold));
+                match claimed {
+                    Some(ki) => {
+                        naive_dropped.push(i);
+                        naive_groups[ki].push(i);
+                    }
+                    None => {
+                        naive_kept.push(i);
+                        naive_groups.push(vec![i]);
+                    }
+                }
+            }
+            assert_eq!(
+                (out.kept, out.dropped, out.groups),
+                (naive_kept, naive_dropped, naive_groups),
+                "prefix sweep/naive disagreement at threshold {threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn shingle_prefix_sweep_matches_naive_for_every_small_set_triple() {
+        // Every ordered triple of subsets of a four-element universe covers
+        // empty/non-empty mixes, unequal cardinalities, repeated sets, and
+        // queries matching both earlier representatives. Unlike a text corpus,
+        // this enumerates every set geometry the prefix proof must handle.
+        let sets: Vec<Vec<u64>> = (0..16)
+            .map(|bits| (0..4).filter(|bit| bits & (1 << bit) != 0).collect())
+            .collect();
+        for threshold in [0.0, 1e-12, 0.25, 0.5, 0.5 + 1e-12, 2.0 / 3.0, 0.9, 1.0] {
+            for a in &sets {
+                for b in &sets {
+                    for c in &sets {
+                        let corpus = vec![a.clone(), b.clone(), c.clone()];
+                        let mut kept: Vec<usize> = Vec::new();
+                        let mut dropped: Vec<usize> = Vec::new();
+                        let mut groups: Vec<Vec<usize>> = Vec::new();
+                        for (i, set) in corpus.iter().enumerate() {
+                            let claimed = kept
+                                .iter()
+                                .position(|&rep| set_jaccard(set, &corpus[rep]) >= threshold);
+                            if let Some(ki) = claimed {
+                                dropped.push(i);
+                                groups[ki].push(i);
+                            } else {
+                                kept.push(i);
+                                groups.push(vec![i]);
+                            }
+                        }
+                        assert_eq!(
+                            dedup_shingles(&corpus, threshold),
+                            DedupOutcome {
+                                kept,
+                                dropped,
+                                groups,
+                            },
+                            "sets {a:?}, {b:?}, {c:?} at threshold {threshold}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shingle_prefix_filter_evaluations_counted_deterministically() {
+        // The prefix filter's "a disjoint corpus's sweep is linear" claim,
+        // pinned by COUNTING the `shingle_sets_are_duplicate` evaluations —
+        // the count is exact and load-independent, where a wall-clock
+        // ratio is neither. Both directions, so the counter cannot
+        // pass vacuously:
+        //
+        // Zero control: a disjoint corpus (unique vocabulary per row, so no
+        // shared shingle) never reaches the pair scorer — 0 evaluations,
+        // every document kept. Deleting the prefix filter makes this read
+        // C(n, 2) instead.
+        let disjoint: Vec<String> = (0..12)
+            .map(|i| format!("doc{i}_w_a doc{i}_w_b doc{i}_w_c doc{i}_w_d"))
+            .collect();
+        let sets: Vec<Vec<u64>> = disjoint
+            .iter()
+            .map(|text| shingle_hashes(text, SHINGLE_WIDTH))
+            .collect();
+        let (out, evaluations) = dedup_shingles_counted(&sets, 0.9);
+        assert_eq!(evaluations, 0, "a disjoint corpus must score no pairs");
+        assert_eq!(out.kept, (0..12).collect::<Vec<_>>());
+        assert!(out.dropped.is_empty());
+
+        // Positive control, the duplicate direction: N identical documents
+        // at threshold 0.9 — each later document probes the one kept
+        // representative's prefix, is scored exactly once, and drops
+        // without posting, so the count is exactly N - 1.
+        let identical: Vec<Vec<u64>> = std::iter::repeat_n(vec![1, 2, 3, 4], 5).collect();
+        let (out, evaluations) = dedup_shingles_counted(&identical, 0.9);
+        assert_eq!(evaluations, 4);
+        assert_eq!(out.kept, vec![0]);
+        assert_eq!(out.dropped, vec![1, 2, 3, 4]);
+
+        // Positive control, the REJECTED direction: a shared prefix hash
+        // that reaches the scorer but fails the threshold must count too —
+        // the counter increments on every `shingle_sets_are_duplicate`
+        // call, not only the merging ones. With `prefix_len(4, 0.9) = 1`
+        // (only the lowest hash is indexed) the ascending sets
+        // [1,2,3,4] and [1,2,3,5] share that hash, score J = 3/5 = 0.6,
+        // and are NOT duplicates: exactly one evaluation, all three kept.
+        let shared_prefix = vec![vec![1, 2, 3, 4], vec![1, 2, 3, 5], vec![10, 11, 12, 13]];
+        let (out, evaluations) = dedup_shingles_counted(&shared_prefix, 0.9);
+        assert_eq!(evaluations, 1);
+        assert_eq!(out.kept, vec![0, 1, 2]);
+        assert!(out.dropped.is_empty());
+    }
+
+    #[test]
+    fn shingle_dedup_claims_the_lowest_matching_representative() {
+        // A later text can match several earlier representatives; the
+        // outcome must claim the lowest kept index, exactly as the naive
+        // ascending scan does, never a posting-list or hash order.
+        let corpus: Vec<String> = [
+            "alpha beta gamma delta epsilon zeta",
+            "beta gamma delta epsilon zeta eta",
+            "alpha beta gamma delta epsilon zeta eta",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // The fixture, verified by the naive oracle: rows 0 and 1 sit at
+        // J = 0.6 (not duplicates at 0.65), and row 2 sits at J = 0.8
+        // against each of them — two representatives it matches.
+        assert!(!naive_shingle_duplicate(&corpus[1], &corpus[0], 0.65));
+        assert!(naive_shingle_duplicate(&corpus[2], &corpus[0], 0.65));
+        assert!(naive_shingle_duplicate(&corpus[2], &corpus[1], 0.65));
+        let out = dedup_near_dup(&corpus, 0.65, DedupMethod::Shingle);
+        assert_eq!(out.kept, vec![0, 1]);
+        assert_eq!(out.dropped, vec![2]);
+        assert_eq!(out.groups, vec![vec![0, 2], vec![1]]);
     }
 
     #[test]
@@ -784,13 +1384,9 @@ mod tests {
             DedupMethod::MinHash,
         ] {
             for (a, b) in &pairs {
-                let (fa, fb) = (
-                    Fingerprint::compute(a, method),
-                    Fingerprint::compute(b, method),
-                );
                 let mut seen_false = false;
                 for threshold in [0.0f64, 0.3, 0.6, 0.85, 0.95, 1.0] {
-                    let dup = fa.is_duplicate(&fb, threshold);
+                    let dup = pair_is_duplicate(method, a, b, threshold);
                     if dup {
                         assert!(
                             !seen_false,
@@ -889,10 +1485,10 @@ mod tests {
         let half = corpus(1_000);
         let full = corpus(2_000);
         // Both sweeps must COMPLETE (no blowup) — and the structural
-        // guarantee is by construction: `Fingerprint` holds one value per
-        // text. The quadratic pair sweep allocates nothing per pair
-        // (popcount / set lookup / signature zip), so there is no n²
-        // allocation to measure; the Python-side VmHWM guard in
+        // guarantee is by construction: per-text fingerprints or shingle
+        // vectors are O(input), and the shingle prefix index's postings
+        // are O(total input) too. No path retains n² state, so there is
+        // no n² allocation to measure; the Python-side VmHWM guard in
         // tests/test_near_dup.py pins the end-to-end peak.
         let out_half = dedup_near_dup(&half, 0.9, DedupMethod::Shingle);
         let out_full = dedup_near_dup(&full, 0.9, DedupMethod::Shingle);

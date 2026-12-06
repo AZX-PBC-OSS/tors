@@ -155,8 +155,10 @@
 //! is required: 0.0, the conservative reading). Cost: the classic
 //! weighted-LCS DP over the two token streams, O(|S|·|T|) time
 //! (the product both operands own, the same class `levenshtein` documents),
-//! with O(min(|S|, |T|)) MEMORY (two reused f64 rows + two run rows,
-//! never a materialized n·m matrix), bounded on both sides by
+//! with O(max(|S|, |T|)) DP scratch MEMORY — four reused row buffers over
+//! the longer stream (≤ ~512 KiB at the 16384-token cap) plus the
+//! min-sized shaping table (≤ ~128 KiB), never a materialized n·m
+//! matrix — bounded on both sides by
 //! `grounding_impl::MAX_TEXT_TOKENS` (at most the first 16384 tokens of
 //! each operand are scanned; a longer operand's tail is not measured,
 //! the bounded-scan discipline every grounding surface applies, and the
@@ -622,9 +624,16 @@ pub fn grounding_coverage(source: &str, text: &str) -> f64 {
         std::collections::HashMap::with_capacity(s_norms.len() + t_norms.len());
     let s_ids = intern(&mut vocab, &s_norms);
     let t_ids = intern(&mut vocab, &t_norms);
-    // The weighted LCS is symmetric in its operands, so rows go over the
-    // SHORTER stream: the two-row fill's width (its only allocation) is
-    // then O(min(|S|, |T|)), the module's stated memory class.
+    // The rows iterate the SHORTER stream and the fill's width is the
+    // LONGER one: the four reused row buffers are then O(max(|S|, |T|))
+    // (≤ ~512 KiB at the 16384-token cap) beside the min-sized shaping
+    // table (≤ ~128 KiB). The orientation is what fixes that row width —
+    // reorienting (rows over the LONGER stream) would shrink the buffers
+    // to O(min) and narrow the fill's working set, but it also swaps the
+    // stream the DP accumulates over, and this surface's scores are pinned
+    // to exact f64 (tests/test_docs_examples.py), so the reorientation is
+    // a numeric change deliberately not made here. The cell count is the
+    // product either way.
     let (rows, width): (&[u32], &[u32]) = if s_ids.len() <= t_ids.len() {
         (&s_ids, &t_ids)
     } else {

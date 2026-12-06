@@ -54,10 +54,8 @@
 //! ~3x on the same shape, the linear class the "milliseconds" claim
 //! needs.
 
-use std::collections::HashSet;
-
 use crate::grounding_impl::sentence_spans;
-use crate::near_dup_impl::shingle_hashes;
+use crate::near_dup_impl::{set_dice, shingle_hashes};
 use crate::truncate_impl::char_count;
 
 /// The shingle width for the cohesion proxy: the near-duplicate family's
@@ -74,20 +72,6 @@ const SHINGLE_WIDTH: usize = 3;
 pub struct ChunkQuality {
     pub integrity: f64,
     pub cohesion: f64,
-}
-
-/// The Dice coefficient of two shingle-hash sets with the shingle
-/// family's documented empty-set conventions (two empty sets are
-/// duplicates of each other: 1.0; exactly one empty: 0.0).
-fn dice(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.intersection(b).count();
-    2.0 * inter as f64 / (a.len() + b.len()) as f64
 }
 
 /// The two metrics over the caller's `chunks` (codepoint spans into
@@ -174,7 +158,7 @@ pub fn chunk_quality(chunks: &[(usize, usize)], text: &str, tau: usize) -> Chunk
     }
     byte_at.push(text.len());
 
-    let sentence_sets: Vec<HashSet<u64>> = sentences
+    let sentence_sets: Vec<Vec<u64>> = sentences
         .iter()
         .map(|&(_, _, bs, be)| shingle_hashes(&text[bs..be], SHINGLE_WIDTH))
         .collect();
@@ -206,7 +190,7 @@ pub fn chunk_quality(chunks: &[(usize, usize)], text: &str, tau: usize) -> Chunk
         }
         let chunk_set = shingle_hashes(&text[byte_at[cs]..byte_at[ce]], SHINGLE_WIDTH);
         for set in sentence_sets[lo..hi].iter() {
-            total += dice(set, &chunk_set);
+            total += set_dice(set, &chunk_set);
             count += 1;
         }
     }

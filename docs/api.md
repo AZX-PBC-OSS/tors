@@ -4629,8 +4629,9 @@ ranking signal, not an answerability verdict (Joren et al. 2024,
 
 Pathological chunks are bounded: at most the first 16384 text tokens and
 128 query terms are scanned, and at most 64 candidates reach the DP —
-the DP itself is two reusable rows over the query's terms, never an
-n·m matrix. An empty or token-free query, an empty or token-free text,
+the DP itself is four reused row buffers sized over the candidate's
+tokens (plus a lazily-grown shaping table), never an n·m matrix. An
+empty or token-free query, an empty or token-free text,
 and `max_snippets=0` return the empty result — degenerate input is a
 valid answer, never an error; `max_chars=0` is a `ValueError`. Both
 `max_snippets` and `max_chars` accept `__index__` int-likes, reject `bool`
@@ -4715,9 +4716,10 @@ the whole-sentence span and the window's score, which is the contract.
 `__index__` int-likes while rejecting `bool` with `TypeError` and raising
 `ValueError` for `<= 0` or out-of-range values. Pathological chunks are bounded: at most the first
 16384 text tokens and 128 query terms are scanned (sentences past the cap
-score `0.0`, their offsets and text still exact); the DP is two reusable
-rows per sentence, never an n·m matrix, and the total work is linear in
-the text at a bounded query width.
+score `0.0`, their offsets and text still exact); the DP is four reused
+row buffers plus a lazily-grown shaping table reused across sentences
+(linear in sentence length, never an n·m matrix), and the total work is
+linear in the text at a bounded query width.
 
 ```python
 tors.ground_sentences(
@@ -4786,8 +4788,10 @@ accumulation, within `1e-9`, pinned); disjoint, token-free, or empty
 operands are exactly `0.0` (TRACe's ratio is undefined there, `0/0`,
 and `0.0` is the conservative reading; pinned in
 `tests/test_grounding_coverage.py`). Cost: the classic weighted-LCS DP,
-`O(|S|·|T|)` time with `O(min(|S|, |T|))` memory (two reused rows,
-never a materialized n·m matrix); at most the first 16384 tokens of each
+`O(|S|·|T|)` time with `O(max(|S|, |T|))` DP scratch — four reused row
+buffers (≤ ~512 KiB at the 16384-token cap) plus a lazily-grown
+`f64::powf` shaping table (≤ ~128 KiB; ≤ ~640 KiB total, never a
+materialized n·m matrix); at most the first 16384 tokens of each
 operand are scanned, the denominator being the source tokens actually
 scanned.
 
@@ -7742,18 +7746,23 @@ text" means:
   Jaccard (standard error `sqrt(J(1-J)/128)` ~ 0.044) for texts too
   wide to intersect exactly.
 
-**Scope — small candidate sets, honestly**: the sweep is O(n²) pair
-checks by design, with the per-method early exits (the popcount is O(1);
-the shingle method skips a pair whose cardinality ratio already fails
-the threshold; the MinHash count aborts the moment agreement is
-unreachable), holding O(total input) of fingerprint state and NO
-persistent index. The LSH banding table a corpus-scale pipeline builds
-on these signatures is caller state — docs/design.md's scope cut, the
-same boundary `bm25_rank` sits on. The quadratic wall is pinned with an
-explicit budget in `tests/test_scaling_pins.py` and benchmarked at
-n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of thousands of
-candidates, generate candidates from `minhash_signature` output with
-`lsh_candidates` and score them here.
+**Scope — small candidate sets, honestly**: the simhash and minhash
+methods score every pair (the popcount is O(1); the MinHash count aborts
+the moment agreement is unreachable), while the shingle method runs an
+EXACT in-call prefix filter (Bayardo, Ma & Srikant, WWW 2007) over the
+sorted shingle vectors: it indexes only the prefix each kept document's
+threshold provably requires, so after per-document sorting a disjoint
+corpus's candidate sweep is linear in the total shingle count, and a
+corpus whose pairs share prefix shingles degrades to the O(n²) wall the
+pins hold. It builds and drops that posting map inside the call — no
+persistent index, and never an approximate LSH band. All three hold
+O(total input) of per-text state; the LSH banding table a corpus-scale
+pipeline builds on these signatures is caller state — docs/design.md's
+scope cut, the same boundary `bm25_rank` sits on. The worst-case wall is
+pinned with an explicit budget in `tests/test_scaling_pins.py` and
+benchmarked at n = 100/1k/10k in `benches/near_dup.rs`; beyond tens of
+thousands of candidates, generate candidates from `minhash_signature`
+output with `lsh_candidates` and score them here.
 
 `threshold` must be in [0.0, 1.0] (NaN refused), else `ValueError`; a
 non-str element raises `TypeError`. The empty list gives the empty
@@ -7766,10 +7775,13 @@ merge with a real text.
 
 GIL: the list extraction (one str copy per element, the standard
 O(total input) class) and the threshold/method validation under the GIL,
-then the fingerprint pass AND the pairwise sweep under one `py.detach`,
-then the O(n + groups) index-list marshalling.
+then the per-text preparation (fingerprints for simhash/minhash, sorted
+shingle vectors for shingle) and the sweep (all pairs for
+simhash/minhash, the exact in-call prefix-filtered candidate scan for
+shingle) under one `py.detach`, then the O(n + groups) index-list
+marshalling.
 
-**Async**: `await tors.aio.dedup_near_dup(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). The fingerprint pass and the documented O(n²) pairwise sweep run detached as one pass (12k documents measure ~0.2-0.4 s walls), so the hop is noise on any corpus-shaped list; a handful of short strings is microsecond-scale, prefer the sync spelling there.
+**Async**: `await tors.aio.dedup_near_dup(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). The per-text fingerprint pass and the sweep (all pairs for simhash/minhash, the in-call prefix-filtered candidate scan for shingle) run detached as one pass (12k documents measure ~0.2-0.4 s walls), so the hop is noise on any corpus-shaped list; a handful of short strings is microsecond-scale, prefer the sync spelling there.
 
 ## `tors.CompiledLemmaDict`
 
