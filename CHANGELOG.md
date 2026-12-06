@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.3](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.2...v0.23.3) (2026-12-06)
+
+
+### Miscellaneous Chores
+
+* **deps-js:** bump typescript from 5.9.3 to 7.0.2 in /tors-wasm/js ([#301](https://github.com/AZX-PBC-OSS/tors/issues/301)) ([0e96fc9](https://github.com/AZX-PBC-OSS/tors/commit/0e96fc9b230693729d76210b4e86462be16be2ce))
+
 ## [0.23.2](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.1...v0.23.2) (2026-12-06)
 
 
