@@ -54,7 +54,10 @@ use crate::tokenize_impl::parse_stemmer_algorithm;
 /// call) happen under the GIL; tokenization, corpus-statistics build, and
 /// scoring all run under one `py.detach`.
 #[pyfunction(signature = (query, corpus, *, k1 = 1.5, b = 0.75, strip_accents = false, stemmer = None, lemma_dict = None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn bm25_rank(
     py: Python<'_>,
     query: &str,

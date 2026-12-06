@@ -247,7 +247,7 @@ class TextSpan:
         used as a highlight box (transposed or mis-anchored at every
         non-zero content rotation, on any page; the line box degrades to
         a square on a rotated page): carried honestly, not re-derived.
-        Verified NOT to cover vertical writing (T9, probed against
+        Verified NOT to cover vertical writing (verified against
         pdf_oxide 0.3.78): a WMode-1 run (tategaki — a Type0 font whose
         ``/Encoding`` CMap name ends in ``-V``, e.g. ``/Identity-V``)
         carries ``rotation_degrees == 0`` — the angle is the text
@@ -1762,7 +1762,7 @@ def document_structure(
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
 ) -> DocumentStructure:
-    """The structure surface (issues #209/#210/#211): one report whose
+    """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure`
     (isinstance narrowing). docx: the raw layer's blocks (headings via the

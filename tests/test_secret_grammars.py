@@ -516,7 +516,7 @@ def _slack_divergences(text: str) -> bool:
       are pinned by the crafted escape pins.
     - a slack oracle match behind a glue char: the slack oracle spells
       NO lookbehind, the scanner refuses the mid-token head -- the
-      refusal IS the documented contract (``TestRedteamLeakHunts``).
+      refusal IS the documented contract (``TestSecretBoundaryLeakGuards``).
     - a slack oracle match followed by a dash: the greedy regex
       backtracks the trailing dash-run into the final class; the
       scanner's single-pass refusal is the pinned shape
@@ -893,7 +893,7 @@ class TestScrubLogTextComposition:
         ("github_legacy_token", _LEGACY40),
     ],
 )
-class TestRedteamLeakHunts:
+class TestSecretBoundaryLeakGuards:
     # The head the token keeps verbatim (`AKIA`, `sk_live_`, ...); the
     # SECRET half is what must never survive a scrub.
     @staticmethod
@@ -976,7 +976,7 @@ class TestRedteamLeakHunts:
         assert sum(rep["redacted"].values()) == expected, (rule, run)
 
 
-class TestRedteamPemArmor:
+class TestPemArmorEdgeCases:
     def test_crlf_armor_lines(self) -> None:
         block = (
             "-----BEGIN RSA PRIVATE KEY-----\r\nabc\r\n"
@@ -1012,7 +1012,7 @@ class TestRedteamPemArmor:
         assert tors.scrub_secrets(text, ["github_legacy_token"]) == text
 
 
-class TestRedteamReplacementRecatch:
+class TestReplacementIdempotence:
     def test_no_replacement_token_is_itself_token_shaped(self) -> None:
         # Hostile salts cannot spell a head (K, _ and ~ are outside the
         # hex digest alphabet) and the 12-hex digest is too short for
@@ -1044,7 +1044,7 @@ class TestRedteamReplacementRecatch:
                 assert tors.scrub_secrets(out, salt=salt) is out, (salt, token)
 
 
-class TestRedteamApiAbuse:
+class TestSecretApiValidation:
     def test_wrong_types_are_rejected(self) -> None:
         with pytest.raises(TypeError):
             tors.scrub_secrets(b"x")  # type: ignore[arg-type]
@@ -1074,23 +1074,23 @@ class TestRedteamApiAbuse:
         assert tors.scrub_secrets(key, salt="\u30ed\u30b0") != tors.scrub_secrets(key)
 
 
-# --- red-team hypothesis: hostile-alphabet properties --------------------
+# --- hypothesis: hostile-alphabet properties -----------------------------
 
 
-_REDTEAM_ALPHABET = (
+_HOSTILE_ALPHABET = (
     "AKIA" "ASIA" "xoxb" "XOXB" "sk_live_" "ghp_" "github" "PEM"
     "0123456789abcdefABCDEF" "-_~" "%\\uUxX" "\x1b" " \n\r\t"
     ",;:.()[]{}\"'`\u3001\uff09\u300c" "\u30ed\u30b0\U0001f600"
 )
-_REDTEAM_TEXT = st.text(alphabet=_REDTEAM_ALPHABET, max_size=300)
+_HOSTILE_TEXT = st.text(alphabet=_HOSTILE_ALPHABET, max_size=300)
 
 
-_with_salt = st.tuples(_REDTEAM_TEXT, st.text(max_size=8))
+_with_salt = st.tuples(_HOSTILE_TEXT, st.text(max_size=8))
 
 
 @given(_with_salt)
 @settings(max_examples=250, deadline=None)
-def test_redteam_idempotence_and_identity_object(case: tuple[str, str]) -> None:
+def test_hostile_alphabet_idempotence_and_identity_object(case: tuple[str, str]) -> None:
     text, salt = case
     once = tors.scrub_secrets(text, salt=salt)
     twice = tors.scrub_secrets(once, salt=salt)
@@ -1098,9 +1098,9 @@ def test_redteam_idempotence_and_identity_object(case: tuple[str, str]) -> None:
     assert tors.scrub_secrets(once, salt=salt) is once
 
 
-@given(_REDTEAM_TEXT)
+@given(_HOSTILE_TEXT)
 @settings(max_examples=250, deadline=None)
-def test_redteam_report_spans_tile_the_input_and_round_trip(text: str) -> None:
+def test_hostile_alphabet_report_spans_tile_input(text: str) -> None:
     rep = tors.scrub_secrets_report(text, salt="")
     assert rep["text"] == tors.scrub_secrets(text, salt="")
     assert set(rep) == {"text", "redacted", "spans"}
@@ -1133,7 +1133,7 @@ def test_redteam_report_spans_tile_the_input_and_round_trip(text: str) -> None:
     assert "".join(rebuilt) == text, "the spans do not tile the input"
 
 
-def test_redteam_report_spans_round_trip_on_cjk_adjacency() -> None:
+def test_report_spans_round_trip_on_cjk_adjacency() -> None:
     key = f"AKIA{_AWS_TAIL}"
     text = f"\u30ed\u30b0 key={key} \u7d42\u308f\u308a"
     rep = tors.scrub_secrets_report(text, salt="")
@@ -1143,7 +1143,7 @@ def test_redteam_report_spans_round_trip_on_cjk_adjacency() -> None:
     assert rep["text"] == f"\u30ed\u30b0 key=AKIA~{_digest('', key)} \u7d42\u308f\u308a"
 
 
-def test_redteam_100kb_token_dense_smoke() -> None:
+def test_100kb_token_dense_smoke() -> None:
     unit = f"key=AKIA{_AWS_TAIL} sha1={_LEGACY40} ok\n"
     text = unit * (100_000 // len(unit) + 1)
     out = tors.scrub_secrets(text, "all")

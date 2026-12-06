@@ -15,43 +15,48 @@ The `await tors.aio.tf_idf(corpus)` call runs the native pass in a worker
 thread via `asyncio.to_thread`, and the event loop stays responsive for
 the whole call.
 
-It covers the large-input functions: the chunking family, `tf_idf`,
-`bm25_rank`, the rank-fusion family (`rank_fuse`, `ndcg_at_k`, `mrr`,
-`recall_at_k`, `precision_at_k`; the fusion/membership walks over large
-rankings are interpreter-side hashing, so the worker thread buys their
-detached arithmetic plus the caller's concurrency shape, and the measured
-GIL bands in test_gil_release.py carry the honest residue) and its
-score-space sibling `score_fuse` (the same walk class, one score
-extraction per entry heavier; same honest residue),
-`diff_opcodes`, `diff_opcodes_lines`, `apply_pipeline`,
-`minhash_signature`, `highlight` (the grounding pass is linear in the
-chunk with the DP capped, but a 2k-token chunk already measures ~1 ms —
+It covers the large-input functions: the chunking family (`chunk_text`,
+`chunk_by_words`, `chunk_by_sentences`, `chunk_by_paragraphs`,
+`chunk_by_lines`, `chunk_cdc`, `chunk_hierarchical`, `chunk_to_budget`,
+`chunk_to_offsets`), `tf_idf`, `bm25_rank`, the rank-fusion family
+(`rank_fuse`, `ndcg_at_k`, `mrr`, `recall_at_k`, `precision_at_k`; the
+fusion/membership walks over large rankings are interpreter-side hashing, so
+the worker thread buys their detached arithmetic plus the caller's
+concurrency shape, and the measured GIL bands in test_gil_release.py carry
+the honest residue) and its score-space sibling `score_fuse` (the same walk
+class, one score extraction per entry heavier; same honest residue),
+`diff_opcodes`, `diff_opcodes_lines`, `apply_pipeline`, the MinHash/LSH
+family (`minhash_signature`, `weighted_minhash_signature`,
+`lsh_candidates`), `highlight` (the grounding pass is linear in the chunk
+with the DP capped, but a 2k-token chunk already measures ~1 ms —
 thread-hop territory), the grounding pair `ground_sentences`/
 `grounding_coverage` plus the grounding-report composition
-`grounding_report` (linear in sentences x sources, document scale is
-its home input), the chunk-quality metrics `chunk_quality` (linear in
-the text; `chunk_overlap_cost` is deliberately absent, pure float
-arithmetic, the random-generators' exclusion class), the
-`normalize`/`finalize` pipeline pair, the `decode_utf8`/`finalize_utf8`/
-`decode_utf16`/`b64_encode_bytes`/`b64_decode` byte codecs, the
-fuzzy-matching, near-duplicate, and JSON-repair families
-(`levenshtein`/`jaro`/`jaro_winkler`, `similarity_ratio`/
-`get_close_matches`, `is_grounded`, `shingle_jaccard`/`shingle_dice`/
-`dedup_near_dup` (the O(n²)-worst-case pair sweep the near-dup docs pin), and the
-`repair_json*` trio:
-quadratic and linear native passes whose documented measurements reach
-seconds and minutes on large inputs, exactly the calls that starve a loop
-un-wrapped), both truncate spellings,
-`strip_controls`/`scrub_log_text`/`scrub_pii`/`scrub_pii_report`
-(`scrub_log_text` runs its whole chain to a bounded fixed point inside the
+`grounding_report` (linear in sentences x sources, document scale is its
+home input), the chunk-quality metrics `chunk_quality` (linear in the text;
+`chunk_overlap_cost` is deliberately absent, pure float arithmetic, the
+random-generators' exclusion class), the `normalize`/`finalize` pipeline
+pair, the `decode_utf8`/`finalize_utf8`/`decode_utf16`/`b64_encode_bytes`/
+`b64_decode` byte codecs, the fuzzy-matching, near-duplicate, and
+JSON-repair families (`levenshtein`/`jaro`/`jaro_winkler`,
+`similarity_ratio`/`get_close_matches`, `is_grounded`, `shingle_jaccard`/
+`shingle_dice`/`dedup_near_dup` — the O(n²)-worst-case pair sweep the
+near-dup docs pin — and the `repair_json`/`repair_json_loads`/
+`repair_json_diagnostics` trio: quadratic and linear native passes whose
+documented measurements reach seconds and minutes on large inputs, exactly
+the calls that starve a loop un-wrapped), both truncate spellings
+(`truncate_ellipsis`, `truncate_to_bounds`), the search/replace family
+(`find_patterns`, `count_matches`, `replace_many`, `replace_many_masked`),
+the code-block family (`extract_code_blocks`, `strip_code_fences`), the
+sanitization and redaction scrubbers (`strip_controls`, `scrub_log_text`,
+`scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report` —
+`scrub_log_text` runs its whole chain to a bounded fixed point inside the
 one detached transform, failing closed to `"***"` if the value is still
-changing when the round cap is reached), the
-evasion-folding pair `strip_invisible`/`fold_with_offsets` (one detached
-pass that can allocate the whole folded output, plus the O(text) offset
-vector beside it), and the
-bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band
-at whole-file sizes is the list shape's own; see performance.md), and the
-O(n) document-scale counters and SimHash fingerprinters (`word_count`,
+changing when the round cap is reached), the evasion-folding pair
+`strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
+the whole folded output, plus the O(text) offset vector beside it), the
+bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at
+whole-file sizes is the list shape's own; see performance.md), and the O(n)
+document-scale counters and SimHash fingerprinters (`word_count`,
 `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). Thread dispatch costs on the order of
 tens of microseconds: noise next to a millisecond-or-slower native pass over a
 real corpus or document, real overhead next to a microsecond-scale call over a

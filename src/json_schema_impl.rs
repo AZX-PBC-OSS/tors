@@ -915,10 +915,9 @@ impl SchemaRepairer {
     /// only when asked, and the draft-normalized root validator compiles
     /// once up front (compile failures surface as validation errors with
     /// the compile message: the upstream "evolve lazily, surface late"
-    /// shape, without the lazy machinery). The one HARD gate is the
-    /// fail-closed schema-constraint refusal ([`schema_bigint_refusal`],
-    /// issue #119): a constrained position carrying an integer beyond the
-    /// exact-integer range refuses the whole schema up front — laziness
+    /// shape, without the lazy machinery). The one hard gate is the
+    /// fail-closed schema-constraint refusal ([`schema_bigint_refusal`]):
+    /// a constrained position carrying an integer beyond the exact-integer range refuses the whole schema up front — laziness
     /// there would mean silent wrong-accepts, the sharp direction — so
     /// every repair call with such a schema raises the pointer-naming
     /// error before any work runs.
@@ -1173,8 +1172,9 @@ impl SchemaRepairer {
                     };
                     if let Some(first) = matched.first() {
                         self.prenormalize_dates(&mut slot.1, first, &key_path, depth + 1);
-                    } else if let Some(Value::Object(_)) = config.additional_properties.as_ref() {
-                        let extra = config.additional_properties.as_ref().unwrap();
+                    } else if let Some(extra @ Value::Object(_)) =
+                        config.additional_properties.as_ref()
+                    {
                         self.prenormalize_dates(&mut slot.1, extra, &key_path, depth + 1);
                     }
                 }
@@ -1813,8 +1813,7 @@ impl SchemaRepairer {
                 }
                 let tail = &items[tuple.len().min(items.len())..];
                 match config.additional_items.as_ref() {
-                    Some(Value::Object(_)) => {
-                        let extra = config.additional_items.as_ref().unwrap();
+                    Some(extra @ Value::Object(_)) => {
                         for (offset, item) in tail.iter().enumerate() {
                             let item_path = format!("{path}[{}]", tuple.len() + offset);
                             match self.repair_or_drop(item.clone(), extra, &item_path, depth) {
@@ -2568,8 +2567,9 @@ impl SchemaRepairer {
                     };
                     if let Some(first) = matched.first() {
                         self.normalize_keys(&mut slot.1, first, &key_path, depth + 1);
-                    } else if let Some(Value::Object(_)) = config.additional_properties.as_ref() {
-                        let extra = config.additional_properties.as_ref().unwrap();
+                    } else if let Some(extra @ Value::Object(_)) =
+                        config.additional_properties.as_ref()
+                    {
                         self.normalize_keys(&mut slot.1, extra, &key_path, depth + 1);
                     }
                 }
@@ -3493,11 +3493,9 @@ impl SchemaRepairer {
     /// Closest string enum member by jaro-winkler at the report-only bar, or
     /// nothing (never auto-remap: an enum miss is the caller's data to fix,
     /// the suggestion is the help). A `SchemaRepairer` method rather than a
-    /// free function because the suggestion loop is ON the clock now (issue
-    /// #115): it scores every member, so a wide enum of long members ran the
-    /// whole loop past an armed `deadline_ms` (measured: 2000 members x 1500
-    /// chars answered in 1.3s against a 5ms budget, the TimeoutError arriving
-    /// only from a later phase's check). Both axes are bounded here, the same
+    /// free function because the suggestion loop checks the deadline: it
+    /// scores every member, so a wide enum of long members would otherwise
+    /// run past an armed `deadline_ms`. Both axes are bounded here, the same
     /// two the repair paths' own fuzzy scans bound:
     ///
     /// * per member, a FORCED clock read (`check_deadline`): the sampled
@@ -3589,7 +3587,6 @@ impl SchemaRepairer {
 /// copy of real JSON; anything else (only the `Missing` sentinel can reach
 /// here in this typed tree) is a schema-authoring error.
 fn copy_json_value(value: &Value, path: &str, label: &str) -> Result<Value, String> {
-    let label = label[..1].to_uppercase() + &label[1..];
     match value {
         Value::Null
         | Value::Bool(_)
@@ -3600,20 +3597,25 @@ fn copy_json_value(value: &Value, path: &str, label: &str) -> Result<Value, Stri
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .map(|(idx, item)| {
-                copy_json_value(item, &format!("{path}[{idx}]"), &label.to_lowercase())
-            })
+            .map(|(idx, item)| copy_json_value(item, &format!("{path}[{idx}]"), label))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         Value::Object(entries) => entries
             .iter()
             .map(|(key, item)| {
-                copy_json_value(item, &format!("{path}.{key}"), &label.to_lowercase())
+                copy_json_value(item, &format!("{path}.{key}"), label)
                     .map(|copied| (key.clone(), copied))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Object),
-        Value::Missing => Err(format!("{label} value at {path} is not JSON compatible.")),
+        Value::Missing => {
+            let mut chars = label.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            };
+            Err(format!("{title} value at {path} is not JSON compatible."))
+        }
     }
 }
 
@@ -4370,8 +4372,8 @@ static UUID_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
 
 fn normalize_uuid(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if UUID_SHAPE.is_match(trimmed) && trimmed != trimmed.to_lowercase() {
-        Some(trimmed.to_lowercase())
+    if UUID_SHAPE.is_match(trimmed) && trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(trimmed.to_ascii_lowercase())
     } else {
         None
     }
@@ -4436,8 +4438,8 @@ fn as_number(value: &Value) -> Option<f64> {
     }
 }
 
-/// The fail-closed schema gate for the lossy-`to_serde` corner (issue
-/// #119): a CONSTRAINED position — `enum` member values, `const`,
+/// The fail-closed schema gate for the lossy-`to_serde` corner: a
+/// constrained position — `enum` member values, `const`,
 /// `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
 /// `multipleOf` — carrying an integer beyond the exact-integer range
 /// (`i64::MIN..=u64::MAX`, the lanes `to_serde` maps exactly) refuses the
@@ -4654,9 +4656,9 @@ fn offense_pointer(schema: &Value) -> Option<String> {
 /// the lossy corners (module docs): objects cross through the sorted
 /// `serde_json::Map` (keyword lookup is name-based, so validation is
 /// unaffected); `BigInt` beyond `u64` falls back to `f64` — for SCHEMA
-/// values this lane is only reachable at unconstrained positions now, the
-/// constrained ones refusing upstream in [`schema_bigint_refusal`]
-/// (issue #119), while DOCUMENT values keep flowing through it lossily;
+/// values this lane is only reachable at unconstrained positions;
+/// constrained ones refuse upstream in [`schema_bigint_refusal`], while
+/// document values keep flowing through it lossily;
 /// non-finite floats reject the whole conversion (schema mode cannot
 /// represent them, same as JSON itself); `Missing` cannot arrive
 /// (normalized upstream), and renders as `""` defensively.
@@ -5437,9 +5439,8 @@ mod tests {
     #[test]
     fn constrained_bigint_positions_refuse_with_pointer() {
         // Each constrained keyword, one beyond-u64 integer: the schema
-        // refuses and the error names the offending position's JSON
-        // pointer (issue #119's fail-closed contract; before the gate,
-        // every one of these compiled lossily and wrong-accepted).
+        // refuses fail-closed and the error names the offending position's
+        // JSON pointer.
         let cases: Vec<(&str, Value, &str)> = vec![
             ("enum", Value::Array(vec![big(), Value::Int(3)]), "/enum/0"),
             ("const", big(), "/const"),

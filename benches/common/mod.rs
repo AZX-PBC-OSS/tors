@@ -1,10 +1,6 @@
 //! The shared deterministic corpus recipes — the single Rust-side source for
 //! every bench file (`normalize.rs`, `bytes.rs`, `text.rs` all do `mod
-//! common;`), so the previously triplicated copies cannot drift apart. The
-//! Python↔Rust identity is enforced by `tests/test_bench_corpus_parity.py`,
-//! which parses THIS file (not each bench) and asserts byte-equality of both
-//! the sentence constants and the built corpora against `tests/reference.py`
-//! — the suite's single source for the same recipes.
+//! common;`), mirroring the recipes in `tests/reference.py`.
 //!
 //! Same recipes as the Python suite (`tests/reference.py`, the deterministic
 //! prose-corpus idiom): plain prose, decomposed-accent prose, and the CRLF

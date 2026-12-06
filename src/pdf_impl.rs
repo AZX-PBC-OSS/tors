@@ -1292,7 +1292,7 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// is the engine's minus the fallback, replicated here and never reused
 /// from the fabricating wrappers ([`PageLabelExtractor::get_label`] /
 /// `all_page_labels` fabricate a 1-based ordinal for uncovered pages,
-/// which #207 forbids): the LAST range in the extractor's stable-sorted
+/// whereas this surface returns `None`): the LAST range in the extractor's stable-sorted
 /// vec with `start_page ≤ i` covers page `i` (two ranges sharing a start
 /// page resolve to the last in traversal order — root `/Nums` before
 /// `/Kids`, kids in array order; a negative `/Nums` key is dropped at
@@ -1365,7 +1365,7 @@ pub fn page_labels(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
-            // The door comment (spec R7): this extractor is NOT
+            // Security invariant: this extractor is NOT
             // auth-gated engine-side and returns ciphertext prefixes on
             // locked files — `open()` above is the ONLY gate. An extract
             // ERROR is the all-None masking the docstring states (the
@@ -1575,7 +1575,7 @@ impl From<pdf_oxide::encryption::PdfPermissions> for PdfPermissions {
     }
 }
 
-/// One `pdf_security` answer (issue #208): the document's encryption
+/// One `pdf_security` answer: the document's encryption
 /// state, what the credentials THIS call held could read, the declared
 /// `/P` permission flags, and the owner-password-only inference. The
 /// four fields are read together (the reading rule, stated in
@@ -1613,7 +1613,7 @@ pub struct PdfSecurity {
     pub owner_password_only: bool,
 }
 
-/// The typed encryption/permissions probe (issue #208): report the
+/// The typed encryption/permissions probe: report the
 /// document's security state, never unlock beyond the supplied password,
 /// never raise for a state the caller asked about. Composes with the
 /// door WITHOUT being the door: the fail-closed raise stays every
@@ -1673,9 +1673,9 @@ pub fn security(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfSecurity, P
             let encrypted = doc.is_encrypted();
             // Fail-closed preflight, captured BEFORE any supplied
             // attempt: for a malformed/policy-denied handler this is
-            // `false`, which is the honest answer (spec R3: the only
-            // authentication before this line is from_bytes's own empty
-            // attempt, so no separate probe is needed or made).
+            // `false`, which is the honest answer (the only authentication
+            // before this line is from_bytes's own empty attempt, so no
+            // separate check is needed or made).
             let empty_unlocks = doc.is_authenticated();
             let mut unlocked = empty_unlocks;
             if let Some(pw) = password.as_deref() {
@@ -1743,10 +1743,10 @@ pub struct PageBox {
     /// degenerate, out-of-medium, or equal to media — in every one of
     /// which the engine's own silent fallback has the visible box standing
     /// on the MediaBox, which the intersection-equals-media test reads
-    /// back. (What is NOT carried — deliberately, phase 2's note: the
-    /// box's ORIGIN. The crop is provenance for the extent, never a
-    /// rectangle to transform; the phase-2 layout transform must fetch
-    /// the visible-box corners per page itself.)
+    /// back. (What is NOT carried deliberately: the box's ORIGIN. The
+    /// crop is provenance for the extent, never a rectangle to transform;
+    /// the layout transform fetches the visible-box corners per page
+    /// itself.)
     pub crop: Option<(f32, f32, f32, f32)>,
 }
 
@@ -1843,18 +1843,17 @@ fn page_box(doc: &PdfDocument, page: usize) -> Result<Option<PageBox>, PdfError>
     Ok(PageBox::from_visible_box(visible, rotation, media))
 }
 
-// --- the page_layout probe (spec §5: the D1 coordinate space, one
-// --- transform, one open) ---------------------------------------------------
+// --- page_layout (render-space coordinate frame, one transform, one open) ---
 
 /// One `page_layout` text span: a run's text, its render-space box, and
-/// the font/style evidence a highlight/evidence consumer needs (§5/D6's
-/// field bar — `sequence` is list order, `char_widths`/`heading_level`/
-/// `color`/`mcid` are deliberately cut).
+/// the font/style evidence a highlight/evidence consumer needs (`sequence`
+/// is list order; `char_widths`/`heading_level`/`color`/`mcid` are
+/// deliberately omitted).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutSpan {
     /// The run's text (the engine's span text verbatim).
     pub text: String,
-    /// The run's box in the page's DECLARED RENDER SPACE (the D1 law: see
+    /// The run's box in the page's DECLARED RENDER SPACE (see
     /// [`map_box_forward`]) — `(x, y, w, h)`, y-up, the box's bottom edge
     /// at the glyph baseline.
     pub bbox: (f32, f32, f32, f32),
@@ -1867,21 +1866,21 @@ pub struct LayoutSpan {
     /// Italic evidence.
     pub is_italic: bool,
     /// The run's own content rotation in degrees (the text-matrix angle):
-    /// the honesty flag for the T3 approximation — a non-zero value means
+    /// the honesty flag for rotated-run flattening — a non-zero value means
     /// the box is the engine's FLATTENED approximation and MUST NOT be
     /// used as a highlight box: it is transposed or mis-anchored at every
     /// non-zero content rotation, on ANY page (180° same-size/wrong-anchor
     /// with zero ink overlap; ±90° transposed; on a /Rotate 90/270 page
     /// additionally mapped, its line box degraded to a square).
-    /// Verified NOT to cover vertical writing (T9, probed — see
-    /// [`page_layout`]'s docstring for the measured evidence): a WMode-1
-    /// run (tategaki) carries `rotation_degrees == 0.0` — the angle is
-    /// the text MATRIX's (`snap_run_rotation`); the writing mode plays no
-    /// part in it — while its box is the flattened fiction at its worst
-    /// (the vertical advance flattened onto x as a NEGATIVE width).
+    /// Does NOT cover vertical writing (see [`page_layout`]'s docstring for
+    /// the measured behavior): a WMode-1 run (tategaki) carries
+    /// `rotation_degrees == 0.0` — the angle is the text MATRIX's
+    /// (`snap_run_rotation`); the writing mode plays no part in it — while
+    /// its box is the flattened fiction at its worst (the vertical advance
+    /// flattened onto x as a NEGATIVE width).
     pub rotation_degrees: f32,
-    /// Declared `/Artifact` marked content — TYPED-FORM-ONLY (the T11
-    /// law): true only for a typed `/Artifact <<…>> BDC` whose `/Type` or
+    /// Declared `/Artifact` marked content — TYPED-FORM-ONLY:
+    /// true only for a typed `/Artifact <<…>> BDC` whose `/Type` or
     /// `/Subtype` the engine recognizes (Pagination/Header/Footer/
     /// Watermark/PageNumber, Layout, Page, Background); false for a bare
     /// `/Artifact BMC` (the engine's BMC handler deliberately leaves the
@@ -1892,9 +1891,9 @@ pub struct LayoutSpan {
     pub is_artifact: bool,
 }
 
-/// One word inside a [`LayoutLine`]: the text and its render-space box
-/// (the D1 law). Nested in lines — word boxes are the engine's own
-/// gap-clustered boxes, never re-derived downstream.
+/// One word inside a [`LayoutLine`]: the text and its render-space box.
+/// Nested in lines — word boxes are the engine's own gap-clustered boxes,
+/// never re-derived downstream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutWord {
     /// The word's text.
@@ -1922,7 +1921,7 @@ pub struct LayoutLine {
 /// One `page_layout` image box: an image draw's placement, from
 /// `page_image_handles` ONLY (never `extract_images`: that surface
 /// decodes every image, silently drops sub-8×8-px ones, and swallows
-/// decode errors — disqualified for an evidence surface, probe P5).
+/// decode errors — disqualified for an evidence surface).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutImage {
     /// The image's axis-aligned box in render space (`(x, y, w, h)`,
@@ -1979,13 +1978,12 @@ pub struct PageLayoutData {
     pub images: Vec<LayoutImage>,
 }
 
-/// THE TRANSFORM (spec §5, ruling D1) — the one forward rule, step 2
-/// alone: a frame-relative box `(x, y, w, h)` in a frame of extents
-/// `(w, h)` (the visible box's), rotated by the page's declared rotation
-/// `r` (clockwise, the render's own turn), into the rotated frame.
-/// `0` = identity (NO y-flip — the D2 resolution: the engine's box is
-/// y-up baseline-origin, and rotation 0 is the verbatim identity);
-/// `90` → `(y, W−x−w, h, w)`; `180` → `(W−x−w, H−y−h, w, h)`;
+/// The forward rotation transform (step 2 alone): a frame-relative box
+/// `(x, y, w, h)` in a frame of extents `(w, h)` (the visible box's),
+/// rotated by the page's declared rotation `r` (clockwise, the render's
+/// own turn), into the rotated frame. `0` = identity (NO y-flip: the
+/// engine's box is y-up baseline-origin, and rotation 0 is the verbatim
+/// identity); `90` → `(y, W−x−w, h, w)`; `180` → `(W−x−w, H−y−h, w, h)`;
 /// `270` → `(H−y−h, x, h, w)`. Split from [`map_box_forward`] so the
 /// composition property (r then 360−r ≡ identity, the second application
 /// in the rotated frame's own swapped extents) is testable at box level.
@@ -2004,7 +2002,7 @@ fn rotate_box_forward(
     }
 }
 
-/// The full forward rule (steps 1+2 of spec §5): a RAW y-up box
+/// The full forward rule (translate then rotate): a RAW y-up box
 /// `(x, y, w, h)` in absolute user space, the page's visible-box corners
 /// `(cx0, cy0, cx1, cy1)` (the `get_page_visible_box` output — fetched
 /// ONCE per page and fed to both this and the `PageBox` build), and the
@@ -2043,7 +2041,7 @@ fn map_box_forward(
 /// probe returns (raw or engine-mapped) has gone through the ONE forward
 /// rule; with no effective crop the round trip is the identity (the
 /// engine's frame and tors's coincide), and with one it is exactly the
-/// correction to the visible-box frame the D1 law demands.
+/// correction to the visible-box render frame.
 fn unmap_engine_box(
     mapped: (f32, f32, f32, f32),
     media: (f32, f32, f32, f32),
@@ -2089,10 +2087,10 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
 /// its `page_index`. One open, three per-page engine reads
 /// (`extract_spans`/`extract_text_lines` share the cached span parse).
 ///
-/// Failure semantics (spec §7): a page whose own box read fails — or
+/// Failure semantics: a page whose own box read fails — or
 /// whose declared extent is non-positive/non-finite — is an entry with
 /// `geometry: None` and EMPTY spans/lines/images (no frame to transform
-/// into: the D1 space is defined by the box), its siblings intact; a
+/// into: the render space is defined by the box), its siblings intact; a
 /// page whose CONTENT stream fails to parse is an entry with the
 /// geometry intact and empty lists — the engine's own drop-the-page
 /// behavior (documented at document.rs:23773 for the image walk and
@@ -2100,7 +2098,7 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
 /// empty-lists-not-errors engine law; a scanned page is the same
 /// shape). Encrypted documents fail closed at the [`open`] door check.
 ///
-/// Verified T9 edge (probed against pdf_oxide 0.3.78; the honesty flag
+/// Vertical-writing limitation (against pdf_oxide 0.3.78; `rotation_degrees`
 /// does NOT cover vertical writing): a WMode-1 run — a Type0 font whose
 /// `/Encoding` CMap name ends in `-V` (`/Identity-V`; the engine reads
 /// the writing mode from the FONT on Tf, `text.rs:5307-5319` ←
@@ -2121,8 +2119,8 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
 /// 72)`, zero overlap. The line surface is wrong the same way one level
 /// up: it re-lays the glyphs over the normalized box and reports the
 /// REVERSED text (`"BA"` for `"AB"`, line box `(252, 700, 48, 24)`).
-/// The engine's span carries `wmode == 1`, but wmode is cut from this
-/// surface (§5/D6), so a consumer cannot see it here. On a /Rotate
+/// The engine's span carries `wmode == 1`, but `wmode` is omitted from
+/// this surface, so a consumer cannot see it here. On a /Rotate
 /// 90/270 page the vertical run is NOT engine-premapped
 /// (`page_rotation_applied` stays 0 — the mapping keys on
 /// `rotation_degrees`, `document.rs:13086-13092`), so the same fiction
@@ -2174,10 +2172,10 @@ fn page_layout_pass(
         .collect())
 }
 
-/// The §7 per-entry `None` shape, shared by `page_layout_one`'s four
-/// early-outs: geometry `None` (no frame — the D1 space is defined by
-/// the box) with empty spans/lines/images, the entry's `page_index`
-/// still carried. Each caller's comment names its own trigger.
+/// Per-entry `None` shape, shared by `page_layout_one`'s four early-outs:
+/// geometry `None` (no frame — the render space is defined by the box) with
+/// empty spans/lines/images, the entry's `page_index` still carried. Each
+/// caller's comment names its own trigger.
 fn empty_entry(page: usize, format: &str) -> PageLayoutData {
     PageLayoutData {
         page_index: page,
@@ -2191,11 +2189,11 @@ fn empty_entry(page: usize, format: &str) -> PageLayoutData {
 
 /// One page's layout ([`page_layout_pass`]'s per-page step): the box
 /// reads feed both the `PageBox` build and the transform (fetched ONCE —
-/// the phase-1 `PageBox` deliberately does not carry the visible-box
-/// origin); the content reads are empty-on-error (the engine law, §7).
+/// `PageBox` deliberately does not carry the visible-box origin); the
+/// content reads are empty-on-error (the engine law).
 fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutData {
     // The frame: any error here (the page's own get_page walk included)
-    // is the §7 per-entry None rule — geometry None, no frame, so the
+    // yields the per-entry None rule — geometry None, no frame, so the
     // content has no render space to be mapped into and stays empty.
     let Ok(media) = doc.get_page_media_box(page) else {
         return empty_entry(page, format);
@@ -2208,7 +2206,7 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
     };
     let geometry = PageBox::from_visible_box(visible, rotation, media);
     if geometry.is_none() {
-        // A non-positive/non-finite extent: undeclarable (§7) — and the
+        // A non-positive/non-finite extent: undeclarable — and the
         // transform's frame with it.
         return empty_entry(page, format);
     }
@@ -2216,10 +2214,10 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
     // Spans. Engine-premapped ones (page_rotation_applied == the page's
     // rotation, non-zero) inverse-map through the engine's MediaBox-
     // relative transform back to raw first; everything then rides the
-    // one forward rule. A content parse failure is the §7 engine law:
-    // empty lists, never an error (T8: the engine's span path returns
-    // empty on a content-stream decode failure; a stream that decodes
-    // but parses to junk yields no spans the same way).
+    // one forward rule. A content parse failure follows the engine law:
+    // empty lists, never an error (the engine's span path returns empty on
+    // a content-stream decode failure; a stream that decodes but parses to
+    // junk yields no spans the same way).
     let spans = doc
         .extract_spans(page)
         .unwrap_or_default()
@@ -2282,9 +2280,9 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
         })
         .collect();
 
-    // Images: handles ONLY (T1 — never extract_images), ALWAYS raw user
-    // space (the engine never /Rotate-maps them — probe P7), so the
-    // forward rule directly.
+    // Images: handles ONLY (never extract_images), ALWAYS raw user
+    // space (the engine never /Rotate-maps them), so the forward rule
+    // applies directly.
     let images = doc
         .page_image_handles(page)
         .unwrap_or_default()
@@ -2316,33 +2314,31 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
     }
 }
 
-// --- the page_tables probe (spec: issue #204; the frame-coherence gate A1,
-// --- the four cell-box branches A2, the refused-marker A9) -------------------
+// --- page_tables (frame-coherence gate, cell-box regimes, refused marker) ---
 
-/// The table-primitive cap (A6): `page_tables` counts the page's
+/// The table-primitive cap: `page_tables` counts the page's
 /// `is_table_primitive()` paths and skips detection above this many — the
 /// markdown lane's own `MAX_TABLE_EDGES` (document.rs:21549), the O(H×V)
 /// intersection sweep's documented bail-out that public `extract_tables`
 /// does NOT inherit. The cap makes this surface's worst case the engine's
-/// documented one: one path walk, no O(E²) sweep. A skipped page is the
-/// refused entry (`tables_refused: true`) — at rotation 0 that
-/// combination names the cap (A9's reading rule), nowhere else.
+/// documented one: one path walk, no O(E²) sweep. A skipped page returns
+/// the refused entry (`tables_refused: true`) — at rotation 0 that
+/// combination indicates the cap (or unreadable path input), nowhere else.
 const MAX_TABLE_PRIMITIVES: usize = 1500;
 
 /// One `page_tables` cell: the engine's cell text, its render-space box
 /// ([`Cell`]'s regime is per-branch — see the field doc), and the merge
-/// spans. `is_header` is deliberately cut (A2: every engine constructor
+/// spans. `is_header` is deliberately omitted (every engine constructor
 /// writes it equal to [`Row`]'s, so it carries no information [`Row`].
-/// `is_header` does not); so are `mcids` and the synthesized `spans`
-/// (spec §3's field bar).
+/// `is_header` does not); so are `mcids` and the synthesized `spans`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {
     /// The cell's text (the engine's cell text verbatim; an empty cell is
     /// `""`).
     pub text: String,
-    /// The cell's box in the page's DECLARED RENDER SPACE (the D1 law:
+    /// The cell's box in the page's DECLARED RENDER SPACE (see
     /// [`map_box_forward`]) — `(x, y, w, h)`, y-up. Its regime is the
-    /// engine's, per branch (A2): an intersection-branch cell's box is the
+    /// engine's, per branch: an intersection-branch cell's box is the
     /// RULING rectangle (always `Some`, empty cells included); the
     /// cluster/band/text branches take member-span unions (`None` when
     /// empty); a vertical merge pads merged rows with `bbox: None` cells
@@ -2368,7 +2364,7 @@ pub struct Cell {
 pub struct Row {
     /// The row's cells, grid order. `len` may be LESS than the table's
     /// `col_count` when a colspan/rowspan merge covers cells (the
-    /// cluster-branch merge, A2 — the intersection branch always emits
+    /// cluster-branch merge — the intersection branch always emits
     /// exactly `col_count`); a consumer lays cells out by walking
     /// `colspan`, never by `cells[i]`-as-column-i.
     pub cells: Vec<Cell>,
@@ -2389,15 +2385,15 @@ pub struct TableEntry {
     /// The engine's grid column count. Rows may be shorter under merges
     /// (see [`Row::cells`]).
     pub col_count: usize,
-    /// The table's box in render space — the ENGINE's own union (A2/A13:
-    /// cell boxes on the intersection branch, member spans on the cluster/
-    /// band/text branches, cluster line-extent × row-extent on the cluster
-    /// grid, the two prior boxes after a vertical merge), pinned by
-    /// goldens, never re-derived from the cells here. `Some` on every
-    /// table the engine returns (the `min_table_cells ≥ 4` gate guarantees
-    /// filled cells); `None` is retained only for engine parity and is not
-    /// reachable in v1. NOT the table's ink extent: it includes empty grid
-    /// cells and can lie outside the page box.
+    /// The table's box in render space — the ENGINE's own union (cell boxes
+    /// on the intersection branch, member spans on the cluster/band/text
+    /// branches, cluster line-extent × row-extent on the cluster grid, the
+    /// two prior boxes after a vertical merge), pinned by goldens, never
+    /// re-derived from the cells here. `Some` on every table the engine
+    /// returns (the `min_table_cells ≥ 4` gate guarantees filled cells);
+    /// `None` is retained only for engine parity and is not reachable
+    /// today. NOT the table's ink extent: it includes empty grid cells and
+    /// can lie outside the page box.
     pub bbox: Option<(f32, f32, f32, f32)>,
 }
 
@@ -2414,10 +2410,10 @@ pub struct PageTablesData {
     /// the same string `page_layout` stamps). Provenance carried ON the
     /// entry: the format — not the entry's shape — tells you why `tables`
     /// may be empty. On an OFFICE row `tables: []` is the per-format
-    /// capability statement (tables are PDF-only in v1: the engine IR's
-    /// tables carry no coordinates), so there `format` marks "unsupported
-    /// here", not "no tables" — and `tables_refused` stays false (A9: not
-    /// a per-page content judgment). On the pdf lane `tables: []` with
+    /// capability statement (tables are PDF-only: the engine IR's tables
+    /// carry no coordinates), so there `format` marks "unsupported here",
+    /// not "no tables" — and `tables_refused` stays false (not a per-page
+    /// content judgment). On the pdf lane `tables: []` with
     /// `tables_refused: false` means "no tables / content unreadable"
     /// (deliberately indistinguishable, like `page_layout`'s empty
     /// lists), and `tables_refused: true` means THIS SURFACE declined a
@@ -2430,30 +2426,29 @@ pub struct PageTablesData {
     /// The page's detected tables (the spatial detector's answer — see the
     /// divergence note on [`page_tables`]).
     pub tables: Vec<TableEntry>,
-    /// The A9 marker: TRUE iff this surface deliberately declined to serve
+    /// Refusal marker: TRUE iff this surface deliberately declined to serve
     /// a page whose inputs indicate possible table content — the
-    /// frame-incoherent /Rotate classes (A1), the table-primitive edge
-    /// cap (A6), or an UNREADABLE path walk (A12's fail-closed: no
-    /// decision from an input you couldn't read). Reading rule:
-    /// `tables_refused` + `geometry.rotation != 0` → frame incoherence;
-    /// `true` at rotation 0 → the edge cap or the unreadable path input.
-    /// FALSE for no-tables pages, for content-stream failures (unknowable
-    /// — stays indistinguishable from no-tables by design), and on office
-    /// rows (their marker is `format`).
+    /// frame-incoherent `/Rotate` classes, the table-primitive edge cap, or
+    /// an UNREADABLE path walk (fail-closed: no decision from an input that
+    /// could not be read). Reading rule: `tables_refused` +
+    /// `geometry.rotation != 0` → frame incoherence; `true` at rotation 0 →
+    /// the edge cap or unreadable path input. FALSE for no-tables pages,
+    /// for content-stream failures (unknowable — stays indistinguishable
+    /// from no-tables by design), and on office rows (their marker is
+    /// `format`).
     pub tables_refused: bool,
 }
 
-/// The A1 gate's verdict for one page: which frame the engine's table
-/// boxes are in (and so how they map forward), or that the page's inputs
-/// are frame-INCOHERENT and the surface refuses. computable from public
-/// API only: the page's rotation, whether any path is a table primitive
-/// (`has_rulings`), the spans' `page_rotation_applied` flags
+/// The frame-coherence gate's verdict for one page: which frame the engine's
+/// table boxes are in (and so how they map forward), or that the page's
+/// inputs are frame-INCOHERENT and the surface refuses. Computable from
+/// public API only: the page's rotation, whether any path is a table
+/// primitive (`has_rulings`), the spans' `page_rotation_applied` flags
 /// (`any_mapped`/`all_mapped` — the engine-mapping flag, NOT
 /// `rotation_degrees`, which is content rotation), and whether the path
-/// WALK itself failed (`paths_error` — A12's fail-closed: no decision
-/// from an input you couldn't read). Per the ruling's table,
-/// with the A12 fail-closed default: any combination NOT listed coherent
-/// is refused.
+/// WALK itself failed (`paths_error` — fail-closed: no decision from an
+/// input that could not be read). Any combination not known to be coherent
+/// is refused fail-closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Frame {
     /// The engine's table boxes are raw user space: [`map_box_forward`]
@@ -2476,19 +2471,18 @@ fn table_frame_gate(
     all_mapped: bool,
     paths_error: bool,
 ) -> Frame {
-    // The unreadable-input refusal FIRST (A12's fail-closed): a failed
-    // path walk feeds the gate no ruling bit at all — pre-fix it
-    // collapsed into "no rulings" (`unwrap_or_default`) and a 90/270
-    // page with all-mapped spans was SERVED Mapped while the detector's
-    // path input may have been raw: the exact disagreement the gate
-    // exists to refuse. No decision from an input you couldn't read.
+    // Unreadable-input refusal FIRST (fail-closed): a failed path walk
+    // feeds the gate no ruling bit at all — collapsing it into "no rulings"
+    // (`unwrap_or_default`) would serve a 90/270 page with all-mapped spans
+    // as Mapped even though the detector's path input may have been raw: the
+    // exact disagreement the gate exists to refuse. No decision from an
+    // input that could not be read.
     if paths_error {
         return Frame::Incoherent;
     }
     match rotation {
         // 0: the engine maps nothing and the forward rule is the identity;
-        // every page at 0 is coherent by construction (the ruling table's
-        // first row: "any | never | raw").
+        // every page at 0 is coherent by construction (any content, raw).
         0 => Frame::Raw,
         _ if any_mapped => {
             // Mapped spans present. Coherent only when the page is
@@ -2524,61 +2518,57 @@ fn table_frame_gate(
 /// output is parallel to the NORMALIZED selection, every entry carrying
 /// its `page_index`.
 ///
-/// The per-page pipeline (A1/A6): the page box reads ONCE (media, visible,
+/// The per-page pipeline: the page box reads ONCE (media, visible,
 /// rotation — the same triple [`page_geometry`] folds); ONE
-/// `extract_paths` walk serves both the A6 cap count and the
+/// `extract_paths` walk serves both the primitive-cap count and the
 /// `has_rulings` gate input; one `extract_spans` walk serves the gate's
 /// mappedness inputs; the engine's `extract_tables` (spatial detector,
-/// default config — no threshold knobs in v1) runs only when the gate
-/// serves and the cap does not bite. Any `extract_tables` error (a
-/// content-stream failure upstream of it included) is the content-read
-/// policy, never an error: `tables: []`, geometry intact
-/// (`unwrap_or_default`), deliberately indistinguishable from a
-/// no-tables page. `extract_spans`/`extract_paths` failures poison
-/// nothing either: they read as empty inputs (the frame gate then serves
-/// a no-tables page).
+/// default config) runs only when the gate serves and the cap does not
+/// bite. Any `extract_tables` error (a content-stream failure upstream of
+/// it included) is the content-read policy, never an error: `tables: []`,
+/// geometry intact (`unwrap_or_default`), deliberately indistinguishable
+/// from a no-tables page. `extract_spans` failures poison nothing either:
+/// they read as empty inputs (the frame gate then serves a no-tables page).
 ///
-/// The frame-coherence gate (A1, A12's fail-closed default): the
+/// The frame-coherence gate (fail-closed default): the
 /// detector's inputs live in two frames — text spans inherit the engine's
 /// page-rotation mapping, paths never get it — and the detector compares
 /// them in BOTH frames' disagreement regimes, where it misassigns or
-/// loses the table (measured: a ruled 2×2 on /Rotate 180 is not detected
-/// at all; a 180-symmetric grid comes back with every cell's text
-/// 180°-swapped; sideways text under rulings misassigns). Three classes
-/// are coherent and served exactly — rotation 0 (any content);
-/// 90/270 with NO engine-mapped span (upright text; raw throughout); and
-/// a PATHLESS page whose every span is engine-mapped (text-only tables;
+/// loses the table (a ruled 2×2 on `/Rotate 180` is not detected at all;
+/// a 180-symmetric grid comes back with every cell's text 180°-swapped;
+/// sideways text under rulings misassigns). Three classes are coherent
+/// and served exactly — rotation 0 (any content); 90/270 with NO
+/// engine-mapped span (upright text; raw throughout); and a PATHLESS page
+/// whose every span is engine-mapped (text-only tables;
 /// `unmap_engine_box` → [`map_box_forward`], `page_layout`'s span
-/// treatment) — every other combination refuses:
-/// `tables: []`, `tables_refused: true`, geometry intact. The docs' reading
-/// rule (A9): `tables_refused` with `geometry.rotation != 0` is frame
-/// incoherence; `tables_refused` at rotation 0 is the primitive cap — or
-/// the unreadable path walk (A12's fail-closed: a failed `extract_paths`
-/// refuses the page rather than deciding "no rulings" from an input it
-/// couldn't read).
+/// treatment) — every other combination refuses: `tables: []`,
+/// `tables_refused: true`, geometry intact. Reading rule:
+/// `tables_refused` with `geometry.rotation != 0` is frame incoherence;
+/// `tables_refused` at rotation 0 is the primitive cap — or an unreadable
+/// path walk (fail-closed: a failed `extract_paths` refuses the page
+/// rather than deciding "no rulings" from an input it could not read).
 ///
-/// The markdown divergence (A4, stated, not fixed in v1): this surface
-/// builds on the PUBLIC `extract_tables` — spatial-only, unconsolidated.
-/// `to_markdown` renders tables through a different, private pipeline
-/// (structure-tree-first for tagged PDFs, fragment consolidation, the RTL
-/// decline guard, the edge cap, the relaxed wide-table retry), so the
-/// TABLE SET can differ on any PDF: page_tables is the spatial detector's
-/// answer, to_markdown renders a different table set. Double-reporting
-/// (A3): `page_layout` serves `extract_spans`, which returns table
-/// members — content inside a detected table's area may appear in BOTH
-/// surfaces; neither de-dups the other, there is no identity join, and
-/// cell bboxes must NOT be used to subtract from page_layout (an empty
-/// intersection cell's box is grid geometry, not ownership).
+/// Markdown divergence: this surface builds on the PUBLIC `extract_tables`
+/// — spatial-only, unconsolidated. `to_markdown` renders tables through a
+/// different, private pipeline (structure-tree-first for tagged PDFs,
+/// fragment consolidation, the RTL decline guard, the edge cap, the
+/// relaxed wide-table retry), so the TABLE SET can differ on any PDF:
+/// `page_tables` is the spatial detector's answer, `to_markdown` renders a
+/// different table set. Double-reporting: `page_layout` serves
+/// `extract_spans`, which returns table members — content inside a
+/// detected table's area may appear in BOTH surfaces; neither de-dups the
+/// other, there is no identity join, and cell bboxes must NOT be used to
+/// subtract from `page_layout` (an empty intersection cell's box is grid
+/// geometry, not ownership).
 ///
 /// Zero pages: an empty vec. Encrypted documents fail closed at the
-/// [`open`] door check (the PDF leg of A10's order — open → page_count →
-/// normalize/validate, so an encrypted document with a malformed
-/// selection answers the encryption refusal). A10's full order is
-/// TWO-TIER: the BINDING parses the pages= SHAPE under the GIL before
-/// the detach (an empty selection, a negative index, a non-index type —
-/// `parse_pages` refusals), so those precede the door; the door
-/// precedes the core's range validation. Runs under
-/// [`with_depth_headroom`], like every entry point.
+/// [`open`] door check (order: open → page_count → normalize/validate, so
+/// an encrypted document with a malformed selection answers the encryption
+/// refusal). Full validation order is TWO-TIER: the BINDING parses the
+/// `pages=` shape under the GIL before the detach (an empty selection, a
+/// negative index, a non-index type — `parse_pages` refusals), so those
+/// precede the door; the door precedes the core's range validation. Runs
+/// under [`with_depth_headroom`], like every entry point.
 pub fn page_tables(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
@@ -2619,10 +2609,9 @@ fn page_tables_pass(
 }
 
 /// The per-entry `None`-geometry shape, [`empty_entry`]'s tables twin:
-/// geometry `None` (no frame — the D1 space is defined by the box) with
+/// geometry `None` (no frame — the render space is defined by the box) with
 /// no tables, the entry's `page_index` still carried, `tables_refused`
-/// false (A5: the empty-entry law is unchanged; a PDF-only reachable
-/// state).
+/// false (the empty-entry law; a PDF-only reachable state).
 fn empty_tables_entry(page: usize, format: &str) -> PageTablesData {
     PageTablesData {
         page_index: page,
@@ -2642,7 +2631,7 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     // The frame: any error here (the page's own get_page walk included)
     // is the per-entry None rule — geometry None, no frame, so the
     // content has no render space to be mapped into and no tables are
-    // served (the empty-entry law, A5).
+    // served (the empty-entry law).
     let Ok(media) = doc.get_page_media_box(page) else {
         return empty_tables_entry(page, format);
     };
@@ -2659,14 +2648,13 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
         return empty_tables_entry(page, format);
     }
 
-    // ONE path walk for both gate inputs (A6/last ruling): the table
-    // primitives' count IS the has_rulings bit (0 = none). A path-walk
-    // FAILURE is tracked (the Err): the gate refuses the page
-    // fail-closed (A12 — no decision from an input you couldn't read;
-    // pre-fix the failure read as "no rulings" via unwrap_or_default
-    // and could serve a Mapped page whose path input was unread).
-    // `tables_refused: true` — the input-unreadable refusal rides the
-    // A9 marker (see the field's reading rule).
+    // ONE path walk for both gate inputs: the table primitives' count IS
+    // the has_rulings bit (0 = none). A path-walk FAILURE is tracked (the
+    // Err): the gate refuses the page fail-closed (no decision from an
+    // input that could not be read; collapsing a failed walk into "no
+    // rulings" via unwrap_or_default could serve a Mapped page whose path
+    // input was unread). `tables_refused: true` reports the refusal (see
+    // the field's reading rule).
     let paths = doc.extract_paths(page);
     let paths_error = paths.is_err();
     let primitives = paths
@@ -2676,9 +2664,9 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
         .count();
     let has_rulings = primitives > 0;
 
-    // The A6 cap: above the markdown lane's MAX_TABLE_EDGES the surface
-    // skips detection — the refused entry, geometry intact (rotation 0
-    // distinguishes the cap from the frame refusals, A9's reading rule).
+    // Table-primitive cap: above the markdown lane's MAX_TABLE_EDGES the
+    // surface skips detection — the refused entry, geometry intact
+    // (rotation 0 distinguishes the cap from frame refusals).
     if primitives > MAX_TABLE_PRIMITIVES {
         return PageTablesData {
             page_index: page,
@@ -2689,8 +2677,8 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
         };
     }
 
-    // The gate's span inputs: the flow spans' engine-mapping flags (A1:
-    // `page_rotation_applied == rotation` is the mapped bit — NOT
+    // The gate's span inputs: the flow spans' engine-mapping flags
+    // (`page_rotation_applied == rotation` is the mapped bit — NOT
     // `rotation_degrees`, which is content rotation). A span-parse
     // failure reads as no spans (none mapped — the gate then serves a
     // page the engine will find no tables on, the same empty shape).
@@ -2703,7 +2691,7 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
         all_mapped &= mapped;
     }
 
-    // The A1 frame-coherence gate (A12's fail-closed default).
+    // Frame-coherence gate (fail-closed default).
     let frame = table_frame_gate(rotation, has_rulings, any_mapped, all_mapped, paths_error);
     if frame == Frame::Incoherent {
         return PageTablesData {
@@ -2716,7 +2704,7 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     }
 
     // The engine's tables, in the gate's frame. ANY extract_tables error
-    // is the content-read policy (A6): empty, geometry intact, never
+    // follows the content-read policy: empty, geometry intact, never
     // raised — the common failure shape is the same `tables: []`.
     let tables = doc
         .extract_tables(page)
@@ -2772,10 +2760,9 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
     }
 }
 
-// --- the page_images probe (spec: issue #205; the bytes behind the
-// --- handles, with the F1 byte-source ruling) --------------------------------
+// --- page_images (image bytes behind handles, byte-source rules, caps) -------
 
-/// The per-image decode ceiling (R7): 256 MiB, the engine's own
+/// The per-image decode ceiling: 256 MiB, matching the engine's own
 /// flate/unpack/Indexed per-stream ceiling — the cap the engine would
 /// enforce, enforced here as ARITHMETIC before the labour, as a typed
 /// entry instead of an error string. Overridable per call
@@ -2791,7 +2778,7 @@ fn page_tables_one(doc: &PdfDocument, page: usize, format: &str) -> PageTablesDa
 /// the INFLATED stream, not the stored bytes — [`decode_estimate`]).
 pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The per-call cumulative decode ceiling (R7): 512 MiB, the family's
+/// The per-call cumulative decode ceiling: 512 MiB, matching the family's
 /// `OXIDE_MAX_TOTAL_DECOMPRESSED` / `MAX_INPUT_READ` number. The budget
 /// is checked at decode time — each image's ESTIMATE before its decode,
 /// each ACTUAL after it — and the refusal is the typed SizeCap, never a
@@ -2802,7 +2789,7 @@ pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// the actual counted), entries already served stand.
 pub const MAX_CALL_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// The container byte's format (R5): a `Container` arm names what a
+/// The container byte's format: a `Container` arm names what a
 /// downstream tool receives. `Jpeg` — the DCT passthrough (a real JPEG
 /// file, decryption applied); `Jp2` — a bare JPX stream whose bytes open
 /// with the 12-byte JP2 signature box; `J2kCodestream` — a bare JPX
@@ -2822,7 +2809,7 @@ pub enum ContainerFormat {
 
 /// Which side refused: the one image (its own chain's estimate over the
 /// per-image cap) or the call (the cumulative budget the image would
-/// push past) (R7).
+/// push past).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapScope {
     /// The image's own estimate exceeds the per-image ceiling.
@@ -2834,18 +2821,18 @@ pub enum CapScope {
 
 /// The typed decode failure (`ImageBytes::Error`'s payload): the engine's
 /// decode() failure (`Decode`), a filter this build cannot decode
-/// (`Unsupported` — retrying cannot fix it; R2), or this seam's own
-/// ceiling refusing (`SizeCap` — with the numbers a bare limit cannot be
-/// acted on; R7).
+/// (`Unsupported` — retrying cannot fix it), or this seam's own
+/// ceiling refusing (`SizeCap` — with the limit and needed counts so a
+/// caller can act on it).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageDataError {
     /// The engine's decode() failed. The payload is the error's Display —
     /// the same string a `PagesError::Pdf` would carry.
     Decode(String),
     /// A filter this build cannot decode (the shipped wheel: JBIG2/JPX,
-    /// feature-gated — R2). The payload is the engine's own
-    /// feature-naming string verbatim, or the composed refusal F1 rules
-    /// for an encrypted image whose container cannot be served.
+    /// feature-gated). The payload is the engine's own feature-naming
+    /// string verbatim, or the composed refusal for an encrypted image
+    /// whose container cannot be served.
     Unsupported(String),
     /// The seam's ceiling refused. `limit_bytes` is the ceiling that
     /// fired (`Image`: the per-image cap — the default
@@ -2872,7 +2859,7 @@ pub enum ImageDataError {
 }
 
 /// One `page_images` entry's opt-in decode result — the ALWAYS-PRESENT
-/// four-arm sum (R6): `NotRequested` (no decode asked, or a
+/// four-arm sum: `NotRequested` (no decode asked, or a
 /// containers-only selection that this image's filter chain does not
 /// end in — the entry's `filters` say which), `Container` (the engine's
 /// container passthrough, decryption included), `Raw` (decoded samples
@@ -2889,13 +2876,13 @@ pub enum ImageBytes {
     /// The container bytes: the engine's decode() passthrough — the
     /// file's bytes after the other filters are removed and DECRYPTION
     /// is applied (the engine's `ImageData::Jpeg` for any chain with a
-    /// DCT filter; the F1-sniffed stream bytes for a bare JPX chain).
-    /// [R1] NEVER `raw_compressed_bytes()` for a DCT image: on an
+    /// DCT filter; sniffed stream bytes for a bare JPX chain).
+    /// NEVER `raw_compressed_bytes()` for a DCT image: on an
     /// unlocked encrypted PDF that returns CIPHERTEXT (measured: RC4-40,
     /// 301 bytes `c6 da e1 b8 …` vs decode()'s `ff d8 ff e0 …`), and
     /// there is no public per-stream decrypt entry point
     /// (`decode_stream_with_encryption` is `pub(crate)`). A bare JPX
-    /// chain is the one carve-out (F1): its container bytes come from
+    /// chain is the one carve-out: its container bytes come from
     /// `raw_compressed_bytes()` ONLY when they cannot be ciphertext —
     /// the image is inline (its bytes ride the already-decrypted content
     /// stream) or the document is unencrypted.
@@ -2907,14 +2894,14 @@ pub enum ImageBytes {
         container: ContainerFormat,
     },
     /// Decoded samples (the engine's `ImageData::Raw`). The payload
-    /// describes ITSELF (R6): the engine's JPX path (a `rendering`-build
+    /// describes ITSELF: the engine's JPX path (a `rendering`-build
     /// arm) can return fewer samples than the dictionary advertises, and
     /// the Indexed→RGB expansion, the 16→8 reduction and the sub-byte
     /// unpack all rewrite the buffer — so `width_px`/`height_px` are the
     /// DECODED image's own dims, `components`/`bits_per_component` the
     /// buffer's true stride, and the entry's dictionary dims
     /// (`width_px`/`height_px`/`bits_per_component` on the
-    /// [`PageImageEntry`]) stay the DICTIONARY's (R22) — a consumer
+    /// [`PageImageEntry`]) stay the DICTIONARY's — a consumer
     /// computing a stride reads the payload's fields, never the entry's.
     Raw {
         /// The sample bytes.
@@ -2937,13 +2924,13 @@ pub enum ImageBytes {
         /// 1/3/4).
         bits_per_component: u8,
         /// The engine's display tag for the buffer (`RGB`/`Grayscale`/
-        /// `CMYK`) — a 1/3/4-byte tag that can LIE about the stride
-        /// (R16: Lab → `RGB` over Lab samples; an `ICCBased(2)` → `RGB`
+        /// `CMYK`) — a 1/3/4-byte tag that can disagree with the actual
+        /// stride (Lab → `RGB` over Lab samples; `ICCBased(2)` → `RGB`
         /// over a packed 2-component buffer): `components` and
         /// `bits_per_component` are the honest stride.
         pixel_format: PixelFormat,
         /// Whether the samples are still the values the image
-        /// dictionary's own entries are expressed in (R25: TRUE is the
+        /// dictionary's own entries are expressed in (TRUE is the
         /// COMMON case — an 8-bpc image with no non-default /Decode in a
         /// 1/3/4-component space keeps it; it means "nothing transformed
         /// this buffer", never "this is exotic"). The engine's Indexed
@@ -2951,18 +2938,18 @@ pub enum ImageBytes {
         /// each clear it.
         samples_are_raw: bool,
         /// Whether a non-default `/Decode` array is already mapped into
-        /// the samples — strictly narrower than `!samples_are_raw` (R6's
-        /// un-collapsed pair): a consumer that applies `/Decode` itself
-        /// (separation-plate routing) must read this one.
+        /// the samples — strictly narrower than `!samples_are_raw`: a
+        /// consumer that applies `/Decode` itself (separation-plate
+        /// routing) must read this one.
         decode_folded_in: bool,
-        /// Whether an ICC profile rode the decode — NAME-ONLY (R23):
+        /// Whether an ICC profile rode the decode — NAME-ONLY:
         /// the profile's bytes are deliberately not carried (they can be
         /// hundreds of KiB and are shared per document); the space is
         /// named by the entry's `color_space`/`indexed_base`.
         icc: bool,
         /// The CCITT parameters the packed codestream cannot be decoded
-        /// without (R10/F6: decode() returns the packed stream VERBATIM
-        /// for a CCITT image — measured, in == out — so a consumer has
+        /// without (decode() returns the packed stream VERBATIM
+        /// for a CCITT image — in == out — so a consumer has
         /// no PDF to read /DecodeParms from): all seven fields the
         /// engine carries. `None` for every non-CCITT image.
         ccitt: Option<CcittParams>,
@@ -2983,10 +2970,10 @@ pub struct PageImageEntry {
     /// The image's axis-aligned box in the page's DECLARED RENDER SPACE
     /// ([`map_box_forward`], `(x, y, w, h)`, y-up) — the SAME call
     /// `page_layout` gives `LayoutImage` (image handles are always raw
-    /// user space; the engine never /Rotate-maps them — probe P7), so
-    /// the forward rule applies directly. [R11] `Option`: a page whose
+    /// user space; the engine never /Rotate-maps them), so
+    /// the forward rule applies directly. `Option`: a page whose
     /// box cannot be read still paints its images, and the byte seam
-    /// must not drop bytes for a frame reason (T1) — `None` = no frame
+    /// must not drop bytes for a frame reason — `None` = no frame
     /// to map into; the bytes (when decoded) are still served.
     pub bbox: Option<(f32, f32, f32, f32)>,
     /// XObject /Width (the dictionary's — see [`ImageBytes::Raw`] for
@@ -3005,9 +2992,9 @@ pub struct PageImageEntry {
     /// For an Indexed image this names the INDEX space;
     /// `indexed_base` names the base.
     pub color_space: String,
-    /// Whether the resolved `color_space` is engine-verified (R8): the
+    /// Whether the resolved `color_space` is engine-verified: the
     /// engine falls back to `DeviceRGB` when a dictionary's /ColorSpace
-    /// is absent or unparseable (measured), and decode() then fails on
+    /// is absent or unparseable, and decode() then fails on
     /// that same dictionary — a `DeviceRGB` entry whose decode was NOT
     /// attempted and succeeded cannot be distinguished from the default,
     /// so the flag reads false there (unverified), and true for any
@@ -3020,22 +3007,21 @@ pub struct PageImageEntry {
     /// For an Indexed image, the de-indexed base space's name; `None`
     /// otherwise (and when the base itself could not be parsed).
     pub indexed_base: Option<String>,
-    /// /BitsPerComponent — the DICTIONARY's value (R22), for
-    /// `page_layout` parity; the buffer's own depth rides
-    /// [`ImageBytes::Raw`].
+    /// /BitsPerComponent — the DICTIONARY's value, for `page_layout`
+    /// parity; the buffer's own depth rides [`ImageBytes::Raw`].
     pub bits_per_component: u8,
     /// /Length — the compressed stream's size in bytes (an inline
     /// image's: the stored bytes between ID/EI).
     pub byte_size_compressed: u64,
     /// The filter chain, outermost first, spelled (`"FlateDecode"`,
-    /// …) — `PdfFilter::Other(k)` keeps its raw PDF name (R20: spilling
+    /// …) — `PdfFilter::Other(k)` keeps its raw PDF name (spilling
     /// "Other" would lose the filter that explains the bytes).
     pub filters: Vec<String>,
     /// Inline (BI/ID/EI) vs an XObject Do. Load-bearing beyond evidence:
-    /// F1's JPX container rule keys on it (an inline image's raw bytes
+    /// the JPX container rule keys on it (an inline image's raw bytes
     /// ride the already-decrypted content stream).
     pub is_inline: bool,
-    /// The opt-in decode result — the always-present four-arm sum (R6).
+    /// The opt-in decode result — the always-present four-arm sum.
     pub data: ImageBytes,
 }
 
@@ -3050,21 +3036,21 @@ pub struct PageImagesData {
     /// law).
     pub format: String,
     /// The page's declared render box (page_layout's `geometry`, same
-    /// None law: no frame → no mapped boxes — but [R11] the images are
-    /// still enumerated, their `bbox` None where no frame exists).
+    /// None law: no frame → no mapped boxes — but the images are still
+    /// enumerated, their `bbox` None where no frame exists).
     pub geometry: Option<PageBox>,
     /// The page's images, paint order — the same order `page_layout`'s
     /// `images` lists (same enumeration, same transform).
     pub images: Vec<PageImageEntry>,
 }
 
-/// The `decode=` mode (R3 as the prompt amends it): `None` = the
-/// handle-evidence-only mode (nothing decoded, `data`
-/// `NotRequested` everywhere); `Container` = decode, containers only —
-/// images whose chain the engine classifies as a container (a DCT
-/// filter anywhere, or a bare JPX stream) serve their container bytes,
-/// everything else stays `NotRequested`; `Pixels` = decode everything to
-/// the engine's own classification (`Raw`, or the typed errors).
+/// The `decode=` mode: `None` = the handle-evidence-only mode (nothing
+/// decoded, `data` `NotRequested` everywhere); `Container` = decode,
+/// containers only — images whose chain the engine classifies as a
+/// container (a DCT filter anywhere, or a bare JPX stream) serve their
+/// container bytes, everything else stays `NotRequested`; `Pixels` =
+/// decode everything to the engine's own classification (`Raw`, or the
+/// typed errors).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageDecode {
     /// Metadata only; decodes nothing.
@@ -3076,7 +3062,7 @@ pub enum ImageDecode {
 }
 
 /// The filter's stable spelled name ([`PageImageEntry::filters`]).
-/// `PdfFilter::Other(k)` keeps the raw PDF name (R20).
+/// `PdfFilter::Other(k)` keeps the raw PDF name.
 fn filter_name(filter: &PdfFilter) -> String {
     match filter {
         PdfFilter::DCTDecode => "DCTDecode".to_string(),
@@ -3123,7 +3109,7 @@ const JP2_SIGNATURE_BOX: [u8; 12] = [
 /// The JPEG 2000 SOC (Start Of Codestream) marker.
 const SOC_MARKER: [u8; 2] = [0xFF, 0x4F];
 
-/// F1's sniff: is a bare JPX stream's stored bytes a standalone FILE a
+/// Sniff whether a bare JPX stream's stored bytes form a standalone FILE a
 /// downstream tool can open — the JP2 signature box (`Jp2`) or a bare
 /// SOC codestream (`J2kCodestream`)? `None` = neither (serve the typed
 /// error, never a file no tool can open).
@@ -3139,15 +3125,15 @@ fn sniff_jpx_container(bytes: &[u8]) -> Option<ContainerFormat> {
     }
 }
 
-/// The pre-decode byte estimate for one handle's decode — chain-aware
-/// (F7): the buffer the decode will produce (or the container it will
-/// pass through), computed from the handle's dictionary alone. The
-/// engine's own measured transforms, mirrored:
+/// The pre-decode byte estimate for one handle's decode — chain-aware:
+/// the buffer the decode will produce (or the container it will pass
+/// through), computed from the handle's dictionary alone. The engine's
+/// own measured transforms, mirrored:
 ///
 /// - **DCT anywhere** (the engine's `has_dct` rule): the decode returns
 ///   the CONTAINER bytes — the estimate is the stream's own length.
 /// - **Bare JPX**: the reachable arm on this build is the container
-///   (the stream's own bytes — F1); a `jpeg2000`-feature build decodes
+///   (the stream's own bytes); a `jpeg2000`-feature build decodes
 ///   to samples whose cost the engine's own ceilings govern
 ///   (build-dependent, documented).
 /// - **CCITT** stays packed: the packed-bit estimate (1-bit fax).
@@ -3159,9 +3145,9 @@ fn sniff_jpx_container(bytes: &[u8]) -> Option<ContainerFormat> {
 ///   16-bit image → 4 bytes, bpc 8).
 /// - **Sub-byte** unpacks to one byte per component.
 ///
-/// The estimate is ADVISORY (R7, restated): a dictionary number is not a
-/// byte count, and one chain class under-estimates by construction — a
-/// Flate→DCT chain (`/Filter [/FlateDecode /DCTDecode]`) is applied
+/// The estimate is ADVISORY: a dictionary number is not a byte count,
+/// and one chain class under-estimates by construction — a Flate→DCT
+/// chain (`/Filter [/FlateDecode /DCTDecode]`) is applied
 /// innermost-first, so the container the DCT arm returns is the INFLATED
 /// stream (measured: 3,898 stored bytes → 4,000,000 container bytes)
 /// while `byte_size_compressed` reads the STORED size. The estimate
@@ -3171,7 +3157,7 @@ fn sniff_jpx_container(bytes: &[u8]) -> Option<ContainerFormat> {
 /// here is saturating: a dictionary that overflows u64
 /// (2^31 × 2^31 × 4 components) saturates the estimate at `u64::MAX`,
 /// which no cap can admit — the arithmetic never wraps the cap away
-/// (the pre-fix `u64` multiply wrapped 2^31² CMYK to ≈0 and served the
+/// (a wrapping `u64` multiply would wrap 2^31² CMYK to ≈0 and serve the
 /// decode unchecked).
 fn decode_estimate(handle: &PdfImageHandle<'_>) -> u64 {
     let filters: Vec<String> = handle.filter_chain.iter().map(filter_name).collect();
@@ -3179,7 +3165,7 @@ fn decode_estimate(handle: &PdfImageHandle<'_>) -> u64 {
     if filters.iter().any(|name| name == "DCTDecode") {
         return handle.byte_size_compressed;
     }
-    // Bare JPX: the container path's cost is the stream itself (F1).
+    // Bare JPX: the container path's cost is the stream itself.
     if filters.len() == 1 && filters[0] == "JPXDecode" {
         return handle.byte_size_compressed;
     }
@@ -3231,8 +3217,7 @@ fn decode_estimate(handle: &PdfImageHandle<'_>) -> u64 {
 
 /// Map the engine's decode() error to the typed arm: a filter this build
 /// cannot decode is `Unsupported` (the engine's feature-naming string
-/// verbatim — R2's shipped-build pin), everything else is `Decode` (the
-/// error's Display).
+/// verbatim), everything else is `Decode` (the error's Display).
 fn image_error(error: PdfError) -> ImageDataError {
     match &error {
         PdfError::UnsupportedFilter(payload) => ImageDataError::Unsupported(payload.clone()),
@@ -3240,7 +3225,7 @@ fn image_error(error: PdfError) -> ImageDataError {
     }
 }
 
-/// One image's decode, under the caps (R7) and the F1 byte-source ruling:
+/// One image's decode, under the per-image/per-call caps and byte-source rules:
 /// the containers-only selection first, then the chain-aware pre-decode
 /// estimate against the per-image cap and the call's cumulative budget,
 /// then the decode itself, THEN the same two checks on the decode's
@@ -3297,7 +3282,7 @@ fn image_bytes_for(
         return ImageBytes::NotRequested;
     }
 
-    // The caps (R7): arithmetic BEFORE the labour, typed refusals, never
+    // Size caps: arithmetic BEFORE the labour, typed refusals, never
     // truncation.
     let estimate = decode_estimate(handle);
     if estimate > max_image_bytes {
@@ -3319,7 +3304,7 @@ fn image_bytes_for(
         Ok(image) => match image.data() {
             // The engine's container passthrough (DCT anywhere — the
             // engine's own classification): decryption applied, no pixel
-            // decode, no re-encode (F1: NEVER raw_compressed_bytes). The
+            // decode, no re-encode (NEVER raw_compressed_bytes). The
             // ACTUAL check runs on the container's bytes before they are
             // served: on a Flate→DCT chain this is the inflated stream
             // (the estimate read the stored size).
@@ -3366,18 +3351,17 @@ fn image_bytes_for(
             }
         },
         Err(error) => {
-            // F1's bare-JPX container — the CONTAINER mode's path: the
-            // shipped build cannot decode JPX at all (R2 —
-            // feature-gated), so the container is the only JPX content
-            // this surface can ever serve — sniffed from the stream's
-            // stored bytes, which are only readable when they cannot be
-            // ciphertext: an inline image's bytes ride the
-            // already-decrypted content stream, and an unencrypted
-            // document has no ciphertext to serve (R1:
-            // `raw_compressed_bytes()` returns `Object::Stream.data`
-            // with NO decryption). Pixels mode does NOT sniff: it serves
-            // the engine's own classification verbatim (the shipped
-            // build's Unsupported; a `jpeg2000` build's Raw).
+            // Bare-JPX container — the CONTAINER mode's path: the
+            // shipped build cannot decode JPX at all (feature-gated), so
+            // the container is the only JPX content this surface can ever
+            // serve — sniffed from the stream's stored bytes, which are
+            // only readable when they cannot be ciphertext: an inline
+            // image's bytes ride the already-decrypted content stream, and
+            // an unencrypted document has no ciphertext to serve
+            // (`raw_compressed_bytes()` returns `Object::Stream.data` with
+            // NO decryption). Pixels mode does NOT sniff: it serves the
+            // engine's own classification verbatim (the shipped build's
+            // Unsupported; a `jpeg2000` build's Raw).
             if decode == ImageDecode::Container && bare_jpx {
                 if handle.is_inline || !doc.is_encrypted() {
                     return match handle.raw_compressed_bytes() {
@@ -3404,7 +3388,7 @@ fn image_bytes_for(
                 // cannot be served (its raw stream bytes ARE ciphertext)
                 // and this build cannot decode the filter — the refusal
                 // carries the engine's feature-naming string verbatim
-                // AND names the encrypted-document cause (F1).
+                // AND names the encrypted-document cause.
                 return ImageBytes::Error(ImageDataError::Unsupported(format!(
                     "{error}; the JPX container cannot be served because the document \
                      is encrypted (the raw stream bytes would be ciphertext — only a \
@@ -3416,26 +3400,26 @@ fn image_bytes_for(
     }
 }
 
-/// The image-bytes probe: one open, and per requested page the page's
-/// image handles ([`page_image_handles`] — the unfiltered Phase-1 walk:
+/// The image-bytes query: one open, and per requested page the page's
+/// image handles ([`page_image_handles`] — the unfiltered walk:
 /// no 8×8 gate, no max-pixels filter, paint order; NEVER
 /// `extract_images`, which silently drops sub-8×8 images and swallows
 /// per-image decode errors) with each image's evidence, in the page's
 /// declared render space, plus — under `decode` — the bytes behind the
 /// handles ([`PageImageEntry::data`]).
 ///
-/// `decode` (R3 as amended): [`ImageDecode::None`] decodes nothing (the
-/// cheap law); [`ImageDecode::Container`] decodes only the images whose
-/// chain the engine classifies as a container (a DCT filter anywhere →
-/// [`ContainerFormat::Jpeg`] via decode() — the F1 byte-source ruling;
-/// a bare JPX stream → the F1 sniff, [`ContainerFormat::Jp2`] /
-/// [`ContainerFormat::J2kCodestream`]); [`ImageDecode::Pixels`] decodes
-/// every image to the engine's own classification (Raw, or the typed
-/// errors — on the shipped build a JBIG2/JPX decode is the engine's
-/// `Unsupported` verbatim, feature-gated (R2); a `rendering`/`jpeg2000`
-/// build decodes them: build-dependent, documented).
+/// `decode`: [`ImageDecode::None`] decodes nothing (metadata-only);
+/// [`ImageDecode::Container`] decodes only the images whose chain the
+/// engine classifies as a container (a DCT filter anywhere →
+/// [`ContainerFormat::Jpeg`] via decode(); a bare JPX stream → sniffed
+/// [`ContainerFormat::Jp2`] / [`ContainerFormat::J2kCodestream`]);
+/// [`ImageDecode::Pixels`] decodes every image to the engine's own
+/// classification (Raw, or the typed errors — on the shipped build a
+/// JBIG2/JPX decode is the engine's `Unsupported` verbatim,
+/// feature-gated; a `rendering`/`jpeg2000` build decodes them:
+/// build-dependent, documented).
 ///
-/// Caps (R7): 256 MiB per image, 512 MiB per call cumulative — the caps
+/// Caps: 256 MiB per image, 512 MiB per call cumulative — the caps
 /// bind on ACTUAL bytes: the chain-aware pre-decode estimate
 /// ([`decode_estimate`]) is the advisory pre-labour check (cheap
 /// refusals stay cheap), and the same caps re-run on each decode's
@@ -3452,9 +3436,9 @@ fn image_bytes_for(
 /// Indexed ceilings it governs) cannot make the ENGINE decode more — the
 /// over-ceiling refusal just moves into the engine's own error.
 ///
-/// Honesty laws, stated where the engine leaves them (R8): an image
+/// Honesty laws, stated where the engine leaves them: an image
 /// XObject with a missing or non-positive /Width·/Height yields NO
-/// handle at all (measured: 0 handles — the surface cannot see it); a
+/// handle at all (0 handles — the surface cannot see it); a
 /// Form-XObject subtree's error is dropped by the engine's own
 /// `if let Ok` (document.rs:23828); a missing or unparseable
 /// /ColorSpace reports `DeviceRGB` with `color_space_declared: false`.
@@ -3463,16 +3447,15 @@ fn image_bytes_for(
 /// completeness beyond the three gaps above.
 ///
 /// Failure semantics: a page whose box read fails still enumerates
-/// ([R11] — the bytes must not drop for a frame reason), its entries'
-/// `bbox` `None`; a page whose CONTENT stream fails to parse is
-/// `images: []`, geometry intact (the engine's empty-on-error law,
-/// document.rs:23771); a decode failure is a VISIBLE TYPED ENTRY
-/// (`Error(…)`), siblings intact; `pages=` is page_layout's exact rule
-/// and error strings; encrypted documents fail closed at the [`open`]
-/// door check. The identity key (page_index, paint_order) pairs with
-/// `page_layout`'s `images` list — the two surfaces are separate opens
-/// over the bytes, so a changed file between the calls breaks the
-/// pairing (R12: nothing is cached across opens; say so when joining).
+/// (bytes must not drop for a frame reason), its entries' `bbox` `None`;
+/// a page whose CONTENT stream fails to parse is `images: []`, geometry
+/// intact (the engine's empty-on-error law, document.rs:23771); a decode
+/// failure is a VISIBLE TYPED ENTRY (`Error(…)`), siblings intact;
+/// `pages=` is `page_layout`'s exact rule and error strings; encrypted
+/// documents fail closed at the [`open`] door check. The identity key
+/// `(page_index, paint_order)` pairs with `page_layout`'s `images` list —
+/// the two surfaces are separate opens over the bytes, so a changed file
+/// between the calls breaks the pairing (nothing is cached across opens).
 ///
 /// Runs under [`with_depth_headroom`], like every entry point.
 pub fn page_images(
@@ -3502,9 +3485,8 @@ pub fn page_images(
 
 /// The pass [`page_images`] runs under [`with_depth_headroom`] — the
 /// selection normalization shared with [`page_layout_pass`] (so the error
-/// strings are byte-identical), the per-page fold, and the ONE cumulative
-/// budget threaded through it (R7: 512 MiB per call, actuals).
-#[allow(clippy::too_many_arguments)]
+/// strings are byte-identical), the per-page fold, and the single
+/// cumulative 512 MiB actual-bytes budget threaded through it.
 fn page_images_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
@@ -3533,8 +3515,8 @@ fn page_images_pass(
 
 /// One page's images ([`page_images_pass`]'s per-page step). The frame
 /// reads feed the `PageBox` build and the transform — and NEVER gate the
-/// enumeration (R11): a failed read leaves `geometry: None`/`bbox: None`
-/// and the handles still listed.
+/// enumeration: a failed read leaves `geometry: None`/`bbox: None` and
+/// the handles still listed.
 fn page_images_one(
     doc: &PdfDocument,
     page: usize,
@@ -3544,13 +3526,13 @@ fn page_images_one(
     spent: &mut u64,
 ) -> PageImagesData {
     // The frame: any error here (the page's own get_page walk included)
-    // is a `None` — and [R11] the enumeration continues, the entries'
+    // yields `None` — and the enumeration continues, with the entries'
     // bbox `None` (no frame to map into; the bytes are still served). A
     // DEGENERATE box (zero/non-finite extent) is the same None-frame
     // answer — geometry `None` AND the entries' bbox `None`: a
-    // zero-extent frame maps boxes into invented coordinates (measured:
-    // ((-50, 500, 100, 100)) out of a 0×0 page, every other surface
-    // serving nothing there); the bytes are frame-independent and stay
+    // zero-extent frame maps boxes into invented coordinates (e.g.
+    // `(-50, 500, 100, 100)` out of a 0×0 page, where every other surface
+    // serves nothing); the bytes are frame-independent and stay
     // enumerated.
     let media = doc.get_page_media_box(page).ok();
     let visible = doc.get_page_visible_box(page).ok();
@@ -3562,7 +3544,7 @@ fn page_images_one(
         _ => None,
     };
 
-    // The handles: the engine's unfiltered walk (T1). A content-stream
+    // The handles: the engine's unfiltered walk. A content-stream
     // failure is the engine's empty-on-error law: `images: []`, geometry
     // intact — never an error.
     let handles = doc.page_image_handles(page).unwrap_or_default();
@@ -3570,16 +3552,16 @@ fn page_images_one(
         .iter()
         .map(|handle| {
             // Image handles are ALWAYS raw user space (the engine never
-            // /Rotate-maps them — probe P7): the forward rule directly —
+            // /Rotate-maps them): the forward rule applies directly —
             // but only when the page has a USABLE frame to map into. A
             // degenerate MediaBox (zero/non-finite extent) yields
             // geometry None and NO transform frame: mapping the bbox
-            // through a zero-extent frame invents coordinates (measured:
-            // ((-50, 500, 100, 100)) out of a 0×0 page — every other
+            // through a zero-extent frame invents coordinates (e.g.
+            // `(-50, 500, 100, 100)` out of a 0×0 page — every other
             // surface serves nothing there). The BYTES are
-            // frame-independent and stay enumerated (R11's law: the
-            // enumeration never drops for a frame reason) — only the BOX
-            // is gated on the geometry.
+            // frame-independent and stay enumerated (enumeration never
+            // drops for a frame reason) — only the BOX is gated on the
+            // geometry.
             let bbox = match (geometry, visible, rotation) {
                 (Some(_), Some(visible), Some(rotation)) => Some(map_box_forward(
                     (
@@ -3613,7 +3595,7 @@ fn page_images_one(
                     // sniff path's Jp2/J2K container is read from the raw
                     // stream bytes with the decode FAILED — the space is
                     // unverified there; so is every NotRequested/Error
-                    // arm (conservative false — R8's guess, marked).
+                    // arm (conservative false).
                     ImageBytes::Container {
                         container: ContainerFormat::Jpeg,
                         ..
@@ -3648,8 +3630,7 @@ fn page_images_one(
     }
 }
 
-// --- the page_text_chars probe (spec: issue #206; char-level boxes from
-// --- the cached spans, with the R4 mirror fix) ------------------------------
+// --- page_text_chars (char-level boxes from cached spans, unmapped for rotated pages) ---
 
 /// One `page_text_chars` char: the advance box from the baseline, in the
 /// page's DECLARED RENDER SPACE, with the span back-ref that makes it
@@ -3663,9 +3644,8 @@ pub struct TextCharBox {
     /// `(x, y, w, h)`, y-up: y is the BASELINE (the em-box law, the span
     /// surface's own: the box extends one font-size upward from it;
     /// descenders extend BELOW the box's bottom edge), h = the span's
-    /// font size, w = the char's advance. The anchor law (§2.6): the
-    /// advance box from the baseline, the same convention as the span
-    /// surface's D2.
+    /// font size, w = the char's advance (the same y-up baseline-origin
+    /// convention as the span surface).
     pub bbox: (f32, f32, f32, f32),
     /// The owning span's index in `page_layout`'s `spans` list for this
     /// page (the same `extract_spans` order — deterministic per content
@@ -3682,12 +3662,12 @@ pub struct TextCharBox {
     /// the span's own mapped box, never the char union).
     pub index_in_span: usize,
     /// The span's writing mode (0 horizontal, 1 vertical) — the WMode-1
-    /// honesty field. Load-bearing (R4): the WMode-1 char boxes are
+    /// honesty field. Load-bearing: the WMode-1 char boxes are
     /// DISPLACED one advance LEFT of their origin and stacked on x, not
-    /// down y (measured: `to_chars` prefix-sums along the flattened
-    /// negative-x axis; `Rect::new` normalizes the negative widths, so
-    /// the boxes are positive-width and wrong — a consumer may not
-    /// pretend `wmode: 1` chars are highlight-able).
+    /// down y (`to_chars` prefix-sums along the flattened negative-x axis;
+    /// `Rect::new` normalizes the negative widths, so the boxes are
+    /// positive-width and wrong — a consumer may not treat `wmode: 1`
+    /// chars as highlight-able).
     pub wmode: u8,
     /// How the char's x was derived — SPAN-CONSTANT (to_chars branches
     /// once per span; pinned): `true` = measured origins (the engine's
@@ -3695,12 +3675,12 @@ pub struct TextCharBox {
     /// interpolation), `false` = prefix-sum over `char_widths` or uniform
     /// division (the TJ-kerning drift class — bounded only by
     /// measurement; the engine folds Tc/Tw/Tz/TJ into the widths, so
-    /// measured drift on every probe fixture is 0.000, and the analytic
+    /// measured drift on kerning fixtures is 0.000, and the analytic
     /// bound is `|Σ TJ adjustments before i| × font_size/1000` pt).
-    /// [R9] Mirrors to_chars' OWN predicate — `char_x_offsets.len() ==
+    /// Mirrors `to_chars`'s own predicate — `char_x_offsets.len() ==
     /// char_count` AND every offset finite AND inside
     /// `bbox.x - 0.5 … bbox.x + bbox.width + 0.5` (text_block.rs:326-331)
-    /// evaluated against the bbox to_chars sees — NOT
+    /// evaluated against the bbox `to_chars` sees — NOT
     /// `!char_x_offsets.is_empty()`: a stamped span whose offsets fall
     /// outside the box silently degrades to the prefix-sum path and
     /// would otherwise be reported as measured.
@@ -3724,7 +3704,7 @@ pub struct PageCharsData {
     pub chars: Vec<TextCharBox>,
 }
 
-/// [R9] The mirrored `to_chars` measured-path gate: the predicate
+/// The mirrored `to_chars` measured-path gate: the predicate
 /// `TextSpan::to_chars` itself branches on (layout/text_block.rs:325-331,
 /// `OFFSET_BBOX_TOLERANCE = 0.5`), evaluated against the bbox `to_chars`
 /// SEES (the unmapped clone's, for an engine-premapped span) — never
@@ -3742,15 +3722,14 @@ fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
     })
 }
 
-/// The char-boxes probe: one open, and per requested page the page's
+/// The char-boxes query: one open, and per requested page the page's
 /// characters from the CACHED SPAN PARSE ONLY (`extract_spans` →
 /// `TextSpan::to_chars()` per span) — never `extract_chars` as the
 /// surface's source (raw-only; it includes content the span path drops
-/// at the form-/BBox clip — the measured 13-chars vs 6-spans divergence —
-/// and the chars must be the SAME parse the span surface serves or the
-/// join law is unsound; R13's correction: the span parse ALREADY runs
-/// `extract_chars` under the stamping, so this is the consistency choice,
-/// not a parse-independence one).
+/// at the form-/BBox clip — e.g. 13 chars vs 6 spans — and the chars must
+/// be the SAME parse the span surface serves or the join law is unsound;
+/// the span parse already runs `extract_chars` under the stamping, so
+/// this is a consistency choice, not a parse-independence one).
 ///
 /// The char box is the ADVANCE box from the baseline (the anchor law):
 /// `y` is the baseline, height is the font size, descenders hang BELOW
@@ -3758,37 +3737,37 @@ fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
 /// `text_rise`, so a super/sub span's ink is NOT inside its char boxes —
 /// the render-anchored oracle pins plain fixtures only.
 ///
-/// The R4 MIRROR FIX: on a page whose rotation the engine applied to a
-/// span (`page_rotation_applied == rotation`, non-zero — all spans at
+/// Engine-premapped spans: on a page whose rotation the engine applied to
+/// a span (`page_rotation_applied == rotation`, non-zero — all spans at
 /// 180, rotated-content spans at 90/270), `to_chars` derives char x FROM
 /// THE SPAN'S bbox — the engine's MAPPED frame, whose glyph order runs
 /// right-to-left while the prefix sums left-to-right — so every char box
-/// would land mirrored (~35 pt off, measured: span (479.568, 68,
-/// 60.432, 24), 'W' box x 479.568, 'W' ink x 514.464). For such spans the
-/// pass runs `to_chars()` on a CLONE whose bbox is
-/// [`unmap_engine_box`]'s output (raw user space), then maps each char
-/// box forward through [`map_box_forward`] — exact for the prefix-sum
-/// chars (advance-based; the bbox only anchors the origin). The stamped
-/// path never sees a mapped span (the stamping skips 180° pages
-/// wholesale and `rotation_degrees != 0` spans everywhere — the skip set
-/// coincides with the mapped set), so a mapped span's chars are always
-/// the prefix-sum arm and `x_measured: false`.
+/// would land mirrored (~35 pt off: span (479.568, 68, 60.432, 24), 'W'
+/// box x 479.568, 'W' ink x 514.464). For such spans the pass runs
+/// `to_chars()` on a CLONE whose bbox is [`unmap_engine_box`]'s output
+/// (raw user space), then maps each char box forward through
+/// [`map_box_forward`] — exact for the prefix-sum chars (advance-based;
+/// the bbox only anchors the origin). The stamped path never sees a
+/// mapped span (the stamping skips 180° pages wholesale and
+/// `rotation_degrees != 0` spans everywhere — the skip set coincides with
+/// the mapped set), so a mapped span's chars are always the prefix-sum
+/// arm and `x_measured: false`.
 ///
-/// The WMode-1 law (§2.4): a vertical run's chars report `wmode: 1` and
+/// WMode-1 handling: a vertical run's chars report `wmode: 1` and
 /// carry the engine's flattened fiction UNCHANGED — prefix-summed along
 /// the negative-x axis, `Rect::new`-normalized to positive widths
 /// displaced one advance LEFT of their origins, stacked on x. The surface
 /// does not fix, skip, or re-derive any of it; it reports `wmode: 1` and
-/// `x_measured: false` (measured: `char_x_offsets` empty,
-/// `char_widths == [-24, -24]`) — never silently absent.
+/// `x_measured: false` (`char_x_offsets` empty, `char_widths == [-24, -24]`)
+/// — never silently absent.
 ///
 /// Failure semantics: a page whose box read fails is `geometry: None` +
-/// `chars: []` (no frame to map into — page_layout's law); a content
+/// `chars: []` (no frame to map into — `page_layout`'s law); a content
 /// parse failure is `chars: []`, geometry intact (the engine's
-/// empty-on-error law); `pages=` is page_layout's exact rule and error
+/// empty-on-error law); `pages=` is `page_layout`'s exact rule and error
 /// strings; encrypted documents fail closed at the [`open`] door check.
-/// [R13] The cost is ≈ page_layout's span leg (the span postprocess
-/// already runs the char extractor under the stamp).
+/// Cost is ≈ `page_layout`'s span leg (the span postprocess already runs
+/// the char extractor under the stamp).
 ///
 /// Runs under [`with_depth_headroom`], like every entry point.
 pub fn page_text_chars(
@@ -3831,7 +3810,7 @@ fn page_text_chars_pass(
 }
 
 /// The per-entry None-geometry shape ([`empty_entry`]'s chars twin):
-/// geometry `None` (no frame — the D1 space is defined by the box) with
+/// geometry `None` (no frame — the render space is defined by the box) with
 /// no chars, the entry's `page_index` still carried.
 fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
     PageCharsData {
@@ -3843,11 +3822,10 @@ fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
 }
 
 /// One page's chars ([`page_text_chars_pass`]'s per-page step): the same
-/// frame reads as [`page_layout_one`] (the D1 space is defined by the
+/// frame reads as [`page_layout_one`] (the render space is defined by the
 /// box), the same span parse (`extract_spans`), and per span the
 /// `to_chars()` decomposition — on the raw-space clone for an
-/// engine-premapped span (the R4 mirror fix), each char box mapped
-/// forward through the one rule.
+/// engine-premapped span, each char box mapped forward through the one rule.
 fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageCharsData {
     // The frame: any error here (the page's own get_page walk included)
     // is the per-entry None rule — no frame, so the chars have no render
@@ -3874,10 +3852,10 @@ fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageChar
     let spans = doc.extract_spans(page).unwrap_or_default();
     let mut chars = Vec::new();
     for (span_index, span) in spans.iter().enumerate() {
-        // The R4 mirror fix: an engine-premapped span (page_rotation_applied
-        // == the page's rotation, non-zero) has to_chars derive its char
-        // x from the MAPPED bbox — unmap the clone's bbox back to raw user
-        // space first, then map each char box forward with the one rule.
+        // Unmap engine-premapped spans: when `page_rotation_applied == rotation`
+        // (non-zero), `to_chars` derives char x from the MAPPED bbox — unmap
+        // the clone's bbox back to raw user space first, then map each char box
+        // forward with the one rule.
         let mapped = rotation != 0 && span.page_rotation_applied == rotation;
         let mut char_source = span.clone();
         if mapped {
@@ -3888,8 +3866,8 @@ fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageChar
             );
             char_source.bbox = pdf_oxide::geometry::Rect::new(raw.0, raw.1, raw.2, raw.3);
         }
-        // [R9] The measured flag: to_chars' own gate, evaluated against
-        // the bbox to_chars sees (the clone's — unmapped where mapped).
+        // The measured flag: `to_chars`'s own gate, evaluated against the bbox
+        // `to_chars` sees (the clone's — unmapped where mapped).
         let x_measured = span_x_measured(&char_source);
         for (index_in_span, text_char) in char_source.to_chars().into_iter().enumerate() {
             let bbox = map_box_forward(
@@ -4490,8 +4468,8 @@ mod tests {
         }
     }
 
-    // --- the page-layout probe (the §9 PDF-side pins: D1 transform,
-    // --- inverse map, handles-based images, the render-anchored oracle) ----
+    // --- page_layout tests (render-space transform, inverse map,
+    // --- handles-based images, render-anchored oracle) ---------------------
 
     /// A one-page PDF with a font, a content stream, and page-dict
     /// `page_extras` (the /Rotate//CropBox fragments): the layout
@@ -4515,9 +4493,8 @@ mod tests {
         ])
     }
 
-    /// The probe's red 1×1 image XObject (ASCIIHexDecode, 7-byte payload —
-    /// the probe crate's P5 fixture verbatim: small enough that
-    /// `extract_images`' silent <8×8 filter would drop it, which is the
+    /// Red 1×1 image XObject (ASCIIHexDecode, 7-byte payload — small enough
+    /// that `extract_images`' silent <8×8 filter would drop it, which is the
     /// point of pinning the HANDLES-based path).
     fn red_1x1_image() -> Vec<u8> {
         b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB \
@@ -4589,9 +4566,9 @@ mod tests {
         );
     }
 
-    /// The rot-0 identity pin (the D2 resolution made permanent): the run
-    /// at Td(72,700), 24pt, lands at (72, 700, 54.67±0.01, 24) at every
-    /// granularity — span, line, word — with NO y-flip anywhere.
+    /// The rot-0 identity pin: the run at Td(72,700), 24pt, lands at
+    /// (72, 700, 54.67±0.01, 24) at every granularity — span, line, word —
+    /// with NO y-flip anywhere.
     #[test]
     fn layout_rotation_0_is_the_identity_no_y_flip() {
         let bytes = layout_pdf("BT /F1 24 Tf 72 700 Td (Hello) Tj ET", "");
@@ -4624,7 +4601,7 @@ mod tests {
         );
     }
 
-    /// The /Rotate 90 golden (§9 item 3): the horizontal run maps through
+    /// The `/Rotate 90` golden: the horizontal run maps through
     /// the forward rule to (700, 612−72−54.67, 24, 54.67) = (700, 485.33,
     /// 24, 54.67), and the page's render extent swaps to 792×612.
     #[test]
@@ -4678,11 +4655,10 @@ mod tests {
         );
     }
 
-    /// The crop-subset golden (§9 item 1, probe P3): on the
-    /// [100 100 500 700] crop the Inside run at (150,600) lands at
-    /// (50, 500, 64.03, 24) — translated away from the crop origin — the
-    /// fully-outside run is ABSENT (the engine's drop law), the page is
-    /// 400×600, and the crop provenance is Some((100,100,500,700)).
+    /// The crop-subset golden: on the [100 100 500 700] crop the Inside run
+    /// at (150,600) lands at (50, 500, 64.03, 24) — translated away from the
+    /// crop origin — the fully-outside run is ABSENT (the engine's drop law),
+    /// the page is 400×600, and the crop provenance is Some((100,100,500,700)).
     #[test]
     fn layout_crop_subset_golden_inside_mapped_outside_dropped() {
         let bytes = layout_pdf(
@@ -4714,7 +4690,7 @@ mod tests {
         );
     }
 
-    /// The partial-overlap pin (§9 item 2 + T7): a span that hangs PAST
+    /// The partial-overlap pin: a span that hangs PAST
     /// the crop edge is kept (the 2pt tolerance only drops FULLY-outside
     /// spans) and its box comes back UNCLIPPED — it extends beyond the
     /// page's own render extent ("boxes are unclipped; the page box is
@@ -4741,10 +4717,10 @@ mod tests {
         );
     }
 
-    /// The origin law (§9 item 2): on a [50 50 662 842] MediaBox a run at
+    /// The origin law: on a [50 50 662 842] MediaBox a run at
     /// the box's own origin comes back with bbox.x/y ≈ 0 — the source
-    /// origin is translated away, never re-added (and the probe P4 shape:
-    /// a run at user-space (100,700) lands at (50, 650)).
+    /// origin is translated away, never re-added (and a run at user-space
+    /// (100,700) lands at (50, 650)).
     #[test]
     fn layout_nonzero_media_box_origin_is_translated_away() {
         // A run at the MediaBox's own origin (50, 50) — the translated box
@@ -4765,7 +4741,7 @@ mod tests {
             near(bbox.0, 0.0, 0.01) && near(bbox.1, 0.0, 0.01),
             "a run at the MediaBox origin lands at (0, 0) in render space: {bbox:?}"
         );
-        // And the probe P4 shape: user-space (100,700) → (50, 650).
+        // And a nonzero-origin run: user-space (100,700) → (50, 650).
         let bytes = objects_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -4783,7 +4759,7 @@ mod tests {
         );
     }
 
-    /// The T10 pin on the layout surface: a non-right-angle /Rotate 45
+    /// Non-right-angle `/Rotate` on the layout surface: `/Rotate 45`
     /// reports rotation 0 and the boxes stay in the honest unrotated
     /// frame (the engine never tells tors about 45°, so nothing maps).
     #[test]
@@ -4803,11 +4779,11 @@ mod tests {
         );
     }
 
-    /// The INVERSE-MAP pins (T3, §9 item 3): on a /Rotate 90 page the
+    /// The INVERSE-MAP pins: on a /Rotate 90 page the
     /// engine pre-maps rotated-content spans about the MediaBox; tors
     /// inverse-maps them back to raw and carries them through the one
     /// forward rule, so they land in the SAME frame as the horizontal
-    /// runs. Measured numbers (probe P2, pinned here):
+    /// runs. Measured numbers, pinned here:
     ///
     /// - the horizontal run (72,700) → (700, 485.33, 24, 54.67);
     /// - the rotated run `Tm [0 1 -1 0 300 300]` "Side" comes back from
@@ -4818,7 +4794,7 @@ mod tests {
     ///   coincide);
     /// - the "Side" LINE box is the engine's degraded 48.02×48.02 SQUARE
     ///   (to_chars re-lays the run's glyphs horizontally over the mapped
-    ///   box) — the T3 approximation, carried honestly by the span's
+    ///   box) — the flattened approximation, carried honestly by the span's
     ///   `rotation_degrees = 90`, never re-derived;
     /// - and on a CROPPED rotated page (the decisive case) the inverse is
     ///   load-bearing: the engine mapped about the MEDIA box, tors maps
@@ -4878,14 +4854,12 @@ mod tests {
         assert_eq!(side.rotation_degrees, 90.0);
     }
 
-    /// The 270 inverse-map arm (§9 item 3 — a distinct branch of
-    /// [`unmap_engine_box`], shipped untested by phase 2, probed correct
-    /// by the red-team pass): the rotated-content run whose raw box is
-    /// (300, 300, 48.02, 24) lands at (468, 300, 24, 48.02) on a
-    /// /Rotate 270 page, and the CROPPED page's visible-box correction
-    /// lands it at (376, 200, 24, 48.02) — the inverse is load-bearing
-    /// there (the engine mapped about the MediaBox, tors about the
-    /// visible box).
+    /// The 270 inverse-map arm (a distinct branch of [`unmap_engine_box`]):
+    /// the rotated-content run whose raw box is (300, 300, 48.02, 24) lands
+    /// at (468, 300, 24, 48.02) on a /Rotate 270 page, and the CROPPED
+    /// page's visible-box correction lands it at (376, 200, 24, 48.02) — the
+    /// inverse is load-bearing there (the engine mapped about the MediaBox,
+    /// tors about the visible box).
     #[test]
     fn layout_rotated_run_on_a_270_page_is_inverse_mapped() {
         let bytes = layout_pdf(
@@ -4914,7 +4888,7 @@ mod tests {
         );
     }
 
-    /// The 180+crop golden (§9 item 3's rotation × crop cell): the
+    /// The 180+crop golden (rotation × crop): the
     /// crop-subset fixture's run (raw (150, 600, 64.03, 24)) on a
     /// /Rotate 180 page — the engine pre-maps ALL spans at 180, tors
     /// inverse-maps back to raw then forwards through the VISIBLE-box
@@ -4936,7 +4910,7 @@ mod tests {
         );
     }
 
-    /// The image pins (probe P5/P6/P7): the 1×1 red image is present via
+    /// Image placement pins: the 1×1 red image is present via
     /// the HANDLES path (extract_images' silent <8×8 filter would return
     /// zero); its box is the forward rule over the always-raw handle
     /// bbox; a rotated CTM reports rotation 90; a /Rotate 90 page
@@ -4944,7 +4918,7 @@ mod tests {
     /// and a two-image page pins paint_order to content-stream order.
     #[test]
     fn layout_images_come_from_handles_and_take_the_forward_rule() {
-        // P5: plain page, CTM [100 0 0 100 200 200].
+        // Plain page, CTM [100 0 0 100 200 200].
         let bytes = image_pdf("100 0 0 100 200 200", "");
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
         assert_eq!(
@@ -4962,7 +4936,7 @@ mod tests {
         assert_eq!((image.width_px, image.height_px), (1, 1));
         assert_eq!((image.rotation_degrees, image.paint_order), (0.0, 0));
 
-        // P6: rotated CTM [0 100 -100 0 400 200] → (300, 200, 100, 100), rot 90.
+        // Rotated CTM [0 100 -100 0 400 200] → (300, 200, 100, 100), rot 90.
         let bytes = image_pdf("0 100 -100 0 400 200", "");
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
         let image = &page.images[0];
@@ -4974,7 +4948,7 @@ mod tests {
         );
         assert_eq!(image.rotation_degrees, 90.0);
 
-        // P7: the same placement on a /Rotate 90 page: the handle stays
+        // Same placement on a /Rotate 90 page: the handle stays
         // raw; tors forward-normalizes it to (200, 612−200−100, 100, 100).
         let bytes = image_pdf("100 0 0 100 200 200", "/Rotate 90");
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
@@ -5021,7 +4995,7 @@ mod tests {
         );
     }
 
-    /// The T12 no-drop pin: the engine's 2 pt visibility-drop law is the
+    /// Image visibility no-drop pin: the engine's 2 pt visibility-drop law is the
     /// TEXT walk's only — an image wholly outside the visible box is
     /// still RETURNED, with out-of-range coordinates (raw (30, 30,
     /// 100, 100) on the [100 100 500 700] crop → (-70, -70, 100, 100)),
@@ -5049,7 +5023,7 @@ mod tests {
         );
     }
 
-    /// The scanned-page and unparseable-content-stream pins (§7's
+    /// The scanned-page and unparseable-content-stream pins (the
     /// empty-lists-not-errors engine law): a page whose content stream is
     /// junk yields geometry + EMPTY spans/lines/images, never an error;
     /// the image-only page likewise (native text only; OCR out of
@@ -5087,13 +5061,12 @@ mod tests {
         );
     }
 
-    /// T8's two remaining shapes, pinned (the broken-windows sweep): a
-    /// page whose /Contents stream declares /FlateDecode but carries
-    /// garbage (a DECODE failure), and one whose /Contents points at an
-    /// object that does not exist (a dangling ref). Both are the
-    /// `unwrap_or_default()` law made permanent: geometry intact, EMPTY
-    /// spans/lines/images, never an error — and both content surfaces
-    /// (the span parse AND the line walk) consistent with the image
+    /// Broken-Flate and dangling-`/Contents` shapes: a page whose `/Contents`
+    /// stream declares `/FlateDecode` but carries garbage (a DECODE failure),
+    /// and one whose `/Contents` points at an object that does not exist (a
+    /// dangling ref). Both follow the `unwrap_or_default()` law: geometry
+    /// intact, EMPTY spans/lines/images, never an error — and both content
+    /// surfaces (the span parse AND the line walk) consistent with the image
     /// walk's emptiness, so no surface can resurrect a failure as data.
     #[test]
     fn t8_broken_flate_and_dangling_contents_yield_empty_lists_not_errors() {
@@ -5133,12 +5106,12 @@ mod tests {
         );
     }
 
-    /// The artifact pin (D6 + T11): a span inside a declared `/Artifact`
+    /// Artifact marking pin: a span inside a declared `/Artifact`
     /// marked-content sequence reports `is_artifact = true` ONLY in the
     /// typed form whose `/Type`/`/Subtype` the engine recognizes; the
     /// body span `false`. The BMC form is pinned FALSE — deliberately, so
-    /// the engine limitation cannot be silently "fixed" without this test
-    /// forcing a spec re-read: the engine's BMC handler sets its internal
+    /// the engine limitation cannot be silently "fixed" without updating
+    /// the documented contract: the engine's BMC handler sets its internal
     /// inside-artifact bit but leaves `artifact_type` `None`
     /// (extractors/text.rs:6487-6489), and the span carries no other
     /// artifact bit — so a bare `/Artifact BMC` and an unrecognized
@@ -5159,7 +5132,7 @@ mod tests {
         assert!(!body.is_artifact);
 
         // The BMC form: furniture the engine cannot classify on this
-        // surface — pinned false (T11's limitation pin).
+        // surface — pinned false (documented engine limitation).
         let bytes = layout_pdf(
             "/Artifact BMC\nBT /F1 24 Tf 72 700 Td (Header) Tj ET\nEMC\nBT /F1 12 Tf 72 600 Td (Body) Tj ET",
             "",
@@ -5182,7 +5155,7 @@ mod tests {
         assert!(!header.is_artifact, "an unrecognized /Type is not flagged");
     }
 
-    /// The bold-mid-line pin (D3): two runs on one baseline — one bold —
+    /// Bold-mid-line pin: two runs on one baseline — one bold —
     /// merge into ONE line (lines merge where spans split): two spans
     /// with the style evidence split per run, one line whose words join
     /// to its text.
@@ -5303,7 +5276,7 @@ mod tests {
         );
     }
 
-    /// The composition property at BOX level (§9 item 3): the rotate step
+    /// The composition property at BOX level: the rotate step
     /// composed with its inverse angle — r then (360−r) — is the identity,
     /// where the second application lives in the ROTATED frame's own
     /// extents (the rule's step 3: the frame swaps for odd quarters);
@@ -5348,7 +5321,7 @@ mod tests {
         }
     }
 
-    // --- the render-anchored oracle (§9): the correctness anchor that
+    // --- the render-anchored oracle: the correctness anchor that
     // --- replaces assay's rotate_bbox -------------------------------
 
     /// The ink bounding box of a rendered page (raw RGBA8888, top-left
@@ -5402,9 +5375,9 @@ mod tests {
         )
     }
 
-    /// THE RENDER-ANCHORED ORACLE (§9): for each angle × {no crop, crop} ×
-    /// {tight glyph, asymmetric marker}, the box the probe declares must
-    /// land where pdf_oxide's own renderer draws the ink.
+    /// Render-anchored oracle: for each angle × {no crop, crop} ×
+    /// {tight glyph, asymmetric marker}, the box the layout surface declares
+    /// must land where pdf_oxide's own renderer draws the ink.
     ///
     /// - the **asymmetric marker** (a filled rect, off-center, portrait-
     ///   asymmetric dims 100×60) pins the TRANSFORM independent of any
@@ -5414,12 +5387,12 @@ mod tests {
     ///   transposed one lands the box on the wrong side of the page and
     ///   fails here.
     /// - the **tight glyph** ('H', no descender, cap-height ink) pins the
-    ///   SURFACE's span boxes to the render: the em-box the probe returns
-    ///   must contain the glyph's ink (the em-box law: baseline at the
-    ///   bottom edge, one font-size upward — descenders would extend
-    ///   below, 'H' does not).
+    ///   SURFACE's span boxes to the render: the em-box returned must
+    ///   contain the glyph's ink (the em-box law: baseline at the bottom
+    ///   edge, one font-size upward — descenders would extend below, 'H'
+    ///   does not).
     ///
-    /// This is the test that makes the D1 transform's correctness an
+    /// This is the test that makes the forward transform's correctness an
     /// empirical fact rather than an internal consistency argument: the
     /// renderer is the one consumer whose output nobody disputes.
     #[test]
@@ -5482,7 +5455,7 @@ mod tests {
                     &format!("angle {angle} crop {crop}: the mapped marker must equal the ink"),
                 );
 
-                // -- the tight glyph: the probe's span em-box contains
+                // -- the tight glyph: the span em-box contains
                 //    the glyph's ink (with a 1.5px rounding allowance at
                 //    72dpi).
                 let content = format!("BT /F1 24 Tf {glyph_x} {glyph_y} Td (H) Tj ET");
@@ -5511,7 +5484,7 @@ mod tests {
     /// leg). The raw placement (200, 200, 100, 100) sits fully inside the
     /// visible box on every leg — the [100 100 500 700] crop included —
     /// so the render shows the whole image and the ink comparison is
-    /// exact; the /Rotate 90 no-crop leg is phase-2's golden
+    /// exact; the /Rotate 90 no-crop leg is the golden
     /// (200, 312, 100, 100), the other angles derived by the forward rule.
     #[test]
     fn the_render_anchored_oracle_lands_mapped_image_boxes_where_the_render_draws_them() {
@@ -5577,19 +5550,17 @@ mod tests {
         }
     }
 
-    /// The oracle's sideways-run case (§9's phase-2 addendum b): rotated
-    /// CONTENT on a /Rotate 90 page — and (the broken-windows sweep's
-    /// extension) the /Rotate 270 arm with the crop, the other angle the
-    /// addendum names, whose declared box is the 270-inverse-map golden
-    /// `(376, 200, 24, 48.02)`. The declared box is pinned to the
-    /// engine's flattened numbers AND asserted NOT to contain the render
-    /// ink — an explicit wrongness pin (the documented T3 mismatch), not
-    /// a containment assertion, which would pass by accident and hide a
-    /// wrong transposition. This is the one oracle leg that is SUPPOSED
-    /// to be wrong: `rotation_degrees != 0` means the box must not be
-    /// used as a highlight, and this test keeps that wrongness visible
-    /// (an engine bump that quietly fixes it must re-open the spec
-    /// caveat, not flip a green test).
+    /// The oracle's sideways-run case: rotated CONTENT on a `/Rotate 90`
+    /// page and the `/Rotate 270` arm with a crop, whose declared box is
+    /// the 270-inverse-map golden `(376, 200, 24, 48.02)`. The declared
+    /// box is pinned to the engine's flattened numbers AND asserted NOT to
+    /// contain the render ink — an explicit wrongness pin (the documented
+    /// flattened-box mismatch), not a containment assertion, which would
+    /// pass by accident and hide a wrong transposition. This is the one
+    /// oracle leg that is SUPPOSED to be wrong: `rotation_degrees != 0`
+    /// means the box must not be used as a highlight, and this test keeps
+    /// that wrongness visible (an engine bump that quietly fixes it must
+    /// update the documented caveat, not flip a green test).
     #[test]
     fn the_oracle_pins_the_sideways_run_s_documented_mismatch() {
         let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
@@ -5599,7 +5570,7 @@ mod tests {
             assert_eq!(side.rotation_degrees, 90.0, "the T3 honesty flag: {what}");
             // the wrongness pin: the render's ink is NOT inside the declared
             // box (the sideways run's true ink is a perpendicular strip the
-            // flattened box misses — the documented T3 mismatch).
+            // flattened box misses).
             let (bx, by, bw, bh) = side.bbox;
             let contained = ink.0 >= bx as f64 - 1.5
                 && ink.1 >= by as f64 - 1.5
@@ -5688,8 +5659,8 @@ mod tests {
         objects_pdf(&objects)
     }
 
-    /// T9, VERIFIED (the broken-windows sweep; was "known-unverified"):
-    /// the honesty flag does NOT cover vertical writing. A WMode-1 run —
+    /// Vertical writing (WMode-1): `rotation_degrees` does NOT cover
+    /// vertical writing. A WMode-1 run —
     /// the engine reads the writing mode from the FONT on Tf
     /// (extractors/text.rs:5307-5319 ← resolve_encoding_writing_mode,
     /// font_dict.rs:2316-2334; a predefined CMap name ending in `-V`
@@ -5709,13 +5680,13 @@ mod tests {
     /// with the declared box; the line surface re-lays the
     /// glyphs over the normalized box and reports the REVERSED text
     /// ("BA" for "AB", box (252, 700, 48, 24)). The engine's span
-    /// carries wmode == 1 but wmode is cut from this surface (§5/D6).
+    /// carries `wmode == 1`, but `wmode` is omitted from this surface.
     /// The render-anchored wrongness arm (the sideways oracle's form):
     /// the declared box must NOT contain the render ink — the renderer
     /// paints vertical writing honestly (its rasterizer branches on
     /// text_wmode, text_rasterizer.rs:1338), so the miss is real, and an
-    /// engine bump that starts mapping vertical runs truly must re-open
-    /// the spec caveat, not flip a green test.
+    /// engine bump that starts mapping vertical runs truly must update
+    /// the documented caveat, not flip a green test.
     #[test]
     fn t9_vertical_writing_runs_carry_the_flattened_box_and_zero_flag() {
         let bytes = wmode1_pdf("BT /F1 24 Tf 300 700 Td <00410042> Tj ET", "", false);
@@ -5786,10 +5757,9 @@ mod tests {
 
     /// The assay `rotate_bbox` differential, pinned as the migration test
     /// it is: xfail at rotation 0 (assay's rotation-0 branch bakes the
-    /// mirrored-y defect in — the D2 resolution, probe-proven), PASSING
-    /// at 180 (its mirror formula coincides with the forward rule's 180
-    /// arm), where the ONLY expected divergences are the ones the spec
-    /// lists: intersection-vs-raw crop handling, normalized-vs-raw crop
+    /// mirrored-y defect in), PASSING at 180 (its mirror formula coincides
+    /// with the forward rule's 180 arm), where the ONLY expected divergences
+    /// are intersection-vs-raw crop handling, normalized-vs-raw crop
     /// corners, and non-negative extents. The test documents the
     /// migration law: tors's goldens are the oracle; assay must adopt
     /// identity-at-0 before its differential can go green.
@@ -5805,7 +5775,7 @@ mod tests {
                     _ => unimplemented!("the differential pins 0 and 180 only"),
                 }
             };
-        // The probe golden: Td(72,700)/24pt on 612×792 → (72, 700, 54.67, 24).
+        // Golden: Td(72,700)/24pt on 612×792 → (72, 700, 54.67, 24).
         let bytes = layout_pdf("BT /F1 24 Tf 72 700 Td (Hello) Tj ET", "");
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
         let tors_bbox = page.spans[0].bbox;
@@ -5848,11 +5818,11 @@ mod tests {
     /// other fixtures deviate from).
     const PORTRAIT: &str = "/MediaBox [0 0 612 792]";
 
-    /// Rotation 0 is the identity on this surface — the probe goldens' D2
-    /// pin, geometry side: the declared extent verbatim (612×792, never
-    /// swapped), rotation 0, and — the no-y-flip half of the pin — a
-    /// declared CropBox's corners come back as the y-up source-frame
-    /// rectangle the writer wrote, never mirrored about the page.
+    /// Rotation 0 is the identity on this surface (geometry side): the
+    /// declared extent verbatim (612×792, never swapped), rotation 0, and —
+    /// the no-y-flip half of the pin — a declared CropBox's corners come
+    /// back as the y-up source-frame rectangle the writer wrote, never
+    /// mirrored about the page.
     #[test]
     fn rotation_0_is_the_identity_and_crop_corners_stay_y_up() {
         let geometry = page_geometry(geometry_pdf(PORTRAIT), None).unwrap();
@@ -5873,7 +5843,7 @@ mod tests {
         assert_eq!(cropped[0].unwrap().crop, Some((100.0, 100.0, 500.0, 700.0)));
     }
 
-    /// The nonzero-MediaBox-origin golden (probe P4: `[50 50 662 842]`):
+    /// The nonzero-MediaBox-origin golden (`[50 50 662 842]`):
     /// the extent is the box's width/height (urx−llx, ury−lly), not the
     /// corners, and the origin is not re-added — 612×792, crop None (a
     /// page with no CropBox has visible == media). With a CropBox too, the
@@ -5895,10 +5865,9 @@ mod tests {
         assert_eq!(entry.crop, Some((100.0, 100.0, 500.0, 700.0)));
     }
 
-    /// The crop-subset golden (§9 item 1, probe P3): a CropBox strictly
-    /// inside the MediaBox crops the page — the render extent is the
-    /// CropBox's own extent (400×600) and the crop provenance is the
-    /// declared box, resolved and normalized.
+    /// The crop-subset golden: a CropBox strictly inside the MediaBox crops
+    /// the page — the render extent is the CropBox's own extent (400×600)
+    /// and the crop provenance is the declared box, resolved and normalized.
     #[test]
     fn the_crop_subset_golden() {
         let geometry = page_geometry(
@@ -5917,9 +5886,8 @@ mod tests {
         );
     }
 
-    /// The partial-overlap golden (the red-team probe): a CropBox that
-    /// HANGS OFF the MediaBox's edge ([300 300 800 900] on [0 0 612 792])
-    /// crops to the INTERSECTION — the engine only exposes the
+    /// The partial-overlap golden: a CropBox that HANGS OFF the MediaBox's
+    /// edge ([300 300 800 900] on [0 0 612 792]) crops to the INTERSECTION — the engine only exposes the
     /// intersection, so the entry is its extent (312×492) and its
     /// normalized corners as the crop provenance, never the declared
     /// box's own 500×600. The crop wording says "the declared CropBox
@@ -5944,7 +5912,7 @@ mod tests {
     }
 
     /// A non-right-angle /Rotate reports rotation 0 (the engine's
-    /// normalization rule, T10) and the page's box stays the honest
+    /// normalization rule) and the page's box stays the honest
     /// unrotated-extraction frame: nothing swaps, nothing maps.
     #[test]
     fn a_non_right_angle_rotate_reports_rotation_0_unrotated() {
@@ -5969,8 +5937,7 @@ mod tests {
 
     /// The quarter-turn swap goldens: 90 and 270 swap the render extent
     /// (the turn is already applied), 180 does not — including the
-    /// landscape-source golden (§9 item 3: 792×612 at /Rotate 90 →
-    /// 612×792).
+    /// landscape-source golden (792×612 at /Rotate 90 → 612×792).
     #[test]
     fn quarter_turns_swap_the_render_extent() {
         let entry = |extras: &str| page_geometry(geometry_pdf(extras), None).unwrap()[0].unwrap();
@@ -6017,10 +5984,10 @@ mod tests {
         }
     }
 
-    /// The composition law (§9 item 3, geometry side): the declared
-    /// rotation composes with its inverse angle — r then (360 − r) ≡
-    /// identity (the canonical inverse pairs 90+270 and 180+180 both sum
-    /// to 360, which the engine normalizes to rotation 0) — so a page
+    /// The composition law (geometry side): the declared rotation composes
+    /// with its inverse angle — r then (360 − r) ≡ identity (the canonical
+    /// inverse pairs 90+270 and 180+180 both sum to 360, which the engine
+    /// normalizes to rotation 0) — so a page
     /// declared /Rotate 360 (90 then 270) and /Rotate 720 (180 twice)
     /// carry the identity geometry, extents equal within f32 tolerance.
     /// (The box-level forward-rule form of this property is the layout
@@ -6062,12 +6029,11 @@ mod tests {
         }
     }
 
-    /// The degenerate-crop pins (T6): a CropBox that misses the medium
-    /// entirely, carries no area, equals the media box, or contains it
-    /// does not actually crop — the visible box falls back to the MediaBox
-    /// silently (the engine's rule), so the entry is `Some` with the FULL
-    /// media extent and `crop = None`. A degenerate CropBox is NOT a None
-    /// entry.
+    /// Degenerate-crop pins: a CropBox that misses the medium entirely,
+    /// carries no area, equals the media box, or contains it does not
+    /// actually crop — the visible box falls back to the MediaBox silently
+    /// (the engine's rule), so the entry is `Some` with the FULL media
+    /// extent and `crop = None`. A degenerate CropBox is NOT a None entry.
     #[test]
     fn a_degenerate_crop_is_not_a_none_entry_and_crops_nothing() {
         let entry = |extras: &str| page_geometry(geometry_pdf(extras), None).unwrap()[0].unwrap();
@@ -6103,11 +6069,11 @@ mod tests {
         );
     }
 
-    /// The None-entry rule (§9 item 4): a page whose MediaBox is missing,
-    /// empty, degenerate ([0 0 0 0]), or non-numeric cannot declare an
-    /// extent — a None entry on an index page_count reported, with its
-    /// siblings unaffected. The rule is by construction (the loop's
-    /// per-page Result fold), never by error-message matching.
+    /// The None-entry rule: a page whose MediaBox is missing, empty,
+    /// degenerate ([0 0 0 0]), or non-numeric cannot declare an extent — a
+    /// None entry on an index page_count reported, with its siblings
+    /// unaffected. The rule is by construction (the loop's per-page Result
+    /// fold), never by error-message matching.
     #[test]
     fn undeclarable_pages_are_none_entries_and_siblings_are_unaffected() {
         // page 0: no MediaBox at all (the engine's read errors); page 1: valid.
@@ -6133,8 +6099,8 @@ mod tests {
         assert_eq!(junk, vec![None]);
     }
 
-    /// Zero pages → `[]` (§9 item 5): the list length is the page count,
-    /// and zero is a count.
+    /// Zero pages → `[]`: the list length is the page count, and zero is a
+    /// count.
     #[test]
     fn a_zero_page_document_yields_an_empty_list() {
         let bytes = objects_pdf(&[
@@ -6147,8 +6113,7 @@ mod tests {
         );
     }
 
-    /// The mid-iteration damage pins (§9 item 7's per-entry None rule,
-    /// deepseek's probed-and-correct behaviors, now pinned): a page whose
+    /// Mid-iteration damage pins (per-entry None rule): a page whose
     /// own box read fails on an index `page_count` reported is a None
     /// entry with its siblings intact — an indirect-ref MediaBox naming a
     /// missing object, a /Count over a shorter /Kids tree, and a
@@ -6252,7 +6217,7 @@ mod tests {
         assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
     }
 
-    // --- the encrypted door on the geometry probe (§9 item 6) --------------
+    // --- encrypted door on page_geometry -----------------------------------
     //
     // A real R2/V1 (RC4-40) Standard-security document, built here: the
     // fixture bytes are the pin (pypdf salts per call, so no external
@@ -6382,10 +6347,10 @@ mod tests {
         out
     }
 
-    /// An encrypted PDF fails closed on the geometry probe (§9 item 6):
-    /// the door check raises before any content walk, the same
-    /// ValueError-shaped refusal the other probes raise. A wrong password
-    /// is its own error, and the right one unlocks.
+    /// An encrypted PDF fails closed on `page_geometry`: the door check
+    /// raises before any content walk, the same ValueError-shaped refusal
+    /// the other entry points raise. A wrong password is its own error, and
+    /// the right one unlocks.
     #[test]
     fn encrypted_documents_fail_closed_on_the_geometry_probe() {
         let locked = encrypted_pdf("torque", "owner-pw");
@@ -6407,11 +6372,10 @@ mod tests {
         );
     }
 
-    /// The layout probe's same door, pinned as the geometry probe's twin
-    /// (§9 item 6): the door check raises before any content walk, a
-    /// wrong password is its own error, and the right one unlocks into
-    /// the entry (the geometry through, no content — the fixture carries
-    /// the page tree only).
+    /// `page_layout`'s same encrypted door, twin of `page_geometry`: the
+    /// door check raises before any content walk, a wrong password is its
+    /// own error, and the right one unlocks into the entry (the geometry
+    /// through, no content — the fixture carries the page tree only).
     #[test]
     fn encrypted_documents_fail_closed_on_the_layout_probe() {
         let locked = encrypted_pdf("torque", "owner-pw");
@@ -6454,14 +6418,13 @@ mod tests {
         assert_eq!(page_geometry(locked, Some("")).unwrap(), geometry);
     }
 
-    // --- the page_tables probe (issue #204; the A1 gate, the A6 cap, the
-    // --- A9 refused marker; evidence: /tmp/opencode/probe-tables out.txt
-    // --- and out2-out7.txt, the preserved measurement oracle) --------------
+    // --- page_tables tests (frame-coherence gate, primitive cap,
+    // --- refused marker) --------------------------------------------------
 
-    /// The ruled 2×2's content stream (the probe's fixture verbatim):
-    /// three verticals x ∈ {100, 300, 500} spanning y 600..800, three
-    /// horizontals y ∈ {600, 700, 800} spanning x 100..500, and one glyph
-    /// per cell (A/B/C/D at (120,750)/(320,750)/(120,650)/(320,650)).
+    /// Ruled 2×2 content stream: three verticals x ∈ {100, 300, 500}
+    /// spanning y 600..800, three horizontals y ∈ {600, 700, 800} spanning
+    /// x 100..500, and one glyph per cell
+    /// (A/B/C/D at (120,750)/(320,750)/(120,650)/(320,650)).
     const RULED_2X2: &str = "0.5 w 100 600 m 100 800 l S\n\
          0.5 w 300 600 m 300 800 l S\n\
          0.5 w 500 600 m 500 800 l S\n\
@@ -6473,9 +6436,8 @@ mod tests {
          BT /F1 12 Tf 120 650 Td (C) Tj ET\n\
          BT /F1 12 Tf 320 650 Td (D) Tj ET";
 
-    /// The text-only 4×2's content stream (the probe's fixture verbatim):
-    /// two x-columns (100/300), four baselines (700/650/600/550), no
-    /// rulings anywhere.
+    /// Text-only 4×2 content stream: two x-columns (100/300), four
+    /// baselines (700/650/600/550), no rulings anywhere.
     const TEXT_ONLY_4X2: &str = "BT /F1 12 Tf 100 700 Td (Region) Tj ET\n\
          BT /F1 12 Tf 300 700 Td (Value) Tj ET\n\
          BT /F1 12 Tf 100 650 Td (North) Tj ET\n\
@@ -6485,11 +6447,10 @@ mod tests {
          BT /F1 12 Tf 100 550 Td (East) Tj ET\n\
          BT /F1 12 Tf 300 550 Td (560) Tj ET";
 
-    /// The 180-symmetric ruled 2×2 (the probe's sym_grid verbatim): the
-    /// grid centered on (306, 396) is invariant under (x, y) → (612−x,
-    /// 792−y), so the /Rotate 180 detector DOES find a grid — with every
-    /// cell's text 180°-swapped (measured out2). The gate's regression
-    /// fixture: the refusal is not the vanished-table accident.
+    /// 180-symmetric ruled 2×2: the grid centered on (306, 396) is
+    /// invariant under (x, y) → (612−x, 792−y), so the /Rotate 180 detector
+    /// DOES find a grid — with every cell's text 180°-swapped. The gate's
+    /// regression fixture: the refusal is not the vanished-table accident.
     const SYM_GRID_2X2: &str = "0.5 w 206 346 m 206 446 l S\n\
          0.5 w 306 346 m 306 446 l S\n\
          0.5 w 406 346 m 406 446 l S\n\
@@ -6501,9 +6462,9 @@ mod tests {
          BT /F1 12 Tf 220 370 Td (C) Tj ET\n\
          BT /F1 12 Tf 320 370 Td (D) Tj ET";
 
-    /// Sideways (rotated-Tm) text inside a ruled 2×2 (the probe's
-    /// sideways_ruled verbatim): the 90/270-with-rulings-and-mapped-spans
-    /// class — text and rules share no frame.
+    /// Sideways (rotated-Tm) text inside a ruled 2×2: the
+    /// 90/270-with-rulings-and-mapped-spans class — text and rules share no
+    /// frame.
     const SIDEWAYS_RULED: &str = "0.5 w 100 600 m 100 800 l S\n\
          0.5 w 300 600 m 300 800 l S\n\
          0.5 w 500 600 m 500 800 l S\n\
@@ -6515,7 +6476,7 @@ mod tests {
          BT /F1 12 Tf 0 1 -1 0 130 710 Tm (C) Tj ET\n\
          BT /F1 12 Tf 0 1 -1 0 330 710 Tm (D) Tj ET";
 
-    /// Sideways text-only 4×2 (the A12 served class at 90/270): every
+    /// Sideways text-only 4×2 (pathless all-mapped class at 90/270): every
     /// span drawn with `Tm [0 1 -1 0 x y]` — engine-mapped on a
     /// 90/270 page (`page_rotation_applied == rotation`), no rulings.
     const SIDEWAYS_TEXT_ONLY: &str = "BT /F1 12 Tf 0 1 -1 0 100 700 Tm (Region) Tj ET\n\
@@ -6527,9 +6488,8 @@ mod tests {
          BT /F1 12 Tf 0 1 -1 0 100 550 Tm (East) Tj ET\n\
          BT /F1 12 Tf 0 1 -1 0 300 550 Tm (560) Tj ET";
 
-    /// Two ruled grids stacked with disjoint x-ranges and a 20 pt gap (the
-    /// probe's stacked_disjoint verbatim): the vertical MERGE path's
-    /// fixture (A11 — the disjoint-x spelling).
+    /// Two ruled grids stacked with disjoint x-ranges and a 20 pt gap: the
+    /// vertical MERGE path's fixture (disjoint-x spelling).
     const STACKED_DISJOINT: &str = "0.5 w 100 600 m 100 800 l S\n\
          0.5 w 200 600 m 200 800 l S\n\
          0.5 w 300 600 m 300 800 l S\n\
@@ -6552,9 +6512,9 @@ mod tests {
          BT /F1 12 Tf 470 430 Td (B4) Tj ET";
 
     /// Two ruled grids stacked with SHARED x and a 20 pt gap, the bottom
-    /// one 3-column (the probe's stacked_grids verbatim): the CLUSTER
-    /// path's fixture (A11 — shared-x routes to the cluster; A13's
-    /// line-extent bbox and second has_header source; A2's None-pad row).
+    /// one 3-column: the CLUSTER path's fixture (shared-x routes to the
+    /// cluster, yielding line-extent bbox, cluster `has_header`, and
+    /// `None`-padded rows).
     const STACKED_SHARED_X: &str = "0.5 w 100 600 m 100 800 l S\n\
          0.5 w 300 600 m 300 800 l S\n\
          0.5 w 500 600 m 500 800 l S\n\
@@ -6630,15 +6590,14 @@ mod tests {
         .unwrap()
     }
 
-    /// The rot-0 intersection-grid golden, RENDER-ANCHORED (Q4's oracle:
-    /// the cell edges are checked against the RENDERED RULING positions,
-    /// not the fixture's own coordinates): the engine's cell boxes are the
-    /// ruling rectangles — A(100,700,200,100) B(300,700,200,100)
-    /// C(100,600,200,100) D(300,600,200,100) measured (out.txt) — and
-    /// every cell edge lands on ink the renderer drew. `has_header` is
-    /// FALSE (the intersection branch never sets it — the pinned engine
-    /// limitation), `col_count == 2`, the table bbox the ruled rectangle
-    /// (100,600,400,200), and `tables_refused` false.
+    /// The rot-0 intersection-grid golden, RENDER-ANCHORED (cell edges are
+    /// checked against the RENDERED RULING positions, not the fixture's own
+    /// coordinates): the engine's cell boxes are the ruling rectangles —
+    /// A(100,700,200,100) B(300,700,200,100) C(100,600,200,100)
+    /// D(300,600,200,100) — and every cell edge lands on ink the renderer
+    /// drew. `has_header` is FALSE (the intersection branch never sets it —
+    /// the pinned engine limitation), `col_count == 2`, the table bbox the
+    /// ruled rectangle (100,600,400,200), and `tables_refused` false.
     #[test]
     fn tables_ruled_2x2_rot0_cells_match_the_rendered_rulings() {
         let bytes = tables_pdf(RULED_2X2, "");
@@ -6703,7 +6662,7 @@ mod tests {
         for ((text, bbox), (want_text, want_bbox)) in got.iter().zip(expected.iter()) {
             assert_eq!(text, want_text);
             assert_box_near(*bbox, *want_bbox, 0.01, &format!("cell {want_text}"));
-            // the Q4 oracle: every ON-PAGE cell edge is a rendered ruling
+            // Render oracle: every ON-PAGE cell edge is a rendered ruling
             // (the intersection branch's boxes ARE ruling geometry) —
             // sample each edge's midpoint. The top row's top edge (y=800)
             // is off the 792pt page: the UNCLIPPED law's own evidence
@@ -6736,22 +6695,22 @@ mod tests {
         assert_eq!(table.rows[0].cells[0].bbox.unwrap().3 + 700.0, 800.0);
     }
 
-    /// The A1 refusal classes, pinned (Q4's oracle change: /Rotate 180
-    /// fixtures pin `tables: []`, NOT mapped boxes):
+    /// Frame-coherence refusal classes (`/Rotate 180` ruled fixtures pin
+    /// `tables: []`, NOT mapped boxes):
     ///
-    /// - a ruled 2×2 on /Rotate 180 — the engine detects NOTHING (measured
-    ///   out.txt: text mapped to y≈30/130, rules at y=600..800) — and the
-    ///   surface refuses it as frame-incoherent (`tables_refused: true`,
-    ///   geometry intact with rotation 180, A9);
+    /// - a ruled 2×2 on /Rotate 180 — the engine detects NOTHING (text
+    ///   mapped to y≈30/130, rules at y=600..800) — and the surface refuses
+    ///   it as frame-incoherent (`tables_refused: true`, geometry intact
+    ///   with rotation 180);
     /// - the 180-SYMMETRIC ruled grid on /Rotate 180 — the engine DOES
-    ///   detect it and every cell's text comes back 180°-swapped (measured
-    ///   out2: r0c0 = "D" where the raw top-left cell held "A") — the
-    ///   qualitative-failure regression that proves the gate is a content
-    ///   law, not the vanished-table accident; refused the same way;
+    ///   detect it and every cell's text comes back 180°-swapped (r0c0 = "D"
+    ///   where the raw top-left cell held "A") — the qualitative-failure
+    ///   regression that proves the gate is a content law, not the
+    ///   vanished-table accident; refused the same way;
     /// - the same symmetric grid at rotation 0 SERVES with the upright
     ///   cells (the control: the fixture is not the problem);
     /// - sideways (rotated-Tm) text under rulings at 90 and 270 — the
-    ///   measured misassignment class (out2: tables: 0) — refused.
+    ///   misassignment class — refused.
     #[test]
     fn tables_the_frame_incoherent_classes_are_refused() {
         // ruled 2x2 at 180: the vanished table
@@ -6783,11 +6742,11 @@ mod tests {
         }
     }
 
-    /// The 90/270 coherent class with rulings (A1's row 5): upright text,
-    /// raw frame throughout — the engine's ruling-rect cells forward-map
-    /// exactly. Goldens (derived from the measured raw boxes, out.txt's
-    /// rot-0 cells through the forward rule): cell A raw (100,700,200,100)
-    /// at 90 → (700, 612−100−200, 100, 200) = (700, 312, 100, 200).
+    /// The 90/270 coherent class with rulings: upright text, raw frame
+    /// throughout — the engine's ruling-rect cells forward-map exactly.
+    /// Goldens (rot-0 cells through the forward rule): cell A raw
+    /// (100,700,200,100) at 90 → (700, 612−100−200, 100, 200) =
+    /// (700, 312, 100, 200).
     #[test]
     fn tables_the_90_270_upright_ruled_class_forward_maps_exactly() {
         let page = one_table_page(tables_pdf(RULED_2X2, "/Rotate 90"));
@@ -6817,11 +6776,11 @@ mod tests {
         );
     }
 
-    /// The 90/270 coherent class without rulings (A1's row 2): upright
-    /// text-only tables serve with the forward rule over the span-union
-    /// cells. Measured raw boxes (out.txt rot 0) forward-mapped: at 90,
-    /// "Region" (100,700,38.02,12) → (700, 473.98, 12, 38.02); the table
-    /// bbox (100,550,230.684,162) → (550, 281.32, 162, 230.684).
+    /// The 90/270 coherent class without rulings: upright text-only tables
+    /// serve with the forward rule over the span-union cells. Raw boxes
+    /// (rot 0) forward-mapped: at 90, "Region" (100,700,38.02,12) →
+    /// (700, 473.98, 12, 38.02); the table bbox (100,550,230.684,162) →
+    /// (550, 281.32, 162, 230.684).
     #[test]
     fn tables_the_90_270_upright_text_only_class_forward_maps_exactly() {
         for rotation in [90, 270] {
@@ -6863,15 +6822,14 @@ mod tests {
         }
     }
 
-    /// The A12 served class: a PATHLESS page whose every span is
-    /// engine-mapped — the sideways text-only table at 270 (measured
-    /// out3: detected, 4×4 with None-padded cells) serves through
-    /// unmap→forward, which is the identity here (no crop: the frames
-    /// coincide), so the boxes are the engine's mapped numbers verbatim.
-    /// The 90 arm of the same fixture is coherent too (all mapped) and
-    /// the detector finds NOTHING there (measured out3) — served empty,
-    /// `tables_refused` false (the detector's sideways limit at 90, not a
-    /// refusal; the asymmetry is the engine's).
+    /// Pathless all-mapped class at 90/270: a PATHLESS page whose every
+    /// span is engine-mapped — the sideways text-only table at 270
+    /// (detected, 4×4 with None-padded cells) serves through unmap→forward,
+    /// which is the identity here (no crop: the frames coincide), so the
+    /// boxes are the engine's mapped numbers verbatim. The 90 arm of the
+    /// same fixture is coherent too (all mapped) and the detector finds
+    /// NOTHING there — served empty, `tables_refused` false (the detector's
+    /// sideways limit at 90, not a refusal; the asymmetry is the engine's).
     #[test]
     fn tables_the_sideways_text_only_class_serves_via_unmap_then_forward() {
         // 270: served, the mapped numbers round-trip exactly
@@ -6887,7 +6845,7 @@ mod tests {
             0.01,
             "T0 bbox",
         );
-        // the measured grid (out3): r0 [Value, pad, pad, pad]; the pads
+        // Expected grid: r0 [Value, pad, pad, pad]; the pads
         // are the cluster branch's None cells, INSIDE the table
         let r0 = &table.rows[0];
         assert_eq!(r0.cells[0].text, "Value");
@@ -6932,14 +6890,13 @@ mod tests {
         );
     }
 
-    /// The A12 served class's 180 arm: a PATHLESS page whose every span
+    /// Pathless all-mapped class at 180: a PATHLESS page whose every span
     /// is engine-mapped (at 180 the engine maps ALL spans) — the text-only
-    /// 4×2 on /Rotate 180 (measured out.txt: detected, one table, every
-    /// cell's bbox the span's own) serves through unmap→forward, the
-    /// identity here (no crop: the frames coincide), so the boxes are the
-    /// engine's mapped numbers verbatim. The other Frame::Mapped arm (the
-    /// 270 sideways test above) and this one are the class's whole wiring
-    /// coverage, end to end.
+    /// 4×2 on /Rotate 180 (detected, one table, every cell's bbox the
+    /// span's own) serves through unmap→forward, the identity here (no
+    /// crop: the frames coincide), so the boxes are the engine's mapped
+    /// numbers verbatim. Together with the 270 sideways test above, this
+    /// covers `Frame::Mapped` end to end.
     #[test]
     fn tables_the_180_text_only_class_serves_via_unmap_then_forward() {
         let page = one_table_page(tables_pdf(TEXT_ONLY_4X2, "/Rotate 180"));
@@ -6954,7 +6911,7 @@ mod tests {
             0.01,
             "T0 bbox",
         );
-        // the measured grid (out.txt, mapped verbatim): the rows are the
+        // Expected grid (mapped verbatim): the rows are the
         // MAPPED frame's y-bands — 560/East on top (the raw bottom row,
         // mapped), the Region/Value column heads last; every cell's bbox
         // is the span's own (the span-union branch's cell == span law).
@@ -6982,10 +6939,10 @@ mod tests {
         }
     }
 
-    /// The A12 mixed-span refusal classes: a pathless page whose spans MIX
+    /// Mixed-span refusal classes: a pathless page whose spans MIX
     /// engine-mapped (sideways) and raw (upright) runs — the detector
-    /// would compare two text frames; refused (fail-closed: the unlisted
-    /// combination), geometry intact, at both 90 and 270.
+    /// would compare two text frames; refused fail-closed, geometry intact,
+    /// at both 90 and 270.
     #[test]
     fn tables_the_mixed_span_classes_are_refused() {
         let mixed = "BT /F1 12 Tf 100 700 Td (up) Tj ET\n\
@@ -7000,8 +6957,8 @@ mod tests {
         }
     }
 
-    /// The crop laws on this surface (the unclipped law + the text-side
-    /// asymmetry, both measured out2): under the [110 550 550 800] crop
+    /// The crop laws on this surface (unclipped ruling geometry + text-side
+    /// crop filter asymmetry): under the [110 550 550 800] crop
     /// the ruled grid survives with cells whose boxes lie OUTSIDE the
     /// visible box — cell A raw (100,700,200,100) → (100−110, 700−550,
     /// 200, 100) = (−10, 150, 200, 100), a negative x on a 440-wide page —
@@ -7051,13 +7008,11 @@ mod tests {
     /// No rules and no table-shaped text → `tables: []`, refused FALSE —
     /// the no-tables page, never an error (the detector-limit pins: these
     /// two filters are engine heuristics, so the FIXTURE BYTES are
-    /// pinned, not the rule — measured out3): plain prose lines decline;
-    /// a TOC with INLINE dot leaders (one span per entry: single-column)
-    /// declines. (The measured boundary, stated in the docstring not
-    /// pinned as a rule: a TWO-column TOC shape — title + page number
-    /// spans — IS detected as a table by the same engine, out3; the
-    /// heuristic's answer is the fixture's, and these bytes' answer is
-    /// [].)
+    /// pinned, not the rule): plain prose lines decline; a TOC with INLINE
+    /// dot leaders (one span per entry: single-column) declines. (Note: a
+    /// TWO-column TOC shape — title + page number spans — IS detected as a
+    /// table by the same engine; the heuristic's answer is the fixture's,
+    /// and these bytes' answer is [].)
     #[test]
     fn tables_prose_and_toc_pages_serve_empty_not_refused() {
         // the two-page prose fixture: no tables on either page
@@ -7079,7 +7034,7 @@ mod tests {
         let page = one_table_page(tables_pdf(prose, ""));
         assert!(page.tables.is_empty());
         assert!(!page.tables_refused);
-        // the TOC with inline leaders (measured out3: tables: 0)
+        // the TOC with inline leaders (tables: 0)
         let toc = "BT /F1 18 Tf 72 720 Td (Contents) Tj ET\n\
              BT /F1 12 Tf 72 680 Td (Introduction . . . . . . . . . . . . 1) Tj ET\n\
              BT /F1 12 Tf 72 656 Td (Methods and materials . . . . . . . . . . . . 9) Tj ET\n\
@@ -7092,10 +7047,10 @@ mod tests {
         assert!(!page.tables_refused);
     }
 
-    /// The multi-table page (measured out4): two ruled grids stacked far
-    /// apart (disjoint x, a 100pt y gap — past the merge's reach) come
-    /// back as TWO tables, in the engine's own order (the BOTTOM grid
-    /// first — measured), each a clean 2×2 of ruling-rect cells.
+    /// Multi-table page: two ruled grids stacked far apart (disjoint x, a
+    /// 100pt y gap — past the merge's reach) come back as TWO tables, in
+    /// the engine's own order (bottom grid first), each a clean 2×2 of
+    /// ruling-rect cells.
     #[test]
     fn tables_a_multi_table_page_returns_two_tables_bottom_first() {
         let far_apart = "0.5 w 100 600 m 100 800 l S\n\
@@ -7131,12 +7086,11 @@ mod tests {
         assert_eq!(page.tables[1].bbox, Some((100.0, 600.0, 200.0, 200.0)));
     }
 
-    /// The A11 MERGE-path fixture: two disjoint-x ruled grids with a
+    /// Vertical MERGE-path fixture: two disjoint-x ruled grids with a
     /// 20pt y gap merge into ONE table whose rows are BOTTOM-GROUP-FIRST
-    /// (measured out2 — the merge sorts by top-y ascending and appends,
-    /// the engine never re-sorts after merging) with every cell a
-    /// ruling-rect box. Branch-deterministic, pinned as documented engine
-    /// behaviour.
+    /// (the merge sorts by top-y ascending and appends; the engine never
+    /// re-sorts after merging) with every cell a ruling-rect box.
+    /// Branch-deterministic, pinned as documented engine behaviour.
     #[test]
     fn tables_the_disjoint_x_vertical_merge_is_bottom_group_first() {
         let page = one_table_page(tables_pdf(STACKED_DISJOINT, ""));
@@ -7147,7 +7101,7 @@ mod tests {
         assert_eq!(table.bbox, Some((100.0, 380.0, 450.0, 420.0)));
         assert_eq!(table.rows.len(), 4);
         // bottom group first: rows 0-1 are B1..B4 (the y=380..580 grid),
-        // rows 2-3 are T1..T4 (the y=600..800 grid) — measured out2
+        // rows 2-3 are T1..T4 (the y=600..800 grid)
         assert_eq!(row_texts(&page, 0), vec!["B1", "B2"]);
         assert_box_near(
             table.rows[0].cells[0].bbox.unwrap(),
@@ -7170,14 +7124,13 @@ mod tests {
         }
     }
 
-    /// The A11/A13 CLUSTER-path fixture: two SHARED-x ruled grids (2-col
-    /// over 3-col, gap 20) route to the line-cluster branch — one table,
-    /// TOP-GROUP-FIRST (measured out2), `has_header` TRUE (the cluster
-    /// branch's second header source, A13), the table bbox the cluster's
-    /// LINE-EXTENT × ROW-EXTENT (99.75/400.5 — the 0.5pt stroke widths
-    /// included, NOT the member-span union, A13), and the 2-col group's
-    /// rows padded to the 3-col grid with `"" None` cells (A2's pad, the
-    /// None inside a ruling-ruled page).
+    /// CLUSTER-path fixture: two SHARED-x ruled grids (2-col over 3-col,
+    /// gap 20) route to the line-cluster branch — one table,
+    /// TOP-GROUP-FIRST, `has_header` TRUE (cluster branch header
+    /// heuristic), the table bbox the cluster's LINE-EXTENT × ROW-EXTENT
+    /// (99.75/400.5 — the 0.5pt stroke widths included, NOT the member-span
+    /// union), and the 2-col group's rows padded to the 3-col grid with
+    /// `"" None` cells (None cells inside a ruling-ruled page).
     #[test]
     fn tables_the_shared_x_cluster_path_is_top_first_with_none_pads() {
         let page = one_table_page(tables_pdf(STACKED_SHARED_X, ""));
@@ -7192,9 +7145,9 @@ mod tests {
             table.has_header,
             "the cluster branch's header heuristic, measured"
         );
-        // A13: the cluster bbox is the LINE extent × ROW extent (the
+        // The cluster bbox is the LINE extent × ROW extent (the
         // stroke-width-inclusive 99.75..500.25 x 380..713), pinned by the
-        // measured golden — not the cells' span-union.
+        // golden — not the cells' span-union.
         assert_box_near(
             table.bbox.unwrap(),
             (99.75, 380.0, 400.5, 333.0),
@@ -7202,7 +7155,7 @@ mod tests {
             "the cluster bbox",
         );
         assert_eq!(table.rows.len(), 2);
-        // top group first (measured out2), padded to 3 with a None cell
+        // top group first, padded to 3 with a None cell
         assert_eq!(row_texts(&page, 0), vec!["T1", "T2", ""]);
         assert_box_near(
             table.rows[0].cells[0].bbox.unwrap(),
@@ -7225,18 +7178,13 @@ mod tests {
         );
     }
 
-    /// The A2 shape invariants, swept over every SERVED fixture here:
+    /// Table shape invariants, swept over every SERVED fixture here:
     /// `col_count` is the grid's column count and a row is never LONGER
-    /// than it (merges only shorten — and the measured pad shape keeps
-    /// length equality); every cell carries colspan/rowspan ≥ 1. The
-    /// colspan>1/rowspan>1 MERGE ITSELF is flagged (spec §6's "fixture
-    /// still to build"): six fixture shapes aimed at
-    /// `detect_merged_cells_visually`'s two triggers (a band with the
-    /// column rule missing; overflowing cell text) all either declined
-    /// detection or came back colspan-1 (probe out5/out6/out7) — the
-    /// pass-through fields are pinned == 1 so an engine bump that starts
-    /// merging cannot arrive silently, and the ragged case stays a
-    /// documented v2 fixture.
+    /// than it (merges only shorten — and the pad shape keeps length
+    /// equality); every cell carries colspan/rowspan ≥ 1. Visual cell
+    /// merging (`colspan > 1` / `rowspan > 1`) is not triggered by any of
+    /// these fixtures (the pass-through fields are pinned `== 1` so an
+    /// engine bump that starts merging cannot arrive silently).
     #[test]
     fn tables_the_shape_invariants_hold_on_every_served_fixture() {
         let served = [
@@ -7272,12 +7220,12 @@ mod tests {
         }
     }
 
-    /// The A6 cap: a page with more than the markdown lane's
+    /// Table-primitive cap: a page with more than the markdown lane's
     /// MAX_TABLE_EDGES (1500) table primitives skips detection —
-    /// `tables: []`, `tables_refused: true`, GEOMETRY INTACT (the A9
-    /// reading rule: true at rotation 0 names the cap, not frame
-    /// incoherence). 751 verticals + 751 horizontals = 1502 primitives;
-    /// the call completes (the cap's whole point: no O(E²) sweep).
+    /// `tables: []`, `tables_refused: true`, GEOMETRY INTACT (true at
+    /// rotation 0 distinguishes the cap from frame incoherence). 751
+    /// verticals + 751 horizontals = 1502 primitives; the call completes
+    /// (no O(E²) sweep).
     #[test]
     fn tables_above_the_primitive_cap_skip_detection_and_refuse() {
         let mut content = String::new();
@@ -7379,12 +7327,12 @@ mod tests {
         );
     }
 
-    /// A10's PDF-leg order, pinned: `open` (the encrypted door) precedes
-    /// the `pages=` normalization/validation, so an encrypted document
-    /// with a MALFORMED selection answers the encryption refusal first;
-    /// with the right password the range error is the answer; and an
-    /// unlocked document passes through to the entry (the geometry-only
-    /// fixture carries no tables).
+    /// Validation order: `open` (the encrypted door) precedes `pages=`
+    /// normalization/validation, so an encrypted document with a MALFORMED
+    /// selection answers the encryption refusal first; with the right
+    /// password the range error is the answer; and an unlocked document
+    /// passes through to the entry (the geometry-only fixture carries no
+    /// tables).
     #[test]
     fn tables_the_encrypted_door_precedes_the_pages_validation() {
         let locked = encrypted_pdf("torque", "owner-pw");
@@ -7401,12 +7349,11 @@ mod tests {
         assert!(entries[0].tables.is_empty() && !entries[0].tables_refused);
     }
 
-    /// The A6 content-failure law, pinned: a page whose content stream
-    /// fails to decode (the broken-Flate fixture) answers `tables: []`
-    /// with the geometry INTACT and `tables_refused` FALSE — the failure
-    /// is UNKNOWABLE (indistinguishable from a no-tables page, by
-    /// design): never an error, never a refusal the page's inputs cannot
-    /// support.
+    /// Content-failure policy: a page whose content stream fails to decode
+    /// (the broken-Flate fixture) answers `tables: []` with the geometry
+    /// INTACT and `tables_refused` FALSE — the failure is UNKNOWABLE
+    /// (indistinguishable from a no-tables page, by design): never an
+    /// error, never a refusal the page's inputs cannot support.
     #[test]
     fn tables_content_failures_are_empty_not_errors_and_not_refusals() {
         let junk = b"this is not zlib data, not even close";
@@ -7430,9 +7377,9 @@ mod tests {
         );
     }
 
-    /// The empty-entry law (A5, unchanged): a page whose box read fails
-    /// (no MediaBox) is a `geometry: None` entry with `tables: []` and
-    /// `tables_refused` false, its siblings intact.
+    /// Empty-entry law: a page whose box read fails (no MediaBox) is a
+    /// `geometry: None` entry with `tables: []` and `tables_refused` false,
+    /// its siblings intact.
     #[test]
     fn tables_an_unreadable_page_box_is_the_empty_entry() {
         let bytes = objects_pdf(&[
@@ -7465,13 +7412,12 @@ mod tests {
         );
     }
 
-    /// The A1 gate at unit level: the ruling table's every listed row
-    /// (A12's fail-closed default covers the unlisted ones — asserted as
-    /// refusals too), plus the unreadable-path-input row: a failed path
-    /// walk refuses from ANY rotation (no decision from an input you
-    /// couldn't read — pre-fix the failure read as "no rulings" and a
-    /// 90/270 all-mapped page was served Mapped with an unread path
-    /// input).
+    /// Frame-coherence gate at unit level: every coherent combination and
+    /// fail-closed refusal (including unlisted combinations), plus the
+    /// unreadable-path-input row: a failed path walk refuses from ANY
+    /// rotation (no decision from an input that could not be read —
+    /// otherwise a 90/270 all-mapped page would be served Mapped with an
+    /// unread path input).
     #[test]
     fn the_frame_gate_matches_the_ruling_table() {
         use Frame::{Incoherent, Mapped, Raw};
@@ -7492,9 +7438,9 @@ mod tests {
         // 180: all-mapped pathless serves; every rulings combination refuses
         assert_eq!(table_frame_gate(180, false, true, true, false), Mapped);
         assert_eq!(table_frame_gate(180, true, true, true, false), Incoherent);
-        // The A12 unreadable-input row: a failed path walk refuses at
-        // every rotation and every span combination — including the
-        // mapped-class combination the failure used to fall into.
+        // Unreadable-input row: a failed path walk refuses at every
+        // rotation and every span combination — including the mapped-class
+        // combination that would otherwise be served.
         assert_eq!(table_frame_gate(90, false, true, true, true), Incoherent);
         assert_eq!(table_frame_gate(180, false, true, true, true), Incoherent);
         assert_eq!(table_frame_gate(0, false, false, true, true), Incoherent);
@@ -7527,9 +7473,7 @@ mod tests {
         }
     }
 
-    // --- the page-labels probe (issue #207; the A1 ceiling, the R7 door
-    // --- comment; evidence: /tmp/opencode/probe modes labels/labelsoverflow
-    // --- over /tmp/opencode/fixtures/labels_*.pdf, the preserved oracle) ---
+    // --- page_labels tests (bounded label length, encrypted door) ---------
 
     /// The labels fixture builder (the Python suite's `pages_doc`
     /// pattern): `count` bare MediaBox-only pages, the catalog carrying
@@ -7550,13 +7494,10 @@ mod tests {
         objects_pdf(&refs)
     }
 
-    /// The full style matrix, every cell the spec pins, measured against
-    /// the engine on the probe fixtures (values identical there): the
-    /// three numbered styles with /St offsets and prefixes, prefix-only
-    /// (styleless), an unknown style NAME (styleless — the same law),
-    /// a NON-NAME `/S` (keeps the default Decimal — R5's measured
-    /// correction), `/St 0` and `/St -3` (default 1), and a UTF-16BE
-    /// prefix.
+    /// The full style matrix: the three numbered styles with /St offsets
+    /// and prefixes, prefix-only (styleless), an unknown style NAME
+    /// (styleless — the same law), a NON-NAME `/S` (keeps the default
+    /// Decimal), `/St 0` and `/St -3` (default 1), and a UTF-16BE prefix.
     #[test]
     fn page_labels_serve_the_style_matrix() {
         let cases: Vec<(&str, Vec<Option<&str>>)> = vec![
@@ -7602,7 +7543,7 @@ mod tests {
                 " /PageLabels << /Nums [0 << /S /X /P (p) >>] >>",
                 vec![Some("p"), Some("p")],
             ),
-            // /S present but NOT a name: the default Decimal SURVIVES (R5)
+            // /S present but NOT a name: the default Decimal SURVIVES
             (
                 " /PageLabels << /Nums [0 << /S 7 /P (p) >>] >>",
                 vec![Some("p1"), Some("p2")],
@@ -7636,9 +7577,9 @@ mod tests {
     /// The render arithmetic is u64 here, never
     /// [`PageLabelRange::format_label`]'s `u32 + u32`: a legal
     /// `/St 4294967294` renders through the wrap point without panic and
-    /// without the engine's release-wrap to `"0"` (the probe's
-    /// labelsoverflow mode measured PANIC in debug / `"0"` in release on
-    /// exactly these bytes). An over-u32 `/St` is the ENGINE's own
+    /// without the engine's release-wrap to `"0"` (where `u32 + u32` panics
+    /// in debug or wraps to `"0"` in release on these bytes). An over-u32
+    /// `/St` is the ENGINE's own
     /// truncation at parse (`as u32`), already applied before any render:
     /// 5000000000 reads back as 705032704, and the rendered numbers carry
     /// that truncated value (the ceiling comment: /St above u32::MAX is
@@ -7687,11 +7628,10 @@ mod tests {
 
     /// The bounded-label law, pinned on the render the bound exists for:
     /// a roman render past [`MAX_LABEL_CHARS`] (4 KiB) bounds OUT to
-    /// `None` for the page — never a truncated numeral, never the build
-    /// (the pre-fix render built one "m" per thousand of the value: a
-    /// legal /St 4294967294 materialized 4,294,967 chars PER PAGE, and
-    /// page_labels for EVERY page — 858,994,700 total chars, 1.67 GiB RSS
-    /// at 200 pages, measured). The boundary is exact: the largest value
+    /// `None` for the page — never a truncated numeral, never materializing
+    /// an unbounded string (one "m" per thousand of `/St 4294967294` would
+    /// materialize 4,294,967 chars PER PAGE — 858,994,700 total chars,
+    /// ~1.67 GiB RSS at 200 pages). The boundary is exact: the largest value
     /// the check admits renders in full (the m-run + a ≤12-char tail ≤
     /// the 4 KiB bound), the first refused value above it answers None;
     /// decimal/alpha (O(log n)) can never reach the bound.
@@ -7744,11 +7684,10 @@ mod tests {
     }
 
     /// The alpha style is bijective base-26 (no zero glyph): 26 is "Z",
-    /// 27 wraps to "AA" — pinned (R14). Roman is bounded at
-    /// [`MAX_LABEL_CHARS`] on the u64 render: 4000 is "mmmm" (the
-    /// engine's subtractive table, one "m" per thousand — values whose
-    /// run fits the bound render in full; see the bound's own test),
-    /// values past it bound out to None.
+    /// 27 wraps to "AA". Roman is bounded at [`MAX_LABEL_CHARS`] on the
+    /// u64 render: 4000 is "mmmm" (the engine's subtractive table, one "m"
+    /// per thousand — values whose run fits the bound render in full; see
+    /// the bound's own test), values past it bound out to None.
     #[test]
     fn page_labels_alpha_wraps_z_to_aa_and_roman_fits_the_bound() {
         let labels = page_labels(
@@ -7782,8 +7721,7 @@ mod tests {
     /// start_page ≤ i", so two ranges sharing a start page resolve to the
     /// LAST in traversal order — within one /Nums array ("second" beats
     /// "first") and across a /Kids split ("kid" beats "root"; root /Nums
-    /// is traversed before the kids). Measured on the probe fixtures
-    /// (labels_dup_start / labels_dup_kids).
+    /// is traversed before the kids).
     #[test]
     fn page_labels_duplicate_start_page_last_in_traversal_wins() {
         let labels = page_labels(
@@ -7818,9 +7756,8 @@ mod tests {
     /// The hard-error class maps to all-None (the documented masking —
     /// the content-read-failure law), NOT a raise and NOT a partial list:
     /// a non-dict /PageLabels, a non-dict label entry, and a non-dict
-    /// /Kids MEMBER (R5's correction: the Kids member is a hard extract
-    /// error, not a degrade; the same all-None list as "no tree" — the
-    /// indistinguishability is the pinned contract).
+    /// /Kids MEMBER (a hard extract error, not a degrade; the same all-None
+    /// list as "no tree" — the indistinguishability is the pinned contract).
     #[test]
     fn page_labels_hard_errors_are_masked_to_all_none() {
         // /PageLabels an integer
@@ -7845,8 +7782,8 @@ mod tests {
 
     /// A prefix that fails to decode is silently lost (unmapped
     /// PDFDocEncoding bytes dropped, invalid UTF-16 → None): with `/S`
-    /// absent the page answers `Some("")` (styleless + no prefix — R13's
-    /// law), with a style it answers the bare number.
+    /// absent the page answers `Some("")` (styleless + no prefix), with a
+    /// style it answers the bare number.
     #[test]
     fn page_labels_undecodable_prefix_is_silently_lost() {
         // invalid UTF-16: the BOM says UTF-16BE, the units are lone surrogates
@@ -7969,11 +7906,10 @@ mod tests {
     }
 
     /// The encrypted-with-`/PageLabels` fixture: a 6-page R2/V1 document
-    /// whose catalog carries the probe's numbering tree with the two
-    /// prefixes (`A-`, `cover`) RC4-encrypted as real string objects
-    /// under the (user-password) file key — the three-way door pin's
-    /// bytes (the pypdf-written fixture saltes per call, so the pin is
-    /// hand-built, byte-deterministic like every fixture here).
+    /// whose catalog carries a numbering tree with two prefixes (`A-`,
+    /// `cover`) RC4-encrypted as real string objects under the
+    /// (user-password) file key — the three-way door pin's bytes (hand-built
+    /// and byte-deterministic like every fixture here).
     fn encrypted_labels_pdf(user_pw: &str, owner_pw: &str) -> Vec<u8> {
         const ID0: [u8; 16] = [0x71; 16];
         let owner_value = r2_owner_value(owner_pw.as_bytes());
@@ -8030,14 +7966,13 @@ mod tests {
         out
     }
 
-    /// The encrypted-with-labels fixture three ways (R7/A3): a
-    /// user-locked document raises the DOOR error (no answer at all —
-    /// the extractor engine-side is not auth-gated and would return
-    /// ciphertext prefixes on it, measured on the probe's sec_labels
-    /// fixture: `Èu1`; open() is the ONLY gate, so ciphertext can never
-    /// surface through this probe), a wrong password raises its own
-    /// error, and an owner-password-only document authenticates at open
-    /// and renders the DECRYPTED prefixes.
+    /// Encrypted-with-labels fixture three ways: a user-locked document
+    /// raises the DOOR error (no answer at all — the extractor engine-side
+    /// is not auth-gated and would otherwise return ciphertext prefixes
+    /// like `Èu1`; `open()` is the ONLY gate, so ciphertext can never
+    /// surface here), a wrong password raises its own error, and an
+    /// owner-password-only document authenticates at open and renders the
+    /// DECRYPTED prefixes.
     #[test]
     fn page_labels_on_the_encrypted_fixture_three_ways() {
         let user_locked = encrypted_labels_pdf("torque", "owner-pw");
@@ -8065,10 +8000,8 @@ mod tests {
         assert_eq!(page_labels(owner_only, Some("")).unwrap(), labels);
     }
 
-    // --- the pdf_security probe (issue #208; the R1 uniformity, the R3
-    // --- capture, the F16-scoped door agreement; evidence:
-    // --- /tmp/opencode/probe modes sec/sec-seq/secpolicy over
-    // --- /tmp/opencode/fixtures/sec_*.pdf) --------------------------------
+    // --- pdf_security tests (uniform reporting, empty-password capture,
+    // --- door agreement) --------------------------------------------------
 
     /// The malformed-`/Encrypt` fixture builder: a valid two-page
     /// document whose trailer names an /Encrypt dict of the given
@@ -8107,10 +8040,10 @@ mod tests {
         out
     }
 
-    /// The four-field matrix over the nine cells (spec §3): every cell
-    /// pinned, NONE raising — a wrong password is reported, a locked
-    /// document with no password reports, and the owner-only + wrong
-    /// password trap cell (`{true, false, Some, true}`) is named here.
+    /// The four-field matrix over the nine cells: every cell pinned, NONE
+    /// raising — a wrong password is reported, a locked document with no
+    /// password reports, and the owner-only + wrong password trap cell
+    /// (`{true, false, Some, true}`) is covered here.
     #[test]
     fn security_reports_the_nine_cell_matrix() {
         let user_locked = encrypted_pdf("torque", "owner-pw");
@@ -8217,8 +8150,8 @@ mod tests {
     /// The conflation cells: a malformed `/Encrypt` dict, an unsupported
     /// `/V`, and (child-process) a policy denial all report the SAME
     /// `{true, false, None, false}` — with or without a supplied
-    /// password (R1's uniformity: the report must not depend on the
-    /// caller's password choice; the pre-R1 pass raised exactly there).
+    /// password (uniformity: the report must not depend on the caller's
+    /// password choice).
     #[test]
     fn security_conflation_cells_report_identically_with_or_without_a_password() {
         // the empty /Encrypt dict (missing /Filter /O /U)
@@ -8340,10 +8273,10 @@ mod tests {
         );
     }
 
-    /// The door-agreement property, scoped to THIS fixture matrix (F16:
-    /// the `==` is a claim about these fixtures, not a law — a malformed
-    /// page tree breaks the converse): the geometry probe raises exactly
-    /// when the security report says the call held no working
+    /// The door-agreement property, scoped to THIS fixture matrix (this
+    /// `==` is a claim about these fixtures, not a universal law — a
+    /// malformed page tree breaks the converse): `page_geometry` raises
+    /// exactly when the security report says the call held no working
     /// credentials. Booleans only, and both password spellings (None and
     /// "") on every cell — "" takes the door's did-not-unlock branch
     /// while None takes the no-password one, and the agreement holds
@@ -8374,9 +8307,7 @@ mod tests {
         }
     }
 
-    // --- the page_images probe (issue #205; the F1 byte-source ruling,
-    // --- the R7 caps, the R8 honesty laws; measured against the
-    // --- preserved probe artifacts /tmp/opencode/probe-pc/) ---------------
+    // --- page_images tests (byte sources, size caps, honesty laws) --------
 
     /// An image XObject stream object: the caller's dict fragment after
     /// /Length, and the payload bytes.
@@ -8419,9 +8350,9 @@ mod tests {
         objects_pdf(&refs)
     }
 
-    /// A 2×2 RGB FlateDecode fixture (all-black samples): the R25 pin's
-    /// "plain 8-bpc image" — `samples_are_raw` stays TRUE (nothing
-    /// transformed the buffer) and the decode yields 12 bytes.
+    /// A 2×2 RGB FlateDecode fixture (all-black samples): plain 8-bpc image
+    /// where `samples_are_raw` stays TRUE (nothing transformed the buffer)
+    /// and the decode yields 12 bytes.
     fn flate_2x2_rgb() -> Vec<u8> {
         images_pdf(
             "q 100 0 0 100 50 600 cm /Im1 Do Q",
@@ -8434,9 +8365,8 @@ mod tests {
         )
     }
 
-    /// The red 1×1 image drawn at CTM [100 0 0 100 200 200] — the probe's
-    /// P5 fixture shape (`image_pdf`, reused): sub-8px, so
-    /// `extract_images` would silently drop it.
+    /// The red 1×1 image drawn at CTM [100 0 0 100 200 200] (`image_pdf`,
+    /// reused): sub-8px, so `extract_images` would silently drop it.
     fn red_1x1_pdf(page_extras: &str) -> Vec<u8> {
         images_pdf(
             "q 100 0 0 100 200 200 cm /Im1 Do Q",
@@ -8449,9 +8379,9 @@ mod tests {
         )
     }
 
-    /// The probe's fake JPEG 2000 codestream: the 12-byte JP2 signature
-    /// box plus junk (a "file" no tool can decode — the container bytes
-    /// are the point, not the pixels).
+    /// Synthetic JPEG 2000 codestream: the 12-byte JP2 signature box plus
+    /// junk (a "file" no tool can decode — the container bytes are the
+    /// point, not the pixels).
     fn jp2_signature_bytes() -> Vec<u8> {
         let mut v = JP2_SIGNATURE_BOX.to_vec();
         v.extend_from_slice(b"junk-that-is-not-a-real-codestream");
@@ -8464,10 +8394,9 @@ mod tests {
     /// per-object keys (ISO 32000-1 §7.6.3.2's one-pass key derivation:
     /// MD5(file_key ‖ obj# 3LE ‖ gen# 2LE), truncated to min(n+5, 16) =
     /// 10 bytes at RC4-40's n=5) — the shape pdf_oxide's own decrypt
-    /// undoes (the probe's enc.pdf: decode() answered `ff d8 ff e0`
-    /// where raw_compressed_bytes answered ciphertext). Object
-    /// numbering: catalog 1, pages 2, page 3, image 4, content 5,
-    /// /Encrypt 6.
+    /// undoes (`decode()` returns plaintext `ff d8 ff e0` where
+    /// `raw_compressed_bytes` returns ciphertext). Object numbering:
+    /// catalog 1, pages 2, page 3, image 4, content 5, /Encrypt 6.
     fn encrypted_image_pdf(
         user_pw: &str,
         owner_pw: &str,
@@ -8546,11 +8475,11 @@ mod tests {
             .remove(0)
     }
 
-    /// T1 preserved for bytes (the anti-extract_images pin, R25's raw
-    /// flag included): the 1×1 red image the handle listed DECODES — in
-    /// both decode modes — to `Raw { pixels: [255, 0, 0], RGB,
-    /// samples_are_raw: true }` (true: nothing transformed this buffer —
-    /// 8 bpc, no /Decode, a representable space; the COMMON case, R25).
+    /// Unfiltered handles preserved for bytes (anti-`extract_images` pin,
+    /// `samples_are_raw` flag included): the 1×1 red image the handle
+    /// listed DECODES — in both decode modes — to `Raw { pixels: [255, 0,
+    /// 0], RGB, samples_are_raw: true }` (true: nothing transformed this
+    /// buffer — 8 bpc, no /Decode, a representable space; the COMMON case).
     #[test]
     fn images_the_one_by_one_image_decodes_in_both_modes() {
         for decode in [ImageDecode::Container, ImageDecode::Pixels] {
@@ -8618,9 +8547,9 @@ mod tests {
         assert_eq!(images.images[1].paint_order, 1);
     }
 
-    /// Paint-order stability across opens (R12's determinism pin): two
-    /// separate opens reproduce the same (page_index, paint_order)
-    /// sequence — the identity key is a function of (bytes, page).
+    /// Paint-order stability across opens: two separate opens reproduce the
+    /// same `(page_index, paint_order)` sequence — the identity key is a
+    /// function of `(bytes, page)`.
     #[test]
     fn images_paint_order_is_stable_across_opens() {
         let bytes = images_pdf(
@@ -8641,14 +8570,12 @@ mod tests {
         assert_eq!(identity(ImageDecode::Pixels), [0, 1]);
     }
 
-    /// The DCT container passthrough (F1's byte source): a garbage
-    /// /DCTDecode payload (R19 — byte identity cannot prove "never
-    /// parsed", but a PARSED one-byte JPEG would error) comes back as
-    /// `Container { Jpeg }` with the stream's own bytes, in both decode
-    /// modes; and for a bare DCT chain the container bytes are
-    /// byte-identical to raw_compressed_bytes() on an unencrypted file
-    /// (measured on the probe's 301-byte JPEG: 301 == 301, both
-    /// `FF D8 FF E0`, decode() never parsing the JPEG).
+    /// The DCT container passthrough: a garbage `/DCTDecode` payload (byte
+    /// identity cannot prove "never parsed", but a PARSED four-byte JPEG
+    /// would error) comes back as `Container { Jpeg }` with the stream's
+    /// own bytes, in both decode modes; and for a bare DCT chain the
+    /// container bytes are byte-identical to `raw_compressed_bytes()` on an
+    /// unencrypted file (`decode()` never parsing the JPEG).
     #[test]
     fn images_dct_container_is_the_stream_bytes_verbatim() {
         let payload: &[u8] = b"\xFF\xD8\xFF\xE0";
@@ -8678,8 +8605,8 @@ mod tests {
             assert_eq!(entry.filters, ["DCTDecode"]);
         }
         // Byte identity with raw_compressed_bytes at the same cost —
-        // unencrypted only (R1: on an encrypted PDF that path serves
-        // ciphertext; the encrypted pin below).
+        // unencrypted only (on an encrypted PDF that path serves
+        // ciphertext; see the encrypted pin below).
         let doc = PdfDocument::from_bytes(bytes).unwrap();
         let handle = &doc.page_image_handles(0).unwrap()[0];
         assert_eq!(handle.raw_compressed_bytes().unwrap(), payload.to_vec());
@@ -8690,10 +8617,9 @@ mod tests {
         }
     }
 
-    /// The encrypted DCT pin (R1, the draft's raw-bytes Container mode
-    /// fails exactly here): an unlocked RC4-40 PDF's DCT container comes
-    /// from decode() DECRYPTED — `ff d8`, the real JPEG's own bytes —
-    /// never the ciphertext raw_compressed_bytes() serves.
+    /// Encrypted DCT pin: an unlocked RC4-40 PDF's DCT container comes from
+    /// `decode()` DECRYPTED — `ff d8`, the real JPEG's own bytes — never
+    /// the ciphertext `raw_compressed_bytes()` serves.
     #[test]
     fn images_encrypted_dct_container_is_decrypted() {
         let jpeg: &[u8] = b"\xFF\xD8\xFF\xE0rest-of-a-notional-jpeg";
@@ -8731,13 +8657,12 @@ mod tests {
         }
     }
 
-    /// The F1 encrypted-JPX refusal: a bare [/JPXDecode] image in an
-    /// encrypted PDF — its container bytes would be CIPHERTEXT (R1) and
-    /// the shipped build cannot decode the filter (R2) — is refused with
-    /// the typed `Unsupported` arm that carries the engine's
-    /// feature-naming string verbatim AND names the encrypted-document
-    /// cause. The refusal IS the ciphertext pin: no raw bytes ride the
-    /// surface.
+    /// Encrypted-JPX refusal: a bare `[/JPXDecode]` image in an encrypted
+    /// PDF — its raw stream bytes would be CIPHERTEXT and the shipped build
+    /// cannot decode the filter — is refused with the typed `Unsupported`
+    /// arm that carries the engine's feature-naming string verbatim AND
+    /// names the encrypted-document cause. The refusal IS the ciphertext
+    /// pin: no raw bytes ride the surface.
     #[test]
     fn images_encrypted_jpx_container_is_refused_naming_the_cause() {
         let bytes = encrypted_image_pdf(
@@ -8761,7 +8686,7 @@ mod tests {
         .remove(0);
         match &entry.data {
             ImageBytes::Error(ImageDataError::Unsupported(message)) => {
-                // Build-conditional, per R2: the SHIPPED build refuses
+                // Build-conditional: the SHIPPED build refuses
                 // with the engine's feature-naming string verbatim (the
                 // Python suite pins it against the built wheel); a
                 // feature build reaching this branch carries its own
@@ -8779,13 +8704,13 @@ mod tests {
         }
     }
 
-    /// The JP2/J2K sniff discrimination (F1, R5): a bare [/JPXDecode]
-    /// stream on an UNENCRYPTED document serves its container — the
-    /// 12-byte JP2 signature box → `Jp2`, the SOC marker →
-    /// `J2kCodestream`, neither → the typed `Decode` error (never a file
-    /// no tool can open). In Pixels mode the same image is the engine's
-    /// own classification: the shipped build's `Unsupported` verbatim
-    /// (R2 — the sniff is the CONTAINER mode's path).
+    /// JP2/J2K sniff discrimination: a bare `[/JPXDecode]` stream on an
+    /// UNENCRYPTED document serves its container — the 12-byte JP2
+    /// signature box → `Jp2`, the SOC marker → `J2kCodestream`, neither →
+    /// the typed `Decode` error (never a file no tool can open). In Pixels
+    /// mode the same image is the engine's own classification: the shipped
+    /// build's `Unsupported` verbatim (the sniff is the CONTAINER mode's
+    /// path).
     #[test]
     fn images_bare_jpx_serves_its_container_by_sniff() {
         let jpx_dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
@@ -8837,11 +8762,10 @@ mod tests {
             other => panic!("expected the sniff's Decode error, got {other:?}"),
         }
         // Pixels mode: the engine's own classification — on the SHIPPED
-        // build the Unsupported verbatim (R2's feature gate), on a
+        // build the Unsupported verbatim (feature-gated), on a
         // `jpeg2000`-feature build the decode attempt's own answer (a
         // valid codestream would be Raw; this fake's is the engine's
-        // decode error). Either way TYPED, never silent (R2's rule for
-        // the build-conditional arm).
+        // decode error). Either way TYPED, never silent.
         let entry = first_image(
             images_pdf(
                 "q 100 0 0 100 50 600 cm /Im1 Do Q",
@@ -8862,7 +8786,7 @@ mod tests {
         }
     }
 
-    /// The caps (R7): the 20000×20000 estimate (1.2 GB RGB) refuses
+    /// Size caps: the 20000×20000 estimate (1.2 GB RGB) refuses
     /// BEFORE the decode with `SizeCap{scope: Image, …}` — the corrupt
     /// deflate body is the discriminator that needs no timing (a fired
     /// arithmetic check answers SizeCap; a labouring engine would answer
@@ -8870,8 +8794,8 @@ mod tests {
     /// own Decode error shows the labour was then spent); the CALL
     /// budget refuses the second image after the first decoded (the
     /// first stands, the second typed); and a 100 MP JPEG whose
-    /// container is small is SERVED (the draft formula's DCT blindness,
-    /// pinned).
+    /// container is small is SERVED (using the container size rather than
+    /// `w×h×components`).
     #[test]
     fn images_caps_refuse_as_typed_entries_before_the_labour() {
         let huge = image_xobject(
@@ -8971,7 +8895,7 @@ mod tests {
         ));
 
         // A 100 MP DCT whose container is small: SERVED as a container —
-        // the estimate is the container's own size (the draft's
+        // the estimate is the container's own size (a naive
         // w×h×components formula would have refused it).
         let megapix = images_pdf(
             "q 100 0 0 100 50 600 cm /Im1 Do Q",
@@ -8994,19 +8918,17 @@ mod tests {
 
     /// The caps bind on ACTUAL bytes (the estimate is advisory): a
     /// Flate→DCT chain is applied innermost-first, so the container the
-    /// DCT arm returns is the INFLATED stream — the measured probe shape
-    /// is 3,898 stored bytes → 4,000,000 container bytes. The estimate
-    /// reads the STORED size and sails under `max_image_bytes=1_000_000`;
-    /// the post-decode actual check refuses the RESULT as
-    /// `SizeCap{scope: Image, needed: actual}` before the bytes enter the
-    /// payload (the pre-fix behavior served the 4 MB container — and at
-    /// the documented 512 MiB/call budget, three such images from one
-    /// 584 KB PDF served 572 MiB, the pre-check having seen estimates
-    /// only).
+    /// DCT arm returns is the INFLATED stream (e.g. a few KB stored →
+    /// 4,000,000 container bytes). The estimate reads the STORED size and
+    /// sails under `max_image_bytes=1_000_000`; the post-decode actual
+    /// check refuses the RESULT as `SizeCap{scope: Image, needed: actual}`
+    /// before the bytes enter the payload (without the post-decode check,
+    /// the 4 MB container — and multiple inflating images past the 512 MiB
+    /// call budget — would be served unchecked).
     #[test]
     fn images_the_actual_bytes_refuse_when_the_estimate_under_estimates() {
         // A 4,000,000-byte JPEG-shaped container (magic + filler),
-        // deflated to a few KB of stored stream — the probe's shape.
+        // deflated to a few KB of stored stream.
         let mut container = Vec::with_capacity(4_000_000);
         container.extend_from_slice(b"\xff\xd8\xff\xe0");
         container.resize(4_000_000, 0x42);
@@ -9023,8 +8945,7 @@ mod tests {
             )],
         );
         // The container mode: the inflated container is refused on ACTUAL
-        // (the estimate read the stored bytes and passed; the override is
-        // 1,000,000 — the measured probe's own knob).
+        // (the estimate read the stored bytes and passed; cap 1,000,000).
         let entry = page_images(
             bytes.clone(),
             None,
@@ -9078,10 +8999,9 @@ mod tests {
     /// The call budget is a decode-time budget on ACTUALS: the pure
     /// refusal arithmetic (`actual_size_cap`) — over the per-image cap →
     /// Image scope; over the call budget once spent accumulates → Call
-    /// scope naming `spent + actual`. (The end-to-end cumulative
-    /// measurement — three inflating images from one small PDF serving
-    /// past budget pre-fix — is the subprocess cell's job:
-    /// test_documents_hardening.py.)
+    /// scope naming `spent + actual`. (The end-to-end cumulative check —
+    /// three inflating images from one small PDF — lives in
+    /// `test_documents_hardening.py`.)
     #[test]
     fn images_the_call_budget_refuses_on_actuals() {
         // Per-image: the actual over the cap wins the scope.
@@ -9108,16 +9028,13 @@ mod tests {
         assert!(actual_size_cap(1_000, 1_000_000, 0).is_none());
     }
 
-    /// The estimate's multiply is saturating (the unchecked-multiply
-    /// finding): 2^31 × 2^31 dims on DeviceCMYK (×4 components)
-    /// overflowed u64 pre-fix — the wrap landed the estimate at ≈0, no
-    /// SizeCap ever fired, and the decode itself answered (a decode
-    /// error in release; a panic in debug builds, surfaced as
-    /// InvalidPdf). Post-fix the product saturates to `u64::MAX`, which
-    /// no cap can admit: the typed Image-scope SizeCap with
-    /// `needed_bytes = u64::MAX`. The RGB twin (×3) does not overflow:
-    /// the same fixture pins the sane-multiply refusal with the exact
-    /// product.
+    /// Estimate multiplication is saturating: `2^31 × 2^31` dims on
+    /// `DeviceCMYK` (×4 components) would overflow `u64` under unchecked
+    /// multiplication (wrapping to ≈0 so no `SizeCap` fires in release, or
+    /// panicking in debug). Saturating multiplication clamps to `u64::MAX`,
+    /// which no cap can admit: the typed Image-scope `SizeCap` with
+    /// `needed_bytes = u64::MAX`. The RGB twin (×3) does not overflow and
+    /// pins the exact product.
     #[test]
     fn images_estimate_multiplication_saturates_never_wraps() {
         let cmyk = image_xobject(
@@ -9166,9 +9083,8 @@ mod tests {
     }
 
     /// The ~96 MiB 600-dpi letter-size RGB scan (5100×6600×3 =
-    /// 100,980,000 bytes) is SERVED under the 256 MiB cap (R7: the
-    /// draft's 64 MiB cap refused every such scan) — the samples are
-    /// zeros, so the fixture is small and the decode's 96 MiB buffer is
+    /// 100,980,000 bytes) is SERVED under the 256 MiB cap — the samples
+    /// are zeros, so the fixture is small and the decode's 96 MiB buffer is
     /// the point.
     #[test]
     fn images_a_six_hundred_dpi_letter_scan_estimate_is_served() {
@@ -9229,13 +9145,12 @@ mod tests {
         assert_eq!(page.images[1].filters, ["FlateDecode"]);
     }
 
-    /// The CCITT honesty law (R10/F6): the packed codestream is served
-    /// VERBATIM (measured: decode() returns the input bytes, in == out),
-    /// `samples_are_raw` true (the buffer was never touched), and the
-    /// payload carries ALL SEVEN CcittParams fields — without them the
-    /// consumer could not decode the packed stream at all (no PDF to
-    /// read /DecodeParms from; a G4 vs G3 stream is not even tellable
-    /// apart).
+    /// CCITT honesty law: the packed codestream is served VERBATIM
+    /// (`decode()` returns the input bytes, in == out), `samples_are_raw`
+    /// true (the buffer was never touched), and the payload carries ALL
+    /// SEVEN `CcittParams` fields — without them the consumer could not
+    /// decode the packed stream at all (no PDF to read `/DecodeParms` from;
+    /// a G4 vs G3 stream is not even tellable apart).
     #[test]
     fn images_ccitt_serves_the_packed_stream_and_all_seven_params() {
         let payload: &[u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08";
@@ -9280,16 +9195,15 @@ mod tests {
         }
     }
 
-    /// The R25/Indexed/16-bit payload laws (R6's self-describing buffer):
-    /// the 2×2 RGB Flate image keeps `samples_are_raw: true` (12 bytes);
-    /// an Indexed image's buffer is the EXPANDED palette RGB (192 bytes
-    /// from 64 index samples, `samples_are_raw: false`, the entry's
-    /// dictionary bpc stays 8); a 16-bit image's buffer is the REDUCED
-    /// 8-bit one (4 bytes, the payload's bpc 8 where the entry's
-    /// dictionary says 16 — R22's two-bpcs law).
+    /// Self-describing payload laws (raw 8-bpc / Indexed / 16-bit): the
+    /// 2×2 RGB Flate image keeps `samples_are_raw: true` (12 bytes); an
+    /// Indexed image's buffer is the EXPANDED palette RGB (192 bytes from
+    /// 64 index samples, `samples_are_raw: false`, the entry's dictionary
+    /// bpc stays 8); a 16-bit image's buffer is the REDUCED 8-bit one (4
+    /// bytes, the payload's bpc 8 where the entry's dictionary says 16).
     #[test]
     fn images_the_payload_describes_itself() {
-        // plain 8-bpc: the R25 common case
+        // plain 8-bpc: the common raw-samples case
         let entry = first_image(flate_2x2_rgb(), ImageDecode::Pixels);
         match &entry.data {
             ImageBytes::Raw {
@@ -9366,11 +9280,12 @@ mod tests {
         }
     }
 
-    /// R8's honesty cells: a missing /ColorSpace reports the engine's
-    /// `DeviceRGB` DEFAULT with `color_space_declared: false` (the guess,
-    /// marked — the decode fails on that same dictionary), and a declared
-    /// DeviceRGB verifies true on a decoded entry (a decode re-parses
-    /// /ColorSpace and cannot succeed on the defaulted dictionary).
+    /// Color-space verification honesty: a missing `/ColorSpace` reports
+    /// the engine's `DeviceRGB` DEFAULT with `color_space_declared: false`
+    /// (unverified — the decode fails on that same dictionary), and a
+    /// declared `DeviceRGB` verifies true on a decoded entry (a decode
+    /// re-parses `/ColorSpace` and cannot succeed on the defaulted
+    /// dictionary).
     #[test]
     fn images_the_device_rgb_fallback_is_flagged() {
         let missing = images_pdf(
@@ -9404,7 +9319,7 @@ mod tests {
         assert!(decoded.color_space_declared);
     }
 
-    /// The transform leg (test 7): page_images' bbox == page_layout's
+    /// Transform consistency: `page_images`'s bbox == `page_layout`'s
     /// images' bbox elementwise across the 4-angle × crop matrix — the
     /// same enumeration through the same one forward rule.
     #[test]
@@ -9433,7 +9348,7 @@ mod tests {
         }
     }
 
-    /// The empty laws (test 8): a content-parse-failure page is
+    /// Empty and selection laws: a content-parse-failure page is
     /// `images: []` with the geometry intact (the engine's
     /// empty-on-error law — never an error), and the `pages=`
     /// normalization's parallel-output law: `pages=[1, 0]` reorders the
@@ -9509,13 +9424,12 @@ mod tests {
         assert_eq!(entry.data, ImageBytes::NotRequested);
     }
 
-    // --- the page_text_chars probe (issue #206; the R4 mirror fix, the
-    // --- R9 mirrored predicate, the R14 oracle discipline) ----------------
+    // --- page_text_chars tests (rotated-span unmapping, measured-flag
+    // --- predicate, differential oracle) ----------------------------------
 
-    /// The TJ-kerning fixture (the probe's measured one): 24pt "Wide"
-    /// drawn as `[(W) -120 (i) -120 (de)]` at (72, 700) — the kerning
-    /// rides char_widths, the stamping aligns, so the chars are the
-    /// MEASURED arm.
+    /// TJ-kerning fixture: 24pt "Wide" drawn as `[(W) -120 (i) -120 (de)]`
+    /// at (72, 700) — the kerning rides `char_widths`, the stamping aligns,
+    /// so the chars take the MEASURED arm.
     fn tj_wide_pdf(page_extras: &str) -> Vec<u8> {
         layout_pdf(
             "BT /F1 24 Tf 72 700 Td [(W) -120 (i) -120 (de)] TJ ET",
@@ -9523,14 +9437,13 @@ mod tests {
         )
     }
 
-    /// The §2.6-3 differential harness: the surface's chars against
-    /// `extract_chars`' origins — the same §9.4.4 model on an unrotated,
-    /// uncropped, single-line fixture (R14's oracle-validity statement:
-    /// sound as a MEASUREMENT oracle here, never as the surface's basis).
-    /// The measured arm pins BIT-EQUAL (the stamped offsets ARE the
-    /// oracle's origin_x by construction); the unmeasured arm accumulates
-    /// the drift for the zero-drift guard (measured 0.000 on every probe
-    /// fixture — the engine folds Tc/Tw/Tz/TJ into `char_widths`).
+    /// Differential harness: the surface's chars against `extract_chars`'
+    /// origins — the same ISO 32000 §9.4.4 model on an unrotated,
+    /// uncropped, single-line fixture (sound as a measurement oracle here,
+    /// never as the surface's basis). The measured arm pins BIT-EQUAL (the
+    /// stamped offsets ARE the oracle's `origin_x` by construction); the
+    /// unmeasured arm accumulates drift for the zero-drift guard (0.000 on
+    /// these fixtures — the engine folds Tc/Tw/Tz/TJ into `char_widths`).
     fn drift_against_oracle(bytes: Vec<u8>) -> (usize, usize, f32) {
         // (surface chars, measured chars, max unmeasured drift)
         let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
@@ -9559,7 +9472,7 @@ mod tests {
         (page.chars.len(), measured, drift)
     }
 
-    /// The R14 oracle pins, swept over the width-bookkeeping fixtures
+    /// Differential oracle pins, swept over the width-bookkeeping fixtures
     /// (TJ kerning, Tc 5, Tw 10, Tz 150, a Tm jump — all rotation-0,
     /// no crop): the measured arm bit-equal, the unmeasured arm's
     /// zero-drift guard (the engine folds the adjustments into
@@ -9582,16 +9495,14 @@ mod tests {
             assert!(measured > 0 || drift == 0.0, "{content}: drift {drift}");
             assert_eq!(drift, 0.0, "{content}: the zero-drift guard");
         }
-        // The TJ fixture specifically: the measured arm is what the probe
-        // measured (stamped offsets).
+        // The TJ fixture specifically takes the measured (stamped offsets) arm.
         let (_, measured, _) = drift_against_oracle(tj_wide_pdf(""));
         assert_eq!(measured, 4, "the TJ fixture's span is stamped");
     }
 
     /// The TJ golden, in full: the four chars' boxes at the stamped
-    /// origins (72.0, 97.536, 105.744, 119.088 — the probe's measured
-    /// offsets), each box's height 24 (the D2 pin, per char), y the
-    /// baseline.
+    /// origins (72.0, 97.536, 105.744, 119.088), each box's height 24
+    /// (the font size, per char), y the baseline.
     #[test]
     fn chars_the_tj_fixture_golden() {
         let page = page_text_chars(tj_wide_pdf(""), None, None, "pdf")
@@ -9610,15 +9521,14 @@ mod tests {
             assert!(char_box.x_measured);
             assert_eq!(char_box.wmode, 0);
         }
-        // every box height == the font size (the D2 pin, per char)
+        // every box height == the font size, per char
         assert!(page.chars.iter().all(|c| c.bbox.3 == 24.0));
     }
 
-    /// THE JOIN LAW (§2.3): for every span, the chars' concat IS the
-    /// span's text — EXACTLY, across two opens (both sides iterate
-    /// `span.text.chars()` over the same deterministic parse) — and the
-    /// span-constant flags hold per span (R9's pin), with
-    /// `index_in_span` the code-point order.
+    /// The join law: for every span, the chars' concat IS the span's text
+    /// — EXACTLY, across two opens (both sides iterate `span.text.chars()`
+    /// over the same deterministic parse) — and the span-constant flags
+    /// hold per span, with `index_in_span` in code-point order.
     #[test]
     fn chars_join_the_span_texts_exactly_across_two_opens() {
         let bytes = layout_pdf(
@@ -9661,14 +9571,13 @@ mod tests {
             .collect()
     }
 
-    /// The render-anchored CHAR oracle (§2.6-2, R18's caveats): a plain
-    /// fixture (no text_rise — `to_chars` puts every glyph at
-    /// `span.bbox.y`, so a super/sub span's ink is not in its char
-    /// boxes), cap-height glyphs ('H', no descender/italic overhang),
-    /// 72 dpi. For each angle × {no crop, crop}, the single char's
-    /// advance box contains the rendered ink; the (72, 700) "Hello"
-    /// baseline pins 'H''s box x at 72.0 ± 0.5 and every box's height at
-    /// 24.0 per char.
+    /// Render-anchored CHAR oracle: a plain fixture (no `text_rise` —
+    /// `to_chars` puts every glyph at `span.bbox.y`, so a super/sub span's
+    /// ink is not in its char boxes), cap-height glyphs ('H', no
+    /// descender/italic overhang), 72 dpi. For each angle × {no crop,
+    /// crop}, the single char's advance box contains the rendered ink; the
+    /// (72, 700) "Hello" baseline pins 'H''s box x at 72.0 ± 0.5 and every
+    /// box's height at 24.0 per char.
     #[test]
     fn chars_land_where_the_render_draws_the_ink_across_the_angle_crop_matrix() {
         let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
@@ -9701,7 +9610,7 @@ mod tests {
             }
         }
         // The (72, 700) "Hello" golden: 'H' box x starts at 72.0 ± 0.5,
-        // every box's height == 24.0 (the D2 pin, per char).
+        // every box's height == 24.0 (font size, per char).
         let bytes = layout_pdf("BT /F1 24 Tf 72 700 Td (Hello) Tj ET", "");
         let page = page_text_chars(bytes, None, None, "pdf").unwrap().remove(0);
         assert_eq!(page.chars.len(), 5);
@@ -9709,14 +9618,14 @@ mod tests {
         assert!(page.chars.iter().all(|c| c.bbox.3 == 24.0));
     }
 
-    /// THE R4 MIRROR FIX, per-char ink pin (the 180 page — the union pin
-    /// cannot see the mirroring): on a /Rotate 180 page the glyph order
-    /// runs right-to-left in the displayed frame, so the FIXED chars'
-    /// boxes strictly DECREASE in x along the run, the whole-word ink's
-    /// RIGHT edge lands in the FIRST char's box ('W' — pre-fix it sat at
-    /// the LEFT edge: the ~35 pt mirrored displacement, measured span
-    /// (479.568, 68, 60.432, 24), 'W' box x 479.568, ink x 514.464), and
-    /// the union of the char boxes still equals the mapped span box.
+    /// Rotated-span unmapping per-char ink pin (the 180 page — the union
+    /// pin cannot see mirroring): on a `/Rotate 180` page the glyph order
+    /// runs right-to-left in the displayed frame, so the unmapped-then-
+    /// forward-mapped char boxes strictly DECREASE in x along the run, the
+    /// whole-word ink's RIGHT edge lands in the FIRST char's box ('W' —
+    /// without unmapping it would sit at the LEFT edge, ~35 pt displaced:
+    /// span (479.568, 68, 60.432, 24), 'W' box x 479.568 vs ink x 514.464),
+    /// and the union of the char boxes still equals the mapped span box.
     #[test]
     fn chars_on_a_180_page_run_right_to_left_with_the_first_char_at_the_ink_right_edge() {
         let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
@@ -9786,16 +9695,15 @@ mod tests {
         assert!(page.chars.iter().all(|c| !c.x_measured));
     }
 
-    /// The WMode-1 pin (§2.6-5, R4's measured shape): every char carries
-    /// `wmode: 1`, `x_measured: false` (the offsets empty, the widths
-    /// [-24, -24]), and the boxes are the MEASURED normalized shape —
-    /// 'A' (276, 700, 24, 24), 'B' (252, 700, 24, 24): positive widths,
-    /// displaced one advance LEFT of their origins, stacked along x —
-    /// NOT "negative widths preserved" (Rect::new makes that
-    /// impossible). The divergence from the truth (#203's ink column at
-    /// (300, 652, 24, 72)) is pinned too: an engine bump that starts
-    /// flattening honestly re-opens the caveat instead of flipping a
-    /// green test.
+    /// WMode-1 pin: every char carries `wmode: 1`, `x_measured: false`
+    /// (the offsets empty, the widths `[-24, -24]`), and the boxes are the
+    /// normalized flattened shape — 'A' (276, 700, 24, 24), 'B' (252, 700,
+    /// 24, 24): positive widths, displaced one advance LEFT of their
+    /// origins, stacked along x — NOT "negative widths preserved"
+    /// (`Rect::new` makes that impossible). The divergence from the true
+    /// vertical ink column at (300, 652, 24, 72) is pinned too: an engine
+    /// bump that starts flattening honestly must update the documented
+    /// caveat instead of flipping a green test.
     #[test]
     fn chars_wmode1_carries_the_flattened_fiction_flagged() {
         let bytes = wmode1_pdf("BT /F1 24 Tf 300 700 Td <00410042> Tj ET", "", false);
@@ -9829,12 +9737,11 @@ mod tests {
         }
     }
 
-    /// The sub-span grounding pins (§2.6-6, R5): the closed form ==
-    /// the general union on the LTR fixture (a telescoping identity);
-    /// `[0, len)` == the span's mapped box on a plain LTR fixture ONLY;
-    /// a mid-span `[1:3]` against the hand-computed union; and the
-    /// wmode-1 case where the closed form does NOT hold (the general
-    /// union is the law there).
+    /// Sub-span grounding pins: the closed form == the general union on
+    /// the LTR fixture (a telescoping identity); `[0, len)` == the span's
+    /// mapped box on a plain LTR fixture ONLY; a mid-span `[1:3]` against
+    /// the hand-computed union; and the wmode-1 case where the closed form
+    /// does NOT hold (the general union is the law there).
     #[test]
     fn chars_sub_span_grounding_arithmetic() {
         let bytes = layout_pdf("BT /F1 24 Tf 72 700 Td (Hello) Tj ET", "");
@@ -9931,7 +9838,7 @@ mod tests {
         );
     }
 
-    /// The empty laws (§2.6-7): a content-parse-failure page is
+    /// Empty and selection laws: a content-parse-failure page is
     /// `chars: []` with the geometry intact; a geometry-failure page is
     /// `chars: []` with geometry None (page_layout's law); the crop
     /// never ADDS content beyond the span parse (the chars are the SAME
@@ -10004,7 +9911,7 @@ mod tests {
         ));
     }
 
-    /// The R15 pin: the stamping skip is `rotation_degrees != 0` on EVERY
+    /// Stamping skip pin: stamping skips `rotation_degrees != 0` on EVERY
     /// page rotation — a 90°-drawn run on a /Rotate 0 page also comes
     /// back unstamped (`x_measured: false`).
     #[test]
@@ -10016,14 +9923,14 @@ mod tests {
         assert!(page.chars.iter().all(|c| c.wmode == 0));
     }
 
-    /// The measured flag's mirrored-predicate law (R9): a stamped span
-    /// whose offsets do NOT fit its bbox degrades to the prefix-sum arm
-    /// and must be REPORTED as unmeasured — the flag mirrors to_chars'
-    /// gate (len == count && finite && within bbox ± 0.5), never
-    /// `!offsets.is_empty()`. The probe's spans all carry in-box offsets,
-    /// so the gate's FIT half is pinned against a synthetic span: a span
-    /// whose offsets cover every glyph but fall outside the box is
-    /// exactly the degraded shape.
+    /// Measured-flag mirrored-predicate law: a stamped span whose offsets
+    /// do NOT fit its bbox degrades to the prefix-sum arm and must be
+    /// REPORTED as unmeasured — the flag mirrors `to_chars`'s gate
+    /// (`len == count && finite && within bbox ± 0.5`), never
+    /// `!offsets.is_empty()`. Real fixture spans carry in-box offsets, so
+    /// the gate's FIT half is pinned against a synthetic span: a span whose
+    /// offsets cover every glyph but fall outside the box is the degraded
+    /// shape.
     #[test]
     fn chars_the_measured_flag_mirrors_the_gate_not_emptiness() {
         // A real span, then synthetic offsets covering both glyphs but

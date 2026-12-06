@@ -1,8 +1,7 @@
 //! Criterion benches for `utf8_impl::is_valid` — the SIMD UTF-8 validity scan.
 //! Corpora are the same deterministic recipes as every other bench and the
 //! Python suite (`tests/reference.py`) rendered to UTF-8 bytes — the shared
-//! recipes live once in `benches/common/mod.rs` and the identity (including
-//! this rendering) is enforced by `tests/test_bench_corpus_parity.py`.
+//! recipes live once in `benches/common/mod.rs`.
 //! Ladder: prose at 1 KiB / 1 MiB / 12 MiB / 100 MiB, the decomposed-accent
 //! and CRLF variants at 12 MiB, plus an INVALID prose corpus at 12 MiB — the
 //! valid bytes with the final byte replaced by 0xFF, so the scan still

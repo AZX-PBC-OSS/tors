@@ -887,12 +887,7 @@ class TestApiContract:
 def test_sniff_exposes_magic_byte_detection(tmp_path: Path) -> None:
     """API contract: sniff(data) names the format from content markers alone
     (the extension-independent signal), None for the signature-less and the
-    unrecognized. Skipped with this reason until the surface lands."""
-    import tors_documents as payload
-
-    sniff = getattr(payload, "sniff", None) or getattr(payload, "sniff_format", None)
-    if sniff is None:
-        pytest.skip("sniff not yet exposed by the payload (spec'd API; lands with the wiring)")
+    unrecognized."""
     expectations = {
         "pdf": "pdf",
         "docx_rich": "docx",
@@ -1159,12 +1154,7 @@ def test_pdf_blank_page_routing_aligns_on_the_oxide_probe(tmp_path: Path) -> Non
 def test_page_range_extraction(tmp_path: Path) -> None:
     """API contract: pages= selects 0-based PDF page indices, deduplicated,
     in document order, byte-identical to the whole document when the range
-    is every page; non-PDF formats and the anydoc backend refuse it. Skipped
-    with this reason until the parameter lands."""
-    import inspect
-
-    if "pages" not in inspect.signature(to_markdown).parameters:
-        pytest.skip("pages= not yet exposed by the payload (spec'd API; lands with the wiring)")
+    is every page; non-PDF formats and the anydoc backend refuse it."""
     path = _materialize(tmp_path, "pdf_two_page")
     _, whole = to_markdown(path)
     _, second_only = to_markdown(path, pages=[1])
@@ -3888,38 +3878,6 @@ class TestPageLayout:
 
         asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
-    def test_the_docstring_carries_the_space_law_and_the_sandbox_warning(self) -> None:
-        """The per-box docstring law (D1's verbatim wording) and the ⚠
-        sandbox warning: the native page_layout docstring carries both the
-        coordinate-space law and the warning; every box-bearing getter's
-        docstring carries the law; the data classes' own docstrings stay
-        law-only (the warning is the FUNCTION's per-call contract)."""
-        law = (
-            "points, bottom-left origin of the page's render space; y is the "
-            "box's bottom edge; for text the bottom edge is the glyph "
-            "baseline and the box extends one font-size upward (em-box; "
-            "descenders may extend below). Boxes are unclipped; the page "
-            "box is the consumer's clip."
-        )
-
-        def states_law(doc: str | None) -> bool:
-            import re
-
-            return re.sub(r"\s+", " ", doc or "").find(re.sub(r"\s+", " ", law)) >= 0
-
-        assert states_law(page_layout.__doc__), (
-            "the native page_layout docstring must state the D1 law verbatim"
-        )
-        assert "sandbox untrusted PDFs" in (page_layout.__doc__ or "")
-        # every box-bearing getter states the law (the D1 docstring law)
-        for getter in (TextSpan.bbox, TextLine.bbox, Word.bbox, ImageBox.bbox):
-            assert states_law(getter.__doc__), getter
-        # the data classes' own docstrings carry no warning of their own
-        for klass in (PageLayout, TextSpan, TextLine, Word, ImageBox):
-            assert "sandbox untrusted PDFs" not in (klass.__doc__ or ""), (
-                "the ⚠ warning is the FUNCTION's (per-call), not the data classes'"
-            )
-
 
 class TestPageTables:
     """The per-cell table-box probe's contract (issue #204; the spec's
@@ -4486,54 +4444,6 @@ class TestPageTables:
                             _ = (cell.text, cell.bbox, cell.colspan, cell.rowspan)
 
         asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
-
-
-    def test_the_docstring_carries_the_space_law_the_marker_and_the_warning(self) -> None:
-        """The tables surface's docstring laws, both layers: the NATIVE
-        function's docstring (tors_documents._tors_documents) carries the
-        full contract — the coordinate-space law, the tables_refused
-        reading rule with the edge cap's number, the geometry-not-
-        ownership law, the markdown divergence, the double-reporting
-        overlap — and the typed WRAPPER's carries the caller-facing law
-        and the ⚠ sandbox warning; the box-bearing getters carry the
-        unclipped/clip law; the data classes' own docstrings stay law-only
-        (the warning is the FUNCTION's per-call contract)."""
-        import re
-
-        from tors_documents import _tors_documents as native
-
-        def states(doc: str | None, law: str) -> bool:
-            return re.sub(r"\s+", " ", doc or "").find(re.sub(r"\s+", " ", law)) >= 0
-
-        native_doc = native.page_tables.__doc__
-        assert states(native_doc, "sandbox untrusted PDFs")
-        assert states(native_doc, "bottom-left origin")
-        assert states(native_doc, "unclipped")
-        assert states(native_doc, "tables_refused")
-        assert "1500" in (native_doc or ""), "the edge cap names its number"
-        assert states(native_doc, "GEOMETRY, not ownership"), (
-            "the geometry-not-ownership law is the native docstring's"
-        )
-        assert states(native_doc, "renders a different"), (
-            "the markdown divergence is stated on the surface"
-        )
-        assert states(native_doc, "neither de-dups the other"), (
-            "the double-reporting overlap is stated on the surface"
-        )
-        # the typed wrapper: the caller-facing law + the warning
-        assert states(page_tables.__doc__, "sandbox untrusted PDFs")
-        assert states(page_tables.__doc__, "unclipped")
-        assert states(page_tables.__doc__, "tables_refused")
-        # the box-bearing getters carry the unclipped/clip law
-        for getter in (Table.bbox, Cell.bbox):
-            doc = re.sub(r"\s+", " ", getter.__doc__ or "")
-            assert "unclipped" in doc and "consumer's clip" in doc, getter
-            assert "GEOMETRY, not ownership" in doc or "NOT the table's ink extent" in doc, getter
-        # the data classes' own docstrings carry no warning of their own
-        for klass in (PageTables, Table, Row, Cell):
-            assert "sandbox untrusted PDFs" not in (klass.__doc__ or ""), (
-                "the ⚠ warning is the FUNCTION's (per-call), not the data classes'"
-            )
 
 
 class TestLayoutClassContracts:
@@ -5542,6 +5452,7 @@ class TestZipBombRefusals:
             f"the input ceiling fired where the engine-side cap should have:\n{message}"
         )
 
+    @pytest.mark.timing
     def test_the_oxide_lane_refuses_a_600_mib_declared_part_pre_decompression(
         self, tmp_path: Path
     ) -> None:

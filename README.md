@@ -14,7 +14,7 @@ Full documentation lives at
 [Documents](docs/documents.md), [Node and Bun (WASM)](docs/wasm.md),
 [Performance](docs/performance.md),
 [Async use](docs/async.md), [Design and scope](docs/design.md),
-[Dependencies and licensing](docs/dependencies.md), and three worked
+[Dependencies and licensing](docs/dependencies.md), and four worked
 [recipes](docs/recipe-ingest.md).
 
 ## Why
@@ -146,8 +146,8 @@ actually return.
 
 ## What's inside
 
-107 functions plus two small helper classes and six pinned constants (five
-charset alphabets and the key-family tuple),
+136 functions, nine helper classes, and thirteen pinned constants (five
+charset alphabets, the key-family tuple, and seven redaction rule presets),
 grouped by what they do; the `documents` extra adds seventeen document-extraction
 functions and its own helper types. Full signatures, argument contracts, and
 edge cases are in the [API reference](docs/api.md).
@@ -155,30 +155,32 @@ edge cases are in the [API reference](docs/api.md).
 | family | functions |
 |---|---|
 | Unicode normalization & forms | `normalize`, `finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, `html_unescape`, `strip_controls` |
+| Evasion-resistant folding | `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `unfold_spans`, `FoldedText` |
 | Contact, credential & structured-PII scrub | `scrub_pii`(+`_report`), `KEY_FAMILIES`, `PII_RULES_DEFAULT`/`PII_RULES_STRUCTURED`/`PII_RULES_ALL` |
-| Secret-token scrub | `scrub_secrets`(+`_report`) |
+| Secret-token scrub | `scrub_secrets`(+`_report`), `SECRET_RULES_DEFAULT`/`SECRET_RULES_ALL` |
+| Custom compiled redaction | `CompiledRedactor`, `CompiledKeyMatcher`, `Rule`, `Seg`, `Replace` |
 | UTF-8 / UTF-16 / base64 codecs | `decode_utf8`, `finalize_utf8`, `utf8_is_valid`, `decode_utf16`, `utf16_is_valid`, `b64_encode_bytes`, `b64_decode`, `detect_encoding` |
 | Hashing & request signing | `md5_hex`, `sha1_hex`, `sha256_hex`, `sha512_hex`, `hmac_sha256_hex` + raw-digest `_digest` twins (md5/sha1: checksum/legacy-interop only, broken for security since the 2000s — never signatures, certificates, or passwords) |
 | Random generation (keys, tokens, ids) | `random_string`, `random_hex`, `random_b62`, `random_b64url`, `uuid4`(+`_bytes`), `uuid7`(+`_bytes`) |
 | Text segmentation (UAX #29) | `grapheme_count`, `word_bounds`(+`_iter`), `word_count`, `sentence_bounds`(+`_iter`), `sentence_count` |
 | Diffing (`difflib`-compatible) | `diff_opcodes`, `diff_opcodes_lines` |
 | Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
-| Multi-pattern search & redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (eleven named rules, the extended credential-key set included), `CompiledPatterns` |
+| Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (eleven named rules, the extended credential-key set included), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`, `CompiledPatterns` |
 | Escape-parity byte scan | `contains_unescaped`, `find_unescaped` |
 | JSON validity gate (parse-and-discard) | `json_is_valid` |
 | Byte lengths without the encode copy | `utf8_byte_len`, `utf16_byte_len` |
 | Batch charset validation | `first_invalid_charset`, `first_invalid_offender` (the same scan's offender detail — item index, codepoint position, character — for rejection messages), `CHARSET_B62`/`_B64URL`/`_HEX_LOWER`/`_HEX_UPPER`/`_HEX_MIXED` (pinned alphabets that pair with the validator as data) |
 | Markdown / code-fence extraction | `extract_code_blocks`, `strip_code_fences`, `dedent` |
-| JSON repair (json_repair port) | `repair_json`, `repair_json_loads`, `repair_json_diagnostics` |
+| JSON repair (json_repair port) | `repair_json`, `repair_json_loads`, `repair_json_diagnostics`, `JsonRepairer` |
 | Truncation & lexical grounding | `truncate_to_bounds`, `truncate_ellipsis`, `is_grounded`, `highlight`, `ground_sentences`, `grounding_coverage`, `grounding_report` (per-sentence verdicts + aggregate, the lexical Grounded-in-Context shape) |
 | URL encoding | `quote`, `quote_plus`, `unquote`, `unquote_plus` |
 | Text chunking | `chunk_cdc`, `chunk_text`(+`_iter`), `chunk_by_words`/`_sentences`/`_paragraphs`/`_lines`(+`_iter`), `chunk_hierarchical`, `chunk_to_budget`, `chunk_to_offsets`, `chunk_overlap_cost` (the 1/(1-overlap) index-inflation factor), `chunk_quality` (integrity + cohesion, the LREC 2026 adaptive-chunking metrics) |
-| Rank fusion & IR metrics | `rank_fuse` (Reciprocal Rank Fusion, Cormack/Clarke/Buüttcher SIGIR 2009, ranks only, never raw scores, optional per-list weights: weighted RRF), `score_fuse` (score-based fusion over (id, score) pairs: `combmnz` (Fox & Shaw TREC-2 1994, CombSUM × the containing-list count), `borda` (rank-based counts), `linear` (Elasticsearch's linear retriever); optional per-list weights, first-appearance tie-break), `ndcg_at_k` (Järvelin & Kekäläinen TOIS 2002), `mrr`, `recall_at_k`, `precision_at_k` |
+| Rank fusion & IR metrics | `rank_fuse` (Reciprocal Rank Fusion, Cormack/Clarke/Büttcher SIGIR 2009, ranks only, never raw scores, optional per-list weights: weighted RRF), `score_fuse` (score-based fusion over (id, score) pairs: `combmnz` (Fox & Shaw TREC-2 1994, CombSUM × the containing-list count), `borda` (rank-based counts), `linear` (Elasticsearch's linear retriever); optional per-list weights, first-appearance tie-break), `ndcg_at_k` (Järvelin & Kekäläinen TOIS 2002), `mrr`, `recall_at_k`, `precision_at_k` |
 | Information retrieval & integrity | `tf_idf`, `bm25_rank`, `simhash64`, `simhash128`, `minhash_signature` (classic k-permutation or SuperMinHash engine, optional b-bit compression), `minhash_jaccard`, `weighted_minhash_signature` (Consistent Weighted Sampling over token counts), `minhash_weighted_jaccard`, `merkle_root`, `merkle_diff`, `content_hash` |
 | Near-duplicate detection & dedup | `simhash_distance`, `shingle_jaccard`, `shingle_dice`, `dedup_near_dup` (greedy keep-first over small candidate sets), `lsh_candidates`/`lsh_probability`/`lsh_threshold` (stateless MinHash banding over `minhash_signature` output; no persistent LSH index) |
 | UUIDv7 field operations | `uuid7_timestamp_ms`, `uuid_version`, `uuid_parse` |
 | Text-processing pipelines | `apply_pipeline`, `CompiledLemmaDict` |
-| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `sniff`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_page_labels`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `document_structure` |
+| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `sniff`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_page_labels`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, `page_text_chars`, `document_structure` |
 
 ## Highlights
 
@@ -198,10 +200,11 @@ edge cases are in the [API reference](docs/api.md).
   branch; everything else keeps one sync spelling. Details:
   [Async use](docs/async.md).
 - **Stateless by design.** No pipeline objects, no caches, no handles to
-  manage; the build-once `CompiledLemmaDict` and `CompiledPatterns` handles
-  are the measured exceptions, and the scope cuts (no regex engine, no
-  bundled lemma data, no search index) are decisions, not oversights.
-  Details: [Design and scope](docs/design.md).
+  manage; the build-once `CompiledLemmaDict`, `CompiledPatterns`,
+  `CompiledRedactor`/`CompiledKeyMatcher` handles and the single-stream
+  `JsonRepairer` are the measured exceptions, and the scope cuts (no regex
+  engine, no bundled lemma data, no search index) are decisions, not
+  oversights. Details: [Design and scope](docs/design.md).
 - **Permissive-only dependency tree**, machine-checked by `cargo deny` on
   every push. The full table and license accounting:
   [Dependencies and licensing](docs/dependencies.md).

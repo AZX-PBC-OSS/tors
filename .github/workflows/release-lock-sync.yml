@@ -1,6 +1,7 @@
 # Keeps release-please PRs shippable: release-please bumps versions in
 # pyproject.toml/Cargo.toml (root, tors-documents/ and tors-wasm/) without
-# refreshing uv.lock or any of the four Cargo.locks, and it bumps
+# refreshing uv.lock or the four Cargo.locks (root, tors-documents,
+# tors-wasm, and fuzz), and it bumps
 # tors-wasm/js/package.json and src/constants.ts without touching
 # package-lock.json, so every release tag ships stale locks, which breaks docs CI (`uv sync --locked`) on
 # the merge commit and trips `cargo publish`'s clean-tree gate in publish.yml.
@@ -82,10 +83,14 @@ jobs:
           # payload ships as a wheel, never via cargo publish, so nothing
           # ever gates on its lock beyond freshness).
           cargo metadata --manifest-path tors-documents/Cargo.toml --format-version 1 > /dev/null
-          # The WASM crate's lock, the same doctrine again: it is the fourth
+          # The WASM crate's lock, the same doctrine again: it is an
           # independent lockfile, and the graph it pins is the one npm
           # consumers get.
           cargo metadata --manifest-path tors-wasm/Cargo.toml --format-version 1 > /dev/null
+          # The fuzz crate's lock records the root `tors-core` version too;
+          # keeping it synced prevents `cargo fmt --manifest-path fuzz/Cargo.toml`
+          # from dirtying `fuzz/Cargo.lock` between releases.
+          cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
           # The npm lock is a lockfile too, so it rides here rather than in
           # release-please's extra-files: npm's own resolver rewrites both
           # version fields it carries (`version` and `packages[""].version`)
@@ -100,12 +105,12 @@ jobs:
         env:
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          if git diff --exit-code -- pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock tors-wasm/js/package-lock.json; then
+          if git diff --exit-code -- pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock fuzz/Cargo.lock tors-wasm/js/package-lock.json; then
             echo "lockfiles and documents pin already fresh, nothing to push"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock tors-wasm/js/package-lock.json
+          git add pyproject.toml uv.lock Cargo.lock tors-documents/Cargo.lock tors-wasm/Cargo.lock fuzz/Cargo.lock tors-wasm/js/package-lock.json
           git commit -m "chore: sync lockfiles and documents pin to the release versions"
           git push origin HEAD:"$HEAD_REF"

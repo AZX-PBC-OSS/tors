@@ -1,12 +1,23 @@
-//! `html_unescape` never panics on arbitrary strings, including deeply
-//! malformed/adversarial numeric character references (huge digit runs,
-//! nested-looking entity prefixes, boundary codepoints).
+//! `html_unescape` and `url_impl` percent-encoding never panic on arbitrary
+//! strings, including deeply malformed/adversarial numeric character
+//! references (huge digit runs, nested-looking entity prefixes, boundary
+//! codepoints) and arbitrary `safe` sets (ASCII, non-ASCII, `%`, `+`, spaces).
 
 #![no_main]
 
+use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|s: &str| {
+#[derive(Arbitrary, Debug)]
+struct Input {
+    text: String,
+    safe: String,
+}
+
+fuzz_target!(|input: Input| {
+    let s = input.text.as_str();
+    let safe = input.safe.as_str();
+
     let unescaped = tors::html_impl::unescape(s);
     // Output must always be a real `str` (trivially true for `Cow<str>`,
     // asserted explicitly as the harness's own invariant check).
@@ -31,5 +42,30 @@ fuzz_target!(|s: &str| {
         s,
         "unquote_plus(quote_plus(s)) diverged on {s:?}"
     );
+
+    // Arbitrary `safe` strings (including non-ASCII bytes, `%`, `+`, spaces)
+    // must never panic, and still round-trip whenever `safe` does not leave
+    // decode-significant delimiters unescaped.
+    let quoted_safe = tors::url_impl::quote(s, safe);
+    let unquoted_safe = tors::url_impl::unquote(quoted_safe.as_ref());
+    if !safe.contains('%') {
+        assert_eq!(
+            unquoted_safe.as_ref(),
+            s,
+            "unquote(quote(s, {safe:?})) diverged on {s:?}"
+        );
+    }
+
+    let quoted_plus_safe = tors::url_impl::quote_plus(s, safe);
+    let unquoted_plus_safe = tors::url_impl::unquote_plus(quoted_plus_safe.as_ref());
+    if !safe.contains('%') && !safe.contains('+') {
+        assert_eq!(
+            unquoted_plus_safe.as_ref(),
+            s,
+            "unquote_plus(quote_plus(s, {safe:?})) diverged on {s:?}"
+        );
+    }
+
+    let _ = tors::url_impl::unquote(s);
     let _ = tors::url_impl::unquote_plus(s);
 });

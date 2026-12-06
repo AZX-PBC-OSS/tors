@@ -476,6 +476,7 @@ class TestTheLongLineContract:
     subprocess under a deadline so a regression dies as a child timeout
     instead of eating the runner."""
 
+    @pytest.mark.timing
     @pytest.mark.parametrize(
         ("kind", "n"),
         [("brackets", 1_048_576), ("parens", 1_048_576)],

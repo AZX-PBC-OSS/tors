@@ -162,8 +162,8 @@ fuzz_target!(|s: &str| {
         );
     }
 
-    // Coverage pins (fixed shapes, input-independent): the red-team battery.
-    // Both convergence corners the scrub chain must absorb in ONE call: a
+    // Fixed convergence regression cases (input-independent):
+    // both convergence corners the scrub chain must absorb in ONE call: a
     // param mask that deletes the `/` capping a userinfo user run (two
     // value-changing rounds), and the quoted conninfo alternative whose tail
     // the unquoted alternative then consumes (three).

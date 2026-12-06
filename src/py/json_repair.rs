@@ -47,9 +47,8 @@ const MAX_SCHEMA_WALK_DEPTH: usize = 200;
 /// shared-envelope convention asks for. The cap counts CONTAINER visits
 /// (dicts, lists, tuples), not leaves, and the unit is the visit, not the
 /// distinct object: the walk follows every path, so shared references are
-/// re-entered per path. That is the whole defect (issue #113): 48 nested
-/// shared lists — depth 48, not a leaf in them — expand to ~2^48
-/// container visits while staying far under the depth cap, and the walk
+/// re-entered per path. Without this cap, 48 nested shared lists — depth
+/// 48, not a leaf in them — expand to ~2^48 container visits while staying far under the depth cap, and the walk
 /// hung (measured: >30 s, no completion) building the expansion. A
 /// shared-dict shape is the same bomb (the snapshot fix upstream of this
 /// walk was mutation-safety, not a bound), and the counter threads
@@ -439,7 +438,10 @@ fn resolve_locale_arg(obj: &Bound<'_, PyAny>) -> PyResult<NumericLocale> {
 /// The shared `schema=` argument walk + config assembly for all three
 /// spellings: the GIL-held schema walk happens here, then the whole repair
 /// runs detached with the assembled config.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared config assembly for the flat pyfunction repair_json* signatures"
+)]
 fn build_config(
     py: Python<'_>,
     skip_json_loads: bool,
@@ -491,7 +493,10 @@ fn build_config(
 /// verbatim). The nothing-recoverable sentinel renders as the bare empty
 /// string, upstream's own convention.
 #[pyfunction(signature = (s, *, skip_json_loads = false, ensure_ascii = true, strict = false, schema = None, salvage = false, locale = None, deadline_ms = None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn repair_json(
     py: Python<'_>,
     s: &str,
@@ -529,7 +534,10 @@ pub fn repair_json(
 /// the O(result) object-tree construction (the `word_bounds`
 /// list-marshalling class).
 #[pyfunction(signature = (s, *, skip_json_loads = false, strict = false, schema = None, salvage = false, locale = None, deadline_ms = None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn repair_json_loads(
     py: Python<'_>,
     s: &str,
@@ -635,7 +643,10 @@ impl JsonRepairer {
 /// scope note: schema-free calls return an empty list (parser-level
 /// narration is a follow-up); see the docs for the action vocabulary.
 #[pyfunction(signature = (s, *, skip_json_loads = false, strict = false, schema = None, salvage = false, locale = None, deadline_ms = None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn repair_json_diagnostics(
     py: Python<'_>,
     s: &str,

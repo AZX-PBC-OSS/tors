@@ -55,6 +55,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+import peak_rss
 import pytest
 from tors_documents import to_text
 
@@ -561,3 +562,317 @@ class TestPositiveControls:
         )
         assert resolved.value == "docx"
         assert "Quarterly Review Q3 2026" in markdown
+
+
+# --- declared-size / untrusted-count allocation guards -----------------------
+
+
+def _pdf_from_objects(objects: list[bytes]) -> bytes:
+    """Byte-deterministic minimal PDF builder with exact xref offsets."""
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += f"{offset:010d} 00000 n \n".encode("ascii")
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+    ).encode("ascii")
+    return bytes(out)
+
+
+def _pdf_with_declared_count(count: int) -> bytes:
+    """A 3-object PDF with one real page and an attacker-chosen ``/Count``."""
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [3 0 R] /Count {count} >>".encode("ascii"),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]
+    )
+
+
+def _deflate_zeros(total: int) -> tuple[bytes, int]:
+    """Stream-compress ``total`` zero bytes without holding the expansion."""
+    compressor = zlib.compressobj(9)
+    crc = 0
+    chunk = bytes(1 << 20)
+    remaining = total
+    parts: list[bytes] = []
+    while remaining > 0:
+        step = min(len(chunk), remaining)
+        piece = chunk[:step] if step != len(chunk) else chunk
+        parts.append(compressor.compress(piece))
+        crc = zlib.crc32(piece, crc)
+        remaining -= step
+    parts.append(compressor.flush())
+    return b"".join(parts), crc & 0xFFFFFFFF
+
+
+def _zip_bytes(entries: list[tuple[str, bytes, int, int, int]]) -> bytes:
+    """Hand-built zip with independent compressed payload and declared size."""
+    local = bytearray()
+    central = bytearray()
+    offset = 0
+    for name, payload, method, declared, crc in entries:
+        encoded = name.encode("ascii")
+        header = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            method,
+            0,
+            0,
+            crc,
+            len(payload),
+            declared,
+            len(encoded),
+            0,
+        )
+        local += header + encoded + payload
+        central += (
+            struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50,
+                20,
+                20,
+                0,
+                method,
+                0,
+                0,
+                crc,
+                len(payload),
+                declared,
+                len(encoded),
+                0,
+                0,
+                0,
+                0,
+                0,
+                offset,
+            )
+            + encoded
+        )
+        offset += len(header) + len(encoded) + len(payload)
+    eocd = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50,
+        0,
+        0,
+        len(entries),
+        len(entries),
+        len(central),
+        len(local),
+        0,
+    )
+    return bytes(local) + bytes(central) + eocd
+
+
+_MINIMAL_CONTENT_TYPES = (
+    b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    b'<Default Extension="xml" ContentType="application/xml"/></Types>'
+)
+
+_MINIMAL_RELS = (
+    b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+    b'officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+    b"</Relationships>"
+)
+
+
+def _docx_declared_bomb(declared: int, payload: bytes, crc: int) -> bytes:
+    rels = (
+        "_rels/.rels",
+        _MINIMAL_RELS,
+        0,
+        len(_MINIMAL_RELS),
+        zlib.crc32(_MINIMAL_RELS) & 0xFFFFFFFF,
+    )
+    content_types = (
+        "[Content_Types].xml",
+        _MINIMAL_CONTENT_TYPES,
+        0,
+        len(_MINIMAL_CONTENT_TYPES),
+        zlib.crc32(_MINIMAL_CONTENT_TYPES) & 0xFFFFFFFF,
+    )
+    return _zip_bytes([content_types, rels, ("word/document.xml", payload, 8, declared, crc)])
+
+
+def _pdf_with_xref_stream_bomb(decoded_len: int, declared_entries: int) -> bytes:
+    payload, _crc = _deflate_zeros(decoded_len)
+    stream_dict = (
+        f"<< /Type /XRef /Size 1 /W [1 2 1] /Index [0 {declared_entries}]"
+        f" /Filter /FlateDecode /Length {len(payload)} /Root 2 0 R >>"
+    ).encode("ascii")
+    out = bytearray(b"%PDF-1.4\n")
+    xref_obj_at = len(out)
+    out += b"1 0 obj\n" + stream_dict + b"\nstream\n" + payload + b"\nendstream\nendobj\n"
+    out += b"2 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n"
+    out += b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+    out += b"startxref\n" + str(xref_obj_at).encode("ascii") + b"\n%%EOF\n"
+    return bytes(out)
+
+
+_KILLED_RCS = (-9, -6, 137, 134)
+
+
+class TestDeclaredPageCountCannotSizeProbeAllocations:
+    """``pdf_link_uris``, ``page_geometry``, and ``page_layout`` size output
+    vectors from ``doc.page_count()``; an attacker-controlled ``/Count`` in
+    the PDF page tree must be rejected or fall back to tree scanning before
+    any allocation."""
+
+    def test_declared_billion_pages_cannot_abort_or_bloat_probes(self) -> None:
+        pdf = _pdf_with_declared_count(2_000_000_000)
+        code = (
+            peak_rss.CHILD_PEAK_KIB
+            + f"""\
+from tors_documents import page_geometry, page_layout, pdf_link_uris, pdf_page_count
+data = {pdf!r}
+for label, fn in (
+    ("PAGE_COUNT", pdf_page_count),
+    ("LINK_URIS", pdf_link_uris),
+    ("PAGE_GEOMETRY", page_geometry),
+    ("PAGE_LAYOUT", page_layout),
+):
+    try:
+        res = fn(data=data)
+        print(f"{{label}} ok")
+    except BaseException as exc:
+        print(f"{{label}} raised {{type(exc).__name__}}: {{str(exc)[:120]}}")
+_kib, _src = _peak_kib()
+print(f"hwm={{_kib}} kB source={{_src}}")
+"""
+        )
+        done = _probe(code, timeout=60.0)
+        assert done.returncode not in _KILLED_RCS, (
+            f"declared /Count killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
+        )
+        assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
+        for label in ("PAGE_COUNT", "LINK_URIS", "PAGE_GEOMETRY", "PAGE_LAYOUT"):
+            assert label in done.stdout, done.stdout
+        assert _hwm_kb(done.stdout) < 300_000, (
+            f"declared /Count inflated child peak RSS:\n{done.stdout}"
+        )
+
+    def test_count_just_under_max_pages_falls_back_to_scan(self) -> None:
+        """``/Count = 8_388_607`` passes ``MAX_PAGES`` but exceeds ``xref.len()``;
+        the secondary check must prevent huge pre-allocation."""
+        pdf = _pdf_with_declared_count(8_388_607)
+        code = (
+            peak_rss.CHILD_PEAK_KIB
+            + f"""\
+from tors_documents import pdf_link_uris
+try:
+    links = pdf_link_uris(data={pdf!r})
+    print(f"LINK_URIS ok ({{len(links)}} pages)")
+except BaseException as exc:
+    print(f"LINK_URIS raised {{type(exc).__name__}}: {{str(exc)[:120]}}")
+_kib, _src = _peak_kib()
+print(f"hwm={{_kib}} kB source={{_src}}")
+"""
+        )
+        done = _probe(code, timeout=60.0)
+        assert done.returncode not in _KILLED_RCS, f"rc={done.returncode}:\n{done.stderr}"
+        assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
+        assert "LINK_URIS" in done.stdout, done.stdout
+        assert _hwm_kb(done.stdout) < 300_000, (
+            f"/Count just under MAX_PAGES inflated child peak RSS:\n{done.stdout}"
+        )
+
+
+class TestSinglePartLyingDecompressionCap:
+    """A single zip entry declaring 10 MiB while inflating to 3 GiB must be
+    refused cleanly by the oxide lane without unbounded inflation."""
+
+    def test_oxide_lane_stays_bounded_when_part_lies_about_size(self, tmp_path: Path) -> None:
+        expansion = 3 * 1024 * 1024 * 1024
+        payload, crc = _deflate_zeros(expansion)
+        assert len(payload) < 8 * 1024 * 1024
+        docx = _docx_declared_bomb(10 * 1024 * 1024, payload, crc)
+        p = tmp_path / "liar.docx"
+        p.write_bytes(docx)
+        code = (
+            "import resource, sys\n"
+            + peak_rss.CHILD_PEAK_KIB
+            + """\
+try:
+    limit = 2 * 1024**3
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+except (ValueError, OSError):
+    pass
+from tors_documents import to_markdown
+try:
+    fmt, md = to_markdown(sys.argv[1], backend="oxide")
+    print(f"CONVERTED {fmt} ({len(md)} chars)")
+except BaseException as exc:
+    print(f"{type(exc).__name__}: {str(exc)[:200]}")
+_kib, _src = _peak_kib()
+print(f"hwm={_kib} kB source={_src}")
+"""
+        )
+        done = _probe(code, str(p), timeout=60.0)
+        assert done.returncode not in _KILLED_RCS, (
+            f"lying part killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
+        )
+        assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
+        assert "ValueError" in done.stdout, f"expected clean refusal, got:\n{done.stdout}"
+        assert _hwm_kb(done.stdout) < 1_500_000, (
+            f"3 GiB inflation drove peak RSS past cap:\n{done.stdout}"
+        )
+
+
+class TestXrefStreamExpansionIntoXrefTable:
+    """Upstream ``pdf_oxide`` caps flate decode at 256 MB, but
+    ``parse_xref_stream`` inserts one ``HashMap`` entry per 4 decoded bytes."""
+
+    @pytest.mark.skipif(
+        not peak_rss.PROCFS_HWM,
+        reason="requires Linux RLIMIT_AS belt so the known upstream OOM cannot exhaust host RAM",
+    )
+    @pytest.mark.xfail(
+        strict=True,
+        reason="upstream pdf_oxide (github.com/yfedoseev/pdf_oxide): "
+        "parse_xref_stream grows the CrossRefTable HashMap unboundedly from "
+        "the decoded xref stream — a 245 KB PDF reaches ~5.2 GB RSS or "
+        "SIGABRTs under a 2 GiB RLIMIT_AS belt. Goes XPASS when upstream caps "
+        "xref entries with fallible growth.",
+    )
+    def test_245kb_pdf_cannot_inflate_into_multigb_xref_table(self, tmp_path: Path) -> None:
+        decoded = 250 * 1024 * 1024
+        declared_entries = 100_000_000
+        pdf = _pdf_with_xref_stream_bomb(decoded, declared_entries)
+        assert len(pdf) < 1024 * 1024
+        p = tmp_path / "xrefbomb.pdf"
+        p.write_bytes(pdf)
+        code = (
+            "import resource, sys\n"
+            + peak_rss.CHILD_PEAK_KIB
+            + """\
+limit = 2 * 1024**3
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+from tors_documents import pdf_page_count
+try:
+    count = pdf_page_count(path=sys.argv[1])
+    print(f"PAGE_COUNT {count}")
+except BaseException as exc:
+    print(f"{type(exc).__name__}: {str(exc)[:200]}")
+_kib, _src = _peak_kib()
+print(f"hwm={_kib} kB source={_src}")
+"""
+        )
+        done = _probe(code, str(p), timeout=60.0)
+        assert done.returncode not in _KILLED_RCS, (
+            f"xref stream bomb killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
+        )
+        assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
+        assert "ValueError" in done.stdout or "PAGE_COUNT" in done.stdout, done.stdout
+        assert _hwm_kb(done.stdout) < 1_500_000, done.stdout

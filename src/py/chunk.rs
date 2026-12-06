@@ -409,7 +409,7 @@ pub fn chunk_by_paragraphs_iter(
 /// `separators=None` (the default): heading → paragraph → sentence →
 /// word → a grapheme-safe raw cut, always the final, unconditional
 /// fallback that never fails to produce a chunk. The heading level
-/// (#63) bounds chunks at ATX markdown heading lines: a section's
+/// bounds chunks at ATX markdown heading lines: a section's
 /// content never merges across a heading of higher rank, each cut lands
 /// BEFORE the heading (the heading rides with the section that follows
 /// it; the newline run before it is dropped, the paragraph gap's own
@@ -419,10 +419,9 @@ pub fn chunk_by_paragraphs_iter(
 /// (pdf_oxide, anydoc, html-to-markdown-rs all emit ATX; setext
 /// underlines are excluded) — tracks fenced code blocks (`# comment`
 /// inside a fence is code, not a heading), and is gated: text with no
-/// `#` byte never realizes it, so heading-free input chunks exactly as
-/// the pre-#63 hierarchy did. Precedence: budget > heading > paragraph
-/// > sentence > word (a section wider than `max_chars` still splits at
-/// finer levels).
+/// `#` byte never realizes it, so heading-free input skips it entirely.
+/// Precedence: budget > heading > paragraph > sentence > word (a section
+/// wider than `max_chars` still splits at finer levels).
 ///
 /// `separators=[...]`: a caller-supplied
 /// list of literal strings (not regex; a documented scope line, see
@@ -459,7 +458,7 @@ pub fn chunk_by_paragraphs_iter(
 /// transition silently degrades to zero overlap rather than stall or
 /// violate the invariants.
 ///
-/// `overlap_boundary="word"` opts the snap into word-aware tails (#47):
+/// `overlap_boundary="word"` opts the snap into word-aware tails:
 /// the composition order is grapheme snap, then word snap, then the
 /// decline-the-snap lookahead. The grapheme candidate lands first (never
 /// mid-cluster), then the snap moves further back to the nearest UAX #29
@@ -520,13 +519,10 @@ pub fn chunk_hierarchical(
     };
     let max_chars = max_chars as usize;
     let overlap = overlap as usize;
-    // The list param extracts through the bounded manual walk
-    // (`bounded_str_list`, src/py/_borrow.rs): pyo3's
-    // `Option<Vec<Option<String>>>` sizing the Vec from a lying
-    // `__len__` was the uncatchable capacity-overflow class (#112's
-    // residual on this binding — the `scrub_pii` rules=/families= fix's
-    // twin, same cap, same refusal bytes). None stays None: an empty
-    // `separators` list is a DISTINCT selection (raw cut only) from the
+    // Extract through the bounded manual walk (`bounded_str_list`,
+    // src/py/_borrow.rs) so a lying `__len__` cannot trigger an
+    // uncatchable Vec capacity overflow. None stays None: an empty
+    // `separators` list is a distinct selection (raw cut only) from the
     // `None` default hierarchy.
     let separators: Option<Vec<Option<String>>> = match separators {
         None => None,
@@ -721,9 +717,8 @@ pub fn chunk_overlap_cost(_py: Python<'_>, overlap: f64) -> PyResult<f64> {
 /// the documents-scale bound — a 9.9 MB document at a 50-codepoint
 /// budget is ~220,000 spans, well inside it): past the cap the walk
 /// refuses with a catchable `ValueError`, the DoS backstop, not a
-/// config-list ceiling (the #112 cap's 100,000 — sized for caller-typed
-/// rule/separator lists — refused the chunk family's own document-scale
-/// output here).
+/// config-list ceiling (the 100,000-item config-list cap is sized for
+/// caller-typed rule/separator lists, not document-scale chunk output).
 ///
 /// GIL model: the `chunks` walk and the `tau` validation under the GIL,
 /// the whole segment/shingle/score pass under one `py.detach`, the
@@ -740,13 +735,11 @@ pub fn chunk_quality(
             "tau must be >= 0, got {tau}"
         )));
     }
-    // The bounded manual walk (`bounded_str_list_capped`, the #112
-    // class's fix): never a `Vec<(i64, i64)>` extraction, which would
-    // size from a lying `__len__`, and a bare `str` is refused up front
-    // (it would otherwise launder into per-character 2-sequences). The
-    // cap is the documents-scale `MAX_QUALITY_SPANS`, not the
-    // config-list `MAX_LIST_ITEMS`: the honest population here is the
-    // chunk family's own output at document scale (a 9.9 MB document at
+    // Bounded manual walk (`bounded_str_list_capped`): never extract via
+    // `Vec<(i64, i64)>`, which would size from a lying `__len__`, and
+    // refuse bare `str` up front (it would otherwise iterate as single-char
+    // sequences). The cap is the documents-scale `MAX_QUALITY_SPANS`, not
+    // the config-list `MAX_LIST_ITEMS`.
     // a 50-codepoint budget is ~220,000 spans), and the walk itself
     // never reads `__len__` nor reserves from one — the DoS class the
     // config-list cap exists for does not apply to a push-one-at-a-time

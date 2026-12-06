@@ -4,18 +4,13 @@
 //! offsets, feeds `merkle_root`/`merkle_diff`'s dedup/incremental-sync
 //! use), plus the document-scale regression lane for
 //! `chunk_hierarchical` and the unit-count chunkers (`chunk_by_words`/
-//! `chunk_by_sentences`/`chunk_by_paragraphs`/`chunk_by_lines`), the
-//! cells issue #22 measured, joined by `chunk_by_lines`, the family's
-//! newest spelling, for the
-//! same story: a per-call cost that used to be dominated by
-//! unconditional per-codepoint structures (a whole-text `Vec<char>` plus
-//! a `HashSet<usize>` of every grapheme boundary) and is now the
-//! segmentation walks themselves. The `chunk_by_segment` group also
-//! carries issue #30's line/paragraph-scan density lane: the same two
-//! scanners over a realistic-density log corpus and a break-soup
-//! corpus, the two regimes `line_bounds`/`paragraph_bounds`'
-//! density-guarded memchr hop trades between (the bench cells' own
-//! comments carry the numbers). The first two
+//! `chunk_by_sentences`/`chunk_by_paragraphs`/`chunk_by_lines`), verifying
+//! that per-call cost is dominated by the segmentation walks themselves
+//! rather than per-codepoint scratch allocations (`Vec<char>` / `HashSet`).
+//! The `chunk_by_segment` group also covers the line/paragraph-scan density
+//! lane: the same two scanners over a realistic-density log corpus and a
+//! break-soup corpus, the two regimes `line_bounds`/`paragraph_bounds`'
+//! density-guarded memchr hop trades between. The first two
 //! groups bench together because the module they live in
 //! (`src/chunk_impl.rs`) frames them as the two halves of one chunking
 //! story, not because they share an engine; see that file's own module
@@ -26,10 +21,9 @@
 //! `chunk_cdc`'s min/avg/max sizes are the crate's own shipped defaults
 //! (4096/16384/65534: lifted from `fastcdc`'s doc examples, not invented;
 //! see `chunk_impl.rs`), so the bench measures the shape a caller gets
-//! with no tuning, the realistic case. The #22 lane's sizes (1/12 MiB)
-//! and budgets (2000 chars, 200 words, 10 sentences) mirror the issue's
-//! own cells so the criterion numbers stay comparable with the
-//! `tools/bench_chunking.py` wall-time table.
+//! with no tuning, the realistic case. The document-scale sizes (1/12 MiB)
+//! and budgets (2000 chars, 200 words, 10 sentences) match the cells in
+//! `tools/bench_chunking.py` so the criterion numbers stay comparable.
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench chunking`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
@@ -97,19 +91,16 @@ fn bench_chunk_cdc(c: &mut Criterion) {
     group.finish();
 }
 
-/// The #30 line/paragraph-scan density lane's realistic corpus: a
+/// The line/paragraph-scan density lane's realistic corpus: a
 /// synthetic syslog shape, one 81-byte content line (80 payload bytes +
-/// `'\n'`) times three, then the blank line that closes the paragraph,
-/// the "one break per ~80 bytes" density the issue's per-segment
-/// prototype measured 2.6–2.9× on (17.4 → 6.1 ms on a 21 MB log), and a
-/// qualifying 2-unit paragraph break every third line (~244 bytes) so
-/// the same corpus drives `chunk_by_paragraphs` too. Local to this
-/// bench, the `benches/text.rs` precedent for recipes no other bench
-/// shares: the shared three (`prose`/`decomposed`/`crlf`) stay in
-/// `benches/common/mod.rs` where the corpus-parity test pins them, and
-/// neither shape here has a Python-side twin to stay byte-identical to.
-/// Same quantization idiom as the common module's `repeat_to` (UTF-8
-/// byte-length floor division with a 1-unit floor).
+/// `'\n'`) times three, then the blank line that closes the paragraph —
+/// one break per ~80 bytes, and a qualifying 2-unit paragraph break
+/// every third line (~244 bytes) so the same corpus drives
+/// `chunk_by_paragraphs` too. Local to this bench, following the
+/// `benches/text.rs` pattern for bench-local recipes (shared corpora
+/// stay in `benches/common/mod.rs`). Same quantization idiom as the
+/// common module's `repeat_to` (UTF-8 byte-length floor division with
+/// a 1-unit floor).
 fn log_lines(target_bytes: usize) -> String {
     const LOG_LINE: &str =
         "2026-09-09T12:34:56.789Z INFO worker.12 heartbeat ok latency_ms=41 queue_depth=0\n";
@@ -132,12 +123,9 @@ fn break_soup(target_bytes: usize) -> String {
     unit.repeat((target_bytes / unit.len()).max(1))
 }
 
-/// The #22 document-scale lane: `chunk_hierarchical` at both hierarchy
-/// kinds plus the unit-count chunkers, the merge-based pair
-/// (`by_words`/`by_sentences`) at the issue's own cell shapes,
-/// `by_paragraphs` at the wall-time tool's own row, and the merge-free
-/// `by_lines` sibling at a corpus-derived one (no issue cell exists for
-/// it to mirror; the cell's own comment derives the budget).
+/// The document-scale lane: `chunk_hierarchical` at both hierarchy
+/// kinds plus the unit-count chunkers (`by_words`, `by_sentences`,
+/// `by_paragraphs`, and `by_lines`).
 /// The `never-match` cells (a custom separator list that
 /// matches nothing, whole-document budget) isolate the per-call machinery
 /// (one count pass, one scan pass, no grapheme structure); the
@@ -149,9 +137,9 @@ fn break_soup(target_bytes: usize) -> String {
 /// drop the sample count (the `chunk_cdc` 100 MiB precedent): ~300 ms
 /// per iteration does not need criterion's default 100 samples to hold
 /// a stable line. The `_log`/`_soup` cells (same budgets, the two
-/// density-lane corpora above) are #30's: realistic density is where the
-/// scanners' memchr hop is supposed to win, soup is where a naive
-/// per-segment memchr loop measurably lost.
+/// density-lane corpora above) exercise realistic vs dense break shapes:
+/// realistic density is where the scanners' memchr hop is supposed to
+/// win, soup is where a naive per-segment memchr loop measurably lost.
 fn bench_chunk_hierarchical(c: &mut Criterion) {
     let mut group = c.benchmark_group("chunk_hierarchical");
     for target_bytes in [1024 * 1024, 12 * 1024 * 1024] {
@@ -175,7 +163,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
                 })
             },
         );
-        // The overlap lookahead lane (#83): the same shape with the
+        // The overlap lookahead lane: the same shape with the
         // overlap engaged, so the per-transition lookahead (one extra
         // cut per chunk) is tracked on the axis where it runs. Mirror of
         // tools/bench_chunking.py's `hierarchical-default-2000-overlap`
@@ -196,7 +184,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
             },
         );
     }
-    // The #63 heading lane: a heading-dense corpus (one ATX heading line
+    // The heading lane: a heading-dense corpus (one ATX heading line
     // per ~90 codepoints, one paragraph per section), whole-document
     // budget — the gate probe, the heading scan, the bounding cuts, and
     // the demotion all run; the cell is the linearity anchor the
@@ -269,8 +257,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
         },
     );
     // The wall-time tool's own "by-paragraphs 5" row, mirrored here so
-    // the criterion group keeps a paragraph line (no issue-#22 cell to
-    // mirror either; the budget is the tool's, keeping the criterion
+    // the criterion group keeps a paragraph line (keeping the criterion
     // and wall-time tables comparable): the shared prose corpus is one
     // paragraph per 666-byte unit (18,893 paragraphs in this 12 MiB
     // text), so 5 per chunk keeps the windowing meaningful (3,779
@@ -283,8 +270,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
             bench.iter(|| chunk_by_segment_impl::chunk_by_paragraphs(black_box(text), 5, 0))
         },
     );
-    // No issue-#22 cell to mirror (words/sentences above have those),
-    // and the shared prose corpus is paragraph-shaped (one content
+    // The shared prose corpus is paragraph-shaped (one content
     // line per 666-byte unit, 18,893 content lines in this 12 MiB
     // text), so the budget is corpus-derived: 50 lines per chunk keeps
     // the windowing meaningful (378 chunks; a 2000-line window would
@@ -294,7 +280,7 @@ fn bench_chunk_hierarchical(c: &mut Criterion) {
         &text,
         |bench, text| bench.iter(|| chunk_by_segment_impl::chunk_by_lines(black_box(text), 50, 0)),
     );
-    // #30's density lane, same budgets as the prose cells so density is
+    // The density lane, same budgets as the prose cells so density is
     // the only variable: the log corpus (one content line per 81 bytes, a
     // paragraph break every third line) is the realistic shape the
     // scanners' memchr hop exists for, the soup corpus (a break unit per

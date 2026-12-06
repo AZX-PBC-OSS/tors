@@ -26,7 +26,7 @@ crate-type = ["cdylib", "rlib"]
 # gates installation on the older ABI-compatible releases.
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
 # HELD pin (=`0.1.25`, via --precise in all four locks — root,
-# tors-documents/, fuzz/, tors-wasm/ — by the 2026 deps rev, #215): a
+# tors-documents/, fuzz/, tors-wasm/): a
 # deliberate hold point, NOT a build constraint. 0.1.26 ships UCD 17.0.0's
 # tables, and the
 # jump breaks tests/test_parity.py's residual budget: the test's
@@ -84,7 +84,7 @@ memchr = { version = "2.8.3", optional = true }
 simdutf8 = { version = "0.1", optional = true }
 similar = { version = "3.2.0", optional = true }
 # find_patterns' multi-pattern search engine (v0.7). Dual-licensed "Unlicense OR
-# MIT": MIT is the elected branch (recorded in the README's dependency table;
+# MIT": MIT is the elected branch (recorded in docs/dependencies.md;
 # cargo-deny's SPDX expression evaluation accepts the election, the same way
 # memchr's MIT OR UNLICENSE passes). By BurntSushi, and the Aho-Corasick
 # automaton inside Rust's own `regex` crate, the most battle-tested engine
@@ -138,35 +138,27 @@ jsonschema = { version = "0.64", default-features = false, optional = true }
 # criterion's transitive, so the direct edge adds no new package — the same
 # precedent as aho-corasick and encoding_rs.
 serde_json = { version = "1", optional = true }
-# The random-generation surface (`src/random_impl.rs`): OsRng, the per-call
-# OS CSPRNG source (getrandom/getentropy syscall) behind the unseeded
-# spelling of random_string/random_hex/random_b62/random_b64url/uuid4/uuid7.
-# default-features = false + os_rng only: none of rand's samplers,
-# distributions, thread-rng, or SmallRng machinery is used — tors owns the
-# u64 stream consumption (Lemire sampling, documented in random_impl.rs) and
-# needs only the OsRng type + its RngCore::fill_bytes. MIT OR Apache-2.0.
-# Already in the lock as the dev tree's transitive (criterion), so this
-# direct edge adds no new package to the tree at all — the aho-corasick/
-# serde_json precedent; what is new is only the base-build runtime reach:
-# rand, rand_core, getrandom (the os_rng feature's platform syscall crate).
-# rand_core carries the OS edge itself since 0.10 — via the rand crate
-# (rand 0.10 is where rand_core 0.10's split moved OsRng/OsError, renamed
-# SysRng over the sys_rng feature), so the rand edge stays but on the 0.10
-# line, and the whole family is one rand_core version in the lock instead
-# of two.
+# The random-generation surface (`src/random_impl.rs`): `rand::rngs::SysRng`,
+# the per-call OS CSPRNG handle (backed by `getrandom`'s OS syscall) behind
+# the unseeded spelling of random_string/random_hex/random_b62/random_b64url/
+# uuid4/uuid7. default-features = false + `sys_rng` only: none of rand's
+# samplers, distributions, thread-rng, or SmallRng machinery is used — tors
+# owns the u64 stream consumption (Lemire sampling, documented in
+# random_impl.rs) and needs only `SysRng` + `TryRng::try_fill_bytes`. MIT OR
+# Apache-2.0. Keeping rand, rand_chacha, and rand_core together on 0.10 keeps
+# the whole family on one rand_core version in the lock; base-build runtime
+# reach is rand, rand_core, and getrandom (via `sys_rng`).
 rand = { version = "0.10", default-features = false, features = ["sys_rng"], optional = true }
 # The seeded spelling's deterministic stream: ChaCha20Rng built via
 # rand_core's seed_from_u64 (the PCG32 derivation documented in
 # random_impl.rs and re-implemented by the tests' oracle). default-features
 # off (std unneeded — tors fills byte buffers, never samples the crate's
-# own distributions). MIT OR Apache-2.0; also already in the lock (the dev
-# tree's transitive), so no new package; pulls ppv-lite86 for the SSE2
+# own distributions). MIT OR Apache-2.0; pulls ppv-lite86 for the SSE2
 # backend in addition to rand_core.
 rand_chacha = { version = "0.10", default-features = false, optional = true }
-# rand_core's traits directly (SeedableRng::seed_from_u64, RngCore/TryRngCore,
-# and the os_rng feature's OsRng handle for the unseeded spelling): the
-# engine code speaks rand_core's vocabulary, not a re-export chain through
-# rand or rand_chacha.
+# rand_core's traits directly (`SeedableRng::seed_from_u64`, `Rng`, `TryRng`):
+# the engine code speaks rand_core's vocabulary directly rather than going
+# through a re-export chain from rand or rand_chacha.
 rand_core = { version = "0.10", default-features = false, optional = true }
 # The single-number extraction grammar behind schema-mode numeric coercion
 # ("$50.0", "USD 50", "1,234.789" — one token, maximal munch, percent
@@ -183,8 +175,8 @@ regex = { version = "1", optional = true }
 # UNLICENSE (the memchr election precedent). default-features off with
 # std only — no timezone database needed (fixed offsets + civil types).
 jiff = { version = "1.1", default-features = false, features = ["std"], optional = true }
-# minhash_signature's shingle hash: XXH64 (twox-hash 2.1). The dep survey
-# (issue #62, 2026-09) measured the three candidates over the prose corpus
+# minhash_signature's shingle hash: XXH64 (twox-hash 2.1). The 2026-09 dep
+# survey measured the three candidates over the prose corpus
 # at ~30-byte shingles: XXH64 2.1 ns/shingle vs inline FNV-1a 5.9 vs
 # sha256-truncate 20.6, and found the end-to-end Jaccard-estimation quality
 # statistically indistinguishable between them over 2280 controlled pairs
@@ -418,7 +410,7 @@ strsim = "0.11.1"
 # documents test lane runs without `full`, so the oracle is declared as what
 # it is here rather than inflating the `documents` library graph with it.
 md-5 = { version = "0.11", default-features = false }
-# The render-anchored layout oracle (§9, `src/pdf_impl.rs` tests): the
+# The render-anchored layout oracle (`src/pdf_impl.rs` tests): the
 # layout probe's goldens are pinned against pdf_oxide's own rasterizer —
 # the marker's mapped box must land where the render puts its ink — so
 # TEST builds need pdf_oxide's `rendering` feature (tiny-skia + the font

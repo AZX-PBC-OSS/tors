@@ -3,8 +3,8 @@
 //! 4300 limit, the value a CPython 3.11+ call reads), `forms_impl::nfc`/
 //! `nfkd`, `segmentation_impl::grapheme_count`/
 //! `word_bounds`, and `b64_impl::decode`. The shared corpus recipes (prose,
-//! decomposed, crlf) live once in `benches/common/mod.rs`, pinned
-//! byte-identical to `tests/reference.py` by `tests/test_bench_corpus_parity.py`;
+//! decomposed, crlf) live once in `benches/common/mod.rs`, matching
+//! `tests/reference.py`;
 //! the v0.3/v0.4-only recipes below are the entity-bearing prose corpus
 //! (`entities`) and the compat corpus, plus the b64-decode corpus (the prose
 //! corpus rendered through the same
@@ -227,9 +227,8 @@ fn bench_b64_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("b64_decode");
     for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024, 100 * 1024 * 1024] {
         // The decode corpus is the prose corpus rendered through the same
-        // STANDARD engine `b64_impl::encode` uses — `reference.corpus_b64`
-        // on the Python side (the rendering is pinned textually by
-        // tests/test_bench_corpus_parity.py).
+        // STANDARD engine `b64_impl::encode` uses — matching
+        // `reference.corpus_b64` on the Python side.
         let corpus = prose(target_bytes);
         let b64 = base64::engine::general_purpose::STANDARD.encode(corpus.as_bytes());
         group.throughput(Throughput::Bytes(b64.len() as u64));

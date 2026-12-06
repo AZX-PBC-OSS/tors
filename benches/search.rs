@@ -6,8 +6,7 @@
 //! ~0.13 µs per match) and the wall cells in `tests/test_find_patterns.py`.
 //!
 //! Corpus shapes, both over the shared prose recipe in `benches/common/mod.rs`
-//! (byte-identical to `tests/reference.py`'s — the corpus identity is pinned
-//! by `tests/test_bench_corpus_parity.py`):
+//! (matching `tests/reference.py`):
 //!
 //! - `sparse`: the three-word terminology-scan set that never occurs in the
 //!   prose corpus — the PURE SCAN shape (0 matches at every size; the whole
@@ -73,12 +72,11 @@
 //! search/integrity/text benches are all whole-corpus transforms), and
 //! the issue's direction names this as the fallback home.
 //!
-//! The `unescaped_scan` group (the issue #50 surface,
-//! `scan_impl::find_unescaped`): the escape-parity byte scan over the same
+//! The `unescaped_scan` group (`scan_impl::find_unescaped`):
+//! the escape-parity byte scan over the same
 //! prose ladder, driven with the six-byte escape-text needle
-//! `UNESCAPED_NEEDLE` (mirroring `reference.UNESCAPED_NEEDLE`, cross-checked
-//! by tests/test_bench_corpus_parity.py so the bench numbers and the
-//! Python-side GIL/wall cells cross-reference on the same bytes). Two
+//! `UNESCAPED_NEEDLE` (mirroring `reference.UNESCAPED_NEEDLE` so the bench
+//! numbers and the Python-side GIL/wall cells cross-reference on the same bytes). Two
 //! shapes:
 //!
 //! - `sparse`: the plain prose corpus as bytes — the needle never occurs
@@ -98,9 +96,8 @@
 //! for a six-byte needle). Iterations stay sub-10ms at every ladder size
 //! (memchr-class throughput), so every cell keeps default sampling.
 //!
-//! The `utf8_byte_len` group (the issue #52 companion core,
-//! `scan_impl::utf8_byte_len`): the answer to "how many UTF-8 bytes is
-//! this str?" versus the cost of the stdlib expression it replaces. Two
+//! The `utf8_byte_len` group (`scan_impl::utf8_byte_len`): the answer to
+//! "how many UTF-8 bytes is this str?" versus the cost of the stdlib expression it replaces. Two
 //! cells per size:
 //!
 //! - `core`: `scan_impl::utf8_byte_len(&text)` — the borrowed `&str`'s
@@ -127,12 +124,10 @@
 //! have nothing new to show there). Corpus: the shared prose recipe
 //! only — the core is representation-independent (the ASCII-alias vs
 //! materialize-once distinction lives at the pyo3 borrow, not here), and
-//! prose is already corpus-pinned by tests/test_bench_corpus_parity.py
-//! through the common module, so this group adds no bench-local
-//! constants for that file to pin. Iterations are ns-scale (core) and
+//! prose comes from the shared `common` module. Iterations are ns-scale (core) and
 //! µs-scale (baseline), so every cell keeps default sampling.
 //!
-//! The `utf16_byte_len` group (the interop twin's core, #52): the same
+//! The `utf16_byte_len` group: the same
 //! two-cell shape over the same ladder, with both cells carrying real
 //! work this time — the twin's `core` cell is a flat field read, this
 //! one is the chunked byte-class scan (`UTF16_COUNT_CHUNK`-wide, the
@@ -178,9 +173,8 @@ use std::hint::black_box;
 use tors::{charset_impl, scan_impl, search_impl};
 
 // The two pattern sets, mirroring tests/reference.py's SEARCH_SPARSE_PATTERNS
-// and SEARCH_DENSE_PATTERNS — cross-checked against the reference tuples by
-// tests/test_bench_corpus_parity.py, so the bench numbers and the Python-side
-// GIL/wall cell numbers cross-reference on the same patterns.
+// and SEARCH_DENSE_PATTERNS so bench and Python-side GIL/wall cells use the
+// same patterns.
 const SPARSE_PATTERNS: [&str; 3] = ["monthly", "weekly", "annually"];
 
 const DENSE_PATTERNS: [&str; 17] = [
@@ -207,24 +201,21 @@ const DENSE_PATTERNS: [&str; 17] = [
 // dense replace cell maps the dense set's words to.
 const REDACTION_TOKEN: &str = "[REDACTED]";
 
-// The escape-parity scan's needle (the issue #50 surface), mirroring
-// tests/reference.py's UNESCAPED_NEEDLE — the six-byte escape text a JSON
-// serializer renders a NUL codepoint as. Cross-checked against the
-// reference constant by tests/test_bench_corpus_parity.py.
+// The escape-parity scan's needle, mirroring tests/reference.py's
+// UNESCAPED_NEEDLE — the six-byte escape text a JSON serializer renders
+// a NUL codepoint as.
 const UNESCAPED_NEEDLE: &[u8] = b"\\u0000";
 
 // The false-positive corpus's injection unit, mirroring reference.py's
-// _ESCAPE_LITERAL_TEXT: the literal six-character TEXT of the same spelling
+// _ESCAPE_LITERAL_TEXT: the literal six-character text of the same spelling
 // as a serializer renders it — the backslash itself escaped, seven bytes —
 // so the needle occurs once per injection, at +1, behind one backslash (an
-// odd run: rejected). Same cross-check.
+// odd run: rejected).
 const FALSE_POSITIVE_LITERAL: &str = "\\\\u0000";
 
 // The false-positive corpus: the shared prose sentence with one literal
 // escape text appended per sentence, unit-quantized like every common
-// recipe — byte-identical to reference.unescaped_false_positive (pinned by
-// tests/test_bench_corpus_parity.py, which rebuilds it in Python from the
-// parsed constants).
+// recipe — mirroring reference.unescaped_false_positive.
 fn unescaped_false_positive(target_bytes: usize) -> Vec<u8> {
     let unit = format!("{}{}", PROSE_SENTENCE, FALSE_POSITIVE_LITERAL).repeat(4) + "\n\n";
     repeat_to(target_bytes, &unit).into_bytes()

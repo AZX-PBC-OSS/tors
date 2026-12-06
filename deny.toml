@@ -8,9 +8,8 @@
 # Run locally with `make deny` (cargo deny check licenses advisories bans
 # sources); CI runs the same four checks in the lint job (see
 # .github/workflows/ci.yml).
-# Every dependency's license is also recorded in the README's dependency
-# table — this file is the enforcement, that table is the human-readable
-# record.
+# Every dependency's license is also recorded in docs/dependencies.md —
+# this file is the enforcement, that table is the human-readable record.
 
 [graph]
 # All cargo features of the workspace package resolve into the checked
@@ -133,7 +132,7 @@ ignore = [
 # Multiple versions of one crate are a warning, not a denial: the dev-tree
 # (criterion and friends) legitimately pulls overlapping versions, and
 # denying there would be noise without protecting anything — the runtime
-# dependency set is small enough to eyeball on every bump (README table).
+# dependency set is small enough to eyeball on every bump (docs/dependencies.md).
 multiple-versions = "warn"
 # A `*` version requirement on a REGISTRY dependency is denied: an unlocked
 # crates.io edge is exactly how a lockfile stops meaning anything.

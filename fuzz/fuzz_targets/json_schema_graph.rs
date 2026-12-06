@@ -5,14 +5,14 @@
 //! fuzzer builds directly through a builder with its own depth, width,
 //! and aliasing knobs.
 //!
-//! A TYPE-SYSTEM NOTE that scopes this target: the shared-reference and
-//! CYCLE amplification of issue #113 is a Python-object-graph phenomenon
+//! A type-system note that scopes this target: shared-reference and
+//! cycle amplification is a Python-object-graph phenomenon
 //! (`py_to_value` walks the caller's dict/list graph, where refs and
 //! cycles exist). A Rust-side `Value` tree is owned, acyclic, and
 //! clone-duplicated by construction, so no Rust target can express the
 //! cycle shape; the Python-side graph generator (shared refs, true
 //! cycles, doubling builders) lives in the pytest suite instead
-//! (tests/test_memory_spike_guards.py). What THIS target fuzzes against
+//! (tests/test_memory_spike_guards.py). What this target fuzzes against
 //! the same walk caps is the tree-shaped neighborhood of that class:
 //! deep nesting past the 200-unit cap (which must refuse with a clean
 //! Err, never recurse to a stack overflow), wide property maps, alias
@@ -20,19 +20,16 @@
 //! shared ref yields on the Python side), wide enums, and deep-vs-wide
 //! combinations, each against arbitrary document text.
 //!
-//! The enum-suggestion path's deadline (issue #115) is FIXED and pinned
-//! where the calibration lives: `closest_enum_member` runs a forced
-//! per-member clock read and hands each `jaro_winkler` comparison the
-//! clock's remaining budget, so a wide enum answers within the budget
-//! (tests/test_json_repair_native.py's TestEnumSuggestionDeadline carries
-//! the wall pins at the reported 2000x1500 repro). This target carries
-//! the promised fuzz-side invariant: whenever the config arms a deadline,
+//! The enum-suggestion path's deadline is enforced in `closest_enum_member`,
+//! which runs a per-member clock read and hands each `jaro_winkler`
+//! comparison the clock's remaining budget, so a wide enum answers within
+//! the budget (tests/test_json_repair_native.py's TestEnumSuggestionDeadline
+//! carries the 2000x1500 regression tests). This target carries
+//! the fuzz-side invariant: whenever the config arms a deadline,
 //! the call's own wall stays under a generous multiple of it (100x: the
-//! fixed walk measured ~3x past the budget at the repro's size, the
-//! un-clock'd rot class ~160x), which catches the rot without becoming
-//! the time-bomb shape the Makefile's documents_markdown note bans (a
-//! generous ceiling cannot false-fire on a loaded runner at sub-ms
-//! calls).
+//! bounded walk measured ~3x past the budget at 2000x1500, while an
+//! un-clocked scorer ran ~160x), which catches regressions without
+//! false-firing on a loaded runner at sub-ms calls.
 
 #![no_main]
 
@@ -57,9 +54,8 @@ struct Input {
     /// Builder knobs, modded to useful ranges at build time.
     knob_a: u16,
     knob_b: u16,
-    /// Whether the config arms a small deadline. The EnumWide shape (the
-    /// deadline's own territory, the #115 scorer's) force-arms it in the
-    /// generator; elsewhere the knob randomizes, so the no-panic/
+    /// Whether the config arms a small deadline. The EnumWide shape
+    /// force-arms it in the generator; elsewhere the knob randomizes, so the no-panic/
     /// termination contract holds under BOTH armaments and the wall-time
     /// invariant below gates on the same flag.
     arm_deadline: bool,
@@ -77,7 +73,7 @@ enum Shape {
     /// One property subschema cloned into `k` slots (the expanded form a
     /// Python shared ref yields), with `w` distinct neighbors around it.
     Aliased,
-    /// A wide `enum` list (the #115 scorer's input shape; the generator
+    /// A wide `enum` list (the fuzzy-enum scorer's input shape; the generator
     /// force-arms the deadline for it).
     EnumWide,
     /// Deep nesting INSIDE each of `w` wide properties.
@@ -198,14 +194,9 @@ fuzz_target!(|input: Input| {
     let outcome = repair(&input.doc, &cfg);
     let wall = started.elapsed();
 
-    // The deadline's wall-time invariant (the promised one, issue #115's
-    // rot class): with the deadline armed, the call's own wall stays
-    // under a generous multiple of the budget. The fixed walk measured
-    // ~3x past a 5ms budget at the repro's size (2000 members x 1500
-    // chars: the pytest suite's calibrated pins); the pre-fix scorer
-    // never consulted the clock and ran ~160x past. 100x (500ms) sits
-    // far above the fixed wall — a loaded runner cannot stall a sub-ms
-    // call past it — and far below the rot's.
+    // With the deadline armed, wall time stays under a generous multiple
+    // of the budget (100x = 500ms sits far above normal ~3x overshoot and
+    // far below an un-clocked enum scorer's ~160x overshoot).
     if armed {
         assert!(
             wall.as_millis() < 500,

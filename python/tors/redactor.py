@@ -29,7 +29,7 @@ Example::
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 # The native boundary's config-sequence backstop. Builders copy through the
@@ -205,7 +205,7 @@ class Rule:
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
-        replace: str | dict[str, Any] | None = None,
+        replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """One built-in rule atomically: ``log:<rule>``, ``secret:<rule>``
         or ``pii:<rule>``."""
@@ -235,7 +235,7 @@ class Rule:
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
-        replace: str | dict[str, Any] | None = None,
+        replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A marker/prefix plus a charset-bounded tail."""
         return {
@@ -275,7 +275,7 @@ class Rule:
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
-        replace: str | dict[str, Any] | None = None,
+        replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A bounded segment sequence."""
         return {
@@ -314,7 +314,7 @@ class Rule:
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
-        replace: str | dict[str, Any] | None = None,
+        replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A trigger phrase, a horizontal separator, and a value."""
         return {
@@ -357,7 +357,7 @@ class Rule:
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
-        replace: str | dict[str, Any] | None = None,
+        replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A ``key = value`` shape over ``=`/``:`` delimiters."""
         return {
@@ -388,7 +388,7 @@ def _common(
     label: str | None,
     priority: int,
     stage: int,
-    replace: str | dict[str, Any] | None,
+    replace: str | Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     return {
         "label": label,
@@ -406,7 +406,7 @@ def _policy(
     label: str | None,
     priority: int,
     stage: int,
-    replace: str | dict[str, Any] | None,
+    replace: str | Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     return {
         "validator": validator,

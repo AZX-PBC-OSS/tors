@@ -14,12 +14,9 @@
 //! would pay any per-digit UUID probe left ungated, so the both-rules cells
 //! alone cannot show either a domestic-breaker or a UUID-guard regression.
 //!
-//! The corpus recipe is this bench's own (the `benches/text.rs`
-//! precedent for a bench-only kind): it mirrors
-//! `tests/reference.py`'s `_CONTACTS_SENTENCE`/`contacts` byte-for-byte,
-//! pinned there by `tests/test_bench_corpus_parity.py`, so the bench
-//! numbers and the Python-side wall/GIL cell numbers cross-reference on
-//! the same bytes.
+//! The corpus recipe mirrors `tests/reference.py`'s
+//! `_CONTACTS_SENTENCE`/`contacts` so the bench numbers and Python-side
+//! wall/GIL measurements cross-reference on the same bytes.
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench pii`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
@@ -85,9 +82,7 @@ fn bench_scrub_pii(c: &mut Criterion) {
         key_families: KEY_FAMILY_MASK_ALL,
         structured: StructuredRules::NONE,
     };
-    // The numeric log corpus is built inline (not a top-level corpus recipe):
-    // tests/test_bench_corpus_parity.py pins this bench's sentence constants
-    // and `target_bytes` builders to the reference contacts recipe alone.
+    // The numeric log corpus is built inline for the phone-only hot-path cell.
     let log_line =
         "2026-12-04T23:50:31Z INFO request id=abc123 status=200 latency=12ms path=/v1/items ";
     for target_bytes in [1024, 100 * 1024, 1024 * 1024, 12 * 1024 * 1024] {
@@ -187,7 +182,7 @@ fn bench_scrub_pii(c: &mut Criterion) {
         );
     }
     // The same flood with DISTINCT words per BEGIN and per END (the
-    // #92 shape the shared-words lane cannot see): every BEGIN's bucket
+    // shape the shared-words lane cannot see): every BEGIN's bucket
     // is empty — each BEGIN pays one hash probe and a miss. The old
     // per-words failure memo degraded super-linearly here (~2.87
     // exponent measured; 67ms/659ms/3724ms/30053ms at

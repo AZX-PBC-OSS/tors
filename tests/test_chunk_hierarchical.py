@@ -584,7 +584,7 @@ class TestOverlapBoundary:
                             0 < p < len(emoji) and emoji[p - 1] == "‍"
                         ), f"boundary {p} lands inside a ZWJ family: {chunks}"
 
-    def test_word_mode_keeps_the_103_skip_invariants_beside_separators(self) -> None:
+    def test_word_mode_drops_separator_chunks_and_advances_ends(self) -> None:
         # The #103/#47 interaction: a word snap landing on or inside a
         # separator run — the skip preempts the final exit exactly as in
         # grapheme mode, ends strictly advance, and the separator never

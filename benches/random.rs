@@ -4,8 +4,7 @@
 //!
 //! These are the only benches in the tree with no corpus at all: the
 //! functions generate their own output (the argument IS the output
-//! length), so there is nothing to share with `benches/common/mod.rs` and
-//! nothing for `tests/test_bench_corpus_parity.py` to pin — the
+//! length), so there is nothing to share with `benches/common/mod.rs` — the
 //! throughput numbers are characters-emitted per call, labeled per size.
 //!
 //! The hex/b64url ladders are output-equivalent to the pre-length-first-

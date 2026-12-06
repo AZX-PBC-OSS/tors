@@ -33,17 +33,6 @@ _ANY_QUERY = st.text(max_size=40)
 _WORDS = ["embedding", "model", "café", "検索", "العقد", "torque", "naïve"]
 
 
-def _is_cjk_char(ch: str) -> bool:
-    """The grounding tokenizer's CJK ranges (grounding_impl::is_cjk)."""
-    return (
-        "\u3040" <= ch <= "\u30FF"  # Hiragana + Katakana
-        or "\u3400" <= ch <= "\u4DBF"  # CJK Extension A
-        or "\u4E00" <= ch <= "\u9FFF"  # CJK Unified Ideographs
-        or "\uAC00" <= ch <= "\uD7AF"  # Hangul syllables
-        or "\uF900" <= ch <= "\uFAFF"  # CJK Compatibility Ideographs
-    )
-
-
 class TestOffsetRoundTrip:
     """THE load-bearing property: every offset slices the original."""
 

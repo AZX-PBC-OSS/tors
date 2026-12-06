@@ -412,7 +412,7 @@ CHARSET_HEX_MIXED = "0123456789abcdefABCDEF"
 __version__: str
 
 try:
-    # The installed distribution's version (the wheel's own 0.7.*), not a
+    # The installed distribution's version (the wheel's own metadata), not a
     # second literal to drift against it: importlib.metadata is the stdlib's
     # answer, and the fallback keeps `import tors` alive anywhere the
     # distribution metadata is absent (a source tree imported off-path), at

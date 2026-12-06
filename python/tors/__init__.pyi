@@ -1,5 +1,5 @@
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NoReturn, SupportsIndex, TypedDict
+from typing import Any, Literal, NoReturn, Protocol, SupportsIndex, TypedDict
 
 # The recursive JSON value: what `content_hash` accepts — the JSON
 # grammar's set plus tuple, with dict keys restricted to
@@ -190,6 +190,12 @@ RepairAction = TypedDict(
         "suggestion": str | None,
     },
 )
+
+# Structural protocol satisfied by any Pydantic v2 BaseModel subclass or
+# instance (exposing ``model_json_schema() -> dict[str, Any]``) accepted by
+# ``repair_json*``'s ``schema=`` parameter.
+class JsonSchemaModel(Protocol):
+    def model_json_schema(self) -> dict[str, Any]: ...
 
 __version__: str
 """The installed distribution's version, read from its metadata
@@ -392,11 +398,18 @@ def scrub_pii_report(
 # github_pat (github_pat_ + 22+), airtable_token (pat + 14 alnum + . +
 # 64+ hex), sendgrid_key (SG.<22>.<43+>), webhook_secret (whsec_/whsk_ +
 # 24+), huggingface_token (hf_ + 20+ alnum), groq_key (gsk_ + 20+
-# alnum), npm_token (npm_ + 36+ alnum), pypi_token (pypi-AgE + 50+). The
-# two opt-in lanes: github_legacy_token (bare 40-hex only --
-# indistinguishable from a git SHA, so never in the default set) and
-# pem_key_truncated (fused superset of pem_key: a complete block keeps
-# its span, an unterminated BEGIN redacts through EOF).
+# alnum), npm_token (npm_ + 36+ alnum), pypi_token (pypi-AgE + 50+),
+# openai_key (sk-/sk-proj-/sk-svcacct- + 20+), anthropic_key (sk-ant- +
+# 20+), google_api_key (AIza + 35+), xai_key (xai- + 20+),
+# gcp_oauth_token (ya29. + 20+), azure_account_key (AccountKey= + 40+),
+# gitlab_token (glpat-/glagent-/... + 20+ and _gitlab_session= + 40+),
+# modal_token (ak-/wk- + 20+), fireworks_key (fw-/fw_ + 20+),
+# minted_token (azxdev_/wd-/w-/cn- vendor tokens), and jwt_token
+# (marker-scoped Bearer + eyJ three-segment JWT). The two opt-in lanes:
+# github_legacy_token (bare 40-hex only -- indistinguishable from a git
+# SHA, so never in the default set) and pem_key_truncated (fused superset
+# of pem_key: a complete block keeps its span, an unterminated BEGIN
+# redacts through EOF).
 #
 # rules=None / "default" is the high-precision lane (every
 # prefixed/marker grammar plus pem_key; NO bare 40-hex and NO truncated
@@ -460,7 +473,7 @@ def scrub_secrets_report(
 # secret_tokens, the secret_impl high-precision grammars, spliced to
 # ***. LOG_RULES_ALL adds the opt-in pem_key_truncated lane. [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
-# the accepted set. SECURITY POLICY (issue #107, inverting 0.7.0): the
+# the accepted set. SECURITY POLICY: the
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
 # unterminated repr, or one with text after the quote) scrubs through
 # end of line, never left alone.
@@ -583,15 +596,14 @@ def nfd(text: str) -> str: ...
 def nfkc(text: str) -> str: ...
 def nfkd(text: str) -> str: ...
 
-# Raises ValueError on CPython 3.11+ when a decimal numeric reference's digit
-# run exceeds sys.get_int_max_str_digits() (default 4300): the stdlib's own
-# int-parse limit, with its exact message ("Exceeds the limit (4300 digits)
-# for integer string conversion: value has 4301 digits; use
+# Raises ValueError when a decimal numeric reference's digit run exceeds
+# sys.get_int_max_str_digits() (default 4300): the stdlib's own int-parse
+# limit, with its exact message ("Exceeds the limit (4300 digits) for
+# integer string conversion: value has 4301 digits; use
 # sys.set_int_max_str_digits() to increase the limit"); the limit is read
 # from the running interpreter once per call, so sys.set_int_max_str_digits()
 # changes are honored on the next call. HEX references are exempt (base 16 is
-# a power of two; the limit applies only to non-power-of-two bases). CPython
-# 3.10 has no limit at all, and tors matches it there: nothing raises.
+# a power of two; the limit applies only to non-power-of-two bases).
 def html_unescape(text: str) -> str: ...
 def grapheme_count(text: str) -> int: ...
 def word_bounds(text: str) -> list[tuple[int, int]]: ...
@@ -767,7 +779,7 @@ def count_matches(patterns: list[str], text: str) -> int: ...
 def contains_unescaped(haystack: bytes, needle: bytes) -> bool: ...
 def find_unescaped(haystack: bytes, needle: bytes) -> int: ...
 
-# The scan surface's pinned companion (#52): the UTF-8 byte length of a
+# The scan surface's pinned companion: the UTF-8 byte length of a
 # str — len(s.encode("utf-8")) with the copy taken out. The count a
 # caller wants when a size cap sits in front of a store (an enqueue
 # path's idempotency-key/scope byte caps per enqueue, the terminal's re-encode
@@ -796,11 +808,13 @@ def find_unescaped(haystack: bytes, needle: bytes) -> int: ...
 # GIL note: a single int return (no marshalling class); the call's only
 # O(n) work is the borrow itself — the first non-ASCII call's
 # materialization is GIL-held (the standard str-in first-call class),
-# under the 10ms ping floor at 12 MiB; the detach around the O(1) core
-# is nominal. No aio twin (an O(1)-to-borrow call needs no thread hop).
+# under the 10ms ping floor at 12 MiB; utf8_byte_len deliberately does
+# not detach (its whole body is the borrow, and a detach bracketing no
+# work starves a co-resident loop's heartbeat). No aio twin (an
+# O(1)-to-borrow call needs no thread hop).
 def utf8_byte_len(s: str) -> int: ...
 
-# The interop twin (#52, the "len() to bytes" pair's other half): the
+# The interop twin (the "len() to bytes" pair's other half): the
 # UTF-16 byte length of a str — 2 bytes per BMP codepoint, 4 per astral
 # codepoint (the surrogate pair) — len(s.encode("utf-16-le")) with the
 # 2n copy taken out. The world that caps in these units: UTF-16 is the
@@ -951,18 +965,39 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: str = "nfkc_invisible",
+        mode: Literal[
+            "nfkc_invisible",
+            "nfkc_renderless",
+            "renderless",
+            "default_ignorable",
+            "minimal",
+            "ascii_printable",
+        ] = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
-    ) -> str: ...
+    ) -> str:
+        """Scrub ``text`` with evasion folding: scans both raw and folded lanes,
+        unfolds folded matches to source coordinates, and unions both so folding
+        never drops a match the raw scan would catch."""
+        ...
     def contains_folded(
         self,
         text: str,
         *,
-        mode: str = "nfkc_invisible",
+        mode: Literal[
+            "nfkc_invisible",
+            "nfkc_renderless",
+            "renderless",
+            "default_ignorable",
+            "minimal",
+            "ascii_printable",
+        ] = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
-    ) -> bool: ...
+    ) -> bool:
+        """True if any rule matches either the raw or folded lane (monotone over
+        ``contains``: folding never turns a raw hit into a miss)."""
+        ...
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
@@ -1236,7 +1271,7 @@ def repair_json(
     ensure_ascii: bool = True,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -1255,7 +1290,7 @@ def repair_json_loads(
     skip_json_loads: bool = False,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -1276,7 +1311,7 @@ def repair_json_diagnostics(
     skip_json_loads: bool = False,
     strict: bool = False,
     # a pydantic v2 model (class or instance) is also accepted
-    schema: dict[str, Any] | bool | type[Any] | None = None,
+    schema: dict[str, Any] | bool | JsonSchemaModel | None = None,
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
@@ -1426,8 +1461,8 @@ def truncate_ellipsis(text: str, max_chars: int) -> str: ...
 # a verbatim claim never times out). Every windowed score uses the
 # claim-length denominator 2*L -- a truncated tail window's missing chars
 # are mismatches, never a discounted denominator, so the verdict never
-# depends on where the evidence sits relative to the source's end (issue
-# #40); a source shorter than the claim is the one exception, scored as one
+# depends on where the evidence sits relative to the source's end; a source
+# shorter than the claim is the one exception, scored as one
 # direct whole-source difflib 2*M/(m+n) ratio. Near matches are
 # alignment-independent
 # in the guarantee band: a region with aligned ratio r is detected at any
@@ -1952,7 +1987,7 @@ def chunk_by_lines_iter(
 # finer levels only when a coarser one has no in-budget cut. separators=None
 # uses tors's own accurate hierarchy (heading -> paragraph -> sentence ->
 # word -> a grapheme-safe raw cut, always the final unconditional fallback).
-# The heading level (#63) bounds chunks at ATX markdown heading lines: a
+# The heading level bounds chunks at ATX markdown heading lines: a
 # section's content never merges across a heading of higher rank, each cut
 # lands before the heading (the heading rides with the section that follows
 # it, the pre-heading newline run dropped), and a whole-document budget over
@@ -1961,7 +1996,7 @@ def chunk_by_lines_iter(
 # which all emit ATX: setext underlines are excluded), tracks fenced code
 # blocks (a '# comment' inside a fence is code, not a heading), and is
 # gated: text with no '#' byte never realizes it, so heading-free input
-# chunks exactly as the pre-#63 hierarchy did. Precedence: budget > heading
+# chunks identically to paragraph -> sentence -> word. Precedence: budget > heading
 # > paragraph > sentence > word (a section wider than max_chars still
 # splits at finer levels).
 # separators=[...] is a caller-supplied sequence of literal strings (not
@@ -1979,7 +2014,7 @@ def chunk_by_lines_iter(
 # the heading level itself (the explicit opt-in for custom hierarchies), not
 # a split on the word. Not a lossless partition (unlike
 # chunk_text): the separator itself is dropped between chunks, the same
-# chunk_by_paragraphs convention. Since #103 that includes the final
+# chunk_by_paragraphs convention. That includes the final
 # window: a window that opens on a separator match is skipped even at the
 # final-chunk exit, so a trailing separator run survives only as a suffix
 # of a content-bearing chunk and an all-separator document chunks to zero
@@ -2179,9 +2214,9 @@ def simhash128(text: str) -> int: ...
 # 2**64 (two's complement for negatives), and all three ride __index__
 # (numpy integers work; bool is rejected with TypeError in every
 # position, including as an __index__ result; a raising __index__
-# propagates). GIL: borrow + validation
-# under the GIL, the whole pass under one detach, then the
-# num_perm-element int list. No aio twin: a fast one-shot call.
+# propagates). GIL: borrow + validation under the GIL, the whole pass
+# under one detach, then the num_perm-element int list. Async twin:
+# tors.aio.minhash_signature.
 #
 # method picks the engine: "xxh" (default) is the classic
 # k-permutation sweep described above, byte-identical to every pre-method
@@ -2690,7 +2725,7 @@ def precision_at_k(
 #   Searches", TREC-2 1994: score(d) = lists(d) x sum_i w_i x
 #   norm_i(d) -- CombSUM x the containing-list count, norm min-max per
 #   list over the list's OWN scores. The best of the score-based family
-#   in Cormack/Clarke/Buuttcher's SIGIR 2009 comparison, hence the
+#   in Cormack/Clarke/Büttcher's SIGIR 2009 comparison, hence the
 #   default.
 # - "borda": the rank-based count, score(d) = sum_i w_i x (n - rank)/n
 #   (ranks 1-based over the DEDUPLICATED list). Deliberately RANK-based:
@@ -2731,7 +2766,7 @@ def precision_at_k(
 def score_fuse(
     scored_lists: list[list[tuple[Hashable, float]]],
     *,
-    method: str = "combmnz",
+    method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
 ) -> list[tuple[Hashable, float]]: ...

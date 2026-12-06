@@ -327,10 +327,13 @@ def _domestic_group_spans(
     `chained_uuid_tail` (see `_chained_to_canonical_uuid`) disables the
     run's-end arm: a prefix chained to a canonical UUID is part of that
     identifier, not a number.
-    Overshoot re-anchors at the last space since the group start (or
-    here, when the segment holds none), rewinding the walk — the
-    re-walked segment holds no space (the anchor IS the last one), so
-    the next overshoot cannot rewind again and the pass stays linear."""
+    Overshoot re-anchors at the first space after a digit since the group
+    start (discarding only the leading residue token without skipping
+    internal spaces of a following phone), or advances forward past the
+    unspaced token to the next space (or `run_end`) when none was seen
+    so dash-chained identifiers never re-anchor mid-token. Every rewind
+    discards at least one digit and every attempt scans at most 12 digits
+    before cutting or overshooting, so the pass stays linear."""
     spans: list[tuple[int, int]] = []
     # Group 1 starts where the single-run match would (leading spaces
     # are word separation); a later group starts after the previous
@@ -340,7 +343,7 @@ def _domestic_group_spans(
         gs += 1
     count = 0
     first: str | None = None
-    last_space: int | None = None
+    first_space: int | None = None
     i = gs
     while i < run_end:
         c = text[i]
@@ -350,41 +353,50 @@ def _domestic_group_spans(
             if first is None:
                 first = c
             complete = count == 10 or (count == 11 and first == "1")
-            # The separator run after the completing digit, up to the
-            # next digit or the run's end.
-            e = i
-            while e < run_end and not _is_nd(text[e]):
-                e += 1
-            bridged = e < run_end and " " in text[i:e]
-            if complete and (bridged or (e == run_end and not chained_uuid_tail)):
-                # Candidate group [gs, i): trim its leading spaces, then
-                # the two cuts on the trimmed span.
-                s = gs
-                while s < i and text[s] == " ":
-                    s += 1
-                clean = (
-                    s == 0
-                    or text[s - 1] not in _TOKEN_INTERIOR
-                    or _token_ends_at(text, s)
-                )
-                if (
-                    any(ch in _DOMESTIC_SEPARATORS for ch in text[s:i])
-                    and clean
-                    and not _is_non_phone_domestic_shape(text[s:i])
-                ):
-                    spans.append((s, i))
-                # Spent: the next group starts past the bridge spaces.
-                j = i
-                while j < run_end and text[j] == " ":
-                    j += 1
-                gs, i, count, first, last_space = j, j, 0, None, None
-                continue
+            if complete:
+                # The separator run after the completing digit, up to the
+                # next digit or the run's end.
+                e = i
+                while e < run_end and not _is_nd(text[e]):
+                    e += 1
+                bridged = e < run_end and " " in text[i:e]
+                if bridged or (e == run_end and not chained_uuid_tail):
+                    # Candidate group [gs, i): trim its leading spaces, then
+                    # the two cuts on the trimmed span.
+                    s = gs
+                    while s < i and text[s] == " ":
+                        s += 1
+                    clean = (
+                        s == 0
+                        or text[s - 1] not in _TOKEN_INTERIOR
+                        or _token_ends_at(text, s)
+                    )
+                    if (
+                        any(ch in _DOMESTIC_SEPARATORS for ch in text[s:i])
+                        and clean
+                        and not _is_non_phone_domestic_shape(text[s:i])
+                    ):
+                        spans.append((s, i))
+                    # Spent: the next group starts past the bridge spaces.
+                    j = i
+                    while j < run_end and text[j] == " ":
+                        j += 1
+                    gs, i, count, first, first_space = j, j, 0, None, None
+                    continue
             if count == 12 or (count == 11 and first != "1"):
-                anchor = last_space if last_space is not None else i
-                gs, i, count, first, last_space = anchor, anchor, 0, None, None
+                if first_space is not None:
+                    anchor = first_space
+                else:
+                    k = i
+                    while k < run_end and text[k] != " ":
+                        k += 1
+                    anchor = k
+                while anchor < run_end and text[anchor] == " ":
+                    anchor += 1
+                gs, i, count, first, first_space = anchor, anchor, 0, None, None
         elif c in _DOMESTIC_SEPARATORS:
-            if c == " ":
-                last_space = i + 1
+            if c == " " and count > 0 and first_space is None:
+                first_space = i + 1
             i += 1
         else:
             break  # not class material: the run ended (defensive)

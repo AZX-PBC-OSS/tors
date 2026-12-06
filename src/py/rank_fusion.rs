@@ -70,7 +70,7 @@ fn check_gain(id: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<f64> 
 /// retriever list, the `k < 1` class); a length mismatch is a
 /// `ValueError` naming both sides. The walk is the bounded manual one
 /// (`MAX_LIST_ITEMS`): it never reads `__len__`, so a lying
-/// `__len__` cannot size the Vec for the caller (the #112 class), and
+/// `__len__` cannot size the Vec for the caller, and
 /// the honest population (one weight per retriever list) sits orders of
 /// magnitude under the cap. `caller` names the surface in the cap
 /// error (the message's own contract: `rank_fuse()` / `score_fuse()`)

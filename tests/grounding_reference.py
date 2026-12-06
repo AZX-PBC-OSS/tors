@@ -43,12 +43,6 @@ def _finv(x: float) -> float:
 def wlcs_lin(q: list[str], c: list[str]) -> float:
     """Lin 2004's published WLCS fill, verbatim: a match cell ALWAYS
     extends the diagonal run (forced diagonal); w resets on non-match."""
-
-    class _Runner:
-        def __init__(self) -> None:
-            self.value = 0.0
-
-    runner = _Runner()
     n, m = len(q), len(c)
     s = [[0.0] * (m + 1) for _ in range(n + 1)]
     g = [[0] * (m + 1) for _ in range(n + 1)]
@@ -64,20 +58,13 @@ def wlcs_lin(q: list[str], c: list[str]) -> float:
                 else:
                     s[i][j] = s[i][j - 1]
                 g[i][j] = 0
-    runner.value = s[n][m]
-    return runner.value
+    return s[n][m]
 
 
 def wlcs_max_on_match(q: list[str], c: list[str]) -> float:
     """The recurrence the core documents (independent full-matrix
     re-derivation): a match cell takes the diagonal extension only when it
     beats both skips, resetting the run when a skip wins."""
-
-    class _Runner:
-        def __init__(self) -> None:
-            self.value = 0.0
-
-    runner = _Runner()
     n, m = len(q), len(c)
     s = [[0.0] * (m + 1) for _ in range(n + 1)]
     g = [[0] * (m + 1) for _ in range(n + 1)]
@@ -96,8 +83,7 @@ def wlcs_max_on_match(q: list[str], c: list[str]) -> float:
             else:
                 s[i][j] = max(up, left)
                 g[i][j] = 0
-    runner.value = s[n][m]
-    return runner.value
+    return s[n][m]
 
 
 def wlcs_bruteforce(q: list[str], c: list[str]) -> float:

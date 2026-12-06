@@ -177,16 +177,6 @@ pub(crate) const MAX_LIST_ITEMS: usize = 100_000;
 /// lying-huge) sequence now dies as a catchable `ValueError` at
 /// [`MAX_LIST_ITEMS`] instead of an uncatchable `PanicException` inside
 /// `Vec::with_capacity`.
-///
-/// DEDUP AT MERGE: `fix/bounded-dos-111-115` lands a private twin of
-/// this walk as `bounded_str_list` in `src/py/pii.rs` (for `scrub_pii`/
-/// `scrub_pii_report`'s `rules=`/`families=`, element type `String`) —
-/// the two branches were built against the same issue (#112 class)
-/// without seeing each other. When that branch merges, its copy moves
-/// into this module (this function IS the shared home; its cap const is
-/// this file's [`MAX_LIST_ITEMS`], its message bytes are identical) and
-/// `pii.rs`'s call sites switch to it, so exactly one walk and one cap
-/// survive.
 pub(crate) fn bounded_str_list(
     function: &str,
     param: &str,
@@ -237,8 +227,8 @@ pub(crate) fn bounded_str_list_capped(
 /// ~45-codepoint minimum chunk size), replacing [`MAX_LIST_ITEMS`] at those
 /// document-scale call sites.
 ///
-/// WHY the cap is raised here and kept generic elsewhere: the #112 cap
-/// exists to stop a lying-`__len__` `Sequence` from being materialized
+/// WHY the cap is raised here and kept generic elsewhere: the config-list
+/// cap exists to stop a lying-`__len__` `Sequence` from being materialized
 /// by a `Vec`-typed parameter — a DoS class the manual walk already
 /// avoids by construction (it never reads `__len__`, it reserves nothing
 /// up front, memory tracks the real items one push at a time). For a

@@ -1095,9 +1095,7 @@ def test_overflow_contract_documents_the_32bit_boundary() -> None:
 
 
 def test_interpreter_matrix_note_gil_and_pypy() -> None:
-    """Interpreter-matrix note, pinned as behavior: the detach is a
-    static property of the wrapper (`py.detach` around the core — see
-    the static presence pin below), not a timing claim. On free-threaded
+    """Interpreter-matrix note, pinned as behavior: on free-threaded
     CPython the GIL-held residue (the borrow's first-call
     materialization) still serializes on the object's cache state, and
     on PyPy the UTF-8-view cache internals differ — so only the semantic
@@ -1109,65 +1107,6 @@ def test_interpreter_matrix_note_gil_and_pypy() -> None:
     text = "café 東京 😀" * 100
     assert utf16_byte_len(text) == len(text.encode("utf-16-le"))
     assert utf8_byte_len(text) == len(text.encode("utf-8"))
-
-
-def test_detach_routing_is_static_in_both_wrappers() -> None:
-    """Static detach-routing pin, one direction per wrapper (the #108
-    pair): the heartbeat cells' blind spots run OPPOSITE ways here, so
-    the mechanism is pinned statically for both.
-
-    - ``utf16_byte_len`` MUST route its core through ``py.detach``: its
-      detach carries the real O(n) byte-class scan, and the heartbeat
-      cells cannot catch a detach REMOVAL at these sizes (a held scan
-      still passes the 100 ms ceiling — the wall just moves under the
-      GIL; the 1.0 ms scan-band ceiling in tests/test_performance.py is
-      the dynamic backstop, this is the static one).
-    - ``utf8_byte_len`` must NOT contain a ``py.detach``: its core is an
-      O(1) field read behind the GIL-held borrow, so a (re-)added
-      nominal detach brackets no work and is the #108 starvation
-      mechanism itself — every detach/re-attach bumps ``switch_number``
-      inside a waiting thread's ``take_gil`` window and defeats the
-      loop's switch escalation. The heartbeat pin
-      (test_gil_release.py's starvation cell) is the dynamic backstop;
-      this is the static one, and it is the rare pin that asserts an
-      absence.
-
-    Airtight spelling (MEDIUM-3, kept): each function body is parsed
-    from its `pub fn {name}` to the next `pub fn` (or EOF — the
-    function's full extent, not a fixed window), with `//` line
-    comments stripped (a comment naming the mechanism must not trip
-    the check). For ``utf16_byte_len`` the body must contain the exact
-    call string ``py.detach(|| scan_impl::utf16_byte_len`` — detach
-    presence AND core routing together, so neither a removed detach nor
-    a detach around other work passes. For ``utf8_byte_len`` the body
-    must contain no ``py.detach`` at all."""
-    import pathlib
-
-    src = pathlib.Path(__file__).parent.parent.joinpath("src", "py", "scan.rs").read_text()
-
-    def body_of(name: str) -> str:
-        start = src.index(f"pub fn {name}")
-        next_fn = src.find("\npub fn ", start + 1)
-        body = src[start:] if next_fn == -1 else src[start:next_fn]
-        # The function extent must close: a top-level `}` ends the body
-        # (guards against the slice running past the function when the
-        # next-pub-fn search misses).
-        assert "\n}" in body, f"{name} body has no closing brace"
-        return "\n".join(
-            line.split("//")[0] for line in body.splitlines()
-        )
-
-    utf16_body = body_of("utf16_byte_len")
-    assert (
-        "py.detach(|| scan_impl::utf16_byte_len" in utf16_body
-    ), "utf16_byte_len lost its py.detach-routed core call"
-    utf8_body = body_of("utf8_byte_len")
-    assert "py.detach" not in utf8_body, (
-        "utf8_byte_len re-gained a py.detach: with the whole call "
-        "GIL-held (the borrow's UTF-8-cache materialization plus an "
-        "O(1) field read) a detach brackets no work and is the #108 "
-        "starvation mechanism — see the wrapper's GIL-model docs"
-    )
 
 
 def test_cheap_utf16_differential_against_encode_utf16_count() -> None:

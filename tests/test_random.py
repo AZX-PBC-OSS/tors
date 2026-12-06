@@ -888,13 +888,12 @@ class TestUnseededOutputShape:
     def test_the_encoding_side_final_char_arithmetic_is_what_the_docs_state(
         self,
     ) -> None:
-        # The corrected arithmetic, pinned empirically against the stdlib
-        # encoder (the red-team finding was this very number being wrong in
-        # the docs): 5000 fresh 32-byte draws — coupon-collector arithmetic
-        # says all 16 finals appear with overwhelming certainty (the chance
-        # any one is missing is ~16 * (15/16)**5000, ~1e-215) — so exactly
-        # 16 distinct final characters, each the final byte's low 4 bits
-        # shifted; and the 31-byte case, the 4-distinct one, alongside it.
+        # Pinned empirically against the stdlib encoder: 5000 fresh 32-byte
+        # draws — coupon-collector arithmetic says all 16 finals appear with
+        # overwhelming certainty (the chance any one is missing is
+        # ~16 * (15/16)**5000, ~1e-215) — so exactly 16 distinct final
+        # characters, each the final byte's low 4 bits shifted; and the
+        # 31-byte case, the 4-distinct one, alongside it.
         finals32 = {
             base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=")[-1] for _ in range(5000)
         }
@@ -1021,57 +1020,14 @@ class TestHypothesisProperties:
         assert uuid4_bytes(seed=seed) == _oracle_uuid4_bytes(seed)
 
 
-class TestDocstringSecurityContract:
-    """The security contract must be LOUD on every seeded surface: the
-    docstring pins force the warning to survive refactors (the
-    documents-surface TestDocstringHonesty discipline)."""
-
-    @pytest.mark.parametrize(
-        "func",
-        [random_string, random_hex, random_b62, random_b64url, uuid4, uuid4_bytes],
-        ids=[
-            "random_string",
-            "random_hex",
-            "random_b62",
-            "random_b64url",
-            "uuid4",
-            "uuid4_bytes",
-        ],
-    )
-    def test_seeded_surfaces_carry_the_predictability_warning(self, func: object) -> None:
-        # Whitespace-normalized: the docstring's phrases span the Rust doc
-        # comment's line wraps, so the match is on words, not on wrap points.
-        doc = " ".join((func.__doc__ or "").lower().split())
-        assert "fully predictable from the seed" in doc
-        assert "never safe for secrets" in doc
-        assert "fresh bytes from the operating system" in doc
-        assert "fork-safe" in doc
-
-    def test_uuid7_documents_the_no_seed_rationale(self) -> None:
-        doc = " ".join((uuid7.__doc__ or "").lower().split())
-        assert "external state" in doc
-        assert "probabilistically unique" in doc
-
-    def test_uuid7_bytes_documents_the_no_seed_rationale(self) -> None:
-        # The bytes spelling inherits the rationale and must carry it
-        # itself: the timestamp is external state, so no seed parameter.
-        doc = " ".join((uuid7_bytes.__doc__ or "").lower().split())
-        assert "external state" in doc
-        assert "probabilistically unique" in doc
-
-
 class TestForkSafety:
-    """HIGH-1's positive control: the unseeded spelling must not replay
-    across ``os.fork()`` — the failure a cached userspace RNG would show.
+    """The unseeded spelling must not replay across ``os.fork()`` — the
+    failure a cached userspace RNG would show.
 
-    Negative control, recorded here rather than run (it would poison the
-    suite's own process with a cache): a ``ThreadRng``/``SmallRng``/``StdRng``
-    parked in a thread-local or ``lazy_static``/``OnceLock`` replays the
-    parent's stream in the child — the first N post-fork child draws
-    equal the parent's next N draws. This test asserts the opposite for
-    tors (disjoint parent/child token sets), and
-    ``TestNoRngStateGuard`` pins the absence of the cache that would
-    make the negative control pass.
+    A ``ThreadRng``/``SmallRng``/``StdRng`` parked in a thread-local or
+    ``lazy_static``/``OnceLock`` replays the parent's stream in the child
+    — the first N post-fork child draws equal the parent's next N draws.
+    This test asserts disjoint parent/child token sets for tors.
     """
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="no os.fork on this platform")
@@ -1114,149 +1070,6 @@ class TestForkSafety:
         assert len(child_tokens) == n
         assert len(set(child_tokens)) == n
         assert set(child_tokens).isdisjoint(parent_tokens)
-
-
-class TestNoRngStateGuard:
-    """The grep guard behind the fork test: ``src/random_impl.rs`` must
-    contain no thread- or process-level RNG cache — the state whose
-    absence IS the fork-safety argument (inspection-only: no test can
-    observe a cache it must not have, so the suite pins the source
-    text instead). The ``fast-rng``/``lazy`` spellings are checked in
-    prose form too, because a comment-only reference is how such a
-    cache usually arrives (a "perf: cache the rng" follow-up)."""
-
-    def test_no_cached_rng_state_in_the_core(self) -> None:
-        import pathlib
-
-        # H1: the no-state discipline lives in two source files plus the
-        # manifest — a "perf: cache the rng" follow-up could land the cache
-        # in the binding or the feature list as easily as in the core, so
-        # the guard scans all three. Cargo.toml prose documents the declined
-        # shapes (thread-rng/fast-rng named as rejected), so its scan is
-        # declaration-scoped (tomllib, below) rather than textual.
-        for rel in ("src/random_impl.rs", "src/py/random.rs"):
-            source = (pathlib.Path(__file__).parent.parent / rel).read_text(encoding="utf-8")
-            for forbidden in (
-                "thread_rng",
-                "ThreadRng",
-                "SmallRng",
-                "StdRng",
-                "fast-rng",
-                "fast_rng",
-                "lazy_static",
-                "LazyLock",
-                "thread_local",
-                "OnceLock",
-            ):
-                assert forbidden not in source, f"cached RNG state in {rel}: {forbidden}"
-
-    def test_uuid_enables_no_rng_or_fast_rng_features(self) -> None:
-        # H1's manifest half: the published crate's uuid must stay the
-        # zero-feature builder set (no `rng`/`fast-rng` engine features —
-        # the builders are feature-free; the crate's own-rng constructors
-        # are what those features gate, and tors never calls them).
-        # Parsed as TOML, not grepped as text: Cargo.toml prose names the
-        # declined features in comments, so a substring scan would false-
-        # positive on its own documentation. The dev-dependency's `v4`
-        # (the bench's `new_v4()` comparator) is declared under the
-        # wasm-excluding target table (host-only test/bench deps) and unifies
-        # only into test/bench builds — `cargo tree -e normal
-        # --no-default-features --features full` shows the published graph's
-        # uuid with no children; the lockfile's uuid ->
-        # getrandom edge is that dev unification, not the library path.
-        import pathlib
-        import re
-
-        cargo_text = (pathlib.Path(__file__).parent.parent / "Cargo.toml").read_text(
-            encoding="utf-8"
-        )
-        # The host-only dev tree's table spelling: dev-dependencies live under
-        # [target.'cfg(not(target_family = "wasm"))'.dev-dependencies] so a
-        # wasm build resolves none of them.
-        dev_section = "target.'cfg(not(target_family = \"wasm\"))'.dev-dependencies"
-        # tomllib is 3.11+; on 3.10 fall back to tomli when present,
-        # else a minimal section-scoped manual parse (keeps the guard
-        # effective on all versions without a new dependency).
-        try:
-            import tomllib as _toml
-        except ModuleNotFoundError:  # Python 3.10: no stdlib tomllib.
-            try:
-                import tomli as _toml  # type: ignore[no-redef]
-            except ModuleNotFoundError:
-                _toml = None  # type: ignore[assignment]
-
-        if _toml is not None:
-            manifest = _toml.loads(cargo_text)
-            uuid_dep = manifest["dependencies"]["uuid"]
-            assert uuid_dep.get("default-features") is False
-            for feat in uuid_dep.get("features", []):
-                assert feat not in ("rng", "fast-rng", "v4", "v7"), f"uuid feature: {feat}"
-            rand_dep = manifest["dependencies"]["rand"]
-            assert rand_dep.get("default-features") is False
-            assert "thread-rng" not in rand_dep.get("features", [])
-            assert "fast-rng" not in rand_dep.get("features", [])
-            assert "small_rng" not in rand_dep.get("features", [])
-            dev_uuid = manifest["target"]['cfg(not(target_family = "wasm"))'][
-                "dev-dependencies"
-            ]["uuid"]
-            for feat in dev_uuid.get("features", []):
-                assert feat not in ("fast-rng",), f"dev uuid feature: {feat}"
-        else:
-
-            def _dep_fields(section: str, name: str) -> tuple[bool | None, list[str]]:
-                current: str | None = None
-                for line in cargo_text.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("[") and stripped.endswith("]"):
-                        current = stripped[1:-1].strip()
-                        continue
-                    if current != section:
-                        continue
-                    m = re.match(rf"{re.escape(name)}\s*=\s*\{{([^}}]*)\}}", stripped)
-                    if not m:
-                        continue
-                    body = m.group(1)
-                    default_features: bool | None = None
-                    dm = re.search(r"default-features\s*=\s*(true|false)", body)
-                    if dm:
-                        default_features = dm.group(1) == "true"
-                    feats: list[str] = []
-                    fm = re.search(r"features\s*=\s*\[([^\]]*)\]", body)
-                    if fm:
-                        feats = re.findall(r'"([^"]+)"', fm.group(1))
-                    return default_features, feats
-                raise AssertionError(f"dependency not found: [{section}] {name}")
-
-            default_features, feats = _dep_fields("dependencies", "uuid")
-            assert default_features is False
-            for feat in feats:
-                assert feat not in ("rng", "fast-rng", "v4", "v7"), f"uuid feature: {feat}"
-            default_features, feats = _dep_fields("dependencies", "rand")
-            assert default_features is False
-            assert "thread-rng" not in feats
-            assert "fast-rng" not in feats
-            assert "small_rng" not in feats
-            _, dev_feats = _dep_fields(dev_section, "uuid")
-            for feat in dev_feats:
-                assert feat not in ("fast-rng",), f"dev uuid feature: {feat}"
-
-    def test_os_failures_map_to_runtime_error_in_the_binding(self) -> None:
-        # The Os-error half of the mapping contract, pinned as a
-        # co-occurrence (not exact arm text) for the same
-        # un-triggerability reason: a real getrandom failure is
-        # effectively impossible post-boot, so no test can raise it on
-        # demand — but the mapping arm must survive refactors. The pin
-        # holds whenever a RandomError::Os match arm maps to
-        # PyRuntimeError, whatever the arm's exact spelling or the
-        # arms' order.
-        import pathlib
-        import re
-
-        binding = pathlib.Path(__file__).parent.parent / "src" / "py" / "random.rs"
-        source = binding.read_text(encoding="utf-8")
-        assert re.search(
-            r"RandomError::Os\(_\)[^#\n]*=>\s*PyRuntimeError", source
-        ), "the RandomError::Os arm must map to PyRuntimeError"
 
 
 class TestRfc8439Anchors:

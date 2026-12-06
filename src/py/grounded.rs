@@ -28,7 +28,7 @@ use crate::validate_deadline_ms;
 /// windowed score uses the claim-length denominator `2*L` — a truncated
 /// tail window's missing chars are mismatches, never a discounted
 /// denominator, so the verdict never depends on where the evidence sits
-/// relative to the source's end (issue #40); the one exception is a
+/// relative to the source's end; the one exception is a
 /// `source` shorter than the claim, where the whole source is the evidence
 /// and the score is one direct difflib `2*M/(m+n)` ratio. Near
 /// matches are alignment-independent in the guarantee band: a region with

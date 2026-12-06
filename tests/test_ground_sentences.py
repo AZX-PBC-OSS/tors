@@ -603,7 +603,7 @@ async def _gap_and_wall(op):
     return worst, wall
 
 
-class TestGilClaimAudit:
+class TestGilRelease:
     """Both new surfaces claim py.detach end-to-end with no Python callback
     inside the detached pass.  Heartbeat at hostile sizes."""
 
@@ -735,6 +735,7 @@ class TestGilClaimAudit:
 
 
 class TestPerformanceCliffs:
+    @pytest.mark.timing
     def test_100k_single_token_sentences_complete_quickly(self):  # noqa: E501
         soup = "Word. " * 100_000
         res = assert_bounded(
@@ -1211,14 +1212,12 @@ class TestDpSecondOrder:
 
 
 # ---------------------------------------------------------------------------
-# 3. ground_sentences wave 2: separators, degenerate shapes, tie order,
+# 3. ground_sentences edge cases: separators, degenerate shapes, tie order,
 # the oversized-token max_chars path.
 # ---------------------------------------------------------------------------
 
 
-
-
-class TestGroundSentencesWave2:
+class TestGroundSentencesEdgeCases:
     @settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
     @given(text=st.text(
         alphabet=st.sampled_from(list("abAB09.!? word")
@@ -1379,13 +1378,11 @@ class TestGilConcurrent:
 
 
 # ---------------------------------------------------------------------------
-# 6. docs/api.md's highlight example recomputed (wave 1 covered the other two).
+# 6. docs/api.md's highlight example recomputed.
 # ---------------------------------------------------------------------------
 
 
-
-
-class TestDocsExamplesWave2:
+class TestDocsHighlightExample:
     def test_api_md_highlight_example(self):
         got = tors.highlight(
             "torque spec",

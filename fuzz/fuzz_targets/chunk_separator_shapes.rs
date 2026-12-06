@@ -15,7 +15,7 @@
 //! deliberately left off):
 //!
 //! * forward progress: starts strictly increase, ends never move
-//!   backward (strictly advance under overlap > 0 — the #83 rule);
+//!   backward (and strictly advance under overlap > 0);
 //! * every chunk is non-empty, in-range, and either within `max_chars`
 //!   or exactly one whole grapheme cluster (the documented
 //!   oversized-cluster exception), checked against
@@ -25,9 +25,9 @@
 //!   a separator-shape pathology that spawns windows without consuming
 //!   text trips this.
 //!
-//! DELIBERATELY NOT ASSERTED (tracked residual of #103's class): "no
+//! DELIBERATELY NOT ASSERTED (known separator-remainder residual): "no
 //! chunk consists entirely of separator material". The realized-cut path
-//! drops separators (#103's fix), but the remainder/hard-cut path still
+//! drops separators, but the remainder/hard-cut path still
 //! emits a separator's own span as a chunk —
 //! `chunk_hierarchical("aaaa", 2, separators=["aa"])` returns `[(2, 4)]`,
 //! the separator itself. The documented contract ("the separator itself
@@ -35,8 +35,8 @@
 //! remainder, so the differential here pins impl == structure-contract
 //! and leaves the material rule off; flip
 //! `ASSERT_NO_SEPARATOR_MATERIAL_CHUNKS` when the residual is settled
-//! and the corpus canary (tests/test_redteam_corpus.py,
-//! `finding-chunk-hier-separator-chunk`) goes green with it.
+//! and the corpus canary (tests/test_regression_corpus.py,
+//! `chunk-hierarchical-separator-remainder`) goes green with it.
 
 #![no_main]
 
@@ -62,7 +62,7 @@ enum SepShape {
     Abab,
     Aa,
     Bb,
-    /// "heading": the #63 sentinel — the heading LEVEL (bounding ATX
+    /// "heading": the heading-level sentinel (bounding ATX
     /// heading-line cuts, the pre-heading newline run dropped), not a
     /// literal split on the word. The text generator's `HeadingLine`
     /// piece makes it fire at useful rates.
@@ -98,7 +98,7 @@ enum TextPiece {
     Newline,
     Space,
     X, // a non-alphabet letter: never separator material, always content
-    /// An ATX heading line ("## h\n"): the #63 heading level's firing
+    /// An ATX heading line ("## h\n"): the heading level's firing
     /// shape — a heading on a non-first line cuts, with the newline run
     /// before it dropped; on the first line (or inside a fence the
     /// generator never opens) it is inert, both worth fuzzing.
@@ -273,10 +273,9 @@ fuzz_target!(|input: Input| {
     for separators in lists.iter().chain(singletons.iter()) {
         for budget in [raw_budget, pressure_budget, total.max(1)] {
             let overlap = input.overlap_raw as usize % budget.max(1);
-            // Both overlap-boundary modes run the same contract (#47's
-            // keyword joined the signature; the contract — forward
+            // Both overlap-boundary modes run the same contract (forward
             // progress, budget and cluster conformance, no separator
-            // chunk — is mode-independent, so each mode asserts in full).
+            // chunk — mode-independent, so each mode asserts in full).
             for boundary in [
                 tors::chunk_hierarchical_impl::OverlapBoundary::Grapheme,
                 tors::chunk_hierarchical_impl::OverlapBoundary::Word,

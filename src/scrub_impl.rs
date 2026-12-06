@@ -33,8 +33,7 @@
 //!   trailing `')"`.
 //!
 //!   > [!WARNING]
-//!   > SECURITY-POLICY CHANGE (issue #107), inverting the pinned 0.7.0
-//!   > behavior: the lookahead's final bare `$` leg is FAIL-CLOSED. An
+//!   > Security policy: the lookahead's final bare `$` leg is FAIL-CLOSED. An
 //!   > escaped DETAIL run whose tail matches NEITHER safe delimiter — an
 //!   > unterminated repr (no closing quote), or one embedded mid-line with
 //!   > more text after the quote — is scrubbed THROUGH END OF LINE rather
@@ -175,10 +174,10 @@
 //!   doubling, so the quote run
 //!   must be consumed whole or the tail of the secret rides along after
 //!   the `***` — a double-quoted string (the same with `\"` and `\"\"`), or
-//!   an unquoted token running to whitespace or `&`. The
-//!   token deliberately does NOT stop at `@` (issue #107's tail-leak row:
-//!   a password may legally contain an unencoded `@`, and the 0.7.0
-//!   class stopped there, leaving the tail riding after the `***`).
+//!   an unquoted token running to whitespace or `&`. The token
+//!   deliberately does NOT stop at `@`: a password may legally contain an
+//!   unencoded `@`, so stopping at `@` would leave the tail riding after
+//!   the `***`.
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): `pg_detail_lines` (real pass, then escaped pass), then
@@ -791,7 +790,7 @@ fn is_scheme_byte(b: u8) -> bool {
 /// `re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
 /// .sub("", text)`.
 ///
-/// The gutter group (`#107`): `traceback.format_exception` indents every
+/// The gutter group: `traceback.format_exception` indents every
 /// line of an `ExceptionGroup`/`except*` sub-exception with repeated `| `
 /// markers (and `+` on the group's own header/separator lines), one layer
 /// per nesting level, so a DETAIL line inside a grouped exception reads
@@ -862,8 +861,7 @@ fn trailing_ws_start(text: &str, line_start: usize, line_end: usize) -> usize {
 /// lookahead succeeds: another escaped separator, or the repr tail (a
 /// quote, then the run of `)`/`]` closers `repr()` ends with — `')` plain,
 /// `')])` inside an ExceptionGroup's list — with only whitespace to the
-/// end of the line), or — the FAIL-CLOSED leg (#107's security-policy
-/// change, inverting 0.7.0's pinned "unterminated run is left alone") —
+/// end of the line), or — the FAIL-CLOSED leg —
 /// the end of the line itself. The run cannot cross a real newline (`.`
 /// does not match one), so a run with no delimiter at all scrubs through
 /// end of line: a delimiter miss must delete more text, never less of the
@@ -891,7 +889,7 @@ fn trailing_ws_start(text: &str, line_start: usize, line_end: usize) -> usize {
 /// traceback line can carry thousands of `\nDETAIL:` needles, and on that
 /// one-line shape each recomputation is a full-line scan (the `memchr`
 /// runs to the text's end, the `memrchr` to its start: quadratic, ~480ms
-/// pre-fix on 704KB of chained needles where the chain's own lazy scan
+/// without memoization on 704KB of chained needles where the chain's own lazy scan
 /// takes ~11ms) while a long trailing-whitespace run adds a per-needle
 /// backward walk over the same M chars (K·M). Byte-identity hid the whole
 /// cliff — the differential suite was green throughout — which on a scrub
@@ -1610,8 +1608,7 @@ fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
 /// The password-family parameter names, lowercased. Matching is
 /// CASE-INSENSITIVE (libpq parameter names are case-insensitive, and
 /// psql, ORMs and operator-typed DSNs echo back whatever casing was
-/// written — `#107`'s IGNORECASE change; the 0.7.0 port matched exact
-/// lowercase and shipped every other casing's value verbatim). Suffix
+/// written, so exact lowercase matching would miss mixed-case keys). Suffix
 /// overlap: `password` is a trailing substring of `sslpassword` — the
 /// scanner resolves a candidate `=` by the longest name first, which is
 /// the live chain's leftmost-match preference (the longer name's match
@@ -1720,9 +1717,8 @@ fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> O
     None
 }
 
-/// Mask the values of the password-family connection parameters, the
-/// `#107` re-sync of the 0.7.0 `uri_query_creds` rule: one pass over the
-/// live chain's combined, case-insensitive anchor grammar — `query` selects
+/// Mask the values of the password-family connection parameters: one pass
+/// over the live chain's combined, case-insensitive anchor grammar — `query` selects
 /// the URI query `[?&]` anchor
 /// (the `uri_query_creds` rule, the SHARED five names; the
 /// `uri_query_creds_extended` rule, the EXTENDED key set), `lookbehind`
@@ -1739,9 +1735,9 @@ fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> O
 /// (`\'`/`\\` escapes and SQL's `''` doubling), a double-quoted string
 /// (same escapes with `"`/`""`), or an unquoted token running to
 /// whitespace or `&` —
-/// deliberately NOT stopping at `@` (`#107`'s tail-leak fix: a password
-/// may legally contain an unencoded `@`, and the 0.7.0 class stopped
-/// there, leaving the tail riding after the `***`). An empty value is
+/// deliberately NOT stopping at `@` (a password may legally contain an
+/// unencoded `@`, so stopping there would leave the tail riding after the
+/// `***`). An empty value is
 /// not a mask (the unquoted alternative needs at least one char; quoted
 /// values may be empty).
 ///
@@ -2369,11 +2365,9 @@ mod tests {
             scrub("E('a\\nDETAIL: Key (x)=('val') exists.')", RuleSet::ALL),
             "E('a')"
         );
-        // The fail-closed leg (#107's policy change, inverting 0.7.0's
-        // pinned "unterminated run is left alone"): a delimiter miss
-        // scrubs THROUGH END OF LINE — both of the two non-matches 0.7.0
-        // pinned (no closing quote; real-newline termination without a
-        // quote) are subsumed by the bare `$` lookahead leg.
+        // The fail-closed leg: a delimiter miss scrubs THROUGH END OF LINE —
+        // both unterminated cases (no closing quote; real-newline termination
+        // without a quote) are subsumed by the bare `$` lookahead leg.
         assert_eq!(scrub("E('a\\nDETAIL: leaks", RuleSet::ALL), "E('a");
         assert_eq!(
             scrub("E('a\\nDETAIL: leaks\nnext", RuleSet::ALL),
@@ -2412,7 +2406,7 @@ mod tests {
 
     #[test]
     fn detail_lines_absorb_the_exception_group_gutters() {
-        // #107: the `(?:[ \t]*[|+][ \t]*)*` gutter group — one `| `/`+ `
+        // The `(?:[ \t]*[|+][ \t]*)*` gutter group — one `| `/`+ `
         // layer per ExceptionGroup nesting level.
         assert_eq!(scrub("    +   | DETAIL: row-848", RuleSet::ALL), "");
         assert_eq!(scrub("  | DETAIL: v\nnext", RuleSet::ALL), "\nnext");
@@ -2556,9 +2550,9 @@ mod tests {
             scrub("?password=x&passphrase=y&passwd=z&pwd=w", RuleSet::ALL),
             "?password=***&passphrase=***&passwd=***&pwd=***"
         );
-        // #107: the value class no longer stops at `@` (the tail-leak fix:
-        // a password may legally contain an unencoded `@`), names are
-        // CASE-INSENSITIVE, and `sslpassword` joined the name set.
+        // The value class does not stop at `@` (a password may legally contain
+        // an unencoded `@`), names are CASE-INSENSITIVE, and `sslpassword` is
+        // part of the shared name set.
         assert_eq!(
             scrub("?password=a b?pwd=c@d&passwd=e", RuleSet::ALL),
             "?password=*** b?pwd=***&passwd=***"

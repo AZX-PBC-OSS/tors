@@ -1,4 +1,4 @@
-//! The pyo3 binding for `tors.json_is_valid` (#61): the RFC 8259
+//! The pyo3 binding for `tors.json_is_valid`: the RFC 8259
 //! validity gate over `crate::json_valid_impl`'s iterative scanner. See
 //! that module for the orjson-matched acceptance set, the depth cap, and
 //! the float-overflow gate; see docs/api.md for the consumer-facing
@@ -16,8 +16,8 @@ use crate::json_valid_impl;
 /// are parsed once and thrown away, where ~95% of a full parse
 /// (`orjson.loads` measured) is constructing objects nobody reads, so a
 /// validity-only scan over the same bytes is a 4-5x cheaper pass at
-/// these sizes (64 KiB ~40 µs, 1 MiB ~0.7 ms; issue #61's prototype
-/// table). The acceptance set is orjson 3.x's, differentially probed and
+/// these sizes (64 KiB ~40 µs, 1 MiB ~0.7 ms). The acceptance set is
+/// orjson 3.x's, differentially verified and
 /// documented (float-overflow literals reject; lone `\uD800`-class
 /// surrogate escapes reject; depth cap 1024; NaN/Infinity/BOM reject;
 /// duplicate keys accept) — `True` from this call means the consumer's
@@ -31,9 +31,8 @@ use crate::json_valid_impl;
 /// is an answer (`False`), not an error — and the only error path is the
 /// wrong-type refusal below.
 ///
-/// The name is the maintainer's proposal in #61 (the issue title's
-/// `is_valid_json` reading poorly as English); it mirrors the existing
-/// `utf8_is_valid`/`utf16_is_valid` validity predicates.
+/// The name mirrors the existing `utf8_is_valid`/`utf16_is_valid`
+/// validity predicates.
 ///
 /// Argument contract: `bytes` (zero-copy borrowed) or `str` (borrowed
 /// through its UTF-8 view — see the GIL model below). A `str` whose UTF-8

@@ -786,7 +786,9 @@ fn next_phone_class(text: &str, from: usize) -> Option<usize> {
             }
             i += 1;
         } else {
-            let c = text[i..].chars().next().unwrap();
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
             if is_nd(c) {
                 return Some(i);
             }
@@ -841,12 +843,10 @@ fn scan_phone_run(text: &str, run_start: usize, plussed: bool, may_hold_uuid: bo
         leading_spaces: 0,
         stopped_at_uuid: false,
     };
-    let bytes = text.as_bytes();
     let mut i = run_start;
     let mut char_idx = 0;
     let mut seen_non_space = false;
-    while i < bytes.len() {
-        let c = text[i..].chars().next().unwrap();
+    while let Some(c) = text[i..].chars().next() {
         let nd = is_nd(c);
         if !nd && !is_phone_separator(c) {
             break;
@@ -1027,11 +1027,13 @@ fn is_non_phone_domestic_shape(candidate: &str) -> bool {
 /// requires an unchained run, so an identifier's spelling stays out
 /// while a group the run bridged with a space still cuts. A bare
 /// 10-digit group idem: no separator, no cut. Overshoot re-anchors at
-/// the last space seen since the group start (the residue digits ride
-/// with nothing), rewinding the walk — the re-walked segment holds no
-/// space (the anchor IS the last one), so the next overshoot cannot
-/// rewind again, and each separator run is walked at most twice (once
-/// per completion attempt), so the pass stays linear.
+/// the first space seen after a digit since the group start (discarding
+/// the leading residue token without skipping past internal spaces of a
+/// following phone), or advances forward past the unspaced token to the
+/// next space (or `run.run_end`) when none was seen so dash-chained
+/// identifiers never re-anchor mid-token. Every rewind discards at least
+/// one digit and every attempt scans at most 12 digits before cutting or
+/// overshooting, so the pass stays linear.
 fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
@@ -1046,10 +1048,12 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
     let mut gs = run_start + run.leading_spaces;
     let mut count = 0usize;
     let mut first: Option<char> = None;
-    let mut last_space: Option<usize> = None;
+    let mut first_space: Option<usize> = None;
     let mut i = gs;
     while i < run.run_end {
-        let c = text[i..].chars().next().unwrap();
+        let Some(c) = text[i..run.run_end].chars().next() else {
+            break;
+        };
         if is_nd(c) {
             i += c.len_utf8();
             count += 1;
@@ -1057,59 +1061,74 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                 first = Some(c);
             }
             let complete = count == 10 || (count == 11 && first == Some('1'));
-            // The separator run after the completing digit, up to the
-            // next digit or the run's end.
-            let mut e = i;
-            while e < run.run_end {
-                let sc = text[e..].chars().next().unwrap();
-                if is_nd(sc) {
-                    break;
+            if complete {
+                // The separator run after the completing digit, up to the
+                // next digit or the run's end.
+                let mut e = i;
+                while let Some(sc) = text[e..run.run_end].chars().next() {
+                    if is_nd(sc) {
+                        break;
+                    }
+                    e += sc.len_utf8();
                 }
-                e += sc.len_utf8();
-            }
-            let bridged = e < run.run_end && bytes[i..e].contains(&b' ');
-            if complete && (bridged || (e == run.run_end && !chained)) {
-                // Candidate group [gs, i): trim its leading spaces (the
-                // word-separation rule), then the two cuts on the
-                // trimmed span.
-                let mut s = gs;
-                while s < i && text[s..].starts_with(' ') {
-                    s += 1;
+                let bridged = e < run.run_end && bytes[i..e].contains(&b' ');
+                if bridged || (e == run.run_end && !chained) {
+                    // Candidate group [gs, i): trim its leading spaces (the
+                    // word-separation rule), then the two cuts on the
+                    // trimmed span.
+                    let mut s = gs;
+                    while s < i && text[s..].starts_with(' ') {
+                        s += 1;
+                    }
+                    let clean_start = s == 0
+                        || !matches!(bytes[s - 1], b'~' | b'a'..=b'f')
+                        || token_ends_at(text, s);
+                    if has_separator_in(text, s, i)
+                        && clean_start
+                        && !is_non_phone_domestic_shape(&text[s..i])
+                    {
+                        spans.push((s, i));
+                    }
+                    // Spent: the next group starts past the bridge spaces.
+                    let mut j = i;
+                    while j < run.run_end && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    gs = j;
+                    i = j;
+                    count = 0;
+                    first = None;
+                    first_space = None;
+                    continue;
                 }
-                let clean_start =
-                    s == 0 || !matches!(bytes[s - 1], b'~' | b'a'..=b'f') || token_ends_at(text, s);
-                if has_separator_in(text, s, i)
-                    && clean_start
-                    && !is_non_phone_domestic_shape(&text[s..i])
-                {
-                    spans.push((s, i));
-                }
-                // Spent: the next group starts past the bridge spaces.
-                let mut j = i;
-                while j < run.run_end && bytes[j] == b' ' {
-                    j += 1;
-                }
-                gs = j;
-                i = j;
-                count = 0;
-                first = None;
-                last_space = None;
-                continue;
             }
             if count == 12 || (count == 11 && first != Some('1')) {
-                // Overshot the NANP shapes without a cut: re-anchor past
-                // the residue at the last bridge space (or here, when
-                // the segment holds none — the bare case).
-                let anchor = last_space.unwrap_or(i);
+                // Overshot the NANP shapes without a cut: rewind to the
+                // first space after a digit (discarding only the leading
+                // residue token), or advance forward past an unspaced
+                // token so dash-chained identifiers never re-anchor mid-token.
+                let mut anchor = match first_space {
+                    Some(sp) => sp,
+                    None => {
+                        let mut k = i;
+                        while k < run.run_end && bytes[k] != b' ' {
+                            k += 1;
+                        }
+                        k
+                    }
+                };
+                while anchor < run.run_end && bytes[anchor] == b' ' {
+                    anchor += 1;
+                }
                 gs = anchor;
                 i = anchor;
                 count = 0;
                 first = None;
-                last_space = None;
+                first_space = None;
             }
         } else if is_phone_separator(c) {
-            if c == ' ' {
-                last_space = Some(i + 1);
+            if c == ' ' && count > 0 && first_space.is_none() {
+                first_space = Some(i + 1);
             }
             i += 1;
         } else {
@@ -1414,7 +1433,7 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
             // domestic branch's declared failure mode). Empty groups
             // (the bare/id/dash-chain neighbors) spend the run as
             // before.
-            if !plussed {
+            if !plussed && run.digits > 10 {
                 for (gs, ge) in domestic_group_spans(text, run_start, &run) {
                     let token = format!("~{}", token_digest(salt, &text[gs..ge]));
                     if let Some(r) = rec.as_deref_mut() {
@@ -1450,7 +1469,11 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
         let token = if plussed {
             let mut prefix_end = start;
             for _ in 0..3 {
-                prefix_end += text[prefix_end..].chars().next().unwrap().len_utf8();
+                prefix_end += text[prefix_end..]
+                    .chars()
+                    .next()
+                    .expect("plussed phone match holds at least nine chars")
+                    .len_utf8();
             }
             let head = prefix_end - start;
             (
@@ -3663,7 +3686,11 @@ pub fn us_ssn(candidate: &str) -> bool {
 /// tail walk is bounded by the registry length, never by the text), then
 /// the alnum/single-space run, then `iban_mod97`. A glued alnum byte on
 /// either side is a mid-token fragment and never fires.
-fn iban_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+///
+/// When `may_hold_uuid` is true, the scan refuses to bridge a space into a
+/// bounded canonical UUID so a preceding prefix never swallows the UUID's
+/// leading hex group.
+fn iban_match_at(text: &str, bytes: &[u8], start: usize, may_hold_uuid: bool) -> Option<usize> {
     if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
         return None;
     }
@@ -3685,6 +3712,9 @@ fn iban_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
             i += 1;
             after_space = false;
         } else if b == b' ' && !after_space {
+            if may_hold_uuid && canonical_uuid_end_at(text, i + 1).is_some() {
+                return None;
+            }
             i += 1;
             after_space = true;
         } else {
@@ -3708,7 +3738,16 @@ fn iban_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
 /// printed groups and never inside one — and a card followed by another
 /// number (`4111 1111 1111 1111 2025`) still matches the card, the
 /// failure mode a single maximal run has.
-fn credit_card_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+///
+/// When `may_hold_uuid` is true, the scan stops before a separator that
+/// opens a bounded canonical UUID so a card (or shorter digit run) placed
+/// beside a UUID never swallows the UUID's leading decimal digits.
+fn credit_card_match_at(
+    text: &str,
+    bytes: &[u8],
+    start: usize,
+    may_hold_uuid: bool,
+) -> Option<usize> {
     if start > 0 && bytes[start - 1].is_ascii_digit() {
         return None;
     }
@@ -3728,6 +3767,9 @@ fn credit_card_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize>
             && digits > 0
             && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
         {
+            if may_hold_uuid && canonical_uuid_end_at(text, i + 1).is_some() {
+                break;
+            }
             i += 1; // one separator between two digits is part of the spelling
         } else {
             break;
@@ -3811,12 +3853,13 @@ fn structured_match_at(
     bytes: &[u8],
     start: usize,
     rules: StructuredRules,
+    may_hold_uuid: bool,
 ) -> Option<(StructuredRule, usize)> {
     let b = bytes[start];
     if b.is_ascii_uppercase() {
         return rules
             .contains(StructuredRule::Iban)
-            .then(|| iban_match_at(text, bytes, start))
+            .then(|| iban_match_at(text, bytes, start, may_hold_uuid))
             .flatten()
             .map(|end| (StructuredRule::Iban, end));
     }
@@ -3824,7 +3867,7 @@ fn structured_match_at(
         return None;
     }
     if rules.contains(StructuredRule::CreditCard)
-        && let Some(end) = credit_card_match_at(text, bytes, start)
+        && let Some(end) = credit_card_match_at(text, bytes, start, may_hold_uuid)
     {
         return Some((StructuredRule::CreditCard, end));
     }
@@ -3860,6 +3903,9 @@ fn structured_pass_impl<'a>(
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
+    let may_hold_uuid = (rules.contains(StructuredRule::CreditCard)
+        || rules.contains(StructuredRule::Iban))
+        && may_hold_canonical_uuid(bytes);
     let mut pos = 0;
     let mut emitted = 0;
     let mut out: Option<String> = None;
@@ -3881,7 +3927,19 @@ fn structured_pass_impl<'a>(
             pos = end;
             continue;
         }
-        let Some((rule, end)) = structured_match_at(text, bytes, pos, rules) else {
+        // A bounded canonical UUID (`8-4-4-4-12` ASCII hex) is an opaque
+        // identifier, not a credit card (and cannot hold an IBAN, SSN, or
+        // IPv4). Stepping over the whole UUID keeps both its leading groups
+        // and any interior digit-dash slice out of `credit_card_match_at`,
+        // gated on `may_hold_uuid` so non-UUID inputs pay zero extra work.
+        if may_hold_uuid
+            && bytes[pos].is_ascii_hexdigit()
+            && let Some(end) = canonical_uuid_end_at(text, pos)
+        {
+            pos = end;
+            continue;
+        }
+        let Some((rule, end)) = structured_match_at(text, bytes, pos, rules, may_hold_uuid) else {
             pos += 1;
             continue;
         };
@@ -4401,7 +4459,15 @@ mod tests {
             key_families: KEY_FAMILY_MASK_ALL,
             structured: StructuredRules::NONE,
         };
-        for text in ["4111 1111 1111 1111", "415-555-2671-555-123-4567"] {
+        for text in [
+            "4111 1111 1111 1111",
+            "415-555-2671-555-123-4567",
+            "415-555-2671-1-234-567-8901",
+            "123456789012-415-555-2671",
+            "1234 5678 9012",
+            "123 456 789 012",
+            "1 234 567 89012",
+        ] {
             assert_eq!(scrub(text, phone, ""), text);
         }
         // The bare id next to a real number stays out; the number scrubs.
@@ -4409,6 +4475,27 @@ mod tests {
             scrub("9876543210 415-555-2671", phone, ""),
             format!("9876543210 ~{}", digest("", "415-555-2671"))
         );
+        // Dash-chained ID followed by a space-bridged phone leaves the ID intact
+        // and scrubs only the phone (never stealing trailing digits from the ID).
+        assert_eq!(
+            scrub("415-555-2671-91 415-555-2672", phone, ""),
+            format!("415-555-2671-91 ~{}", digest("", "415-555-2672"))
+        );
+        // Short numeric prefixes before a space-separated or parenthesised phone
+        // discard only the prefix token on overshoot instead of jumping mid-phone.
+        for (text, prefix, matched) in [
+            ("12 415 555 2671", "12 ", "415 555 2671"),
+            ("12 (415) 555-2671", "12 ", "(415) 555-2671"),
+            ("2 415 555 2671", "2 ", "415 555 2671"),
+            ("2026 (415) 555-2671", "2026 ", "(415) 555-2671"),
+            ("1 1 415 555 2671", "1 ", "1 415 555 2671"),
+        ] {
+            assert_eq!(
+                scrub(text, phone, ""),
+                format!("{prefix}~{}", digest("", matched)),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
@@ -5504,11 +5591,11 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
 
     #[test]
     fn invisible_boundary_chars_are_safe_direction_fires() {
-        // Red-team pin, safe direction: zero-width, RTL-override, and
-        // combining characters directly before a key head are NOT
-        // key-charset bytes — the head fires clean (over-redaction-safe,
-        // never a leak). Their INSIDE-a-key use is the documented
-        // adversarial bypass (canonicalize before scrub).
+        // Safe direction: zero-width, RTL-override, and combining
+        // characters directly before a key head are NOT key-charset
+        // bytes — the head fires clean (over-redaction-safe, never a
+        // leak). Their INSIDE-a-key use is the documented adversarial
+        // bypass (canonicalize before scrub).
         let sk = format!("sk-{}", key_tail(48));
         let token = format!("sk-~{}", digest("", &sk));
         for glue in ["\u{200b}", "\u{202e}", "a\u{0301}"] {
@@ -5780,7 +5867,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     fn a_five_part_jwe_keeps_parts_four_and_five_verbatim() {
         // The grammar is exactly three maximal segments: a 5-part JWE
         // behind Bearer scrubs through the third segment and keeps
-        // parts 4-5 verbatim (the residual-risk red-team pin).
+        // parts 4-5 verbatim.
         assert_eq!(
             scrub("Bearer eyJa.b.c.d.e", keys_only(), ""),
             format!("Bearer~{}.d.e", digest("", "Bearer eyJa.b.c"))
@@ -6521,6 +6608,72 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn credit_card_preserves_bounded_canonical_uuids() {
+        let rules = structured_only(StructuredRule::CreditCard);
+        for text in [
+            // Leading groups form a 16-digit Luhn-valid prefix before hex letters.
+            "41111111-1111-1111-a000-000000000000",
+            "run_id=41111111-1111-1111-a000-000000000000",
+            "id: 41111111-1111-1111-A000-000000000000,",
+            // Nil UUID is all zeros (vacuously Luhn-valid over its leading 16 digits).
+            "00000000-0000-0000-0000-000000000000",
+            // Interior decimal groups form a 16-digit Luhn-valid card.
+            "deadbeef-4111-1111-1111-1111deadbeef",
+            "aa411111-1111-1111-111a-000000000000",
+            // 12-digit non-card followed by a UUID whose head digits would complete Luhn.
+            "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text:?} must stay untouched"
+            );
+        }
+        // A real card adjacent to a canonical UUID scrubs only the card and
+        // never swallows the UUID's leading decimal digits.
+        let card = "4111-1111-1111-1111";
+        let uuid = "002a0000-0000-0000-0000-000000000000";
+        let adjacent = format!("{card} {uuid}");
+        let expected = format!("cc~{} {uuid}", digest("", card));
+        assert_eq!(scrub(&adjacent, rules, ""), expected);
+        assert_eq!(scrub(&expected, rules, ""), expected);
+        // Same in reverse order (UUID before card).
+        let reverse = format!("41111111-1111-1111-a000-000000000000 {card}");
+        assert_eq!(
+            scrub(&reverse, rules, ""),
+            format!(
+                "41111111-1111-1111-a000-000000000000 cc~{}",
+                digest("", card)
+            )
+        );
+        // With both `iban` and `credit_card` active, an IBAN prefix separated
+        // by a space from a canonical UUID must not bridge into the UUID's head
+        // (nor leave the UUID's interior digits exposed to `credit_card`).
+        let both = PiiRules {
+            email: false,
+            phone: false,
+            keys: false,
+            key_families: 0,
+            structured: StructuredRules::NONE
+                .with(StructuredRule::Iban)
+                .with(StructuredRule::CreditCard),
+        };
+        let iban_uuid_bridge = "DE89 3704 0044 05 32013000-4111-1111-1111-1111deadbeef";
+        assert!(
+            matches!(scrub_pii(iban_uuid_bridge, both, ""), Cow::Borrowed(_)),
+            "IBAN prefix must not bridge into a canonical UUID"
+        );
+        // A complete valid IBAN immediately before a canonical UUID still scrubs
+        // the IBAN cleanly and leaves the UUID untouched.
+        let valid_iban = "DE89 3704 0044 0532 0130 00";
+        let uuid_with_card_tail = "32013000-4111-1111-1111-1111deadbeef";
+        let iban_then_uuid = format!("{valid_iban} {uuid_with_card_tail}");
+        assert_eq!(
+            scrub(&iban_then_uuid, both, ""),
+            format!("iban~{} {uuid_with_card_tail}", digest("", valid_iban))
+        );
+    }
+
+    #[test]
     fn us_ssn_fires_at_clean_boundaries_only() {
         let rules = structured_only(StructuredRule::UsSsn);
         let ssn = "123-45-6789";
@@ -6828,23 +6981,15 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
-    fn a_phone_recut_exposes_a_second_pass_candidate_that_converges() {
-        // The one seam where a LATER pass rewrites digit material the
-        // structured pass already declined: the domestic group re-cut
-        // splits this 25-digit run, and the shorter run it leaves behind
-        // holds a candidate the first pass could not see. The corner is
-        // reachable and converging, not strict idempotence — the email
-        // corner's posture — and this pins the convergence in one more
-        // pass rather than hiding it.
+    fn a_dash_chained_id_after_a_short_prefix_is_not_sliced_mid_token() {
+        // Unspaced overshoot advances past the whole dash-chained token rather
+        // than re-anchoring mid-token: this 25-digit run is neither a valid
+        // phone nor a Luhn credit card, so it stays untouched (strictly
+        // idempotent) instead of slicing out a tail and exposing a spurious
+        // second-pass credit-card fragment.
         let rules = everything();
         let text = "3704 004474111-1111-1111-1111IW2=Oa";
-        let once = scrub(text, rules, "");
-        assert_ne!(once, text, "the phone re-cut must still fire");
-        let twice = scrub(&once, rules, "");
-        assert!(
-            matches!(scrub_pii(&twice, rules, ""), Cow::Borrowed(_)),
-            "{text} -> {once} -> {twice} did not converge in two passes"
-        );
+        assert!(matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)));
     }
 
     #[test]

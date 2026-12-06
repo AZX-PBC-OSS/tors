@@ -580,7 +580,7 @@ def _heading_doc(rng: random.Random) -> str:
     return "\n".join(parts)
 
 
-def _markdown_redteam(rng: random.Random) -> str:
+def _markdown_heading_exclusions(rng: random.Random) -> str:
     """The heading scan's exclusion shapes, interleaved with real
     headings: fenced code blocks (heading-shaped comment lines inside),
     `#no-space`, the 7-hash run, an escaped marker, a blockquote's and a
@@ -652,7 +652,7 @@ def _ascii_soup(rng: random.Random) -> str:
 _SHAPES = [
     _markdown,
     _heading_doc,
-    _markdown_redteam,
+    _markdown_heading_exclusions,
     _markdown_crlf_headings,
     _chat_log,
     _crlf_prose,

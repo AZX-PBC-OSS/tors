@@ -178,9 +178,8 @@ _ENTITY_SENTENCE = (
 # function exists for (an upstream rejection echoing a candidate's address and
 # number), one email plus one human-spelled E.164 number per sentence, with a
 # bare digit run ("ticket 4096") riding along as the deliberate non-match the
-# phone rule's `+` anchoring must leave alone. ``benches/common/mod.rs`` builds
-# the same bytes (the CONTACTS_SENTENCE pin in tests/test_bench_corpus_parity.py),
-# so the bench numbers and the Python-side wall/GIL cells cross-reference.
+# phone rule's `+` anchoring must leave alone. ``benches/pii.rs`` builds
+# the same bytes so bench numbers and Python-side wall/GIL cells cross-reference.
 _CONTACTS_SENTENCE = (
     "The intake desk rang fungai.chetima@example.com at +1 (415) 555-2671 "
     "twice about ticket 4096, no answer. "
@@ -239,9 +238,8 @@ def contacts(target_bytes: int) -> str:
 # GIL cell's argument borrow is then the
 # zero-copy class (the replace_many dense cell's shape); non-ASCII scrub shapes
 # are the differential battery's job (tests/test_scrub_log_text_parity.py), not
-# a corpus concern. benches/text.rs mirrors this constant (SCRUB_SENTENCE) and
-# tests/test_bench_corpus_parity.py pins the two byte-identical, so the bench
-# numbers and the Python-side cell numbers cross-reference on the same bytes.
+# a corpus concern. ``benches/text.rs`` mirrors this constant (SCRUB_SENTENCE)
+# so bench numbers and Python-side cell numbers cross-reference on the same bytes.
 _SCRUB_SENTENCE = (
     "Traceback (most recent call last):\n"
     "  File 'worker/run.py', line 88, in run\n"
@@ -262,9 +260,8 @@ def scrub_corpus(target_bytes: int) -> str:
 
 
 # The bytes-in corpora for the bytes surface (decode_utf8 / finalize_utf8 /
-# b64_encode_bytes): the named str corpora rendered to UTF-8. benches/bytes.rs
-# builds the same bytes in Rust and tests/test_bench_corpus_parity.py pins that
-# identity, so this rendering is the single source for both sides.
+# b64_encode_bytes): the named str corpora rendered to UTF-8. ``benches/bytes.rs``
+# builds the same bytes in Rust.
 _CORPUS_BUILDERS: dict[str, Callable[[int], str]] = {
     "prose": prose,
     "decomposed": decomposed,
@@ -296,10 +293,8 @@ def corpus_b64(kind: str, target_bytes: int) -> str:
 # (a, b) string pairs for ``tors.diff_opcodes``'s wall and GIL cells, built from
 # the prose recipe so every size stays comparable with the rest of the suite's
 # corpora. ``benches/diff.rs`` builds the same pairs in Rust (from the shared
-# ``prose`` recipe in ``benches/common/mod.rs``), and
-# tests/test_bench_corpus_parity.py pins the constants the two sides share, so
-# the bench numbers and the Python-side cell numbers cross-reference on the
-# same bytes.
+# ``prose`` recipe in ``benches/common/mod.rs``) so bench numbers and
+# Python-side cell numbers cross-reference on the same bytes.
 
 # The word swap applied to the "replaced" lines of the near-identical pair (and
 # to its one inserted line): a small, realistic in-line edit (four word
@@ -410,10 +405,8 @@ def diff_pair_char_shuffled(target_bytes: int) -> tuple[str, str]:
 # --- search pattern sets ------------------------------------------------------------
 #
 # The shared pattern sets for ``tors.find_patterns``'s wall/GIL cells.
-# ``benches/search.rs`` mirrors both tuples, and
-# ``tests/test_bench_corpus_parity.py`` cross-checks the mirrors, so the bench
-# numbers and the Python-side cell numbers cross-reference on the same
-# patterns.
+# ``benches/search.rs`` mirrors both tuples so bench numbers and Python-side
+# cell numbers cross-reference on the same patterns.
 
 # The dense set: seventeen words drawn from the prose sentence, every one
 # matching once per sentence (and none a substring of another), so over the
@@ -450,13 +443,11 @@ SEARCH_DENSE_PATTERNS: tuple[str, ...] = (
 # search-side choice). The few-matches shape the GIL cell measures.
 SEARCH_SPARSE_PATTERNS: tuple[str, ...] = ("monthly", "weekly", "annually")
 
-# The escape-parity scan's needle and corpora (the issue #50 surface):
+# The escape-parity scan's needle and corpora:
 # ``tors.contains_unescaped`` / ``tors.find_unescaped`` answer, over raw bytes,
 # whether a six-byte escape text is "live" (preceded by an even run of
 # backslashes) or literal text. ``benches/search.rs`` mirrors both constants
-# (the needle and the false-positive injection unit), and
-# ``tests/test_bench_corpus_parity.py`` pins the mirrors, so the bench numbers
-# and the Python-side cell numbers cross-reference on the same bytes.
+# (the needle and the false-positive injection unit).
 UNESCAPED_NEEDLE: bytes = b"\\u0000"
 
 # orjson's rendering of the literal six-character TEXT "\u0000": the
@@ -583,9 +574,9 @@ def reference_is_grounded_fuzzy(claim: str, source: str, threshold: float) -> bo
     truncated tail window scores the same ``M/L`` -- its missing chars are
     mismatches, never a discounted ``L + len(window)`` denominator, which
     would inflate a source that just ends partway through the evidence and
-    make the verdict depend on where the evidence sits (issue #40's
-    position-dependence: the same 76%-of-claim tail scored 0.861 flush with
-    the end and 0.756 mid-source). ``len(source) <= len(claim)`` keeps the
+    make the verdict depend on where the evidence sits (without that,
+    the same 76%-of-claim tail scored 0.861 flush with the end and 0.756
+    mid-source). ``len(source) <= len(claim)`` keeps the
     one direct whole-source difflib ratio ``2*M/(m + n)``: a different,
     pinned convention (the unwindowed difflib-parity lane in
     ``test_grounded.py``), the boundary between the two sitting exactly at
@@ -598,7 +589,7 @@ def reference_is_grounded_fuzzy(claim: str, source: str, threshold: float) -> bo
     inputs where difflib's own recursion can pick a smaller-but-valid ``M``
     (the pinned ``"010"``/``"120"`` divergence class in the grounded tests).
     Past the bounded search's limits — large hard inputs — tors's ``M`` can
-    undercount the true LCS (issue #116, the documented bounded property;
+    undercount the true LCS (the documented bounded property;
     the size ladder in tests/test_similarity.py), so this oracle's exactness
     is a small-input claim, not a universal one."""
     if not claim:
@@ -1434,10 +1425,6 @@ _SECRET_AWS_TAIL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _SECRET_KEY_TAIL = _SECRET_B62 | {"_", "-"}
 _SECRET_LEGACY_GLUE = _SECRET_B62 | {"_"}
 _SECRET_PEM_WORD = _SECRET_B62
-
-
-def _secret_is_hex(c: str) -> bool:
-    return c in _SECRET_HEX
 
 
 def _secret_backslash_run_before(s: str, at: int) -> int:

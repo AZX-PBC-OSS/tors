@@ -63,7 +63,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::forms_impl::nfd;
 use crate::segmentation_impl::real_word_segments;
-use rust_stemmers::{Algorithm, Stemmer};
+pub use rust_stemmers::{Algorithm, Stemmer};
 
 /// The full, sorted list of Snowball language names this crate accepts,
 /// the exact spelling of `rust-stemmers`' own `Algorithm` variants,

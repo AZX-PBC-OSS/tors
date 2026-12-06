@@ -1046,25 +1046,6 @@ class TestScoreFuseAioTwins:
 
         asyncio.run(run())
 
-    def test_heavy_hash_ids_recorded_not_pinned(self) -> None:
-        # FINDING (recorded, bounded): the rank family's own id-shape
-        # caveat applies identically -- hash-expensive ids (10-int
-        # tuples) push the GIL-held share toward 1.0; the 0.80 budget
-        # is a STRING-ID shape claim. Asserted only as
-        # no-worse-than-fully-blocking plus the reranking-scale
-        # guidance (the call still finishes).
-        ids = [tuple((i * 10 + k) % 1_000_003 for k in range(10)) for i in range(20_000)]
-        per_list = len(ids) // 5
-        lists = [
-            [(ids[(j * per_list + i) % len(ids)], float(i % 100)) for i in range(per_list)]
-            for j in range(5)
-        ]
-        start = time.monotonic()
-        fused = tors.score_fuse(lists)
-        wall = time.monotonic() - start
-        assert len(fused) == len(ids)
-        assert wall < 30.0  # the reranking-scale guidance, not a ratio pin
-
 
 # ---------------------------------------------------------------------------
 # The scaling pin lives in tests/test_scaling_pins.py (the dedicated

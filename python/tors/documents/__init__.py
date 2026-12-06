@@ -138,7 +138,7 @@ try:
         to_markdown,
         to_text,
     )
-except ImportError as exc:  # noqa: PERF203
+except ImportError as exc:
     raise ImportError(
         "the documents-extraction surface ships in the tors-documents wheel: "
         "install it with `pip install tors[documents]`"

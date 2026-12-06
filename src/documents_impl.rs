@@ -1004,9 +1004,8 @@ fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
 /// or one byte past `ceiling`. Returns the bytes and whether the input
 /// exceeded `ceiling`. Never allocates more than `ceiling + 1 + CHUNK` and
 /// never grows through infallible `reserve`, so an oversized input surfaces
-/// as an `OutOfMemory` io error rather than an allocation abort. This is the
-/// piece that closes issue #80 symptoms 2 and 3: the read is self-limiting
-/// regardless of what the file's stat claimed. Callers guarantee
+/// as an `OutOfMemory` io error rather than an allocation abort. The read
+/// is self-limiting regardless of what the file's stat claimed. Callers guarantee
 /// `buf.len() <= ceiling` on entry (the prefix is always <= SNIFF_PREFIX + 1,
 /// which is below any ceiling used here).
 pub fn read_bounded_into<R: std::io::Read>(
@@ -2788,7 +2787,7 @@ fn docx_section_geometry(
 /// The multi-format `page_layout` probe: per unit of the resolved format's
 /// geometry lane, the unit's geometry PLUS — PDF only — the page's text
 /// spans, lines, and image boxes in the page's declared render space
-/// (`pdf_impl::page_layout`, spec §5: the D1 space, one transform, one
+/// (`pdf_impl::page_layout`: one coordinate space, one transform, one
 /// open). The spine is [`page_geometry`]'s exactly (resolve → capability →
 /// password-kind → max_bytes → door), with the `pages=` selection the two
 /// conversion probes take: delivered to the PDF leg, which normalizes it
@@ -2932,22 +2931,20 @@ pub fn page_layout(
 /// The multi-format `page_tables` probe: per unit of the resolved format's
 /// geometry lane, the unit's geometry PLUS — PDF only — the page's
 /// detected tables with per-cell boxes in the page's declared render
-/// space (`pdf_impl::page_tables`, issue #204: the frame-coherence gate
-/// A1, the primitive edge cap A6, the refused marker A9). The spine is
-/// [`page_layout`]'s exactly (A8 — resolve → capability (`geometry_engine`)
-/// → `format_name` → `pages=` non-PDF refusal → password non-PDF refusal →
-/// `max_bytes == 0` → engine leg), with the same `pages=` selection
-/// semantics (PDF-only, normalized with `markdown_pages`' exact rule and
-/// error strings, output parallel to the NORMALIZED selection,
-/// `page_index` on every entry).
+/// space (`pdf_impl::page_tables`: frame-coherence gate, primitive edge
+/// cap, and refusal marker). The spine matches [`page_layout`] exactly
+/// (resolve → capability (`geometry_engine`) → `format_name` → `pages=`
+/// non-PDF refusal → password non-PDF refusal → `max_bytes == 0` → engine
+/// leg), with the same `pages=` selection semantics (PDF-only, normalized
+/// with `markdown_pages`' exact rule and error strings, output parallel
+/// to the normalized selection, `page_index` on every entry).
 ///
-/// Tables are PDF-only in v1: the office engines' IR tables carry grid and
-/// cell text but NO coordinates (office_oxide ir.rs `Element::Table`), and
-/// "grid without boxes" is ruled out — a row that has boxes sometimes is
-/// the worst answer — so the office rows serve their declared geometry
-/// with `tables: []` and `tables_refused: false` (A9: `[]` there is the
-/// per-format capability statement, NOT a per-page content judgment; the
-/// entry's `format` field is the marker that says so). DOCX table→section
+/// Tables are PDF-only: the office engines' IR tables carry grid and
+/// cell text but no coordinates (office_oxide ir.rs `Element::Table`), and
+/// "grid without boxes" is ruled out, so the office rows serve their
+/// declared geometry with `tables: []` and `tables_refused: false` (`[]`
+/// there is the per-format capability statement, not a per-page content
+/// judgment; the entry's `format` field is the marker that says so). DOCX table→section
 /// attribution needs converter-internal body-window logic the seam does
 /// not replicate (see the `office_geometry` note); the grid-without-boxes
 /// spelling is the v2 candidate (clean for PPTX/XLSX via `to_ir()`).
@@ -3058,34 +3055,34 @@ pub fn page_tables(
     }
 }
 
-/// The multi-format `page_images` probe (issue #205): per unit of the
-/// resolved format's geometry lane, the unit's geometry PLUS — PDF pages
-/// only — the page's image handles with the bytes behind them under the
-/// opt-in `decode` (`pdf_impl::page_images`: the F1 byte-source ruling,
-/// the R7 caps, the R8 honesty laws). The spine is [`page_tables`]'s
-/// exactly (R17/R21 — this body is its verbatim copy): resolve →
-/// capability (`geometry_engine`) → `format_name` → `pages=` non-PDF
-/// refusal → password non-PDF refusal → `max_bytes == 0` → engine leg,
-/// with the same `pages=` selection semantics (PDF-only, normalized with
-/// `markdown_pages`' exact rule and error strings, output parallel to
-/// the NORMALIZED selection, `page_index` on every entry).
+/// The multi-format `page_images` probe: per unit of the resolved format's
+/// geometry lane, the unit's geometry plus — PDF pages only — the page's
+/// image handles with the bytes behind them under the opt-in `decode`
+/// (`pdf_impl::page_images`). The spine matches [`page_tables`] exactly:
+/// resolve → capability (`geometry_engine`) → `format_name` → `pages=`
+/// non-PDF refusal → password non-PDF refusal → `max_bytes == 0` → engine
+/// leg, with the same `pages=` selection semantics (PDF-only, normalized
+/// with `markdown_pages`' exact rule and error strings, output parallel
+/// to the normalized selection, `page_index` on every entry).
 ///
-/// Images are PDF-only in v1: an office row carries its declared
-/// geometry with `images: []` (R24: the per-format capability statement,
-/// NOT a per-page content judgment — a DOCX's images are real and are
-/// not served; the entry's `format` field is the marker), with no
-/// refused-marker (the engine exposes no drop counts). The no-geometry
-/// row: exactly one entry with `geometry: None` and no images. PDF
-/// failure semantics: per `pdf_impl::page_images` — the frame and
-/// content-failure laws, the typed decode entries, the caps.
-/// `decode=` is the core's [`pdf_impl::ImageDecode`] (None →
-/// Container → Pixels, R3); `max_image_bytes` the per-image cap
-/// override (`None` = the 256 MiB default; the 512 MiB per-call budget
-/// is not overridable). `max_bytes` is inert on the PDF lane except the
-/// zero-value refusal, and the office leg's input ceiling applies even
-/// though `images` is always `[]` there (the container still parses for
-/// geometry), raising identically to `page_layout`'s.
-#[allow(clippy::too_many_arguments)]
+/// Images are PDF-only: an office row carries its declared geometry with
+/// `images: []` (the per-format capability statement, not a per-page
+/// content judgment — a DOCX's images are real and are not served; the
+/// entry's `format` field is the marker), with no refused-marker (the
+/// engine exposes no drop counts). The no-geometry row: exactly one entry
+/// with `geometry: None` and no images. PDF failure semantics follow
+/// `pdf_impl::page_images`. `decode=` is the core's
+/// [`pdf_impl::ImageDecode`] (`None` → `Container` → `Pixels`);
+/// `max_image_bytes` overrides the per-image cap (`None` = the 256 MiB
+/// default; the 512 MiB per-call budget is not overridable). `max_bytes`
+/// is inert on the PDF lane except the zero-value refusal, and the office
+/// leg's input ceiling applies even though `images` is always `[]` there
+/// (the container still parses for geometry), raising identically to
+/// `page_layout`'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public page_images surface parameters"
+)]
 pub fn page_images(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -3177,21 +3174,19 @@ pub fn page_images(
     }
 }
 
-/// The multi-format `page_text_chars` probe (issue #206): per unit of the
-/// resolved format's geometry lane, the unit's geometry PLUS — PDF pages
-/// only — the page's per-character boxes from the cached span parse
-/// (`pdf_impl::page_text_chars`: the R4 mirror fix, the R9 mirrored
-/// predicate, the join law). The spine is [`page_tables`]'s exactly —
-/// this body is its verbatim copy, `page_images`' too: resolve →
-/// capability → `format_name` → `pages=` non-PDF refusal → password
-/// non-PDF refusal → `max_bytes == 0` → engine leg, the same `pages=`
-/// selection semantics. Chars are PDF-only in v1: an office row carries
-/// its declared geometry with `chars: []` (R24: the per-format
-/// capability statement; the `format` field is the marker), no
+/// The multi-format `page_text_chars` probe: per unit of the resolved
+/// format's geometry lane, the unit's geometry plus — PDF pages only —
+/// the page's per-character boxes from the cached span parse
+/// (`pdf_impl::page_text_chars`). The spine matches [`page_tables`]
+/// exactly: resolve → capability → `format_name` → `pages=` non-PDF
+/// refusal → password non-PDF refusal → `max_bytes == 0` → engine leg,
+/// with the same `pages=` selection semantics. Chars are PDF-only: an
+/// office row carries its declared geometry with `chars: []` (the
+/// per-format capability statement; the `format` field is the marker), no
 /// refused-marker. The no-geometry row: exactly one entry with
-/// `geometry: None` and no chars. There is no decode knob (R13: the cost
-/// is ≈ page_layout's span leg) and no image-cap equivalent ([R7's #206
-/// cell]: the ceiling beyond the input budget is none).
+/// `geometry: None` and no chars. There is no decode knob (the cost is ≈
+/// `page_layout`'s span leg) and no image-cap equivalent beyond the input
+/// budget.
 pub fn page_text_chars(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -3351,7 +3346,7 @@ fn no_structure_surface_why(format: &str) -> String {
     )
 }
 
-/// The Excel kind's OLE-container refusal (F9/R11): an OLE compound file
+/// The Excel kind's OLE-container refusal: an OLE compound file
 /// under the Excel kind is EITHER a legacy xls workbook OR an encrypted
 /// xlsx package — both are CFB, and anydoc's detector answers `None` for
 /// `EncryptedPackage`, so the seam cannot tell them apart without a full
@@ -3515,7 +3510,7 @@ pub enum StructurePayload {
     Html(HtmlStructure),
 }
 
-/// The DOCX structure payload (issue #209): the body's blocks in document
+/// The DOCX structure payload: the body's blocks in document
 /// order, the section partition they hang from, and the note counts. The
 /// tree is derivable by consumers (sections by the
 /// [`DocxStructure::section_breaks`] counts; tables are nested payloads);
@@ -3720,7 +3715,7 @@ pub struct DocxImage {
     pub decorative: bool,
 }
 
-/// The XLSX structure payload (issue #210).
+/// The XLSX structure payload.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct XlsxStructure {
     /// The worksheets, sheet order, hidden included — built from the raw
@@ -3878,7 +3873,7 @@ pub struct XlsxComment {
     pub text: String,
 }
 
-/// The HTML structure payload (issue #211): the collector's flat node
+/// The HTML structure payload: the collector's flat node
 /// array. No second tables list — the Table nodes carry the grids (the
 /// collector clones each grid into the node AND into
 /// `ConversionResult.tables`, whose `TableData` also carries the markdown
@@ -4002,8 +3997,7 @@ pub struct HtmlAnnotation {
     pub title: Option<String>,
 }
 
-/// The multi-format `document_structure` probe (issues #209/#210/#211):
-/// ONE report whose resolved `format` discriminates and whose
+/// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
 /// `payload` is exactly one of the three per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
 /// the xlsx sheets/cells/types surface from the same, and the html
@@ -6643,11 +6637,11 @@ mod tests {
 
     #[test]
     fn html_exclude_tags_drop_the_whole_subtree_and_keep_sibling_content() {
-        // Review Focus #1: the exclusion drops the elements AND every
-        // nested descendant (the em inside aside, the p inside footer's
-        // div), never merely unwrapping the tag and keeping the text. The
-        // baseline conversion comes first for the tags this engine renders
-        // by default: a tag it already drops would prove nothing.
+        // Exclusion drops the elements AND every nested descendant (the em
+        // inside aside, the p inside footer's div), never merely unwrapping
+        // the tag and keeping the text. The baseline conversion comes first
+        // for the tags this engine renders by default: a tag it already
+        // drops would prove nothing.
         let default_output = to_markdown(
             BOILERPLATE_HTML.as_bytes().to_vec(),
             Some("report.html"),
@@ -6730,9 +6724,9 @@ mod tests {
 
     #[test]
     fn html_exclude_tags_refuse_non_html_formats() {
-        // Review Focus #4: an exclusion on a format with no element tree
-        // could only be ignored, so it is refused, naming the argument and
-        // the resolved format.
+        // An exclusion on a format with no element tree could only be
+        // ignored, so it is refused, naming the argument and the resolved
+        // format.
         let tags = vec!["nav".to_string()];
         let err = to_markdown_with(
             b"unit,status\nT-101,healthy\n".to_vec(),
@@ -6795,9 +6789,9 @@ mod tests {
 
     #[test]
     fn html_title_skips_every_embedded_fake_title_context() {
-        // Review Focus #2: each trap spells a fake `<title>` first; the
-        // document's own title must still win. Each is a real parsing
-        // context, not a string-only spelling.
+        // Each trap spells a fake `<title>` first; the document's own title
+        // must still win. Each is a real parsing context, not a string-only
+        // spelling.
         let traps = [
             "<!-- <title>fake</title> --><title>Real</title>",
             "<script>var s = \"<title>fake</title>\";</script><title>Real</title>",
@@ -7491,10 +7485,10 @@ mod tests {
 
     #[test]
     fn html_extract_takes_the_title_before_the_exclusions_run() {
-        // Review Focus #5: excluding `head`/`title` drops the whole head
-        // from the markdown, so a title read after the exclusion would come
-        // back None. The raw-HTML scan runs FIRST, so the title survives
-        // while its element is gone from the body.
+        // Excluding `head`/`title` drops the whole head from the markdown,
+        // so a title read after the exclusion would come back None. The
+        // raw-HTML scan runs first, so the title survives while its element
+        // is gone from the body.
         let excluded = owned_tags(&["head", "title", "style"]);
         let extracted = html_extract(
             BOILERPLATE_HTML.as_bytes().to_vec(),
@@ -8988,11 +8982,9 @@ mod tests {
         // an OLE container standing where an XLSX is named: the container
         // decision routes it to the LEGACY parser (the same check the
         // conversion lane's engine choice makes), whose zero-worksheet
-        // answer for these junk-stream bytes is the zero-unit [] — never
-        // the xlsx raw-layer error the pre-fix leg raised for every OLE
-        // workbook (the red-team blocker: a genuine .xls lost its parse
-        // to a raw layer it never had). The real workbook is pinned
-        // all-None at three by the committed fixture, below.
+        // answer for these junk-stream bytes is the zero-unit [] — never an
+        // xlsx raw-layer error for an OLE workbook. The real workbook is
+        // pinned all-None at three by the committed fixture, below.
         let entries = page_geometry(
             ole_with_stream("Workbook"),
             Some("locked.xlsx"),
@@ -9783,7 +9775,7 @@ mod tests {
         assert!(what.contains("zip directory did not parse"), "{what}");
     }
 
-    // --- the document-structure surface (issues #209/#210/#211) ----------
+    // --- the document-structure surface ----------------------------------
 
     /// The structure surface's docx fixture: a body carrying every pin the
     /// payload needs — a style-outline heading, a direct `outlineLvl="7"`

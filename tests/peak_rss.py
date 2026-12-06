@@ -1,8 +1,9 @@
 """The peak-RSS policy shared by the disposable-child memory probes.
 
-The memory ceilings (tests/test_rt_security.py, test_memory_spike_guards.py,
-test_near_dup.py, test_lsh.py, test_ground_sentences.py,
-test_chunk_to_budget.py, test_rt_coverage.py) are pinned by running the call
+The memory ceilings (tests/test_documents_read_bounds.py,
+test_documents_resource_bounds.py, test_memory_spike_guards.py,
+test_minhash.py, test_near_dup.py, test_lsh.py, test_ground_sentences.py,
+test_chunk_to_budget.py) are pinned by running the call
 in a disposable child and bounding the child's peak RSS. The only peak
 source those bounds can judge is the Linux procfs ``VmHWM`` line: kB-scaled,
 peak-RSS-since-start, and the child's own. The documented fallback,

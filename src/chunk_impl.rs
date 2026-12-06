@@ -121,6 +121,7 @@ fn grapheme_boundary_whitespace(text: &str) -> (Vec<usize>, Vec<usize>) {
     // a whitespace cluster inherits the previous entry, a
     // non-whitespace one sets the entry to its own end index.
     let mut last_non_ws_end = vec![0usize];
+    let mut prev = 0usize;
     let mut char_idx = 0usize;
     for cluster in text.graphemes(true) {
         starts.push(char_idx);
@@ -130,8 +131,10 @@ fn grapheme_boundary_whitespace(text: &str) -> (Vec<usize>, Vec<usize>) {
             cp_len += 1;
             all_ws &= c.is_whitespace();
         }
-        let prev = *last_non_ws_end.last().unwrap();
-        last_non_ws_end.push(if all_ws { prev } else { starts.len() });
+        if !all_ws {
+            prev = starts.len();
+        }
+        last_non_ws_end.push(prev);
         char_idx += cp_len;
     }
     starts.push(char_idx);
@@ -270,7 +273,9 @@ pub fn chunk_text(text: &str, max_chars: usize, boundary: Boundary) -> Vec<(usiz
     // codepoint count (the grid's final entry) plus the trim's
     // per-cluster whitespace prefix (see `grapheme_boundary_whitespace`).
     let (grapheme_starts, last_non_ws_end) = grapheme_boundary_whitespace(text);
-    let total = *grapheme_starts.last().unwrap();
+    let total = *grapheme_starts
+        .last()
+        .expect("grapheme_starts always ends with total codepoint count");
     let ends = cluster_safe_ends(&bounds, &grapheme_starts);
     let mut chunks = Vec::with_capacity(total / max_chars + 1);
     let mut start = 0usize;
@@ -371,7 +376,7 @@ pub fn chunk_text(text: &str, max_chars: usize, boundary: Boundary) -> Vec<(usiz
 /// documented degradation under the one invariant that must never break
 /// (forward progress), not a silent contract violation.
 ///
-/// The same decline applies (#83) when the snapped start is strictly
+/// The same decline applies when the snapped start is strictly
 /// between `start` and `chunk_end` but the chunk cut from there would end
 /// at or before this chunk's own end: accepting it would emit a span
 /// strictly contained in its predecessor (the same text re-embedded, no
@@ -410,7 +415,9 @@ pub fn chunk_text_overlapping(
     // cluster-safe `ends` list, so a snapped start is never mid-cluster
     // either.
     let (grapheme_starts, last_non_ws_end) = grapheme_boundary_whitespace(text);
-    let total = *grapheme_starts.last().unwrap();
+    let total = *grapheme_starts
+        .last()
+        .expect("grapheme_starts always ends with total codepoint count");
     let ends = cluster_safe_ends(&bounds, &grapheme_starts);
     let mut chunks = Vec::new();
     let mut start = 0usize;
@@ -1019,10 +1026,10 @@ mod tests {
                             "no forward progress at max_chars={max_chars}, overlap={overlap}"
                         );
                     }
-                    // The #83 invariant: every chunk's end advances strictly
-                    // past the previous chunk's end — a snapped start whose
-                    // own chunk would end at or before the predecessor's end
-                    // is declined, never emitted as a span strictly inside it.
+                    // Strict end-advance invariant: every chunk's end advances
+                    // strictly past the previous chunk's end — a snapped start
+                    // whose own chunk would end at or before the predecessor's
+                    // end is declined, never emitted as a span strictly inside it.
                     if let Some(p) = prev_end {
                         assert!(
                             end > p,
@@ -1039,10 +1046,10 @@ mod tests {
 
     #[test]
     fn overlapped_chunk_is_never_strictly_inside_its_predecessor() {
-        // #83's shapes, pinned: the snapped start used to resolve back to
-        // the same cut, emitting (4, 7) inside (3, 7) and (1, 2) inside
-        // (0, 2). The decline-the-snap lookahead now drops the overlap for
-        // exactly those transitions (start = chunk_end).
+        // Pinned non-containment shapes: a snapped start that would resolve
+        // back to the same cut — emitting (4, 7) inside (3, 7) or (1, 2)
+        // inside (0, 2) — is rejected by the decline-the-snap lookahead, which
+        // drops the overlap for those transitions (start = chunk_end).
         assert_eq!(
             chunk_text_overlapping("aaa bbb ccc", 5, 2, Boundary::Word),
             vec![(0, 3), (3, 7), (7, 11)]
@@ -1056,7 +1063,7 @@ mod tests {
     /// The full chunk_text_overlapping contract over one
     /// (text, max_chars, overlap, boundary) case, the overlap-era twin of
     /// [`assert_contract`]: non-empty chunks, first start 0, starts
-    /// strictly advancing, ends strictly advancing (#83's invariant — the
+    /// strictly advancing, ends strictly advancing (the
     /// decline-the-snap lookahead's whole point), no chunk contained in
     /// its predecessor, every chunk edge on a grapheme-cluster boundary,
     /// the <= max_chars budget on every chunk except the documented
@@ -1087,7 +1094,7 @@ mod tests {
                 );
                 assert!(
                     b > prev_end,
-                    "#83: ends must strictly advance: {b} after {prev_end} for \
+                    "ends must strictly advance: {b} after {prev_end} for \
                      {text:?}/{max_chars}/{overlap}/{boundary:?}"
                 );
                 assert!(
@@ -1126,8 +1133,8 @@ mod tests {
 
     #[test]
     fn overlap_lookahead_properties_hold_over_the_exhaustive_tiny_corpus() {
-        // The #83 lookahead attacked at the smallest scales, where its
-        // boundary cases live: every string over {a, space, .} up to
+        // Exhaustive check of the overlap lookahead at the smallest scales,
+        // where its boundary cases live: every string over {a, space, .} up to
         // length 6 x every max_chars 1..=7 x every legal overlap x both
         // boundaries, the full contract above on each. The alphabet puts
         // whitespace (the trim paths the lookahead's cut_end follows) and
@@ -1165,8 +1172,8 @@ mod tests {
         // cannot spell — ZWJ chains, Thai SARA AM, decomposed accents,
         // CRLF pairs — at every budget and every legal overlap: the snap
         // candidates and the lookahead's cut_end are both cluster-safe
-        // structures, and neither may start splitting clusters now that
-        // the decline rule re-routes transitions (H4).
+        // structures, and neither may split clusters when the decline rule
+        // re-routes transitions.
         let cases = [
             "a\r\nb. c\r d\ne",
             "ab 0\u{0E33} cd. x0\u{0E33}y.",
@@ -1190,7 +1197,7 @@ mod tests {
 
     #[test]
     fn a_hard_cut_run_degrades_every_transition_to_zero_overlap_contiguously() {
-        // H2's degenerate shape, pinned: a single 40-codepoint word gives
+        // Degenerate single-word shape: a single 40-codepoint word gives
         // the snap no boundary to snap to (the only segment end is the
         // text's own end), so every transition declines the requested
         // overlap and the output is exactly the zero-overlap partition —

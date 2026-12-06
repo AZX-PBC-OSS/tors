@@ -65,8 +65,8 @@ page, a list, or a half-open `(start, stop)` range); the selection is deduped
 into document order and a full range is byte-identical to the whole-document
 conversion. A range endpoint no PDF can carry (past the 8,388,607-object
 cross-reference ceiling) is refused with `ValueError` under the GIL, before
-anything is built on it: the measured pre-fix failure asked the allocator
-for 800 PB at `pages=(0, 10**17)` and died by SIGABRT. Any other format, or
+anything is built on it, preventing unbounded allocation on out-of-range
+requests such as `pages=(0, 10**17)`. Any other format, or
 `backend="anydoc"` on a PDF, refuses `pages=`
 with `ValueError` instead of silently converting the whole document.
 
@@ -138,7 +138,8 @@ The rules in brief:
   with no path: the mislabeled-download answer. It opens and parses the
   container (anydoc's detection reads the ZIP/OLE package metadata; a 120 KiB
   zip measured 267 MiB peak RSS to answer docx), so budget it like a parse,
-  not a marker scan. `None` is not an error: the content names no format.- `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
+  not a marker scan. `None` is not an error: the content names no format.
+- `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
   caller's decision.
@@ -255,8 +256,8 @@ silent fallback:
 |---|---|---|---|
 | pdf | pdf_oxide 0.3.78 | pdf_oxide | anydoc (pdf-inspector) |
 | the PDF-only family (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_security`/`pdf_classify`/`pdf_link_uris`) | pdf_oxide | pdf_oxide | `ValueError`: a capability refusal, not a format one (see below) |
-| html / htm | html-to-markdown-rs 3.12 | `ValueError` | `ValueError` |
-| doc / docx (incl. `docm`) | anydoc 0.2.4 | office_oxide 0.1.10 | anydoc |
+| html / htm | html-to-markdown-rs 3.19.1 | `ValueError` | `ValueError` |
+| doc / docx (incl. `docm`) | anydoc 0.2.5 | office_oxide 0.1.17 | anydoc |
 | xls / xlsx (incl. `xlsm`) | anydoc | office_oxide | anydoc |
 | ppt / pptx (incl. `ppsx`) | anydoc | `ValueError` (ppsx) / office_oxide (pptx) | anydoc |
 | rtf | anydoc | `ValueError` | anydoc |
@@ -274,12 +275,12 @@ The PDF-only family's row is a capability refusal, not a format one:
 PDF+anydoc converts (`to_markdown`/`to_text` with `backend="anydoc"`), but
 anydoc's entire PDF surface is whole-document markdown:
 `to_markdown(bytes)` is the one function its PDF module exposes
-(~anydoc-0.2.4/src/formats/pdf.rs), and its only per-page knowledge is the
-NeedsOcr refusal. The four probe calls need exactly the surfaces it lacks: the
-per-page text probe (the OCR-routing signal), the page tree, per-page
-classification, and the `/Annots` walk. `backend="anydoc"` on any of the four
-is a named `ValueError` raised before any work runs, pointing at the
-conversion pair.
+(~anydoc-0.2.5/src/formats/pdf.rs), and its only per-page knowledge is the
+NeedsOcr refusal. The six probe calls need exactly the surfaces it lacks: the
+per-page text probe (the OCR-routing signal), the page tree, page labels,
+security/permissions inspection, per-page classification, and the `/Annots`
+walk. `backend="anydoc"` on any of the six is a named `ValueError` raised
+before any work runs, pointing at the conversion pair.
 
 Why this routing: pdf_oxide reads two-column layouts as separate
 reading-order blocks, renders `/Link` annotations as `[text](uri)`, and
@@ -302,10 +303,10 @@ Every probe-able cell above was verified against the committed fixtures in
 `tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
 `ppsx` fixtures are [Content_Types].xml rewrites of the base generators,
 converted byte-identically to their bases and pinned as such). The legacy
-`doc`/`xls`/`ppt` cells have no Python fixture (OLE compound files are not
-hand-generatable without an Office writer) and are pinned by the crate-side
-routing-table test (`src/documents_impl.rs`) plus the mutation lane's
-typed-error contract; they are uncovered at the conversion level.
+`doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
+in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
+the crate-side tests (`src/documents_impl.rs`) and the Python suite
+(`tests/test_documents_engines.py`).
 
 ## Page geometry and layout
 
@@ -343,7 +344,8 @@ The worksheet count is the raw layer's kind-filtered WORKSHEETS
 (`SheetKind::Worksheet | Macro`): a chartsheet or dialog tab is not a
 unit — the same filter the structure surface's sheet list applies, so
 `page_geometry`/`page_layout` and `document_structure` agree on the same
-workbook (a chartsheet-bearing workbook answers 3 and 3, pre-fix 4 and 3).
+workbook (a chartsheet-bearing workbook reports the same worksheet count on
+both surfaces).
 
 Office sizes are honest per unit: docx sections read the RAW declared size
 (twips ÷ 20 — a margins-only section is `None`, never a fabricated Letter),
@@ -357,8 +359,8 @@ no engine and answers the same `[None]` on every backend, `anydoc` included
 — nothing is silently fallen back, so nothing is refused; office units
 always report `rotation = 0` and no crop.
 
-Verified edge, disclosed beside the flag (T9, probed against pdf_oxide
-0.3.78 — was "known-unverified", now measured): the `rotation_degrees`
+Verified edge, disclosed beside the flag (verified against pdf_oxide
+0.3.78): the `rotation_degrees`
 flag does NOT cover vertical writing. A WMode-1 run (tategaki — a Type0
 font whose `/Encoding` CMap name ends in `-V`, e.g. `/Identity-V`, or
 whose embedded CMap declares `/WMode 1` — the engine reads the writing
@@ -491,8 +493,8 @@ Three honesty laws ride on the boxes, and one flag:
 
 ## Page image bytes
 
-`page_images` is the content seam behind `page_layout`'s image handles
-([#205]): per PDF page, the page's image handles — the **unfiltered** walk
+`page_images` is the content seam behind `page_layout`'s image handles:
+per PDF page, the page's image handles — the **unfiltered** walk
 (no 8×8 gate, no max-pixels filter, paint order; never `extract_images`,
 which silently drops sub-8×8 images and swallows per-image decode errors) —
 with each image's evidence in the page's declared render space (the same
@@ -502,7 +504,7 @@ and the refusal order are `page_layout`'s exactly; office rows carry
 `images: []` with `format` provenance (a DOCX's images are real and are not
 served — the per-format capability statement, not a content judgment).
 
-The decode knob (two modes, R3): `decode=None` (the default) decodes nothing
+The decode knob (two modes): `decode=None` (the default) decodes nothing
 — metadata only, every `data.kind == "not_requested"`, the cheap law.
 `decode="container"` serves the CONTAINER bytes: a DCT filter anywhere →
 the JPEG passthrough with **decryption included** (the raw stream bytes are
@@ -566,8 +568,8 @@ Two recipes the seam exists for:
 
 ## Char-level boxes
 
-`page_text_chars` is the char-level seam behind `page_layout`'s spans
-([#206]): per PDF page, the page's per-character boxes from the **cached
+`page_text_chars` is the char-level seam behind `page_layout`'s spans:
+per PDF page, the page's per-character boxes from the **cached
 span parse** (`extract_spans` → `TextSpan::to_chars()` per span — never
 `extract_chars`, which is raw-only and includes content the span path drops
 at the crop), a flat list in reading order. The three laws that make it
@@ -602,8 +604,8 @@ On a page whose rotation the engine applied to a span, the chars are
 derived from the span's unmapped box and mapped forward — the mapped
 frame's glyph order runs right-to-left while `to_chars` prefix-sums
 left-to-right, so the unmapped derivation is the only one that lands the
-boxes where the render draws the ink (pre-fix, measured: ~35 pt displaced,
-the 'e' box sitting on the 'W').
+boxes where the render draws the ink (otherwise the boxes land mirrored,
+~35 pt displaced).
 
 The substring-highlight recipe: `spans = page_layout(data=pdf)[p].spans`,
 `chars = page_text_chars(data=pdf)[p].chars`; find `i = spans[s].text.find(needle)`,
@@ -641,12 +643,11 @@ the refusal, never a ceiling error: no body read (the 64 KiB format probe
 runs only when the name alone cannot decide). The probe's own byte
 budget: an explicit `format=` naming a non-Excel kind consults NO bytes
 and touches NO filesystem (a chmod-000 file, a directory, or a missing
-path with `format="pdf"` answers the refusal — its `OSError` never
-fires, pre-fix the probe opened and read the file it was about to
-refuse), and on `data=` the probe sniffs only the bounded 64 KiB prefix,
-never the whole buffer (the GIL contract: pre-fix a 128 MiB blob held
-the GIL 356.5 ms in the pre-read sniff; the authoritative resolve on the
-full bytes stays post-detach). The served office
+path with `format="pdf"` answers the refusal without touching the
+filesystem, so its `OSError` never fires), and on `data=` the probe sniffs
+only the bounded 64 KiB prefix, never the whole buffer (keeping the GIL
+hold bounded on large buffers; the authoritative resolve on the full bytes
+stays post-detach). The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
 whole-document markdown; the raw layers are office_oxide's). html's forced
 backends are conversion's own `UnsupportedBackend` pair, byte-identical. An
@@ -669,8 +670,8 @@ The surface-wide laws:
   running budget that counts every materialized entry OBJECT: docx
   blocks AND the table cells inside a table block, xlsx cells, html
   nodes AND the grid cells inside a table node — a cell is an entry
-  object (pre-fix the cap let a 1M-cell docx table ride inside one
-  block and 300k html cells inside one node). The walk stops building
+  object (bounding large tables inside a single docx block or html node).
+  The walk stops building
   at zero remaining: the kept prefix stays in document order
   (parents-before-children holds on html; a stopped table keeps its
   grid metadata, its kept cells row-major; cells inside a stopped table

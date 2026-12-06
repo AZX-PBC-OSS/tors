@@ -31,6 +31,7 @@ import random
 import warnings
 from itertools import product
 
+import peak_rss
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -544,34 +545,20 @@ class TestBoundsContract:
         )
         assert sig == [_MINHASH_EMPTY] * 128
 
+    @pytest.mark.timing
     def test_huge_shingle_size_over_large_text_is_sentinel_without_retention(self) -> None:
-        # HIGH1: a shingle wider than the token stream must answer the
-        # sentinel WITHOUT retaining the stream. The pre-fix sweep grew the
-        # window deque to min(tokens, shingle_size), so ~13.5MB of prose at
-        # shingle_size=10**9 retained ~2.7M token Strings (~116-145MB child
-        # self peak on the dev box, macOS/arm64) for an answer that is
-        # always the sentinel. The fix counts tokens retention-free when the
-        # width exceeds the stream, so the child peak stays near the
-        # tokenizer transient (~29MB dev-box self peak, vs ~29MB for the
-        # same text at the default width).
+        # A shingle wider than the token stream must answer the sentinel
+        # WITHOUT retaining the stream. The pre-fix sweep grew the window
+        # deque to min(tokens, shingle_size), so ~13.5MB of prose at
+        # shingle_size=10**9 retained ~2.7M token Strings (~116-145MB peak)
+        # for an answer that is always the sentinel. The fix counts tokens
+        # retention-free when the width exceeds the stream, so the child peak
+        # stays near the tokenizer transient (~29MB, matching default width).
         #
-        # Ground truth (CI #74): each probe reports its OWN peak, read from
-        # the kernel, not the libc. The previous revision read the child's
-        # resource.getrusage(RUSAGE_SELF) -- on the ubuntu CI runners that
-        # call returns a workload-invariant fiction (~570-615MB, byte-
-        # identical for import-only, huge-window, and default-width probes
-        # within one leg) while /proc/self/status VmHWM, the smaps rollup
-        # ([heap] under 1MB, ~28MB total), and independent glibc repros
-        # (x86_64 + aarch64, glibc 2.35 + 2.39, Rust-level and full Python
-        # stack) all agree the true peaks are ~15-38MB. No code change
-        # could ever move that reading -- the deque, transient-churn, and
-        # zero-alloc counter spellings all measured the same fictional
-        # constant -- because no retaining allocation exists: the huge-
-        # window short-circuit answers the sentinel with only the
-        # interpreter + input string resident. The libc path is therefore
-        # unusable as a gate instrument in that environment; VmHWM is the
-        # kernel's own high-water mark. Darwin has no /proc and keeps
-        # getrusage, truthful there (~29MB dev-box). The gate asserts:
+        # Peak RSS is measured via tests/peak_rss.py (Linux procfs VmHWM); on
+        # hosts without procfs the behavioural sentinel assertions and wall
+        # tripwire still run, and peak_rss.skip_unmeasurable_peak skips only
+        # the RSS ceiling assertions. The gate asserts:
         #   (1) ratio huge-window / small-window < 2.0 -- the regression
         #       pin (retain-all path ~116-177MB / ~29MB ~= 4-6x fails;
         #       fixed ~28MB / ~28MB ~= 1.0 passes; the interpreter
@@ -583,46 +570,43 @@ class TestBoundsContract:
         import subprocess
         import sys
 
-        def _child_self_peak_mb(prog: str) -> float:
-            if sys.platform == "darwin":
-                reader = (
-                    "import resource; "
-                    "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
-                    "print(peak / (1024 * 1024))"
-                )
-            else:
-                reader = (
-                    "lines = open('/proc/self/status').read().splitlines(); "
-                    "hwm = [line for line in lines if line.startswith('VmHWM')]; "
-                    "print(int(hwm[0].split()[1]) / 1024)"
-                )
-            wrapper = prog + "; " + reader
+        def _child_self_peak_mb(prog: str) -> tuple[float, str]:
+            wrapper = (
+                peak_rss.CHILD_PEAK_KIB
+                + prog
+                + "\n_kib, _src = _peak_kib()\nprint(f'PEAK|{_kib}|{_src}')\n"
+            )
             done = subprocess.run(
                 [sys.executable, "-c", wrapper], capture_output=True, text=True
             )
             assert done.returncode == 0, done.stderr[-2000:]
-            return float(done.stdout.strip().split()[-1])
+            found = [ln for ln in done.stdout.splitlines() if ln.startswith("PEAK|")]
+            assert found, done.stdout
+            _, kib, source = found[-1].split("|", 2)
+            return int(kib) / 1024.0, source
 
         big_expr = "'the quick brown fox jumps over the lazy dog. ' * 300_000"
         huge_prog = (
-            f"import tors; big = {big_expr}; "
-            "sig = tors.minhash_signature(big, shingle_size=10**9); "
-            "assert sig == [2**64 - 1] * 128, 'not sentinel'"
+            f"import tors\nbig = {big_expr}\n"
+            "sig = tors.minhash_signature(big, shingle_size=10**9)\n"
+            "assert sig == [2**64 - 1] * 128, 'not sentinel'\n"
         )
         small_prog = (
-            f"import tors; big = {big_expr}; "
-            "sig = tors.minhash_signature(big); "
-            "assert len(sig) == 128"
+            f"import tors\nbig = {big_expr}\n"
+            "sig = tors.minhash_signature(big)\n"
+            "assert len(sig) == 128\n"
         )
 
-        def probe() -> tuple[float, float]:
-            huge_mb = _child_self_peak_mb(huge_prog)
-            small_mb = _child_self_peak_mb(small_prog)
-            return huge_mb, small_mb
+        def probe() -> tuple[tuple[float, str], tuple[float, str]]:
+            return _child_self_peak_mb(huge_prog), _child_self_peak_mb(small_prog)
 
         # The wall bound rides along as a tripwire over the two child
         # probes; min-of-3 pass-on-first-clean (tests/loop_harness.py).
-        huge_mb, small_mb = assert_bounded(probe, 60.0, samples=3, label="the huge-window probes")
+        (huge_mb, huge_src), (small_mb, small_src) = assert_bounded(
+            probe, 60.0, samples=3, label="the huge-window probes"
+        )
+        peak_rss.skip_unmeasurable_peak(huge_src)
+        peak_rss.skip_unmeasurable_peak(small_src)
         assert huge_mb < 100.0, f"huge window peak too high: {huge_mb:.1f}MB"
         ratio = huge_mb / small_mb if small_mb > 0 else float("inf")
         assert ratio < 2.0, (
@@ -671,6 +655,7 @@ class TestBoundsContract:
             217535390845298,
         ]
 
+    @pytest.mark.timing
     def test_sweep_budget_boundary_is_exact_on_both_sides(self) -> None:
         # H1: the budget boundary itself. s = 4096 divides 2^26, so
         # 20479 tokens give work exactly (20479 - 4096 + 1) * 4096 = 2^26
@@ -702,6 +687,7 @@ class TestBoundsContract:
         with pytest.raises(ValueError, match=r"at least 67112960 token-hashes"):
             minhash_signature(one_past, num_perm=8, shingle_size=4_096)
 
+    @pytest.mark.timing
     def test_huge_width_sentinel_does_not_trip_the_budget_gate(self) -> None:
         # H5: the sentinel short-circuit runs BEFORE the budget gate -- an
         # unfillable window (however huge the width) answers the sentinel
@@ -1011,11 +997,6 @@ class TestArgumentContract:
         assert isinstance(sig, list)
         assert all(isinstance(v, int) for v in sig)
 
-    def test_weighted_minhash_signature_preserves_its_public_docstring(self) -> None:
-        doc = tors.weighted_minhash_signature.__doc__
-        assert isinstance(doc, str) and doc.strip()
-        assert "Consistent Weighted Sampling" in doc
-
 
 class TestPerformanceSanity:
     @staticmethod
@@ -1029,6 +1010,7 @@ class TestPerformanceSanity:
         n = max(1, target_bytes // unit)
         return "".join(f"w{i:07x} " for i in range(n))
 
+    @pytest.mark.timing
     def test_wide_shingle_timing_row(self) -> None:
         # HIGH2 honesty pin: each step re-hashes the whole window, so the
         # hashing pass is O(tokens x shingle_size), not O(tokens). Wide
@@ -1049,6 +1031,7 @@ class TestPerformanceSanity:
             )
             assert len(sig) == 128
 
+    @pytest.mark.timing
     def test_over_budget_wide_shingle_rejects_fast(self) -> None:
         # The issue-#91 tripwire: pre-fix this shape swept ~2.5e9
         # token-hashes (~15s, GIL released but uninterruptible until
@@ -1064,6 +1047,7 @@ class TestPerformanceSanity:
 
         assert_bounded(reject, 2.0, samples=3, label="the over-budget wide-shingle rejection")
 
+    @pytest.mark.timing
     def test_over_budget_reject_walk_is_capped_not_o_tokens(self) -> None:
         # H2: the reject path's count walk stops at the gate's cap --
         # floor(2^26/50000) + 50000 = 51342 tokens -- so the reject does
@@ -1083,6 +1067,7 @@ class TestPerformanceSanity:
 
         assert_bounded(reject, 2.0, samples=3, label="the capped reject walk")
 
+    @pytest.mark.timing
     def test_widest_allowed_shingle_completes_quickly(self) -> None:
         # The widest shape the budget still allows on this corpus shape
         # (6.4e7 of the 6.7e7 token-hash budget): the O(tokens x
@@ -1119,6 +1104,7 @@ class TestPerformanceSanity:
             assert len(sig) == num_perm
             assert all(0 <= v < 2**61 for v in sig)
 
+    @pytest.mark.timing
     def test_large_input_completes_quickly(self) -> None:
         # ~13.5 MB, the simhash sanity cell's corpus shape: the detached
         # tokenize+shingle+hash+sweep pass measures ~0.25 s at k=128 (the

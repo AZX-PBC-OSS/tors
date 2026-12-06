@@ -222,7 +222,7 @@ pub(crate) fn char_count(text: &str) -> usize {
 /// (the mid-cluster segment merge), replacing the `HashSet<usize>` both
 /// formerly built from the whole `Vec<usize>`: a 12 MiB document holds
 /// ~12.6M boundaries, and ~12.6M hashed inserts cost ~1.2 s while being
-/// superlinear on top of it (#22).
+/// superlinear on top of it.
 ///
 /// Why a bitmap when [`cluster_safe_ends`] spells the cluster-safety
 /// intersection as a two-pointer merge over the `Vec<usize>`: that helper

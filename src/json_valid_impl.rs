@@ -1,5 +1,5 @@
 //! The RFC 8259 validity scanner, the pure-Rust core of
-//! `tors.json_is_valid` (#61): one iterative pass over the raw bytes that
+//! `tors.json_is_valid`: one iterative pass over the raw bytes that
 //! answers "would a JSON parser accept this?" without building any object
 //! tree — the validate-and-discard shape's primitive (the consumer's gate
 //! sits in front of bytes that are parsed once and thrown away, where
@@ -160,11 +160,12 @@ fn hex4(data: &[u8], i: usize) -> Option<u16> {
 /// plain-run skip; escapes, controls, and multibyte UTF-8 are handled
 /// per byte.
 fn scan_string(data: &[u8], pos: &mut usize) -> bool {
-    let n = data.len();
     let mut i = *pos;
     loop {
         // SWAR skip over plain runs: the common case for real content.
-        while i + 8 <= n && plain8(u64::from_le_bytes(data[i..i + 8].try_into().unwrap())) {
+        while let Some(&chunk) = data[i..].first_chunk::<8>()
+            && plain8(u64::from_le_bytes(chunk))
+        {
             i += 8;
         }
         let b = match data.get(i) {

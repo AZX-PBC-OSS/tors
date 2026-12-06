@@ -153,12 +153,16 @@ cares.
 DOCX, XLSX, and HTML have no per-block page geometry, and none is invented:
 
 ```python
-from tors.documents import document_structure
+from tors.documents import DocxStructure, XlsxStructure, document_structure
 
-report = document_structure("report.docx")
-report.payload.docx.headings     # level, text, section anchor
-report.payload.xlsx.sheets       # names, state, used range
-report.payload.xlsx.sheets[0].cells["B3"]  # typed value, formula, cache
+docx = document_structure("report.docx")
+assert isinstance(docx.payload, DocxStructure)
+headings = [b for b in docx.payload.blocks if b.kind == "heading"]  # level, text, section
+
+xlsx = document_structure("workbook.xlsx")
+assert isinstance(xlsx.payload, XlsxStructure)
+sheet = xlsx.payload.sheets[0]                                      # name, state, used_range
+b3 = next(c for c in sheet.cells if c.ref == "B3")                  # type, value, formula, has_cached_value
 ```
 
 The heading levels follow `outlineLvl` and the style chain (clamped 1-6, raw

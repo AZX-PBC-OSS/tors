@@ -99,10 +99,10 @@ def _stub_defs(source: str | None = None) -> dict[str, ast.FunctionDef]:
 
 
 def _typed_dict_names(tree: ast.Module) -> set[str]:
-    """The tree's TypedDict class names: every class with a base spelling
-    ``TypedDict`` (name or attribute form), plus their transitive
-    subclasses, whatever the declaration order. A class with no TypedDict
-    base — direct or inherited — is never in the set."""
+    """The tree's type-only class names: every class with a base spelling
+    ``TypedDict`` or ``Protocol`` (name or attribute form), plus their
+    transitive subclasses, whatever the declaration order. A class with no
+    such base — direct or inherited — is never in the set."""
     classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
 
     def _base_name(base: ast.expr) -> str:
@@ -116,7 +116,7 @@ def _typed_dict_names(tree: ast.Module) -> set[str]:
             if node.name in names:
                 continue
             bases = {_base_name(base) for base in node.bases}
-            if "TypedDict" in bases or bases & names:
+            if bases & {"TypedDict", "Protocol"} or bases & names:
                 names.add(node.name)
                 changed = True
     return names

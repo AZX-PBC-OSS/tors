@@ -109,6 +109,7 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -117,8 +118,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from reference import (
+    SCRUB_PII_DEFAULT_SALT,
+    SCRUB_PII_ORACLE_UCD,
+    _scrub_phone_token,
+    reference_scrub_pii,
+)
 from reference import SCRUB_PII_EMAILS as EMAILS
-from reference import SCRUB_PII_ORACLE_UCD
 from reference import SCRUB_PII_PHONES as PHONES
 from reference import SCRUB_PII_SEPARATORS as SEPARATORS
 from tors import (
@@ -126,6 +132,8 @@ from tors import (
     PII_RULES_ALL,
     PII_RULES_DEFAULT,
     PII_RULES_STRUCTURED,
+    CompiledRedactor,
+    Rule,
     scrub_pii,
     scrub_pii_report,
 )
@@ -1088,15 +1096,105 @@ class TestDomesticPhoneZoo:
         # The re-scan's false-positive guards: a 4-digit credit-card
         # group's count passes through ten only INSIDE a digit run (a
         # cut never fires mid-spelling), a dash-chained id overshoots
-        # between dashes (the cut is SPACE-only), and a bare 10-digit
-        # group has no separator to offer -- all three stay out; the
-        # bare id next to a real number stays out while the number
-        # scrubs.
-        for text in ["4111 1111 1111 1111", "415-555-2671-555-123-4567"]:
+        # between dashes (the cut is SPACE-only and unspaced overshoot
+        # advances past the whole token), and a bare 10-digit group has
+        # no separator to offer -- all stay out; the bare id or
+        # dash-chained id next to a real number stays out while only the
+        # real number scrubs.
+        for text in [
+            "4111 1111 1111 1111",
+            "415-555-2671-555-123-4567",
+            "415-555-2671-1-234-567-8901",
+            "123456789012-415-555-2671",
+            "1234 5678 9012",
+            "123 456 789 012",
+            "1 234 567 89012",
+        ]:
             assert scrub_pii(text, ["contact_phone"], salt="") == text
         assert scrub_pii("9876543210 415-555-2671", ["contact_phone"], salt="") == (
             f"9876543210 {_phone_token('415-555-2671')}"
         )
+        assert (
+            scrub_pii("415-555-2671-91 415-555-2672", ["contact_phone"], salt="")
+            == f"415-555-2671-91 {_phone_token('415-555-2672')}"
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "prefix", "matched"),
+        [
+            ("12 415 555 2671", "12 ", "415 555 2671"),
+            ("12 (415) 555-2671", "12 ", "(415) 555-2671"),
+            ("2 415 555 2671", "2 ", "415 555 2671"),
+            ("2026 (415) 555-2671", "2026 ", "(415) 555-2671"),
+            ("1 1 415 555 2671", "1 ", "1 415 555 2671"),
+        ],
+    )
+    def test_short_prefix_before_space_separated_domestic_phone_scrubs_phone(
+        self, text: str, prefix: str, matched: str
+    ) -> None:
+        assert (
+            scrub_pii(text, ["contact_phone"], salt="")
+            == f"{prefix}{_phone_token(matched)}"
+        )
+
+    @pytest.mark.parametrize(
+        "match",
+        [
+            "415-555-2671",
+            "(415) 555-2671",
+            "415.555.2671",
+            "415 555 2671",
+            "1-415-555-2671",
+            "1 (415) 555-2671",
+        ],
+    )
+    def test_domestic_token_is_digest_alone_without_area_code_leak(
+        self, match: str
+    ) -> None:
+        out = scrub_pii(f"call {match} now", ["contact_phone"])
+        expected = f"call {_scrub_phone_token(match, SCRUB_PII_DEFAULT_SALT)} now"
+        assert out == expected
+        assert not re.search(r"\d+~", out), out
+        assert scrub_pii(out, ["contact_phone"]) == out
+        assert scrub_pii_report(f"call {match} now", ["contact_phone"])["text"] == out
+
+    def test_domestic_leading_spaces_skipped_and_extension_preserved(self) -> None:
+        out = scrub_pii("call   415-555-2671 x1234", ["contact_phone"])
+        expected = (
+            f"call   {_scrub_phone_token('415-555-2671', SCRUB_PII_DEFAULT_SALT)} x1234"
+        )
+        assert out == expected
+
+    def test_domestic_absorbed_leading_paren_never_leaks_digits(self) -> None:
+        out = scrub_pii("call (415) 555-2671", ["contact_phone"])
+        assert (
+            out == f"call {_scrub_phone_token('(415) 555-2671', SCRUB_PII_DEFAULT_SALT)}"
+        )
+        assert not re.search(r"\d+~", out)
+
+    def test_domestic_unicode_nd_digits_get_prefixless_token(self) -> None:
+        arabic = "\u0664\u0661\u0665-\u0665\u0665\u0665-\u0662\u0666\u0667\u0661"
+        out = scrub_pii(f"call {arabic} now", ["contact_phone"])
+        assert not re.search(r"\d+~", out), out
+        assert out.startswith("call ~"), out
+
+    @pytest.mark.parametrize(
+        "number",
+        [
+            "+14155552671",
+            "+1 (415) 555-2671",
+            "+1 415 555 2671",
+            "+4712345678",
+            "+44 20 7946 0958",
+        ],
+    )
+    def test_international_tokens_keep_dialling_prefix_without_bare_digits(
+        self, number: str
+    ) -> None:
+        out = scrub_pii(f"ring {number} twice", ["contact_phone"])
+        assert out == reference_scrub_pii(f"ring {number} twice", ["contact_phone"])
+        assert out.startswith(f"ring {number[:3]}~"), out
+        assert not re.search(r"(?<![\d+])\d+~", out), (number, out)
 
     def test_an_email_token_domain_that_spells_a_number_is_re_tokenized(self) -> None:
         # The documented over-redaction corner: the email pass tokens the
@@ -3700,6 +3798,39 @@ class TestStructuredReport:
             },
         ]
         assert _reconstruct(text, rep["spans"], "") == rep["text"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "41111111-1111-1111-a000-000000000000",
+            "run_id=41111111-1111-1111-a000-000000000000",
+            "00000000-0000-0000-0000-000000000000",
+            "deadbeef-4111-1111-1111-1111deadbeef",
+            "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
+        ],
+    )
+    def test_credit_card_excludes_bounded_canonical_uuids(self, text: str) -> None:
+        assert scrub_pii(text, ["credit_card"], salt="") == text
+        redactor = CompiledRedactor([Rule.builtin("cc", "pii:credit_card", replace="[REDACTED]")])
+        assert redactor.scrub(text) == text
+
+    def test_credit_card_scrubs_real_card_adjacent_to_canonical_uuid(self) -> None:
+        card = "4111-1111-1111-1111"
+        uuid = "002a0000-0000-0000-0000-000000000000"
+        text = f"{card} {uuid}"
+        out = scrub_pii(text, ["credit_card"], salt="")
+        assert out == f"cc~{_hex12(card)} {uuid}"
+        assert scrub_pii(out, ["credit_card"], salt="") == out
+        redactor = CompiledRedactor([Rule.builtin("cc", "pii:credit_card", replace="[REDACTED]")])
+        assert redactor.scrub(text) == f"[REDACTED] {uuid}"
+
+    def test_iban_and_credit_card_do_not_bridge_into_canonical_uuid(self) -> None:
+        text = "DE89 3704 0044 05 32013000-4111-1111-1111-1111deadbeef"
+        assert scrub_pii(text, ["iban", "credit_card"], salt="") == text
+        valid_iban = "DE89 3704 0044 0532 0130 00"
+        uuid = "32013000-4111-1111-1111-1111deadbeef"
+        out = scrub_pii(f"{valid_iban} {uuid}", ["iban", "credit_card"], salt="")
+        assert out == f"iban~{_hex12(valid_iban)} {uuid}"
 
     @given(
         pieces=st.lists(

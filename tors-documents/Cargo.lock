@@ -2470,7 +2470,6 @@ dependencies = [
  "memchr",
  "office_oxide",
  "pdf_oxide",
- "pyo3",
  "rand",
  "rand_chacha",
  "rand_core",

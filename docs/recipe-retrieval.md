@@ -48,19 +48,15 @@ corpus = [
 
 fingerprints = [tors.simhash64(c) for c in corpus]
 
-
-def hamming(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
-
-
-hamming(fingerprints[0], fingerprints[1])  # near-duplicate pair
+tors.simhash_distance(fingerprints[0], fingerprints[1])  # near-duplicate pair
 # 1
-hamming(fingerprints[0], fingerprints[3])  # unrelated pair
+tors.simhash_distance(fingerprints[0], fingerprints[3])  # unrelated pair
 # 22
 ```
 
-`tors` doesn't ship a distance function: `(a ^ b).bit_count()` at the call
-site is the whole thing. There's also no universal "this many bits means
+`tors.simhash_distance(a, b)` computes the Hamming distance directly over
+64-bit or 128-bit SimHash fingerprints (equivalent to `(a ^ b).bit_count()`
+with type and range validation). There's also no universal "this many bits means
 duplicate" cutoff: the gap between a near-duplicate band and the unrelated
 floor scales with document length and corpus vocabulary, so calibrate a
 threshold against known near-dup and known-far pairs from your own corpus
@@ -153,16 +149,12 @@ not as a standalone correctness guarantee.
 import tors
 
 
-def hamming(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
-
-
 def search(corpus: list[str], query: str, *, dup_threshold: int = 3) -> list[tuple[int, float]]:
     # drop near-duplicate chunks before scoring
     fingerprints = [tors.simhash64(c) for c in corpus]
     keep = []
     for i, fp in enumerate(fingerprints):
-        if not any(hamming(fp, fingerprints[j]) <= dup_threshold for j in keep):
+        if not any(tors.simhash_distance(fp, fingerprints[j]) <= dup_threshold for j in keep):
             keep.append(i)
     deduped = [corpus[i] for i in keep]
 

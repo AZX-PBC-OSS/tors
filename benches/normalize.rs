@@ -3,8 +3,8 @@
 //! recipes as the Python test suite (`tests/reference.py` — the deterministic
 //! prose-corpus recipe): plain prose at 1 KiB / 1 MiB / 12 MiB / 100 MiB, plus the
 //! decomposed-accent and CRLF variants at 12 MiB. The shared recipes live once in
-//! `benches/common/mod.rs` (criterion's shared-module pattern) and are pinned
-//! byte-identical to `tests/reference.py` by `tests/test_bench_corpus_parity.py`.
+//! `benches/common/mod.rs` (criterion's shared-module pattern), matching
+//! `tests/reference.py`.
 //! These guard tors against their own regressions across versions — the
 //! cross-implementation wall-time claim (tors vs the pure-Python pipeline) is owned by
 //! `tests/test_performance.py` instead, because only the Python side can run the
