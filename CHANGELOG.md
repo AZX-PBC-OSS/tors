@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.23.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.0...v0.23.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **grounding:** never shrink a matched run to a sentence that splits a word ([#295](https://github.com/AZX-PBC-OSS/tors/issues/295)) ([c272766](https://github.com/AZX-PBC-OSS/tors/commit/c2727669556d5144931385abfba6375a0d68181d))
+* monotonic folded redaction, steady chunk_to_budget GIL, missing-brace JSON repair, and MinHash determinism ([#296](https://github.com/AZX-PBC-OSS/tors/issues/296)) ([1b78874](https://github.com/AZX-PBC-OSS/tors/commit/1b78874ce7dcb0edb2fd635705c9cbeb2b81b705))
+* **redaction:** stop contact_phone domestic scanner from matching canonical UUIDs ([#288](https://github.com/AZX-PBC-OSS/tors/issues/288)) ([80b7ba5](https://github.com/AZX-PBC-OSS/tors/commit/80b7ba554ac672721d29a8e7c3c62377e13e92cf))
+
+
+### Performance Improvements
+
+* **near-dup,grounding:** exact prefix filter for shingle dedup and precomputed DP shape table ([#293](https://github.com/AZX-PBC-OSS/tors/issues/293)) ([41dd863](https://github.com/AZX-PBC-OSS/tors/commit/41dd863ad9ab63fc056238c6c77bcb6348e6c686))
+
 ## [0.23.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.22.1...v0.23.0) (2026-12-04)
 
 
