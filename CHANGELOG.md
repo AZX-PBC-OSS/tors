@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.2](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.1...v0.23.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **pii,docs,fuzz:** exclude canonical UUIDs from credit_card/iban, fix domestic phone space-bridging, expand fuzz coverage, and tighten stubs/CI ([#299](https://github.com/AZX-PBC-OSS/tors/issues/299)) ([9e7dda1](https://github.com/AZX-PBC-OSS/tors/commit/9e7dda152bd1c12adda424dc88698daad1ac5d58))
+
 ## [0.23.1](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.0...v0.23.1) (2026-12-06)
 
 
