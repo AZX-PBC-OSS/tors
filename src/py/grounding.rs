@@ -20,7 +20,8 @@ fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// offsets into the original string — the span-level provenance a search
 /// UI highlights and a citation deep-links to. See `src/grounding_impl.rs`
 /// for the algorithm (a ROUGE-W-shaped F1 over UAX #29-tokenized anchor
-/// runs, sentence-bounded) and its bounds.
+/// runs, expanded to their sentence when a single sentence encloses the
+/// whole run and fits the budget) and its bounds.
 ///
 /// Qualification: the WLCS fill is a monotone max-on-match recurrence
 /// (Lin 2004, Eq. 15, with the forced-diagonal branch replaced by max to
@@ -37,8 +38,9 @@ fn extract_max_chars(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// (`0.0` when there is no overlap at all). An empty or token-free query,
 /// an empty or token-free text, and `max_snippets=0` all return the empty
 /// result — degenerate input is a valid answer, never an error.
-/// `max_chars` bounds every snippet's length at token boundaries (a snippet
-/// always holds at least one token; a value of 0 is an error).
+/// `max_chars` bounds every snippet's length (a snippet always holds at
+/// least one token, even under a budget smaller than that token; a value of
+/// 0 is an error).
 ///
 /// GIL model: the argument borrows and the parameter validation under the
 /// GIL, the whole tokenize/score/select pass (the O(n·|Q|) scan) under one

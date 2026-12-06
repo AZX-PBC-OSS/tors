@@ -1486,9 +1486,9 @@ def grounding_coverage(source: str, text: str) -> float: ...
 # Snippet-provenance grounding: WHERE the query's evidence sits in a chunk.
 # A ROUGE-W-shaped weighted-LCS F1 (recall-oriented length-weighted LCS,
 # Lin 2004) over UAX #29-tokenized anchor runs, expanded to sentence bounds
-# when they fit the budget, returned as non-overlapping snippets in position
-# order with
-# CHARACTER offsets into the original `text` (`text[start:end]` is exactly
+# when a single sentence encloses the whole run and fits the budget,
+# returned as non-overlapping snippets in position order with CHARACTER
+# offsets into the original `text` (`text[start:end]` is exactly
 # the snippet's `text`, round-tripping through CJK/accents/emoji), plus the
 # best snippet's score. Qualification: the WLCS fill is a ROUGE-W-shaped
 # monotone max-on-match recurrence (Lin 2004, Eq. 15, with the
@@ -1498,9 +1498,9 @@ def grounding_coverage(source: str, text: str) -> float: ...
 # or rouge-score; the deviation is deliberate (monotonicity) and verified
 # in tests. Empty/token-free query or text, and
 # `max_snippets=0`, return the empty result (never an error); `max_chars`
-# bounds every snippet's length at token boundaries (a snippet always holds
-# at least one token, even when the budget is smaller than that token; 0 is
-# a ValueError). Pathological chunks are bounded: at most the first 16384
+# bounds every snippet's length (a snippet always holds at least one token,
+# even when the budget is smaller than that token; 0 is a ValueError).
+# Pathological chunks are bounded: at most the first 16384
 # text tokens and 128 query terms are scanned.
 #
 # GIL note: the argument borrows under the GIL, the whole tokenize/score/

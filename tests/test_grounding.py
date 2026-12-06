@@ -8,7 +8,8 @@ works for ASCII is a bug, not an edge case, so the property tests below
 draw arbitrary Unicode text and query pairs and check the slice on each.
 
 The scoring contract (ROUGE-W F1 over UAX #29-tokenized anchor runs,
-sentence-bounded) and its bounds are documented in
+expanded to their sentence when a single sentence encloses the whole run
+and fits the budget) and its bounds are documented in
 ``src/grounding_impl.rs``; this file pins the behavior a consumer can rely
 on, not the algorithm's internals.
 """
@@ -55,18 +56,30 @@ class TestOffsetRoundTrip:
             # Python str slicing is codepoint-based: this is the exact
             # consumer operation.
             assert text[start:end] == snippet["text"]
-            assert snippet["score"] == result["score"] or snippet["score"] <= result["score"]
+        # The aggregate is the BEST snippet's score (0.0 when there are none),
+        # not a sum or a mean: `max` over the same f64 values, so this is an
+        # exact equality, not an approximation.
+        assert result["score"] == max((s["score"] for s in result["snippets"]), default=0.0), result
 
     @settings(max_examples=200)
     @given(text=_ANY_TEXT, query=_ANY_QUERY, max_chars=st.integers(1, 500))
     def test_snippets_respect_the_char_budget(self, text: str, query: str, max_chars: int) -> None:
         result = highlight(query, text, max_snippets=4, max_chars=max_chars)
+        bounds = word_bounds(text)
         for snippet in result["snippets"]:
             # A snippet is at least one token, never a fragment; the budget
             # bounds it once tokens fit (a single token longer than the
             # budget is the documented graceful floor).
             assert len(snippet["text"]) >= 1
-            assert len(snippet["text"]) <= max_chars or len(snippet["text"]) < len(text) + 1
+            if len(snippet["text"]) > max_chars:
+                # That floor is a SINGLE token, so an over-budget snippet must
+                # sit inside one UAX #29 word segment of the original text and
+                # never span several. `word_bounds` is the tokenizer's own
+                # segmentation (the oracle the query-term property below uses);
+                # containment rather than equality covers the CJK sub-split,
+                # where one segment yields several tokens.
+                start, end = snippet["start"], snippet["end"]
+                assert any(s <= start and end <= e for s, e in bounds), snippet
 
     @settings(max_examples=200)
     @given(text=_ANY_TEXT, query=_ANY_QUERY, max_snippets=st.integers(1, 6))
@@ -185,6 +198,11 @@ class TestSelection:
         assert len(result["snippets"]) == 2
         assert result["snippets"][0]["text"] == "alpha"
         assert result["snippets"][1]["text"] == "kilo"
+        # The aggregate is the BEST snippet's score, not their sum — a
+        # distinction only a multi-snippet result can observe, which the
+        # random-Unicode property draws almost never produce.
+        assert result["score"] == max(s["score"] for s in result["snippets"])
+        assert result["score"] <= 1.0
 
     def test_max_snippets_caps_the_selection(self) -> None:
         text = ". ".join(f"Sentence about torques {i} here" for i in range(10))
@@ -203,6 +221,31 @@ class TestSelection:
         text = "The quick brown fox jumps over the lazy dog."
         result = highlight("lazy dog", text, max_snippets=3, max_chars=400)
         assert result["snippets"][0]["text"] == text
+
+    def test_sentence_expansion_preserves_word_straddling_sentence_boundary(self) -> None:
+        # U+00B8 + '.' + U+00C0 is a single UAX #29 word span (0, 3) split across
+        # two UAX #29 sentences: (0, 2) "¸." and (2, 3) "À".
+        result = highlight("¸.À", "¸.À", max_snippets=3, max_chars=400)
+        assert len(result["snippets"]) == 1
+        assert result["snippets"][0]["text"] == "¸.À"
+        assert (result["snippets"][0]["start"], result["snippets"][0]["end"]) == (0, 3)
+        assert result["snippets"][0]["score"] == pytest.approx(1.0)
+        assert result["score"] == pytest.approx(1.0)
+
+        embedded = "x ¸.À y"
+        embedded_res = highlight("¸.À", embedded, max_snippets=3, max_chars=400)
+        assert len(embedded_res["snippets"]) == 1
+        assert embedded_res["snippets"][0]["text"] == "¸.À"
+        assert (embedded_res["snippets"][0]["start"], embedded_res["snippets"][0]["end"]) == (2, 5)
+        assert embedded_res["snippets"][0]["score"] == pytest.approx(1.0)
+
+        # Expanded sentences must score only tokens wholly contained within them.
+        left = highlight("x", embedded, max_snippets=3, max_chars=400)
+        assert left["snippets"][0]["text"] == "x ¸."
+        assert left["snippets"][0]["score"] == pytest.approx(1.0)
+        right = highlight("y", embedded, max_snippets=3, max_chars=400)
+        assert right["snippets"][0]["text"] == "À y"
+        assert right["snippets"][0]["score"] == pytest.approx(1.0)
 
     def test_a_snippet_always_keeps_at_least_one_token(self) -> None:
         result = highlight("content", "some content here", max_snippets=3, max_chars=1)

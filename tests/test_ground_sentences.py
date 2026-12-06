@@ -146,6 +146,18 @@ class TestScoring:
         assert result["sentences"][0]["score"] == pytest.approx(1.0)
         assert result["score"] == pytest.approx(1.0)
 
+    def test_straddling_word_remains_retrievable_in_each_overlapping_sentence(self) -> None:
+        text = "¸.À"
+
+        result = ground_sentences(text, text)
+
+        assert [(s["start"], s["end"], s["text"]) for s in result["sentences"]] == [
+            (0, 2, "¸."),
+            (2, 3, "À"),
+        ]
+        assert [s["score"] for s in result["sentences"]] == [1.0, 1.0]
+        assert result["score"] == 1.0
+
     def test_a_whole_query_sentence_outranks_a_partial_overlap(self) -> None:
         # Monotonicity, pinned: the sentence containing EVERY query token
         # outscores a partial-overlap sentence and a zero-overlap one.

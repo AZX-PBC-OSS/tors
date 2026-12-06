@@ -4616,13 +4616,17 @@ these by `tests/test_grounding.py`, and fuzzed for by
 `fuzz_targets/grounding.rs`).
 
 Selection: text tokens matching any query term form anchor runs; each run
-expands to its UAX #29 sentence when the sentence fits `max_chars` (the
-citation unit the ALCE baselines use — Gao et al. 2023, "Enabling Large
-Language Models to Generate Text with Citations"), every span clamps to
-`max_chars` at token boundaries (a snippet always holds at least one
-token, even under a budget smaller than that token), the top candidates
-are scored and the greedy pass keeps the best-scoring non-overlapping set
-(the attribution-report shape: different regions of a chunk support
+expands to its UAX #29 sentence when a single sentence covers the whole run
+and fits `max_chars` (the citation unit the ALCE baselines use — Gao et al.
+2023, "Enabling Large Language Models to Generate Text with Citations");
+otherwise the run's own token span stands, so a snippet never truncates a
+matched word mid-token even when a UAX #29 sentence boundary splits it (the
+standards' word and sentence rules can disagree — e.g. `"¸.À"` is one word
+spanning two sentences). A snippet never exceeds `max_chars` unless a
+single token is longer (a snippet always holds at least one token, even
+under a budget smaller than that token). The top candidates are scored and
+the greedy pass keeps the best-scoring non-overlapping set (the
+attribution-report shape: different regions of a chunk support
 different parts of an answer — RARR, Gao et al. 2022). The score is a
 ranking signal, not an answerability verdict (Joren et al. 2024,
 "Sufficient Context": sufficiency is a semantic judgment).
