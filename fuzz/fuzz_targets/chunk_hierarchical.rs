@@ -13,7 +13,7 @@
 //! its ASCII fast path, not the production code re-answering its own
 //! question), and a chunk exceeding `max_chars` is legal only as exactly
 //! one whole grapheme cluster (the documented oversized-cluster
-//! exception). Starts strictly increase, and — since #83 — ends strictly
+//! exception). Starts strictly increase, and ends strictly
 //! advance past the previous chunk's end whenever overlap > 0: an
 //! overlapping window can no longer legitimately re-offer the same cut to
 //! two consecutive chunks (that emitted a chunk strictly inside its
@@ -114,7 +114,7 @@ enum SepEntry {
     /// is what makes the cut-filter region reachable with a literal
     /// that actually fires there.
     SaraAm,
-    /// "heading": the #63 sentinel — the heading LEVEL (bounding ATX
+    /// "heading": the heading-level sentinel (bounding ATX
     /// heading-line cuts), not a literal split on the word. The
     /// gate-closed texts (no '#' byte) pin its inertness; the
     /// heading-bearing texts the raw `text` field occasionally
@@ -179,7 +179,7 @@ fn assert_cluster_safe(chunks: &[(usize, usize)], text: &str, budget: usize, wha
     }
 }
 
-/// The #63 heading-cut oracle, inlined (the same whole-text-`Vec<char>`
+/// The ATX heading-cut oracle, inlined (the same whole-text-`Vec<char>`
 /// spelling the Rust unit tests keep as `heading_cuts_reference`; tors-core
 /// is a path dep, so this copy is inlined like the line/paragraph oracles
 /// above): one cut `(gap_start, heading_start)` per ATX heading line —
@@ -284,7 +284,7 @@ fn assert_basic_contract(
             );
         }
         // Ends strictly advance past the previous chunk's end when
-        // overlap > 0 (#83: the overlap re-offer that could emit a chunk
+        // overlap > 0 (an overlap re-offer that could emit a chunk
         // strictly inside its predecessor — one cut serving two
         // consecutive windows, a "\n\n" firing at 22 under budget 22 and
         // overlap 4 yielding (0, 22), (18, 22) — is declined by the
@@ -507,10 +507,10 @@ fuzz_target!(|input: Input| {
         // that can only ever emit the single first window: `max_chars
         // >= total` makes the loop's first `remaining <= max_chars`
         // exit fire, so the answer is [(0, total)] (or [] on empty
-        // text) regardless of separators and overlap — with the #103
-        // narrowing: a window that OPENS on a separator match is
-        // skipped even at that exit, so an all-separator document (or
-        // one whose every window before content opens on a match)
+        // text) regardless of separators and overlap — with the
+        // leading-separator narrowing: a window that OPENS on a separator
+        // match is skipped even at that exit, so an all-separator document
+        // (or one whose every window before content opens on a match)
         // comes back [] (or a single (start, total) window past the
         // leading matches). What stays exactly pinned — and what the
         // codepoint total (`char_count`, pub(crate) and unreachable
@@ -518,17 +518,17 @@ fuzz_target!(|input: Input| {
         // as near-equality and not another invariant — is the shape: at
         // most one chunk, ending exactly at `total` (a byte-count
         // regression would emit (0, byte_total) and fail the end
-        // check), never a chunk that IS a separator match (the #103
-        // symptom, exact-equality-checked against every literal in the
-        // hierarchy), never more than one chunk from a budget that
-        // swallows the document. The #63 narrowing: a hierarchy that
-        // SPELLS the heading level (the `None` default, or a list with
-        // the `"heading"` sentinel) demotes the whole-remainder exit at
+        // check), never a chunk that IS a separator match (checked by
+        // exact equality against every literal in the hierarchy), never
+        // more than one chunk from a budget that swallows the document.
+        // The heading-level narrowing: a hierarchy that SPELLS the
+        // heading level (the `None` default, or a list with the
+        // `"heading"` sentinel) demotes the whole-remainder exit at
         // every heading cut in range — the sections come back separate
         // — so the at-most-one pin applies only to hierarchies without
-        // the level (the pinned property is the pre-#63 machine's, and
-        // the exact section-split answer for the heading-active
-        // default hierarchy is the dedicated overlap-0 row below).
+        // the level (the exact section-split answer for the
+        // heading-active default hierarchy is the dedicated overlap-0
+        // row below).
         let heading_active = match separators {
             None => true,
             Some(list) => list
@@ -555,7 +555,7 @@ fuzz_target!(|input: Input| {
                     // there the one separator level's skip_cut is consulted
                     // first at every window, so a window opening on the
                     // match always skips and the whole-document exit never
-                    // runs (the #103 contract, including the
+                    // runs (the separator-skip contract, including the
                     // all-separator-zero-chunks shape). Three exceptions
                     // break the theorem, each fuzz-discovered and each
                     // pinned oracle-equal (production and the reference
@@ -608,7 +608,7 @@ fuzz_target!(|input: Input| {
                                     .iter()
                                     .any(|&m| start == m && end == m + sep_chars.len()),
                                 "whole-document budget emitted a chunk that IS the separator \
-                                 {sep:?}'s own match (#103): text={:?} chunks={chunks:?}",
+                                 {sep:?}'s own match: text={:?} chunks={chunks:?}",
                                 input.text
                             );
                         }
@@ -645,7 +645,7 @@ fuzz_target!(|input: Input| {
         run_hierarchical(raw.as_deref(), budget);
     }
 
-    // The #63 row, exact: the DEFAULT hierarchy (the heading level
+    // The heading-level row, exact: the DEFAULT hierarchy (the heading level
     // spelled) at a whole-document budget and overlap 0 — the demotion
     // cuts at every heading cut in range (progress is unconditional
     // here: overlap 0 opens windows only at heading starts, and the
@@ -662,7 +662,7 @@ fuzz_target!(|input: Input| {
             // A cut whose gap start has no room before it (the text opens
             // on the dropped run: gap_start == resume == 0) contributes
             // no chunk — the window at the run's start is skipped to the
-            // heading (#103's skip machinery), never an empty span.
+            // heading (the leading-separator skip machinery), never an empty span.
             if gap_start > resume {
                 expected.push((resume, gap_start));
             }

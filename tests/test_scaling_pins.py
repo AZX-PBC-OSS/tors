@@ -1,6 +1,6 @@
-"""Scaling pins for the hot paths the suite had not yet pinned: one
-growth-ratio cell per (surface, adversarial shape) that had NO scaling
-pin when the superlinear-defect wave (#91 #92 #101 #102 #111) landed.
+"""Scaling pins for hot-path complexity bounds: one growth-ratio cell
+per (surface, adversarial shape) to catch accidental superlinear
+regressions.
 The pattern is test_chunk_text_overlap_scaling.py's, simplified to its
 two-size core: each cell times a small size n and a large one (2n or
 4n) with min-of-samples walls after a warmup and asserts the growth
@@ -12,16 +12,14 @@ quadratic (4x per doubling) blows straight through it. Ratios are
 wall-clock only, never absolute times, so a shared-runner slowdown
 inflates both sizes together.
 
-Every shape below is one of the documented defect classes: PEM-flood
-and escape-dense scrub_pii (#92's shape, fixed and now pinned),
-separator-heavy chunk_hierarchical hierarchies (#103's neighborhood),
-traceback-shaped scrub_log_text corpora (the parity suite's C1 pin
-covers the userinfo fail-chain; this adds the DETAIL/traceback shape),
-deep and wide repair_json schemas (#113's neighborhood; the WIDE axis
-is deliberately xfail — see the class docstring), match-dense
-replace_many (#101's surface, unmasked), deeply-nested documents HTML,
-and the retrieval trio at their documented cost ceilings (#91's
-neighborhood).
+Every shape below targets a known superlinear risk class: PEM-flood
+and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
+hierarchies, traceback-shaped scrub_log_text corpora (the parity
+suite's C1 pin covers the userinfo fail-chain; this adds the
+DETAIL/traceback shape), deep and wide repair_json schemas,
+match-dense replace_many inputs, deeply-nested and backtick-heavy
+documents HTML, and the retrieval trio at their documented cost
+ceilings.
 
 Every cell below carries the ``timing`` marker: each one is a wall-clock
 ratio band, a load-sensitive measurement cell by the marker's own
@@ -97,7 +95,7 @@ class TestChunkHierarchicalSeparatorScaling:
         positions) at 10k -> 40k codepoints (4x): measured 0.2ms ->
         0.6ms, ratio 4.2 (linear; 2.05x per doubling), gate 3.0x per
         doubling. A per-window rescan of the separator list (the
-        quadratic shape #102's cousin) measures ~4x per doubling here."""
+        quadratic rescan shape) measures ~4x per doubling here."""
         small, large = _min_wall_ms(lambda: _chunk_hier_shape(10_000)), _min_wall_ms(
             lambda: _chunk_hier_shape(40_000)
         )
@@ -106,7 +104,7 @@ class TestChunkHierarchicalSeparatorScaling:
 
 # --- scrub_pii: PEM flood + escape-dense text --------------------------------------
 #
-# #92's flood shape: every header a different algorithm word (the
+# PEM flood shape: every header a different algorithm word (the
 # attacker's choice that defeated the memo), no verifying END. Fixed
 # (index-by-words); the pin holds the line.
 
@@ -133,7 +131,7 @@ class TestScrubPiiFloodScaling:
     @pytest.mark.timing
     def test_escape_dense_text_stays_linear(self) -> None:
         """\\uXXXX-escaped prose with keys sprinkled every 97 units — the
-        #100 shape the boundary rule must answer per position. 25k ->
+        escape-boundary shape the rule must answer per position. 25k ->
         100k escapes (4x): measured 3.0ms -> 12.5ms, ratio 4.1 (linear;
         ~2.03x per doubling), gate 3.0x per doubling."""
         def shape(n: int) -> str:
@@ -322,8 +320,8 @@ class TestReplaceManyMatchDenseScaling:
     @pytest.mark.timing
     def test_match_dense_input_stays_linear(self) -> None:
         """Every position a match (two keys, short values — the
-        time-class shape of #101's surface, unmasked; the memory class
-        is the guards' job, tests/test_memory_spike_guards.py). 50k ->
+        match-dense time-class shape; the memory expansion class is
+        pinned in tests/test_memory_spike_guards.py). 50k ->
         200k keys (4x): measured 3.6ms -> 14.1ms, ratio 3.9 (linear;
         ~1.98x per doubling), gate 3.0x per doubling."""
         def shape(n: int) -> str:
@@ -360,10 +358,10 @@ class TestDocumentsDeepHtmlScaling:
 
     @pytest.mark.timing
     def test_backtick_runs_stay_linear(self) -> None:
-        """#111's shape: backtick runs of increasing length, each followed
-        by a letter, through the documents Auto/HTML lane. GREEN since the
-        near-linear closer index (`index_backtick_runs` + binary-search
-        `find_equal_run`, #111's fix): per INPUT BYTE the cost is flat
+        """Backtick runs of increasing length, each followed by a letter,
+        through the documents Auto/HTML lane. With the near-linear closer
+        index (`index_backtick_runs` + binary-search `find_equal_run`),
+        per INPUT BYTE the cost is flat
         (~6 us/KB at every size — 0.25ms @ 40KB, 24.9ms @ 4MB).
 
         ACCOUNTING NOTE (the reason this cell's sizes look odd): the
@@ -399,8 +397,8 @@ def _tokens(n: int) -> str:
 
 class TestRetrievalCeilingScaling:
     """minhash_signature's documented cost is O(tokens x shingle_size)
-    under the token-hash budget (past it: ValueError — the #91 fix's own
-    contract, pinned corpus-side); tf_idf/bm25_rank recompute corpus
+    under the token-hash budget (past it: ValueError, pinned
+    corpus-side); tf_idf/bm25_rank recompute corpus
     statistics per call, documented as linear in total corpus tokens.
     Each axis is pinned at its ceiling shape."""
 
@@ -408,8 +406,8 @@ class TestRetrievalCeilingScaling:
     def test_minhash_tokens_axis_stays_linear(self) -> None:
         """20k -> 40k tokens at shingle_size=1000 (2x; both inside the
         2^26 token-hash budget): measured 108ms -> 217ms, ratio 2.0
-        (linear), gate 3.0x per doubling. The pre-#91 shape (a fillable
-        shingle re-hashing the whole window per token) grows with the
+        (linear), gate 3.0x per doubling. An unbudgeted fillable shingle
+        re-hashing the whole window per token grows with the
         PRODUCT of the axes, not either alone."""
         small = _min_wall_ms(
             lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000)

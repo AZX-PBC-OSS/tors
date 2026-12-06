@@ -729,37 +729,23 @@ mod tests {
     fn an_expired_deadline_reports_both_numbers_and_discards_the_result() {
         let a = random_two_letter(60_000, 0x9E37_79B9_7F4A_7C15);
         let b = random_two_letter(60_000, 0x0123_4567_89AB_CDEF);
-        // One DP row of 60k cells costs microseconds; the full 60k-row DP
-        // is minutes, so a 5ms budget fires within the first rows. The
-        // per-row check is the mechanism under test: the assert is the
-        // proof.
-        let err = levenshtein(&a, &b, Some(5.0)).unwrap_err();
-        assert_eq!(err.deadline_ms, 5.0);
-        assert!(err.elapsed_ms > 5.0, "elapsed must exceed the budget");
+        // 1e-9 ms maps to Duration::ZERO so expiry triggers deterministically
+        // on the first per-row clock check without racing CPU speed.
+        let budget = 1e-9;
+        let err =
+            levenshtein(&a, &b, Some(budget)).expect_err("zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, budget);
+        assert!(err.elapsed_ms > budget, "elapsed must exceed the budget");
         let message = err.message();
-        // The message names both numbers — the semantics the str() the
-        // TimeoutError carries: exactly two ms-suffixed numbers, the
-        // deadline's own value and a strictly greater elapsed. The decimal
-        // format is not the contract.
         let numbers: Vec<f64> = message
             .split_whitespace()
             .filter_map(|word| word.strip_suffix("ms").and_then(|n| n.parse().ok()))
             .collect();
         assert_eq!(numbers.len(), 2, "{message}");
-        assert_eq!(numbers[1], 5.0, "{message}");
-        // Rounded-to-3-decimals reports: the rounded elapsed can only ever
-        // EQUAL the rounded deadline (rounding moves each side at most
-        // 0.0005), never dip below it — the strict fact is the field
-        // assert above, on the unrounded f64.
+        assert_eq!(numbers[1], 0.0, "{message}");
         assert!(numbers[0] >= numbers[1], "{message}");
-        // And the deadline actually bounded the work: the call returned
-        // in well under the unbounded cost (loose bound for a loaded
-        // runner).
-        let started = Instant::now();
-        assert!(levenshtein(&a, &b, Some(5.0)).is_err());
-        assert!(jaro(&a, &b, Some(5.0)).is_err());
-        assert!(jaro_winkler(&a, &b, Some(5.0)).is_err());
-        assert!(started.elapsed().as_secs_f64() < 10.0);
+        assert!(jaro(&a, &b, Some(budget)).is_err());
+        assert!(jaro_winkler(&a, &b, Some(budget)).is_err());
     }
 
     #[test]

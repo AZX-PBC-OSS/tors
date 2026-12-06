@@ -1,5 +1,5 @@
 """Contract gate for the UUIDv7 helper trio: ``tors.uuid7_timestamp_ms``,
-``tors.uuid_version``, ``tors.uuid_parse`` (issue #54).
+``tors.uuid_version``, ``tors.uuid_parse``.
 
 The consumer shape these exist for: a store keyed by UUIDv7 IDs (an
 enqueue path and admin keyset cursors are the measured instance) ends up
@@ -608,10 +608,9 @@ class TestStrictnessLayerRoutes:
 
 class TestDocExamples:
     """docs/api.md's UUIDv7-helper example, pinned: the doc's literals are
-    re-derived here against the built extension (the test_docs_examples.py
-    discipline, kept local to this gate since that file is scoped to the
-    #28 features). If these fail after an intentional change, the doc and
-    this pin move together, in the same commit."""
+    re-derived here against the built extension (kept local to this module
+    alongside the UUIDv7 contract tests). If these fail after an intentional
+    change, the doc and this pin move together, in the same commit."""
 
     def test_the_api_md_example(self) -> None:
         u = uuid.UUID(DOC_V7_TEXT)

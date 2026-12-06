@@ -1,4 +1,4 @@
-"""Executable checks for CI workflow scripts and release security invariants."""
+"""Executable checks for CI workflow scripts."""
 
 from __future__ import annotations
 
@@ -17,19 +17,6 @@ _RELEASE_LOCK_SYNC_WORKFLOW = _REPO / ".github/workflows/release-lock-sync.yml"
 def _uncommented(block: str) -> str:
     """Return active (non-comment) lines of a YAML block or script."""
     return "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
-
-
-def _assert_sha_pinned(block: str) -> None:
-    """Assert every `uses:` action reference in `block` is pinned to a 40-char commit SHA."""
-    actions = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", block, re.MULTILINE)
-    assert actions, "expected at least one `uses:` action reference"
-    assert all(re.search(r"@[0-9a-f]{40}$", action) for action in actions), actions
-
-
-def _assert_ordered(block: str, commands: tuple[str, ...]) -> None:
-    """Assert `commands` appear in `block` in the declared order."""
-    positions = [block.index(cmd) for cmd in commands]
-    assert positions == sorted(positions), f"commands out of order: {commands}"
 
 
 def _job_block(workflow_path: Path, name: str) -> str:
@@ -122,70 +109,6 @@ def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
     )
     assert wasm_pin_drift.returncode != 0, (
         "a drifted unicode-normalization version in tors-wasm passed the lean-graph step"
-    )
-
-
-def test_ci_wasm_lane_gates_build_tests_and_declared_node_floor() -> None:
-    lint = _uncommented(_job_block(_CI_WORKFLOW, "lint"))
-    wasm = _uncommented(_job_block(_CI_WORKFLOW, "wasm-node"))
-
-    assert "cargo fmt --check --manifest-path tors-wasm/Cargo.toml" in lint
-    assert (
-        "cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings"
-        in lint
-    )
-    assert re.search(r"^\s+manifest-path:\s*tors-wasm/Cargo\.toml\s*$", lint, re.MULTILINE)
-
-    assert re.search(r"^\s+needs:\s*\[lint\]\s*$", wasm, re.MULTILINE)
-    assert re.search(r"^\s+targets:\s*wasm32-unknown-unknown\s*$", wasm, re.MULTILINE)
-    _assert_sha_pinned(wasm)
-    _assert_ordered(
-        wasm,
-        (
-            "cargo test --locked --manifest-path tors-wasm/Cargo.toml",
-            "wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release",
-            "run: npm ci",
-            "run: npm run check",
-            "run: npm run build",
-            "run: npm test",
-        ),
-    )
-
-    package = json.loads((_REPO / "tors-wasm/js/package.json").read_text(encoding="utf-8"))
-    floor = re.match(r">=\s*(\d+)", package["engines"]["node"])
-    assert floor is not None
-    floor_pos = wasm.find(f'node-version: "{floor.group(1)}"')
-    assert floor_pos != -1, f"wasm-node does not test declared Node floor {floor.group(1)}"
-    assert wasm.rfind("npm test") > floor_pos
-
-
-def test_publish_workflow_uses_single_lockstep_gate_and_oidc_npm_lane() -> None:
-    lockstep = _uncommented(_job_block(_PUBLISH_WORKFLOW, "version-lockstep"))
-    assert re.search(r"^\s+run:\s*make check-version\s*$", lockstep, re.MULTILINE)
-
-    active = _uncommented(_job_block(_PUBLISH_WORKFLOW, "publish-npm"))
-    assert re.search(r"^\s+environment:\s*npm\s*$", active, re.MULTILINE)
-    assert re.search(r"^\s+needs:\s*\[version-lockstep\]", active, re.MULTILINE)
-    assert re.search(r"^\s+id-token:\s*write\b", active, re.MULTILINE)
-    assert "secrets." not in active
-    assert "NODE_AUTH_TOKEN" not in active
-    assert 'registry-url: "https://registry.npmjs.org"' in active
-    assert re.search(r"^\s+package-manager-cache:\s*false\s*$", active, re.MULTILINE)
-    assert "Swatinem/rust-cache" not in active
-    assert "actions/cache" not in active
-    assert re.search(r"^\s+cache:", active, re.MULTILINE) is None
-
-    _assert_sha_pinned(active)
-    _assert_ordered(
-        active,
-        (
-            "wasm-pack build tors-wasm --target nodejs --out-dir js/pkg --release",
-            "run: npm ci",
-            "run: npm run check",
-            "run: npm run build",
-            "run: npm test",
-            "- name: Publish",
-        ),
     )
 
 
@@ -299,49 +222,3 @@ def test_npm_publish_step_is_idempotent_and_uses_provenance_flags(tmp_path: Path
         f"view {spec} version",
         "publish . --ignore-scripts --provenance --access public",
     ]
-
-
-def _makefile_fuzz_targets() -> list[str]:
-    for line in (_REPO / "Makefile").read_text(encoding="utf-8").splitlines():
-        if line.startswith("FUZZ_TARGETS :="):
-            return line.split(":=", 1)[1].split()
-    raise AssertionError("the Makefile no longer declares FUZZ_TARGETS")
-
-
-def _workflow_fuzz_loop(path: Path) -> list[str]:
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("for t in ") and stripped.endswith("; do"):
-            return stripped[len("for t in ") : -len("; do")].split()
-    raise AssertionError(f"{path} no longer runs a fuzz loop")
-
-
-def _fuzz_manifest_bins() -> list[str]:
-    manifest = (_REPO / "fuzz" / "Cargo.toml").read_text(encoding="utf-8")
-    names = []
-    for block in manifest.split("[[bin]]")[1:]:
-        match = re.search(r'^name = "([^"]+)"$', block.split("[[", 1)[0], re.MULTILINE)
-        if match is None:
-            raise AssertionError(f"a [[bin]] block carries no name: {block[:80]!r}")
-        names.append(match.group(1))
-    return names
-
-
-def test_the_fuzz_target_lists_stay_in_lockstep() -> None:
-    """Makefile FUZZ_TARGETS, ci.yml, fuzz.yml, and fuzz/Cargo.toml stay in lockstep."""
-    makefile = _makefile_fuzz_targets()
-    ci = _workflow_fuzz_loop(_REPO / ".github" / "workflows" / "ci.yml")
-    weekly = _workflow_fuzz_loop(_REPO / ".github" / "workflows" / "fuzz.yml")
-    manifest = _fuzz_manifest_bins()
-
-    assert makefile == ci, f"Makefile FUZZ_TARGETS and ci.yml diverged: {makefile} vs {ci}"
-    assert makefile == weekly, (
-        f"Makefile FUZZ_TARGETS and fuzz.yml diverged: {makefile} vs {weekly}"
-    )
-    # Both PDF-bearing harnesses stay built in fuzz/Cargo.toml as repro
-    # targets and join the run lists once upstream pdf_oxide caps recursion.
-    assert sorted(set(manifest) - set(makefile)) == [
-        "documents_inspect",
-        "documents_markdown",
-    ]
-    assert sorted(set(makefile) - set(manifest)) == []

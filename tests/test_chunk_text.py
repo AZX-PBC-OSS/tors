@@ -213,9 +213,9 @@ class TestChunkTextOverlap:
         assert chunks[-1][1] == len(text)
 
     def test_chunk_is_never_strictly_inside_its_predecessor(self) -> None:
-        # #83 regression: with overlap, the snapped start used to resolve
-        # back to the same cut, emitting a chunk strictly contained in the
-        # previous one ((4, 7) inside (3, 7); (1, 2) inside (0, 2)). The
+        # Overlap containment guard: with overlap, a snapped start used to
+        # resolve back to the same cut, emitting a chunk strictly contained in
+        # the previous one ((4, 7) inside (3, 7); (1, 2) inside (0, 2)). The
         # snap is now declined for exactly those transitions. Pinned
         # outputs, hand-traced against the decline-the-snap rule.
         assert chunk_text("aaa bbb ccc", 5, overlap=2) == [(0, 3), (3, 7), (7, 11)]
@@ -235,10 +235,10 @@ class TestChunkTextOverlap:
                         ) == chunk_text(text, max_chars, overlap=overlap, boundary=boundary)
 
     def test_exhaustive_small_corpus_overlap_contract(self) -> None:
-        # The #83 lookahead attacked through the extension boundary at the
-        # smallest scales: every {a, space, .} string up to length 4 x
+        # Exhaustive overlap-lookahead check through the extension boundary at
+        # the smallest scales: every {a, space, .} string up to length 4 x
         # every max_chars x every legal overlap, asserting starts advance,
-        # ends advance (#83), chunks are non-empty and in budget, and no
+        # ends advance strictly, chunks are non-empty and in budget, and no
         # chunk is contained in its predecessor. The Rust suite sweeps the
         # same properties one alphabet size deeper; this pins the pyo3
         # layer carries none of the Rust-side edges away.
@@ -971,9 +971,9 @@ _LIST_ITER_PAIRS = [
 
 
 class TestErrorPrecedence:
-    """The #30 item-4 pin: a lone-surrogate text plus an invalid count used
-    to raise different exceptions by spelling: the list functions take
-    ``text`` as a pyo3 ``&str`` argument, so the conversion's
+    """List-vs-iter error precedence: a lone-surrogate text plus an invalid
+    count used to raise different exceptions by spelling: the list functions
+    take ``text`` as a pyo3 ``&str`` argument, so the conversion's
     ``UnicodeEncodeError`` fires before the body (and its count checks)
     even runs, while the ``_iter`` twins validated the counts first and
     answered ``ValueError``. The list spelling is the older, shipped
@@ -985,9 +985,9 @@ class TestErrorPrecedence:
     guard tests/test_b64_decode.py's lone-surrogate gate names.
 
     The second, conversion-order half of the same contract (the rows
-    below the original ones): #30's fix made the iter twins borrow the
-    text before validating, but left their remaining arguments as
-    pyo3-typed parameters extracted ahead of the body's text borrow, so
+    below the original ones): borrowing text before validating counts
+    left remaining arguments as pyo3-typed parameters extracted ahead
+    of the body's text borrow, so
     a call whose text is surrogate-broken and whose count/overlap/
     boundary fails conversion still diverged: the list spelling's
     pyo3 wrapper extracts ``text`` before every other argument, while

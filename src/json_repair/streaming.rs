@@ -219,10 +219,7 @@
 //!   `[...e` to `["e"]`, `[1, ...E` to `[1, "E"]`) and the strictly-empty item whose next char
 //!   is not a separator (`[[] ,` -> `[]`, `[[] , 1` -> `[1]`).
 //! - **The strictly-empty element's drops are LOCAL to their own
-//!   array's closing shape** (the round-5 contract; the two earlier
-//!   whole-document gates — "cut-only", then "the drain's gate is the
-//!   engine's own loads decision" — were both WRONG abstractions and
-//!   are gone): the element's one-char skip decision (the engine's
+//!   array's closing shape**: the element's one-char skip decision (the engine's
 //!   `parse_array_items` skip reads the char right after the element)
 //!   resolves per char —
 //!   a `,` or the array's closer DIRECTLY keeps the element finally

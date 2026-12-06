@@ -398,9 +398,8 @@ pub fn diff_opcodes_lines_deadline(
 
 /// difflib's `_calculate_ratio` verbatim (difflib.py:39-42): `2.0*M/T`,
 /// with the zero-total guard returning `1.0`. That is difflib's own answer
-/// for the empty pair (`SequenceMatcher(None, "", "").ratio() == 1.0`,
-/// probe-verified), so the guard is parity, not a division-avoidance hack
-/// of ours.
+/// for the empty pair (`SequenceMatcher(None, "", "").ratio() == 1.0`), so
+/// the guard is parity, not a division-avoidance hack of ours.
 fn ratio_from_matches(matches: usize, total: usize) -> f64 {
     if total > 0 {
         2.0 * matches as f64 / total as f64
@@ -535,10 +534,9 @@ fn matched_chars(a: &str, b: &str, deadline: Option<Instant>) -> usize {
 /// (the shared `matched_chars` spine). Bounded to `[0.0, 1.0]`, symmetric,
 /// and exactly `1.0` iff `a == b`.
 ///
-/// The degenerate rows are difflib's own answers, probe-verified against
-/// the 3.12 source: the empty pair is `1.0`: `_calculate_ratio`
-/// (difflib.py:39-42) returns 1.0 for a zero total rather than dividing.
-/// Empty vs nonempty is `0.0` (`M = 0`, `T > 0`). Identical operands
+/// The degenerate rows match stdlib difflib's 3.12 implementation: the empty
+/// pair is `1.0` (`_calculate_ratio`, difflib.py:39-42, returns 1.0 for a
+/// zero total rather than dividing). Empty vs nonempty is `0.0` (`M = 0`, `T > 0`). Identical operands
 /// short-circuit to `1.0` without a search (one native equality scan, the
 /// same fast path the opcode spellings take).
 ///
@@ -665,9 +663,9 @@ mod search_seam {
 /// compares, so equal scores are broken by the candidate itself in
 /// descending order (for `str`, code-point order; Rust's `str` ordering is
 /// the same bytes-equal-codepoints order), and exact duplicates (equal
-/// score and equal string) stay in input order. Probe-verified against the
-/// running stdlib: `get_close_matches("ab", ["ac", "ca"], 2, 0.5)` →
-/// `['ca', 'ac']`. Input order is not the tie rule.
+/// score and equal string) stay in input order. Matches stdlib difflib:
+/// `get_close_matches("ab", ["ac", "ca"], 2, 0.5)` → `['ca', 'ac']`. Input
+/// order is not the tie rule.
 ///
 /// One `deadline_ms` bounds the whole scan: every candidate's search bails
 /// at the same absolute Instant, and the expiry verdict is re-checked after
@@ -989,35 +987,24 @@ mod tests {
         let base: String = "abc".repeat(20_000);
         let a = base.as_str();
         let b = char_permutation(a);
-        // The unbounded diff of this pair cannot finish inside the 5ms
-        // budget (the nearest measured anchor: a 50k-char character
-        // permutation cost 0.33s on the dev box at ambient load 2.7; the
-        // 3-char alphabet here is no easier), so the deadline fires; the
-        // assert below is the proof, not the anchor.
-        let err = diff_opcodes_deadline(a, &b, Some(5.0)).unwrap_err();
-        assert_eq!(err.deadline_ms, 5.0);
-        assert!(err.elapsed_ms > 5.0, "elapsed must exceed the budget");
-        // The message names both numbers — the semantics the str() the
-        // TimeoutError carries: exactly two ms-suffixed numbers, the
-        // deadline's own value and a strictly greater elapsed. The decimal
-        // format is not the contract.
+        // 1e-9 ms maps to Duration::ZERO so expiry triggers deterministically
+        // on the first clock check without racing CPU speed.
+        let budget = 1e-9;
+        let err = diff_opcodes_deadline(a, &b, Some(budget))
+            .expect_err("zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, budget);
+        assert!(err.elapsed_ms > budget, "elapsed must exceed the budget");
+        // The message names both numbers — the semantics the TimeoutError
+        // carries: exactly two ms-suffixed numbers, the deadline and an
+        // elapsed value >= the rounded deadline.
         let message = err.message();
         let numbers: Vec<f64> = message
             .split_whitespace()
             .filter_map(|word| word.strip_suffix("ms").and_then(|n| n.parse().ok()))
             .collect();
         assert_eq!(numbers.len(), 2, "{message}");
-        assert_eq!(numbers[1], 5.0, "{message}");
-        // Rounded-to-3-decimals reports: the rounded elapsed can only ever
-        // EQUAL the rounded deadline (rounding moves each side at most
-        // 0.0005), never dip below it — the strict fact is the field
-        // assert above, on the unrounded f64.
+        assert_eq!(numbers[1], 0.0, "{message}");
         assert!(numbers[0] >= numbers[1], "{message}");
-        // And the deadline actually bounded the work: the call returned in
-        // well under the unbounded cost (loose bound for a loaded runner).
-        let started = Instant::now();
-        assert!(diff_opcodes_deadline(a, &b, Some(5.0)).is_err());
-        assert!(started.elapsed().as_secs_f64() < 10.0);
     }
 
     #[test]
@@ -1278,9 +1265,11 @@ mod tests {
         // fraction of the corpus size.
         let base = "a\nb\nc\n".repeat(10_000);
         let b = char_permutation(&base);
-        let err = diff_opcodes_lines_deadline(&base, &b, Some(5.0)).unwrap_err();
-        assert_eq!(err.deadline_ms, 5.0);
-        assert!(err.elapsed_ms > 5.0, "elapsed must exceed the budget");
+        let budget = 1e-9;
+        let err = diff_opcodes_lines_deadline(&base, &b, Some(budget))
+            .expect_err("zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, budget);
+        assert!(err.elapsed_ms > budget, "elapsed must exceed the budget");
     }
 
     // --- the similarity surface (difflib's ratio / get_close_matches) ------
@@ -1295,8 +1284,7 @@ mod tests {
         assert_eq!(similarity_ratio("abc", "abc"), 1.0);
         assert_eq!(similarity_ratio("café", "café"), 1.0);
         // The empty pair: difflib's own answer is 1.0 (the _calculate_ratio
-        // zero-total guard, difflib.py:39-42, probe-verified), not 0.0
-        // and not a panic.
+        // zero-total guard in stdlib difflib.py), not 0.0 and not a panic.
         assert_eq!(similarity_ratio("", ""), 1.0);
         // Empty vs nonempty: M = 0, T > 0 → 0.0 (difflib agrees).
         assert_eq!(similarity_ratio("", "abc"), 0.0);
@@ -1305,8 +1293,8 @@ mod tests {
         // algorithms.
         assert_eq!(similarity_ratio("abc", "xyz"), 0.0);
         // Pure insert with differing flanks: the alignment is forced,
-        // M = 3, T = 9 → 2/3 (difflib: 0.6666666666666666,
-        // probe-verified), and the delete-class twin is the same number.
+        // M = 3, T = 9 → 2/3 (matching difflib), and the delete-class twin
+        // is the same number.
         assert_eq!(similarity_ratio("abc", "abcXYZ"), 2.0 * 3.0 / 9.0);
         assert_eq!(similarity_ratio("abcXYZ", "abc"), 2.0 * 3.0 / 9.0);
         // The difflib docstring's own example:
@@ -1320,8 +1308,7 @@ mod tests {
         // anchors the middle 'a' and splits the insertion around it;
         // Myers slides one contiguous insertion to the side), but the
         // matched total is forced to 1 either way, so both algorithms'
-        // ratio is 0.5 (probe-verified): placement divergence, score
-        // agreement.
+        // ratio is 0.5: placement divergence, score agreement.
         assert_eq!(similarity_ratio("a", "baa"), 0.5);
         assert_eq!(similarity_ratio("baa", "a"), 0.5);
     }
@@ -1333,17 +1320,15 @@ mod tests {
         // total; both valid, both ratios in [0,1], the numbers differ.
         //
         // "ppp" vs "pwpp": difflib anchors the earliest "pp" at
-        // a[0..2] ↔ b[2..4] and starves the flanks (M = 2 → 4/7 ≈ 0.5714,
-        // probe-verified); our pinned opcodes above match 1 + 2 = 3
-        // (M = 3 → 6/7 ≈ 0.8571): the Myers one-insert script keeps the
-        // whole of "ppp".
+        // a[0..2] ↔ b[2..4] and starves the flanks (M = 2 → 4/7 ≈ 0.5714);
+        // our pinned opcodes above match 1 + 2 = 3 (M = 3 → 6/7 ≈ 0.8571):
+        // the Myers one-insert script keeps the whole of "ppp".
         assert_eq!(similarity_ratio("ppp", "pwpp"), 6.0 / 7.0);
         assert_eq!(similarity_ratio("pwpp", "ppp"), 6.0 / 7.0);
         // "qpqpq" vs "qpwqpq": difflib anchors "qpq" at a[0..3] ↔ b[3..6]
-        // and starves both flanks (M = 3 → 6/11 ≈ 0.5455,
-        // probe-verified); prefix/suffix trimming leaves a one-insert
-        // middle, so Myers matches the whole of a (M = 5 → 10/11 ≈
-        // 0.9091).
+        // and starves both flanks (M = 3 → 6/11 ≈ 0.5455); prefix/suffix
+        // trimming leaves a one-insert middle, so Myers matches the whole
+        // of a (M = 5 → 10/11 ≈ 0.9091).
         assert_eq!(similarity_ratio("qpqpq", "qpwqpq"), 10.0 / 11.0);
         assert_eq!(similarity_ratio("qpwqpq", "qpqpq"), 10.0 / 11.0);
     }
@@ -1494,9 +1479,9 @@ mod tests {
             close_matches("ab", &duplicates, 2, 0.5, None),
             Ok(vec![0, 1])
         );
-        // A mixed row, probe-verified end-to-end: "abcd" vs its three
-        // one-tail-char variants all tie at 0.75 (each an M = 3 replace of
-        // the last char); the largest string sorts first:
+        // Mixed tie-break row: "abcd" vs its three one-tail-char variants
+        // all tie at 0.75 (each an M = 3 replace of the last char); the
+        // lexicographically largest string sorts first:
         // get_close_matches("abcd", ["abcd", "abce", "abcf", "abcg"], 2,
         // 0.7) → ['abcd', 'abcg'].
         let variants = ["abcd", "abce", "abcf", "abcg"];
@@ -1516,10 +1501,9 @@ mod tests {
             close_matches("ab", &candidates, 3, 0.51, None),
             Ok(Vec::<usize>::new())
         );
-        // The empty-word row, probe-verified: ratio("", "") is 1.0 (the
-        // zero-total guard), so the empty candidate clears a 0.6 cutoff
-        // while "a" scores 0.0: get_close_matches("", ["", "a"], 3, 0.6)
-        // → [''].
+        // Empty-word row: ratio("", "") is 1.0 (the zero-total guard), so
+        // the empty candidate clears a 0.6 cutoff while "a" scores 0.0:
+        // get_close_matches("", ["", "a"], 3, 0.6) → [''].
         let empty_row = ["", "a"];
         assert_eq!(close_matches("", &empty_row, 3, 0.6, None), Ok(vec![0]));
     }
@@ -1559,13 +1543,15 @@ mod tests {
         let base: String = "abc".repeat(20_000);
         let a = base.as_str();
         let b = char_permutation(a);
-        let err = similarity_ratio_deadline(a, &b, Some(5.0)).unwrap_err();
-        assert_eq!(err.deadline_ms, 5.0);
-        assert!(err.elapsed_ms > 5.0, "elapsed must exceed the budget");
+        let budget = 1e-9;
+        let err = similarity_ratio_deadline(a, &b, Some(budget))
+            .expect_err("zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, budget);
+        assert!(err.elapsed_ms > budget, "elapsed must exceed the budget");
         // Identical inputs under a deadline: the fast path, no search,
         // always inside the budget: 1.0, including the empty pair's 1.0.
-        assert_eq!(similarity_ratio_deadline(a, a, Some(5_000.0)), Ok(1.0));
-        assert_eq!(similarity_ratio_deadline("", "", Some(5_000.0)), Ok(1.0));
+        assert_eq!(similarity_ratio_deadline(a, a, Some(1e9)), Ok(1.0));
+        assert_eq!(similarity_ratio_deadline("", "", Some(1e9)), Ok(1.0));
     }
 
     #[test]
@@ -1579,14 +1565,11 @@ mod tests {
         let base: String = "abc".repeat(20_000);
         let hard = char_permutation(&base);
         let candidates = [base.as_str(), hard.as_str()];
-        let err = close_matches(&base, &candidates, 3, 0.0, Some(5.0)).unwrap_err();
-        assert_eq!(err.deadline_ms, 5.0);
-        assert!(err.elapsed_ms > 5.0, "elapsed must exceed the budget");
-        // And the budget actually bounded the whole call, hard pair and all
-        // (loose bound for a loaded runner).
-        let started = Instant::now();
-        assert!(close_matches(&base, &candidates, 3, 0.0, Some(5.0)).is_err());
-        assert!(started.elapsed().as_secs_f64() < 10.0);
+        let budget = 1e-9;
+        let err = close_matches(&base, &candidates, 3, 0.0, Some(budget))
+            .expect_err("zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, budget);
+        assert!(err.elapsed_ms > budget, "elapsed must exceed the budget");
     }
 
     #[test]

@@ -89,13 +89,12 @@ class TestArgumentContract:
 
 
 class TestBoundedSeparatorsExtraction:
-    """``separators=`` never sizes its argument from ``__len__`` (issue
-    #112's residual on this binding): pyo3's ``Option<Vec<Option<String>>>``
-    extraction reserved ``Vec::with_capacity(__len__())`` before
-    iterating, so a ``Sequence`` whose ``__len__`` lied (2**62) died as a
-    ``PanicException`` (capacity overflow) -- ``except Exception`` cannot
-    catch it. The parameter now extracts through a bounded manual walk
-    (``bounded_str_list``, src/py/_borrow.rs -- the twin of
+    """``separators=`` never sizes its argument from ``__len__``: pyo3's
+    ``Option<Vec<Option<String>>>`` extraction used to reserve
+    ``Vec::with_capacity(__len__())`` before iterating, so a ``Sequence``
+    whose ``__len__`` lied (2**62) died as a ``PanicException`` (capacity
+    overflow) -- ``except Exception`` cannot catch it. The parameter now
+    extracts through a bounded manual walk (``bounded_str_list``, src/py/_borrow.rs -- the twin of
     ``scrub_pii``'s ``rules=``/``families=`` walk in src/py/pii.rs, same
     cap, same refusal bytes), and every pre-existing boundary behavior is
     preserved byte-identically: the accepted surface (list, tuple, any
@@ -445,7 +444,7 @@ class TestOverlap:
             if next_start < prev_end:
                 shared = text[next_start:prev_end]
                 assert shared, "overlap accepted but produced no shared text"
-        # The #83 invariant: every chunk's end advances strictly past the
+        # Strict end progress: every chunk's end advances strictly past the
         # previous chunk's end, overlap or not — a snapped start that would
         # re-emit the previous cut is declined, never emitted as a span
         # strictly inside its predecessor.
@@ -470,7 +469,7 @@ class TestOverlap:
             prev_end = e
 
     def test_chunk_is_never_strictly_inside_its_predecessor(self) -> None:
-        # #83 regression: with overlap, the snapped start used to resolve
+        # Overlap containment guard: with overlap, a snapped start used to resolve
         # back to the same cut, emitting (2, 4) strictly inside (0, 4).
         # The snap is now declined for exactly that transition. Pinned
         # output, hand-traced against the decline-the-snap rule.
@@ -478,7 +477,7 @@ class TestOverlap:
 
 
 # ---------------------------------------------------------------------------
-# overlap_boundary (#47): the opt-in word-aware overlap snap. The default
+# overlap_boundary: the opt-in word-aware overlap snap. The default
 # "grapheme" is the function's whole historical behavior; "word" moves the
 # grapheme candidate further back to the nearest UAX #29 word boundary,
 # falling back to the grapheme candidate when the word level has no
@@ -585,9 +584,9 @@ class TestOverlapBoundary:
                         ), f"boundary {p} lands inside a ZWJ family: {chunks}"
 
     def test_word_mode_drops_separator_chunks_and_advances_ends(self) -> None:
-        # The #103/#47 interaction: a word snap landing on or inside a
-        # separator run — the skip preempts the final exit exactly as in
-        # grapheme mode, ends strictly advance, and the separator never
+        # Word-snap / separator-skip interaction: a word snap landing on or
+        # inside a separator run — the skip preempts the final exit exactly as
+        # in grapheme mode, ends strictly advance, and the separator never
         # comes back as a chunk.
         text = "alpha\n\nbeta\n\ngamma\n\ndelta"
         for max_chars in (6, 9, 12):
@@ -726,7 +725,7 @@ def test_chunk_starts_are_strictly_increasing(text: str, max_chars: int) -> None
 def test_chunk_starts_and_ends_advance_under_overlap(
     text: str, max_chars: int, data: st.DataObject
 ) -> None:
-    # The #83 invariant under overlap: a snapped start that would re-emit
+    # Strict end progress under overlap: a snapped start that would re-emit
     # the previous chunk's cut — a chunk strictly inside its predecessor —
     # is declined, so both starts and ends strictly advance on every
     # transition. The overlap=0 property above pins the starts half alone;
@@ -743,9 +742,9 @@ def test_chunk_starts_and_ends_advance_under_overlap(
 
 
 # ---------------------------------------------------------------------------
-# Grapheme-boundary alignment, the invariant the #22 rewrite (the shared
-# GraphemeIndex bitmap behind the cut filter, the raw-cut fallback, and the
-# overlap snap) must not lose: every chunk edge lands on a cluster boundary
+# Grapheme-boundary alignment, the invariant the shared GraphemeIndex
+# bitmap behind the cut filter, the raw-cut fallback, and the overlap
+# snap must preserve: every chunk edge lands on a cluster boundary
 # for both hierarchies and under overlap. A codepoint index p is a cluster
 # boundary iff splitting there counts the same clusters on both sides: a
 # cluster spanning p would be counted once per side.
@@ -792,7 +791,7 @@ def test_chunk_edges_are_grapheme_boundaries_custom_separators_and_overlap(
             assert _is_grapheme_boundary(text, e), f"end {e} mid-cluster on {text!r}"
 
 
-# The #83 lookahead's own cluster alphabet: ZWJ emoji chains (a multi-codepoint
+# Overlap-lookahead cluster alphabet: ZWJ emoji chains (a multi-codepoint
 # cluster the ASCII fast path cannot spell), decomposed accents, Thai SARA AM,
 # and CRLF, under overlap — the decline-the-snap lookahead re-runs the raw-cut
 # fallback and the level cut filter for the snapped candidate's window, and
@@ -827,7 +826,7 @@ def test_zwj_and_combining_edges_survive_the_overlap_lookahead(
 
 
 # ---------------------------------------------------------------------------
-# The #63 heading level: bounding ATX heading-line cuts on the default
+# The ATX heading level: bounding ATX heading-line cuts on the default
 # hierarchy (heading → paragraph → sentence → word → raw cut), the
 # "heading" sentinel opt-in for custom hierarchies, and the whole-document
 # demotion (a heading-bearing document under a whole-document budget comes
@@ -854,7 +853,7 @@ class TestHeadingLevel:
     def test_heading_free_text_keeps_the_single_chunk_exit(self) -> None:
         # The '#' in text gate: without the byte, no ATX heading line can
         # exist, the level is never realized, and the whole-document exit
-        # is byte-for-byte the pre-#63 one.
+        # is the plain single-chunk whole-document exit.
         text = "Para one.\n\nPara two.\n\nPara three."
         assert chunk_hierarchical(text, len(text)) == [(0, len(text))]
 

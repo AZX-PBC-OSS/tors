@@ -64,6 +64,9 @@ dev = [
     "json-repair==0.64.2",
     "jsonschema>=4.21",
     "maturin>=1.15.0",
+    # orjson is the differential oracle for tests/test_json_is_valid.py:
+    # json_is_valid's acceptance-set contract is parity with orjson.loads.
+    "orjson>=3.10",
     # xxhash is the exact-pinned differential oracle hash for
     # tests/test_minhash.py: minhash_signature's shingle hash is XXH64 (the
     # frozen-spec algorithm, twox-hash on the Rust side), and this package
@@ -125,6 +128,9 @@ testpaths = ["tests"]
 # committed aio.pyi against the generator's own current output), so tools/
 # needs to be importable the same way tests/ already is via testpaths.
 pythonpath = ["tools"]
+# Dump all thread stacks after 120s on a stalled native test so CI captures
+# a traceback before the job timeout kills the runner silently.
+faulthandler_timeout = 120
 markers = [
     # The timing lane: the measurement cells of tests/test_gil_release.py and
     # tests/test_performance.py (asyncio heartbeat-gap bands and wall-time

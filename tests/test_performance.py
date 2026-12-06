@@ -638,7 +638,7 @@ def test_grapheme_count_absolute_band_holds(corpus_kind: str, size_bytes: int) -
 
 
 # ---------------------------------------------------------------------------
-# The utf8_byte_len wall cells (#52): tors.utf8_byte_len(s) vs
+# The utf8_byte_len wall cells: tors.utf8_byte_len(s) vs
 # len(s.encode("utf-8")), the expression it replaces. The full measured
 # lane table (ambient load ~10-18 on the calibration box, macOS, 16 cores,
 # min-of-7 after warmup unless noted):
@@ -686,24 +686,15 @@ def test_grapheme_count_absolute_band_holds(corpus_kind: str, size_bytes: int) -
 #     REPEAT calls on the same object (the warm-encode lane itself is 20-
 #     1600x the cached call), and unconditionally on ASCII.
 #
-#     Both sharing directions, measured (a red-team pass reported the
-#     reverse of the recorded one; re-measured to adjudicate, min-of-7
-#     FRESH 12 MiB objects per lane, this box at ambient load ~6-7):
-#     tors-primed encode 177µs (the consult: one memcpy out of the filled
-#     cache - the recorded 184µs lane, reproduced); encode-primed FIRST
-#     utf8_byte_len 3.85-4.79ms, indistinguishable from the cold
-#     first-call lane (3.91-4.22ms) - a prior encode does NOT warm the
-#     tors lane. The reported 0.12-0.21µs "first call after encode" is
-#     this table's own cached-tors band (0.13µs), i.e. a warm object: the
-#     measurement to make that number is a cached call, not a first call.
-#     The same re-measurement pass re-checked the disputed 64 KiB figure
-#     (P2-2): the ASCII expression cell landed 0.75µs here (min-of-7,
-#     same load) against the recorded 0.9µs - the same class, and the
-#     lane table's 0.9µs stands as the ONE figure cited everywhere; the
-#     ~1.5µs the binding/test docstrings had carried matches no recorded
-#     lane (the nearest class is the non-ASCII warm encode's single
-#     1.8µs memcpy, which is not the terminal case - the terminal's
-#     serialized result is ASCII).
+#     Both sharing directions, measured (min-of-7 fresh 12 MiB objects per
+#     lane, ambient load ~6-7): tors-primed encode 177µs (the consult: one
+#     memcpy out of the filled cache - the recorded 184µs lane, reproduced);
+#     encode-primed first utf8_byte_len 3.85-4.79ms, indistinguishable from
+#     the cold first-call lane (3.91-4.22ms) - a prior encode does not warm
+#     the tors lane. A 0.12-0.21µs reading only occurs on an already-warmed
+#     object (this table's cached-tors band at 0.13µs). At 64 KiB ASCII,
+#     len(s.encode("utf-8")) lands at 0.75-0.9µs (min-of-7), which is the
+#     terminal-write figure cited across the docs.
 # ---------------------------------------------------------------------------
 
 
@@ -812,7 +803,7 @@ def test_utf8_byte_len_fresh_object_lanes_are_measured_not_asserted() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The utf16_byte_len wall cells (#52, the interop twin):
+# The utf16_byte_len wall cells (the interop twin):
 # tors.utf16_byte_len(s) vs len(s.encode("utf-16-le")), the expression it
 # replaces. CROSS-ARCH lane table (the calibration box, arm64 NEON, and
 # the CI 3.12 leg, x86-64 SSE2-baseline — the chunk loop auto-vectorizes
@@ -952,32 +943,32 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
 
 
 # ---------------------------------------------------------------------------
-# The chunking family's document-scale cost shape (#22, then #30): the
-# per-call cost must be the segmentation walks the function is for, not
-# per-codepoint structures built unconditionally, and, since #30's lazy
-# levels, only the walks a call actually consults. Load-fair ratios (both
-# sides measured in the same process, min-of-3 after warmup), so a
-# shared-runner slowdown inflates both sides together.
+# The chunking family's document-scale cost shape: the per-call cost must
+# be the segmentation walks the function is for, not per-codepoint
+# structures built unconditionally, and with lazy levels, only the walks a
+# call actually consults. Load-fair ratios (both sides measured in the same
+# process, min-of-3 after warmup), so a shared-runner slowdown inflates
+# both sides together.
 #
 # Measured on the dev box (Linux, CPython 3.12, min-of-3 after warmup),
-# before the fix -> after:
+# before the optimizations -> after:
 #
 #     chunk_hierarchical, 12 MiB degenerate single-char run, custom
 #     never-matching separators, whole-document budget: ~1048ms -> ~2.6ms
-#     after #22 (the unconditional grapheme HashSet + Vec<char> collect;
-#     ~400x); after #30's lazy levels the same call pays only the
-#     codepoint count: the literal scan itself is skipped, since no
-#     window ever opens a level
+#     after removing the unconditional grapheme HashSet + Vec<char> collect
+#     (~400x); with lazy levels the same call pays only the codepoint
+#     count: the literal scan itself is skipped, since no window ever opens
+#     a level
 #
 #     chunk_hierarchical, 12 MiB prose, default hierarchy: ~2996ms ->
-#     ~351ms after #22; -> ~1.2ms at a 2000-char budget after #30's lazy
-#     levels (every window is served by the paragraph level alone on this
-#     corpus, so the sentence/word walks are never built), ~0.1ms under a
-#     whole-document budget (no level consulted at all; ~340ms before,
-#     ~176ms at 6 MiB), and ~396ms at a 100-char budget that descends
-#     to the word level: the word (~132ms) plus sentence
-#     (~188ms) walks it actually uses, the accurate UAX #29 hierarchy
-#     the function exists to provide
+#     ~351ms after removing eager per-codepoint structures; -> ~1.2ms at a
+#     2000-char budget with lazy levels (every window is served by the
+#     paragraph level alone on this corpus, so the sentence/word walks are
+#     never built), ~0.1ms under a whole-document budget (no level consulted
+#     at all; ~340ms before, ~176ms at 6 MiB), and ~396ms at a 100-char
+#     budget that descends to the word level: the word (~132ms) plus
+#     sentence (~188ms) walks it actually uses, the accurate UAX #29
+#     hierarchy the function exists to provide
 #
 #     chunk_by_words, 12 MiB prose, 200 words/chunk: ~1923ms -> ~165ms
 #     chunk_by_sentences, 12 MiB prose, 10 sentences/chunk:
@@ -994,7 +985,7 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
 # non-ASCII segments keep the byte path per segment). The
 # dedup/laziness contract cells (min-of-3 after warmup): default
 # hierarchy @2000 over 12 MiB ~1.5ms vs ~1.5ms for a ["\n\n"]-only
-# custom hierarchy (ratio ~1.0; the eager pre-#30 spelling measured
+# custom hierarchy (ratio ~1.0; the eager-level spelling measured
 # ~351ms on the same corpus); and [None]*8 / [" "]*8 at a descending
 # 8-codepoint budget over 6 MiB each ~1.0x their lone-entry spellings
 # with the slot-construction dedups in the built extension (the
@@ -1005,21 +996,20 @@ def test_utf16_byte_len_fresh_object_first_call_is_measured_not_asserted() -> No
 
 
 def test_chunk_hierarchical_custom_no_match_is_scan_cost_not_per_char_structures() -> None:
-    """The whole-document-budget custom-hierarchy cell from #22: a
-    never-matching separator list under a budget that swallows the whole
-    text must cost one codepoint count and nothing else. Under the
-    lazy-level pass the level is never consulted (the first window fits
-    the entire document), so it is never built and never scanned -- the
-    literal's scan does not run at all, where the pre-lazy spelling paid
-    one count pass plus one scan pass. The reference stays CPython's own
-    ``in``, a C-speed scan of the same text, because the class of
-    regression this cell guards (an unconditional per-codepoint
-    structure or scan built before the budget is even examined) shows up
-    as wall time against exactly that reference. With the char_count
-    ASCII fast path the count lane itself drops to ~0.1ms at 12 MiB, so
-    the measured ratio against ``in`` is ~0.05 (count pass only; ~2
-    after #22, when the scan still ran on top). The pre-#22 spelling
-    measured ~700x.
+    """Whole-document-budget custom-hierarchy cell: a never-matching
+    separator list under a budget that swallows the whole text must cost
+    one codepoint count and nothing else. Under lazy level construction the
+    level is never consulted (the first window fits the entire document), so
+    it is never built and never scanned -- the literal's scan does not run
+    at all, where the pre-lazy spelling paid one count pass plus one scan
+    pass. The reference stays CPython's own ``in``, a C-speed scan of the
+    same text, because the class of regression this cell guards (an
+    unconditional per-codepoint structure or scan built before the budget is
+    even examined) shows up as wall time against exactly that reference.
+    With the char_count ASCII fast path the count lane itself drops to
+    ~0.1ms at 12 MiB, so the measured ratio against ``in`` is ~0.05 (count
+    pass only; ~2 when the scan still ran on top; ~700x when eager
+    per-codepoint structures were built).
 
     The absolute ceiling (2.0ms) is the fast path's own pin, which the
     8x scan race above cannot provide: a char_count reverted to the
@@ -1078,33 +1068,32 @@ def test_chunk_hierarchical_custom_no_match_skips_the_grapheme_walk_on_non_ascii
 
 
 def test_chunk_hierarchical_whole_document_budget_pays_no_level_walks() -> None:
-    """The #30 lazy-level headline cell: a whole-document budget consults
-    no level at all -- the loop's first iteration takes its own
-    ``remaining <= max_chars`` exit before any level is realized -- so
-    the default hierarchy must cost the same nothing the never-matching
-    custom one does: one codepoint count, one chunk out. Ratioed against
-    CPython's own ``in`` (a C-speed scan of the same text): measured
-    ~0.1ms vs ~2ms (ratio ~0.05) after the lazy levels; the eager
-    spelling measured ~340ms here (~170x, and ~176ms at 6 MiB) -- the
-    three default walks paid for levels that supplied zero cuts.
+    """Lazy-level headline cell: a whole-document budget consults no level
+    at all -- the loop's first iteration takes its own
+    ``remaining <= max_chars`` exit before any level is realized -- so the
+    default hierarchy must cost the same nothing the never-matching custom
+    one does: one codepoint count, one chunk out. Ratioed against CPython's
+    own ``in`` (a C-speed scan of the same text): measured ~0.1ms vs ~2ms
+    (ratio ~0.05) with lazy levels; the eager spelling measured ~340ms here
+    (~170x, and ~176ms at 6 MiB) -- the three default walks paid for levels
+    that supplied zero cuts.
 
-    The corpus is deliberately HEADING-FREE (#63's scope line): the
-    default hierarchy now carries the heading level, whose whole-document
-    demotion would split a heading-bearing document into its sections --
-    that cell lives in the heading-dense test below. On heading-free
-    input the ``'#' in text`` gate closes before any realization (no `#`
-    byte, provably no ATX heading line), so the level is never scanned,
-    never allocated; the gate's own one-pass ``memchr`` probe is the one
-    cost the default hierarchy adds here (~0.12ms at 12 MiB, measured:
-    the default cell ~0.26ms vs the custom ~0.14ms, min-of-5), and no
-    level builds.
+    The corpus is deliberately heading-free: the default hierarchy includes
+    the ATX heading level, whose whole-document demotion splits a
+    heading-bearing document into its sections (covered in the
+    heading-dense test below). On heading-free input the ``'#' in text``
+    gate closes before any realization (no `#` byte, provably no ATX heading
+    line), so the level is never scanned or allocated; the gate's one-pass
+    ``memchr`` check is the only cost the default hierarchy adds here
+    (~0.12ms at 12 MiB, measured: default ~0.26ms vs custom ~0.14ms,
+    min-of-5), and no level builds.
 
     The absolute ceiling (2.0ms) is the char_count ASCII fast path's pin
     on this lane, the no-match cell's twin rationale: the 8x scan race
     cannot see the fast path's loss (a predicate-only count ~2.5ms at
     12 MiB still fails 2.0ms), while 2.0ms sits ~6-12x above the
     measured band (0.16-0.33ms, min-of-3 after warmup on the box this
-    ceiling was calibrated on; ~0.26ms with the #63 gate pass included)
+    ceiling was calibrated on; ~0.26ms with the heading gate pass included)
     and below the predicate-only spelling (~2.5ms; red-proofed: that
     revert fails this cell), so the ``is_ascii`` gate's loss fails this
     cell. (Recalibrated from 0.8ms: a sustained-load runner drove even
@@ -1126,14 +1115,14 @@ def test_chunk_hierarchical_whole_document_budget_pays_no_level_walks() -> None:
     assert tors_ms < 2.0, (
         f"chunk_hierarchical whole-document default 12MiB took {tors_ms:.2f}ms, "
         "over the whole-budget absolute ceiling (measured ~0.16-0.33ms with the "
-        "char_count ASCII fast path, ~0.26ms with the #63 gate pass, ceiling "
-        "2.0ms; the predicate-only spelling measures ~2.5ms and must fail this "
-        "cell); the char_count ASCII fast path regressed"
+        "char_count ASCII fast path and ~0.26ms with the heading pre-scan gate, "
+        "ceiling 2.0ms; the predicate-only spelling measures ~2.5ms and must fail "
+        "this cell); the char_count ASCII fast path regressed"
     )
 
 
 def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -> None:
-    """The #63 heading level's document-scale contract, both halves:
+    """Document-scale contract for the ATX heading level, both halves:
 
     * LINEAR: a heading-dense document (one heading line per ~90
       codepoints, one paragraph per section) chunks at ~2x per input
@@ -1147,7 +1136,7 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
       back separate -- one chunk per section, each starting at its own
       heading line -- the demotion cell the zero-build pin above excludes
       from heading-free input. A regression to one giant chunk (the
-      pre-#63 whole-remainder exit) fails the count; a chunk that starts
+      undemoted whole-remainder exit) fails the count; a chunk that starts
       anywhere but its heading fails the starts check."""
     section = (
         "## Section heading here\n\n"
@@ -1190,10 +1179,10 @@ def test_chunk_hierarchical_default_hierarchy_is_its_own_segmentation_walks() ->
     corpus every window is served by the paragraph level alone, so the
     same call drops to ~1.2ms -- the sentence/word walks are never
     built; the dedicated ["\\n\\n"]-ratio cell below pins that property
-    against a tighter reference); the pre-#22 spelling measured ~9.4x
-    (the grapheme hash set dominated the segmentation it was
-    filtering). The assertion is the standing ceiling in the other
-    direction: whatever levels a budget does consult, the machinery
+    against a tighter reference); before eager per-codepoint structures were
+    removed it measured ~9.4x (the grapheme hash set dominated the
+    segmentation it was filtering). The assertion is the standing ceiling in
+    the other direction: whatever levels a budget does consult, the machinery
     around the walks must not dominate them."""
     corpus = prose(12 * _MIB)
     tors_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 100), corpus)
@@ -1216,7 +1205,7 @@ def test_chunk_hierarchical_default_hierarchy_builds_only_the_levels_the_budget_
     same paragraph scan plus the same windowing, so the default spelling
     may only add marginal spec-construction cost, never two more
     whole-text walks. Measured (min-of-3 after warmup): ~1.5ms default
-    vs ~1.5ms literal (ratio ~1.0). The eager pre-#30 spelling measured
+    vs ~1.5ms literal (ratio ~1.0). The eager-level spelling measured
     ~351ms on the same corpus (the sentence walk ~188ms and the word
     walk ~132ms ran on a call whose budget never consulted them, ~200x
     this reference) -- the exact regression class the 3.0x ceiling is
@@ -1396,12 +1385,10 @@ def test_chunk_by_paragraphs_absolute_band_holds() -> None:
     (~20x margin over the current measurement), positioned so that a
     regression back to the per-char decode loop fails this cell: the old
     spelling's ~10.4ms blows straight through 10ms, where the former
-    30ms ceiling would have absorbed it silently. This cell exists
-    because the #28 codegen change moved this function's wall by +23-28%
-    (8.55ms -> 10.96ms on the same corpus, measured at the criterion
-    level) without any existing cell noticing -- the chunking-family
-    section had no paragraph row at all; a future change of that class
-    should at least have a ceiling to argue against."""
+    30ms ceiling would have absorbed it silently. This cell guards against
+    silent codegen regressions (a prior change moved this function's wall by
+    +23-28%, 8.55ms -> 10.96ms at the criterion level, without any existing
+    cell noticing)."""
     corpus = prose(12 * _MIB)
     took_ms = _min_wall_ms(lambda s: chunk_by_paragraphs(s, 200), corpus)
     assert took_ms < 10.0, (
@@ -1590,8 +1577,7 @@ def test_the_no_stdlib_comparator_generators_absolute_bands_hold() -> None:
     assume) take absolute ceilings over measured floors, the
     ``chunk_by_paragraphs`` no-comparator shape at microsecond scale.
 
-    The 22-char rungs' derivation, honest numbers on both instruments
-    (the red-team cell-teeth finding closed here): the floors are ~4.2us
+    The 22-char rungs' ceiling derivation: the floors are ~4.2us
     (b62) / ~4.1us (string) — one 1024-byte block fill for the whole id,
     22 Lemire draws — and the positioned regression (a lost block buffer,
     one syscall per draw) costs 0.83us per syscall as measured on this

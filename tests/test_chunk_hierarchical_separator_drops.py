@@ -21,11 +21,10 @@ No chunk is emitted for the skip; the window resumes at the separator's
 end; the loop's iteration counter still bounds the skips (forward
 progress, one strictly advancing start per skip).
 
-Since #103 (reopened): the skip applies at the FINAL-CHUNK exit too —
-the ``remaining <= max_chars`` shortcut used to run before the skip, so a
-trailing window that opened on a match was emitted whole. The contract
-pinned at the bottom of this file: a window that opens on a separator
-match is skipped wherever the skip would otherwise apply, including the
+The skip applies at the FINAL-CHUNK exit too — the ``remaining <= max_chars``
+shortcut used to run before the skip, so a trailing window that opened on a
+match was emitted whole. The contract pinned at the bottom of this file: a
+window that opens on a separator match is skipped wherever the skip would
 final-chunk exit; a trailing separator run survives only as a suffix of a
 content-bearing chunk; an all-separator document chunks to zero chunks.
 
@@ -132,16 +131,15 @@ def test_three_adjacent_matches_skip_repeatedly(overlap: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# #103, reopened: the final-chunk exit answers the skip question. The
-# `remaining <= max_chars` shortcut used to run BEFORE the
-# separator-at-the-window-start skip, so a trailing window that opened on
-# a match was emitted whole: `'\n\n'` came back `[(0, 2)]` (the whole
-# chunk the separator), `'aa\n\n\n\n'` `[(0, 2), (4, 6)]` with `(4, 6)`
-# pure separator. The contract the reopened ticket pins: a window that
-# OPENS on a separator match is skipped wherever the skip would otherwise
-# apply, INCLUDING the final-chunk exit; a trailing separator run may
-# survive only as a suffix of a content-bearing chunk; an all-separator
-# document chunks to zero chunks.
+# Final-chunk exit separator skip: the `remaining <= max_chars` shortcut
+# used to run BEFORE the separator-at-the-window-start skip, so a trailing
+# window that opened on a match was emitted whole: `'\n\n'` came back
+# `[(0, 2)]` (the whole chunk the separator), `'aa\n\n\n\n'`
+# `[(0, 2), (4, 6)]` with `(4, 6)` pure separator. The contract pinned
+# below: a window that OPENS on a separator match is skipped wherever the
+# skip would otherwise apply, INCLUDING the final-chunk exit; a trailing
+# separator run may survive only as a suffix of a content-bearing chunk;
+# an all-separator document chunks to zero chunks.
 # ---------------------------------------------------------------------------
 
 
@@ -199,7 +197,7 @@ def test_a_trailing_run_survives_only_as_a_content_chunk_suffix() -> None:
     assert chunk_hierarchical("aa\n\n\n", 2, separators=SEPS, overlap=0) == [(0, 2), (4, 5)]
     # Under overlap the skipped transition carries no snap, same as any
     # skip: ends strictly advance, no separator chunk. The overlap=2 row
-    # is the #103 lookahead corner made concrete: main's snap landed the
+    # is the overlap-lookahead corner made concrete: the snap landed the
     # next window exactly on the (4, 6) match and its final-chunk exit
     # emitted it whole — `[(0, 2), (4, 6)]` with `(4, 6)` pure separator;
     # the skip now preempts that exit and the transition degrades.
@@ -220,7 +218,7 @@ def test_a_trailing_run_survives_only_as_a_content_chunk_suffix() -> None:
 
 
 def test_a_snap_landing_on_a_separator_is_skipped_by_the_next_window() -> None:
-    """#103's overlap corner: the decline-the-snap lookahead reads the
+    """Overlap separator-skip corner: the decline-the-snap lookahead reads the
     levels' direct cuts only (a separator match at `snapped` is not
     consulted there, by design), so an accepted snap can land exactly on
     a match — and the window that then runs from it must apply the skip
@@ -242,9 +240,8 @@ def test_a_snap_landing_on_a_separator_is_skipped_by_the_next_window() -> None:
 
 
 def test_the_default_hierarchys_final_exit_is_unchanged() -> None:
-    """The default hierarchy never skipped at a final exit before #103 (a
-    paragraph gap is a cut whose resume is the next paragraph's start,
-    never a second match) and must not start now; the None-spliced
-    spelling agrees."""
+    """The default hierarchy never skips at a final exit (a paragraph gap
+    is a cut whose resume is the next paragraph's start, never a second
+    match), and the None-spliced spelling agrees."""
     assert chunk_hierarchical("ab\n\n\ncd", 2, overlap=0) == [(0, 2), (5, 7)]
     assert chunk_hierarchical("ab\n\n\ncd", 2, separators=[None], overlap=0) == [(0, 2), (5, 7)]

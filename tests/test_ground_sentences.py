@@ -857,8 +857,7 @@ print(f"RESULT|{hwm}|{hwm_source}")
 
 # ---------------------------------------------------------------------------
 # Hand-computation helpers (independent of the Rust code; the f/finv pair and
-# Lin's Equation 15 F1 are re-derived here at the scalar level -- the full
-# differential DP references live in the wave-1 suite).
+# Lin's Equation 15 F1 are re-derived here at the scalar level).
 # ---------------------------------------------------------------------------
 
 

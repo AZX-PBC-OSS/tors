@@ -21,9 +21,6 @@ the file.
 
 from __future__ import annotations
 
-import math
-from time import monotonic
-
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -376,13 +373,10 @@ class TestScaling:
         )
 
 
-def test_heartbeat_smoke_is_sane() -> None:
-    # A cheap sanity cell (not a timing gate): the document-scale wall is
-    # finite and the report is well-formed at that scale.
+def test_document_scale_report_is_well_formed() -> None:
     sentence = "The quarterly oil sample interval was adjusted after the review. "
     text = sentence * 120
-    started = monotonic()
     report = tors.grounding_report(text, [sentence * 40])
-    wall = monotonic() - started
-    assert math.isfinite(wall)
-    assert report["aggregate"]["sentences"] > 0
+    assert report["aggregate"]["sentences"] == len(report["sentences"]) == 120
+    assert all(entry["best_source"] == 0 and entry["score"] > 0.0 for entry in report["sentences"])
+    assert 0.0 < report["aggregate"]["mean_score"] <= 1.0

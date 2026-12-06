@@ -1,18 +1,15 @@
-"""The chunking family's document-scale cost: the cells issue #22
-reported plus the sibling unit-count chunkers that turned out to carry
-the same pathology, with each cell's peak RSS measured alongside its
-wall time.
+"""Document-scale cost benchmarks for the chunking family, measuring peak
+RSS alongside wall time across hierarchical and unit-count chunkers.
 
-Cells (12 MiB unless noted, the issue's own scale):
+Cells (12 MiB unless noted):
 
 - hierarchical-custom-miss: ``chunk_hierarchical`` over a degenerate
   single-character run with a never-matching custom separator list and a
-  whole-document budget, the pure "per-call machinery" cost under the
-  lazy levels: the first window takes its own remaining-<=-max_chars
-  exit before any level is realized, so even the separator scan is
-  skipped and the call is one codepoint count plus one chunk out
-  (~0.1 ms at 12 MiB; formerly one count pass plus one scan pass, and
-  ~1.0-1.2 s before the #22 rewrite).
+  whole-document budget, measuring per-call machinery cost under lazy
+  levels: the first window takes its own remaining-<=-max_chars exit
+  before any level is realized, so even the separator scan is skipped
+  and the call is one codepoint count plus one chunk out (~0.1 ms at
+  12 MiB).
 - hierarchical-custom-2000: the same input at a 2000-codepoint budget:
   every window falls to the raw cut, the lazily-built grapheme index
   (ASCII fast path) plus ~6.3K hard cuts.

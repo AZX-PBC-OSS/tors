@@ -309,13 +309,13 @@ class TestAwaitCorrectness:
             walls.append(time.perf_counter() - started)
             assert len(opcodes) >= 1
 
-        # The shared verdict machinery (the #225 port, the same port the
-        # dedup twins got): pass-on-first-clean over the heartbeat budgets
-        # with the tiered excuses — one starved sample retries (a
-        # heartbeat on a shared runner absorbs a scheduler hit on exactly
-        # one sample, and the machinery's runqueue-wait account tells that
-        # story), while a wrapper that runs the native pass inline dirties
-        # every sample and still fails through the tiered verdict.
+        # The shared verdict machinery (same as the dedup async twins):
+        # pass-on-first-clean over the heartbeat budgets with the tiered
+        # excuses — one starved sample retries (a heartbeat on a shared runner
+        # absorbs a scheduler hit on exactly one sample, and the machinery's
+        # runqueue-wait account tells that story), while a wrapper that runs
+        # the native pass inline dirties every sample and still fails through
+        # the tiered verdict.
         asyncio.run(_assert_loop_stays_responsive(corpus_call))
 
         # The cost floor survives the port: the corpus must actually cost

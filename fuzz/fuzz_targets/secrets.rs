@@ -30,8 +30,7 @@
 //!   the escape carve-outs (which the oracle transcribes too). The
 //!   oracle is anchored to the cited detector spellings, NOT to the
 //!   implementation — a bug-for-bug transcription cannot catch grammar
-//!   drift, which is how RT-SLACK-1 (the digit-led final section the
-//!   section loop refused) survived 629k runs of the old oracle.
+//!   drift such as refusing a digit-led Slack final section.
 //! * The structured lane: a token-grammar-aware generator (a valid
 //!   head, the section skeleton, boundary jitter) so COMPLETE token
 //!   spellings — digit-led slack final sections included — occur at
@@ -357,8 +356,8 @@ fn secret_kind_for(head: &str, rules: SecretRules) -> Option<SecretKind> {
 /// pointer-walk shape: the post-head remainder splits on `-`; a chunk
 /// that is exactly a digit run AND dash-terminated is one `(\d+-)`
 /// repetition; the first remaining chunk starts the final `[a-z0-9]+`
-/// run, maximal over its class (the final class CONSUMES digits, so a
-/// digit-led final section matches: the RT-SLACK-1 shape). One
+/// run, maximal over its class (the final class consumes digits, so a
+/// digit-led final section matches). One
 /// dash-terminated digit section is required and the final run must be
 /// non-empty. Single pass, no backtracking (the pinned refusals: a
 /// trailing dash run is not re-absorbed into the final class --
@@ -677,9 +676,8 @@ fn spell(entropy: &mut &[u8], alphabet: &[u8], len: usize) -> String {
 
 /// A token-grammar-aware case: a complete per-grammar token skeleton
 /// (valid head + section structure) with boundary jitter, so complete
-/// token spellings — digit-led slack final sections (the RT-SLACK-1
-/// leak shape) included — occur at meaningful rates, not at the flat
-/// alphabet's combinatorial mercy (629k raw runs never spelled one).
+/// token spellings — digit-led Slack final sections included — occur at
+/// meaningful rates rather than relying on flat-alphabet coincidence.
 #[derive(Debug, Arbitrary)]
 struct TokenCase {
     grammar: Grammar,

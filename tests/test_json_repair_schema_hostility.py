@@ -166,7 +166,7 @@ class TestTypeUnionMaxLengthValidatesEachBranch:
 
 class TestSharedReferenceNodeCap:
     """A schema built from SHARED references must not expand exponentially
-    in the walk (issue #113): ``py_to_value`` follows every path, so 48
+    in the walk: ``py_to_value`` follows every path, so 48
     nested shared lists — depth 48, no leaf anywhere — are ~2^48 container
     visits while sitting far under ``MAX_SCHEMA_WALK_DEPTH``. The pre-cap
     walk hung on it (measured: >30 s, no completion). The walk now threads
@@ -238,12 +238,11 @@ class TestSharedReferenceNodeCap:
 
 
 class TestWideSchemaPropertyLookups:
-    """``repair_json``'s schema-aware repair against a WIDE schema (issue
-    F3, the same cost class the #111/#102 fixes bounded): the alignment
-    passes consulted the schema's properties map and the document's key
-    set by name per key/property, so each pass was O(properties x
-    document keys). Measured through the public API, the reported repro —
-    a 40k-property schema, a matching 40k-key document — ran:
+    """``repair_json``'s schema-aware repair against a wide schema: without
+    indexing, the alignment passes consulted the schema's properties map
+    and the document's key set by name per key/property, so each pass was
+    O(properties x document keys). Measured through the public API on a
+    40k-property schema and matching 40k-key document:
 
         n=40_000   6411 ms  (~127x the 2500-prop cell; ~4.5x/doubling)
         n=20_000   1064 ms

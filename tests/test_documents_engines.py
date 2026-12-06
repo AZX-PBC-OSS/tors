@@ -729,8 +729,7 @@ class TestStructureGates:
         between here and support. This gate skips with this reason until
         the name resolves, then holds it to the same table contract. The
         resolved name is pinned exactly as csv, the docs/documents.md "always csv,
-        never tsv" contract (probed before pinning: the mapping
-        lands, the resolved answer is Format.CSV)."""
+        never tsv" contract (the mapping resolves to Format.CSV)."""
         path = tmp_path / "engines_units.tsv"
         path.write_bytes(b"unit\tstatus\nT-101\thealthy\nT-102\tneeds review\n")
         try:
@@ -1380,14 +1379,12 @@ def test_page_geometry_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
 
 @pytest.mark.timing
 def test_document_structures_probe_sniffs_a_prefix_not_the_whole_blob() -> None:
-    """The pre-detach probe's GIL band (the finding: the probe received
-    the FULL data= buffer — looks_like_html lossy-walked all of it under
-    the GIL; measured 356.5 ms max gap on a 128 MiB blob, against the
-    crate's own whole-native-pass-under-detach GIL contract). Green: the
-    probe hands the GIL-side sniff only the bounded 64 KiB prefix the
-    path lane reads, so the worst gap stays at the ping floor through a
-    call over the same blob (the call itself refuses post-detach:
-    unknown content, no name to consult)."""
+    """Pre-detach format sniffing must only inspect a bounded prefix under
+    the GIL: sniffing the full ``data=`` buffer (e.g. lossy-walking a
+    128 MiB invalid-UTF-8 blob in ``looks_like_html``) blocks the GIL for
+    hundreds of milliseconds. Passing only the bounded 64 KiB prefix keeps
+    the worst event-loop heartbeat gap at the ping floor while the call
+    refuses unknown content post-detach."""
     from test_gil_release import _assert_loop_stays_responsive
 
     blob = b"\xff" * (128 * 1024 * 1024)  # invalid UTF-8, every byte
@@ -1458,22 +1455,14 @@ def test_concurrent_text_conversions_are_identical(tmp_path: Path, kind: str) ->
     assert all(result == expected for result in results)
 
 
-# --- payload adversarial surface (red-team lane) ----------------------------------
+# --- payload adversarial surface --------------------------------------------------
 #
-# One clearly-marked section, appended by the payload red-team lane
-# every adversarial input probed against the installed wheel,
-# pinned as a gate: the binding layer's refusal surface (wrong types ->
-# TypeError, wrong values/shapes -> ValueError, environment failures ->
-# OSError, each naming the argument it refused), the typed-enum identity
-# contract, and the aio parity. Findings that measured as bugs on the
-# pre-fix wheel are named on the tests that pin the fix: pages=True
-# silently selected page 1 (bools launder through pyo3's i64 extraction),
-# float indices surfaced as a bare "'float' object cannot be interpreted
-# as an integer" naming no argument (and 1.0 as a scalar raised
-# ValueError), str/dict pages= raised ValueError instead of TypeError,
-# non-str format=/backend= raised a pyo3 TypeError naming no argument,
-# and a lone-surrogate path raised a bare UnicodeEncodeError that read
-# like an engine bug.
+# Binding-layer refusal surface (wrong types -> TypeError, wrong
+# values/shapes -> ValueError, environment failures -> OSError, each naming
+# the argument it refused), typed-enum identity contract, and aio parity.
+# Covers edge cases such as bool page indices (pages=True must not coerce to
+# page 1), float indices, str/dict pages=, non-str format=/backend=, and
+# lone-surrogate paths.
 
 
 class TestPayloadAdversarialSurface:
@@ -2035,19 +2024,16 @@ class TestPdfFamilyBackendAndBudget:
                     asyncio.run(call(path, max_bytes=1))
 
 
-# --- in-memory bytes input + the annotation link walk (red-team lane) ------
+# --- in-memory bytes input + the annotation link walk ----------------------
 
 
 class TestBytesInputAndLinkWalk:
-    """The ``data=`` entry and ``pdf_link_uris``: the two surfaces the
-    downstream audit demanded (the bytes-in pipeline caller holds uploads
-    in memory and pays a temp-file roundtrip per document against a
-    path-only API; the link walk is the raw URI surface no text rendering
-    carries). ``data=`` is the same conversion: byte-identical output, the
-    same typed answers, the same error taxonomy: only the source differs.
-    The O(n) copy a ``data=`` call pays rides inside the detach with the
-    rest of the pass (a 400 MB call's max heartbeat gap measured ~1.1 ms,
-    pinned red-green by the hardening suite's probe).    """
+    """In-memory ``data=`` entry and ``pdf_link_uris``: ``data=`` lets
+    callers holding uploads in memory avoid temp-file roundtrips with
+    byte-identical output, typed answers, and error taxonomy; ``pdf_link_uris``
+    exposes raw annotation URIs that text rendering omits. The O(n) copy a
+    ``data=`` call performs runs inside the GIL detach alongside the rest of
+    the conversion pass."""
 
     def test_data_conversions_are_byte_identical_to_path_conversions(self, tmp_path: Path) -> None:
         """The in-memory entry is not a second implementation: for a
@@ -2214,9 +2200,9 @@ class TestEncryptedPdfs:
     pdf_extract silently returned "" on a locked PDF while classify
     raised, so a routing caller read "no text" where the truth was "no
     access"; the door check now sits in front of every engine lane).
-    The one documented carve-out is ``pdf_security`` (#208): it REPORTS
-    the locked state instead of raising — its agreement with the door is
-    pinned in its own test below, never in this loop."""
+    The one documented carve-out is ``pdf_security``: it reports the locked
+    state instead of raising — its agreement with the door is pinned in its
+    own test below, never in this loop."""
 
     def test_every_entry_fails_closed_without_a_password(self) -> None:
         """All ten raise-entries (both convert modes, the five PDF-only
@@ -2340,7 +2326,7 @@ class TestEncryptedPdfs:
             assert "Confidential torque figures" in markdown
 
 
-# --- the pdf_security probe (issue #208): the door's reported-state carve-out ------
+# --- pdf_security: the door's reported-state carve-out ---------------------------
 
 
 def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
@@ -2375,12 +2361,11 @@ def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
 
 
 class TestPdfSecurity:
-    """``pdf_security`` (#208): the typed encryption/permissions probe.
-    It is the DOOR's documented carve-out — it reports the locked state
-    instead of raising, so it must never join the fail-closed loop (its
-    agreement with the door is pinned here instead) — and its four
-    fields carry the reading rule
-    ``readable = !encrypted || unlocked || owner_password_only``."""
+    """``pdf_security``: the typed encryption/permissions query. It is the
+    door's documented carve-out — it reports the locked state instead of
+    raising, so it must never join the fail-closed loop (its agreement with
+    the door is pinned here instead) — and its four fields carry the reading
+    rule ``readable = !encrypted || unlocked || owner_password_only``."""
 
     def test_the_four_field_matrix_over_the_nine_cells(self, tmp_path: Path) -> None:
         """Every cell pinned, NONE raising: unencrypted; user-locked
@@ -2531,15 +2516,14 @@ class TestPdfSecurity:
         assert asyncio.run(shim_aio.pdf_security(data=owner_locked)) == by_data
 
 
-# --- the pdf_page_labels probe (issue #207) ----------------------------------------
+# --- pdf_page_labels ---------------------------------------------------------------
 
 
 class TestPdfPageLabels:
-    """``pdf_page_labels`` (#207): the page label a reader displays, per
-    page — the ISO 32000 §12.4.2 numbering tree, ``None`` reserved for
-    "the page declares no label" (the fabricate-an-ordinal signal), the
-    door governing unchanged (a locked document raises, never
-    ciphertext labels)."""
+    """``pdf_page_labels``: the page label a reader displays, per page —
+    the ISO 32000 §12.4.2 numbering tree, ``None`` reserved for "the page
+    declares no label" (the fabricate-an-ordinal signal), the door governing
+    unchanged (a locked document raises, never ciphertext labels)."""
 
     def test_the_multi_range_fixture_renders_the_three_styles(self, tmp_path: Path) -> None:
         """The generator fixture's goldens: lower-roman from value 3,
@@ -2789,12 +2773,11 @@ class TestPageGeometry:
         assert page_geometry(data=generate_pdf_zero_pages()) == []
 
     def test_the_partial_overlap_crop_is_the_intersection(self) -> None:
-        """The partial-overlap golden (the red-team probe, Python side):
-        a CropBox hanging off the MediaBox's edge ([300 300 800 900] on
-        [0 0 612 792]) crops to the INTERSECTION — the engine only
-        exposes the intersection, so the entry is its extent (312×492)
-        and its normalized corners as the crop provenance, never the
-        declared box's own 500×600. The crop wording ("the declared
+        """Partial-overlap crop golden: a CropBox hanging off the MediaBox's
+        edge ([300 300 800 900] on [0 0 612 792]) crops to the intersection —
+        the engine only exposes the intersection, so the entry is its extent
+        (312×492) and its normalized corners as the crop provenance, never
+        the declared box's own 500×600. The crop wording ("the declared
         CropBox reduced to the MediaBox — the effective crop") is this
         fixture's shape."""
         (entry,) = page_geometry(data=generate_pdf_crop_partial())
@@ -2863,14 +2846,11 @@ class TestPageGeometry:
         assert "Units per quarter" in markdown
 
     def test_a_chartsheet_is_not_a_geometry_unit(self) -> None:
-        """The chartsheet unit law (the finding: office_geometry counted
-        raw.worksheets.len() — Chart|Dialog kinds included in 0.1.15 —
-        while structure_xlsx splits them out, so one workbook answered
-        page_geometry 4 vs document_structure 3). A chartsheet is not a
-        unit: the geometry surfaces (page_geometry, page_layout, and the
-        other office-lane siblings) count WORKSHEETS — the structure
-        surface's own filter — and the counts AGREE on the same
-        workbook."""
+        """Chartsheets are not geometry units: geometry surfaces
+        (``page_geometry``, ``page_layout``, and office-lane siblings) count
+        only worksheets — matching ``document_structure``'s filter rather
+        than raw worksheet+chartsheet/dialog counts — so both surfaces agree
+        on the same workbook."""
         from documents import generate_xlsx_structure
 
         geometry = page_geometry(data=generate_xlsx_structure())
@@ -2897,10 +2877,9 @@ class TestPageGeometry:
         directory's README for provenance): t.doc → [None] (the one
         document section), book3.xls → [None, None, None] (one IR section
         per worksheet), deck3.ppt → [None, None, None] (one per slide).
-        The xls fixture is ALSO the red-team blocker's regression pin:
-        the pre-fix leg demanded the xlsx raw layer of every Excel-kind
-        parse and raised on exactly these genuine bytes ('the xlsx parse
-        lost its raw layer') instead of answering."""
+        The xls fixture also guards against requiring the xlsx raw layer on
+        legacy Excel workbooks (which must return ``[None, None, None]``
+        rather than raising on missing xlsx raw-layer metadata)."""
         fixtures = Path(__file__).resolve().parent / "legacy_corpus"
         expected = {
             "t.doc": [None],
@@ -3145,15 +3124,12 @@ class TestPageGeometry:
         self, tmp_path: Path
     ) -> None:
         """§6's ceiling law on this surface: only the office row meters
-        at the 32 MiB default. A 40 MiB HTML is answered [None] on BOTH
-        lanes (the probed violation: the conversion table's ceiling
-        refused the path= call during the read while data= answered —
-        parity broken, and against a row on which no engine runs), and a
-        34 MiB PDF under backend='anydoc' surfaces the capability
-        refusal, not the ceiling refusal (the probed violation: the
-        conversion routing's anydoc lane metered a read this surface
-        never runs) — refused before the read, under the GIL, exactly
-        where the sibling PDF probes refuse."""
+        at the 32 MiB default. A 40 MiB HTML is answered [None] on both
+        ``path=`` and ``data=`` (no engine runs on HTML here, so the
+        conversion table's ceiling must not refuse ``path=``), and a
+        34 MiB PDF under backend='anydoc' surfaces the capability refusal
+        rather than a ceiling refusal — refused before the read, under the
+        GIL, matching the sibling PDF queries."""
         fat_html = (
             b"<!DOCTYPE html><html><body><p>x</p>"
             + b" " * (40 * 1024 * 1024)
@@ -3183,20 +3159,18 @@ class TestPageGeometry:
         assert len(page_geometry(str(pdf_path))) == 1
 
     def test_the_refusal_order_matches_the_locked_precedence(self, tmp_path: Path) -> None:
-        """§6's amended order, pinned on the Python surface (the core
-        test only sees the core): resolve/format → the capability refusal
-        (under the GIL, before the detach) → the password-kind refusal →
-        max_bytes → the encrypted door. The red-team probes: a zero
-        max_bytes must not mask the capability refusal (nor the
-        password-kind refusal behind it), and a resolve failure on
-        garbage precedes everything (a capability refusal cannot name a
-        format it has not resolved)."""
+        """§6's refusal order, pinned on the Python surface (the core test
+        only sees the core): resolve/format → capability refusal (under the
+        GIL, before detach) → password-kind refusal → max_bytes → encrypted
+        door. A zero max_bytes must not mask the capability refusal (or the
+        password-kind refusal behind it), and a resolve failure on garbage
+        precedes everything (a capability refusal cannot name a format it
+        has not resolved)."""
         docx = generate_docx_pgsz()
         # the capability refusal precedes the zero-max_bytes refusal...
         with pytest.raises(ValueError, match="cannot serve page geometry for docx"):
             page_geometry(data=docx, backend="anydoc", max_bytes=0)
-        # ...and precedes the password-kind refusal that would otherwise
-        # sit between them (the probed: max_bytes answered first)
+        # ...and precedes the password-kind refusal that sits between them
         with pytest.raises(ValueError, match="cannot serve page geometry for docx"):
             page_geometry(data=docx, backend="anydoc", max_bytes=0, password="torque")
         # auto backend: capability passes, the password-kind refusal
@@ -3279,8 +3253,8 @@ class TestPageGeometry:
         assert sorted(map(repr, results)) == sorted(map(repr, expected))
 
 
-# tolerance for the f32-borne box goldens on the Python surface (the
-# engine's advance widths are f32; the goldens are the probe's, ±0.01)
+# Tolerance for f32-borne box goldens on the Python surface (the engine's
+# advance widths are f32; ±0.01 pt).
 _LAYOUT_TOL = 0.01
 
 
@@ -3294,12 +3268,11 @@ def _box_near(
 
 
 class TestPageLayout:
-    """The layout probe's contract (spec §5, ruling D1–D4/D6): every box
-    in the page's declared render space (bottom-left origin, y-up,
-    /Rotate applied, unclipped), the probe goldens at box level, the
-    join/union laws, the handles-only image lane, pages='s byte-pinned
-    refusals and reorder-with-page_index law, auto==oxide as plain `==`,
-    and the shared refusal spine."""
+    """``page_layout`` contract (spec §5, ruling D1–D4/D6): every box in
+    the page's declared render space (bottom-left origin, y-up, /Rotate
+    applied, unclipped), box-level goldens, join/union laws, handles-only
+    image lane, pages='s byte-pinned refusals and reorder-with-page_index
+    law, auto==oxide as plain `==`, and the shared refusal spine."""
 
     def test_the_rot0_identity_golden_no_y_flip(self) -> None:
         """The D2 resolution made permanent on the Python surface: the run
@@ -3426,12 +3399,12 @@ class TestPageLayout:
         assert side.rotation_degrees == 90.0
 
     def test_images_come_from_handles(self) -> None:
-        """The D4c pins (probe P5/P6/P7): the 1×1 image surfaces via the
-        HANDLES path (extract_images' silent <8×8 filter would return
-        zero); its box is the forward rule over the always-raw handle
-        bbox — on a /Rotate 90 page forward-normalized to (200, 312,
-        100, 100); a rotated CTM reports rotation_degrees 90; a
-        two-image page pins paint_order to content-stream order."""
+        """Handle-based image extraction: the 1×1 image surfaces via the
+        handles path (extract_images' silent <8×8 filter would return zero);
+        its box is the forward rule over the always-raw handle bbox — on a
+        /Rotate 90 page forward-normalized to (200, 312, 100, 100); a rotated
+        CTM reports rotation_degrees 90; a two-image page pins paint_order to
+        content-stream order."""
         (plain,) = page_layout(data=generate_pdf_layout_image())
         assert len(plain.images) == 1
         image = plain.images[0]
@@ -3538,12 +3511,10 @@ class TestPageLayout:
         assert str(raised.value) == "pages= selected no pages: pass None for the whole document"
 
     def test_the_270_inverse_map_and_180_crop_goldens(self) -> None:
-        """§9 item 3's missing goldens, Python side: the 270 arm of the
-        inverse map (a distinct branch, shipped untested by phase 2,
-        probed correct by the red-team pass) — the rotated-content run
-        whose raw box is (300, 300, 48.02, 24) lands at (468, 300, 24,
-        48.02) on a /Rotate 270 page, (376, 200, 24, 48.02) with the
-        [100 100 500 700] crop; and the 180+crop golden — the
+        """270° inverse-map and 180°+crop goldens on the Python surface:
+        the rotated-content run whose raw box is (300, 300, 48.02, 24) lands
+        at (468, 300, 24, 48.02) on a /Rotate 270 page, (376, 200, 24, 48.02)
+        with the [100 100 500 700] crop; and the 180+crop golden — the
         crop-subset fixture's run on a /Rotate 180 page lands at
         (285.97, 76, 64.03, 24) (inverse about the MediaBox, forward
         about the visible box)."""
@@ -3880,24 +3851,22 @@ class TestPageLayout:
 
 
 class TestPageTables:
-    """The per-cell table-box probe's contract (issue #204; the spec's
-    A1-A13 rulings): every Some bbox in the page's declared render space
-    (the same frame `page_layout` maps; unclipped), the A1 frame-coherence
-    gate (three coherent classes served; the incoherent /Rotate
-    combinations refused with `tables_refused`), the A6 primitive edge
-    cap, the per-cell goldens (probe crate's out.txt/out2-out7.txt are
-    the preserved measurement oracle), the A11 merge/cluster row-order
-    pins, the A9 refused-marker reading rule, pages='s byte-pinned
-    refusals and reorder-with-page_index law, auto==oxide as plain `==`,
-    the office rows' capability statement, and the shared refusal spine."""
+    """Per-cell table-box contract (spec A1-A13): every Some bbox in the
+    page's declared render space (the same frame `page_layout` maps;
+    unclipped), the A1 frame-coherence gate (three coherent classes served;
+    incoherent /Rotate combinations refused with `tables_refused`), the A6
+    primitive edge cap, per-cell goldens, the A11 merge/cluster row-order
+    pins, the A9 refused-marker reading rule, pages='s byte-pinned refusals
+    and reorder-with-page_index law, auto==oxide as plain `==`, the office
+    rows' capability statement, and the shared refusal spine."""
 
     def test_the_rot0_intersection_golden(self) -> None:
-        """The ruled 2×2 at rotation 0: the engine's cells are the RULING
-        rectangles (measured out.txt — A (100,700,200,100) etc.), one
-        table, col_count 2, the table bbox the ruled rectangle, and
-        has_header FALSE (the intersection branch never sets it — the
-        pinned engine limitation). The boxes ride past the 792pt page
-        (the y=800 rule): unclipped, the cell-boxes-are-geometry law."""
+        """The ruled 2×2 at rotation 0: the engine's cells are the ruling
+        rectangles (A (100,700,200,100) etc.), one table, col_count 2, the
+        table bbox is the ruled rectangle, and has_header is False (the
+        intersection branch never sets it — the pinned engine limitation).
+        The boxes ride past the 792pt page (the y=800 rule): unclipped, the
+        cell-boxes-are-geometry law."""
         (entry,) = page_tables(data=generate_pdf_table_ruled())
         assert entry.page_index == 0 and entry.format == "pdf"
         assert not entry.tables_refused
@@ -3969,8 +3938,7 @@ class TestPageTables:
         """The coherent 90/270 class (upright text): the raw boxes
         forward-map exactly — the ruled grid's cells (ruling rects) and
         the text-only table's span-union cells both land on the forward
-        rule's goldens (derived from the probe's measured raw boxes,
-        out.txt)."""
+        rule's goldens (derived from the raw boxes)."""
         (ruled,) = page_tables(data=generate_pdf_table_ruled(rotate=90))
         assert not ruled.tables_refused
         assert ruled.geometry.rotation == 90
@@ -4167,10 +4135,9 @@ class TestPageTables:
         length equality); every cell carries colspan/rowspan ≥ 1. The
         colspan>1/rowspan>1 merge itself is flagged (spec §6's "fixture
         still to build"): six fixture shapes aimed at the detector's two
-        merge triggers all either declined detection or came back
-        colspan-1 (probe out5/out6/out7) — the pass-through fields are
-        pinned == 1 so an engine bump that starts merging cannot arrive
-        silently."""
+        merge triggers all either declined detection or returned colspan=1
+        — the pass-through fields are pinned == 1 so an engine bump that
+        starts merging cannot arrive silently."""
         served = (
             generate_pdf_table_ruled(),
             generate_pdf_table_stack_disjoint(),
@@ -4568,9 +4535,9 @@ class TestLayoutClassContracts:
         image_page = page_layout(data=generate_pdf_layout_image())[0]
         tabled = page_tables(data=generate_pdf_table_ruled())[0]
         security = pdf_security(data=_encrypted_pdf())
-        # the #205/#206 classes' live samples: the image entry from a
-        # decoded gradient page (the data arm's raw), the char from the
-        # baseline page's span parse
+        # Image and character-box classes' live samples: the image entry
+        # from a decoded gradient page (the data arm's raw), the char from
+        # the baseline page's span parse
         images_entry = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
         chars_page = page_text_chars(data=generate_pdf_layout_baseline())[0]
         samples: dict[type, object] = {
@@ -4617,7 +4584,8 @@ class TestLayoutClassContracts:
         assert tables_entry.tables[0].rows[0] == tables_same.tables[0].rows[0]
         assert tables_entry.tables[0].rows[0].cells[0] == tables_same.tables[0].rows[0].cells[0]
         assert tables_entry.geometry == tables_same.geometry
-        # the #205/#206 classes: the same structural equality, nested
+        # Image and character-box classes: the same structural equality,
+        # nested
         images_entry = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
         images_same = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
         assert images_entry == images_same
@@ -4669,11 +4637,10 @@ class TestLayoutClassContracts:
         assert "print_low_res=" in perms_repr and "raw_p=" in perms_repr
 
     def test_the_page_reprs_are_capped(self) -> None:
-        """Finding 14's pin: `PageLayout.__repr__`/`PageCharsData.__repr__`
-        print the CAPPED list preview (structure_list_repr's 3 entries +
-        the ellipsis count) — pre-fix they printed EVERY element (measured:
-        a 4,288-char page repr'd 511,468 chars; a repr is a shape preview,
-        not a serialization)."""
+        """`PageLayout.__repr__`/`PageCharsData.__repr__` print a capped
+        list preview (3 entries + ellipsis count) rather than serializing
+        every element (on a 4,288-char page an uncapped repr exceeded
+        500 KB; a repr is a shape preview, not a serialization)."""
         from documents import generate_pdf_big
 
         page = page_layout(data=generate_pdf_big(300))[0]
@@ -4689,15 +4656,13 @@ class TestLayoutClassContracts:
         assert len(chars_repr) < 5_000, len(chars_repr)
 
 
-# --- the page_images and page_text_chars surfaces (issues #205/#206) -----------
+# --- page_images and page_text_chars surfaces -----------------------------------
 
 
 class TestPageImages:
-    """The image-bytes probe's Python pins (§1.6's Python half + the R2
-    shipped-wheel pins, which only this suite — running against the BUILT
-    wheel — can hold): the decode modes, the four-arm data law, the
-    container sniff, the caps, the typed failures, the honesty flags, and
-    the class laws."""
+    """``page_images`` Python contract: decode modes, the four-arm data
+    law, container sniffing, byte caps, typed failures, honesty flags, and
+    class invariants against the built wheel."""
 
     def test_handles_mode_is_the_default_and_decodes_nothing(self) -> None:
         """decode=None (the default): every entry's data.kind is
@@ -4866,14 +4831,10 @@ class TestPageImages:
         assert served.data.kind == "container", served.data.error_kind
 
     def test_a_degenerate_frame_gates_the_bbox_never_the_bytes(self) -> None:
-        """The frame-gate law (the finding: a degenerate MediaBox yielded
-        geometry=None but bbox=Some mapped through the zero-extent frame
-        — measured: page_images served ((-50, 500, 100, 100)) where
-        every other surface serves nothing). Green: the bbox is gated on
-        the usable frame (geometry.is_some()) across the surfaces, while
-        the BYTES stay enumerated — frame-independent (R11's enumeration
-        law preserved: the enumeration never drops for a frame reason;
-        only the BOX is gated)."""
+        """Degenerate MediaBox frame-gate invariant: when ``geometry`` is
+        ``None``, ``bbox`` is gated to ``None`` across all surfaces (never
+        mapped through a zero-extent frame), while image bytes remain
+        enumerated independently of the page frame."""
         from documents import generate_pdf_layout_zero_mediabox
 
         data = generate_pdf_layout_zero_mediabox()
@@ -4891,9 +4852,8 @@ class TestPageImages:
         assert entry.bbox is None, entry.bbox
         assert entry.data.kind == "raw"
         assert len(entry.data.pixels) == 3
-        # page_layout's own walk answers empty here (the engine's
-        # empty-on-error law on the degenerate page — "every other
-        # surface serves nothing", the measured probe3 note)
+        # page_layout's own walk answers empty on a degenerate page
+        # (every layout surface serves nothing when geometry is None)
         assert layout.images == []
 
     def test_the_caps_bind_on_actual_bytes_not_the_estimate(self) -> None:
@@ -4919,10 +4879,9 @@ class TestPageImages:
     # The call budget's own end-to-end pin is the subprocess cell
     # (test_documents_hardening.py::test_the_cumulative_image_budget_refuses_on_actuals):
     # an honest refusal needs the payload to HOLD over-budget actuals
-    # (three 200 MB inflations from one ~584 KB PDF, the measured
-    # probe's shape), and that is subprocess work by this suite's own
-    # convention. The refusal arithmetic is pinned Rust-side
-    # (images_the_call_budget_refuses_on_actuals).
+    # (three 200 MB inflations from one ~584 KB PDF), and that is subprocess
+    # work by this suite's own convention. The refusal arithmetic is pinned
+    # Rust-side (images_the_call_budget_refuses_on_actuals).
 
     def test_the_ccitt_payload_carries_all_seven_params(self) -> None:
         """The packed codestream verbatim (in == out, measured), and the
@@ -5007,13 +4966,10 @@ class TestPageImages:
             page_images(data=generate_pdf_layout_image(), decode=1)
 
     def test_the_pages_shape_refusal_precedes_the_encrypted_door(self) -> None:
-        """A10's two-tier order, pinned at the binding (the finding:
-        binding-level shape refusals — pages=[], negatives, non-index
-        types — precede the door, measured pre-fix on a locked document:
-        pages=[] answered the shape refusal, not the encryption refusal,
-        and the old docstrings claimed the door first without the tier).
-        The docstrings state the full order now: binding shape refusals
-        → door → core range validation."""
+        """Two-tier refusal precedence at the binding: binding-level shape
+        refusals (``pages=[]``, negatives, non-index types) run before the
+        encrypted-PDF door, whereas core range validation (out-of-range page
+        indices) runs after the door."""
         locked = _encrypted_pdf()
         with pytest.raises(ValueError, match="pages= selected no pages"):
             page_images(data=locked, pages=[])
@@ -5072,8 +5028,7 @@ class TestPageTextChars:
         from tors_documents import page_layout, page_text_chars
 
         data = generate_pdf_layout_rotated(180)
-        # a TJ run so the stamp/measure machinery is exercised the same
-        # way the probe measured it
+        # Use a TJ run so the stamp/measure machinery is exercised
         data = generate_pdf_layout(
             b"BT /F1 24 Tf 72 700 Td [(W) -120 (i) -120 (de)] TJ ET", rotate=180
         )
@@ -5621,7 +5576,7 @@ class TestImportLaziness:
         assert "first page line" in markdown and "second page line" in markdown
 
 
-# --- the document-structure surface (issues #209/#210/#211) -------------------
+# --- document-structure surface -----------------------------------------------
 
 
 class TestDocumentStructure:
@@ -5915,14 +5870,13 @@ class TestDocumentStructure:
         assert docx.sections == 1
 
     def test_the_entry_cap_counts_the_nested_cells(self) -> None:
-        """The cap counts every materialized entry OBJECT, not just the
-        top-level list's elements (the finding: a 1M-cell docx table rode
-        inside ONE block — blocks=1, marker False, 1M cell objects in the
-        payload; 300k html grid cells rode inside ONE node). The running
-        budget stops the BUILD: the docx table keeps its grid metadata,
-        its kept cells row-major, marker True; the html walk's kept
-        prefix stays index-sound (parents before children — cells inside
-        a stopped table drop with the table)."""
+        """The cap counts every materialized entry object, not just
+        top-level list elements (e.g., a 1M-cell docx table inside one block
+        or 300k html grid cells inside one node). The running budget stops
+        the build: the docx table keeps its grid metadata and kept cells
+        row-major with ``entries_truncated=True``; the html walk's kept
+        prefix stays index-sound (parents before children — cells inside a
+        stopped table drop with the table)."""
         from documents import generate_docx_cells, generate_html_grid_cells
 
         report = document_structure(data=generate_docx_cells(1_000_000))
@@ -6142,17 +6096,12 @@ class TestDocumentStructure:
             assert "encrypted xlsx package" in message, message
 
     def test_the_name_decided_refusal_never_touches_the_filesystem(self, tmp_path: Path) -> None:
-        """The name-decided refusal opens NOTHING (the finding: the
-        probe's path branch always File::open + 64 KiB read before
-        format= could short-circuit — a chmod-000 file with format=pdf
-        raised PermissionError INSTEAD of the "cannot serve pdf"
-        refusal, a directory IsADirectoryError, a missing path
-        FileNotFoundError: the filesystem error burying the refusal the
-        call was going to raise anyway). Green: with an explicit
-        format= naming a non-Excel kind, the refusal decides from the
-        name alone on all three unreadable-path shapes; without
-        format=, the OSError keeps its place (the read is then the
-        call's next step, and the error is the true one)."""
+        """A format-name refusal must not open the path first: with an
+        explicit ``format=`` naming an unsupported non-Excel kind, the
+        capability refusal fires before any filesystem open (so chmod-000,
+        directory, and missing paths raise the capability ValueError rather
+        than PermissionError, IsADirectoryError, or FileNotFoundError).
+        Without ``format=``, the OSError surfaces as expected."""
         # the unreadable trio
         unreadable = tmp_path / "unreadable.pdf"
         unreadable.write_bytes(b"%PDF-1.4\n")

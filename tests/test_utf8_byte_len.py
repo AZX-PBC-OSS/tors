@@ -25,7 +25,7 @@ the bytes.
 **Companion, not standalone**: this function ships in the scan family's
 binding module (``src/py/scan.rs``, the ``contains_unescaped`` /
 ``find_unescaped`` surface) because it is the pinned companion of the
-escape-parity scan (#50) — same module, same test/bench harness patterns
+escape-parity scan — same module, same test/bench harness patterns
 — and honest sizing says it would not stand alone: a short-string encode
 is a few hundred nanoseconds, so the win only exists at large inputs or
 hot paths where the copy is the cost (the 64 KiB terminal case is ~0.9 µs

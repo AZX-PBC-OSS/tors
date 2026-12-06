@@ -1,23 +1,19 @@
 """Differential gate for ``tors.chunk_hierarchical`` against a committed
-pure-Python reference model, the port of the red-team audit's agent-B
-reference (an eager-semantics verbatim reading of
-``src/chunk_hierarchical_impl.rs``: the pre-#30 spelling, kept because
-eager and lazy builds are output-equal by #30's own differential, so the
-eager model pins the current function while describing the simpler
-machine): paragraph ``windows(2)`` cuts, sentence/word cuts from
-``tors.sentence_bounds``/``tors.word_bounds``, non-overlapping literal
-matches with the literal dropped, the grapheme-cut filter, the
-first-level-with-a-verdict window walk (a separator match at the
-window's own start is a skip verdict: no chunk for the separator, the
-window resumes at its end -- and since #103 the skip also preempts the
-final-chunk exit, so an all-separator document chunks to zero chunks;
-production answers that exit's skip question through an output-invisible
-necessary-condition pre-test that this bare-search reference deliberately
-does not have, and the sweep holds the two spellings equal), the
-grapheme-safe hard cut, and the overlap snap (both ``overlap_boundary``
-modes since #47: the reference's word model is the same UAX #29
-word-bounds list production reads, with the decline-the-snap lookahead
-running after the word snap).
+pure-Python eager-semantics reference model (equivalent in output to the
+lazy-level production implementation in ``src/chunk_hierarchical_impl.rs``,
+while describing the simpler machine): paragraph ``windows(2)`` cuts,
+sentence/word cuts from ``tors.sentence_bounds``/``tors.word_bounds``,
+non-overlapping literal matches with the literal dropped, the grapheme-cut
+filter, the first-level-with-a-verdict window walk (a separator match at
+the window's own start is a skip verdict: no chunk for the separator, the
+window resumes at its end -- the skip also preempts the final-chunk exit,
+so an all-separator document chunks to zero chunks; production answers
+that exit's skip question through an output-invisible necessary-condition
+pre-test that this bare-search reference deliberately omits, and the sweep
+holds the two spellings equal), the grapheme-safe hard cut, and the
+overlap snap (both ``overlap_boundary`` modes: the reference's word model
+is the same UAX #29 word-bounds list production reads, with the
+decline-the-snap lookahead running after the word snap).
 
 Restricted to ASCII corpora the reference's grapheme model is exact:
 below the extended-grapheme additions the only joining rule is GB3 (a
@@ -35,11 +31,11 @@ reference thereby simultaneously pins the dedup inertness the Rust side
 relies on (a wrong dedup that dropped a level it should not, or kept one
 that changed the answer, breaks this equality).
 
-Since #63 the reference carries the heading level too: bounding ATX
-heading-line cuts (one cut ``(gap_start, heading_start)`` per heading
-line, the pre-heading newline run dropped, the first in-range cut wins —
-no chunk spans a heading), the ``'#' in text`` gate (a gate-closed text
-carries no heading level at all), the ``"heading"`` sentinel spelling, the
+The reference also models the ATX heading level: bounding ATX heading-line
+cuts (one cut ``(gap_start, heading_start)`` per heading line, the
+pre-heading newline run dropped, the first in-range cut wins — no chunk
+spans a heading), the ``'#' in text`` gate (a gate-closed text carries no
+heading level at all), the ``"heading"`` sentinel spelling, the
 whole-document demotion (progress-gated: a demotion whose cut cannot end
 past the previous chunk's end demotes nothing), and the lookahead mirror
 that keeps the snap acceptance honest. The heading shape generators below
@@ -63,15 +59,12 @@ from bisect import bisect_right
 
 import tors
 
-# The audit's seed (probe.py's SEED), carried into the committed gate so
-# the corpus is reproducible run-for-run.
+# Fixed PRNG seed so the randomized corpus is reproducible run-for-run.
 SEED = 20260909
 
 # ---------------------------------------------------------------------------
-# The eager-semantics reference (ported from the audit's agent-B
-# ref_impl.py, with the best-cut level scan served by bisect over each
-# level's cut-end array instead of a linear walk: same answer, the
-# runtime budget the audit ran at needs it).
+# Eager-semantics reference model, with the best-cut level scan served by
+# bisect over each level's cut-end array instead of a linear walk.
 # ---------------------------------------------------------------------------
 
 
@@ -140,10 +133,10 @@ def _literal_level_cuts(text: str, sep: str) -> list[tuple[int, int]]:
 
 
 # ---------------------------------------------------------------------------
-# The #63 heading level's oracle scan: one cut (gap_start, heading_start)
-# per ATX heading line, independently spelled on the char grid (the
-# production scan is a byte walk with fence_impl's §4.5 machine; this one
-# re-derives the same clauses on chars so the pin is a differential):
+# ATX heading level oracle scan: one cut (gap_start, heading_start) per
+# ATX heading line, independently spelled on the char grid (the production
+# scan is a byte walk with fence_impl's §4.5 machine; this one re-derives
+# the same clauses on chars so the pin is a differential):
 #   * ATX shape only (verified from the engines' emitters: pdf_oxide's
 #     markdown_prefix, anydoc's renderer, html-to-markdown-rs's default
 #     HeadingStyle all emit ATX): 1-3 leading spaces, 1-6 '#', then a
@@ -245,8 +238,8 @@ def _heading_level_cuts(text: str) -> list[tuple[int, int]]:
 
 
 def _first_cut_in(cuts: list[tuple[int, int]], after: int, limit: int) -> tuple[int, int] | None:
-    """A bounding level's answer (#63): the FIRST cut with end in
-    ``(after, limit]`` — a chunk may not span a heading cut — or None."""
+    """Bounding level lookup: the first cut with end in ``(after, limit]``
+    (a chunk may not span a heading cut), or None."""
     idx = 0
     while idx < len(cuts) and cuts[idx][0] <= after:
         idx += 1
@@ -266,21 +259,19 @@ def _ref_chunk_hierarchical(
         return []
     total = len(text)
     gb = _ascii_grapheme_boundaries(text)
-    # The #63 heading level: built (eagerly, the reference's idiom)
-    # exactly when the hierarchy SPELLS it (separators=None, a None
-    # splice, or the "heading" sentinel) and the production gate would
-    # ever realize it ('#' in text — the memchr probe's oracle spelling).
-    # The held-out copy feeds the demotion check; duplicates are inert,
-    # so every spelling after the first re-appends the same list.
+    # ATX heading level: built eagerly when the hierarchy specifies it
+    # (separators=None, a None splice, or the "heading" sentinel) and the
+    # production gate would realize it ('#' in text). The held-out copy
+    # feeds the demotion check; duplicates are inert, so every spelling
+    # after the first re-appends the same list.
     gate_open = "#" in text
     heading_cuts_maybe = _heading_level_cuts(text) if gate_open else None
     spelled = False
-    # The FIRST heading level's index in ``levels`` (duplicates are
-    # inert; the prediction below walks the slots up to and including
-    # this one), and per-level bounding flags (#63): the heading level
-    # cuts at its FIRST in-budget candidate (a chunk may not span a
-    # heading cut); every other level groups (the largest in-budget cut
-    # wins).
+    # First heading level's index in ``levels`` (duplicates are inert; the
+    # prediction below walks the slots up to and including this one), and
+    # per-level bounding flags: the heading level cuts at its first in-budget
+    # candidate (a chunk may not span a heading cut); every other level
+    # groups (the largest in-budget cut wins).
     heading_idx: int | None = None
     bounding: list[bool] = []
     if separators is None:
@@ -328,12 +319,10 @@ def _ref_chunk_hierarchical(
     # The grapheme-cut filter: a level's cut is usable only when both its
     # end and its next-start are cluster boundaries.
     levels = [[(e, nx) for e, nx in cuts if gb[e] and gb[nx]] for cuts in levels]
-    # The demotion check's input (#63): the spelled heading level's
-    # post-filter cuts (the same list production's memoized slot
-    # carries — the sentinel's level may sit mid-list, so the held-out
-    # copy is filtered separately), or None when the hierarchy spells
-    # no heading level: the pre-#63 behavior, whatever the text looks
-    # like.
+    # Demotion check input: the spelled heading level's post-filter cuts
+    # (matching production's memoized slot; the sentinel's level may sit
+    # mid-list, so the held-out copy is filtered separately), or None when
+    # the hierarchy specifies no heading level.
     demotion_cuts: list[tuple[int, int]] | None = None
     if spelled and heading_cuts_maybe is not None:
         demotion_cuts = [(e, nx) for e, nx in heading_cuts_maybe if gb[e] and gb[nx]]
@@ -343,10 +332,10 @@ def _ref_chunk_hierarchical(
     # for separator-dropping levels (next strictly past the end; a
     # contiguous level's cuts have next == end and never skip).
     skips = [{e: nx for e, nx in cut_list if nx > e} for cut_list in levels]
-    # #47's word-boundary end array for the "word" snap mode: the word
-    # level's own filtered cut ends, whichever hierarchy slot carried
-    # them (the boundary set is the same UAX #29 word-bounds list either
-    # way). Empty (never a boundary to snap to) when the mode is off.
+    # Word-boundary end array for ``overlap_boundary="word"``: the word
+    # level's filtered cut ends, whichever hierarchy slot carried them (the
+    # boundary set is the same UAX #29 word-bounds list either way). Empty
+    # when the mode is off.
     word_ends: list[int] = []
     if overlap_boundary == "word":
         word_level = _contig_level_cuts(tors.word_bounds(text))
@@ -370,10 +359,10 @@ def _ref_chunk_hierarchical(
         # heading level's own in-range cut (a closed gate or an
         # unspelled hierarchy carries no heading level at all:
         # demotion_cuts stays None, and heading-free text keeps the
-        # pre-#63 exit byte-for-byte; an earlier slot's cut must never
-        # demote on its own); (b) the PREDICTED VERDICT — the first
-        # verdict among the slots up to and including the heading's, in
-        # slot order: a slot COARSER than the heading (an earlier
+        # undemoted whole-remainder exit byte-for-byte; an earlier slot's
+        # cut must never demote on its own); (b) the PREDICTED VERDICT —
+        # the first verdict among the slots up to and including the heading's,
+        # in slot order: a slot COARSER than the heading (an earlier
         # literal) legitimately preempts the heading's cut (the
         # first-slot-with-any-verdict walk), and predicting from the
         # heading alone would mispredict the chunk the window actually
@@ -406,13 +395,13 @@ def _ref_chunk_hierarchical(
     start = 0
     while start < total:
         remaining = total - start
-        # #63's final-window demotion, mirrored from production in
-        # lockstep: a heading cut in range bounds the final chunk (the
-        # whole-remainder exit is a SIZE concession; the heading level's
-        # structural contract wins), gated on strict progress past the
-        # previous chunk's end (a demotion whose predicted cut cannot
-        # advance would emit a chunk contained in its predecessor — the
-        # #83 violation; the untrimmed exit keeps the ends advancing).
+        # Final-window demotion, mirrored from production in lockstep: a
+        # heading cut in range bounds the final chunk (the whole-remainder
+        # exit is a size concession; the heading level's structural contract
+        # wins), gated on strict progress past the previous chunk's end (a
+        # demotion whose predicted cut cannot advance would emit a chunk
+        # contained in its predecessor; the untrimmed exit keeps ends
+        # advancing).
         final_window = remaining <= max_chars
         if final_window:
             prev_end = chunks[-1][1] if chunks else 0
@@ -428,12 +417,12 @@ def _ref_chunk_hierarchical(
         # a window that opens on a separator match has no genuine cut,
         # and the raw cut would slice the separator out as a chunk of its
         # own; the separator is dropped between chunks, so the window
-        # resumes at its end, no chunk emitted. Since #103 this includes
-        # the final window: the whole-remainder exit below runs only when
-        # the search did not answer Skip. (Production wraps this search
-        # in an output-invisible necessary-condition pre-test so a
-        # whole-document budget still builds no levels; this reference
-        # runs the bare search, and the sweep holds the two equal.)
+        # resumes at its end, no chunk emitted. This includes the final
+        # window: the whole-remainder exit below runs only when the search
+        # did not answer Skip. (Production wraps this search in an
+        # output-invisible necessary-condition pre-test so a whole-document
+        # budget still builds no levels; this reference runs the bare search,
+        # and the sweep holds the two equal.)
         cut = None
         skip_to = None
         for cut_list, end_list, skip_map, is_bounding in zip(
@@ -443,9 +432,9 @@ def _ref_chunk_hierarchical(
                 skip_to = skip_map[start]
                 break
             if is_bounding:
-                # The #63 heading level's bounding answer: the FIRST
-                # in-budget cut past the window's start (a chunk may not
-                # span a heading cut), not the largest.
+                # Bounding heading cut: the first in-budget cut past the
+                # window's start (a chunk may not span a heading cut), not
+                # the largest.
                 got = _first_cut_in(cut_list, start, limit)
                 if got is not None:
                     cut = got
@@ -467,10 +456,10 @@ def _ref_chunk_hierarchical(
                 end = first_after(start)
             cut = (end, end)
         if final_window:
-            # The final-chunk exit (#103): the search above answered the
-            # skip question (a Skip verdict preempted this exit); the
-            # cut is discarded — the final chunk runs to the end
-            # untrimmed.
+            # Final-chunk exit: the search above already checked for a
+            # leading separator skip (a Skip verdict preempted this exit);
+            # any non-skip cut is discarded and the final chunk runs to the
+            # end untrimmed.
             chunks.append((start, total))
             break
         chunks.append((start, cut[0]))
@@ -479,27 +468,25 @@ def _ref_chunk_hierarchical(
         else:
             target = max(cut[0] - overlap, 0)
             snapped = last_at_or_before(target)
-            # #47's word snap, second in the composition order: the
-            # grapheme candidate lands first, then the largest word-level
-            # cut end at or before it (or the grapheme candidate back
-            # when the word level has no boundary there); the
-            # decline-the-snap lookahead below runs on the word-snapped
-            # candidate unchanged.
+            # Word-boundary overlap snap, second in the composition order:
+            # the grapheme candidate lands first, then the largest word-level
+            # cut end at or before it (or the grapheme candidate back when
+            # the word level has no boundary there); the decline-the-snap
+            # lookahead below runs on the word-snapped candidate unchanged.
             if word_ends:
                 wi = bisect_right(word_ends, snapped) - 1
                 if wi >= 0:
                     snapped = word_ends[wi]
-            # Decline-the-snap with lookahead (#83), mirroring production:
-            # the candidate is taken only when the chunk cut from it ends
+            # Decline-the-snap with lookahead, mirroring production: the
+            # candidate is taken only when the chunk cut from it ends
             # strictly past this chunk's end; otherwise the transition
             # degrades to the zero-overlap cut.
             if total - snapped <= max_chars:
-                # The next window would be final — mirrored from the
-                # production lookahead: the #63 demotion may cut it at a
-                # heading first, and the acceptance condition needs the
-                # end the window would actually take (the same
-                # two-step prediction the loop head runs, so the two
-                # never disagree).
+                # The next window would be final — mirrored from production:
+                # heading demotion may cut it at a heading first, and the
+                # acceptance condition needs the end the window would
+                # actually take (the same two-step prediction the loop head
+                # runs, so the two never disagree).
                 next_end = total
                 got = _demotion_predicted_cut(snapped, total)
                 if got is not None and got[0] > cut[0]:
@@ -535,9 +522,8 @@ def _ref_chunk_hierarchical(
 
 
 # ---------------------------------------------------------------------------
-# The ASCII corpus shapes (the audit's harness categories, as committed
-# generators): markdown, chat-log, CRLF prose, repeated-literal,
-# degenerate runs, and a mixed ASCII soup.
+# ASCII corpus shape generators: markdown, chat-log, CRLF prose,
+# repeated-literal, degenerate runs, and a mixed ASCII soup.
 # ---------------------------------------------------------------------------
 
 _WORDS = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu".split()
@@ -563,7 +549,7 @@ def _markdown(rng: random.Random) -> str:
 
 
 def _heading_doc(rng: random.Random) -> str:
-    """Heading-dense markdown (#63): an ATX heading line every couple of
+    """Heading-dense markdown: an ATX heading line every couple of
     paragraphs, headings directly followed by headings (empty sections),
     trailing-hash closings, and a trailing heading (no section after
     it) — the bounding cut, the pre-heading gap drop, and the
@@ -698,7 +684,7 @@ _SEPARATOR_POOL: list[list[str | None] | None] = [
     ["aa", "a"],
     ["X", "\n"],
     ["ab", "ba", "a", "b"],
-    # The #63 heading level: the sentinel alone (heading → raw cut),
+    # ATX heading level combinations: the sentinel alone (heading → raw cut),
     # sentinel + splice (== the default hierarchy), the sentinel in
     # either position around a splice (dedup inertness), a heading
     # level under a line literal, and the sentinel with a never-match
@@ -722,13 +708,13 @@ class TestAsciiDifferential:
         # cut, or the overlap snap fails with the full case in the
         # message. Budgets cover 1..~80 plus the whole-document budget
         # (the single-window path); overlaps cover 0, 1, 2, and max-1
-        # (the largest legal snap-back). The sweep runs both
-        # overlap_boundary modes (#47): the reference's word model is the
-        # same UAX #29 word-bounds list production reads through the
-        # hierarchy's word slot (or its one-off fallback for hierarchies
-        # with no word level), so the word-mode cells pin the snap, the
-        # decline-after-word-snap composition order, and the #103
-        # final-exit skip against it exactly as the grapheme cells do.
+        # (the largest legal snap-back). The sweep runs both overlap_boundary
+        # modes: the reference's word model is the same UAX #29 word-bounds
+        # list production reads through the hierarchy's word slot (or its
+        # one-off fallback for hierarchies with no word level), so the
+        # word-mode cells pin the snap, the decline-after-word-snap
+        # composition order, and the final-exit separator skip against it
+        # exactly as the grapheme cells do.
         rng = random.Random(SEED)
         for _ in range(_RANDOM_CASES):
             text = rng.choice(_SHAPES)(rng)

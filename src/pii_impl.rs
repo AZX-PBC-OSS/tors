@@ -2781,8 +2781,8 @@ pub(crate) fn slack_match_at(text: &str, pos: usize) -> Option<(usize, usize)> {
             // open with a digit run (`xoxb-1-23`, the modern bot-token
             // layout's digit-led 32-char secret). Rewind the run — the
             // final-run class re-consumes it below — rather than
-            // refusing the token: refusing here leaked every token
-            // whose final section starts with a digit (RT-SLACK-1).
+            // refusing the token: refusing here would miss every token
+            // whose final section starts with a digit.
             i = digits_start;
             break;
         }
@@ -5091,15 +5091,11 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
     }
 
     #[test]
-    fn fuzz_crash_adjacent_embedded_email_match_converges() {
-        // fuzz-smoke crash-effd9780 (`A@a.Az.A@a.Az`, raw bytes with a
-        // trailing invalid-UTF-8 `\xccA`): adjacent email matches where
-        // the second span's string (`.A@a.Az`) embeds the first's
-        // (`A@a.Az`). The transform was correct — the abort came from
-        // the harness's per-string survivor accounting, which ignored
-        // cross-string coverage — pinned here so the shape never
-        // regresses: exact tokens, convergence, and phone-only identity
-        // (no digits, so the phone pass must stay borrowed).
+    fn adjacent_embedded_email_match_converges() {
+        // Adjacent email matches (`A@a.Az.A@a.Az`) where the second span's
+        // string (`.A@a.Az`) embeds the first's (`A@a.Az`): pin exact
+        // tokens, convergence, and phone-only identity (no digits, so the
+        // phone pass must stay borrowed).
         let once = scrub("A@a.Az.A@a.Az", PiiRules::BOTH, "");
         assert_eq!(
             once,

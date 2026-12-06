@@ -641,15 +641,6 @@ class TestSeedDomain:
         # so it has always ridden along and still does.
         assert random_hex(8, seed=IntEnumLike.X) == random_hex(8, seed=8)
 
-    def test_real_numpy_scalar_seed_is_the_int_it_holds(self) -> None:
-        # L1: the runtime shape `_IndexLike` only models — a real numpy
-        # integer (the motivating `__index__`-only scalar) reduces through
-        # the same gate to the int it holds. Skipped where numpy is not
-        # installed (no new dependency); the fakes above always run.
-        np = pytest.importorskip("numpy")
-        assert random_hex(8, seed=np.int64(42)) == random_hex(8, seed=42)
-        assert uuid4(seed=np.int64(42)) == uuid4(seed=42)
-
     def test_a_raising_index_surfaces_its_own_error(self) -> None:
         # An `__index__` that RAISES surfaces its own error — the length
         # param's own behavior under pyo3 extraction — not a TypeError

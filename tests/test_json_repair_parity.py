@@ -63,8 +63,8 @@ _BASE_RAWS: list[str] = [
     '{"a": ""hi""}',  # doubled quotes: member value
     '{"a": "x\\qy"}',  # escape: invalid \\q escape
     '{"a": "\\u41"}',  # escape: truncated \\u escape
-    '[{\\"\\":]w]"',  # escaped-key splice: ']' kept in value (issue #39)
-    '[{\\"\\":]x]}"',  # escaped-key splice: ']' and '}' kept in value (issue #39)
+    '[{\\"\\":]w]"',  # escaped-key splice: ']' kept in value
+    '[{\\"\\":]x]}"',  # escaped-key splice: ']' and '}' kept in value
     '```json\n{"a": 1}\n```',  # fenced payload: object (no top-level scalar)
     "```json\n[1, 2]\n```",  # fenced payload: array (no top-level scalar)
     '~~~json\n{"a": 1}\n~~~',  # fenced payload: tilde fence object
@@ -407,13 +407,10 @@ class TestLoneSurrogateEscapeDivergence:
     directly followed by a `\udCXX` low-half escape, or a bare low half) is
     the one string-value class where byte-parity with the oracle is
     architecturally out of reach, so it is classified — api.md Divergences
-    → "Lone surrogates" entry; the pinned unit tests in
+    → "Lone surrogates" entry and the pinned unit tests in
     src/json_repair/string.rs (the escape decoder) and
-    src/json_repair/strict.rs (the strict fast path); policy thread
-    https://github.com/AZX-PBC-OSS/tors/issues/57 (CLOSED, keep-U+FFFD lean)
-    — instead of oracle-compared for equality. (Review shorthand for this
-    class is api.md "Lone surrogates"; the traceable pins are the api.md entry, the two Rust
-    unit pins, and #57.) Mechanism: upstream decodes every `\u`
+    src/json_repair/strict.rs (the strict fast path) — instead of
+    oracle-compared for equality. Mechanism: upstream decodes every `\u`
     escape with chr(int(hex, 16)) and a Python str carries the raw lone
     surrogate onward — json.dumps re-emits it as the identical escape text
     on the str lane, and the raw surrogate itself comes back on the loads
@@ -436,8 +433,8 @@ class TestLoneSurrogateEscapeDivergence:
     backslash — json.dumps reintroduces `\uXXXX` escapes (and `\"`)
     over that alphabet and _mutate corrupts the dumped text: the value
     ["A" + chr(0x0D80) + "1"] dumps as '["A\u0d801"]' and
-    _mutate(..., seed=43064841) deletes the 0 to yield '["A\ud801"]'
-    (issue #57), pinned as test_mutation_reachable_ud801_diverges below.
+    _mutate(..., seed=43064841) deletes the 0 to yield '["A\ud801"]',
+    pinned as test_mutation_reachable_ud801_diverges below.
     The mutation differential therefore skips surrogate-shaped inputs
     explicitly (see test_differential_on_mutations); Hypothesis replays its
     example DB on every run, so a recorded hit replays into that skip
@@ -491,7 +488,7 @@ class TestLoneSurrogateEscapeDivergence:
             '["A\\ud801"]',
             '["A\\ud801"]',
             '["A\\ufffd"]',
-        ),  # seed-43064841 product shape (issue #57)
+        ),  # seed-43064841 mutation-reachable lone surrogate
     ]
 
     # (raw, oracle loads-lane value, tors loads-lane value): the oracle
@@ -765,7 +762,7 @@ class TestLoneSurrogateEscapeDivergence:
                 json_repair_lib.repair_json(raw, schema=schema, **kwargs)
 
     def test_mutation_reachable_ud801_diverges(self) -> None:
-        # Issue #57's exact route into this class: the value
+        # Mutation-reachable lone-surrogate route: the value
         # ["A" + chr(0x0D80) + "1"] dumps as '["A\\u0d801"]' and
         # _mutate(..., seed=43064841) deletes the 0 to yield '["A\\ud801"]'
         # — a lone high surrogate reached through the hypothesis mutation
@@ -885,7 +882,7 @@ _base_text = st.text(
     # BMP chars (plus `\"` for quotes) and _mutate corrupts that dumped
     # text, so a delete landing inside an escape CAN yield a surrogate-range
     # half: ["A" + chr(0x0D80) + "1"] dumps as '["A\u0d801"]' and seed
-    # 43064841 deletes the 0 to give '["A\ud801"]' (issue #57) — the api.md "Lone surrogates"
+    # 43064841 deletes the 0 to give '["A\ud801"]' — the api.md "Lone surrogates"
     # lone-surrogate class (tors U+FFFD vs oracle preservation), reachable,
     # not unreachable. The mutation differential therefore skips
     # surrogate-shaped inputs explicitly (see
@@ -1030,10 +1027,10 @@ class TestExhaustiveStructuralSweep:
         assert got_loads == want_loads
 
 
-# The issue #39 escaped-key-splice grid: the three ingredients around the
-# minimal repro — escaped object keys (enter the normalization-splice
-# path), a bracket wrapper (give the ']' scan its context), and a bracket
-# in the value (the cached target) — every combination.
+# Escaped-key-splice grid: the three ingredients around the minimal
+# shape — escaped object keys (enter the normalization-splice path), a
+# bracket wrapper (give the ']' scan its context), and a bracket in the
+# value (the cached target) — every combination.
 _SPLICE_OPENERS = ["[", "{", "x [", "[["]
 _SPLICE_VALUES = ["]w", "w]", "]]", "]x]", "w", "]", "}"]
 _SPLICE_CLOSERS = ["]", "}", '"', "", ']"', '}"', '"}', '}']
@@ -1052,10 +1049,9 @@ def _splice_grid_raws() -> list[str]:
 class TestEscapedObjectSpliceGrid:
     """The escaped-key normalization splice against the oracle.
 
-    The committed form of the issue #39 differential: the splice rewrites
-    the char buffer in place, so a parser-level lookahead-memo entry that
-    survives it (its positions are absolute) reads a stale offset and
-    silently drops the bracket from the value. 27 of these 224 shapes
+    The splice rewrites the char buffer in place, so a parser-level
+    lookahead-memo entry that survives it (its positions are absolute)
+    reads a stale offset and silently drops the bracket from the value. 27 of these 224 shapes
     diverged before the splice learned to clear the memo; any future
     memo/splice interaction regression diverges on at least one of them.
     Intentionally blind to the full `\\X` escape set like the structural
@@ -1079,8 +1075,8 @@ class TestEscapedObjectSpliceGrid:
 # (which _base_text excludes) — but _mutate corrupts the dumped text, so a
 # delete landing inside a `\u0d8x`-shaped escape can CREATE one (seed
 # 43064841 on ["A" + chr(0x0D80) + "1"]: '["A\u0d801"]' minus the 0 is
-# '["A\ud801"]', issue #57). The mutation differential skips these inputs
-# explicitly so the next hit is a classified skip, not a mystery flake.
+# '["A\ud801"]'). The mutation differential skips these inputs explicitly
+# so the next hit is a classified skip, not a mystery flake.
 # Anchored skip (H1): a bare `\\u[dD]...` search is over-broad — it fires on
 # well-formed pairs (`\ud83d\ude00`, byte-identical on the str lane) and on
 # escaped literals (`\\ud800`, backslash-escaped text, not an escape). So the
@@ -1182,12 +1178,10 @@ class TestHypothesisInvariants:
         # fenced scalars are excluded below for the §9.4 split).
         mutated = _mutate(json.dumps(value), seed)
         assume("```json" not in mutated)  # §9.4 fenced-scalar divergence
-        # api.md "Lone surrogates" divergence (api.md Divergences entry;
-        # src/json_repair/string.rs + strict.rs; policy thread
-        # https://github.com/AZX-PBC-OSS/tors/issues/57, CLOSED): tors maps
-        # a surrogate-range half to U+FFFD while the oracle preserves it,
-        # so any surrogate-shaped mutation is a classified skip, never a
-        # port-bug signal. Hypothesis replays its example DB on every run:
+        # api.md "Lone surrogates" divergence (see src/json_repair/string.rs
+        # and strict.rs): tors maps a surrogate-range half to U+FFFD while
+        # the oracle preserves it, so any surrogate-shaped mutation is a
+        # classified skip, never a port-bug signal. Hypothesis replays its example DB on every run:
         # a recorded hit (e.g. seed 43064841) replays into this assume as a
         # skip, not a mystery flake.
         assume(not _has_lone_surrogate_escape(mutated))

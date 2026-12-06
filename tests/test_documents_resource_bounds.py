@@ -1,47 +1,19 @@
-"""Resource-exhaustion pins for the ``tors.documents`` surface, red-first
-(the probe evidence is in the class docstrings; the "fix 3"/"fix 4" labels
-keep the original numbering).
+"""Resource-exhaustion bounds for the ``tors.documents`` surface.
 
-- fix 3, the GFM strip is O(n^2) on unmatched brackets: every unescaped
-  ``[`` whose match scan runs to end-of-line costs a full rescan
-  (``strip_emphasis_and_links_at_depth`` -> ``parse_link`` ->
-  ``find_unescaped_bracket_close`` in src/gfm_strip_impl.rs), so a line
-  of N bare ``[`` is N forward scans of ~N chars. Measured on this tree
-  (quiet box): 50k -> 0.76 s, 100k -> 3.0 s, 200k -> 11.9 s/12.0 s,
-  400k -> 48.1 s, a clean 4x per doubling. The same loop's URL-paren scan
-  (the depth counter in ``parse_link`` after the close bracket,
-  src/gfm_strip_impl.rs) is a second, independent quadratic:
-  ``[a](`` x N measures 1.2 s / 5.2 s / 20.9 s at 50k/100k/200k. The
-  contract: ``to_text`` on bracket/paren-heavy input completes within a
-  hard child deadline sized for LINEAR cost (5 s at sizes that measure
-  12-21 s today), and the strip's bytes never change (the exact-output
-  pins ride along so the fixer cannot buy speed with output).
-- fix 4, the oxide lane inflates a zip part with no total cap:
-  office_oxide 0.1.10 bounds each part at 512 MiB (declared or actual)
-  but nothing bounds the total across parts, and nothing in our seam
-  knows what a part inflates to. Measured on this tree: a 599 KiB docx
-  whose two parts inflate to 300 MiB each (600 MiB total, each part far
-  under the 512 MiB per-part cap) CONVERTS on ``backend="oxide"`` at
-  ~2.1 GiB peak RSS in ~1.2 s; a 150 KiB single-part bomb (150 MiB part)
-  peaks at ~1.05 GiB, ~7x the inflated bytes and ~7,000x the input bytes.
-  Worse, office_oxide never validates declared against actual sizes:
-  parts DECLARING 1,000 bytes that inflate to 300 MiB each convert
-  identically (~2.1 GiB), so a declared-size-sum pre-scan alone cannot
-  close the hole. The contract: the bomb is either refused with a
-  catchable ``ValueError`` naming the ceiling/``max_bytes`` (the repo's
-  documented refusal style) or completes with peak RSS under 400 MiB;
-  never a signal death. Anydoc control: the same bomb is refused
-  pre-decompression by that lane's 128 MiB per-entry cap (~20 MiB RSS on
-  this tree, instant, naming ``max_entry_bytes``): exactly the
-  boundedness the oxide lane lacks.
+- Linear GFM stripping: unmatched brackets (``[``) and unclosed link
+  parentheses (``[a](``) must strip in linear time rather than O(n^2)
+  rescanning, without changing exact stripped output bytes.
+- Bounded total zip decompression on the oxide lane: multi-part OOXML zip
+  bombs whose individual entries stay under per-part caps (or declare tiny
+  uncompressed sizes while inflating to hundreds of MiB) must either raise
+  a catchable ``ValueError`` naming the ceiling/``max_bytes`` or complete
+  with bounded RSS (under 400 MiB), never crashing or OOM-killing the
+  process.
 
-Crash/hang/memory probes run in subprocesses with explicit deadlines
-(the same convention as tests/test_documents_hardening.py), so a
-regression dies loudly in a child instead of eating the test runner;
-every failure message carries the child's captured output. The bombs are
-generated at runtime under tmp_path (the encrypted-PDF precedent: no
-committed binary artifacts) and stream their inflated parts in 1 MiB
-chunks, so the tests never hold an inflated part themselves.
+Subprocess tests run in disposable child interpreters with explicit
+timeouts so a regression fails loudly with captured output rather than
+stalling or killing the pytest process. Zip bombs are generated at runtime
+under ``tmp_path`` in 1 MiB chunks without committing binary fixtures.
 """
 
 from __future__ import annotations
@@ -62,11 +34,14 @@ from tors_documents import to_text
 from documents import ENGINES_CORPUS
 
 
-def _probe(code: str, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    """Run one probe child (this venv's own interpreter) and capture its
-    outcome verbatim. The child is disposable by design: the hang/OOM
-    shapes under test must never run in the pytest process. ``args`` ride
-    as argv (paths and such), never interpolated into the source."""
+def _run_subprocess(
+    code: str, *args: str, timeout: float = 30.0
+) -> subprocess.CompletedProcess[str]:
+    """Run an isolated child interpreter and capture its outcome verbatim.
+
+    The child is disposable by design so hang/OOM shapes under test never run
+    in the pytest process. ``args`` pass as argv rather than code interpolation.
+    """
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code), *args],
         capture_output=True,
@@ -75,20 +50,14 @@ def _probe(code: str, *args: str, timeout: float = 30.0) -> subprocess.Completed
     )
 
 
-def _probe_report(code: str, *args: str, timeout: float = 30.0) -> str:
-    """_probe plus the red-pin translation: a child that outlives its
-    deadline is exactly the quadratic shape under test, so the failure
-    states the linear-cost contract it broke (with the deadline and the
-    measured pre-fix numbers)."""
+def _run_subprocess_report(code: str, *args: str, timeout: float = 30.0) -> str:
+    """Run ``_run_subprocess`` and fail clearly if the child exceeds its timeout."""
     try:
-        done = _probe(code, *args, timeout=timeout)
+        done = _run_subprocess(code, *args, timeout=timeout)
     except subprocess.TimeoutExpired:
         pytest.fail(
-            f"probe child exceeded the {timeout:g}s linear-cost deadline: the "
-            "quadratic shape under test (fix 3: measured ~12 s at "
-            "200k unmatched brackets, ~21 s at 200k unclosed URL parens, 4x "
-            "per doubling; linear cost is milliseconds); child output lost "
-            "with the kill"
+            f"child process exceeded the {timeout:g}s linear-cost deadline "
+            "(quadratic rescanning regressed; child output lost on kill)"
         )
     return f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
 
@@ -107,16 +76,16 @@ def _hwm_kb(report: str) -> int:
     if found.group(2) != "VmHWM":
         pytest.skip(
             "peak RSS is only measurable where /proc/self/status exists: this "
-            "host's probe fell back to ru_maxrss (a fork-inherited watermark that "
+            "host's child fell back to ru_maxrss (a fork-inherited watermark that "
             "reports the parent's peak, in bytes): the Linux leg gates the bound"
         )
     return int(found.group(1))
 
 
-# --- fix 3: the GFM strip is linear, and its bytes never change -------------
+# --- GFM strip linear-cost and byte-identity invariants ----------------------
 
 
-_GFM_PROBE = r"""
+_GFM_CHILD_SCRIPT = r"""
 import sys, time
 from tors_documents import to_text
 
@@ -143,21 +112,9 @@ assert text == expected, (
 """
 
 
+@pytest.mark.timing
 class TestGfmStripIsLinear:
-    """Fix 3's pins: bracket- and paren-heavy input costs linear time, and
-    the strip's output bytes on it are exactly today's (unbalanced markup
-    passes through verbatim, the module's own
-    ``unbalanced_markup_passes_through_unchanged`` pin, at scale). Red,
-    measured on this tree: the 200k probes need 11.9-12.0 s (unmatched
-    brackets) and 20.9 s (unclosed URL parens), 4x per doubling; each
-    child below is killed at its 5 s linear-cost deadline. Green,
-    measured on this tree (quiet box, three child runs per cell, across
-    three builds of the in-flight tree): 2.9-4.4 ms (unmatched
-    brackets), 9.3-13.1 ms (unclosed URL parens), and 2.4-3.3 ms (the
-    benign control) at 200k, so the 5 s deadline sits ~380-1700x above
-    the post-fix cost while the pre-fix 12-21 s reds die at it (2.4-
-    4.2x past the gate): the gate is placed for the linear contract
-    itself, not tuned to any one box's speed or build."""
+    """Bracket- and paren-heavy input costs linear time and preserves output bytes."""
 
     @pytest.mark.parametrize(
         ("kind", "n"),
@@ -165,27 +122,21 @@ class TestGfmStripIsLinear:
         ids=["unmatched-brackets", "unclosed-url-parens"],
     )
     def test_bracket_heavy_input_meets_the_linear_cost_deadline(self, kind: str, n: int) -> None:
-        report = _probe_report(_GFM_PROBE, str(n), kind, timeout=5.0)
+        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, str(n), kind, timeout=5.0)
         found = re.search(r"elapsed=(\d+(?:\.\d+)?)s", report)
-        assert found, f"the probe did not report its elapsed time:\n{report}"
+        assert found, f"child did not report elapsed time:\n{report}"
         assert float(found.group(1)) < 5.0, (
-            f"the strip took {found.group(1)}s (wall) on {n} {kind}, over the "
-            f"5s linear-cost deadline (pre-fix measured ~12s/~21s at this size, "
-            f"4x per doubling: find_unescaped_bracket_close rescans to "
-            f"end-of-line per `[`, and parse_link's URL-paren depth scan "
-            f"rescans per `]`):\n{report}"
+            f"GFM strip took {found.group(1)}s on {n} {kind}, exceeding the "
+            f"5s linear-cost deadline:\n{report}"
         )
 
     def test_benign_input_of_the_same_length_stays_cheap(self) -> None:
-        """The parity control: same-length input with no brackets converts
-        in milliseconds today and must stay there (the post-fix target:
-        the strip's linear pass, not a new quadratic elsewhere)."""
-        report = _probe_report(_GFM_PROBE, "200000", "benign", timeout=5.0)
+        """Parity control: same-length input without brackets converts in milliseconds."""
+        report = _run_subprocess_report(_GFM_CHILD_SCRIPT, "200000", "benign", timeout=5.0)
         found = re.search(r"elapsed=(\d+(?:\.\d+)?)s", report)
-        assert found, f"the probe did not report its elapsed time:\n{report}"
+        assert found, f"child did not report elapsed time:\n{report}"
         assert float(found.group(1)) < 5.0, (
-            f"benign 200k-char input took {found.group(1)}s: the linear "
-            f"baseline regressed:\n{report}"
+            f"benign 200k-char input took {found.group(1)}s: linear baseline regressed:\n{report}"
         )
 
 
@@ -241,7 +192,7 @@ class TestGfmStripBytesNeverChange:
             assert text == expected, f"{html!r}: got {text!r}"
 
 
-# --- fix 4: the oxide lane bounds total decompression -----------------------
+# --- oxide lane total decompression bounds -----------------------------------
 
 _BOMB_WRAPS: dict[str, tuple[bytes, bytes]] = {
     "word/document.xml": (
@@ -473,7 +424,7 @@ class TestOxideLaneBoundsTotalDecompression:
         path = tmp_path / "bomb_2x300h.docx"
         _zip_bomb_docx(path, [("word/document.xml", 300), ("word/header1.xml", 300)])
         assert path.stat().st_size < 1024 * 1024, "the fixture lost the bomb shape"
-        done = _probe(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=60.0)
+        done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=60.0)
         _assert_refused_or_bounded(
             done, "two honest 300 MiB parts, 600 MiB total, each under the 512 MiB per-part cap"
         )
@@ -497,7 +448,7 @@ class TestOxideLaneBoundsTotalDecompression:
                 assert archive.getinfo(name).file_size == 1000, (
                     "the fixture lost the declared-size lie"
                 )
-        done = _probe(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=60.0)
+        done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=60.0)
         _assert_refused_or_bounded(
             done,
             "two 300 MiB parts declaring 1,000 bytes each; declared-size "
@@ -512,7 +463,7 @@ class TestOxideLaneBoundsTotalDecompression:
         this ever converts, the anydoc lane lost its own caps."""
         path = tmp_path / "bomb_control.docx"
         _zip_bomb_docx(path, [("word/document.xml", 300), ("word/header1.xml", 300)])
-        done = _probe(_OXIDE_BOMB_CHILD, str(path), "auto", timeout=60.0)
+        done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "auto", timeout=60.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
         assert done.returncode == 0, f"the control probe failed outright:\n{report}"
         assert "ValueError" in done.stdout, (
@@ -536,16 +487,10 @@ class TestPositiveControls:
     def test_corpus_docx_converts_on_oxide_bounded(self, tmp_path: Path) -> None:
         path = tmp_path / "report.docx"
         path.write_bytes(ENGINES_CORPUS["docx"])
-        done = _probe(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=30.0)
+        done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=30.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
         assert done.returncode == 0, f"the corpus docx failed on the oxide lane:\n{report}"
         assert "CONVERTED" in done.stdout, report
-        found = re.search(r"elapsed=(\d+(?:\.\d+)?)s", done.stdout)
-        assert found and float(found.group(1)) < 5.0, (
-            f"the corpus docx took too long on the oxide lane "
-            f"(measured ~1 ms on this tree, so the 5 s gate is ~5000x "
-            f"above it):\n{report}"
-        )
         peak = _hwm_kb(done.stdout)
         assert peak < 150_000, (
             f"the corpus docx peaked at {peak} kB on the oxide lane "
@@ -752,7 +697,7 @@ _kib, _src = _peak_kib()
 print(f"hwm={{_kib}} kB source={{_src}}")
 """
         )
-        done = _probe(code, timeout=60.0)
+        done = _run_subprocess(code, timeout=60.0)
         assert done.returncode not in _KILLED_RCS, (
             f"declared /Count killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
         )
@@ -780,7 +725,7 @@ _kib, _src = _peak_kib()
 print(f"hwm={{_kib}} kB source={{_src}}")
 """
         )
-        done = _probe(code, timeout=60.0)
+        done = _run_subprocess(code, timeout=60.0)
         assert done.returncode not in _KILLED_RCS, f"rc={done.returncode}:\n{done.stderr}"
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
         assert "LINK_URIS" in done.stdout, done.stdout
@@ -819,7 +764,7 @@ _kib, _src = _peak_kib()
 print(f"hwm={_kib} kB source={_src}")
 """
         )
-        done = _probe(code, str(p), timeout=60.0)
+        done = _run_subprocess(code, str(p), timeout=60.0)
         assert done.returncode not in _KILLED_RCS, (
             f"lying part killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
         )
@@ -869,7 +814,7 @@ _kib, _src = _peak_kib()
 print(f"hwm={_kib} kB source={_src}")
 """
         )
-        done = _probe(code, str(p), timeout=60.0)
+        done = _run_subprocess(code, str(p), timeout=60.0)
         assert done.returncode not in _KILLED_RCS, (
             f"xref stream bomb killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
         )

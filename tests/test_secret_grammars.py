@@ -38,8 +38,8 @@ the
   (the scanner's refusals ARE the contract); see
   ``_slack_divergences``. The token strategies generate complete
   tokens at clean boundaries (head + section skeleton + jitter), where
-  parity is exact -- the shape of draw that catches a grammar drift
-  like RT-SLACK-1 immediately.
+  parity is exact -- the shape of draw that catches grammar drift (such
+  as rejecting digit-led final Slack token sections) immediately.
 - Hypothesis properties: scrubbing is idempotent
   (``scrub(scrub(x)) == scrub(x)``, strictly -- tokens are fixed
   points); scrubbing never breaks non-secret text byte-for-byte (the
@@ -263,11 +263,10 @@ class TestSlackToken:
         assert tors.scrub_secrets(token, ["slack_token"], salt="") == f"xoxb~{_digest('', token)}"
 
     def test_final_section_may_start_with_digits_per_the_cited_grammar(self) -> None:
-        # Green pin (was the RT-SLACK-1 xfail): the final `[a-z0-9]+`
-        # class consumes digits, so a token whose final (secret) section
-        # STARTS WITH A DIGIT scrubs. The third shape is the modern
-        # bot-token layout with a digit-led 32-char secret (~1 in 6 real
-        # tokens by uniform first-char odds) -- the leak direction.
+        # The final `[a-z0-9]+` class consumes digits, so a token whose
+        # final (secret) section starts with a digit scrubs. The third shape
+        # is the modern bot-token layout with a digit-led 32-char secret
+        # (~1 in 6 real tokens by uniform first-char odds).
         for token in [
             "xoxb-1-23",
             "xoxb-123-456-789012",
@@ -592,15 +591,15 @@ def test_github_legacy_regex_parity_on_word_boundary_runs(text: str) -> None:
 # --- the token-grammar strategies (structure-aware generation) -----------
 #
 # The flat-alphabet lanes above make complete token spellings
-# combinatorially rare -- RT-SLACK-1 survived 629k fuzz runs on exactly
-# that diet. These strategies build tokens PER GRAMMAR instead: a valid
-# head, the section skeleton the cited grammar spells, and boundary
-# jitter, so complete tokens (digit-led final sections included) occur
-# on nearly every draw. The jitter alphabets carry no key-charset chars
-# and no %/\\ spellings: the generated tokens sit at clean boundaries,
-# where scanner and oracle parity is EXACT (the documented divergences
-# -- glue-prefixed heads, escape carve-outs, backtracked dash tails --
-# are scoped out and pinned crafted-side, see _slack_divergences).
+# combinatorially rare, so digit-led final sections were rarely generated
+# there. These strategies build tokens per grammar instead: a valid head,
+# the section skeleton the cited grammar spells, and boundary jitter, so
+# complete tokens (digit-led final sections included) occur on nearly every
+# draw. The jitter alphabets carry no key-charset chars and no %/\\
+# spellings: the generated tokens sit at clean boundaries, where scanner
+# and oracle parity is EXACT (the documented divergences -- glue-prefixed
+# heads, escape carve-outs, backtracked dash tails -- are scoped out and
+# pinned crafted-side, see _slack_divergences).
 
 _DIGITS = "0123456789"
 _B62 = string.ascii_letters + _DIGITS
@@ -629,7 +628,7 @@ _slack_token_strategy = st.builds(
         max_size=4,
     ),
     # The final (secret) run: base62, with a digit-led variant weighted
-    # in so the RT-SLACK-1 leak direction draws at a meaningful rate.
+    # in so digit-led final sections draw at a meaningful rate.
     st.one_of(
         st.text(alphabet=_B62, min_size=1, max_size=40),
         st.builds(
@@ -713,8 +712,8 @@ def test_grammar_shaped_tokens_stay_in_oracle_parity(
     out = tors.scrub_secrets(text, [rule], salt="")
     # The parity pin: the scanner's span and token equal the cited
     # grammar's over generated complete tokens. A scanner regression
-    # that refuses any generated shape (RT-SLACK-1's digit-led final
-    # sections) fails BOTH this and the leak pin below.
+    # that refuses any generated shape (including digit-led final Slack
+    # sections) fails both this and the dedicated pin below.
     assert out == oracle.sub(lambda m: token_of(m.group(0)), text), (rule, text)
     assert out != text, f"the generated token must scrub: {text}"
 
@@ -730,8 +729,8 @@ _digit_led_slack_strategy = st.builds(
         min_size=1,
         max_size=4,
     ),
-    # Every final (secret) section here starts with a digit: the
-    # RT-SLACK-1 leak shape, generated at strength on every draw.
+    # Every final (secret) section here starts with a digit, generated at
+    # strength on every draw.
     st.builds(
         lambda d, rest: d + rest,
         st.sampled_from(_DIGITS),
@@ -744,9 +743,8 @@ _digit_led_slack_strategy = st.builds(
 @given(_digit_led_slack_strategy)
 @settings(max_examples=200, deadline=None)
 def test_generated_digit_led_slack_finals_scrub(token: str) -> None:
-    # The RT-SLACK-1 pin at generation strength: digit-led final
-    # sections scrub with the head kept, and the scanner's span equals
-    # the cited detector's match. This stays green from here on.
+    # Digit-led final sections scrub with the head kept, and the scanner's
+    # span equals the cited detector's match.
     assert SLACK_RE.search(token), token
     out = tors.scrub_secrets(token, ["slack_token"], salt="")
     assert out == SLACK_RE.sub(
@@ -873,7 +871,7 @@ class TestScrubLogTextComposition:
         assert tors.scrub_log_text(token, ["secret_tokens"]) == "token *** end"
 
 
-# --- red-team pins (fresh-eyes attack pass) ------------------------------
+# --- grammar-edge boundary pins ------------------------------------------
 #
 # Leak hunts at the grammar edges: position 0 / end, punctuation and CJK
 # adjacency, JSON/URL/markdown/quoted-log-field contexts, consecutive
@@ -1386,7 +1384,7 @@ class TestMajorServiceGrammars:
     def test_every_secret_tail_class_preserves_pem_adjacency(
         self, terminated: bool, rule: str, token: str
     ) -> None:
-        """The PEM-head cut must hold beyond the original github_pat probe.
+        """The PEM-head boundary cut must hold for every secret tail class.
 
         Shared, base64, split, and custom-match tails all meet the same
         armor boundary; a complete block and the fail-closed lane must each
@@ -1522,10 +1520,10 @@ class TestSecretRulePresets:
                 function("x", "\ud800")
 
     def test_a_lying_len_sequence_is_walked_not_reserved(self) -> None:
-        # The #112 class: pyo3's `Option<Vec<String>>` sized the Vec from
-        # `__len__` (2**62) and died as an UNCAUGHT `PanicException`
-        # (capacity overflow). The bounded walk never reads `__len__`, so
-        # the two real items are taken and the selection folds normally.
+        # Bounded sequence extraction: pyo3's `Option<Vec<String>>` sized
+        # the Vec from `__len__` (2**62) and panicked with capacity overflow.
+        # The bounded walk never reads `__len__`, so the two real items are
+        # taken and the selection folds normally.
         class Liar(collections.abc.Sequence):
             def __len__(self) -> int:
                 return 2**62

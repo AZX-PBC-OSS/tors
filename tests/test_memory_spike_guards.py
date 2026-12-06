@@ -1,9 +1,9 @@
 """Peak-memory guards for the amplification shapes: a small adversarial
 input whose OUTPUT (or walk) is a large multiple of the input's size.
-These pin the memory class of #114 (a 40GB string built from a 1KB
-input), #113 (a shared-ref schema walk exploding to 2^n nodes), and the
-PEM-flood lane's peak — the harness that catches the NEXT unbounded
-amplification, wherever its ceiling lands.
+These pin the memory bounds for unbounded string expansion (a 40GB string
+built from a 1KB input), shared-ref schema walks exploding to 2^n nodes,
+and the PEM-flood lane's peak — the harness that catches unbounded
+amplification wherever its ceiling lands.
 
 DESIGN — why /proc VmHWM and not tracemalloc: the amplification happens
 in Rust (a 40GB `String` allocation, a 2^n node walk over Rust values);
@@ -55,7 +55,7 @@ belt = int(sys.argv[1])
 if belt:
     # The belt is Linux-shaped: off Linux lowering RLIMIT_AS below the
     # current limit raises at setrlimit itself, and it does not constrain
-    # malloc the same way (issue #86). Crash protection, not an assertion.
+    # malloc the same way on macOS. Crash protection, not an assertion.
     try:
         resource.setrlimit(resource.RLIMIT_AS, (belt, belt))
     except (ValueError, OSError):
@@ -107,7 +107,7 @@ def _assert_alive(kind: str, message: str, done) -> None:
     )
 
 
-# --- #114-class: replace_many's unbounded output -----------------------------------
+# --- replace_many's unbounded output -----------------------------------------------
 #
 # The documented contract: an output size past the ceiling raises ValueError
 # BEFORE allocating (with try_reserve so a sub-ceiling allocator refusal is
@@ -158,7 +158,7 @@ class TestReplaceManyOutputPeakBounded:
         assert kind == "ValueError", message
 
 
-# --- #113-class: repair_json's shared-ref schema walk -------------------------------
+# --- repair_json's shared-ref schema walk -------------------------------------------
 #
 # The documented contract: the schema walk raises ValueError past a
 # total-node ceiling (the content_hash MAX_WALK_NODES precedent) BEFORE
@@ -210,17 +210,16 @@ class TestRepairJsonSharedRefSchemaPeakBounded:
         )
 
 
-# --- the PEM-flood lane's peak (the #92 shape's memory half) ------------------------
+# --- PEM-flood peak memory ----------------------------------------------------------
 
 
 class TestScrubPiiPemFloodPeakBounded:
     def test_pem_flood_peak_is_tied_to_input(self) -> None:
-        """The #92 flood (all-different header words, no verifying END) is
-        fixed for TIME; this guard pins the MEMORY half on every branch:
-        the scrub's peak must stay tied to the input (~600KB), not to the
-        match structure. Unbounded per-BEGIN buffering trips the 30x
-        ceiling; the fix's measured peak sits at a few multiples of the
-        input."""
+        """A PEM flood (all-different header words, no verifying END) must keep
+        memory bounded alongside runtime: the scrub's peak must stay tied to
+        the input (~600KB), not to the match structure. Unbounded per-BEGIN
+        buffering trips the 30x ceiling; the measured peak sits at a few
+        multiples of the input."""
         n = 20_000
         input_bytes = n * 63  # one BEGIN + one END line per header unit
         ceiling_kib = (30 * input_bytes) // 1024

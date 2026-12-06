@@ -218,9 +218,8 @@ def test_sequential_merge_wall_scales_linearly_not_quadratically() -> None:
 # linear in its input, so doubling the input may at most double the wall
 # plus measurement slack; a quadratic regression was ~4x per doubling and
 # fails outright. Known and deliberately ungated: the duplicate-key
-# splice (`'[{' + '"a":1 '*n + '}]'`) is still O(n^2): the Vec<char>
-# insert memmove, tracked in issue #13; a ratio gate here would fail
-# today.
+# splice (`'[{' + '"a":1 '*n + '}]'`) is still O(n^2) due to Vec<char>
+# insert memmove; a ratio gate here would fail today.
 
 _LOOKAHEAD_SHAPES: list[tuple[str, Callable[[int], str], Callable[[int], object]]] = [
     (

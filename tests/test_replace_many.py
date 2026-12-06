@@ -778,8 +778,8 @@ class TestReplaceManyMaskedScaling:
 class TestOutputCeiling:
     """The output size is computed (saturating, in UTF-8 bytes) BEFORE
     anything is allocated and refused past the documented 32 MiB ceiling
-    with a catchable ``ValueError`` (issue #114: ``"a"*1000`` with
-    ``{"a": "y"*40_000_000}`` asked for ~40GB — a 40GB string on a roomy
+    with a catchable ``ValueError`` (e.g. ``"a"*1000`` with
+    ``{"a": "y"*40_000_000}`` would require ~40GB — a 40GB string on a roomy
     host, an uncatchable allocator abort on a constrained one). The
     allocation itself is ``try_reserve``, so an allocator refusal under
     the ceiling is also the catchable error, never an abort. The ceiling
