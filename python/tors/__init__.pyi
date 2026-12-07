@@ -1,4 +1,4 @@
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, NoReturn, Protocol, SupportsIndex, TypedDict
 
 # The recursive JSON value: what `content_hash` accepts — the JSON
@@ -1645,7 +1645,7 @@ def unquote_plus(text: str) -> str: ...
 def similarity_ratio(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
 def get_close_matches(
     word: str,
-    possibilities: list[str],
+    possibilities: Iterable[str],
     n: int = 3,
     cutoff: float = 0.6,
     *,

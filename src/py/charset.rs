@@ -8,20 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PySequence, PyString};
 
 use crate::charset_impl;
-
-/// The items walk's materialization cap: a batch of str borrows is pulled
-/// to completion under the GIL ([`borrow_str_sequence`]), so an unbounded
-/// sequence (a `Sequence` whose `__iter__` never stops; the ABC's own
-/// `__len__` is never trusted, only iterated) would hold the GIL growing
-/// the handle vector until the process dies. Past this many pulled items
-/// the walk aborts with `ValueError`. The same ceiling
-/// `canon_impl`'s protocol walk carries (`crate::py::canon::MAX_PROTOCOL_ITEMS`,
-/// same value, same generic-message discipline): legitimate batches sit
-/// orders of magnitude below it (the motivating consumer's enqueues are
-/// hundreds of items; the scale battery pins 100k), and the message is
-/// deliberately generic (no cap value): the bound is a DoS backstop, not
-/// a contract to advertise to sequence authors.
-pub(crate) const MAX_BATCH_ITEMS: usize = 1_000_000;
+use crate::py::_borrow::MAX_BATCH_ITEMS;
 
 /// The GIL-held items walk: [`crate::py::_borrow::borrow_str_list`]'s
 /// collect-handles-then-borrow shape, taken over any `Sequence` (a list, a

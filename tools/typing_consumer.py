@@ -198,3 +198,26 @@ assert matched_key == "api.key"
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))
 assert tors.CompiledRedactor([direct_rule]).scrub("sk-12345678") == "***"
+
+# get_close_matches accepts any Iterable[str] (sync and async).
+close_from_frozenset: list[str] = tors.get_close_matches(
+    "appel", frozenset({"ape", "apple", "peach"})
+)
+close_from_tuple: list[str] = tors.get_close_matches("appel", ("ape", "apple", "peach"))
+close_from_keys: list[str] = tors.get_close_matches(
+    "appel", {"ape": 1, "apple": 2, "peach": 3}.keys()
+)
+close_from_gen: list[str] = tors.get_close_matches(
+    "appel", (item for item in ("ape", "apple", "peach"))
+)
+assert close_from_frozenset == close_from_tuple == close_from_keys == close_from_gen == [
+    "apple",
+    "ape",
+]
+
+
+async def _consume_close_matches_aio() -> list[str]:
+    return await tors.aio.get_close_matches("appel", frozenset({"ape", "apple", "peach"}))
+
+
+assert asyncio.run(_consume_close_matches_aio()) == ["apple", "ape"]

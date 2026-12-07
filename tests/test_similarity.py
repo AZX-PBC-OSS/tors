@@ -79,16 +79,20 @@ Argument-boundary pins (measured, difflib's messages in mind):
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import heapq
+import itertools
 import keyword
 import random
 import re
+from collections.abc import Callable, Iterable, Iterator
 
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
+import tors.aio
 from reference import diff_pair_char_shuffled
 from tors import diff_opcodes, get_close_matches, similarity_ratio
 
@@ -686,22 +690,144 @@ class TestGetCloseMatches:
             get_close_matches("ab", ["abc"], deadline_ms=bad)
 
     def test_non_str_word_or_possibilities_raise_type_error(self) -> None:
-        """The argument shapes: ``word`` is exactly ``str`` and
-        ``possibilities`` exactly ``list`` of ``str`` (difflib accepts any
-        sequence and non-str sequences for word; the fuzzy-match
-        signature keeps the typed surface; a tuple of the right strings
-        still raises)."""
+        """``word`` must be ``str`` and ``possibilities`` an iterable of ``str``
+        (bare ``str`` / ``bytes`` / ``bytearray`` are rejected up front to prevent
+        silent character splitting or empty-bytes no-ops)."""
         bad_calls = [
-            lambda: get_close_matches(123, ["abc"]),
-            lambda: get_close_matches(None, ["abc"]),
-            lambda: get_close_matches("ab", ("a", "b")),
+            lambda: get_close_matches(123, ["abc"]),  # type: ignore[arg-type]
+            lambda: get_close_matches(None, ["abc"]),  # type: ignore[arg-type]
             lambda: get_close_matches("ab", "abc"),
-            lambda: get_close_matches("ab", None),
-            lambda: get_close_matches("ab", [1, 2]),
+            lambda: get_close_matches("ab", ""),
+            lambda: get_close_matches("ab", b"abc"),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", b""),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", bytearray(b"abc")),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", bytearray()),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", None),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", 123),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", [1, 2]),  # type: ignore[list-item]
+            lambda: get_close_matches("ab", ("a", 1)),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", {"a", 1}),  # type: ignore[arg-type]
+            lambda: get_close_matches("ab", (x for x in ["a", 1])),  # type: ignore[arg-type]
         ]
         for bad_call in bad_calls:
             with pytest.raises(TypeError):
                 bad_call()
+
+    @pytest.mark.parametrize(
+        "make_possibilities",
+        [
+            lambda items: tuple(items),
+            lambda items: set(items),
+            lambda items: frozenset(items),
+            lambda items: {item: idx for idx, item in enumerate(items)},
+            lambda items: {item: idx for idx, item in enumerate(items)}.keys(),
+            lambda items: (item for item in items),
+        ],
+        ids=["tuple", "set", "frozenset", "dict", "dict-keys", "generator"],
+    )
+    def test_accepts_any_str_iterable(
+        self, make_possibilities: Callable[[list[str]], Iterable[str]]
+    ) -> None:
+        base = ["ape", "apple", "peach", "puppy"]
+        expected = difflib.get_close_matches("appel", base)
+        assert get_close_matches("appel", make_possibilities(base)) == expected == ["apple", "ape"]
+
+    def test_accepts_custom_iterable_and_honors_subclass_iter_overrides(self) -> None:
+        class CustomIterable:
+            def __iter__(self) -> Iterator[str]:
+                yield from ("ape", "apple", "peach")
+
+        class OverrideList(list[str]):
+            def __iter__(self) -> Iterator[str]:
+                yield "apple"
+
+        class OverrideTuple(tuple[str, ...]):
+            def __iter__(self) -> Iterator[str]:
+                yield "apple"
+
+        assert get_close_matches("appel", CustomIterable()) == ["apple", "ape"]
+        assert get_close_matches("appel", OverrideList(["ape", "peach"])) == ["apple"]
+        assert get_close_matches("appel", OverrideTuple(("ape", "peach"))) == ["apple"]
+
+    @pytest.mark.parametrize(
+        "possibilities",
+        [(), set(), frozenset(), {}, {}.keys(), (x for x in ())],
+        ids=["tuple", "set", "frozenset", "dict", "dict-keys", "generator"],
+    )
+    def test_empty_iterables_return_empty_list(self, possibilities: Iterable[str]) -> None:
+        assert get_close_matches("appel", possibilities) == []
+
+    def test_non_list_iterables_preserve_candidate_object_identity(self) -> None:
+        apple = "".join(["app", "le"])
+        ape = "".join(["a", "pe"])
+        for possibilities in (
+            (ape, apple, "peach"),
+            frozenset({ape, apple, "peach"}),
+            (item for item in (ape, apple, "peach")),
+        ):
+            result = get_close_matches("appel", possibilities)
+            assert result == ["apple", "ape"]
+            assert result[0] is apple
+            assert result[1] is ape
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"n": 0}, {"n": -1}, {"cutoff": 1.5}, {"deadline_ms": 0.0}],
+        ids=["n-zero", "n-negative", "cutoff-out-of-range", "deadline-zero"],
+    )
+    def test_validation_errors_do_not_consume_generator(
+        self, kwargs: dict[str, int | float]
+    ) -> None:
+        pulled = 0
+
+        def tracked() -> Iterator[str]:
+            nonlocal pulled
+            pulled += 1
+            yield "apple"
+
+        with pytest.raises(ValueError):
+            get_close_matches("appel", tracked(), **kwargs)  # type: ignore[arg-type]
+        assert pulled == 0
+
+    def test_generator_error_and_bad_element_fail_immediately(self) -> None:
+        steps = 0
+
+        def bad_then_boom() -> Iterator[object]:
+            nonlocal steps
+            steps += 1
+            yield 123
+            steps += 1
+            raise RuntimeError("must not reach past first invalid item")
+
+        with pytest.raises(TypeError):
+            get_close_matches("ab", bad_then_boom())  # type: ignore[arg-type]
+        assert steps == 1
+
+        with pytest.raises(TypeError):
+            get_close_matches("ab", itertools.repeat(123))  # type: ignore[arg-type]
+
+        def failing_gen() -> Iterator[str]:
+            yield "apple"
+            raise RuntimeError("iterator failed")
+
+        with pytest.raises(RuntimeError, match="^iterator failed$"):
+            get_close_matches("appel", failing_gen())
+
+    def test_lone_surrogate_inside_non_list_iterable_raises_unicode_encode_error(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            get_close_matches("ab", ("ac", "\ud800"))
+        with pytest.raises(UnicodeEncodeError):
+            get_close_matches("ab", (s for s in ("ac", "\ud800")))
+
+    def test_unbounded_string_iterator_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match="too many items"):
+            get_close_matches("ab", itertools.repeat("abc"))
+
+    def test_aio_accepts_non_list_iterables(self) -> None:
+        result = asyncio.run(
+            tors.aio.get_close_matches("appel", frozenset({"ape", "apple", "peach"}))
+        )
+        assert result == ["apple", "ape"]
 
     def test_non_numeric_deadline_raises_type_error(self) -> None:
         with pytest.raises(TypeError):

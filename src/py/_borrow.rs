@@ -28,14 +28,17 @@ use std::borrow::Cow;
 
 use pyo3::exceptions::{PyTimeoutError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PySequence, PyString};
+use pyo3::types::{
+    PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PySequence, PyString, PyTuple,
+};
 
-/// The empty-entry contract of a `&str` list walk: a pattern list refuses
+/// The empty-entry contract of a `&str` collection walk: a pattern walk refuses
 /// an empty entry (`ValueError("empty pattern")`: an empty pattern would
 /// match at every position and has no leftmost-longest meaning, the
-/// `find_patterns` contract), a candidate/corpus/texts list allows one
+/// `find_patterns` contract), a candidate/corpus/texts walk allows one
 /// (an empty candidate scores `0.0` unless the query is empty too,
 /// difflib's own behavior; an empty document is simply a document).
+#[derive(Clone, Copy)]
 pub(crate) enum EmptyPolicy {
     /// An empty entry raises `ValueError("empty pattern")`.
     Refuse,
@@ -44,7 +47,7 @@ pub(crate) enum EmptyPolicy {
 }
 
 /// The GIL-held `&str` list walk shared by `find_patterns`' pattern list,
-/// `get_close_matches`' candidate list, `tf_idf`/`bm25_rank`'s corpus, and
+/// `tf_idf`/`bm25_rank`'s corpus, `grounding_report`'s sources, and
 /// `apply_pipeline`'s texts: collect the item handles, borrow each
 /// entry's UTF-8 (the standard str-in class), optionally refuse an empty
 /// entry, then run `run` over the handles and the borrows while both are
@@ -59,11 +62,6 @@ pub(crate) enum EmptyPolicy {
 /// compiler, so the borrows are readable everywhere inside `run`,
 /// including across a `py.detach` it performs. This is the same
 /// soundness argument as every str-in borrow in this crate.
-///
-/// `run` also receives the handles themselves (the `[Bound]` slice)
-/// because one caller needs them after its detach: `get_close_matches`
-/// returns the original candidate objects, selected by index, so it must
-/// reach the handles on the marshalling side of the scan.
 pub(crate) fn borrow_str_list<R>(
     list: &Bound<'_, PyList>,
     empty: EmptyPolicy,
@@ -77,6 +75,97 @@ pub(crate) fn borrow_str_list<R>(
             return Err(PyValueError::new_err("empty pattern"));
         }
         borrowed.push(s);
+    }
+    run(&items, &borrowed)
+}
+
+/// General batch materialization cap for GIL-held iterable/sequence walks
+/// (`first_invalid_charset`, `get_close_matches`): bounds arbitrary iterators
+/// so an unbounded generator or custom `__iter__` aborts with a catchable
+/// `ValueError` instead of holding the GIL until OOM.
+pub(crate) const MAX_BATCH_ITEMS: usize = 1_000_000;
+
+/// Validate one element of a `&str` iterable walk: narrow to `PyString`,
+/// validate/cache its UTF-8 buffer, and enforce `empty`.
+fn validate_str_item<'py>(
+    item: Bound<'py, PyAny>,
+    empty: EmptyPolicy,
+) -> PyResult<Bound<'py, PyString>> {
+    let s_obj = item.cast_into::<PyString>()?;
+    let s = s_obj.to_str()?;
+    if matches!(empty, EmptyPolicy::Refuse) && s.is_empty() {
+        return Err(PyValueError::new_err("empty pattern"));
+    }
+    Ok(s_obj)
+}
+
+/// Walk any Python `Iterable[str]` under the GIL, pinning strong references
+/// to every yielded `PyString` while borrowing its UTF-8 buffer across `run`
+/// (including across any `py.detach` `run` performs).
+///
+/// Exact `list` and `tuple` inputs take a direct-slot fast path (subclasses
+/// fall through to `try_iter()` so custom `__iter__` overrides are honored).
+/// Bare `str`, `bytes`, and `bytearray` are rejected up front with `TypeError`
+/// to prevent silent character splitting or empty-bytes no-ops. General
+/// iterables validate each element as it is pulled and enforce `max_items` as
+/// an unbounded-iterator backstop (`ValueError`).
+///
+/// Soundness: `items` owns a strong reference to every yielded `PyString`
+/// (including freshly created strings from generators not held by any outer
+/// container), and `validate_str_item` populates each object's immutable UTF-8
+/// buffer while the GIL is held, so every `&str` in `borrowed` stays valid for
+/// the entire scope of `run`, including across `py.detach`.
+pub(crate) fn borrow_str_iterable<R>(
+    function: &str,
+    param: &str,
+    iterable: &Bound<'_, PyAny>,
+    max_items: usize,
+    empty: EmptyPolicy,
+    run: impl FnOnce(&[Bound<'_, PyString>], &[&str]) -> PyResult<R>,
+) -> PyResult<R> {
+    if iterable.is_instance_of::<PyString>()
+        || iterable.is_instance_of::<PyBytes>()
+        || iterable.is_instance_of::<PyByteArray>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{param} must be an iterable of str, not a bare {}",
+            iterable.get_type().name()?
+        )));
+    }
+    let items: Vec<Bound<'_, PyString>> = if iterable.is_exact_instance_of::<PyList>() {
+        let list = iterable
+            .cast::<PyList>()
+            .expect("exact PyList checked above");
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(validate_str_item(item, empty)?);
+        }
+        out
+    } else if iterable.is_exact_instance_of::<PyTuple>() {
+        let tuple = iterable
+            .cast::<PyTuple>()
+            .expect("exact PyTuple checked above");
+        let mut out = Vec::with_capacity(tuple.len());
+        for item in tuple.iter() {
+            out.push(validate_str_item(item, empty)?);
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        for item in iterable.try_iter()? {
+            let s_obj = validate_str_item(item?, empty)?;
+            if out.len() >= max_items {
+                return Err(PyValueError::new_err(format!(
+                    "{function}() {param} iterable yielded too many items: refusing an unbounded batch"
+                )));
+            }
+            out.push(s_obj);
+        }
+        out
+    };
+    let mut borrowed: Vec<&str> = Vec::with_capacity(items.len());
+    for item in &items {
+        borrowed.push(item.to_str()?);
     }
     run(&items, &borrowed)
 }

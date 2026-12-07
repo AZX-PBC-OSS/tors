@@ -5,7 +5,9 @@ use pyo3::types::PyList;
 use pyo3::{Py, PyAny};
 
 use crate::fuzzy_impl;
-use crate::py::_borrow::{EmptyPolicy, borrow_str_list, timeout_err, validate_unit_interval};
+use crate::py::_borrow::{
+    EmptyPolicy, MAX_BATCH_ITEMS, borrow_str_iterable, timeout_err, validate_unit_interval,
+};
 use crate::validate_deadline_ms;
 
 /// `tors.similarity_ratio(a, b, *, deadline_ms=None)`:
@@ -39,26 +41,27 @@ pub fn similarity_ratio(
 /// deadline_ms=None)`: `difflib.get_close_matches`' shape at native speed:
 /// every candidate scoring `similarity_ratio >= cutoff`, best first,
 /// truncated to `n`. The sort is difflib's own `heapq.nlargest` tuple order:
-/// score descending, then the candidate string descending (a stdlib
-/// quirk probed and pinned in the gate: `get_close_matches("ab",
+/// score descending, then the candidate string descending (`get_close_matches("ab",
 /// ["ac", "ca"], 2, 0.5)` → `["ca", "ac"]`); equal (score, string) pairs
-/// keep input order. The returned strings are the original candidate
-/// objects: references, zero marshalling, exactly what the stdlib hands
-/// back. `n` must be `> 0` and `cutoff` in `[0.0, 1.0]` (difflib's own
-/// `ValueError` messages, pinned). `deadline_ms` bounds the whole call
-/// across every candidate pair (`TimeoutError` on expiry, partial results
-/// discarded).
+/// keep input order. `possibilities` accepts any `Iterable[str]` (exact
+/// `list` and `tuple` take a direct-slot fast path; `set`, `frozenset`,
+/// `dict` keys, generators, and custom iterables iterate under the batch
+/// backstop; bare `str`/`bytes`/`bytearray` raise `TypeError`). The returned
+/// strings are the original candidate objects: references, zero marshalling,
+/// exactly what the stdlib hands back. `n` must be `> 0` and `cutoff` in
+/// `[0.0, 1.0]` (difflib's own `ValueError` messages, pinned). `deadline_ms`
+/// bounds the whole call across every candidate pair (`TimeoutError` on
+/// expiry, partial results discarded).
 ///
-/// GIL model: one GIL-held walk borrowing the candidate list (the standard
-/// str-in class; empty candidate strings are legal here, unlike search
-/// patterns), the whole scoring under `py.detach`, and the O(matches)
-/// return marshalling is reference counting only (the original objects,
-/// difflib's own shape).
+/// GIL model: one GIL-held walk borrowing the candidate iterable (empty
+/// candidate strings are legal here, unlike search patterns), the whole
+/// scoring under `py.detach`, and the O(matches) return marshalling is
+/// reference counting only (the original objects, difflib's own shape).
 #[pyfunction(signature = (word, possibilities, n = 3, cutoff = 0.6, *, deadline_ms = None))]
 pub fn get_close_matches(
     py: Python<'_>,
     word: &str,
-    possibilities: Bound<'_, PyList>,
+    possibilities: Bound<'_, PyAny>,
     n: isize,
     cutoff: f64,
     deadline_ms: Option<f64>,
@@ -80,17 +83,24 @@ pub fn get_close_matches(
     // empty too); the handles are still in scope on the marshalling side
     // because the original candidate objects are what the return hands
     // back, selected by index.
-    let out = borrow_str_list(&possibilities, EmptyPolicy::Allow, |items, candidates| {
-        let indices = py
-            .detach(|| diff_impl::close_matches(word, candidates, n, cutoff, deadline_ms))
-            .map_err(|err| timeout_err(err.message()))?;
-        // Indices → the original candidate objects (references, zero copy).
-        let picked = indices
-            .into_iter()
-            .map(|idx| items[idx].clone())
-            .collect::<Vec<_>>();
-        Ok(PyList::new(py, picked)?.into_any().unbind())
-    })?;
+    let out = borrow_str_iterable(
+        "get_close_matches",
+        "possibilities",
+        &possibilities,
+        MAX_BATCH_ITEMS,
+        EmptyPolicy::Allow,
+        |items, candidates| {
+            let indices = py
+                .detach(|| diff_impl::close_matches(word, candidates, n, cutoff, deadline_ms))
+                .map_err(|err| timeout_err(err.message()))?;
+            // Indices → the original candidate objects (references, zero copy).
+            let picked = indices
+                .into_iter()
+                .map(|idx| items[idx].clone())
+                .collect::<Vec<_>>();
+            Ok(PyList::new(py, picked)?.into_any().unbind())
+        },
+    )?;
     Ok(out)
 }
 
