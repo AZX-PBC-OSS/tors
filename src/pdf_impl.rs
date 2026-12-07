@@ -1200,8 +1200,9 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// The identity adaptor: the seven entry points that take it (the six
-/// PDF-only calls plus the format-aware `page_geometry`) already answer
-/// `PdfError`; the `pages=`-taking probes answer `PagesError` instead.
+/// PDF-only calls that return `PdfError` directly plus the format-aware
+/// `page_geometry`) already answer `PdfError`; the `pages=`-taking probes
+/// (including `page_markdown`) answer `PagesError` instead.
 fn pdf_error_identity(err: PdfError) -> PdfError {
     err
 }
@@ -3997,11 +3998,12 @@ pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 /// The `pages=` selection's shape normalization, shared by every
 /// `pages=`-taking probe: sort + dedup into document order, then the
 /// empty-selection refusal. The range check is [`validate_selection_range`]
-/// (it needs the page count, which each pass fetches only after this shape
-/// half — the error precedence the Python tests pin). The error strings are
-/// byte-pinned (the binding layer's Python tests assert them verbatim),
-/// which is why the probes share these functions rather than re-spelling
-/// the checks: the messages cannot drift apart.
+/// (the two markdown passes fetch the page count after this shape half via
+/// [`selected_pages`], whereas the layout/tables/images/text-chars probes
+/// check the page count first). The error strings are byte-pinned (the
+/// binding layer's Python tests assert them verbatim), which is why the
+/// probes share these functions rather than re-spelling the checks: the
+/// messages cannot drift apart.
 fn normalize_selection(pages: &[usize]) -> Result<Vec<usize>, PagesError> {
     // Sort + dedup the caller's selection: duplicates would repeat a
     // page, an unsorted one would join out of document order.

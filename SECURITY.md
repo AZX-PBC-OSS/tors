@@ -64,9 +64,10 @@ When reporting, include:
    yfedoseev/pdf_oxide#1474, fix commit 68da2cf8 on the release/v0.3.79
    branch, unpublished on crates.io at this writing; the in-repo layers
    stay as defense-in-depth once it publishes. The `documents_markdown`
-   fuzz target is built and committed as the repro/differential harness
-   (its PDF conversions are checked against `pdf_impl::page_markdown`'s
-   per-page join) but deliberately kept out of every run list (the
+   fuzz target is built, committed, and type-checked on every PR as the
+   repro/differential harness (its PDF conversions are checked against
+   `pdf_impl::page_markdown`'s per-page join when run) but deliberately
+   kept out of every run list (the
    Makefile's `FUZZ_TARGETS`, ci.yml's smoke loop, fuzz.yml's weekly
    matrix): a target aimed at a known-uncapped parser is a time bomb until
    0.3.79 ships, and the measured bombs are covered by the pin suite

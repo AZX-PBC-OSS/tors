@@ -1717,8 +1717,8 @@ class TestPdfFamilyBackendAndBudget:
     work runs. Red, captured verbatim on this tree before the params
     existed: ``pdf_extract(path, backend="anydoc")`` died as
     ``TypeError: pdf_extract() got an unexpected keyword argument
-    'backend'`` (all four functions, ``max_bytes=`` the same shape) the
-    vocabulary was simply absent. The refusal is deliberately not the
+    'backend'`` (across the PDF-only family, ``max_bytes=`` the same shape)
+    the vocabulary was simply absent. The refusal is deliberately not the
     format-level UnsupportedBackend (PDF+anydoc is a usable conversion
     pair, pinned elsewhere in this suite): anydoc's entire PDF surface
     is whole-document markdown (~anydoc-0.2.4/src/formats/pdf.rs: no
