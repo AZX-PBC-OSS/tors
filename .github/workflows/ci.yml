@@ -172,9 +172,12 @@ jobs:
         # deny.toml; `make deny` runs the same four checks locally. The
         # action ships a prebuilt cargo-deny binary, so the gate costs
         # seconds, not the minutes a `cargo install cargo-deny --locked`
-        # would add to every run.
+        # would add to every run. `--locked` (alongside the action's default
+        # `--all-features`) ensures cargo-deny fails on a stale lockfile
+        # instead of silently rewriting it before auditing.
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
+          arguments: --all-features --locked
           command-arguments: licenses advisories bans sources
 
       - name: Cargo deny (documents payload lock)
@@ -187,6 +190,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: tors-documents/Cargo.toml
+          arguments: --all-features --locked
           command-arguments: licenses advisories bans sources
 
       - name: Cargo deny (fuzz crate lock)
@@ -200,6 +204,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: fuzz/Cargo.toml
+          arguments: --all-features --locked
           command-arguments: licenses advisories bans sources
 
       - name: Cargo deny (wasm crate lock)
@@ -210,6 +215,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: tors-wasm/Cargo.toml
+          arguments: --all-features --locked
           command-arguments: licenses advisories bans sources
 
       - name: Rustdoc (full Rust library)

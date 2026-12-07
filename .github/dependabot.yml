@@ -3,10 +3,15 @@ version: 2
 updates:
   # Keeps the SHA pins in every workflow (ci.yml, publish.yml, docs.yml) current:
   # SHA-pinning actions without this entry means never receiving upstream security fixes.
+  # Every ecosystem below configures an explicit 3-day cooldown so routine version
+  # updates let new releases age before adoption; Dependabot skips cooldown for
+  # security updates automatically.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-ci)"
     groups:
@@ -17,6 +22,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-rust)"
     groups:
@@ -46,6 +53,8 @@ updates:
     directory: /tors-documents
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-rust)"
     groups:
@@ -73,6 +82,8 @@ updates:
     directory: /fuzz
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-rust)"
     groups:
@@ -101,6 +112,8 @@ updates:
     directory: /tors-wasm
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-rust)"
     groups:
@@ -119,6 +132,8 @@ updates:
     directory: /tors-wasm/js
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-js)"
     groups:
@@ -137,6 +152,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
     commit-message:
       prefix: "chore(deps-py)"
     groups:
