@@ -156,6 +156,20 @@ assert (
     == page_strings
 )
 
+# The structure surface's xlsx cell-text knobs and markers, typed through
+# the shim's stubs: the per-cell cap rides the call and the flags narrow
+# through the same isinstance one-of. This call's own payload is html, so
+# the xlsx branch is the compile-time check.
+structure: tors.documents.DocumentStructure = tors.documents.document_structure(
+    data=page, max_cell_chars=None
+)
+assert isinstance(structure.payload, tors.documents.HtmlStructure)
+if isinstance(structure.payload, tors.documents.XlsxStructure):
+    assert structure.payload.cell_text_truncated
+    assert all(
+        cell.value_truncated for sheet in structure.payload.sheets for cell in sheet.cells
+    )
+
 
 async def _consume_aio() -> None:
     aio_fmt, aio_markdown = await tors.documents.aio.to_markdown(

@@ -31,7 +31,7 @@ import peak_rss
 import pytest
 from tors_documents import to_text
 
-from documents import ENGINES_CORPUS
+from documents import ENGINES_CORPUS, generate_xlsx_shared_text
 
 
 def _run_subprocess(
@@ -834,3 +834,62 @@ print(f"hwm={_kib} kB source={_src}")
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
         assert "ValueError" in done.stdout or "PAGE_COUNT" in done.stdout, done.stdout
         assert _hwm_kb(done.stdout) < 1_500_000, done.stdout
+
+
+_XLSX_TEXT_FANOUT_CHILD = r"""
+import sys, time
+from tors_documents import document_structure
+
+data = open(sys.argv[1], "rb").read()
+t0 = time.perf_counter()
+report = document_structure(data=data)
+sheet = report.payload.sheets[0]
+elapsed = time.perf_counter() - t0
+try:
+    hwm = next(l for l in open("/proc/self/status") if l.startswith("VmHWM"))
+    hwm_kb, source = int(hwm.split()[1]), "VmHWM"
+except OSError:
+    import resource
+    hwm_kb, source = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "ru_maxrss"
+print(
+    f"cells={len(sheet.cells)} entries_truncated={report.payload.entries_truncated} "
+    f"cell_text_truncated={report.payload.cell_text_truncated} "
+    f"elapsed={elapsed:.3f}s hwm={hwm_kb} kB source={source}"
+)
+"""
+
+# The pre-fix fan-out (one uncapped String clone per cell) held 20,000 x
+# 40 KiB ~ 800 MiB for this fixture. The cap + budget hold the payload at
+# 2,048 capped cells backed by one interned shared string, so the 200 MiB
+# ceiling sits ~10x above the measured green baseline and well below the
+# red it catches.
+_XLSX_TEXT_FANOUT_RSS_CAP_KB = 200_000
+
+
+class TestXlsxTextFanoutStaysBounded:
+    """A large shared string repeated across thousands of cells must not
+    amplify into one allocation per cell: the per-cell character cap and
+    the cumulative emitted-text budget keep the payload bounded whatever
+    the cell count, and the sheet metadata stays complete."""
+
+    def test_40kib_shared_string_repeated_20k_times_completes_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "fanout.xlsx"
+        path.write_bytes(generate_xlsx_shared_text("x" * (40 * 1024), 20_000))
+        assert path.stat().st_size < 1024 * 1024, "the fixture lost the fan-out shape"
+        done = _run_subprocess(_XLSX_TEXT_FANOUT_CHILD, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode == 0, f"the fan-out workbook failed:\n{report}"
+        assert "cells=2048" in done.stdout, (
+            f"the 64 MiB emitted-text budget did not stop emission at 2,048 "
+            f"32 KiB cells:\n{report}"
+        )
+        assert "entries_truncated=True" in done.stdout, report
+        assert "cell_text_truncated=True" in done.stdout, report
+        peak = _hwm_kb(done.stdout)
+        assert peak < _XLSX_TEXT_FANOUT_RSS_CAP_KB, (
+            f"the shared-string fan-out reached {peak} kB peak RSS (measured "
+            f"pre-fix: ~800 MiB from one uncapped clone per cell); the per-cell "
+            f"cap and SST interning must keep the payload bounded:\n{report}"
+        )

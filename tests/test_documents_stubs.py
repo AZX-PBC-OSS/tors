@@ -620,6 +620,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "date1904",
             "unreadable_sheets",
             "entries_truncated",
+            "cell_text_truncated",
         ],
         "XlsxSheet": [
             "name",
@@ -633,7 +634,16 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "hyperlinks",
             "comments",
         ],
-        "XlsxCell": ["ref", "row", "col", "type", "value", "formula", "has_cached_value"],
+        "XlsxCell": [
+            "ref",
+            "row",
+            "col",
+            "type",
+            "value",
+            "formula",
+            "has_cached_value",
+            "value_truncated",
+        ],
         "XlsxDefinedName": [
             "name",
             "value",

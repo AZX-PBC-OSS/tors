@@ -13,7 +13,7 @@ use std::io::Cursor;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, Kind, document_structure, html_extract, html_title,
+    Backend, ConvertOptions, Kind, StructureOptions, document_structure, html_extract, html_title,
     probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
 };
 
@@ -179,7 +179,7 @@ fuzz_target!(|input: Input| {
         );
     }
     if kind_supports_structure(expected_kind) {
-        let opts = ConvertOptions::default();
+        let opts = StructureOptions::default();
         let _ = document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts);
     }
 

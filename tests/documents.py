@@ -1565,6 +1565,93 @@ def generate_xlsx_cells(count: int) -> bytes:
     )
 
 
+def _xlsx_text_package(sheet: str, shared: str) -> bytes:
+    """One-sheet workbook over a caller-built sheet part and
+    shared-string table (one SST entry, referenced as index 0), plus
+    hyperlink and comment metadata for bound-preservation checks."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{main}" xmlns:r="{r}"><sheets>'
+        '<sheet name="Fanout" sheetId="1" r:id="rId1"/></sheets>'
+        '<definedNames><definedName name="Fan">Fanout!$A$1</definedName></definedNames>'
+        "</workbook>"
+    )
+    workbook_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{r}/worksheet" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{r}/sharedStrings" Target="sharedStrings.xml"/>'
+        "</Relationships>"
+    )
+    sheet_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{r}/hyperlink" '
+        'Target="https://example.com/fanout-guide" TargetMode="External"/>'
+        f'<Relationship Id="rId2" Type="{r}/comments" Target="../comments1.xml"/>'
+        "</Relationships>"
+    )
+    comments = _XML_DECL + (
+        f'<comments xmlns="{main}"><authors><author>QA</author></authors>'
+        '<commentList><comment ref="A1" authorId="0"><text><t>fanout note</t></text>'
+        "</comment></commentList></comments>"
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_XLSX_MAIN + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
+            ("xl/worksheets/sheet1.xml", sheet.encode("utf-8")),
+            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.encode("utf-8")),
+            ("xl/comments1.xml", comments.encode("utf-8")),
+            ("xl/sharedStrings.xml", shared.encode("utf-8")),
+        ]
+    )
+
+
+def generate_xlsx_shared_text(text: str, cells: int = 1) -> bytes:
+    """One worksheet whose `cells` cells all reference one shared string:
+    the shared-string fan-out fixture (one string, many referencing
+    cells)."""
+    main = _MAIN_NS
+    rows = "".join(
+        f'<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>'
+        for row in range(1, cells + 1)
+    )
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}" xmlns:r="{_DOC_NS}"><sheetData>{rows}</sheetData>'
+        '<mergeCells count="1"><mergeCell ref="A1:A2"/></mergeCells>'
+        '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="fanout guide"/>'
+        "</hyperlinks></worksheet>"
+    )
+    shared = _XML_DECL + (
+        f'<sst xmlns="{main}" count="1" uniqueCount="1">'
+        f"<si><t>{_xml_escape(text)}</t></si></sst>"
+    )
+    return _xlsx_text_package(sheet, shared)
+
+
+def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
+    """One worksheet carrying all three cell-text shapes: a shared string
+    (A1), an inline string (A2), and an error (A3)."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+        f'<row r="2"><c r="A2" t="inlineStr"><is><t>{_xml_escape(inline)}</t></is></c></row>'
+        f'<row r="3"><c r="A3" t="e"><v>{_xml_escape(error)}</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    shared_xml = _XML_DECL + (
+        f'<sst xmlns="{main}" count="1" uniqueCount="1">'
+        f"<si><t>{_xml_escape(shared)}</t></si></sst>"
+    )
+    return _xlsx_text_package(sheet, shared_xml)
+
+
 def generate_docx_blocks(count: int) -> bytes:
     """A document with `count` empty `w:p` blocks: the entry cap's docx
     boundary fixture (one block per w:p)."""

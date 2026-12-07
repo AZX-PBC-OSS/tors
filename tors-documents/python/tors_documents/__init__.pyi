@@ -1488,7 +1488,7 @@ class DocxImage:
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
     layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets. ``==`` is structural (all six fields)."""
+    unreadable sheets. ``==`` is structural (all seven fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -1511,8 +1511,13 @@ class XlsxStructure:
         sheets are served; the loss is on record)."""
     @property
     def entries_truncated(self) -> bool:
-        """True when the cells stopped at ``MAX_STRUCTURE_ENTRIES`` (the
+        """True when the cells stopped at ``MAX_STRUCTURE_ENTRIES`` or at
+        the cumulative 64 MiB emitted-text budget (the
         sheet/range/merge/name metadata stays complete)."""
+    @property
+    def cell_text_truncated(self) -> bool:
+        """True when any emitted cell's text was capped at the per-cell
+        character limit, or the cumulative text budget stopped emission."""
 
 class XlsxSheet:
     """One xlsx worksheet; ``==`` is structural (all ten fields)."""
@@ -1555,7 +1560,7 @@ class XlsxSheet:
 
 class XlsxCell:
     """One xlsx cell: the value AS THE FILE STATES IT, discriminated by
-    ``type``, never coerced; ``==`` is structural (all seven fields)."""
+    ``type``, never coerced; ``==`` is structural (all eight fields)."""
     @property
     def ref(self) -> str:
         """The cell reference ("B3")."""
@@ -1569,15 +1574,16 @@ class XlsxCell:
     def type(self) -> str:
         """``"number" | "string" | "boolean" | "error" | "date" |
         "empty"`` — ``date`` is ONLY the ``t="d"`` ISO-8601 branch (a
-        serial number with a date number-format stays ``"number"``: the
-        seam cannot decode the number-format stylesheet)."""
+        serial number with a date number-format stays ``"number"``: this
+        payload does not interpret number formats)."""
     @property
     def value(self) -> bool | float | str | None:
         """The value by ``type``: number -> float, boolean -> bool,
         string/error -> str, date -> the ISO string, empty -> None.
-        Shared strings are DEREFERENCED to their FULL text (no
-        markdown-lane 32,768-char truncation — a disclosed divergence
-        from ``to_markdown``'s DoS guard)."""
+        Text is bounded at the per-cell cap (``max_cell_chars=``; 32,768
+        Unicode scalar values when unset): UTF-8 codepoint-boundary safe,
+        no ellipsis, and ``value_truncated`` says whether this cell's
+        text was cut."""
     @property
     def formula(self) -> str | None:
         """The ``<f>`` formula text, verbatim."""
@@ -1587,6 +1593,11 @@ class XlsxCell:
         formula whose cached ``<v>`` is absent reports False; a
         ``t="e"`` cell with no ``<v>`` parses to the empty error string
         and reports True)."""
+    @property
+    def value_truncated(self) -> bool:
+        """True when this cell's text was capped at the per-cell
+        character limit (numeric, boolean and empty cells are never
+        truncated)."""
 
 class XlsxDefinedName:
     """One defined name; ``==`` is structural (all five fields)."""
@@ -1775,6 +1786,7 @@ def document_structure(
     format: Format | str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    max_cell_chars: int | None = ...,
 ) -> DocumentStructure:
     """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
@@ -1786,9 +1798,9 @@ def document_structure(
     note counts, unreadable_parts); xlsx: the worksheets (hidden/macro
     served, chart/dialog tabs named), the used range COMPUTED from the
     parsed cells, values as the file states them (``type``-discriminated,
-    shared strings dereferenced to full text, ``t="d"`` the only date
-    shape), formulas text+cache both labeled, merges, hyperlinks,
-    comments, defined names; html: the conversion lane's own parse with
+    shared strings dereferenced and bounded at the per-cell text cap,
+    ``t="d"`` the only date shape), formulas text+cache both labeled,
+    merges, hyperlinks, comments, defined names; html: the conversion lane's own parse with
     the structure collector on (the nine reachable node kinds, heading id
     attributes, link annotations with byte ranges, table grids with
     spans/header flags) — the conversion output discarded. Entries carry
@@ -1805,5 +1817,10 @@ def document_structure(
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
     cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. The whole read+resolve+structure pass runs
-    GIL-free."""
+    never refusing. ``max_cell_chars=`` bounds each emitted xlsx cell's
+    text in Unicode scalar values (``None`` applies the 32,768 default),
+    and the whole payload also stays inside a 64 MiB cumulative
+    emitted-text budget; a capped cell reports ``value_truncated`` and
+    either bound sets ``cell_text_truncated`` on the payload. A non-``None``
+    cap on docx/html is a ``ValueError``. The whole read+resolve+structure
+    pass runs GIL-free."""

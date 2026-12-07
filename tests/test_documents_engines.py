@@ -129,7 +129,9 @@ from documents import (
     generate_xlsx_chart,
     generate_xlsx_damaged,
     generate_xlsx_macro,
+    generate_xlsx_shared_text,
     generate_xlsx_structure,
+    generate_xlsx_text_shapes,
 )
 from loop_harness import assert_bounded
 
@@ -5838,6 +5840,135 @@ class TestDocumentStructure:
         assert xlsx.sheets[1].cells == []
         assert xlsx.sheets[1].used_range is None
         assert (xlsx.sheets[1].max_row, xlsx.sheets[1].max_col) == (None, None)
+        # no text bound fired on this fixture
+        assert all(cell.value_truncated is False for cell in sheet.cells)
+        assert xlsx.cell_text_truncated is False
+
+    def test_xlsx_cell_text_is_capped_at_codepoint_boundaries(self) -> None:
+        """The default 32,768-scalar cap across all three text shapes
+        (shared string, inline string, error): a 40,000-scalar multi-byte
+        value is cut on a codepoint boundary with no ellipsis and both
+        truncation markers set; a value inside the cap is untouched and
+        unflagged."""
+        long = "é" * 40_000
+        xlsx = document_structure(data=generate_xlsx_text_shapes(long, long, long)).payload
+        assert xlsx.cell_text_truncated is True
+        assert xlsx.entries_truncated is False
+        by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
+        for ref in ("A1", "A2", "A3"):
+            cell = by_ref[ref]
+            assert cell.value_truncated is True, ref
+            assert cell.value == long[:32_768], ref
+            assert len(cell.value) == 32_768, ref
+        short = "within budget"
+        xlsx = document_structure(data=generate_xlsx_text_shapes(short, short, short)).payload
+        assert xlsx.cell_text_truncated is False
+        for cell in xlsx.sheets[0].cells:
+            assert (cell.value, cell.value_truncated) == (short, False)
+        # the cap counts scalar values, not bytes: 20,000 two-byte scalars
+        # exceed the cap in bytes but not in scalar count, so no cut
+        wide = "é" * 20_000
+        xlsx = document_structure(data=generate_xlsx_text_shapes(wide, wide, wide)).payload
+        assert xlsx.cell_text_truncated is False
+        for cell in xlsx.sheets[0].cells:
+            assert (cell.value, cell.value_truncated) == (wide, False)
+
+    def test_xlsx_max_cell_chars_override_and_validation(self) -> None:
+        """``max_cell_chars=``: a positive override is honored, a value
+        above the text leaves it untouched, ``bool``/non-``int`` is a
+        ``TypeError``, non-positive is a ``ValueError``, a non-XLSX row
+        refuses it rather than ignoring it, and the async spellings carry
+        the same contract."""
+        data = generate_xlsx_shared_text("é" * 100, 1)
+        xlsx = document_structure(data=data, max_cell_chars=10).payload
+        cell = xlsx.sheets[0].cells[0]
+        assert (cell.value, cell.value_truncated) == ("é" * 10, True)
+        assert xlsx.cell_text_truncated is True
+        cell = document_structure(data=data, max_cell_chars=100).payload.sheets[0].cells[0]
+        assert (cell.value, cell.value_truncated) == ("é" * 100, False)
+        for bad in (True, False, 1.5, "10"):
+            with pytest.raises(TypeError, match="max_cell_chars"):
+                document_structure(data=data, max_cell_chars=bad)
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="max_cell_chars"):
+                document_structure(data=data, max_cell_chars=bad)
+        for non_xlsx in (generate_docx_structure(), generate_html_structure()):
+            with pytest.raises(ValueError, match="max_cell_chars serves xlsx only"):
+                document_structure(data=non_xlsx, max_cell_chars=10)
+        # the option refusals are sequenced after the capability refusal
+        with pytest.raises(ValueError, match="cannot serve pdf"):
+            document_structure(data=b"junk", format="pdf", max_cell_chars=0)
+        # None is the default cap on every row (never a refusal)
+        defaulted = document_structure(data=generate_docx_structure(), max_cell_chars=None)
+        assert defaulted.format == "docx"
+        # the async spellings pass the knob through
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        for aio_module in (payload_aio, shim_aio):
+            report = asyncio.run(aio_module.document_structure(data=data, max_cell_chars=10))
+            cell = report.payload.sheets[0].cells[0]
+            assert (cell.value, cell.value_truncated) == ("é" * 10, True)
+
+    def test_non_xlsx_cell_cap_refusal_precedes_path_input_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """An inapplicable cell cap is an option error, not a read error:
+        option validation precedes the engine's input ceiling on the path
+        lane just as it does for in-memory input."""
+        path = tmp_path / "oversized.docx"
+        with path.open("wb") as handle:
+            handle.truncate(33 * 1024 * 1024)
+
+        for format_name in ("docx", None):
+            with pytest.raises(ValueError, match="max_cell_chars serves xlsx only"):
+                document_structure(path=str(path), format=format_name, max_cell_chars=10)
+
+    def test_xlsx_shared_string_fanout_is_bounded_by_the_text_budget(self) -> None:
+        """A 40 KiB shared string repeated across many cells: each cell is
+        capped at 32,768 scalars, the payload's cumulative emitted text
+        stays inside the 64 MiB budget (2,048 cells), and both markers
+        report the bound while the sheet metadata stays complete. A
+        fan-out that fits emits every cell."""
+        shared = "x" * (40 * 1024)
+        xlsx = document_structure(data=generate_xlsx_shared_text(shared, 2_500)).payload
+        assert xlsx.entries_truncated is True
+        assert xlsx.cell_text_truncated is True
+        cells = xlsx.sheets[0].cells
+        assert len(cells) == 64 * 1024 * 1024 // 32_768
+        capped = shared[:32_768]
+        assert all(cell.value == capped for cell in cells)
+        assert all(cell.value_truncated for cell in cells)
+        # metadata intact past the bound: the full computed range, sheet
+        # name, merge, defined name, hyperlink and comment
+        assert xlsx.sheets[0].used_range == "A1:A2500"
+        assert (xlsx.sheets[0].max_row, xlsx.sheets[0].max_col) == (2_499, 0)
+        assert xlsx.sheets[0].name == "Fanout"
+        assert xlsx.sheets[0].merged_cells == ["A1:A2"]
+        assert [name.name for name in xlsx.defined_names] == ["Fan"]
+        assert [
+            (link.cell_ref, link.href, link.tooltip)
+            for link in xlsx.sheets[0].hyperlinks
+        ] == [("A1", "https://example.com/fanout-guide", "fanout guide")]
+        assert [
+            (comment.cell_ref, comment.author, comment.text)
+            for comment in xlsx.sheets[0].comments
+        ] == [("A1", "QA", "fanout note")]
+        small = document_structure(data=generate_xlsx_shared_text(shared, 5)).payload
+        assert len(small.sheets[0].cells) == 5
+        assert small.entries_truncated is False
+
+    def test_xlsx_repr_bounds_cell_text_and_reports_truncation(self) -> None:
+        """A 32 KiB cell's repr stays a preview (never the whole value)
+        and reports ``value_truncated``; the payload repr reports
+        ``cell_text_truncated``."""
+        long = "é" * 40_000
+        report = document_structure(data=generate_xlsx_text_shapes(long, long, long))
+        cell_repr = repr(report.payload.sheets[0].cells[0])
+        assert len(cell_repr) < 1_000
+        assert "value_truncated=true" in cell_repr
+        assert "cell_text_truncated=true" in repr(report.payload)
 
     def test_xlsx_macro_sheet_is_served_and_the_chart_fixture_pins_the_kind_filter(
         self,
@@ -5896,6 +6027,8 @@ class TestDocumentStructure:
             assert len(xlsx.sheets) == 1, count
             assert len(xlsx.sheets[0].cells) == expected, count
             assert xlsx.entries_truncated is truncated, count
+            # the entry cap is not a text bound: numeric cells carry no text
+            assert xlsx.cell_text_truncated is False, count
             # the metadata stays complete past the cap: the FULL computed
             # range, the sheet name, the bounds
             assert xlsx.sheets[0].used_range == f"A1:A{count}", count

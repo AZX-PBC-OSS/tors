@@ -107,7 +107,7 @@ page_images(path=None, data=None, format=None, password=None, backend="auto",
 page_text_chars(path=None, data=None, format=None, password=None,
                 backend="auto", pages=None, max_bytes=None) -> list[PageCharsData]
 document_structure(path=None, data=None, format=None, backend="auto",
-                   max_bytes=None) -> DocumentStructure
+                   max_bytes=None, max_cell_chars=None) -> DocumentStructure
 ```
 
 The full per-function contract (signatures, the `pages=` and
@@ -218,8 +218,9 @@ The rules in brief:
   inflate past 512 MiB in total (declared sizes summed, then the parts
   themselves re-inflated under a hard per-part bound, so a lying header
   cannot get past it) is refused with `ValueError` naming the ceiling, and
-  office_oxide's own 512 MiB per-part cap stands underneath it. No lane
-  has an output-size cap beyond those.
+  office_oxide's own 512 MiB per-part cap stands underneath it. Conversion
+  has no further output-size cap; `document_structure` separately bounds entry
+  counts and XLSX emitted cell text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -700,6 +701,25 @@ The surface-wide laws:
   bounds PAYLOAD MARSHALLING, not the parse — the engine has already
   materialized everything by the time the cap applies — and it never
   refuses.
+- **One cell-text budget, truncate-with-marker.** XLSX text is additionally
+  bounded on the payload side. `max_cell_chars` caps each emitted cell's
+  text in Unicode scalar values on UTF-8 codepoint boundaries with no
+  ellipsis (`None` applies `DEFAULT_XLSX_CELL_CHARS`, 32,768 — Excel's own
+  in-cell limit; a positive `int` overrides it), and the whole payload
+  additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB) of
+  cumulatively emitted cell text in sheet order. A capped cell reports
+  `value_truncated: true`; either bound sets
+  `cell_text_truncated: true` on the payload. When the cumulative budget
+  trips, cell emission stops (the same truncate-with-marker rule as the
+  entry cap, `entries_truncated` included) and the sheet/range/merge/
+  hyperlink/comment/defined-name metadata stays complete. Shared strings
+  are interned once per SST index, so a string repeated across thousands
+  of cells costs one allocation, and the cap is applied to that one copy.
+  A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
+  the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
+  is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
+  marshalling runs under the GIL, while zero is refused core-side after the
+  capability check. Every option refusal precedes engine work.
 - **`format=` is trusted, never re-sniffed** (the conversion lane's own
   precedence): `format="html"` on docx bytes is the html lane's own
   binary-input refusal; `format="docx"` on pdf bytes is the office leg's
@@ -733,12 +753,12 @@ Per-format disclosures a consumer should read before relying on the fields:
 - **xlsx values.** The value is the file's own, discriminated by `type`,
   never coerced: `number`/`string`/`boolean`/`error`/`empty` plus `date` —
   and `date` is ONLY the `t="d"` ISO-8601 branch: an ordinary Excel date
-  (a serial number with a date number-format) reports `number`, because
-  decoding it needs the stylesheet the raw layer only exposes behind
-  `&mut self`. Shared strings are dereferenced to their FULL text (no
-  markdown-lane 32,768-char truncation — a disclosed divergence from
-  `to_markdown`'s DoS guard). Formulas report text and cached value both,
-  labeled (`formula` + `has_cached_value`). The used range is COMPUTED
+  (a serial number with a date number-format) reports `number`; this
+  payload does not interpret number formats. String, error and date text
+  is bounded at the per-cell cap (32,768 scalar values by default, see
+  `max_cell_chars`), and `value_truncated` says whether that cell's text
+  was cut. Formulas report text and cached value both, labeled
+  (`formula` + `has_cached_value`). The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
   `<dimension>` rides beside it for provenance, never as the source.
 - **html.** The node kinds are the NINE the live collector emits

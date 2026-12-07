@@ -3602,7 +3602,7 @@ impl TextChar {
 }
 
 /// `tors.documents.document_structure(path, data=None, format=None,
-/// backend=None, max_bytes=None) -> DocumentStructure`: or
+/// backend=None, max_bytes=None, max_cell_chars=None) -> DocumentStructure`: or
 /// `document_structure(data=...)`: one report whose resolved `format`
 /// discriminates and whose `payload` is exactly one of the three
 /// per-format structures:
@@ -3625,7 +3625,8 @@ impl TextChar {
 ///   cells (styled-empty cells included; the declared `<dimension>` rides
 ///   beside it for provenance), the cells with values AS THE FILE STATES
 ///   THEM (`type`-discriminated bool | float | str | None, shared strings
-///   dereferenced to their full text, `t="d"` the only date shape),
+///   dereferenced and bounded at the per-cell text cap, `t="d"` the only
+///   date shape),
 ///   formula text + cached value both labeled, merged ranges, sheet
 ///   hyperlinks (href/anchor split), comments, and defined names.
 /// - **html** (`HtmlStructure`): the conversion lane's own parse run once
@@ -3668,9 +3669,8 @@ impl TextChar {
 ///
 /// There is NO `password=` parameter: no served format accepts one (the
 /// engines are office_oxide's raw readers and the html collector; an
-/// encrypted OOXML package is a typed engine `ValueError`, a PDF refuses
-/// first, and a Rust caller passing one into the core gets the explicit
-/// refusal — never a silently-ignored argument).
+/// encrypted OOXML package is a typed engine `ValueError`, and a PDF refuses
+/// first). The core's `StructureOptions` has no password field either.
 ///
 /// `max_bytes` is the caller's input budget in bytes (a positive `int`):
 /// an explicit budget binds pre-read exactly as on every other entry
@@ -3687,6 +3687,19 @@ impl TextChar {
 /// html cells ride inside one entry), with `entries_truncated` on the
 /// affected payload and all sheet/range/merge/name
 /// metadata complete — a marshalling bound, never a refusal.
+///
+/// `max_cell_chars` bounds each emitted xlsx cell's text, in Unicode
+/// scalar values: `None` applies the 32,768 default (Excel's own in-cell
+/// limit), a positive `int` overrides it. The cap is applied on UTF-8
+/// codepoint boundaries with no ellipsis, reported per cell in
+/// `XlsxCell.value_truncated`; the whole payload additionally stays
+/// inside a 64 MiB cumulative emitted-text budget (a repeated shared
+/// string is interned once and capped once), and either bound sets
+/// `XlsxStructure.cell_text_truncated`. A `bool`/non-`int` is a
+/// `TypeError`, a non-positive value a `ValueError`, and a non-`None`
+/// value on a docx or html row a `ValueError` (the knob serves xlsx; it
+/// is never silently ignored). Both option refusals are sequenced after
+/// the capability refusal, like `max_bytes`; zero is refused core-side.
 ///
 /// Errors: `OSError` for a missing/unreadable file — but NEVER for a
 /// call the name already refused: an explicit `format=` naming a
@@ -3718,6 +3731,7 @@ impl TextChar {
     format = None,
     backend = None,
     max_bytes = None,
+    max_cell_chars = None,
 ))]
 pub fn document_structure(
     py: Python<'_>,
@@ -3726,6 +3740,7 @@ pub fn document_structure(
     format: Option<&Bound<'_, PyAny>>,
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    max_cell_chars: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<DocumentStructure> {
     let source = parse_source(path, data, "document_structure")?;
     let format = parse_format(format)?;
@@ -3743,14 +3758,28 @@ pub fn document_structure(
     // name hint's extension — the same precedence the core's resolve
     // runs — and defers when even the prefix cannot resolve (the
     // core's authoritative resolve is the only truth).
-    if let Some(refusal) = probe_structure_refusal(&source, format, backend) {
-        return Err(document_error(py, refusal)?);
-    }
+    let probed_kind = match probe_structure(&source, format, backend) {
+        Ok(kind) => kind,
+        Err(refusal) => return Err(document_error(py, refusal)?),
+    };
     // There is no password= parameter to parse: no served format
-    // accepts one, and the core's own check keeps the Rust seam honest.
+    // accepts one, and `StructureOptions` cannot carry one.
     // The zero value threads through (`parse_max_bytes_on`): the core's
     // sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
+    let max_cell_chars = parse_max_cell_chars(max_cell_chars)?;
+    if let Some(kind) = probed_kind
+        && let Err(refusal) = documents_impl::validate_structure_cell_cap(kind, max_cell_chars)
+    {
+        return Err(document_error(py, refusal)?);
+    }
+    let mut structure_options = documents_impl::StructureOptions::default();
+    if let Some(limit) = max_bytes {
+        structure_options = structure_options.with_max_bytes(limit);
+    }
+    if let Some(limit) = max_cell_chars {
+        structure_options = structure_options.with_max_cell_chars(limit);
+    }
     let report = match py.detach(move || {
         let (bytes, hint) = source
             .into_structure_input(max_bytes, format, backend)
@@ -3760,11 +3789,7 @@ pub fn document_structure(
             hint.as_deref(),
             format,
             backend,
-            &documents_impl::ConvertOptions {
-                password: None,
-                max_bytes,
-                exclude_tags: None,
-            },
+            &structure_options,
         )
     }) {
         Ok(report) => report,
@@ -3780,14 +3805,14 @@ pub fn document_structure(
 /// `probe_capability_refusal` twin, keyed on the structure table and
 /// fired for EVERY backend): the format-level refusal the call will
 /// raise, resolved as far as the format resolves without the
-/// authoritative read. `None` defers to the core (unresolvable prefix /
-/// a served row).
-fn probe_structure_refusal(
+/// authoritative read. `Ok(None)` defers an unresolved or unreadable
+/// probe to the core; `Ok(Some(kind))` also feeds pre-read option checks.
+fn probe_structure(
     source: &Source<'_>,
     format: Option<&str>,
     backend: Backend,
-) -> Option<DocumentError> {
-    let probed: Result<Option<tors::documents_impl::Kind>, DocumentError> = match source {
+) -> Result<Option<documents_impl::Kind>, DocumentError> {
+    match source {
         Source::Data(bytes) => documents_impl::probe_structure_capability(
             probe_sniff_bytes(bytes, format),
             None,
@@ -3808,22 +3833,25 @@ fn probe_structure_refusal(
             // Excel keeps the prefix read: the OLE-container union
             // decision is bytes'.
             if name_decides_probe(format) {
-                return documents_impl::probe_structure_capability(&[], None, format, backend)
-                    .err();
+                return documents_impl::probe_structure_capability(&[], None, format, backend);
             }
             let gated = std::fs::metadata(path)
                 .map_err(|_| ())
                 .and_then(|meta| refuse_non_regular(path, meta.file_type()).map_err(|_| ()));
             if gated.is_err() {
-                return None;
+                return Ok(None);
             }
-            let mut file = std::fs::File::open(path).ok()?;
-            let (prefix, _over) =
-                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX).ok()?;
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return Ok(None);
+            };
+            let Ok((prefix, _over)) =
+                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+            else {
+                return Ok(None);
+            };
             documents_impl::probe_structure_capability(&prefix, path.to_str(), format, backend)
         }
-    };
-    probed.err()
+    }
 }
 
 /// The `document_structure` report: the resolved format's vocabulary name
@@ -4017,7 +4045,7 @@ fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
 
 fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
     format!(
-        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={})",
+        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, value_truncated={})",
         cell.reference,
         cell.row,
         cell.col,
@@ -4025,6 +4053,7 @@ fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
         xlsx_scalar_repr(cell.value.as_ref()),
         option_str_repr(cell.formula.as_deref()),
         cell.has_cached_value,
+        cell.value_truncated,
     )
 }
 
@@ -4034,7 +4063,9 @@ fn xlsx_scalar_repr(value: Option<&documents_impl::XlsxScalar>) -> String {
         Some(documents_impl::XlsxScalar::Bool(true)) => "True".to_string(),
         Some(documents_impl::XlsxScalar::Bool(false)) => "False".to_string(),
         Some(documents_impl::XlsxScalar::Number(number)) => format!("{number:?}"),
-        Some(documents_impl::XlsxScalar::Text(text)) => format!("{text:?}"),
+        // A cell's text can be thousands of characters: the repr is a
+        // shape preview, so bounded exactly like the other text fields.
+        Some(documents_impl::XlsxScalar::Text(text)) => text_preview_repr(text),
     }
 }
 
@@ -4085,13 +4116,14 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
 
 fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={})",
+        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, cell_text_truncated={})",
         structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
         xlsx.chartsheets,
         structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
         xlsx.date1904,
         xlsx.unreadable_sheets,
         xlsx.entries_truncated,
+        xlsx.cell_text_truncated,
     )
 }
 
@@ -4620,13 +4652,21 @@ impl XlsxStructure {
         self.inner.unreadable_sheets.clone()
     }
 
-    /// True when cells stopped at `MAX_STRUCTURE_ENTRIES`.
+    /// True when cells stopped at `MAX_STRUCTURE_ENTRIES` or at the
+    /// cumulative 64 MiB emitted-text budget.
     #[getter]
     fn entries_truncated(&self) -> bool {
         self.inner.entries_truncated
     }
 
-    /// Structural equality (all six fields).
+    /// True when any emitted cell's text was capped at the per-cell
+    /// character limit, or the cumulative text budget stopped emission.
+    #[getter]
+    fn cell_text_truncated(&self) -> bool {
+        self.inner.cell_text_truncated
+    }
+
+    /// Structural equality (all seven fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -4766,16 +4806,16 @@ impl XlsxCell {
 
     /// `"number" | "string" | "boolean" | "error" | "date" | "empty"` —
     /// `date` is ONLY the `t="d"` ISO-8601 branch (a serial number with
-    /// a date format stays `"number"`: the seam cannot decode the
-    /// number-format stylesheet).
+    /// a date format stays `"number"`: this payload does not interpret
+    /// number formats).
     #[getter]
     #[pyo3(name = "type")]
     fn cell_type(&self) -> &str {
         self.inner.kind
     }
 
-    /// The value by `type`: bool | float | str | None (shared strings
-    /// dereferenced to their FULL text — no markdown-lane truncation).
+    /// The value by `type`: bool | float | str | None (text is bounded
+    /// at the per-cell cap; `value_truncated` says whether it was cut).
     #[getter]
     fn value(&self, py: Python<'_>) -> Py<PyAny> {
         match &self.inner.value {
@@ -4789,7 +4829,7 @@ impl XlsxCell {
                 obj.into_any().unbind()
             }
             Some(documents_impl::XlsxScalar::Text(value)) => {
-                let Ok(obj) = value.into_pyobject(py);
+                let Ok(obj) = value.as_ref().into_pyobject(py);
                 obj.into_any().unbind()
             }
         }
@@ -4807,7 +4847,14 @@ impl XlsxCell {
         self.inner.has_cached_value
     }
 
-    /// Structural equality (all seven fields).
+    /// True when this cell's text was capped at the per-cell character
+    /// limit.
+    #[getter]
+    fn value_truncated(&self) -> bool {
+        self.inner.value_truncated
+    }
+
+    /// Structural equality (all eight fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -6596,22 +6643,24 @@ fn parse_max_bytes(max_bytes: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
 }
 
 /// Whether a zero budget is refused at the parse or threaded through.
-/// Every surface but one refuses it here (the house rule: a nonsense
-/// argument never reaches the engines). The exception is the geometry
-/// surfaces (`page_geometry`, `page_layout`): their zero value refusal
-/// is a max_bytes-class refusal sequenced core-side after the capability
-/// and password-kind checks (so e.g. `page_geometry(data=docx,
-/// backend="anydoc", max_bytes=0)` reports the capability refusal rather
-/// than the max_bytes error), so zero threads through as `Some(0)` and
-/// the core's own zero check names it.
+/// Every surface but the geometry and structure surfaces refuses it here
+/// (the house rule: a nonsense argument never reaches the engines). For
+/// the geometry surfaces (`page_geometry`, `page_layout`) and
+/// `document_structure`, the zero value refusal is sequenced core-side
+/// after the capability (and, for geometry, the password-kind) checks —
+/// so e.g. `page_geometry(data=docx, backend="anydoc", max_bytes=0)`
+/// reports the capability refusal rather than the max_bytes error — and
+/// zero threads through as `Some(0)` for the core's own zero check to
+/// name.
 #[derive(Clone, Copy)]
 enum ZeroRefusal {
-    /// Refuse zero at the parse (every surface but the geometry
-    /// surfaces).
+    /// Refuse zero at the parse (every surface but the geometry and
+    /// structure surfaces).
     Binding,
     /// Thread zero through as `Some(0)`; the core's sequenced check
     /// refuses it (the geometry surfaces: `page_geometry`,
-    /// `page_layout`).
+    /// `page_layout`; and `document_structure`'s `max_bytes` and
+    /// `max_cell_chars`).
     CoreSide,
 }
 
@@ -6686,6 +6735,22 @@ fn parse_max_chars(max_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
         "max_chars",
         "the maximum number of title characters",
         ZeroRefusal::Binding,
+    )
+}
+
+/// Marshal `document_structure`'s `max_cell_chars=` argument under the
+/// GIL: the per-cell cap on emitted xlsx cell text, in Unicode scalar
+/// values. Same type-vs-value convention as `max_bytes=`: a bool/non-int
+/// is a `TypeError` and a negative count a `ValueError`, both naming the
+/// argument. Zero threads through to the core, whose sequenced check
+/// refuses it after the capability refusal (the same precedence
+/// `max_bytes=0` follows).
+fn parse_max_cell_chars(max_cell_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_cell_chars,
+        "max_cell_chars",
+        "the per-cell character cap on emitted xlsx cell text",
+        ZeroRefusal::CoreSide,
     )
 }
 

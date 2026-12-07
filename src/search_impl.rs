@@ -153,16 +153,20 @@ fn first_id_remap(patterns: &[&str]) -> Vec<usize> {
     first_id
 }
 
-/// The first-value map of the replace side: key string to the first pair's
-/// value (a dict cannot produce duplicate keys, but the slice spelling
-/// can, and the first pair wins for the value the same way the find
-/// side's remap makes the first index win). Every value lookup the
-/// replace scans perform routes through this map, so the matched span is
-/// the lookup key.
-fn first_values<'a>(replacements: &'a [(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
-    let mut values: HashMap<&str, &str> = HashMap::with_capacity(replacements.len());
-    for (key, value) in replacements {
-        values.entry(*key).or_insert(*value);
+/// The replace side's values in the pattern list's first-index space.
+/// Slot `i` carries the first pair's value for the key first occurring at
+/// list index `i`; [`first_id_remap`] routes every automaton id to that
+/// slot, so duplicate keys keep first-pair-wins without hashing per match.
+fn first_values_by_id<'a>(
+    replacements: &'a [(&'a str, &'a str)],
+    first_id: &[usize],
+) -> Vec<&'a str> {
+    let mut values = vec![""; first_id.len()];
+    for (idx, (_key, value)) in replacements.iter().enumerate() {
+        // A duplicate's own index differs from its remapped first index.
+        if first_id[idx] == idx {
+            values[idx] = *value;
+        }
     }
     values
 }
@@ -348,8 +352,12 @@ pub fn replace_many<'a>(
 ) -> Result<Cow<'a, str>, ReplaceError> {
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
     let ac = build_leftmost(&keys)?;
-    let values = first_values(replacements);
-    scan_replace(&ac, &values, text)
+    let first_id = first_id_remap(&keys);
+    if !keys.is_empty() && first_id.iter().all(|&id| id == 0) {
+        return scan_replace_single(text, keys[0], replacements[0].1);
+    }
+    let values = first_values_by_id(replacements, &first_id);
+    scan_replace(&ac, &first_id, &values, text)
 }
 
 /// The replace family's failure set, mapped by the pyo3 wrappers to a
@@ -441,12 +449,48 @@ impl From<BuildError> for ReplaceError {
 /// consumes.
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
-/// The shared splice of the replace side: [`replace_many`]'s scan over a
-/// built automaton and a validated `values` map (key string to the first
-/// pair's value; the matched span is the key's bytes, so the span itself
-/// is the lookup key, and the hit is guaranteed by construction: the
-/// automaton only matches keys the map carries). Driven identically by
-/// the free spelling and the compiled one, with the identity-return
+/// Replace one distinct key through the standard library's single-pattern
+/// matcher. The size and splice passes have the same ceiling, reservation,
+/// first-pair-wins, and identity contracts as the multi-pattern scan.
+fn scan_replace_single<'a>(
+    text: &'a str,
+    key: &str,
+    value: &str,
+) -> Result<Cow<'a, str>, ReplaceError> {
+    let matches = text.match_indices(key).count();
+    if matches == 0 {
+        return Ok(Cow::Borrowed(text));
+    }
+    let out_len = if value.len() >= key.len() {
+        text.len()
+            .saturating_add(matches.saturating_mul(value.len() - key.len()))
+    } else {
+        text.len()
+            .saturating_sub(matches.saturating_mul(key.len() - value.len()))
+    };
+    if out_len > MAX_OUTPUT_BYTES {
+        return Err(ReplaceError::OutputOverCeiling { requested: out_len });
+    }
+    let mut out = String::new();
+    out.try_reserve(out_len)
+        .map_err(|_| ReplaceError::ReservationRefused { requested: out_len })?;
+    let mut last = 0usize;
+    for (start, _) in text.match_indices(key) {
+        out.push_str(&text[last..start]);
+        out.push_str(value);
+        last = start + key.len();
+    }
+    out.push_str(&text[last..]);
+    if out == text {
+        return Ok(Cow::Borrowed(text));
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// The shared multi-pattern splice: [`replace_many`]'s scan over a built
+/// automaton, its canonical first-index remap, and the value table indexed
+/// through that remap. Driven identically by the free spelling and the
+/// compiled one, with first-pair-wins duplicates and the identity-return
 /// contract (the `Cow` convention) intact on both lanes.
 ///
 /// Bounded output: the output's byte size is computed FIRST — one
@@ -466,7 +510,8 @@ pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// disguise.
 fn scan_replace<'a>(
     ac: &aho_corasick::AhoCorasick,
-    values: &HashMap<&str, &str>,
+    first_id: &[usize],
+    values: &[&str],
     text: &'a str,
 ) -> Result<Cow<'a, str>, ReplaceError> {
     // Pass 1: the output size, saturating — a match count times a value
@@ -477,7 +522,7 @@ fn scan_replace<'a>(
     for m in ac.find_iter(text) {
         matched = true;
         out_len = out_len.saturating_add(m.start() - last);
-        out_len = out_len.saturating_add(values[&text[m.start()..m.end()]].len());
+        out_len = out_len.saturating_add(values[first_id[m.pattern().as_usize()]].len());
         last = m.end();
     }
     if !matched {
@@ -496,7 +541,7 @@ fn scan_replace<'a>(
     let mut last = 0usize;
     for m in ac.find_iter(text) {
         out.push_str(&text[last..m.start()]);
-        out.push_str(values[&text[m.start()..m.end()]]);
+        out.push_str(values[first_id[m.pattern().as_usize()]]);
         last = m.end();
     }
     out.push_str(&text[last..]);
@@ -629,7 +674,7 @@ pub fn replace_many_masked<'a>(
 /// automaton's ids into): slot `i` carries the first pair whose key
 /// first occurs at list index `i`, as the value AND its character
 /// count, everything the splice reads per match in one slot. First
-/// pair wins, the same rule [`first_values`] applies for the unmasked
+/// pair wins, the same rule [`first_values_by_id`] applies for the unmasked
 /// splice; the count is computed here, once per distinct value per
 /// call, never per match (a short key paired with a huge value costs
 /// the value once, not once per match: a one-char key over an all-key
@@ -641,17 +686,10 @@ fn masked_values_by_id<'a>(
     replacements: &'a [(&'a str, &'a str)],
     first_id: &[usize],
 ) -> Vec<(&'a str, usize)> {
-    let mut values = vec![("", 0usize); first_id.len()];
-    for (idx, (_key, value)) in replacements.iter().enumerate() {
-        // `first_id[idx] == idx` is exactly "idx is this key's first
-        // occurrence": the remap maps every id to the first index of
-        // its pattern string, so a duplicate's own index never equals
-        // its remapped first.
-        if first_id[idx] == idx {
-            values[idx] = (*value, value.chars().count());
-        }
-    }
-    values
+    first_values_by_id(replacements, first_id)
+        .into_iter()
+        .map(|value| (value, value.chars().count()))
+        .collect()
 }
 
 /// The shared masked splice: [`replace_many_masked`]'s scan over a built
@@ -861,7 +899,12 @@ impl CompiledPatterns {
         text: &'a str,
         values: &HashMap<&str, &str>,
     ) -> Result<Cow<'a, str>, ReplaceError> {
-        scan_replace(&self.ac, values, text)
+        if self.first_index.len() == 1 {
+            let key = self.patterns[0].as_str();
+            return scan_replace_single(text, key, values[key]);
+        }
+        let values = self.values_by_id(values);
+        scan_replace(&self.ac, &self.first_id, &values, text)
     }
 
     /// The masked replace spelling: [`replace_many_masked`]'s scan over
@@ -877,17 +920,25 @@ impl CompiledPatterns {
         values: &HashMap<&str, &str>,
         mask: char,
     ) -> Cow<'a, str> {
-        let mut by_id: Vec<(&str, usize)> = vec![("", 0); self.first_id.len()];
+        let by_id: Vec<(&str, usize)> = self
+            .values_by_id(values)
+            .into_iter()
+            .map(|value| (value, value.chars().count()))
+            .collect();
+        scan_replace_masked(&self.ac, &self.first_id, &by_id, text, mask)
+    }
+
+    /// Route validated call-time values into the first-index space the
+    /// replace scans read. `replace_values` has already established that
+    /// every key belongs to this compiled pattern set.
+    fn values_by_id<'a>(&self, values: &HashMap<&'a str, &'a str>) -> Vec<&'a str> {
+        let mut by_id = vec![""; self.first_id.len()];
         for (key, value) in values {
-            // Every dict key is a compiled pattern (replace_values
-            // enforced that before this runs), so the probe always
-            // lands; the entry's first index is the slot the splice
-            // reaches for any of that pattern's automaton ids.
             if let Some(&idx) = self.first_index.get(*key) {
-                by_id[idx] = (value, value.chars().count());
+                by_id[idx] = *value;
             }
         }
-        scan_replace_masked(&self.ac, &self.first_id, &by_id, text, mask)
+        by_id
     }
 }
 

@@ -175,4 +175,5 @@ async def document_structure(
     format: Format | str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    max_cell_chars: int | None = ...,
 ) -> DocumentStructure: ...

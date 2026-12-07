@@ -853,6 +853,7 @@ def document_structure(
     format: Format | str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    max_cell_chars: int | None = None,
 ) -> DocumentStructure:
     """Extract structured document content (the full contract is in the
     native function's docstring): one report whose ``format``
@@ -865,10 +866,11 @@ def document_structure(
     the section partition, note counts, ``unreadable_parts``); xlsx: the
     worksheets (hidden/macro served, chart/dialog tabs named), the used
     range COMPUTED from the parsed cells, values as the file states them
-    (``type``-discriminated, shared strings dereferenced to full text,
-    ``t="d"`` the only date shape), formulas text+cache both labeled,
-    merges, hyperlinks, comments, defined names; html: the conversion
-    lane's own parse with the structure collector on (the nine reachable
+    (``type``-discriminated, shared strings dereferenced and bounded at
+    the per-cell text cap, ``t="d"`` the only date shape), formulas
+    text+cache both labeled, merges, hyperlinks, comments, defined
+    names; html: the conversion lane's own parse with the structure
+    collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
     ranges and url/title, table grids with spans and header flags) — the
     conversion output discarded. Entries carry container anchors, never
@@ -885,13 +887,20 @@ def document_structure(
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
     cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. The whole read+resolve+structure pass runs GIL-free."""
+    never refusing. ``max_cell_chars=`` bounds each emitted xlsx cell's
+    text in Unicode scalar values (``None`` applies the 32,768 default),
+    and the whole payload also stays inside a 64 MiB cumulative
+    emitted-text budget; a capped cell reports ``value_truncated`` and
+    either bound sets ``cell_text_truncated`` on the payload. A non-``None``
+    cap on docx/html is a ``ValueError``. The whole read+resolve+structure
+    pass runs GIL-free."""
     return _native_document_structure(
         _coerce_path(path),
         data,
         format,
         backend,
         max_bytes,
+        max_cell_chars,
     )
 
 

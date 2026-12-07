@@ -108,6 +108,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::sync::Arc;
 
 use anydoc::ConvertError as AnydocError;
 use anydoc::Format;
@@ -3301,6 +3302,81 @@ pub fn page_text_chars(
 /// own budget spend).
 pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 
+/// The default per-cell cap on emitted XLSX text, in Unicode scalar
+/// values: Excel's own in-cell limit. A workbook may repeat one large
+/// shared string across thousands of cells, and dereferencing each cell
+/// to its full text amplifies one string into a payload sized by the
+/// cell count; the cap bounds each cell, the SST memo bounds the copy,
+/// and [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] bounds the total.
+pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
+
+/// The cumulative byte budget for emitted XLSX cell text across the
+/// whole payload (all sheets): every emitted cell charges its UTF-8 text
+/// length against it in document order. When the charge would exceed the
+/// budget, cell emission stops, `entries_truncated` and
+/// `cell_text_truncated` are set, and the sheet/range/merge/hyperlink/
+/// comment/defined-name metadata stays complete — the parse has already
+/// materialized the workbook; this bounds what the payload hands on.
+pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The structure surface's caller-tuned knobs beyond the routing
+/// arguments, deliberately separate from [`ConvertOptions`]: no
+/// structure-only knob rides the conversion surface, and no
+/// conversion-only knob (a password, an element exclusion) rides this
+/// one. `Default` is the measured-safe posture: the 32 MiB input ceiling
+/// and the 32,768-scalar-value per-cell text cap.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct StructureOptions {
+    /// The engine-lane input ceiling in bytes; `None` keeps the 32 MiB
+    /// [`DEFAULT_ANYDOC_INPUT_LIMIT`] default. Same contract as
+    /// [`ConvertOptions::max_bytes`].
+    pub max_bytes: Option<usize>,
+    /// The per-cell cap on emitted XLSX text, in Unicode scalar values;
+    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Serves the xlsx row
+    /// only: a `Some` value on the docx or html rows is a `Convert`
+    /// refusal, never a silently-ignored knob.
+    pub max_cell_chars: Option<usize>,
+}
+
+impl StructureOptions {
+    /// Set the engine-lane input ceiling, in bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Set the per-cell XLSX text cap, in Unicode scalar values.
+    #[must_use]
+    pub fn with_max_cell_chars(mut self, max_cell_chars: usize) -> Self {
+        self.max_cell_chars = Some(max_cell_chars);
+        self
+    }
+}
+
+/// Validate the cell cap after format capability resolution and before any
+/// engine work. The binding uses an already-probed kind to apply the same
+/// refusal before its metered read; unresolved probes defer to the core's
+/// authoritative kind.
+pub fn validate_structure_cell_cap(
+    kind: Kind,
+    max_cell_chars: Option<usize>,
+) -> Result<(), DocumentError> {
+    if max_cell_chars == Some(0) {
+        return Err(DocumentError::Convert(
+            "max_cell_chars must be positive".into(),
+        ));
+    }
+    if max_cell_chars.is_some() && kind != Kind::Excel {
+        return Err(DocumentError::Convert(format!(
+            "max_cell_chars serves xlsx only: the resolved format is {}",
+            kind.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Which engine lane a structure surface runs on. Derived, never stored:
 /// the third routing table's one served answer per row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3310,8 +3386,8 @@ enum StructureLane {
     Html,
 }
 
-/// The structure surface's format-level refusal template (F8's first
-/// family): "document_structure cannot serve {format}: {why}" — fired for
+/// The structure surface's format-level refusal template: "document_structure
+/// cannot serve {format}: {why}" — fired for
 /// every kind refused on ALL backends, before the backend check, so a
 /// `(pdf, anydoc)` call answers the pdf refusal, never an anydoc-template
 /// message whose "use backend='auto' or 'oxide'" tail would be a lie here
@@ -3339,16 +3415,15 @@ const LEGACY_STRUCTURE_WHY: &str = "office_oxide reads {format} only through its
 
 /// The pptx row: the raw layer IS reachable (`as_pptx()`), so the message
 /// must never claim impossibility — the surface is simply not built yet
-/// (the review's ruling on open question 1: refuse in v1 with an honest
-/// message, ship in v1.5; the single `payload` getter makes a fourth
-/// variant additive later).
+/// (refused with an honest message until it ships; the single `payload`
+/// getter makes a fourth variant additive later).
 const PPTX_STRUCTURE_WHY: &str = "pptx's raw layer is reachable but its structure \
      surface is not built yet (slides/shapes/notes)";
 
 /// The ODF/rtf/epub/csv row: these formats convert fine (anydoc's
 /// whole-document markdown), but nothing exposes a parse tree: no raw
 /// layer anywhere, and "the format converts fine" is stated so the
-/// refusal is never misread as "unreadable" (the review's ruling 7).
+/// refusal is never misread as "unreadable".
 fn no_structure_surface_why(format: &str) -> String {
     format!(
         "no structure surface exists for {format}: the conversion lane's anydoc engine is \
@@ -3376,8 +3451,8 @@ fn structure_ole_refusal() -> DocumentError {
     )
 }
 
-/// The anydoc capability refusal on the SERVED office rows (F8's second
-/// family): the same shape [`anydoc_capability_refusal`] carries, with
+/// The anydoc capability refusal on the SERVED office rows: the same shape
+/// [`anydoc_capability_refusal`] carries, with
 /// this surface's own lack named. Deliberately NOT [`DocumentError::UnsupportedBackend`]:
 /// anydoc READS docx/xlsx (it is the conversion lane's engine for them),
 /// so the format-level answer would be false; this refusal answers "can
@@ -3729,6 +3804,7 @@ pub struct DocxImage {
 
 /// The XLSX structure payload.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxStructure {
     /// The worksheets, sheet order, hidden included — built from the raw
     /// layer's `worksheets` filtered to worksheet/macro kinds, each
@@ -3752,14 +3828,20 @@ pub struct XlsxStructure {
     /// own (name, error) pairs' names. Content IS partial here; the law
     /// is report-the-loss, the intact sheets served.
     pub unreadable_sheets: Vec<String>,
-    /// True when cells stopped at [`MAX_STRUCTURE_ENTRIES`] (the
-    /// marshalling bound; sheet/range/merge/name metadata above stays
-    /// complete — never a refusal).
+    /// True when cells stopped at [`MAX_STRUCTURE_ENTRIES`] or at
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] (the marshalling bounds;
+    /// sheet/range/merge/name metadata above stays complete — never a
+    /// refusal).
     pub entries_truncated: bool,
+    /// True when any emitted cell's text was capped at the per-cell
+    /// character limit, or when the cumulative text budget stopped cell
+    /// emission.
+    pub cell_text_truncated: bool,
 }
 
 /// One XLSX worksheet.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxSheet {
     /// The sheet's display name.
     pub name: String,
@@ -3796,6 +3878,7 @@ pub struct XlsxSheet {
 /// One XLSX cell: the reference, the value as the file states it (no
 /// coercion), and the formula when present.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxCell {
     /// The cell reference ("B3" — the raw `CellRef`'s own Display).
     pub reference: String,
@@ -3807,17 +3890,17 @@ pub struct XlsxCell {
     /// "boolean" | "error" | "date" | "empty"`. `date` is ONLY the
     /// `t="d"` ISO-8601 branch; the ordinary Excel date (a serial number
     /// with a date number-format) is `number` — decoding it needs the
-    /// stylesheet, which the raw layer only exposes behind `&mut self`
-    /// (`ensure_styles`), so the seam reports the value as the file
-    /// stores it and the format stays uninterpreted.
+    /// stylesheet's number formats, a surface this payload does not
+    /// interpret.
     pub kind: &'static str,
     /// The value by `kind`: number → float, boolean → bool,
     /// string/error → the string, date → the ISO-8601 string, empty →
-    /// `None`. Shared strings are DEREFERENCED (the full text, no
-    /// 32,768-char markdown-lane truncation — a disclosed divergence
-    /// from `to_markdown`'s DoS guard: the structure surface reports the
-    /// file's own value). A missing shared-string index reports `""`
-    /// (the renderer's own `unwrap_or("")`).
+    /// `None`. Text is bounded at the caller's per-cell cap
+    /// ([`StructureOptions::max_cell_chars`], [`DEFAULT_XLSX_CELL_CHARS`]
+    /// when unset): UTF-8 codepoint-boundary safe, no ellipsis, and
+    /// `value_truncated` says whether this cell's text was cut. A missing
+    /// shared-string index reports `""` (the renderer's own
+    /// `unwrap_or("")`).
     pub value: Option<XlsxScalar>,
     /// The `<f>` formula text, verbatim, when present.
     pub formula: Option<String>,
@@ -3826,6 +3909,9 @@ pub struct XlsxCell {
     /// absent reports False; a `t="e"` cell with no `<v>` parses to the
     /// empty error string and reports True (the file stated an error).
     pub has_cached_value: bool,
+    /// True when this cell's text was capped at the per-cell character
+    /// limit. Numeric, boolean and empty cells are never truncated.
+    pub value_truncated: bool,
 }
 
 /// The Python-side value a cell's `value` getter returns: bool | float |
@@ -3837,8 +3923,10 @@ pub enum XlsxScalar {
     Bool(bool),
     /// A numeric cell (dates-as-serials included — see `kind`).
     Number(f64),
-    /// A string, error, date, or dereferenced shared string.
-    Text(String),
+    /// A string, error, date, or dereferenced shared string. Shared
+    /// strings are interned once per SST index, so a string repeated
+    /// across many cells shares one allocation.
+    Text(Arc<str>),
 }
 
 /// One sheet-scoped or workbook-level defined name.
@@ -4017,8 +4105,8 @@ pub struct HtmlAnnotation {
 /// structure collector (one parse, no second opinion).
 ///
 /// The spine mirrors [`page_geometry`]'s exactly (resolve → capability
-/// table → password → max_bytes → engine doors), with the surface's own
-/// refusal order (the review's R7/R8, pinned):
+/// table → option validation → engine doors), with the surface's own
+/// refusal order (pinned):
 ///
 /// 1. `resolve` — the explicit `format=` is trusted and NEVER re-sniffed
 ///    (the conversion lane's own precedence): `format="html"` on docx
@@ -4031,11 +4119,10 @@ pub struct HtmlAnnotation {
 ///    families, the Excel-OLE union), then html's forced-backend
 ///    `UnsupportedBackend`, then the served office rows' anydoc
 ///    capability refusal.
-/// 3. the password refusal — fired for EVERY kind: no served format
-///    accepts one, so even a pdf call reaches this refusal with an
-///    unexamined password (the surface takes no `password=` parameter;
-///    the core check keeps the Rust seam honest).
-/// 4. `max_bytes == 0` → `"max_bytes must be positive"`.
+/// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
+/// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
+///    `Some` cell cap on the docx or html rows → a refusal naming the
+///    xlsx-only knob (never silently ignored).
 /// 5. the engine doors — the office legs' audit + input ceiling (the
 ///    same 32 MiB default, the same message shape, as
 ///    [`page_geometry`]'s office leg) and the html leg's input ceiling
@@ -4043,34 +4130,30 @@ pub struct HtmlAnnotation {
 ///    structure lane, which also holds the node array; 32 MiB kept, so
 ///    labeled).
 ///
+/// There is no `password` on [`StructureOptions`]: no served format
+/// accepts one, so the Rust seam cannot be handed one at all.
+///
 /// Per-format payload laws live on the payload structs
 /// ([`DocxStructure`]/[`XlsxStructure`]/[`HtmlStructure`]) and their
 /// entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and
-/// the one entry cap ([`MAX_STRUCTURE_ENTRIES`]) truncates with a marker
-/// rather than refusing.
+/// the marshalling caps ([`MAX_STRUCTURE_ENTRIES`],
+/// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]) truncate with a marker rather than
+/// refusing.
 pub fn document_structure(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
-    options: &ConvertOptions,
+    options: &StructureOptions,
 ) -> Result<StructureReport, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = structure_engine(kind, backend, &bytes)?;
-    // The password refusal fires for EVERY kind (the F25 ruling): the
-    // geometry surfaces' `kind != Kind::Pdf` guard would let a pdf call
-    // reach the engines with an unexamined password, and no format this
-    // surface serves accepts one.
-    if options.password.is_some() {
-        return Err(DocumentError::Convert(
-            "document_structure takes no password: no served format accepts one".into(),
-        ));
-    }
     if options.max_bytes.is_some_and(|limit| limit == 0) {
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
+    validate_structure_cell_cap(kind, options.max_cell_chars)?;
     // The provenance name, resolved while the bytes are still borrowed
     // (the parse below moves them): the Excel kind's container-aware
     // xls/xlsx spelling included.
@@ -4120,7 +4203,7 @@ pub fn document_structure(
                     let raw = doc.as_xlsx().ok_or_else(|| {
                         Convert("office_oxide: the xlsx parse lost its raw layer".into())
                     })?;
-                    StructurePayload::Xlsx(structure_xlsx(raw))
+                    StructurePayload::Xlsx(structure_xlsx(raw, options.max_cell_chars))
                 }
                 // structure_engine's table is total: nothing else routes here.
                 _ => {
@@ -4576,19 +4659,23 @@ fn number_format_name(format: &office_oxide::docx::NumberFormat) -> String {
 /// filter is on `Worksheet.kind`, never a zip against `workbook.sheets`),
 /// the used range computed from the parsed cells, and the cells' values
 /// as the file states them.
-fn structure_xlsx(raw: &office_oxide::xlsx::XlsxDocument) -> XlsxStructure {
+fn structure_xlsx(
+    raw: &office_oxide::xlsx::XlsxDocument,
+    max_cell_chars: Option<usize>,
+) -> XlsxStructure {
     use office_oxide::ir::SheetKind;
     let mut sheets = Vec::new();
     let mut chartsheets = Vec::new();
     let mut entries_truncated = false;
     let mut budget = MAX_STRUCTURE_ENTRIES;
+    let mut walk = XlsxTextWalk::new(raw, max_cell_chars.unwrap_or(DEFAULT_XLSX_CELL_CHARS));
     for ws in &raw.worksheets {
         match ws.kind {
             SheetKind::Chart | SheetKind::Dialog => chartsheets.push(ws.name.clone()),
             SheetKind::Worksheet | SheetKind::Macro => {
                 sheets.push(structure_sheet(
                     ws,
-                    raw,
+                    &mut walk,
                     &mut budget,
                     &mut entries_truncated,
                 ));
@@ -4620,6 +4707,89 @@ fn structure_xlsx(raw: &office_oxide::xlsx::XlsxDocument) -> XlsxStructure {
             .map(|(name, _)| name.clone())
             .collect(),
         entries_truncated,
+        cell_text_truncated: walk.cell_text_truncated,
+    }
+}
+
+/// The xlsx walk's text state, shared across every sheet: the per-cell
+/// character cap, the shared-string memo, and the cumulative emitted-text
+/// budget.
+///
+/// The memo is the fan-out bound: a string repeated across thousands of
+/// cells is capped ONCE per SST index and the resulting `Arc<str>` is
+/// cloned into every cell, so the payload holds one allocation per unique
+/// string, never one per cell. Inline strings, error strings and `t="d"`
+/// dates are each the cell's own value and are capped per cell without
+/// interning.
+struct XlsxTextWalk<'a> {
+    raw: &'a office_oxide::xlsx::XlsxDocument,
+    max_cell_chars: usize,
+    remaining_text_bytes: usize,
+    shared: HashMap<u32, (Arc<str>, bool)>,
+    /// True once the cumulative text budget stopped cell emission.
+    budget_exhausted: bool,
+    /// True when any emitted cell's text was capped, or the budget
+    /// stopped emission (`XlsxStructure::cell_text_truncated`).
+    cell_text_truncated: bool,
+}
+
+impl<'a> XlsxTextWalk<'a> {
+    fn new(raw: &'a office_oxide::xlsx::XlsxDocument, max_cell_chars: usize) -> Self {
+        Self {
+            raw,
+            max_cell_chars,
+            remaining_text_bytes: MAX_XLSX_STRUCTURE_TEXT_BYTES,
+            shared: HashMap::new(),
+            budget_exhausted: false,
+            cell_text_truncated: false,
+        }
+    }
+
+    /// One shared string, capped once at the per-cell limit and memoized
+    /// by SST index. A missing index is the renderer's own empty string.
+    fn shared_string(&mut self, index: u32) -> (Arc<str>, bool) {
+        if let Some(hit) = self.shared.get(&index) {
+            return hit.clone();
+        }
+        let text = self.raw.shared_strings.get(index).unwrap_or("");
+        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        let interned = (Arc::<str>::from(bounded), truncated);
+        self.shared.insert(index, interned.clone());
+        interned
+    }
+
+    /// A text the raw layer owns (an inline string, an error string, a
+    /// `t="d"` date): capped at the per-cell limit and copied into the
+    /// cell's own `Arc` (the raw layer keeps ownership, so the payload
+    /// cannot share it).
+    fn borrowed_text(&self, text: &str) -> (Arc<str>, bool) {
+        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        (Arc::<str>::from(bounded), truncated)
+    }
+
+    /// Charge one cell's emitted UTF-8 text against the cumulative
+    /// budget. `false` means the cell does not fit: emission stops.
+    fn charge_text(&mut self, bytes: usize) -> bool {
+        if bytes > self.remaining_text_bytes {
+            return false;
+        }
+        self.remaining_text_bytes -= bytes;
+        true
+    }
+}
+
+/// Bound `text` to `limit` Unicode scalar values: the borrowed prefix and
+/// whether anything was cut. UTF-8 codepoint-boundary safe and no
+/// ellipsis. The `len() <= limit` fast path is O(1) and exact (a byte
+/// count is never below the scalar count), so short strings are never
+/// scanned.
+fn cap_cell_text(text: &str, limit: usize) -> (&str, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    match text.char_indices().nth(limit) {
+        Some((cut, _)) => (&text[..cut], true),
+        None => (text, false),
     }
 }
 
@@ -4628,7 +4798,7 @@ fn structure_xlsx(raw: &office_oxide::xlsx::XlsxDocument) -> XlsxStructure {
 /// `truncated` flips once cells are dropped and never flips back.
 fn structure_sheet(
     ws: &office_oxide::xlsx::Worksheet,
-    raw: &office_oxide::xlsx::XlsxDocument,
+    walk: &mut XlsxTextWalk<'_>,
     budget: &mut usize,
     truncated: &mut bool,
 ) -> XlsxSheet {
@@ -4667,28 +4837,47 @@ fn structure_sheet(
     let mut cells = Vec::new();
     'outer: for row in &ws.rows {
         for cell in &row.cells {
-            if *budget == 0 {
+            if *budget == 0 || walk.budget_exhausted {
                 *truncated = true;
                 break 'outer;
             }
-            *budget -= 1;
-            let value = match &cell.value {
-                office_oxide::xlsx::CellValue::Empty => None,
-                office_oxide::xlsx::CellValue::Number(n) => Some(XlsxScalar::Number(*n)),
-                office_oxide::xlsx::CellValue::String(s) => Some(XlsxScalar::Text(s.clone())),
-                // The shared-string dereference is the structure leg's
-                // own job (the cell keeps the index at rest): the FULL
-                // text, no 32,768-char markdown-lane truncation — a
-                // disclosed divergence from the renderer's DoS guard.
-                office_oxide::xlsx::CellValue::SharedString(idx) => Some(XlsxScalar::Text(
-                    raw.shared_strings.get(*idx).unwrap_or("").to_string(),
-                )),
-                office_oxide::xlsx::CellValue::Boolean(b) => Some(XlsxScalar::Bool(*b)),
-                office_oxide::xlsx::CellValue::Error(e) => Some(XlsxScalar::Text(e.clone())),
+            let (value, value_truncated) = match &cell.value {
+                office_oxide::xlsx::CellValue::Empty => (None, false),
+                office_oxide::xlsx::CellValue::Number(n) => (Some(XlsxScalar::Number(*n)), false),
+                office_oxide::xlsx::CellValue::String(s) => {
+                    let (text, capped) = walk.borrowed_text(s);
+                    (Some(XlsxScalar::Text(text)), capped)
+                }
+                // The shared-string dereference is the structure leg's own
+                // job (the cell keeps the index at rest): capped once per
+                // SST index and shared by every referencing cell.
+                office_oxide::xlsx::CellValue::SharedString(idx) => {
+                    let (text, capped) = walk.shared_string(*idx);
+                    (Some(XlsxScalar::Text(text)), capped)
+                }
+                office_oxide::xlsx::CellValue::Boolean(b) => (Some(XlsxScalar::Bool(*b)), false),
+                office_oxide::xlsx::CellValue::Error(e) => {
+                    let (text, capped) = walk.borrowed_text(e.as_str());
+                    (Some(XlsxScalar::Text(text)), capped)
+                }
                 office_oxide::xlsx::CellValue::Date(date) => {
-                    Some(XlsxScalar::Text(date.to_iso_string()))
+                    let (text, capped) = walk.borrowed_text(&date.to_iso_string());
+                    (Some(XlsxScalar::Text(text)), capped)
                 }
             };
+            let emitted_text_bytes = match &value {
+                Some(XlsxScalar::Text(text)) => text.len(),
+                Some(XlsxScalar::Bool(_) | XlsxScalar::Number(_)) | None => 0,
+            };
+            if !walk.charge_text(emitted_text_bytes) {
+                walk.budget_exhausted = true;
+                walk.cell_text_truncated = true;
+                *truncated = true;
+                break 'outer;
+            }
+            if value_truncated {
+                walk.cell_text_truncated = true;
+            }
             let kind = match &cell.value {
                 office_oxide::xlsx::CellValue::Empty => "empty",
                 office_oxide::xlsx::CellValue::Number(_) => "number",
@@ -4697,10 +4886,12 @@ fn structure_sheet(
                 office_oxide::xlsx::CellValue::Boolean(_) => "boolean",
                 office_oxide::xlsx::CellValue::Error(_) => "error",
                 // `date` is ONLY the t="d" ISO-8601 branch: a serial
-                // number with a date number-format stays "number" (the
-                // seam cannot decode the format; see `XlsxCell::kind`).
+                // number with a date number-format stays "number" (this
+                // payload does not decode number formats; see
+                // `XlsxCell::kind`).
                 office_oxide::xlsx::CellValue::Date(_) => "date",
             };
+            *budget -= 1;
             cells.push(XlsxCell {
                 reference: cell.reference.to_string(),
                 row: cell.reference.row as usize,
@@ -4713,6 +4904,7 @@ fn structure_sheet(
                 // are the file's own statement.
                 has_cached_value: cell.formula().is_some()
                     && !matches!(cell.value, office_oxide::xlsx::CellValue::Empty),
+                value_truncated,
             });
         }
     }
@@ -9988,7 +10180,7 @@ mod tests {
             Some(name),
             None,
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap()
     }
@@ -10108,76 +10300,74 @@ mod tests {
 
     #[test]
     fn the_structure_refusal_order_is_pinned() {
-        // resolve → capability → password (EVERY kind) → max_bytes=0 →
-        // engine doors. A pdf call reaches the pdf refusal with an
-        // unexamined password (the F25 trap: the geometry surfaces'
-        // kind!=Pdf guard would let it through); max_bytes=0 never
-        // pre-empts the capability refusal.
-        let options = ConvertOptions {
-            password: Some("pw"),
-            ..Default::default()
-        };
-        let err = document_structure(b"junk".to_vec(), None, Some("pdf"), Backend::Auto, &options)
-            .unwrap_err();
-        assert!(err.to_string().contains("cannot serve pdf"), "{err}");
-        // html: served row, so the password refusal fires (the same for
-        // every kind)
-        let err = document_structure(
-            POLLUTED_HTML.as_bytes().to_vec(),
-            None,
-            Some("html"),
-            Backend::Auto,
-            &options,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "document_structure takes no password: no served format accepts one"
-        );
-        // max_bytes=0 after the capability refusal...
-        let options = ConvertOptions {
-            max_bytes: Some(0),
-            ..Default::default()
-        };
-        let err = document_structure(b"junk".to_vec(), None, Some("pdf"), Backend::Auto, &options)
-            .unwrap_err();
-        assert!(err.to_string().contains("cannot serve pdf"), "{err}");
-        // ...and after the password refusal (F25 fires for every kind)
-        let options = ConvertOptions {
-            password: Some("pw"),
-            ..Default::default()
-        };
-        let err = document_structure(
-            POLLUTED_HTML.as_bytes().to_vec(),
-            None,
-            Some("html"),
-            Backend::Auto,
-            &options,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("takes no password"), "{err}");
+        // resolve → capability → option validation → engine doors: every
+        // option refusal is sequenced after the capability refusal, so a
+        // refused format answers with its own message even when the
+        // options are nonsense.
+        for options in [
+            StructureOptions::default().with_max_bytes(0),
+            StructureOptions::default().with_max_cell_chars(0),
+        ] {
+            let err =
+                document_structure(b"junk".to_vec(), None, Some("pdf"), Backend::Auto, &options)
+                    .unwrap_err();
+            assert!(err.to_string().contains("cannot serve pdf"), "{err}");
+        }
         // max_bytes=0 alone: the probes' exact string
-        let options = ConvertOptions {
-            max_bytes: Some(0),
-            ..Default::default()
-        };
         let err = document_structure(
             POLLUTED_HTML.as_bytes().to_vec(),
             None,
             Some("html"),
             Backend::Auto,
-            &options,
+            &StructureOptions::default().with_max_bytes(0),
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "max_bytes must be positive");
+        // max_cell_chars=0 alone: the positive-value refusal
+        let err = document_structure(
+            POLLUTED_HTML.as_bytes().to_vec(),
+            None,
+            Some("html"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "max_cell_chars must be positive");
+        // a positive cell cap on a served non-xlsx row: refused, never
+        // silently ignored
+        let err = document_structure(
+            POLLUTED_HTML.as_bytes().to_vec(),
+            None,
+            Some("html"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(64),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("max_cell_chars serves xlsx only"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("html"), "{err}");
+        let err = document_structure(
+            write_docx_bytes(),
+            None,
+            Some("docx"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(64),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("max_cell_chars serves xlsx only"),
+            "{err}"
+        );
         // (pdf, anydoc): the format-level pdf refusal, never an
-        // anydoc-template message (F8's precedence pin)
+        // anydoc-template message
         let err = document_structure(
             b"junk".to_vec(),
             None,
             Some("pdf"),
             Backend::Anydoc,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot serve pdf"), "{err}");
@@ -10192,7 +10382,7 @@ mod tests {
                 Some("book.xlsx"),
                 None,
                 backend,
-                &ConvertOptions::default(),
+                &StructureOptions::default(),
             )
             .unwrap_err();
             assert!(err.to_string().contains("cannot serve xls"), "{err}");
@@ -10354,7 +10544,7 @@ mod tests {
             None,
             None,
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(matches!(err, DocumentError::UnknownFormat(_)), "{err}");
@@ -10363,7 +10553,7 @@ mod tests {
             None,
             Some("html"),
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap();
         let StructurePayload::Html(html) = report.payload else {
@@ -10378,14 +10568,14 @@ mod tests {
         // (the structure IS the conversion lane's parse, and the
         // conversion lane detects binary data and refuses — the honest
         // consequence of trusted format=, never a fabricated structure
-        // of garbage; the review's F26 premise about html5ever-recovered
-        // garbage did not survive contact with the lane's binary gate).
+        // of garbage; html5ever's recovered-garbage premise did not
+        // survive contact with the lane's binary gate).
         let err = document_structure(
             write_docx_bytes(),
             None,
             Some("html"),
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(
@@ -10402,7 +10592,7 @@ mod tests {
             None,
             Some("html"),
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap();
         assert_eq!(report.format, "html");
@@ -10414,7 +10604,7 @@ mod tests {
             None,
             Some("docx"),
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("office_oxide"), "{err}");
@@ -10634,6 +10824,326 @@ mod tests {
         );
     }
 
+    /// Escape text for a worksheet SSt/inline/error value.
+    fn xml_text(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    /// A workbook over caller-built worksheet parts, with an optional
+    /// shared-string part (referenced as index 0). Worksheets are named
+    /// `Sheet0`, `Sheet1`, … in part order.
+    fn structure_xlsx_package(sheets: &[&str], shared: Option<&str>) -> Vec<u8> {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let workbook_sheets: String = (0..sheets.len())
+            .map(|index| {
+                format!(
+                    "<sheet name=\"Sheet{index}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+                    index + 1,
+                    index + 1
+                )
+            })
+            .collect();
+        let workbook = format!(
+            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>\
+             {workbook_sheets}</sheets><definedNames>\
+             <definedName name=\"Fan\">Sheet0!$A$1</definedName></definedNames></workbook>"
+        );
+        let sheet_rels: String = (0..sheets.len())
+            .map(|index| {
+                format!(
+                    "<Relationship Id=\"rId{}\" Type=\"{R}/worksheet\" \
+                     Target=\"worksheets/sheet{index}.xml\"/>",
+                    index + 1
+                )
+            })
+            .collect();
+        let shared_rel = if shared.is_some() {
+            format!(
+                "<Relationship Id=\"rId{}\" Type=\"{R}/sharedStrings\" \
+                 Target=\"sharedStrings.xml\"/>",
+                sheets.len() + 1
+            )
+        } else {
+            String::new()
+        };
+        let workbook_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships \
+             xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+             {sheet_rels}{shared_rel}</Relationships>"
+        );
+        let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+</Types>";
+        let root_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships \
+             xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/>\
+             </Relationships>"
+        );
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            (
+                "[Content_Types].xml".to_string(),
+                content_types.as_bytes().to_vec(),
+            ),
+            ("_rels/.rels".to_string(), root_rels.as_bytes().to_vec()),
+            ("xl/workbook.xml".to_string(), workbook.as_bytes().to_vec()),
+            (
+                "xl/_rels/workbook.xml.rels".to_string(),
+                workbook_rels.as_bytes().to_vec(),
+            ),
+        ];
+        for (index, sheet) in sheets.iter().enumerate() {
+            parts.push((
+                format!("xl/worksheets/sheet{index}.xml"),
+                sheet.as_bytes().to_vec(),
+            ));
+        }
+        if let Some(shared) = shared {
+            parts.push((
+                "xl/sharedStrings.xml".to_string(),
+                shared.as_bytes().to_vec(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_slice()))
+            .collect();
+        zip_of(&refs)
+    }
+
+    /// The sheet part for a fan-out workbook: every cell references
+    /// shared string 0.
+    fn structure_xlsx_fanout_sheet(cells: usize) -> String {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rows: String = (1..=cells)
+            .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData>\
+             <mergeCells count=\"1\"><mergeCell ref=\"A1:A2\"/></mergeCells></worksheet>"
+        )
+    }
+
+    /// One shared string as the workbook's SST part.
+    fn structure_xlsx_shared_sst(shared: &str) -> String {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        format!(
+            "<?xml version=\"1.0\"?><sst xmlns=\"{M}\" count=\"1\" uniqueCount=\"1\">\
+             <si><t>{}</t></si></sst>",
+            xml_text(shared)
+        )
+    }
+
+    /// A one-sheet workbook whose `cells` cells all reference one shared
+    /// string: the SST fan-out shape.
+    fn structure_xlsx_shared_fanout(shared: &str, cells: usize) -> Vec<u8> {
+        let sheet = structure_xlsx_fanout_sheet(cells);
+        let shared = structure_xlsx_shared_sst(shared);
+        structure_xlsx_package(&[&sheet], Some(&shared))
+    }
+
+    /// A workbook carrying all three text shapes — shared string (A1),
+    /// inline string (A2), error (A3) — so the per-cell cap can be held
+    /// across every shape in one pass.
+    fn structure_xlsx_text_shapes(shared: &str, inline: &str, error: &str) -> Vec<u8> {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>\
+             <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>{}</t></is></c></row>\
+             <row r=\"3\"><c r=\"A3\" t=\"e\"><v>{}</v></c></row>\
+             </sheetData></worksheet>",
+            xml_text(inline),
+            xml_text(error)
+        );
+        let shared = structure_xlsx_shared_sst(shared);
+        structure_xlsx_package(&[&sheet], Some(&shared))
+    }
+
+    #[test]
+    fn the_xlsx_cell_text_cap_bounds_every_text_shape_at_codepoint_boundaries() {
+        // A 40,000-scalar multi-byte string in all three text shapes: the
+        // default 32,768-scalar cap cuts each on a codepoint boundary, and
+        // both truncation markers say so.
+        let long = "é".repeat(40_000);
+        let report = structure_of(
+            "text.xlsx",
+            &structure_xlsx_text_shapes(&long, &long, &long),
+        );
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.cell_text_truncated);
+        assert!(!xlsx.entries_truncated);
+        assert_eq!(xlsx.sheets[0].cells.len(), 3);
+        for cell in &xlsx.sheets[0].cells {
+            assert!(cell.value_truncated, "{}", cell.reference);
+            let Some(XlsxScalar::Text(text)) = &cell.value else {
+                panic!("{} is not text", cell.reference);
+            };
+            assert_eq!(text.chars().count(), DEFAULT_XLSX_CELL_CHARS);
+            // 'é' is two UTF-8 bytes: a byte cut would not be a codepoint
+            // boundary (and `long.starts_with` would fail).
+            assert_eq!(text.len(), DEFAULT_XLSX_CELL_CHARS * 2);
+            assert!(long.starts_with(text.as_ref()));
+        }
+        // Text inside the cap is untouched and unflagged.
+        let short = "within budget";
+        let report = structure_of(
+            "short.xlsx",
+            &structure_xlsx_text_shapes(short, short, short),
+        );
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(!xlsx.cell_text_truncated);
+        for cell in &xlsx.sheets[0].cells {
+            assert!(!cell.value_truncated, "{}", cell.reference);
+            assert_eq!(cell.value, Some(XlsxScalar::Text(short.into())));
+        }
+        // The cap counts scalar values, not bytes: a multibyte string
+        // whose byte length exceeds the cap but whose scalar count does
+        // not is within budget, so it is neither cut nor flagged.
+        let wide = "é".repeat(20_000);
+        let report = structure_of(
+            "wide.xlsx",
+            &structure_xlsx_text_shapes(&wide, &wide, &wide),
+        );
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(!xlsx.cell_text_truncated);
+        for cell in &xlsx.sheets[0].cells {
+            assert!(!cell.value_truncated, "{}", cell.reference);
+            assert_eq!(cell.value, Some(XlsxScalar::Text(wide.as_str().into())));
+        }
+    }
+
+    #[test]
+    fn the_xlsx_cell_text_cap_honours_a_positive_override() {
+        let shared = "é".repeat(100);
+        let options = StructureOptions::default().with_max_cell_chars(10);
+        let report = document_structure(
+            structure_xlsx_shared_fanout(&shared, 1),
+            Some("capped.xlsx"),
+            None,
+            Backend::Auto,
+            &options,
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let cell = &xlsx.sheets[0].cells[0];
+        assert!(cell.value_truncated);
+        let Some(XlsxScalar::Text(text)) = &cell.value else {
+            panic!("text expected");
+        };
+        assert_eq!(text.chars().count(), 10);
+        assert!(shared.starts_with(text.as_ref()));
+        assert!(xlsx.cell_text_truncated);
+    }
+
+    #[test]
+    fn a_repeated_shared_string_is_interned_once_per_sst_index() {
+        // One SST entry, four cells: every cell shares the one capped
+        // `Arc<str>`, so the fan-out costs one allocation, never four.
+        let report = structure_of(
+            "fanout.xlsx",
+            &structure_xlsx_shared_fanout("repeated label", 4),
+        );
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let texts: Vec<&Arc<str>> = xlsx.sheets[0]
+            .cells
+            .iter()
+            .filter_map(|cell| match &cell.value {
+                Some(XlsxScalar::Text(text)) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 4);
+        for text in &texts[1..] {
+            assert!(Arc::ptr_eq(texts[0], text));
+        }
+    }
+
+    #[test]
+    fn the_xlsx_text_budget_stops_emission_and_keeps_metadata() {
+        // 256 Ki four-byte scalars (1 MiB of UTF-8) across 65 cells with
+        // a 2×2^20-scalar per-cell cap: 64 cells fill the 64 MiB cumulative
+        // byte budget exactly, and the 65th's charge exceeds it — so
+        // emission stops with both markers set while metadata stays complete.
+        let shared = "🦀".repeat(256 * 1024);
+        let options = StructureOptions::default().with_max_cell_chars(2 * 1024 * 1024);
+        let report = document_structure(
+            structure_xlsx_shared_fanout(&shared, 65),
+            Some("fanout.xlsx"),
+            None,
+            Backend::Auto,
+            &options,
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.cells.len(), 64);
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.cell_text_truncated);
+        // The per-cell cap did not fire (each cell is below the scalar
+        // override); the UTF-8 byte budget alone stopped the walk.
+        assert!(sheet.cells.iter().all(|cell| !cell.value_truncated));
+        // Metadata is intact: the full computed range, the sheet name,
+        // the merged range and the defined name.
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:A65"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(64), Some(0)));
+        assert_eq!(sheet.name, "Sheet0");
+        assert_eq!(sheet.merged_cells, ["A1:A2"]);
+        assert_eq!(xlsx.defined_names.len(), 1);
+        assert_eq!(xlsx.defined_names[0].name, "Fan");
+    }
+
+    #[test]
+    fn the_xlsx_text_budget_is_shared_across_sheets() {
+        // Two sheets, 33 cells each, 1 MiB per cell: the 64 MiB budget is
+        // the whole payload's, so the first sheet emits all 33 and the
+        // second stops after 31. The second sheet still exists with its
+        // complete metadata — the budget halts emission, not the sheet
+        // walk.
+        let shared = "a".repeat(1024 * 1024);
+        let first = structure_xlsx_fanout_sheet(33);
+        let second = structure_xlsx_fanout_sheet(33);
+        let sst = structure_xlsx_shared_sst(&shared);
+        let options = StructureOptions::default().with_max_cell_chars(2 * 1024 * 1024);
+        let report = document_structure(
+            structure_xlsx_package(&[&first, &second], Some(&sst)),
+            Some("two-sheets.xlsx"),
+            None,
+            Backend::Auto,
+            &options,
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(xlsx.sheets.len(), 2);
+        assert_eq!(xlsx.sheets[0].cells.len(), 33);
+        assert_eq!(xlsx.sheets[1].cells.len(), 31);
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.cell_text_truncated);
+        assert_eq!(xlsx.sheets[1].name, "Sheet1");
+        assert_eq!(xlsx.sheets[1].used_range.as_deref(), Some("A1:A33"));
+        assert_eq!(xlsx.sheets[1].merged_cells, ["A1:A2"]);
+    }
+
     #[test]
     fn the_entry_cap_truncates_with_a_marker() {
         // The cap boundary, measured through the real reader: 199,999
@@ -10684,6 +11194,8 @@ mod tests {
             assert_eq!(xlsx.sheets.len(), 1, "{count}");
             assert_eq!(xlsx.sheets[0].cells.len(), expected, "{count}");
             assert_eq!(xlsx.entries_truncated, truncated, "{count}");
+            // the entry cap is not a text bound: numeric cells carry no text
+            assert!(!xlsx.cell_text_truncated, "{count}");
             // the metadata stays complete past the cap: the used range is
             // the FULL computed range even when cells were dropped
             let sheet = &xlsx.sheets[0];
@@ -10711,7 +11223,7 @@ mod tests {
             Some("big.docx"),
             None,
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(
@@ -10726,7 +11238,7 @@ mod tests {
             Some("bomb.docx"),
             None,
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default(),
         )
         .unwrap_err();
         assert!(
