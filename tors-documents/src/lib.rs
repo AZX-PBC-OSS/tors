@@ -3625,9 +3625,9 @@ impl TextChar {
 ///   cells (styled-empty cells included; the declared `<dimension>` rides
 ///   beside it for provenance), the cells with values AS THE FILE STATES
 ///   THEM (`type`-discriminated bool | float | str | None, shared strings
-///   dereferenced and bounded at the per-cell text cap, `t="d"` the only
-///   date shape),
-///   formula text + cached value both labeled, merged ranges, sheet
+///   dereferenced and bounded at the per-cell text cap), numeric temporal
+///   number formats decoded to strict ISO-8601 with `raw_serial` and format
+///   provenance, formula text + cached value both labeled, merged ranges, sheet
 ///   hyperlinks (href/anchor split), comments, and defined names.
 /// - **html** (`HtmlStructure`): the conversion lane's own parse run once
 ///   with the structure collector on (no second parser, no second
@@ -3988,6 +3988,23 @@ fn option_float_repr(value: Option<f32>) -> String {
     }
 }
 
+fn option_float64_repr(value: Option<f64>) -> String {
+    match value {
+        Some(number) => format!("{number:?}"),
+        None => "None".to_string(),
+    }
+}
+
+/// `text_preview_repr` for an optional field: a number-format code is
+/// already capped at 255 scalar values, but the preview keeps `repr` a shape
+/// rather than a payload.
+fn option_text_preview_repr(value: Option<&str>) -> String {
+    match value {
+        Some(text) => text_preview_repr(text),
+        None => "None".to_string(),
+    }
+}
+
 fn docx_cell_repr(cell: &documents_impl::DocxCell) -> String {
     format!(
         "DocxCell(row={}, col={}, text={:?}, row_span={}, col_span={})",
@@ -4045,7 +4062,7 @@ fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
 
 fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
     format!(
-        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, value_truncated={})",
+        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={})",
         cell.reference,
         cell.row,
         cell.col,
@@ -4053,6 +4070,9 @@ fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
         xlsx_scalar_repr(cell.value.as_ref()),
         option_str_repr(cell.formula.as_deref()),
         cell.has_cached_value,
+        option_float64_repr(cell.raw_serial),
+        option_match_repr(cell.number_format_id),
+        option_text_preview_repr(cell.number_format.as_deref()),
         cell.value_truncated,
     )
 }
@@ -4116,7 +4136,7 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
 
 fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, cell_text_truncated={})",
+        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, cell_text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
         xlsx.chartsheets,
         structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
@@ -4124,6 +4144,7 @@ fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
         xlsx.unreadable_sheets,
         xlsx.entries_truncated,
         xlsx.cell_text_truncated,
+        xlsx.number_format_omitted,
     )
 }
 
@@ -4666,7 +4687,15 @@ impl XlsxStructure {
         self.inner.cell_text_truncated
     }
 
-    /// Structural equality (all seven fields).
+    /// True when a number format's code exceeded
+    /// `MAX_XLSX_NUMBER_FORMAT_CHARS` (255) and was omitted: the cells that
+    /// named it stay non-temporal with `number_format=None`.
+    #[getter]
+    fn number_format_omitted(&self) -> bool {
+        self.inner.number_format_omitted
+    }
+
+    /// Structural equality (all eight fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -4804,18 +4833,21 @@ impl XlsxCell {
         self.inner.col
     }
 
-    /// `"number" | "string" | "boolean" | "error" | "date" | "empty"` —
-    /// `date` is ONLY the `t="d"` ISO-8601 branch (a serial number with
-    /// a date format stays `"number"`: this payload does not interpret
-    /// number formats).
+    /// `"number" | "string" | "boolean" | "error" | "date" |
+    /// "datetime" | "time" | "duration" | "empty"`. A numeric cell whose
+    /// number format is a date, datetime, time or elapsed-duration format
+    /// is decoded to its ISO-8601 value; a serial Excel cannot represent
+    /// keeps its declared kind with `value=None` and `raw_serial` set.
     #[getter]
     #[pyo3(name = "type")]
     fn cell_type(&self) -> &str {
         self.inner.kind
     }
 
-    /// The value by `type`: bool | float | str | None (text is bounded
-    /// at the per-cell cap; `value_truncated` says whether it was cut).
+    /// The value by `type`: bool | float | str | None — a decoded temporal
+    /// cell carries its ISO-8601 string. Text is bounded at the per-cell
+    /// cap (`value_truncated` says whether it was cut); temporal values are
+    /// bounded by construction.
     #[getter]
     fn value(&self, py: Python<'_>) -> Py<PyAny> {
         match &self.inner.value {
@@ -4847,14 +4879,38 @@ impl XlsxCell {
         self.inner.has_cached_value
     }
 
+    /// The numeric value exactly as the file stores it, on a numeric cell
+    /// whose number format decoded as temporal (an invalid serial
+    /// included); `None` everywhere else.
+    #[getter]
+    fn raw_serial(&self) -> Option<f64> {
+        self.inner.raw_serial
+    }
+
+    /// The effective number-format id from the stylesheet; `None` when
+    /// unstyled or the unoverridden General format.
+    #[getter]
+    fn number_format_id(&self) -> Option<u32> {
+        self.inner.number_format_id
+    }
+
+    /// The effective number-format code (canonical built-in or
+    /// workbook-declared, at most 255 scalar values); `None` when unstyled,
+    /// General, omitted for size, or a locale built-in whose canonical text
+    /// the engine does not carry.
+    #[getter]
+    fn number_format(&self) -> Option<String> {
+        self.inner.number_format.as_deref().map(str::to_string)
+    }
+
     /// True when this cell's text was capped at the per-cell character
-    /// limit.
+    /// limit; numeric, boolean, temporal and empty cells are never cut.
     #[getter]
     fn value_truncated(&self) -> bool {
         self.inner.value_truncated
     }
 
-    /// Structural equality (all eight fields).
+    /// Structural equality (all eleven fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }

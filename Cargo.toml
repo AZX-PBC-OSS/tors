@@ -386,7 +386,11 @@ full = [
 # here rather than inherited from `redaction`: `documents_impl`'s in-band
 # marker scans and `html_impl` (which `gfm_strip_impl` unescapes through)
 # need it, and this feature must build on its own
-# (`cargo check --no-default-features --features documents`).
+# (`cargo check --no-default-features --features documents`). `jiff` is the
+# xlsx temporal decoder's calendar authority (`structure_xlsx`'s numFmt
+# date/time/duration math): the same already-locked crate the json_repair
+# surface uses, so promoting it to this feature adds no package to any
+# lockfile.
 documents = [
     "dep:pdf_oxide",
     "dep:anydoc",
@@ -395,6 +399,7 @@ documents = [
     "dep:html5ever",
     "dep:flate2",
     "dep:memchr",
+    "dep:jiff",
 ]
 
 # Host-only test/bench dependencies. Under a wasm target's cfg this dev tree

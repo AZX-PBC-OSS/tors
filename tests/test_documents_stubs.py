@@ -621,6 +621,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "unreadable_sheets",
             "entries_truncated",
             "cell_text_truncated",
+            "number_format_omitted",
         ],
         "XlsxSheet": [
             "name",
@@ -642,6 +643,9 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "value",
             "formula",
             "has_cached_value",
+            "raw_serial",
+            "number_format_id",
+            "number_format",
             "value_truncated",
         ],
         "XlsxDefinedName": [

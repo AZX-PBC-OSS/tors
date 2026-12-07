@@ -31,7 +31,11 @@ import peak_rss
 import pytest
 from tors_documents import to_text
 
-from documents import ENGINES_CORPUS, generate_xlsx_shared_text
+from documents import (
+    ENGINES_CORPUS,
+    generate_xlsx_oversized_format,
+    generate_xlsx_shared_text,
+)
 
 
 def _run_subprocess(
@@ -892,4 +896,54 @@ class TestXlsxTextFanoutStaysBounded:
             f"the shared-string fan-out reached {peak} kB peak RSS (measured "
             f"pre-fix: ~800 MiB from one uncapped clone per cell); the per-cell "
             f"cap and SST interning must keep the payload bounded:\n{report}"
+        )
+
+
+_XLSX_OVERSIZED_FORMAT_CHILD = r"""
+import sys, time
+from tors_documents import document_structure
+
+data = open(sys.argv[1], "rb").read()
+t0 = time.perf_counter()
+report = document_structure(data=data)
+cell = report.payload.sheets[0].cells[0]
+elapsed = time.perf_counter() - t0
+try:
+    hwm = next(l for l in open("/proc/self/status") if l.startswith("VmHWM"))
+    hwm_kb, source = int(hwm.split()[1]), "VmHWM"
+except OSError:
+    import resource
+    hwm_kb, source = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "ru_maxrss"
+print(
+    f"type={cell.type} number_format={cell.number_format!r} "
+    f"omitted={report.payload.number_format_omitted} "
+    f"elapsed={elapsed:.3f}s hwm={hwm_kb} kB source={source}"
+)
+"""
+
+# The omitted code never reaches the payload; the bound only has to cover
+# the engine's own parse of the 5 MiB attribute plus interpreter overhead.
+_XLSX_OVERSIZED_FORMAT_RSS_CAP_KB = 200_000
+
+
+class TestXlsxOversizedFormatStaysBounded:
+    """A multi-megabyte ``formatCode`` is hostile input: the O(255) cap
+    check must omit it without copying it into the payload or classifying
+    the whole string, and the cell stays a plain number."""
+
+    def test_5mib_format_code_is_omitted_with_bounded_memory(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "oversized.xlsx"
+        path.write_bytes(generate_xlsx_oversized_format())
+        done = _run_subprocess(_XLSX_OVERSIZED_FORMAT_CHILD, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode == 0, f"the oversized-format workbook failed:\n{report}"
+        assert "type=number" in done.stdout, report
+        assert "number_format=None" in done.stdout, report
+        assert "omitted=True" in done.stdout, report
+        peak = _hwm_kb(done.stdout)
+        assert peak < _XLSX_OVERSIZED_FORMAT_RSS_CAP_KB, (
+            f"the 5 MiB formatCode reached {peak} kB peak RSS; the cap check "
+            f"must omit it rather than copy or classify the whole string:\n{report}"
         )

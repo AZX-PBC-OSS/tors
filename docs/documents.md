@@ -705,9 +705,11 @@ The surface-wide laws:
   bounded on the payload side. `max_cell_chars` caps each emitted cell's
   text in Unicode scalar values on UTF-8 codepoint boundaries with no
   ellipsis (`None` applies `DEFAULT_XLSX_CELL_CHARS`, 32,768 — Excel's own
-  in-cell limit; a positive `int` overrides it), and the whole payload
-  additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB) of
-  cumulatively emitted cell text in sheet order. A capped cell reports
+  in-cell limit; a positive `int` overrides it; decoded ISO-8601 temporal
+  values are bounded by construction and are never cut), and the whole
+  payload additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`
+  (64 MiB) of cumulatively emitted cell text in sheet order. A capped cell
+  reports
   `value_truncated: true`; either bound sets
   `cell_text_truncated: true` on the payload. When the cumulative budget
   trips, cell emission stops (the same truncate-with-marker rule as the
@@ -750,15 +752,41 @@ Per-format disclosures a consumer should read before relying on the fields:
   information; `kind` alone discriminates). Table `vMerge` continue cells
   are emitted as their own cells (inside the Restart span they continue);
   a table block's own `text` is `""` (the cells carry it).
-- **xlsx values.** The value is the file's own, discriminated by `type`,
-  never coerced: `number`/`string`/`boolean`/`error`/`empty` plus `date` —
-  and `date` is ONLY the `t="d"` ISO-8601 branch: an ordinary Excel date
-  (a serial number with a date number-format) reports `number`; this
-  payload does not interpret number formats. String, error and date text
-  is bounded at the per-cell cap (32,768 scalar values by default, see
-  `max_cell_chars`), and `value_truncated` says whether that cell's text
-  was cut. Formulas report text and cached value both, labeled
-  (`formula` + `has_cached_value`). The used range is COMPUTED
+- **xlsx values.** The value is discriminated by `type`, never
+  coerced: `number`/`string`/`boolean`/`error`/`empty` plus the temporal
+  values `date`/`datetime`/`time`/`duration`. A numeric cell whose
+  number format is a date, datetime, time, or elapsed-duration format is
+  decoded in place: the date system (`date1904`) and the stylesheet's
+  number formats are honoured, the value is strict ISO-8601
+  (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
+  duration like `PT36H30M` / `-PT12H`; fractional seconds are
+  ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides
+  `raw_serial`. Provenance rides every styled cell: `number_format_id`
+  and `number_format` (the effective `<numFmt>` code, canonical built-in
+  or workbook-declared; a locale built-in whose canonical text is not
+  carried — 27–36/50–58 — reports its id and classification with
+  `number_format=None`, and size omission is reported separately on
+  `number_format_omitted`). A serial Excel cannot represent — the phantom
+  1900-02-29, a negative date, a date past 9999-12-31, a time at or past
+  24:00, a non-finite `<v>` — keeps its declared `type` with `value: None`
+  and `raw_serial` set (non-finite values surface as the file states
+  them). `t="d"` cells are re-normalized to the same strict
+  ISO spelling (the raw layer's own display uses a space and drops
+  milliseconds). Number-format classification is conservative: currency,
+  percentage, scientific, text-placeholder, and literal-suffix codes are
+  never temporal, each `positive;negative;zero` section is classified
+  separately (so `0.00;[Red]yyyy-mm-dd` decodes only the negative sign),
+  and a comparison-conditioned format is rejected rather than guessed
+  at. A `formatCode` past 255 scalar values is omitted (`number_format:
+  None`, `XlsxStructure.number_format_omitted: true`) and its cells stay
+  non-temporal. String and error text is bounded at the
+  per-cell cap (32,768 scalar values by default, see `max_cell_chars`),
+  and `value_truncated` says whether that cell's text was cut; decoded
+  ISO-8601 temporal values (serial-decoded and `t="d"`) are bounded by
+  construction and are never
+  cut. Formulas report text and cached value both, labeled (`formula` +
+  `has_cached_value`), and a cached numeric result decodes through the
+  same number-format path. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
   `<dimension>` rides beside it for provenance, never as the source.
 - **html.** The node kinds are the NINE the live collector emits

@@ -1488,7 +1488,7 @@ class DocxImage:
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
     layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets. ``==`` is structural (all seven fields)."""
+    unreadable sheets. ``==`` is structural (all eight fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -1518,6 +1518,11 @@ class XlsxStructure:
     def cell_text_truncated(self) -> bool:
         """True when any emitted cell's text was capped at the per-cell
         character limit, or the cumulative text budget stopped emission."""
+    @property
+    def number_format_omitted(self) -> bool:
+        """True when a number format's code exceeded 255 scalar values
+        and was omitted: the cells that named it stay non-temporal with
+        ``number_format=None``."""
 
 class XlsxSheet:
     """One xlsx worksheet; ``==`` is structural (all ten fields)."""
@@ -1560,7 +1565,7 @@ class XlsxSheet:
 
 class XlsxCell:
     """One xlsx cell: the value AS THE FILE STATES IT, discriminated by
-    ``type``, never coerced; ``==`` is structural (all eight fields)."""
+    ``type``, never coerced; ``==`` is structural (all eleven fields)."""
     @property
     def ref(self) -> str:
         """The cell reference ("B3")."""
@@ -1573,17 +1578,22 @@ class XlsxCell:
     @property
     def type(self) -> str:
         """``"number" | "string" | "boolean" | "error" | "date" |
-        "empty"`` — ``date`` is ONLY the ``t="d"`` ISO-8601 branch (a
-        serial number with a date number-format stays ``"number"``: this
-        payload does not interpret number formats)."""
+        "datetime" | "time" | "duration" | "empty"``. A numeric cell
+        whose number format is a date, datetime, time or elapsed-duration
+        format is decoded to a strict ISO-8601 value; a serial Excel
+        cannot represent (the phantom 1900-02-29, a negative date, a date
+        past 9999-12-31) keeps its declared kind with ``value=None`` and
+        ``raw_serial`` set."""
     @property
     def value(self) -> bool | float | str | None:
         """The value by ``type``: number -> float, boolean -> bool,
-        string/error -> str, date -> the ISO string, empty -> None.
-        Text is bounded at the per-cell cap (``max_cell_chars=``; 32,768
-        Unicode scalar values when unset): UTF-8 codepoint-boundary safe,
-        no ellipsis, and ``value_truncated`` says whether this cell's
-        text was cut."""
+        string/error -> str, a decoded temporal cell -> the ISO-8601
+        string, empty -> None. Text is bounded at the per-cell cap
+        (``max_cell_chars=``; 32,768 Unicode scalar values when unset):
+        UTF-8 codepoint-boundary safe, no ellipsis, and
+        ``value_truncated`` says whether this cell's text was cut.
+        ISO-8601 temporal values are bounded by construction and are
+        never cut."""
     @property
     def formula(self) -> str | None:
         """The ``<f>`` formula text, verbatim."""
@@ -1594,10 +1604,30 @@ class XlsxCell:
         ``t="e"`` cell with no ``<v>`` parses to the empty error string
         and reports True)."""
     @property
+    def raw_serial(self) -> float | None:
+        """The numeric value exactly as the file stores it, on a numeric
+        cell whose number format decoded as temporal (a refused or
+        non-finite serial included, so ``<v>NaN</v>`` surfaces as NaN);
+        ``None`` everywhere else."""
+    @property
+    def number_format_id(self) -> int | None:
+        """The effective number-format id from the stylesheet (one-level
+        ``cellStyleXfs`` fallback included); ``None`` when unstyled or the
+        unoverridden General format."""
+    @property
+    def number_format(self) -> str | None:
+        """The effective number-format code (canonical built-in or
+        workbook-declared, at most 255 scalar values); ``None`` when
+        unstyled, General, omitted for size (see
+        ``XlsxStructure.number_format_omitted``), or a built-in id whose
+        canonical code text is not carried (the locale 27–36 and 50–58
+        formats, where ``number_format_id`` and the classification are
+        still reported)."""
+    @property
     def value_truncated(self) -> bool:
         """True when this cell's text was capped at the per-cell
-        character limit (numeric, boolean and empty cells are never
-        truncated)."""
+        character limit (numeric, boolean, temporal and empty cells are
+        never truncated)."""
 
 class XlsxDefinedName:
     """One defined name; ``==`` is structural (all five fields)."""
@@ -1799,8 +1829,10 @@ def document_structure(
     served, chart/dialog tabs named), the used range COMPUTED from the
     parsed cells, values as the file states them (``type``-discriminated,
     shared strings dereferenced and bounded at the per-cell text cap,
-    ``t="d"`` the only date shape), formulas text+cache both labeled,
-    merges, hyperlinks, comments, defined names; html: the conversion lane's own parse with
+    numeric date/datetime/time/duration number formats decoded to strict
+    ISO-8601 with ``raw_serial`` and format provenance), formulas
+    text+cache both labeled, merges, hyperlinks, comments, defined names;
+    html: the conversion lane's own parse with
     the structure collector on (the nine reachable node kinds, heading id
     attributes, link annotations with byte ranges, table grids with
     spans/header flags) — the conversion output discarded. Entries carry
@@ -1822,5 +1854,6 @@ def document_structure(
     and the whole payload also stays inside a 64 MiB cumulative
     emitted-text budget; a capped cell reports ``value_truncated`` and
     either bound sets ``cell_text_truncated`` on the payload. A non-``None``
-    cap on docx/html is a ``ValueError``. The whole read+resolve+structure
-    pass runs GIL-free."""
+    cap on docx/html is a ``ValueError``. A number-format code past 255
+    scalar values is omitted, reported on ``number_format_omitted``. The
+    whole read+resolve+structure pass runs GIL-free."""

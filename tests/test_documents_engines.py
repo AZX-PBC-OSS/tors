@@ -129,8 +129,12 @@ from documents import (
     generate_xlsx_chart,
     generate_xlsx_damaged,
     generate_xlsx_macro,
+    generate_xlsx_oversized_format,
     generate_xlsx_shared_text,
     generate_xlsx_structure,
+    generate_xlsx_temporal,
+    generate_xlsx_temporal_1904,
+    generate_xlsx_temporal_formats,
     generate_xlsx_text_shapes,
 )
 from loop_harness import assert_bounded
@@ -5815,7 +5819,7 @@ class TestDocumentStructure:
         assert (by_ref["B1"].type, by_ref["B1"].value) == ("number", 3.5)
         assert (by_ref["C1"].type, by_ref["C1"].value) == ("boolean", True)
         assert (by_ref["B2"].type, by_ref["B2"].value) == ("error", "#REF!")
-        # t="d" is the ONLY date shape
+        # An ISO date cell keeps its date value.
         assert (by_ref["C2"].type, by_ref["C2"].value) == ("date", "2026-01-02")
         # a styled-but-empty cell is present
         assert (by_ref["D1"].type, by_ref["D1"].value) == ("empty", None)
@@ -5969,6 +5973,153 @@ class TestDocumentStructure:
         assert len(cell_repr) < 1_000
         assert "value_truncated=true" in cell_repr
         assert "cell_text_truncated=true" in repr(report.payload)
+
+    def test_xlsx_temporal_number_formats_decode_real_workbook_serials(self) -> None:
+        """An openpyxl-authored workbook carries the serials and formats a
+        real writer produces: date, datetime with milliseconds, time,
+        elapsed duration, a date formatted `m/d/yyyy`, a formatted number, an
+        unstyled number, and a date-formatted text cell. Each decodes to
+        strict ISO-8601 with ``raw_serial`` and format provenance, or stays
+        as the file states it when no temporal format applies."""
+        report = document_structure(data=generate_xlsx_temporal())
+        assert report.format == "xlsx"
+        xlsx = report.payload
+        assert xlsx.number_format_omitted is False
+        by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
+
+        a1 = by_ref["A1"]
+        assert (a1.type, a1.value) == ("date", "2026-01-02")
+        assert a1.raw_serial == 46024.0
+        assert a1.number_format == "yyyy-mm-dd"
+        assert a1.number_format_id is not None
+        # the repr carries the provenance without dumping the whole code
+        assert "raw_serial=46024.0" in repr(a1)
+        assert 'number_format="yyyy-mm-dd"' in repr(a1)
+
+        a2 = by_ref["A2"]
+        assert (a2.type, a2.value) == ("datetime", "2026-01-02T03:04:05.12")
+        assert a2.raw_serial == pytest.approx(46024.12783703703)
+
+        a3 = by_ref["A3"]
+        assert (a3.type, a3.value) == ("time", "12:30:15")
+        assert a3.raw_serial == pytest.approx(0.5210069444444444)
+        assert (a3.number_format_id, a3.number_format) == (21, "h:mm:ss")
+
+        a4 = by_ref["A4"]
+        assert (a4.type, a4.value) == ("duration", "PT36H30M")
+        assert a4.number_format == "[hh]:mm:ss"
+        assert a4.number_format_id is not None
+
+        a5 = by_ref["A5"]
+        assert (a5.type, a5.value) == ("date", "2026-01-15")
+        assert a5.number_format == "m/d/yyyy"
+        assert a5.number_format_id is not None
+
+        a6 = by_ref["A6"]
+        assert (a6.type, a6.value, a6.raw_serial) == ("number", 46037.5, None)
+        assert a6.number_format == "0.00"
+        assert a6.number_format_id is not None
+
+        a7 = by_ref["A7"]
+        assert (a7.type, a7.value) == ("number", 3.5)
+        assert (a7.raw_serial, a7.number_format_id, a7.number_format) == (None, None, None)
+
+        a8 = by_ref["A8"]
+        assert (a8.type, a8.value) == ("string", "2026-01-02")
+        assert a8.number_format == "yyyy-mm-dd"
+        assert a8.raw_serial is None
+
+        # the async spelling carries the same decoded payload
+        from tors_documents import aio as payload_aio
+
+        awaited = asyncio.run(payload_aio.document_structure(data=generate_xlsx_temporal()))
+        awaited_a1 = {cell.ref: cell for cell in awaited.payload.sheets[0].cells}["A1"]
+        assert (awaited_a1.type, awaited_a1.value, awaited_a1.raw_serial) == (
+            "date",
+            "2026-01-02",
+            46024.0,
+        )
+
+    def test_xlsx_temporal_values_survive_the_cell_text_cap(self) -> None:
+        """ISO values are bounded by construction, not cut into invalid
+        strings by ``max_cell_chars``; ordinary text still honors the cap."""
+        xlsx = document_structure(data=generate_xlsx_temporal(), max_cell_chars=1).payload
+        by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
+        assert by_ref["A2"].value == "2026-01-02T03:04:05.12"
+        assert by_ref["A2"].value_truncated is False
+        assert (by_ref["A8"].value, by_ref["A8"].value_truncated) == ("2", True)
+
+        iso = document_structure(data=generate_xlsx_temporal_formats(), max_cell_chars=1).payload
+        iso_cell = {cell.ref: cell for cell in iso.sheets[0].cells}["A5"]
+        assert iso_cell.value == "2026-01-02T03:04:05.12"
+        assert iso_cell.value_truncated is False
+
+    def test_xlsx_temporal_decode_honours_the_1904_date_system(self) -> None:
+        """The Mac calendar's epoch workbook: serial 44562 is 2026-01-02 and
+        serial 0 is 1904-01-01, with no leap-bug adjustment."""
+        xlsx = document_structure(data=generate_xlsx_temporal_1904()).payload
+        assert xlsx.date1904 is True
+        by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
+        assert (by_ref["A1"].type, by_ref["A1"].value) == ("date", "2026-01-02")
+        assert by_ref["A1"].raw_serial == 44562.0
+        assert (by_ref["A2"].type, by_ref["A2"].value) == ("date", "1904-01-01")
+        assert by_ref["A2"].raw_serial == 0.0
+
+    def test_xlsx_temporal_style_paths_and_formula_cache_decode(self) -> None:
+        """The style and formula paths a writer cannot express directly:
+        one-level ``cellStyleXfs`` inheritance, a built-in id override, a
+        cached formula date, an uncached formula, ``t="d"`` with
+        milliseconds, and a mixed positive/negative format picked by
+        sign."""
+        xlsx = document_structure(data=generate_xlsx_temporal_formats()).payload
+        assert xlsx.number_format_omitted is False
+        by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
+
+        a1 = by_ref["A1"]
+        assert (a1.type, a1.value) == ("date", "2026-01-15")
+        assert (a1.number_format_id, a1.number_format) == (14, "m/d/yyyy")
+
+        # The workbook redefines built-in 22 as 0.00, so the override wins
+        # over the built-in datetime meaning.
+        a2 = by_ref["A2"]
+        assert (a2.type, a2.value) == ("number", 46037.0)
+        assert a2.raw_serial is None
+        assert (a2.number_format_id, a2.number_format) == (22, "0.00")
+
+        a3 = by_ref["A3"]
+        assert (a3.type, a3.value) == ("date", "2026-01-15")
+        assert a3.formula == "DATE(2026,1,15)"
+        assert a3.has_cached_value is True
+        assert a3.raw_serial == 46037.0
+
+        a4 = by_ref["A4"]
+        assert (a4.type, a4.value, a4.raw_serial) == ("empty", None, None)
+        assert a4.formula == "TODAY()"
+        assert a4.has_cached_value is False
+
+        a5 = by_ref["A5"]
+        assert (a5.type, a5.value) == ("datetime", "2026-01-02T03:04:05.12")
+        assert a5.raw_serial is None
+        assert (by_ref["A6"].type, by_ref["A6"].value) == ("date", "2026-01-02")
+
+        assert (by_ref["A7"].type, by_ref["A7"].raw_serial) == ("number", None)
+        a8 = by_ref["A8"]
+        assert (a8.type, a8.value) == ("date", None)
+        assert a8.raw_serial == -3.5
+
+    def test_xlsx_oversized_number_format_is_omitted_not_copied(self) -> None:
+        """A hostile 5 MiB ``formatCode`` is omitted after the O(255) cap
+        check: the cell stays a non-temporal number, no code text reaches
+        the payload or the repr, and the loss is reported."""
+        report = document_structure(data=generate_xlsx_oversized_format())
+        xlsx = report.payload
+        assert xlsx.number_format_omitted is True
+        cell = xlsx.sheets[0].cells[0]
+        assert (cell.type, cell.value, cell.raw_serial) == ("number", 46037.0, None)
+        assert cell.number_format is None
+        assert cell.number_format_id == 164
+        assert "yyyy" not in repr(cell)
+        assert "number_format_omitted=true" in repr(xlsx)
 
     def test_xlsx_macro_sheet_is_served_and_the_chart_fixture_pins_the_kind_filter(
         self,

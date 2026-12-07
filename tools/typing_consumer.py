@@ -166,9 +166,14 @@ structure: tors.documents.DocumentStructure = tors.documents.document_structure(
 assert isinstance(structure.payload, tors.documents.HtmlStructure)
 if isinstance(structure.payload, tors.documents.XlsxStructure):
     assert structure.payload.cell_text_truncated
-    assert all(
-        cell.value_truncated for sheet in structure.payload.sheets for cell in sheet.cells
-    )
+    assert not structure.payload.number_format_omitted
+    for sheet in structure.payload.sheets:
+        for cell in sheet.cells:
+            serial: float | None = cell.raw_serial
+            format_id: int | None = cell.number_format_id
+            format_code: str | None = cell.number_format
+            assert serial is None and format_id is None and format_code is None
+            assert cell.value_truncated
 
 
 async def _consume_aio() -> None:

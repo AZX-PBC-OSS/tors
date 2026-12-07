@@ -11042,8 +11042,10 @@ section](documents.md#document-structure) of
   used range COMPUTED from the parsed cells (styled-empty cells included;
   the declared `<dimension>` rides beside it for provenance), values AS
   THE FILE STATES THEM (`type`-discriminated `bool | float | str | None`,
-  shared strings dereferenced and bounded at the per-cell text cap,
-  `t="d"` the only date shape), formulas text+cache both labeled, merged
+  shared strings dereferenced and bounded at the per-cell text cap),
+  numeric date/datetime/time/duration number formats decoded in place to
+  strict ISO-8601 with `raw_serial` and `number_format_id` /
+  `number_format` provenance, formulas text+cache both labeled, merged
   ranges, sheet hyperlinks, comments, defined names.
 - **html**: the conversion lane's own parse run once with the structure
   collector on — the flat node array (the NINE reachable kinds, parents
@@ -11068,12 +11070,15 @@ xlsx cells, html nodes and their grid cells — a cell is an entry object)
 that truncates with `entries_truncated` (metadata stays complete; the
 kept prefix keeps the reading-order invariants), never refusing.
 `max_cell_chars=` bounds each emitted xlsx cell's text in Unicode scalar
-values (`None` applies the 32,768 default) and the whole payload also
+values (`None` applies the 32,768 default; decoded ISO-8601 temporal
+values are bounded by construction and never cut) and the whole payload also
 stays inside a 64 MiB cumulative emitted-text budget; a capped cell
 reports `value_truncated`, either bound sets `cell_text_truncated` (and
 the budget stopping emission sets `entries_truncated` as well), and a
 non-`None` cap on a docx or html row is a `ValueError` (never silently
-ignored). `format=` is trusted and never re-sniffed — the fix-it is
+ignored). A number-format code past 255 scalar values is omitted and
+reported on `number_format_omitted`, never truncated mid-token.
+`format=` is trusted and never re-sniffed — the fix-it is
 [`sniff`](#torsdocumentssniff).
 
 ```python
@@ -11178,15 +11183,17 @@ when not positive — an undeclared extent is 0), `inline: bool`,
 
 ## `tors.documents.XlsxStructure`
 
-The xlsx payload; `==` is structural (all seven fields). Attributes:
+The xlsx payload; `==` is structural (all eight fields). Attributes:
 `sheets: list[XlsxSheet]` (kind-filtered from the raw layer's own
 worksheet list — hidden and macro sheets served, never zip'd against
 `workbook.sheets`), `chartsheets: list[str]` (the chart/dialog tab
 names), `defined_names: list[XlsxDefinedName]`, `date1904: bool`,
 `unreadable_sheets: list[str]`, `entries_truncated: bool` (the entry cap
-or the cumulative text budget stopped cell emission), and
+or the cumulative text budget stopped cell emission),
 `cell_text_truncated: bool` (any emitted cell's text was capped, or the
-text budget stopped emission).
+text budget stopped emission), and `number_format_omitted: bool` (a
+number format's code exceeded 255 scalar values and was omitted; its
+cells stay non-temporal with `number_format=None`).
 
 ## `tors.documents.XlsxSheet`
 
@@ -11202,19 +11209,31 @@ numeric bounds; `None` for an empty sheet), `cells: list[XlsxCell]`
 
 ## `tors.documents.XlsxCell`
 
-One xlsx cell; `==` is structural (all eight fields). Attributes:
+One xlsx cell; `==` is structural (all eleven fields). Attributes:
 `ref: str` ("B3"), `row: int` / `col: int` (0-based), `type: str`
-(`"number" | "string" | "boolean" | "error" | "date" | "empty"` —
-`date` is ONLY the `t="d"` ISO-8601 branch; a serial number with a date
-number-format stays `"number"`, this payload does not interpret number
-formats), `value: bool | float | str | None` (the file's own value,
-discriminated by `type`, never coerced; text is bounded at the per-cell
-cap — 32,768 Unicode scalar values by default — on codepoint boundaries
-with no ellipsis), `formula: str | None` (the `<f>` text, verbatim),
-`has_cached_value: bool` (a formula whose cached `<v>` is absent reports
-False; a `t="e"` cell with no `<v>` parses to the empty error string and
-reports True), and `value_truncated: bool` (this cell's text was cut at
-the per-cell cap; numeric, boolean and empty cells are never truncated).
+(`"number" | "string" | "boolean" | "error" | "date" | "datetime" |
+"time" | "duration" | "empty"` — a numeric cell whose number format is
+a date, datetime, time or elapsed-duration format is decoded to strict
+ISO-8601; a serial Excel cannot represent keeps its declared type with
+`value=None` and `raw_serial` set), `value: bool | float | str | None`
+(the file's own value, discriminated by `type`, never coerced; text is
+bounded at the per-cell cap — 32,768 Unicode scalar values by default —
+on codepoint boundaries with no ellipsis; decoded ISO-8601 values are
+bounded by construction and never cut), `formula: str | None` (the `<f>`
+text, verbatim), `has_cached_value: bool` (a formula whose cached `<v>`
+is absent reports False; a `t="e"` cell with no `<v>` parses to the empty
+error string and reports True), `raw_serial: float | None` (the serial on
+a numeric cell whose format decoded as temporal, a refused or non-finite
+serial included — `<v>NaN</v>` surfaces as NaN, as the file states it;
+`None` everywhere else), `number_format_id: int | None` and
+`number_format: str | None` (the effective number format's id and code;
+the id is `None` when unstyled or on unoverridden General, and the code is
+`None` on General, when omitted for size, or when a built-in id's canonical
+text is not carried — the locale
+27–36/50–58 formats, which still report their id and classification), and
+`value_truncated: bool` (this cell's text was cut at the
+per-cell cap; numeric, boolean, temporal and empty cells are never
+truncated).
 
 ## `tors.documents.XlsxDefinedName`
 

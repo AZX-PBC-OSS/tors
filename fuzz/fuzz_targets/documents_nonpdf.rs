@@ -13,8 +13,9 @@ use std::io::Cursor;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, Kind, StructureOptions, document_structure, html_extract, html_title,
-    probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
+    Backend, ConvertOptions, Kind, MAX_XLSX_NUMBER_FORMAT_CHARS, StructureOptions,
+    StructurePayload, document_structure, html_extract, html_title, probe_structure_capability,
+    read_bounded_into, sniff, to_markdown_with, to_text_with,
 };
 
 const MAX_INPUT_BYTES: usize = 16 * 1024;
@@ -180,7 +181,52 @@ fuzz_target!(|input: Input| {
     }
     if kind_supports_structure(expected_kind) {
         let opts = StructureOptions::default();
-        let _ = document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts);
+        if let Ok(report) =
+            document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts)
+        {
+            // XLSX temporal decoding's contract holds on arbitrary bytes: a
+            // raw serial appears only on a numeric cell classified as
+            // temporal, the kind vocabulary is closed, and a reported number
+            // format never exceeds its cap.
+            if let StructurePayload::Xlsx(xlsx) = report.payload {
+                for sheet in &xlsx.sheets {
+                    for cell in &sheet.cells {
+                        assert!(
+                            matches!(
+                                cell.kind,
+                                "number"
+                                    | "string"
+                                    | "boolean"
+                                    | "error"
+                                    | "date"
+                                    | "datetime"
+                                    | "time"
+                                    | "duration"
+                                    | "empty"
+                            ),
+                            "xlsx cell kind escaped the vocabulary: {:?}",
+                            cell.kind
+                        );
+                        if cell.raw_serial.is_some() {
+                            // The serial is kept verbatim, so a non-finite
+                            // `<v>NaN</v>` is legal here (refused as a
+                            // calendar value, still the file's number).
+                            assert!(
+                                matches!(cell.kind, "date" | "datetime" | "time" | "duration"),
+                                "raw serial leaked onto a {} cell",
+                                cell.kind
+                            );
+                        }
+                        if let Some(format) = &cell.number_format {
+                            assert!(
+                                format.chars().count() <= MAX_XLSX_NUMBER_FORMAT_CHARS,
+                                "number format over the cap reached the payload"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. Bounded reader stops at `ceiling + 1`, returns exact bytes when

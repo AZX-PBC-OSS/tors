@@ -3319,6 +3319,14 @@ pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 /// materialized the workbook; this bounds what the payload hands on.
 pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
+/// The cap on an XLSX `<numFmt formatCode>`, in Unicode scalar values.
+/// A code past it is OMITTED (`number_format: None`,
+/// `XlsxStructure::number_format_omitted: true`, the cell left
+/// non-temporal) rather than truncated mid-token: a multi-megabyte code
+/// is hostile input, and the check runs in O(255) time so it never scans
+/// the string whole.
+pub const MAX_XLSX_NUMBER_FORMAT_CHARS: usize = 255;
+
 /// The structure surface's caller-tuned knobs beyond the routing
 /// arguments, deliberately separate from [`ConvertOptions`]: no
 /// structure-only knob rides the conversion surface, and no
@@ -3335,7 +3343,9 @@ pub struct StructureOptions {
     /// The per-cell cap on emitted XLSX text, in Unicode scalar values;
     /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Serves the xlsx row
     /// only: a `Some` value on the docx or html rows is a `Convert`
-    /// refusal, never a silently-ignored knob.
+    /// refusal, never a silently-ignored knob. Decoded ISO-8601 temporal
+    /// values are bounded by construction and are never cut (they still
+    /// charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]).
     pub max_cell_chars: Option<usize>,
 }
 
@@ -3837,6 +3847,11 @@ pub struct XlsxStructure {
     /// character limit, or when the cumulative text budget stopped cell
     /// emission.
     pub cell_text_truncated: bool,
+    /// True when any compiled number format's code exceeded
+    /// [`MAX_XLSX_NUMBER_FORMAT_CHARS`]. Such a code is omitted (never
+    /// truncated mid-token): the cells that named it stay non-temporal
+    /// with `number_format: None`.
+    pub number_format_omitted: bool,
 }
 
 /// One XLSX worksheet.
@@ -3875,8 +3890,8 @@ pub struct XlsxSheet {
     pub comments: Vec<XlsxComment>,
 }
 
-/// One XLSX cell: the reference, the value as the file states it (no
-/// coercion), and the formula when present.
+/// One XLSX cell: the reference, value and formula, with the original serial
+/// and number-format provenance preserved when a temporal value is decoded.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxCell {
@@ -3887,20 +3902,25 @@ pub struct XlsxCell {
     /// 0-based column.
     pub col: usize,
     /// The value's own type, spelled out: `"number" | "string" |
-    /// "boolean" | "error" | "date" | "empty"`. `date` is ONLY the
-    /// `t="d"` ISO-8601 branch; the ordinary Excel date (a serial number
-    /// with a date number-format) is `number` — decoding it needs the
-    /// stylesheet's number formats, a surface this payload does not
-    /// interpret.
+    /// "boolean" | "error" | "date" | "datetime" | "time" |
+    /// "duration" | "empty"`. A numeric cell whose number format is a
+    /// date, datetime, time or elapsed-duration format is decoded:
+    /// `date`/`datetime`/`time`/`duration` with a strict ISO-8601 value.
+    /// A calendar serial that Excel cannot represent (the phantom
+    /// 1900-02-29, a negative date, a date past 9999-12-31) keeps its
+    /// declared kind with `value: None` and `raw_serial: Some(n)`; a time
+    /// format reports `time` for a time-of-day serial (`0.0 <= n < 1.0`).
+    /// `value_truncated` never applies to these bounded strings.
     pub kind: &'static str,
     /// The value by `kind`: number → float, boolean → bool,
-    /// string/error → the string, date → the ISO-8601 string, empty →
-    /// `None`. Text is bounded at the caller's per-cell cap
-    /// ([`StructureOptions::max_cell_chars`], [`DEFAULT_XLSX_CELL_CHARS`]
-    /// when unset): UTF-8 codepoint-boundary safe, no ellipsis, and
-    /// `value_truncated` says whether this cell's text was cut. A missing
-    /// shared-string index reports `""` (the renderer's own
-    /// `unwrap_or("")`).
+    /// string/error → the string, a decoded temporal cell → the ISO-8601
+    /// string, empty → `None`. Text is bounded at the caller's per-cell
+    /// cap ([`StructureOptions::max_cell_chars`],
+    /// [`DEFAULT_XLSX_CELL_CHARS`] when unset): UTF-8 codepoint-boundary
+    /// safe, no ellipsis, and `value_truncated` says whether this cell's
+    /// text was cut. ISO-8601 temporal values are bounded by construction
+    /// and are never cut. A missing shared-string index reports `""` (the
+    /// renderer's own `unwrap_or("")`).
     pub value: Option<XlsxScalar>,
     /// The `<f>` formula text, verbatim, when present.
     pub formula: Option<String>,
@@ -3909,8 +3929,28 @@ pub struct XlsxCell {
     /// absent reports False; a `t="e"` cell with no `<v>` parses to the
     /// empty error string and reports True (the file stated an error).
     pub has_cached_value: bool,
+    /// The numeric value exactly as the file stores it, on a numeric cell
+    /// whose number format decoded as temporal — an invalid or non-finite
+    /// serial included (`value: None`, the file's own number kept, so a
+    /// hostile `<v>NaN</v>` surfaces as NaN rather than being invented
+    /// away). `None` everywhere else: a `t="d"` cell carries its ISO
+    /// text, not a serial.
+    pub raw_serial: Option<f64>,
+    /// The effective number-format id from the stylesheet (one-level
+    /// `cellStyleXfs` fallback included). `None` when unstyled, or when
+    /// the effective format is the unoverridden General (id 0).
+    pub number_format_id: Option<u32>,
+    /// The effective format code, canonical built-in or workbook-declared,
+    /// at or under [`MAX_XLSX_NUMBER_FORMAT_CHARS`]. `None` when unstyled,
+    /// General, omitted for size (reported on
+    /// [`XlsxStructure::number_format_omitted`]), or a built-in id whose
+    /// canonical code text the engine does not carry (the locale 27–36 and
+    /// 50–58 formats, where `number_format_id` and the temporal
+    /// classification are still reported).
+    pub number_format: Option<Arc<str>>,
     /// True when this cell's text was capped at the per-cell character
-    /// limit. Numeric, boolean and empty cells are never truncated.
+    /// limit. Numeric, boolean, empty and temporal cells are never
+    /// truncated.
     pub value_truncated: bool,
 }
 
@@ -3921,10 +3961,11 @@ pub struct XlsxCell {
 pub enum XlsxScalar {
     /// A boolean cell.
     Bool(bool),
-    /// A numeric cell (dates-as-serials included — see `kind`).
+    /// An ordinary numeric cell; temporal serials decode to `Text` and keep
+    /// the original number in `XlsxCell::raw_serial`.
     Number(f64),
-    /// A string, error, date, or dereferenced shared string. Shared
-    /// strings are interned once per SST index, so a string repeated
+    /// A string, error, temporal value, or dereferenced shared string.
+    /// Shared strings are interned once per SST index, so a string repeated
     /// across many cells shares one allocation.
     Text(Arc<str>),
 }
@@ -4708,6 +4749,7 @@ fn structure_xlsx(
             .collect(),
         entries_truncated,
         cell_text_truncated: walk.cell_text_truncated,
+        number_format_omitted: walk.styles.number_format_omitted,
     }
 }
 
@@ -4718,14 +4760,18 @@ fn structure_xlsx(
 /// The memo is the fan-out bound: a string repeated across thousands of
 /// cells is capped ONCE per SST index and the resulting `Arc<str>` is
 /// cloned into every cell, so the payload holds one allocation per unique
-/// string, never one per cell. Inline strings, error strings and `t="d"`
-/// dates are each the cell's own value and are capped per cell without
-/// interning.
+/// string, never one per cell. Inline and error strings are each the cell's
+/// own value and are capped per cell without interning. Temporal ISO values
+/// are bounded by construction and exempt from that per-cell cap.
 struct XlsxTextWalk<'a> {
     raw: &'a office_oxide::xlsx::XlsxDocument,
     max_cell_chars: usize,
     remaining_text_bytes: usize,
     shared: HashMap<u32, (Arc<str>, bool)>,
+    /// The workbook style table, compiled at most once per distinct
+    /// `cellXfs` index (the cumulative budget is NOT charged for it: the
+    /// format strings are bounded per style, not per cell).
+    styles: xlsx_temporal::StyleCompiler<'a>,
     /// True once the cumulative text budget stopped cell emission.
     budget_exhausted: bool,
     /// True when any emitted cell's text was capped, or the budget
@@ -4740,9 +4786,16 @@ impl<'a> XlsxTextWalk<'a> {
             max_cell_chars,
             remaining_text_bytes: MAX_XLSX_STRUCTURE_TEXT_BYTES,
             shared: HashMap::new(),
+            styles: xlsx_temporal::StyleCompiler::new(raw.styles.as_ref()),
             budget_exhausted: false,
             cell_text_truncated: false,
         }
+    }
+
+    /// The compiled number format for one cell's style index, `None` for an
+    /// unstyled cell (or a workbook with no stylesheet part).
+    fn compiled_style(&mut self, style_index: Option<u32>) -> Option<xlsx_temporal::CompiledStyle> {
+        self.styles.compiled(style_index)
     }
 
     /// One shared string, capped once at the per-cell limit and memoized
@@ -4758,10 +4811,9 @@ impl<'a> XlsxTextWalk<'a> {
         interned
     }
 
-    /// A text the raw layer owns (an inline string, an error string, a
-    /// `t="d"` date): capped at the per-cell limit and copied into the
-    /// cell's own `Arc` (the raw layer keeps ownership, so the payload
-    /// cannot share it).
+    /// An inline or error string the raw layer owns: capped at the per-cell
+    /// limit and copied into the cell's own `Arc` (the raw layer keeps
+    /// ownership, so the payload cannot share it).
     fn borrowed_text(&self, text: &str) -> (Arc<str>, bool) {
         let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
         (Arc::<str>::from(bounded), truncated)
@@ -4802,6 +4854,7 @@ fn structure_sheet(
     budget: &mut usize,
     truncated: &mut bool,
 ) -> XlsxSheet {
+    let date1904 = walk.raw.workbook.date1904;
     let state = match ws.state {
         office_oxide::xlsx::SheetState::Visible => "visible",
         office_oxide::xlsx::SheetState::Hidden => "hidden",
@@ -4841,28 +4894,61 @@ fn structure_sheet(
                 *truncated = true;
                 break 'outer;
             }
-            let (value, value_truncated) = match &cell.value {
-                office_oxide::xlsx::CellValue::Empty => (None, false),
-                office_oxide::xlsx::CellValue::Number(n) => (Some(XlsxScalar::Number(*n)), false),
+            let style = walk.compiled_style(cell.style_index);
+            let (kind, value, value_truncated, raw_serial) = match &cell.value {
+                office_oxide::xlsx::CellValue::Empty => ("empty", None, false, None),
+                office_oxide::xlsx::CellValue::Number(n) => {
+                    // A numeric cell's number format decides whether the serial
+                    // is a calendar/duration value or an ordinary number. The
+                    // section is picked by the value's sign in O(1); the format
+                    // itself was classified once, at style-compile time.
+                    match style
+                        .as_ref()
+                        .and_then(|style| style.sections.for_value(*n))
+                    {
+                        Some(declared) => {
+                            let (kind, value) =
+                                match xlsx_temporal::decode_serial(*n, date1904, declared) {
+                                    Some((decoded, text)) => {
+                                        (decoded.as_str(), Some(XlsxScalar::Text(text.into())))
+                                    }
+                                    // The value is not representable: report the
+                                    // declared kind and keep the serial.
+                                    None => (declared.as_str(), None),
+                                };
+                            (kind, value, false, Some(*n))
+                        }
+                        None => ("number", Some(XlsxScalar::Number(*n)), false, None),
+                    }
+                }
                 office_oxide::xlsx::CellValue::String(s) => {
                     let (text, capped) = walk.borrowed_text(s);
-                    (Some(XlsxScalar::Text(text)), capped)
+                    ("string", Some(XlsxScalar::Text(text)), capped, None)
                 }
                 // The shared-string dereference is the structure leg's own
                 // job (the cell keeps the index at rest): capped once per
                 // SST index and shared by every referencing cell.
                 office_oxide::xlsx::CellValue::SharedString(idx) => {
                     let (text, capped) = walk.shared_string(*idx);
-                    (Some(XlsxScalar::Text(text)), capped)
+                    ("string", Some(XlsxScalar::Text(text)), capped, None)
                 }
-                office_oxide::xlsx::CellValue::Boolean(b) => (Some(XlsxScalar::Bool(*b)), false),
+                office_oxide::xlsx::CellValue::Boolean(b) => {
+                    ("boolean", Some(XlsxScalar::Bool(*b)), false, None)
+                }
                 office_oxide::xlsx::CellValue::Error(e) => {
                     let (text, capped) = walk.borrowed_text(e.as_str());
-                    (Some(XlsxScalar::Text(text)), capped)
+                    ("error", Some(XlsxScalar::Text(text)), capped, None)
                 }
+                // `t="d"` cells are re-normalized through jiff: strict
+                // ISO-8601 with the `T` separator and fractional seconds kept.
                 office_oxide::xlsx::CellValue::Date(date) => {
-                    let (text, capped) = walk.borrowed_text(&date.to_iso_string());
-                    (Some(XlsxScalar::Text(text)), capped)
+                    let (decoded, text) = xlsx_temporal::normalise_iso(date);
+                    (
+                        decoded.as_str(),
+                        Some(XlsxScalar::Text(text.into())),
+                        false,
+                        None,
+                    )
                 }
             };
             let emitted_text_bytes = match &value {
@@ -4878,19 +4964,6 @@ fn structure_sheet(
             if value_truncated {
                 walk.cell_text_truncated = true;
             }
-            let kind = match &cell.value {
-                office_oxide::xlsx::CellValue::Empty => "empty",
-                office_oxide::xlsx::CellValue::Number(_) => "number",
-                office_oxide::xlsx::CellValue::String(_)
-                | office_oxide::xlsx::CellValue::SharedString(_) => "string",
-                office_oxide::xlsx::CellValue::Boolean(_) => "boolean",
-                office_oxide::xlsx::CellValue::Error(_) => "error",
-                // `date` is ONLY the t="d" ISO-8601 branch: a serial
-                // number with a date number-format stays "number" (this
-                // payload does not decode number formats; see
-                // `XlsxCell::kind`).
-                office_oxide::xlsx::CellValue::Date(_) => "date",
-            };
             *budget -= 1;
             cells.push(XlsxCell {
                 reference: cell.reference.to_string(),
@@ -4904,6 +4977,9 @@ fn structure_sheet(
                 // are the file's own statement.
                 has_cached_value: cell.formula().is_some()
                     && !matches!(cell.value, office_oxide::xlsx::CellValue::Empty),
+                raw_serial,
+                number_format_id: style.as_ref().and_then(|style| style.number_format_id),
+                number_format: style.as_ref().and_then(|style| style.number_format.clone()),
                 value_truncated,
             });
         }
@@ -4946,6 +5022,1136 @@ fn structure_sheet(
                 text: comment.text.clone(),
             })
             .collect(),
+    }
+}
+
+/// The XLSX temporal decoder: compile a workbook's `cellXfs` number formats
+/// once into a compact per-section classification, then turn a numeric
+/// serial (or a `t="d"` ISO value) into a strict ISO-8601 string with
+/// `jiff` as the calendar authority.
+///
+/// The classification is deliberately conservative: a format code is only
+/// temporal when every token is one ECMA-376 §18.8.31 actually reserves
+/// for a date/time/duration, so currency, percentage, scientific,
+/// text-placeholder (`@`) and literal-suffix formats (`0 days`) can never
+/// false-positive. Each numeric section is classified separately (Excel's
+/// `positive;negative;zero` law), so `0.00;[Red]yyyy-mm-dd` decodes a
+/// negative value and leaves a positive one a number; a comparison
+/// condition (`[>100]`) makes section selection value-dependent in a way
+/// this decoder does not evaluate, so the whole format is rejected rather
+/// than guessed at.
+///
+/// Everything here runs once per DISTINCT style index (memoized), never per
+/// cell; the per-cell work is an O(1) section pick plus the serial math.
+mod xlsx_temporal {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use jiff::ToSpan;
+    use office_oxide::xlsx::numfmt::builtin_format_code;
+    use office_oxide::xlsx::styles::StyleSheet;
+
+    use super::MAX_XLSX_NUMBER_FORMAT_CHARS;
+
+    /// Excel's largest representable day count (9999-12-31) is serial
+    /// 2,958,465. Anything past this guard is not a calendar serial, and
+    /// bounding the input before the float-to-integer conversion keeps the
+    /// conversion (which saturates) and the jiff span out of absurd ranges.
+    const MAX_DECODABLE_SERIAL_DAYS: f64 = 5_000_000.0;
+
+    /// `[h]:mm:ss` elapsed durations are day-scaled; this bounds the
+    /// multiplied millisecond count well inside `i64` while accepting every
+    /// plausible spreadsheet duration (~2.7 million years).
+    const MAX_DURATION_DAYS: f64 = 1.0e9;
+
+    /// The temporal category a number format declares.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TemporalKind {
+        Date,
+        DateTime,
+        Time,
+        Duration,
+    }
+
+    impl TemporalKind {
+        pub(super) const fn as_str(self) -> &'static str {
+            match self {
+                Self::Date => "date",
+                Self::DateTime => "datetime",
+                Self::Time => "time",
+                Self::Duration => "duration",
+            }
+        }
+    }
+
+    /// The classification for one numeric format section: `Some` only when
+    /// the section is a trustworthy date/time/duration format.
+    type SectionKind = Option<TemporalKind>;
+
+    /// The per-sign section classification (Excel's `positive;negative;zero`
+    /// law, with one section applying to every sign).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct SectionKinds {
+        positive: SectionKind,
+        negative: SectionKind,
+        zero: SectionKind,
+    }
+
+    impl SectionKinds {
+        /// The classification for a numeric value: which section Excel would
+        /// render this value with.
+        pub(super) fn for_value(&self, value: f64) -> SectionKind {
+            if value < 0.0 {
+                self.negative
+            } else if value > 0.0 {
+                self.positive
+            } else {
+                self.zero
+            }
+        }
+
+        fn uniform(kind: SectionKind) -> Self {
+            Self {
+                positive: kind,
+                negative: kind,
+                zero: kind,
+            }
+        }
+    }
+
+    /// One compiled `cellXfs` entry: the format's provenance plus the
+    /// per-section temporal classification.
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct CompiledStyle {
+        /// The effective number-format id, `None` for General (or no style).
+        pub(super) number_format_id: Option<u32>,
+        /// The effective format code at or under
+        /// [`MAX_XLSX_NUMBER_FORMAT_CHARS`], `None` when General, absent, or
+        /// omitted for size.
+        pub(super) number_format: Option<Arc<str>>,
+        pub(super) sections: SectionKinds,
+    }
+
+    /// The effective format code for one number-format id, shared across
+    /// every style that names it (so a workbook whose styles all point at
+    /// one `<numFmt>` holds one allocation, not one per style).
+    #[derive(Clone, Debug)]
+    enum FormatCode {
+        /// General (the literal `General`, or an unoverridden built-in id 0):
+        /// no provenance and no temporal meaning.
+        General,
+        /// A code at or under the cap, declared by the workbook and so
+        /// classified from its own text.
+        Declared(Arc<str>),
+        /// A built-in id resolved from the reserved table, with its canonical
+        /// code text when the engine's built-in table spells one.
+        Builtin { id: u32, code: Option<Arc<str>> },
+        /// A declared code past the cap: omitted, never truncated.
+        Omitted,
+    }
+
+    /// The memoized style compiler a structure walk carries across all
+    /// sheets: at most one compilation per DISTINCT `cellXfs` index and one
+    /// format-code allocation per DISTINCT format id.
+    pub(super) struct StyleCompiler<'a> {
+        styles: Option<&'a StyleSheet>,
+        codes: HashMap<u32, FormatCode>,
+        compiled: HashMap<u32, CompiledStyle>,
+        /// True when any compiled style's code exceeded the cap
+        /// (`XlsxStructure::number_format_omitted`).
+        pub(super) number_format_omitted: bool,
+    }
+
+    impl<'a> StyleCompiler<'a> {
+        pub(super) fn new(styles: Option<&'a StyleSheet>) -> Self {
+            Self {
+                styles,
+                codes: HashMap::new(),
+                compiled: HashMap::new(),
+                number_format_omitted: false,
+            }
+        }
+
+        /// The compiled form of a cell's style index, `None` for an
+        /// unstyled cell, an id past the workbook's `cellXfs`, or a workbook
+        /// with no stylesheet part. Cloned out (an `Arc` and two small
+        /// `Copy` fields) so the caller can keep using the walk.
+        pub(super) fn compiled(&mut self, style_index: Option<u32>) -> Option<CompiledStyle> {
+            let styles = self.styles?;
+            let index = style_index?;
+            if let Some(hit) = self.compiled.get(&index) {
+                return Some(hit.clone());
+            }
+            if index as usize >= styles.cell_formats.len() {
+                return None;
+            }
+            let compiled = self.compile(styles, index as usize);
+            self.compiled.insert(index, compiled.clone());
+            Some(compiled)
+        }
+
+        fn compile(&mut self, styles: &StyleSheet, index: usize) -> CompiledStyle {
+            let xf = &styles.cell_formats[index];
+            // Narrow one-level `cellStyleXfs` fallback: only a format that
+            // explicitly carries neither an applied number format nor an id
+            // defers to its named cell style. openpyxl writes direct
+            // non-zero ids with `applyNumberFormat` absent, and those must
+            // keep their own id (the fallback must not overwrite them).
+            let effective = if !xf.apply_number_format && xf.number_format_id == 0 {
+                xf.xf_id
+                    .and_then(|id| styles.cell_style_formats.get(id as usize))
+                    .unwrap_or(xf)
+            } else {
+                xf
+            };
+            let id = effective.number_format_id;
+            // A built-in id's meaning comes from the reserved table, never
+            // from re-lexing its canonical code: the table is the single
+            // source of truth, and the code text is provenance. A workbook's
+            // explicit `<numFmt>` override is lexed, because the workbook
+            // authored that string and may have redefined the id entirely.
+            match self.format_code(styles, id) {
+                FormatCode::General => CompiledStyle {
+                    // General suppresses the code, not a declared id's
+                    // provenance. Only the unoverridden built-in id 0 has no
+                    // effective id to report.
+                    number_format_id: (id != 0 || styles.number_formats.contains_key(&id))
+                        .then_some(id),
+                    ..CompiledStyle::default()
+                },
+                FormatCode::Declared(code) => CompiledStyle {
+                    number_format_id: Some(id),
+                    number_format: Some(code.clone()),
+                    sections: classify(&code),
+                },
+                FormatCode::Builtin { id, code } => CompiledStyle {
+                    number_format_id: Some(id),
+                    number_format: code,
+                    sections: SectionKinds::uniform(builtin_temporal_kind(id)),
+                },
+                FormatCode::Omitted => {
+                    self.number_format_omitted = true;
+                    CompiledStyle {
+                        number_format_id: Some(id),
+                        ..CompiledStyle::default()
+                    }
+                }
+            }
+        }
+
+        /// Resolve the effective code for `id`, memoized by id. An explicit
+        /// `<numFmt>` wins over the built-in table (ECMA-376 §18.8.30 lets a
+        /// workbook redefine built-in ids), and a code past the cap is
+        /// detected in O(255) without scanning the rest.
+        fn format_code(&mut self, styles: &StyleSheet, id: u32) -> FormatCode {
+            if let Some(hit) = self.codes.get(&id) {
+                return hit.clone();
+            }
+            let resolved = match styles.number_formats.get(&id) {
+                Some(code) => declared_code(code),
+                None => match builtin_format_code(id) {
+                    Some(code) if code.eq_ignore_ascii_case("General") => FormatCode::General,
+                    // The canonical text rides as provenance; the reserved
+                    // table supplies the classification.
+                    Some(code) => FormatCode::Builtin {
+                        id,
+                        code: Some(Arc::from(code)),
+                    },
+                    // No canonical text (the locale 27–36/50–58, or an id
+                    // the workbook neither declares nor the table spells).
+                    None => FormatCode::Builtin { id, code: None },
+                },
+            };
+            self.codes.insert(id, resolved.clone());
+            resolved
+        }
+    }
+
+    /// Classify a workbook-declared code, treating the literal `General` as
+    /// General (no format text) and an oversized code as omitted. The caller
+    /// retains a custom or overridden General id's provenance.
+    fn declared_code(code: &str) -> FormatCode {
+        if code.eq_ignore_ascii_case("General") {
+            return FormatCode::General;
+        }
+        if exceeds_format_cap(code) {
+            return FormatCode::Omitted;
+        }
+        FormatCode::Declared(Arc::from(code))
+    }
+
+    /// Whether `code` holds more than [`MAX_XLSX_NUMBER_FORMAT_CHARS`]
+    /// scalar values. `nth(cap)` stops at the 256th code point, so a
+    /// multi-megabyte attribute costs 255 iterations, never a full scan.
+    fn exceeds_format_cap(code: &str) -> bool {
+        code.char_indices()
+            .nth(MAX_XLSX_NUMBER_FORMAT_CHARS)
+            .is_some()
+    }
+
+    /// The built-in ids Excel reserves temporal meaning for. This is the
+    /// classification authority for every built-in id; the canonical code
+    /// text (where the table spells one) is provenance only, so the
+    /// reserved-id contract and its rendering cannot drift apart.
+    fn builtin_temporal_kind(id: u32) -> SectionKind {
+        match id {
+            14..=17 | 27..=36 | 50..=58 => Some(TemporalKind::Date),
+            22 => Some(TemporalKind::DateTime),
+            18..=21 | 45 | 47 => Some(TemporalKind::Time),
+            46 => Some(TemporalKind::Duration),
+            _ => None,
+        }
+    }
+
+    /// End of an escape/underscore/repeat directive at `i`, including the
+    /// whole Unicode scalar it quotes. The directive itself is ASCII, so the
+    /// following scalar starts on a UTF-8 boundary and needs only one char.
+    fn escaped_char_end(text: &str, i: usize) -> Option<usize> {
+        let escaped = text.get(i + 1..)?.chars().next()?;
+        Some(i + 1 + escaped.len_utf8())
+    }
+
+    /// Split a format into its `;`-separated sections, ignoring separators
+    /// inside quoted literals, escapes, and brackets. `None` when a quoted
+    /// literal, escape, or bracket is unterminated: the code is unreadable,
+    /// so it can never be a trustworthy temporal format.
+    fn split_sections(code: &str) -> Option<Vec<&str>> {
+        let bytes = code.as_bytes();
+        let mut sections = Vec::with_capacity(4);
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    if i == bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b'\\' | b'_' | b'*' => {
+                    i = escaped_char_end(code, i)?;
+                }
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b']' {
+                        i += 1;
+                    }
+                    if i == bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b';' => {
+                    sections.push(&code[start..i]);
+                    start = i + 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        sections.push(&code[start..]);
+        Some(sections)
+    }
+
+    /// The classification of a whole (<=255 code point) format code.
+    fn classify(code: &str) -> SectionKinds {
+        let Some(sections) = split_sections(code) else {
+            return SectionKinds::default();
+        };
+        if sections.len() > 4 {
+            return SectionKinds::default();
+        }
+        // The fourth section is the text placeholder: never a numeric
+        // section, never scanned.
+        let numeric = &sections[..sections.len().min(3)];
+        let mut kinds: [SectionKind; 3] = [None; 3];
+        for (index, section) in numeric.iter().enumerate() {
+            kinds[index] = match classify_section(section) {
+                SectionScan::Temporal(kind) => Some(kind),
+                SectionScan::Numeric => None,
+                // A comparison-conditioned section makes the value-to-section
+                // mapping something this decoder does not evaluate: reject the
+                // whole format rather than claim one section's meaning.
+                SectionScan::Conditioned => return SectionKinds::default(),
+            };
+        }
+        match numeric.len() {
+            1 => SectionKinds::uniform(kinds[0]),
+            2 => SectionKinds {
+                positive: kinds[0],
+                negative: kinds[1],
+                zero: kinds[0],
+            },
+            _ => SectionKinds {
+                positive: kinds[0],
+                negative: kinds[1],
+                zero: kinds[2],
+            },
+        }
+    }
+
+    /// One section's scan result.
+    enum SectionScan {
+        /// No date/time token, or a token only a numeric/text format uses.
+        Numeric,
+        Temporal(TemporalKind),
+        /// A bracket comparison condition (`[>100]`).
+        Conditioned,
+    }
+
+    /// Scan one numeric section once, with no regex, no recursion, and no
+    /// inner-loop allocation.
+    fn classify_section(section: &str) -> SectionScan {
+        let bytes = section.as_bytes();
+        let mut date = false;
+        let mut time = false;
+        let mut duration = false;
+        let mut saw_token = false;
+        let mut previous: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i].to_ascii_lowercase();
+            match byte {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    if i == bytes.len() {
+                        return SectionScan::Numeric;
+                    }
+                    i += 1;
+                }
+                b'\\' | b'_' | b'*' => {
+                    let Some(end) = escaped_char_end(section, i) else {
+                        return SectionScan::Numeric;
+                    };
+                    i = end;
+                }
+                b'[' => {
+                    let Some(end) = bytes[i + 1..].iter().position(|&b| b == b']') else {
+                        return SectionScan::Numeric;
+                    };
+                    let content = &bytes[i + 1..i + 1 + end];
+                    if content.iter().any(|&b| matches!(b, b'<' | b'>' | b'=')) {
+                        return SectionScan::Conditioned;
+                    }
+                    if is_elapsed_unit(content) {
+                        duration = true;
+                        saw_token = true;
+                        previous = Some(content[0].to_ascii_lowercase());
+                    }
+                    i += end + 2;
+                    if matches!(content, b"s" | b"S" | b"ss" | b"SS") {
+                        let Some(next) = fractional_seconds_end(bytes, i) else {
+                            return SectionScan::Numeric;
+                        };
+                        i = next;
+                    }
+                }
+                b'y' => {
+                    date = true;
+                    saw_token = true;
+                    previous = Some(b'y');
+                    i += 1;
+                }
+                b'e' => {
+                    // `E+`/`E-` is scientific notation, never a CJK year.
+                    if matches!(bytes.get(i + 1), Some(b'+' | b'-')) {
+                        return SectionScan::Numeric;
+                    }
+                    date = true;
+                    saw_token = true;
+                    previous = Some(b'e');
+                    i += 1;
+                }
+                b'd' => {
+                    date = true;
+                    saw_token = true;
+                    previous = Some(b'd');
+                    i += 1;
+                }
+                b'h' => {
+                    time = true;
+                    saw_token = true;
+                    previous = Some(b'h');
+                    i += 1;
+                }
+                b's' => {
+                    time = true;
+                    saw_token = true;
+                    previous = Some(b's');
+                    i += 1;
+                    // Fractional seconds are the one legal place a numeric
+                    // token follows a date/time letter: `.0`/`.00`/`.000`.
+                    let Some(next) = fractional_seconds_end(bytes, i) else {
+                        return SectionScan::Numeric;
+                    };
+                    i = next;
+                }
+                b'm' => {
+                    let mut end = i;
+                    while end < bytes.len() && bytes[end].eq_ignore_ascii_case(&b'm') {
+                        end += 1;
+                    }
+                    let next = next_letter(section, end);
+                    if previous == Some(b'h') || next == Some(b's') {
+                        time = true;
+                    } else {
+                        date = true;
+                    }
+                    saw_token = true;
+                    previous = Some(b'm');
+                    i = end;
+                }
+                // Only the complete AM/PM and A/P markers are time tokens.
+                // A stray `a`/`p` is literal decoration: on its own it must not
+                // turn a General-like numeric format into a time, and beside a
+                // date it must not manufacture a datetime marker.
+                b'a' | b'p' => {
+                    let remaining = &bytes[i..];
+                    if remaining.len() >= 5 && remaining[..5].eq_ignore_ascii_case(b"am/pm") {
+                        time = true;
+                        saw_token = true;
+                        previous = Some(b'a');
+                        i += 5;
+                    } else if remaining.len() >= 3 && remaining[..3].eq_ignore_ascii_case(b"a/p") {
+                        time = true;
+                        saw_token = true;
+                        previous = Some(b'a');
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                // Numeric placeholders, text placeholders, percentages, and
+                // every unquoted letter that is not a date/time token: a
+                // format using any of them is not a temporal format.
+                b'0'..=b'9' | b'#' | b'?' | b'@' | b'%' => return SectionScan::Numeric,
+                b if b.is_ascii_alphabetic() => return SectionScan::Numeric,
+                // Literal separators and decoration.
+                b' ' | b'/' | b'-' | b':' | b'.' | b',' | b'(' | b')' | b'$' | b'+' | b'=' => {
+                    i += 1;
+                }
+                _ => return SectionScan::Numeric,
+            }
+        }
+        if !saw_token {
+            return SectionScan::Numeric;
+        }
+        if duration {
+            // Elapsed hours/minutes/seconds can describe one duration together,
+            // but a calendar component is a second, incompatible reading. Leave
+            // the serial numeric rather than silently discarding its date.
+            if date {
+                return SectionScan::Numeric;
+            }
+            return SectionScan::Temporal(TemporalKind::Duration);
+        }
+        match (date, time) {
+            (true, true) => SectionScan::Temporal(TemporalKind::DateTime),
+            (true, false) => SectionScan::Temporal(TemporalKind::Date),
+            (false, true) => SectionScan::Temporal(TemporalKind::Time),
+            (false, false) => SectionScan::Numeric,
+        }
+    }
+
+    /// Consume an optional fractional-second suffix after `s`, `ss`, `[s]`,
+    /// or `[ss]`. Any other numeric placeholder remains invalid here.
+    fn fractional_seconds_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+        if bytes.get(i) != Some(&b'.') {
+            return Some(i);
+        }
+        let zeros = bytes[i + 1..].iter().take_while(|&&b| b == b'0').count();
+        if zeros == 0 || zeros > 3 {
+            return None;
+        }
+        i += 1 + zeros;
+        if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(i)
+    }
+
+    /// `[h]`/`[hh]`/`[m]`/`[mm]`/`[s]`/`[ss]` (case-insensitive) is Excel's
+    /// elapsed-duration unit; every other bracket is colour, locale, currency,
+    /// or DBNum decoration and carries no date/time meaning.
+    fn is_elapsed_unit(content: &[u8]) -> bool {
+        matches!(
+            content,
+            b"h" | b"H" | b"hh" | b"HH" | b"m" | b"M" | b"mm" | b"MM" | b"s" | b"S" | b"ss" | b"SS"
+        )
+    }
+
+    /// The nearest following date/time letter, skipping quoted literals,
+    /// escapes, brackets, and separators. Used to disambiguate `m` (minute
+    /// next to `s`, month otherwise).
+    fn next_letter(section: &str, mut i: usize) -> Option<u8> {
+        let bytes = section.as_bytes();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    if i == bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b'\\' | b'_' | b'*' => {
+                    i = escaped_char_end(section, i)?;
+                }
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b']' {
+                        i += 1;
+                    }
+                    if i == bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b if b.is_ascii_alphabetic() => return Some(b.to_ascii_lowercase()),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    /// Decode a numeric serial under a temporal style. `None` means the serial
+    /// is not a value Excel's calendar can represent (non-finite, negative, the
+    /// phantom 1900-02-29, past 9999-12-31, a time past 24:00): the caller
+    /// reports the declared kind with no value and keeps `raw_serial`.
+    pub(super) fn decode_serial(
+        serial: f64,
+        date1904: bool,
+        declared: TemporalKind,
+    ) -> Option<(TemporalKind, String)> {
+        if !serial.is_finite() {
+            return None;
+        }
+        match declared {
+            TemporalKind::Duration => decode_duration(serial),
+            TemporalKind::Time => decode_time(serial),
+            TemporalKind::Date | TemporalKind::DateTime => decode_date(serial, date1904),
+        }
+    }
+
+    /// Split a serial into whole days and milliseconds into the day, rounding
+    /// to the nearest millisecond and carrying a rounded-up day into the day
+    /// count (never hour 24). `None` when the magnitude is not a calendar
+    /// serial.
+    fn split_serial(serial: f64) -> Option<(i64, i64)> {
+        if !(0.0..=MAX_DECODABLE_SERIAL_DAYS).contains(&serial) {
+            return None;
+        }
+        let mut days = serial.floor() as i64;
+        let fraction = serial - serial.floor();
+        let mut millis = (fraction * 86_400_000.0).round() as i64;
+        if millis >= 86_400_000 {
+            millis -= 86_400_000;
+            days += 1;
+        }
+        Some((days, millis))
+    }
+
+    fn decode_date(serial: f64, date1904: bool) -> Option<(TemporalKind, String)> {
+        // The 1900 lower bound and phantom day are determined by the serial
+        // the file stored, before millisecond rounding can carry 0.999… into
+        // the epoch or 60.999… into the valid day 61.
+        if !date1904 && (serial < 1.0 || (60.0..61.0).contains(&serial)) {
+            return None;
+        }
+        let (days, millis) = split_serial(serial)?;
+        let date = civil_date(days, date1904)?;
+        let time = civil_time(millis)?;
+        if millis == 0 {
+            return Some((TemporalKind::Date, date.to_string()));
+        }
+        Some((
+            TemporalKind::DateTime,
+            jiff::civil::DateTime::from_parts(date, time).to_string(),
+        ))
+    }
+
+    /// The 1900 system carries Lotus 1-2-3's phantom leap day: serials 1–59
+    /// are 1899-12-31 + n, serial 60 is the non-existent 1900-02-29 (refused),
+    /// and serials from 61 are 1899-12-30 + n. The 1904 system has no such bug.
+    fn civil_date(days: i64, date1904: bool) -> Option<jiff::civil::Date> {
+        let (base, offset) = if date1904 {
+            if days < 0 {
+                return None;
+            }
+            (jiff::civil::date(1904, 1, 1), days)
+        } else {
+            match days {
+                1..=59 => (jiff::civil::date(1899, 12, 31), days),
+                60 => return None,
+                days if days >= 61 => (jiff::civil::date(1899, 12, 30), days),
+                _ => return None,
+            }
+        };
+        // jiff's civil calendar ends at 9999-12-31, so the checked add is also
+        // the upper bound the contract states.
+        base.checked_add(offset.days()).ok()
+    }
+
+    fn decode_time(serial: f64) -> Option<(TemporalKind, String)> {
+        if !(0.0..1.0).contains(&serial) {
+            return None;
+        }
+        let millis = (serial * 86_400_000.0).round() as i64;
+        // A time that rounds up to 24:00 has carried into the next day, which
+        // a time-only value cannot represent.
+        if millis >= 86_400_000 {
+            return None;
+        }
+        Some((TemporalKind::Time, civil_time(millis)?.to_string()))
+    }
+
+    fn decode_duration(serial: f64) -> Option<(TemporalKind, String)> {
+        if serial.abs() > MAX_DURATION_DAYS {
+            return None;
+        }
+        let millis = (serial * 86_400_000.0).round();
+        if !millis.is_finite() || millis.abs() > i64::MAX as f64 {
+            return None;
+        }
+        Some((
+            TemporalKind::Duration,
+            jiff::SignedDuration::from_millis(millis as i64).to_string(),
+        ))
+    }
+
+    fn civil_time(millis: i64) -> Option<jiff::civil::Time> {
+        if !(0..86_400_000).contains(&millis) {
+            return None;
+        }
+        let hour = (millis / 3_600_000) as i8;
+        let minute = ((millis % 3_600_000) / 60_000) as i8;
+        let second = ((millis % 60_000) / 1_000) as i8;
+        let nanosecond = (millis % 1_000) as i32 * 1_000_000;
+        jiff::civil::Time::new(hour, minute, second, nanosecond).ok()
+    }
+
+    /// Re-normalize a `t="d"` cell through jiff: strict ISO-8601 (`T`
+    /// separator) with fractional seconds kept, `date` at midnight and
+    /// `datetime` otherwise. The raw layer's own `Display` uses a space and
+    /// drops milliseconds, so its spelling is not the contract.
+    pub(super) fn normalise_iso(
+        value: &office_oxide::xlsx::DateTimeValue,
+    ) -> (TemporalKind, String) {
+        let date = jiff::civil::Date::new(value.year as i16, value.month as i8, value.day as i8);
+        let time = jiff::civil::Time::new(
+            value.hour as i8,
+            value.minute as i8,
+            value.second as i8,
+            value.millisecond as i32 * 1_000_000,
+        );
+        if let (Ok(date), Ok(time)) = (date, time) {
+            if value.hour == 0 && value.minute == 0 && value.second == 0 && value.millisecond == 0 {
+                return (TemporalKind::Date, date.to_string());
+            }
+            return (
+                TemporalKind::DateTime,
+                jiff::civil::DateTime::from_parts(date, time).to_string(),
+            );
+        }
+        // The raw layer validates the fields before constructing the value,
+        // so this is unreachable for parsed cells; keep the file's own
+        // spelling rather than discarding the value if it ever is not.
+        (TemporalKind::Date, value.to_iso_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use office_oxide::xlsx::styles::CellFormat;
+
+        fn cell_xf(number_format_id: u32) -> CellFormat {
+            CellFormat {
+                number_format_id,
+                font_index: None,
+                fill_index: None,
+                border_index: None,
+                apply_number_format: false,
+                xf_id: Some(0),
+                alignment: None,
+            }
+        }
+
+        fn stylesheet(
+            cell_formats: Vec<CellFormat>,
+            cell_style_formats: Vec<CellFormat>,
+            number_formats: &[(u32, &str)],
+        ) -> StyleSheet {
+            StyleSheet {
+                number_formats: number_formats
+                    .iter()
+                    .map(|(id, code)| (*id, (*code).to_string()))
+                    .collect(),
+                fonts: Vec::new(),
+                fills: Vec::new(),
+                borders: Vec::new(),
+                cell_formats,
+                cell_style_formats,
+            }
+        }
+
+        fn compiled(sheet: &StyleSheet, index: u32) -> CompiledStyle {
+            StyleCompiler::new(Some(sheet))
+                .compiled(Some(index))
+                .expect("the cellXfs entry exists")
+        }
+
+        /// The temporal contract over the whole built-in id range: the ids
+        /// Excel reserves for dates, datetimes, times and elapsed durations,
+        /// whether the canonical code text is in the built-in table (14–22,
+        /// 45–47) or only the id is (the locale 27–36 and 50–58).
+        #[test]
+        fn builtin_number_format_ids_classify_across_the_reserved_table() {
+            let expected = |id: u32| match id {
+                14..=17 | 27..=36 | 50..=58 => Some(TemporalKind::Date),
+                22 => Some(TemporalKind::DateTime),
+                18..=21 | 45 | 47 => Some(TemporalKind::Time),
+                46 => Some(TemporalKind::Duration),
+                _ => None,
+            };
+            for id in 0..=58 {
+                let sheet = stylesheet(vec![cell_xf(id)], Vec::new(), &[]);
+                let style = compiled(&sheet, 0);
+                assert_eq!(style.sections.positive, expected(id), "built-in id {id}");
+                assert_eq!(style.sections.negative, expected(id), "built-in id {id}");
+            }
+        }
+
+        /// The guard against false positives: numeric, currency, percentage,
+        /// scientific, text-placeholder and literal-suffix codes are never
+        /// temporal, and an unreadable (unterminated) literal never is either.
+        #[test]
+        fn non_temporal_format_codes_never_false_positive() {
+            for code in [
+                "General",
+                "0",
+                "0.00",
+                "#,##0",
+                "USD #,##0.00",
+                "0 days",
+                "_m#,##0",
+                "0.00*s",
+                "@",
+                "0%",
+                "0.00E+00",
+                "[$-409]0.00",
+                "yyyy\" literal",
+                "a",
+                "p",
+                "[h]:mm:ss yyyy-mm-dd",
+                "yyyy-mm-dd [h]:mm:ss",
+                "[h]yyyy",
+            ] {
+                assert_eq!(classify(code).positive, None, "{code}");
+            }
+        }
+
+        #[test]
+        fn date_time_and_duration_codes_classify() {
+            use TemporalKind::{Date, DateTime, Duration, Time};
+            let cases = [
+                ("yyyy-mm-dd", Date),
+                ("m/d/yyyy", Date),
+                ("d-mmm-yy", Date),
+                ("mmm-yy", Date),
+                ("mmmmm", Date),
+                ("m/d/yyyy h:mm", DateTime),
+                ("yyyy-mm-dd hh:mm:ss", DateTime),
+                ("h:mm AM/PM", Time),
+                ("h:mm A/P", Time),
+                ("h:mm p", Time),
+                ("yyyy-mm-ddp", Date),
+                ("h:mm:ss", Time),
+                ("hh:mm:ss.000", Time),
+                ("mm:ss", Time),
+                ("mm:ss.0", Time),
+                ("[h]:mm:ss", Duration),
+                ("[hh]:mm:ss", Duration),
+                ("[mm]", Duration),
+                ("[ss].0", Duration),
+                ("[ss].00", Duration),
+                ("[$-409]e/m/d", Date),
+                ("yyyy\"\u{5e74}\"m\"\u{6708}\"d\"\u{65e5}\"", Date),
+                (r#"yyyy\年m\月d\日"#, Date),
+            ];
+            for (code, expected) in cases {
+                assert_eq!(classify(code).positive, Some(expected), "{code}");
+            }
+        }
+
+        /// Excel's `positive;negative;zero` law: a section is picked by the
+        /// value's sign, so a mixed format can decode one sign only.
+        #[test]
+        fn per_section_formats_resolve_by_value_sign() {
+            let two = classify("0.00;[Red]yyyy-mm-dd");
+            assert_eq!(two.positive, None);
+            assert_eq!(two.negative, Some(TemporalKind::Date));
+            assert_eq!(two.zero, None);
+
+            let three = classify("yyyy-mm-dd;0;[h]:mm:ss");
+            assert_eq!(three.positive, Some(TemporalKind::Date));
+            assert_eq!(three.negative, None);
+            assert_eq!(three.zero, Some(TemporalKind::Duration));
+
+            // The fourth section formats text and is never classified as a
+            // numeric temporal section, whichever tokens it contains.
+            let with_text = classify("yyyy-mm-dd;0;0;@");
+            assert_eq!(with_text.positive, Some(TemporalKind::Date));
+            assert_eq!(with_text.negative, None);
+            assert_eq!(with_text.zero, None);
+            let temporal_text = classify("0;0;0;yyyy-mm-dd");
+            assert_eq!(temporal_text.positive, None);
+            assert_eq!(temporal_text.negative, None);
+            assert_eq!(temporal_text.zero, None);
+
+            let conditioned = classify("[>100]yyyy-mm-dd");
+            assert_eq!(conditioned.positive, None);
+            assert_eq!(conditioned.negative, None);
+        }
+
+        #[test]
+        fn a_declared_code_overrides_the_builtin_meaning() {
+            let sheet = stylesheet(vec![cell_xf(14)], Vec::new(), &[(14, "0.00")]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format_id, Some(14));
+            assert_eq!(style.number_format.as_deref(), Some("0.00"));
+            assert_eq!(style.sections.positive, None);
+        }
+
+        #[test]
+        fn declared_general_formats_keep_their_effective_ids() {
+            let sheet = stylesheet(vec![cell_xf(164)], Vec::new(), &[(164, "General")]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format_id, Some(164));
+            assert_eq!(style.number_format, None);
+            assert_eq!(style.sections.positive, None);
+
+            let overridden_zero = stylesheet(vec![cell_xf(0)], Vec::new(), &[(0, "General")]);
+            let style = compiled(&overridden_zero, 0);
+            assert_eq!(style.number_format_id, Some(0));
+            assert_eq!(style.number_format, None);
+
+            let ordinary = stylesheet(vec![cell_xf(0)], Vec::new(), &[]);
+            let style = compiled(&ordinary, 0);
+            assert_eq!(style.number_format_id, None);
+            assert_eq!(style.number_format, None);
+        }
+
+        #[test]
+        fn a_bare_cell_format_inherits_its_named_cell_style() {
+            let inherited = cell_xf(14);
+            let bare = cell_xf(0);
+            let sheet = stylesheet(vec![bare], vec![inherited], &[]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format_id, Some(14));
+            assert_eq!(style.number_format.as_deref(), Some("m/d/yyyy"));
+            assert_eq!(style.sections.positive, Some(TemporalKind::Date));
+        }
+
+        /// A direct non-zero id with `applyNumberFormat` absent (openpyxl's
+        /// own spelling) must keep its id, never lose it to the cell-style
+        /// fallback.
+        #[test]
+        fn a_direct_number_format_id_survives_the_cell_style_fallback() {
+            let direct = cell_xf(164);
+            let plain_style = cell_xf(0);
+            let sheet = stylesheet(vec![direct], vec![plain_style], &[(164, "yyyy-mm-dd")]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format_id, Some(164));
+            assert_eq!(style.sections.positive, Some(TemporalKind::Date));
+        }
+
+        /// A hostile multi-megabyte code is omitted after the cap check, not
+        /// copied, classified, or truncated mid-token.
+        #[test]
+        fn an_oversized_number_format_code_is_omitted_not_truncated() {
+            let huge = "y".repeat(5 * 1024 * 1024);
+            let sheet = stylesheet(vec![cell_xf(164)], Vec::new(), &[(164, &huge)]);
+            let mut compiler = StyleCompiler::new(Some(&sheet));
+            let style = compiler
+                .compiled(Some(0))
+                .expect("the cellXfs entry exists");
+            assert!(compiler.number_format_omitted);
+            assert_eq!(style.number_format_id, Some(164));
+            assert_eq!(style.number_format, None);
+            assert_eq!(style.sections.positive, None);
+        }
+
+        #[test]
+        fn the_number_format_cap_counts_unicode_scalar_values() {
+            let at_cap = format!("\"{}\"yyyy", "🦀".repeat(MAX_XLSX_NUMBER_FORMAT_CHARS - 6));
+            let sheet = stylesheet(vec![cell_xf(164)], Vec::new(), &[(164, &at_cap)]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format.as_deref(), Some(at_cap.as_str()));
+            assert_eq!(style.sections.positive, Some(TemporalKind::Date));
+
+            let over_cap = format!("{at_cap}y");
+            let sheet = stylesheet(vec![cell_xf(164)], Vec::new(), &[(164, &over_cap)]);
+            let mut compiler = StyleCompiler::new(Some(&sheet));
+            let style = compiler.compiled(Some(0)).unwrap();
+            assert_eq!(style.number_format, None);
+            assert!(compiler.number_format_omitted);
+        }
+
+        #[test]
+        fn a_style_index_past_the_cell_formats_is_unstyled() {
+            let sheet = stylesheet(vec![cell_xf(14)], Vec::new(), &[]);
+            let mut compiler = StyleCompiler::new(Some(&sheet));
+            assert!(compiler.compiled(Some(7)).is_none());
+            assert!(compiler.compiled(None).is_none());
+        }
+
+        fn date_1900(serial: f64) -> (TemporalKind, String) {
+            decode_serial(serial, false, TemporalKind::Date).expect("a representable date")
+        }
+
+        fn date_1904(serial: f64) -> (TemporalKind, String) {
+            decode_serial(serial, true, TemporalKind::Date).expect("a representable date")
+        }
+
+        #[test]
+        fn the_1900_epoch_keeps_the_excel_leap_bug_boundary() {
+            assert_eq!(date_1900(1.0), (TemporalKind::Date, "1900-01-01".into()));
+            assert_eq!(date_1900(59.0), (TemporalKind::Date, "1900-02-28".into()));
+            // The phantom 1900-02-29 and its fraction are not dates.
+            assert_eq!(decode_serial(60.0, false, TemporalKind::Date), None);
+            assert_eq!(decode_serial(60.5, false, TemporalKind::Date), None);
+            assert_eq!(decode_serial(60.999999999, false, TemporalKind::Date), None);
+            assert_eq!(date_1900(61.0), (TemporalKind::Date, "1900-03-01".into()));
+            assert_eq!(
+                date_1900(46037.0),
+                (TemporalKind::Date, "2026-01-15".into())
+            );
+            assert_eq!(
+                date_1900(2958465.0),
+                (TemporalKind::Date, "9999-12-31".into())
+            );
+            // Past Excel's last representable day, and any serial below 1 —
+            // including one close enough to round up to the epoch.
+            assert_eq!(decode_serial(2958466.0, false, TemporalKind::Date), None);
+            assert_eq!(decode_serial(0.5, false, TemporalKind::Date), None);
+            assert_eq!(decode_serial(0.999999999, false, TemporalKind::Date), None);
+        }
+
+        #[test]
+        fn the_1904_epoch_has_no_leap_bug_adjustment() {
+            assert_eq!(date_1904(0.0), (TemporalKind::Date, "1904-01-01".into()));
+            assert_eq!(date_1904(60.0), (TemporalKind::Date, "1904-03-01".into()));
+            assert_eq!(
+                date_1904(44575.0),
+                (TemporalKind::Date, "2026-01-15".into())
+            );
+            assert_eq!(
+                decode_serial(0.5, true, TemporalKind::Date),
+                Some((TemporalKind::DateTime, "1904-01-01T12:00:00".into()))
+            );
+            assert_eq!(decode_serial(-1.0, true, TemporalKind::Date), None);
+        }
+
+        #[test]
+        fn a_serial_rounding_to_midnight_carries_the_day_not_hour_24() {
+            assert_eq!(
+                date_1900(46037.999999999),
+                (TemporalKind::Date, "2026-01-16".into())
+            );
+            assert_eq!(
+                date_1900(46037.5),
+                (TemporalKind::DateTime, "2026-01-15T12:00:00".into())
+            );
+        }
+
+        #[test]
+        fn unrepresentable_serials_decode_to_nothing() {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1.0e300] {
+                assert_eq!(decode_serial(bad, false, TemporalKind::Date), None, "{bad}");
+            }
+        }
+
+        #[test]
+        fn time_serials_are_bounded_to_one_day() {
+            assert_eq!(
+                decode_serial(0.5, false, TemporalKind::Time),
+                Some((TemporalKind::Time, "12:00:00".into()))
+            );
+            assert_eq!(
+                decode_serial(0.0, false, TemporalKind::Time),
+                Some((TemporalKind::Time, "00:00:00".into()))
+            );
+            // A time format never attaches a date, in either epoch; a serial
+            // at or past one day, or one that rounds to 24:00, is not a time.
+            assert_eq!(
+                decode_serial(0.75, true, TemporalKind::Time),
+                Some((TemporalKind::Time, "18:00:00".into()))
+            );
+            assert_eq!(decode_serial(1.0, false, TemporalKind::Time), None);
+            assert_eq!(decode_serial(-0.5, false, TemporalKind::Time), None);
+            assert_eq!(decode_serial(0.999999999, false, TemporalKind::Time), None);
+        }
+
+        #[test]
+        fn elapsed_durations_are_checked_and_signed() {
+            let (kind, text) = decode_serial(1.520833333333333, false, TemporalKind::Duration)
+                .expect("a representable duration");
+            assert_eq!(kind, TemporalKind::Duration);
+            assert_eq!(text, "PT36H30M");
+            assert_eq!(
+                decode_serial(-0.5, false, TemporalKind::Duration).map(|(_, text)| text),
+                Some("-PT12H".into())
+            );
+            assert_eq!(
+                decode_serial(0.0, false, TemporalKind::Duration).map(|(_, text)| text),
+                Some("PT0S".into())
+            );
+            assert_eq!(
+                decode_serial(1.0e9 + 1.0, false, TemporalKind::Duration),
+                None
+            );
+            assert_eq!(decode_serial(f64::NAN, false, TemporalKind::Duration), None);
+        }
+
+        #[test]
+        fn iso_date_cells_are_renormalized_to_strict_separators() {
+            let midnight = office_oxide::xlsx::DateTimeValue {
+                year: 2026,
+                month: 1,
+                day: 2,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                millisecond: 0,
+            };
+            assert_eq!(
+                normalise_iso(&midnight),
+                (TemporalKind::Date, "2026-01-02".into())
+            );
+            let with_millis = office_oxide::xlsx::DateTimeValue {
+                year: 2026,
+                month: 1,
+                day: 2,
+                hour: 3,
+                minute: 4,
+                second: 5,
+                millisecond: 120,
+            };
+            assert_eq!(
+                normalise_iso(&with_millis),
+                (TemporalKind::DateTime, "2026-01-02T03:04:05.12".into())
+            );
+        }
     }
 }
 
@@ -10782,7 +11988,7 @@ mod tests {
         assert_eq!(by_ref("C1").value, Some(XlsxScalar::Bool(true)));
         assert_eq!(by_ref("B2").kind, "error");
         assert_eq!(by_ref("B2").value, Some(XlsxScalar::Text("#REF!".into())));
-        // t="d" is the ONLY date shape
+        // An ISO date cell keeps its date value.
         assert_eq!(by_ref("C2").kind, "date");
         assert_eq!(
             by_ref("C2").value,
@@ -10792,6 +11998,12 @@ mod tests {
         let d1 = by_ref("D1");
         assert_eq!(d1.kind, "empty");
         assert_eq!(d1.value, None);
+        // no stylesheet part: the style index resolves to no provenance
+        assert_eq!(d1.raw_serial, None);
+        assert_eq!(
+            (d1.number_format_id, d1.number_format.as_deref()),
+            (None, None)
+        );
         // formulas: text and cached value, both labeled
         let a2 = by_ref("A2");
         assert_eq!(a2.formula.as_deref(), Some("SUM(B1:B1)"));
@@ -10835,6 +12047,17 @@ mod tests {
     /// shared-string part (referenced as index 0). Worksheets are named
     /// `Sheet0`, `Sheet1`, … in part order.
     fn structure_xlsx_package(sheets: &[&str], shared: Option<&str>) -> Vec<u8> {
+        structure_xlsx_package_with(sheets, shared, None, false)
+    }
+
+    /// [`structure_xlsx_package`] with the two parts number-format decoding
+    /// needs: an `xl/styles.xml` and the 1904 date-system flag.
+    fn structure_xlsx_package_with(
+        sheets: &[&str],
+        shared: Option<&str>,
+        styles: Option<&str>,
+        date1904: bool,
+    ) -> Vec<u8> {
         const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
         const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let workbook_sheets: String = (0..sheets.len())
@@ -10846,8 +12069,14 @@ mod tests {
                 )
             })
             .collect();
+        let workbook_properties = if date1904 {
+            "<workbookPr date1904=\"1\"/>"
+        } else {
+            ""
+        };
         let workbook = format!(
-            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>\
+            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\">\
+             {workbook_properties}<sheets>\
              {workbook_sheets}</sheets><definedNames>\
              <definedName name=\"Fan\">Sheet0!$A$1</definedName></definedNames></workbook>"
         );
@@ -10860,11 +12089,19 @@ mod tests {
                 )
             })
             .collect();
-        let shared_rel = if shared.is_some() {
+        let mut extra_rel_index = sheets.len() + 1;
+        let mut shared_rel = String::new();
+        if shared.is_some() {
+            shared_rel = format!(
+                "<Relationship Id=\"rId{extra_rel_index}\" Type=\"{R}/sharedStrings\" \
+                 Target=\"sharedStrings.xml\"/>"
+            );
+            extra_rel_index += 1;
+        }
+        let styles_rel = if styles.is_some() {
             format!(
-                "<Relationship Id=\"rId{}\" Type=\"{R}/sharedStrings\" \
-                 Target=\"sharedStrings.xml\"/>",
-                sheets.len() + 1
+                "<Relationship Id=\"rId{extra_rel_index}\" Type=\"{R}/styles\" \
+                 Target=\"styles.xml\"/>"
             )
         } else {
             String::new()
@@ -10872,7 +12109,7 @@ mod tests {
         let workbook_rels = format!(
             "<?xml version=\"1.0\"?><Relationships \
              xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-             {sheet_rels}{shared_rel}</Relationships>"
+             {sheet_rels}{shared_rel}{styles_rel}</Relationships>"
         );
         let content_types = "<?xml version=\"1.0\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
@@ -10909,6 +12146,9 @@ mod tests {
                 "xl/sharedStrings.xml".to_string(),
                 shared.as_bytes().to_vec(),
             ));
+        }
+        if let Some(styles) = styles {
+            parts.push(("xl/styles.xml".to_string(), styles.as_bytes().to_vec()));
         }
         let refs: Vec<(&str, &[u8])> = parts
             .iter()
@@ -11050,6 +12290,295 @@ mod tests {
         assert!(xlsx.cell_text_truncated);
     }
 
+    /// A workbook stylesheet with the number formats the temporal decode
+    /// exercises: declared date/datetime/duration codes, the built-in time
+    /// and date ids, a plain number, General, a mixed `positive;negative`
+    /// format, and a bare cell format that inherits its `cellStyleXfs`
+    /// number format.
+    fn structure_xlsx_temporal_styles() -> String {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        format!(
+            "<?xml version=\"1.0\"?><styleSheet xmlns=\"{M}\">\
+             <numFmts count=\"4\">\
+             <numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/>\
+             <numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd hh:mm:ss\"/>\
+             <numFmt numFmtId=\"166\" formatCode=\"[hh]:mm:ss\"/>\
+             <numFmt numFmtId=\"167\" formatCode=\"0.00;[Red]yyyy-mm-dd\"/>\
+             </numFmts>\
+             <cellStyleXfs count=\"1\"><xf numFmtId=\"14\"/></cellStyleXfs>\
+             <cellXfs count=\"10\">\
+             <xf numFmtId=\"0\"/>\
+             <xf numFmtId=\"164\"/>\
+             <xf numFmtId=\"165\"/>\
+             <xf numFmtId=\"21\"/>\
+             <xf numFmtId=\"166\"/>\
+             <xf numFmtId=\"14\"/>\
+             <xf numFmtId=\"2\"/>\
+             <xf numFmtId=\"0\" xfId=\"0\"/>\
+             <xf numFmtId=\"167\"/><xf numFmtId=\"27\"/>\
+             </cellXfs></styleSheet>"
+        )
+    }
+
+    /// One worksheet part over the temporal stylesheet, covering every
+    /// temporal shape plus the formula and `t="d"` cases.
+    fn structure_xlsx_temporal_sheet() -> String {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\" s=\"1\"><v>46037</v></c></row>\
+             <row r=\"2\"><c r=\"A2\" s=\"2\"><v>46037.5</v></c></row>\
+             <row r=\"3\"><c r=\"A3\" s=\"3\"><v>0.5</v></c></row>\
+             <row r=\"4\"><c r=\"A4\" s=\"4\"><v>1.520833333333333</v></c></row>\
+             <row r=\"5\"><c r=\"A5\" s=\"5\"><v>46037</v></c></row>\
+             <row r=\"6\"><c r=\"A6\" s=\"6\"><v>46037</v></c></row>\
+             <row r=\"7\"><c r=\"A7\"><v>3.5</v></c></row>\
+             <row r=\"8\"><c r=\"A8\" s=\"7\"><v>46037</v></c></row>\
+             <row r=\"9\"><c r=\"A9\" s=\"1\"><v>60</v></c></row>\
+             <row r=\"10\"><c r=\"A10\" s=\"1\"><f>DATE(2026,1,15)</f><v>46037</v></c></row>\
+             <row r=\"11\"><c r=\"A11\" s=\"1\"><f>TODAY()</f></c></row>\
+             <row r=\"12\"><c r=\"A12\" t=\"d\"><v>2026-01-02T03:04:05.120</v></c></row>\
+             <row r=\"13\"><c r=\"A13\" s=\"8\"><v>3.5</v></c></row>\
+             <row r=\"14\"><c r=\"A14\" s=\"8\"><v>-3.5</v></c></row><row r=\"15\"><c r=\"A15\" s=\"9\"><v>46037</v></c></row><row r=\"16\"><c r=\"A16\" s=\"1\"><v>NaN</v></c></row><row r=\"17\"><c r=\"A17\" s=\"1\"><v>inf</v></c></row><row r=\"18\"><c r=\"A18\" s=\"1\"><v>1e300</v></c></row>\
+             </sheetData></worksheet>"
+        )
+    }
+
+    fn xlsx_temporal_report(date1904: bool) -> XlsxStructure {
+        let styles = structure_xlsx_temporal_styles();
+        let sheet = structure_xlsx_temporal_sheet();
+        let report = document_structure(
+            structure_xlsx_package_with(&[&sheet], None, Some(&styles), date1904),
+            Some("temporal.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        xlsx
+    }
+
+    #[test]
+    fn the_xlsx_temporal_cells_decode_with_provenance() {
+        let xlsx = xlsx_temporal_report(false);
+        assert!(!xlsx.date1904);
+        assert!(!xlsx.number_format_omitted);
+        let by_ref = |reference: &str| {
+            xlsx.sheets[0]
+                .cells
+                .iter()
+                .find(|cell| cell.reference == reference)
+                .unwrap_or_else(|| panic!("{reference}"))
+        };
+
+        // Date, datetime, time and elapsed duration from declared and
+        // built-in formats.
+        let a1 = by_ref("A1");
+        assert_eq!(a1.kind, "date");
+        assert_eq!(a1.value, Some(XlsxScalar::Text("2026-01-15".into())));
+        assert_eq!(a1.raw_serial, Some(46037.0));
+        assert_eq!(a1.number_format_id, Some(164));
+        assert_eq!(a1.number_format.as_deref(), Some("yyyy-mm-dd"));
+        assert!(!a1.value_truncated);
+
+        let a2 = by_ref("A2");
+        assert_eq!(a2.kind, "datetime");
+        assert_eq!(
+            a2.value,
+            Some(XlsxScalar::Text("2026-01-15T12:00:00".into()))
+        );
+        assert_eq!(a2.raw_serial, Some(46037.5));
+        assert_eq!(a2.number_format_id, Some(165));
+
+        let a3 = by_ref("A3");
+        assert_eq!(a3.kind, "time");
+        assert_eq!(a3.value, Some(XlsxScalar::Text("12:00:00".into())));
+        assert_eq!(a3.raw_serial, Some(0.5));
+        // The built-in code text is reported for a built-in id.
+        assert_eq!(a3.number_format_id, Some(21));
+        assert_eq!(a3.number_format.as_deref(), Some("h:mm:ss"));
+
+        let a4 = by_ref("A4");
+        assert_eq!(a4.kind, "duration");
+        assert_eq!(a4.value, Some(XlsxScalar::Text("PT36H30M".into())));
+        assert_eq!(a4.number_format_id, Some(166));
+        assert_eq!(a4.number_format.as_deref(), Some("[hh]:mm:ss"));
+
+        // Built-in date id, and the bare cell format inheriting it.
+        assert_eq!(by_ref("A5").kind, "date");
+        assert_eq!(by_ref("A5").number_format_id, Some(14));
+        assert_eq!(by_ref("A5").number_format.as_deref(), Some("m/d/yyyy"));
+        assert_eq!(by_ref("A8").kind, "date");
+        assert_eq!(by_ref("A8").number_format_id, Some(14));
+
+        // A non-temporal styled number keeps its provenance and its value.
+        let a6 = by_ref("A6");
+        assert_eq!(a6.kind, "number");
+        assert_eq!(a6.value, Some(XlsxScalar::Number(46037.0)));
+        assert_eq!(a6.raw_serial, None);
+        assert_eq!(a6.number_format_id, Some(2));
+        assert_eq!(a6.number_format.as_deref(), Some("0.00"));
+        // An unstyled number reports no provenance.
+        let a7 = by_ref("A7");
+        assert_eq!(a7.kind, "number");
+        assert_eq!(a7.number_format_id, None);
+        assert_eq!(a7.number_format, None);
+        assert_eq!(a7.raw_serial, None);
+
+        // The phantom 1900-02-29: declared kind, no value, the serial kept.
+        let a9 = by_ref("A9");
+        assert_eq!(a9.kind, "date");
+        assert_eq!(a9.value, None);
+        assert_eq!(a9.raw_serial, Some(60.0));
+
+        // A cached formula result decodes through the same path, formula
+        // and cache flag preserved; an uncached formula stays empty.
+        let a10 = by_ref("A10");
+        assert_eq!(a10.kind, "date");
+        assert_eq!(a10.value, Some(XlsxScalar::Text("2026-01-15".into())));
+        assert_eq!(a10.formula.as_deref(), Some("DATE(2026,1,15)"));
+        assert!(a10.has_cached_value);
+        assert_eq!(a10.raw_serial, Some(46037.0));
+        let a11 = by_ref("A11");
+        assert_eq!(a11.kind, "empty");
+        assert_eq!(a11.value, None);
+        assert_eq!(a11.raw_serial, None);
+        assert!(!a11.has_cached_value);
+
+        // `t="d"`: strict `T`, milliseconds kept, no serial.
+        let a12 = by_ref("A12");
+        assert_eq!(a12.kind, "datetime");
+        assert_eq!(
+            a12.value,
+            Some(XlsxScalar::Text("2026-01-02T03:04:05.12".into()))
+        );
+        assert_eq!(a12.raw_serial, None);
+
+        // A mixed `positive;negative` format: the sign picks the section, so
+        // the positive cell stays a number and the negative one is a date
+        // format over an unrepresentable serial.
+        let a13 = by_ref("A13");
+        assert_eq!(a13.kind, "number");
+        assert_eq!(a13.raw_serial, None);
+        let a14 = by_ref("A14");
+        assert_eq!(a14.kind, "date");
+        assert_eq!(a14.value, None);
+        assert_eq!(a14.raw_serial, Some(-3.5));
+
+        // A locale-dependent built-in id (office_oxide's table carries no
+        // code text for 27–36/50–58): the id and the date classification are
+        // reported, the code is not, and nothing claims it was omitted for
+        // size.
+        let a15 = by_ref("A15");
+        assert_eq!(a15.kind, "date");
+        assert_eq!(a15.value, Some(XlsxScalar::Text("2026-01-15".into())));
+        assert_eq!(a15.raw_serial, Some(46037.0));
+        assert_eq!(a15.number_format_id, Some(27));
+        assert_eq!(a15.number_format, None);
+        assert!(!xlsx.number_format_omitted);
+
+        // Non-finite and out-of-calendar magnitudes are refused as dates but
+        // kept exactly as the file states them.
+        let a16 = by_ref("A16");
+        assert_eq!(a16.kind, "date");
+        assert_eq!(a16.value, None);
+        assert!(a16.raw_serial.is_some_and(f64::is_nan));
+        let a17 = by_ref("A17");
+        assert_eq!(a17.kind, "date");
+        assert_eq!(a17.value, None);
+        assert!(a17.raw_serial.is_some_and(|serial| serial.is_infinite()));
+        let a18 = by_ref("A18");
+        assert_eq!(a18.kind, "date");
+        assert_eq!(a18.value, None);
+        assert_eq!(a18.raw_serial, Some(1.0e300));
+    }
+
+    #[test]
+    fn the_xlsx_temporal_decode_honours_the_1904_date_system() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\" s=\"1\"><v>0</v></c></row>\
+             <row r=\"2\"><c r=\"A2\" s=\"1\"><v>0.5</v></c></row>\
+             <row r=\"3\"><c r=\"A3\" s=\"1\"><v>44575</v></c></row>\
+             </sheetData></worksheet>"
+        );
+        let report = document_structure(
+            structure_xlsx_package_with(
+                &[&sheet],
+                None,
+                Some(&structure_xlsx_temporal_styles()),
+                true,
+            ),
+            Some("mac.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.date1904);
+        let by_ref = |reference: &str| {
+            xlsx.sheets[0]
+                .cells
+                .iter()
+                .find(|cell| cell.reference == reference)
+                .unwrap()
+        };
+        assert_eq!(
+            by_ref("A1").value,
+            Some(XlsxScalar::Text("1904-01-01".into()))
+        );
+        assert_eq!(
+            by_ref("A2").value,
+            Some(XlsxScalar::Text("1904-01-01T12:00:00".into()))
+        );
+        assert_eq!(
+            by_ref("A3").value,
+            Some(XlsxScalar::Text("2026-01-15".into()))
+        );
+        assert_eq!(by_ref("A1").raw_serial, Some(0.0));
+    }
+
+    #[test]
+    fn an_oversized_number_format_leaves_the_cell_non_temporal() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let huge = "y".repeat(5 * 1024 * 1024);
+        let styles = format!(
+            "<?xml version=\"1.0\"?><styleSheet xmlns=\"{M}\">\
+             <numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"{huge}\"/></numFmts>\
+             <cellXfs count=\"1\"><xf numFmtId=\"164\"/></cellXfs></styleSheet>"
+        );
+        let sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\" s=\"0\"><v>46037</v></c></row>\
+             </sheetData></worksheet>"
+        );
+        let report = document_structure(
+            structure_xlsx_package_with(&[&sheet], None, Some(&styles), false),
+            Some("hostile.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.number_format_omitted);
+        let cell = &xlsx.sheets[0].cells[0];
+        assert_eq!(cell.kind, "number");
+        assert_eq!(cell.value, Some(XlsxScalar::Number(46037.0)));
+        assert_eq!(cell.number_format, None);
+        assert_eq!(cell.number_format_id, Some(164));
+        assert_eq!(cell.raw_serial, None);
+    }
+
     #[test]
     fn a_repeated_shared_string_is_interned_once_per_sst_index() {
         // One SST entry, four cells: every cell shares the one capped
@@ -11083,8 +12612,19 @@ mod tests {
         // emission stops with both markers set while metadata stays complete.
         let shared = "🦀".repeat(256 * 1024);
         let options = StructureOptions::default().with_max_cell_chars(2 * 1024 * 1024);
+        // The 65th cell is temporal: its ten-byte ISO date must charge the
+        // same budget as shared text rather than slipping through as a new
+        // value shape after the 64 shared cells exactly fill 64 MiB.
+        let sheet = structure_xlsx_fanout_sheet(64).replace(
+            "</sheetData>",
+            "<row r=\"65\"><c r=\"A65\" s=\"0\"><v>46037</v></c></row></sheetData>",
+        );
+        let shared = structure_xlsx_shared_sst(&shared);
+        let styles = "<?xml version=\"1.0\"?><styleSheet \
+             xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+             <cellXfs count=\"1\"><xf numFmtId=\"14\"/></cellXfs></styleSheet>";
         let report = document_structure(
-            structure_xlsx_shared_fanout(&shared, 65),
+            structure_xlsx_package_with(&[&sheet], Some(&shared), Some(styles), false),
             Some("fanout.xlsx"),
             None,
             Backend::Auto,

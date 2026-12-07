@@ -6,13 +6,17 @@ pair, zlib for the PDF's FlateDecode stream, plain text for RTF/md). No new
 dependencies: the point is to prove tors's surface over real document bytes
 and really-extracted text, not to ship a document parser.
 
-Determinism contract (pinned by tests/test_documents.py): every generator is
-byte-stable: fixed zip metadata (``ZipInfo`` with ``date_time`` pinned to
+Determinism contract (pinned by tests/test_documents.py): every
+corpus generator and every hand-built ``_zip_bytes`` package is byte-stable:
+fixed zip metadata (``ZipInfo`` with ``date_time`` pinned to
 1980-01-01, ``create_system``/``external_attr`` set explicitly so the bytes
 do not depend on the building platform), the PDF's xref offsets computed
 programmatically from its own fixed objects, so regenerating the corpus is
 byte-identical, and the committed files under ``tests/corpus/`` are exactly
-``corpus`` (a test re-derives and byte-compares them).
+``corpus`` (a test re-derives and byte-compares them). The few
+``openpyxl``-authored temporal fixtures exist to exercise the engine against
+a real writer's output; they are not part of the corpus and are never
+byte-compared.
 
 dry spine: each document's TEXT is defined once as module constants (pure
 ASCII source; every non-ASCII character built from ``chr()`` (the repo
@@ -1650,6 +1654,147 @@ def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
         f"<si><t>{_xml_escape(shared)}</t></si></sst>"
     )
     return _xlsx_text_package(sheet, shared_xml)
+
+
+def generate_xlsx_temporal() -> bytes:
+    """An openpyxl-authored workbook carrying real Excel temporal serials and
+    the number formats Excel itself writes: a date, a datetime with
+    milliseconds, a time, an elapsed duration, a date formatted `m/d/yyyy`,
+    a plain formatted number, an unstyled number, and a text cell wearing a
+    date format."""
+    from datetime import date, datetime, time, timedelta
+
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet["A1"] = date(2026, 1, 2)
+    sheet["A2"] = datetime(2026, 1, 2, 3, 4, 5, 120000)
+    sheet["A3"] = time(12, 30, 15)
+    sheet["A4"] = timedelta(hours=36, minutes=30)
+    sheet["A5"] = 46037
+    sheet["A5"].number_format = "m/d/yyyy"
+    sheet["A6"] = 46037.5
+    sheet["A6"].number_format = "0.00"
+    sheet["A7"] = 3.5
+    sheet["A8"] = "2026-01-02"
+    sheet["A8"].number_format = "yyyy-mm-dd"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def generate_xlsx_temporal_1904() -> bytes:
+    """The 1904 date-system workbook openpyxl writes when its epoch is set
+    to the Mac calendar: serial 44562 is 2026-01-02, not 2026-01-03."""
+    from datetime import date
+
+    from openpyxl import Workbook
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+
+    workbook = Workbook()
+    workbook.epoch = CALENDAR_MAC_1904
+    sheet = workbook.active
+    sheet["A1"] = date(2026, 1, 2)
+    sheet["A2"] = 0  # 1904-01-01, the epoch's own day
+    sheet["A2"].number_format = "yyyy-mm-dd"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def _xlsx_temporal_package(
+    sheet: str, styles: str, date1904: bool = False
+) -> bytes:
+    """A one-sheet workbook over a caller-built worksheet and stylesheet
+    part, with the 1904 flag when asked for."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    workbook_properties = '<workbookPr date1904="1"/>' if date1904 else ""
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{main}" xmlns:r="{r}">{workbook_properties}<sheets>'
+        '<sheet name="Temporal" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    workbook_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{r}/worksheet" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{r}/styles" Target="styles.xml"/>'
+        "</Relationships>"
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_XLSX_MAIN + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
+            ("xl/worksheets/sheet1.xml", sheet.encode("utf-8")),
+            ("xl/styles.xml", styles.encode("utf-8")),
+        ]
+    )
+
+
+def generate_xlsx_temporal_formats() -> bytes:
+    """The style paths a writer cannot express directly: a built-in id
+    override, one-level cellStyleXfs inheritance, a cached formula date, an
+    uncached formula, a `t="d"` datetime with milliseconds, and a mixed
+    `positive;negative` format."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        # A1 has no number format of its own and inherits cellStyleXfs' date.
+        '<row r="1"><c r="A1" s="3"><v>46037</v></c></row>'
+        # A2 names the built-in 22 id, which this workbook redefines as 0.00.
+        '<row r="2"><c r="A2" s="1"><v>46037</v></c></row>'
+        # A3/A4: a cached and an uncached formula.
+        '<row r="3"><c r="A3" s="2"><f>DATE(2026,1,15)</f><v>46037</v></c></row>'
+        '<row r="4"><c r="A4" s="2"><f>TODAY()</f></c></row>'
+        # A5/A6: t="d" with milliseconds, and a bare date.
+        '<row r="5"><c r="A5" t="d"><v>2026-01-02T03:04:05.120</v></c></row>'
+        '<row r="6"><c r="A6" t="d"><v>2026-01-02</v></c></row>'
+        # A7/A8: one format, two sections, picked by sign.
+        '<row r="7"><c r="A7" s="4"><v>3.5</v></c></row>'
+        '<row r="8"><c r="A8" s="4"><v>-3.5</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    styles = _XML_DECL + (
+        f'<styleSheet xmlns="{main}">'
+        '<numFmts count="3">'
+        '<numFmt numFmtId="22" formatCode="0.00"/>'
+        '<numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/>'
+        '<numFmt numFmtId="166" formatCode="0.00;[Red]yyyy-mm-dd"/>'
+        "</numFmts>"
+        '<cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>'
+        '<cellXfs count="5">'
+        '<xf numFmtId="0"/>'
+        '<xf numFmtId="22"/>'
+        '<xf numFmtId="165"/>'
+        '<xf numFmtId="0" xfId="0"/>'
+        '<xf numFmtId="166"/>'
+        "</cellXfs></styleSheet>"
+    )
+    return _xlsx_temporal_package(sheet, styles)
+
+
+def generate_xlsx_oversized_format() -> bytes:
+    """A hostile workbook whose one number format carries a 5 MiB
+    `formatCode`: the format must be omitted, never copied into the payload
+    or classified whole."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        '<row r="1"><c r="A1" s="0"><v>46037</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    huge = "y" * (5 * 1024 * 1024)
+    styles = _XML_DECL + (
+        f'<styleSheet xmlns="{main}"><numFmts count="1">'
+        f'<numFmt numFmtId="164" formatCode="{huge}"/>'
+        '</numFmts><cellXfs count="1"><xf numFmtId="164"/></cellXfs></styleSheet>'
+    )
+    return _xlsx_temporal_package(sheet, styles)
 
 
 def generate_docx_blocks(count: int) -> bytes:

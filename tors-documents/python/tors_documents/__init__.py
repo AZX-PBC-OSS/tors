@@ -867,7 +867,9 @@ def document_structure(
     worksheets (hidden/macro served, chart/dialog tabs named), the used
     range COMPUTED from the parsed cells, values as the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at
-    the per-cell text cap, ``t="d"`` the only date shape), formulas
+    the per-cell text cap, numeric date/datetime/time/duration number
+    formats decoded to strict ISO-8601 with ``raw_serial`` and format
+    provenance), formulas
     text+cache both labeled, merges, hyperlinks, comments, defined
     names; html: the conversion lane's own parse with the structure
     collector on (the nine reachable
@@ -892,8 +894,9 @@ def document_structure(
     and the whole payload also stays inside a 64 MiB cumulative
     emitted-text budget; a capped cell reports ``value_truncated`` and
     either bound sets ``cell_text_truncated`` on the payload. A non-``None``
-    cap on docx/html is a ``ValueError``. The whole read+resolve+structure
-    pass runs GIL-free."""
+    cap on docx/html is a ``ValueError``. A number-format code past 255
+    scalar values is omitted, reported on ``number_format_omitted``. The
+    whole read+resolve+structure pass runs GIL-free."""
     return _native_document_structure(
         _coerce_path(path),
         data,
