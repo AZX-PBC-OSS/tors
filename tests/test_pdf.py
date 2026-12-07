@@ -125,6 +125,34 @@ def _blank_pdf() -> bytes:
     )
 
 
+def _multi_page_pdf(page_count: int) -> bytes:
+    """N single-line pages (including N=0), built with the shared xref writer."""
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"",  # slot 2: filled once page object IDs are known
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    kids: list[bytes] = []
+    for idx in range(page_count):
+        page_id = len(objects) + 1
+        stream_id = page_id + 1
+        kids.append(f"{page_id} 0 R".encode("ascii"))
+        content = f"BT /F1 12 Tf 50 700 Td (Page {idx} body text) Tj ET".encode("ascii")
+        objects.append(
+            (
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >>"
+                f" /MediaBox [0 0 612 792] /Contents {stream_id} 0 R >>"
+            ).encode("ascii")
+        )
+        objects.append(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream"
+        )
+    objects[1] = (
+        b"<< /Type /Pages /Kids [" + b" ".join(kids) + f"] /Count {page_count} >>".encode("ascii")
+    )
+    return _objects_pdf(objects)
+
+
 def _two_page_pdf(first: str, second: str) -> bytes:
     """Two pages, one line each: pins page order and the per-page list shape."""
     c1 = f"BT /F1 12 Tf 50 700 Td ({first}) Tj ET".encode("ascii")
@@ -274,6 +302,16 @@ class TestPdfExtract:
         assert pages == ["first page line", "second page line"]
         assert "first page line" in markdown
         assert "second page line" in markdown
+
+    @pytest.mark.parametrize("page_count", [0, 1, 8, 9, 12])
+    def test_multi_page_markdown_matches_to_markdown(self, page_count: int) -> None:
+        blob = _multi_page_pdf(page_count)
+        pages, markdown = pdf_extract(data=blob)
+        fmt, whole_markdown = to_markdown(data=blob)
+        assert fmt == "pdf"
+        assert len(pages) == page_count
+        assert pages == [f"Page {idx} body text" for idx in range(page_count)]
+        assert markdown == whole_markdown
 
     def test_contentless_page_is_empty_not_an_error(self, tmp_path: Path) -> None:
         """The scanned-PDF routing case: an image-only page has no text layer, which

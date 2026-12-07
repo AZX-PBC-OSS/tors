@@ -253,11 +253,12 @@ impl PdfClassification {
 /// text-layer-probe view. An image-only/scanned page is an empty string,
 /// not an error, and a zero-page or textless document yields empty output:
 /// routing decisions ("this PDF needs OCR") are the caller's, made on these
-/// values, never silently made here. `markdown` is pdf_oxide's
-/// `to_markdown_all` under default conversion options: heading detection
-/// on, images off (no base64 bloat), Tagged-PDF structure-tree reading
-/// order falling back to XY-Cut on untagged documents, and `/Link`
-/// annotations rendered as `[text](uri)`.
+/// values, never silently made here. `markdown` is whole-document markdown
+/// assembled from pdf_oxide's per-page `to_markdown` joined with
+/// `PAGE_SEPARATOR` (byte-identical to `to_markdown_all`) under default
+/// conversion options: heading detection on, images off (no base64 bloat),
+/// Tagged-PDF structure-tree reading order falling back to XY-Cut on
+/// untagged documents, and `/Link` annotations rendered as `[text](uri)`.
 ///
 /// `backend` names the engine lane, the same vocabulary the conversion
 /// pair takes: `"auto"` (the default; the native layer takes `None` as
