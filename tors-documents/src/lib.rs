@@ -19,6 +19,9 @@
 //! - [`pdf_extract`]: the per-page text probe + whole-document markdown in
 //!   one pass over one open PDF
 //! - [`pdf_page_count`]: the page tree and nothing else
+//! - [`pdf_page_markdown`]: one GFM markdown string per page, from one open
+//!   (the per-page sibling of the conversion pair, joined by `to_markdown`'s
+//!   own separator)
 //! - [`pdf_page_labels`]: the page label a reader displays, per page
 //!   (the ISO 32000 §12.4.2 numbering tree; `None` = the page declares
 //!   no label — never a fabricated ordinal)
@@ -541,6 +544,104 @@ pub fn pdf_page_labels(
         tors::pdf_impl::page_labels(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
     })
     .map_err(pdf_lane_error)
+}
+
+/// `tors.documents.pdf_page_markdown(path, data=None, password=None,
+/// backend="auto", pages=None, max_bytes=None) -> list[str]` (or
+/// `pdf_page_markdown(data=...)`): read a PDF and return one GFM markdown
+/// string per selected page: the per-page surface whose list, joined with
+/// the whole-document separator, is `to_markdown`'s output, from ONE open
+/// and ONE parse instead of a reopen per page.
+///
+/// `pages=None` (the default) returns one entry per physical page in
+/// document order, parallel to `pdf_page_count`/`pdf_page_labels`/
+/// `page_layout`; a zero-page PDF returns `[]`. A blank, empty, or
+/// image-only (scanned) page stays `""` at its own index: never omitted,
+/// never an error. `pages=` selects 0-based page indices exactly as
+/// `to_markdown` does (an `int`, a list, or a `(start, stop)` half-open
+/// tuple; sorted, deduped into document order), and the result is parallel
+/// to that normalized selection (`sorted(set(pages))` for an explicit list),
+/// not the caller's input order. Selecting a scanned page returns its own
+/// `""`; skipping it omits that entry, so carry the normalized physical
+/// indices when mapping a subset back to the full document.
+///
+/// The join oracle: `"\n---\n\n".join(pdf_page_markdown(..., pages=p)) ==
+/// to_markdown(..., pages=p)[1]` byte-for-byte for every PDF and selection,
+/// because both are the same per-page conversion joined the same way. A
+/// page whose own markdown contains a literal `---` line is content, not a
+/// boundary: the page boundary is the list position.
+///
+/// `backend` names the engine lane, the same vocabulary the conversion
+/// pair takes: `"auto"` (the default; the native layer takes `None` as the
+/// same choice) and `"oxide"` both run pdf_oxide, byte-identical output
+/// either way. `"anydoc"` is refused before any work runs, a named
+/// `ValueError` raised under the GIL ahead of the detach and the encrypted
+/// door check: a capability refusal, not the format-level UnsupportedBackend
+/// (PDF+anydoc is a usable conversion pair): anydoc's PDF surface is
+/// whole-document conversion only, and that is the conversion pair's call.
+///
+/// `password` unlocks an encrypted PDF (the door governs unchanged: a locked
+/// document raises the family's `ValueError`, never empty page strings).
+///
+/// `max_bytes` is the caller's input budget in bytes (a positive `int`).
+/// An explicit budget binds this family pre-read exactly as it binds the
+/// conversion pair, the shared source-spine gate: the `path=`'s size at
+/// the stat and again on the open handle, the `data=` length before the
+/// copy; never a byte over budget is read or copied, and it overrides the
+/// default in either direction. `None` (the default) still runs no
+/// lane-specific policy on the pdf lane, the unchanged doctrine: the pdf
+/// lane reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
+/// memory-safety floor rather than a lane policy.
+///
+/// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
+/// that do not parse as a PDF, `ValueError` naming `path` for a
+/// FIFO/device/socket path (regular files only, the shared source spine),
+/// the capability `ValueError` for `backend="anydoc"` (under the GIL,
+/// before any work runs), the encrypted door `ValueError` (with
+/// `password=`: its "did not unlock" error), the `pages=` refusals (the
+/// same byte-pinned messages as `to_markdown`'s: empty selection,
+/// out-of-range index), and the ceiling `ValueError` for an input over an
+/// explicit `max_bytes` (both sizes named, refused before the read or
+/// copy): the input-side refusals constructed after the GIL is reacquired.
+///
+/// GIL model: `pdf_page_labels`'s shape: the path str marshalling
+/// (`parse_path`), the open+parse+convert pass for every selected page
+/// under one `py.detach`, then one Python `str` per page back (O(output),
+/// no marshalling class).
+#[pyfunction(signature = (
+    path = None,
+    data = None,
+    password = None,
+    backend = None,
+    pages = None,
+    max_bytes = None,
+))]
+pub fn pdf_page_markdown(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+    password: Option<&Bound<'_, PyAny>>,
+    backend: Option<&Bound<'_, PyAny>>,
+    pages: Option<&Bound<'_, PyAny>>,
+    max_bytes: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<String>> {
+    let source = parse_source(path, data, "pdf_page_markdown")?;
+    let password = parse_password(password)?;
+    let backend = parse_backend(backend)?;
+    if backend == Backend::Anydoc {
+        return Err(refuse_anydoc("per-page GFM markdown"));
+    }
+    let pages = parse_pages(pages)?;
+    let max_bytes = parse_max_bytes(max_bytes)?;
+    let pages_markdown = py.detach(move || -> Result<Vec<String>, PdfLaneError> {
+        let bytes = source.into_bytes(max_bytes)?;
+        Ok(tors::pdf_impl::page_markdown(
+            bytes,
+            pages.as_deref(),
+            password.as_deref(),
+        )?)
+    });
+    pages_markdown.map_err(pdf_lane_error)
 }
 
 /// `tors.documents.pdf_security(path, data=None, password=None,
@@ -1076,7 +1177,7 @@ pub fn page_geometry(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — under the GIL, before the
     // detach and before any byte of the document is read — exactly where
-    // the four PDF-only siblings fire theirs. They can name their format
+    // the seven PDF-only siblings fire theirs. They can name their format
     // without resolving (PDF-only by construction); this surface's
     // refusal is format-aware, so the format resolves first (the helper
     // below). When even the prefix cannot resolve the format, the
@@ -5925,7 +6026,7 @@ impl Source<'_> {
     /// runs: the path stat, the open-fd fstat, and the `data=` slice,
     /// all before a byte is read or copied, because a budget that
     /// skipped this family would be a budget the pdf lane never saw (the
-    /// `max_bytes=` the four functions now take had nowhere to land
+    /// `max_bytes=` the seven functions now take had nowhere to land
     /// before). `None` runs no lane-specific policy on the pdf lane, the
     /// unchanged doctrine: the 32 MiB default is the core's post-read
     /// check on the amplified lanes (anydoc/office_oxide/html): lanes
@@ -6338,15 +6439,19 @@ fn input_document_error(err: InputError) -> DocumentError {
     }
 }
 
-/// The PDF family's detach-pass error: the engine's own `PdfError`, or
-/// the input refusal kept distinct from it. The distinction is the
-/// point: `PdfError`'s only string-carrying variant renders as
-/// "Invalid PDF: {message}", and an input refusal must never wear that
-/// prefix: a FIFO path or an oversized file was never read, let alone
-/// parsed, so "invalid PDF" about it would be a lie in the message. Both
-/// arms map to their own `PyErr` after the GIL is reacquired.
+/// The PDF family's detach-pass error: the engine's own `PdfError`, the
+/// `pages=` selection refusal kept distinct from it, or the input
+/// refusal. The distinctions are the point: only `PdfError::InvalidPdf`
+/// renders with the `"Invalid PDF: "` prefix (the other `PdfError`
+/// variants carry their own error shapes), and neither an input refusal nor
+/// a selection refusal was ever a statement about the document's bytes (a
+/// FIFO path or an oversized file was never read, let alone parsed; an
+/// out-of-range page index is the caller's argument), so "invalid PDF"
+/// about either would be a lie in the message.
+/// Each arm maps to its own `PyErr` after the GIL is reacquired.
 enum PdfLaneError {
     Pdf(tors::pdf_impl::PdfError),
+    Pages(String),
     Input(InputError),
 }
 
@@ -6356,14 +6461,26 @@ impl From<InputError> for PdfLaneError {
     }
 }
 
+impl From<tors::pdf_impl::PagesError> for PdfLaneError {
+    fn from(err: tors::pdf_impl::PagesError) -> Self {
+        match err {
+            tors::pdf_impl::PagesError::Pdf(err) => PdfLaneError::Pdf(err),
+            tors::pdf_impl::PagesError::Pages(what) => PdfLaneError::Pages(what),
+        }
+    }
+}
+
 /// [`PdfLaneError`] to the Python side: the engine arm keeps
 /// `pdf_error`'s mapping (`Io` → the matched `OSError` subclass,
-/// everything else "not a readable PDF" → `ValueError`), the input arm
-/// maps its own way (`Io` → `OSError`, a typed refusal → `ValueError`
+/// everything else "not a readable PDF" → `ValueError`), the selection arm
+/// raises the core's own message verbatim as a `ValueError` (no engine
+/// prefix: the bytes were readable, the argument was not), and the input
+/// arm maps its own way (`Io` → `OSError`, a typed refusal → `ValueError`
 /// with the message verbatim, no engine prefix).
 fn pdf_lane_error(err: PdfLaneError) -> PyErr {
     match err {
         PdfLaneError::Pdf(err) => pdf_error(err),
+        PdfLaneError::Pages(what) => PyValueError::new_err(what),
         PdfLaneError::Input(InputError::Io(io)) => PyErr::from(io),
         PdfLaneError::Input(InputError::Refused(what)) => PyValueError::new_err(what),
     }
@@ -6622,7 +6739,7 @@ fn parse_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<Backend> {
 
 /// The PDF family's `backend="anydoc"` gate: `documents_impl`'s
 /// capability refusal (the doctrine text lives with the routing table,
-/// so the four functions' messages cannot drift), raised here: under
+/// so the seven functions' messages cannot drift), raised here: under
 /// the GIL, at argument-contract time, ahead of the detach and the
 /// encrypted door check. The ordering is the point: a contract failure
 /// precedes work, so an encrypted PDF under `backend="anydoc"` surfaces
@@ -7032,6 +7149,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_link_uris, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_count, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_page_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(pdf_page_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_security, m)?)?;
     m.add_function(wrap_pyfunction!(to_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(to_text, m)?)?;

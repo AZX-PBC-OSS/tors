@@ -51,7 +51,10 @@
 //! The page-subset conversion (`markdown_pages`) joins per-page markdown
 //! with pdf_oxide's own inter-page separator, measured: `to_markdown_all`
 //! is that join, so a full document range selected through `pages=`
-//! reproduces the whole-document conversion byte-for-byte.
+//! reproduces the whole-document conversion byte-for-byte. Its sibling
+//! `page_markdown` serves the same per-page conversions as a list instead of
+//! a join: one open, one parse, and no guessing where a page ends from a
+//! separator a page's own content may contain.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
 //!
@@ -1196,8 +1199,10 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// The identity adaptor: the four PDF-only entry points' error type is
-/// already `PdfError`.
+/// The identity adaptor: the seven entry points that take it (the six
+/// PDF-only calls that return `PdfError` directly plus the format-aware
+/// `page_geometry`) already answer `PdfError`; the `pages=`-taking probes
+/// (including `page_markdown`) answer `PagesError` instead.
 fn pdf_error_identity(err: PdfError) -> PdfError {
     err
 }
@@ -3949,10 +3954,12 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
     )
 }
 
-/// `markdown_pages`'s error: pdf_oxide's own parse/conversion failures, or
-/// the `pages=` selection validation (an out-of-range index, an empty
-/// selection). The binding layer maps both to the Python side's taxonomy
-/// (`Pages` is a `ValueError`, `Pdf` follows `pdf_extract`'s mapping).
+/// Every `pages=`-taking probe's error (markdown_pages, page_markdown, and
+/// the per-page layout/tables/images/chars probes): pdf_oxide's own
+/// parse/conversion failures, or the `pages=` selection validation (an
+/// out-of-range index, an empty selection). The binding layer maps both to
+/// the Python side's taxonomy (`Pages` is a `ValueError`, `Pdf` follows
+/// `pdf_extract`'s mapping).
 #[derive(Debug)]
 pub enum PagesError {
     Pdf(PdfError),
@@ -3972,7 +3979,14 @@ impl std::fmt::Display for PagesError {
     }
 }
 
-impl std::error::Error for PagesError {}
+impl std::error::Error for PagesError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PagesError::Pdf(err) => Some(err),
+            PagesError::Pages(_) => None,
+        }
+    }
+}
 
 /// pdf_oxide's own inter-page separator in `to_markdown_all` (measured:
 /// joining the per-page conversions with exactly this string reproduces the
@@ -3982,14 +3996,14 @@ impl std::error::Error for PagesError {}
 pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 
 /// The `pages=` selection's shape normalization, shared by every
-/// `pages=`-taking probe ([`markdown_pages_pass`], [`page_layout_pass`]):
-/// sort + dedup into document order, then the empty-selection refusal. The
-/// range check is [`validate_selection_range`] (it needs the page count,
-/// which both passes fetch only after this shape half — the error
-/// precedence the Python tests pin). The error strings are byte-pinned
-/// (the binding layer's Python tests assert them verbatim), which is why
-/// the two probes share these functions rather than re-spelling the
-/// checks: the messages cannot drift apart.
+/// `pages=`-taking probe: sort + dedup into document order, then the
+/// empty-selection refusal. The range check is [`validate_selection_range`]
+/// (the two markdown passes fetch the page count after this shape half via
+/// [`selected_pages`], whereas the layout/tables/images/text-chars probes
+/// check the page count first). The error strings are byte-pinned (the
+/// binding layer's Python tests assert them verbatim), which is why the
+/// probes share these functions rather than re-spelling the checks: the
+/// messages cannot drift apart.
 fn normalize_selection(pages: &[usize]) -> Result<Vec<usize>, PagesError> {
     // Sort + dedup the caller's selection: duplicates would repeat a
     // page, an unsorted one would join out of document order.
@@ -4014,6 +4028,30 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
         )));
     }
     Ok(())
+}
+
+/// A `pages=` selection resolved against the open document: normalized into
+/// document order ([`normalize_selection`]) and range-checked against the
+/// counted page tree ([`validate_selection_range`]). Shared by both markdown
+/// surfaces so their selection contract cannot drift; the shape half runs
+/// before the count, preserving the byte-pinned refusal precedence.
+fn selected_pages(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, PagesError> {
+    let selected = normalize_selection(pages)?;
+    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    validate_selection_range(&selected, count)?;
+    Ok(selected)
+}
+
+/// One selected page's GFM markdown: the per-page conversion both markdown
+/// surfaces make ([`markdown_pages`] joins the results, [`page_markdown`]
+/// returns them). The error mapping lives here so the two cannot report
+/// different failures for the same page.
+fn page_markdown_at(
+    doc: &PdfDocument,
+    page: usize,
+    options: &ConversionOptions,
+) -> Result<String, PagesError> {
+    doc.to_markdown(page, options).map_err(PagesError::Pdf)
 }
 
 /// Convert in-memory PDF bytes to markdown over a page subset. `None` is
@@ -4048,19 +4086,75 @@ fn markdown_pages_pass(
 ) -> Result<String, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let options = ConversionOptions::default();
-    let Some(selected) = pages else {
+    let Some(pages) = pages else {
         let _ = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
-    let selected = normalize_selection(selected)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    validate_selection_range(&selected, count)?;
+    let selected = selected_pages(&doc, pages)?;
     let mut out = String::new();
     for (position, page) in selected.iter().enumerate() {
         if position > 0 {
             out.push_str(PAGE_SEPARATOR);
         }
-        out.push_str(&doc.to_markdown(*page, &options).map_err(PagesError::Pdf)?);
+        out.push_str(&page_markdown_at(&doc, *page, &options)?);
+    }
+    Ok(out)
+}
+
+/// Convert in-memory PDF bytes to one GFM markdown string per selected page,
+/// in document order: the per-page surface whose join is
+/// [`markdown_pages`]' output. One open and one parse serve every selected
+/// page, so a caller that needs each page separately pays the same document
+/// cost once instead of reopening it per page (the repeated-open loop), and
+/// needs no assumption that [`PAGE_SEPARATOR`] never occurs inside a page's
+/// own markdown (a literal `---` line does).
+///
+/// `None` is the whole document: the result is parallel to the page count,
+/// one string per physical page (`[]` for a zero-page document), and a blank
+/// or image-only page stays `""` at its own index rather than being omitted.
+/// `Some(pages)` is normalized exactly as [`markdown_pages`] normalizes it
+/// (sorted, deduped, document order) and the result is parallel to that
+/// normalized selection, so a caller can skip a page it cannot read (a scan);
+/// the normalized physical indices map the subset back to the full document.
+/// Every selection refusal is
+/// [`PagesError::Pages`]; the byte-for-byte join oracle is
+/// `page_markdown(bytes, pages, password)?.join(PAGE_SEPARATOR)` ==
+/// `markdown_pages(bytes, pages, password)?`.
+///
+/// The whole pass runs under [`with_depth_headroom`], like every entry point.
+pub fn page_markdown(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let selected = pages.map(<[usize]>::to_vec);
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || page_markdown_pass(bytes, selected.as_deref(), password.as_deref()),
+        PagesError::Pdf,
+    )
+}
+
+/// The pass [`page_markdown`] runs under [`with_depth_headroom`], its own fn
+/// for [`markdown_pages_pass`]'s reason: the public signature stays
+/// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
+/// selections.
+fn page_markdown_pass(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let doc = open(bytes, password).map_err(PagesError::Pdf)?;
+    let options = ConversionOptions::default();
+    let selected = match pages {
+        Some(pages) => selected_pages(&doc, pages)?,
+        // The whole document: the index list is bounded by MAX_PAGES (400 KiB
+        // of usize at the cap), a fraction of the per-page output it feeds.
+        None => (0..checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
+    };
+    let mut out = Vec::with_capacity(selected.len());
+    for page in selected {
+        out.push(page_markdown_at(&doc, page, &options)?);
     }
     Ok(out)
 }
@@ -4130,6 +4224,34 @@ mod tests {
         ])
     }
 
+    /// The mixed document an OCR-routing caller sees: born-digital text on
+    /// page 0, an image-only XObject page on page 1 (a 64x64 grayscale
+    /// raster, no text operators: the scanned shape, not a blank page).
+    fn text_then_scanned_pdf() -> Vec<u8> {
+        let text = content_stream("born-digital line");
+        let text_stream = {
+            let mut v = format!("<< /Length {} >>\nstream\n", text.len()).into_bytes();
+            v.extend_from_slice(&text);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+        let mut image = b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4096 >>\nstream\n"
+            .to_vec();
+        image.extend_from_slice(&[0u8; 4096]);
+        image.extend_from_slice(b"\nendstream");
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &text_stream,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 7 0 R >> >> /Contents 8 0 R >>",
+            &image,
+            b"<< /Length 30 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
+        ])
+    }
+
     #[test]
     fn a_full_page_range_reproduces_the_whole_document_byte_for_byte() {
         let bytes = two_page_pdf("Alpha page text", "Beta page text");
@@ -4184,6 +4306,154 @@ mod tests {
         );
     }
 
+    /// The per-page surface's exact join oracle: whatever the selection
+    /// spelling (whole document, one page, unsorted, duplicated), the list
+    /// joins with [`PAGE_SEPARATOR`] back to the byte-identical
+    /// `markdown_pages` answer, and the whole document is parallel to the
+    /// page count.
+    #[test]
+    fn page_markdown_joins_byte_for_byte_to_the_whole_document_conversion() {
+        let bytes = two_page_pdf("Alpha page text", "Beta page text");
+        let selections: [Option<&[usize]>; 5] = [
+            None,
+            Some(&[0, 1]),
+            Some(&[1, 0]),
+            Some(&[0, 0, 1, 1]),
+            Some(&[1]),
+        ];
+        for selection in selections {
+            let pages = page_markdown(bytes.clone(), selection, None).unwrap();
+            assert_eq!(
+                pages.join(PAGE_SEPARATOR),
+                markdown_pages(bytes.clone(), selection, None).unwrap(),
+                "selection {selection:?}"
+            );
+        }
+        let whole = page_markdown(bytes, None, None).unwrap();
+        assert_eq!(whole.len(), 2, "one entry per physical page");
+        assert!(whole[0].contains("Alpha page text"));
+        assert!(whole[1].contains("Beta page text"));
+    }
+
+    /// A page whose own markdown is a literal `---` line stays one page:
+    /// the page boundary is the list position, so a rule a page's content
+    /// carries is content, never a boundary.
+    #[test]
+    fn page_markdown_keeps_a_literal_separator_line_inside_its_page() {
+        let bytes = two_page_pdf("Alpha page text", "---");
+        let pages = page_markdown(bytes.clone(), None, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[1].lines().collect::<Vec<_>>(), vec!["---"]);
+        assert_eq!(
+            pages.join(PAGE_SEPARATOR),
+            markdown_pages(bytes, None, None).unwrap()
+        );
+    }
+
+    /// A zero-page document has no pages to convert: the per-page answer is
+    /// the empty list (the joined form the empty string), not an error.
+    #[test]
+    fn page_markdown_of_a_zero_page_document_is_empty() {
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert_eq!(
+            page_markdown(bytes.clone(), None, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(markdown_pages(bytes, None, None).unwrap(), "");
+    }
+
+    /// Contentless blank and image-only XObject pages stay `""` at their
+    /// own index (never omitted), and selecting the born-digital page alone
+    /// skips the scan cleanly: the selection is a page-index set, not a
+    /// join whose positions shift.
+    #[test]
+    fn page_markdown_preserves_empty_pages_and_can_skip_a_scanned_one() {
+        let blank = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        assert_eq!(
+            page_markdown(blank.clone(), None, None).unwrap(),
+            vec![String::new()]
+        );
+        assert_eq!(markdown_pages(blank, None, None).unwrap(), "");
+
+        let mixed = text_then_scanned_pdf();
+        let pages = page_markdown(mixed.clone(), None, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("born-digital line"));
+        assert_eq!(pages[1], "");
+        assert_eq!(
+            pages.join(PAGE_SEPARATOR),
+            markdown_pages(mixed.clone(), None, None).unwrap()
+        );
+        let only_text = page_markdown(mixed.clone(), Some(&[0]), None).unwrap();
+        assert_eq!(only_text, vec![pages[0].clone()]);
+        assert_eq!(
+            only_text.join(PAGE_SEPARATOR),
+            markdown_pages(mixed, Some(&[0]), None).unwrap()
+        );
+    }
+
+    /// The encrypted door governs the per-page surface unchanged: a locked
+    /// document refuses, a wrong password refuses in its own words, and the
+    /// right password unlocks into the contentless page's empty string.
+    #[test]
+    fn page_markdown_keeps_the_fail_closed_encryption_door() {
+        let locked = encrypted_pdf("torque", "owner-pw");
+        assert!(matches!(
+            page_markdown(locked.clone(), None, None),
+            Err(PagesError::Pdf(PdfError::EncryptedPdf))
+        ));
+        let err = page_markdown(locked.clone(), None, Some("not-the-password")).unwrap_err();
+        assert!(err.to_string().contains("did not unlock"), "{err}");
+        assert_eq!(
+            page_markdown(locked, None, Some("torque")).unwrap(),
+            vec![String::new()]
+        );
+    }
+
+    /// The selection refusals are the same bytes as `markdown_pages`': one
+    /// shared normalization owns them, so the per-page surface cannot drift
+    /// into its own wording or precedence.
+    #[test]
+    fn page_markdown_reports_the_shared_selection_refusals() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        for selection in [Vec::new(), vec![2]] {
+            let per_page = page_markdown(bytes.clone(), Some(&selection), None).unwrap_err();
+            let joined = markdown_pages(bytes.clone(), Some(&selection), None).unwrap_err();
+            assert!(matches!(per_page, PagesError::Pages(_)), "{per_page:?}");
+            assert_eq!(per_page.to_string(), joined.to_string());
+        }
+    }
+
+    #[test]
+    fn pages_error_forwards_underlying_pdf_error_as_source() {
+        use std::error::Error as _;
+
+        let pdf_err = PagesError::Pdf(PdfError::EncryptedPdf);
+        let source = pdf_err
+            .source()
+            .expect("PagesError::Pdf must expose the wrapped PdfError as source()");
+        assert!(
+            matches!(
+                source.downcast_ref::<PdfError>(),
+                Some(PdfError::EncryptedPdf)
+            ),
+            "source() must forward the wrapped PdfError"
+        );
+
+        let selection_err = PagesError::Pages("empty selection".into());
+        assert!(
+            selection_err.source().is_none(),
+            "PagesError::Pages has no underlying source error"
+        );
+    }
+
     #[test]
     fn classify_names_the_image_only_pages() {
         // A contentless page (no content stream) is image-only by the
@@ -4229,7 +4499,7 @@ mod tests {
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
-            b"<< /Length 27 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
+            b"<< /Length 30 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
             &image_object,
         ];
         let bytes = objects_pdf(&objects);
@@ -4477,7 +4747,7 @@ mod tests {
     fn layout_pdf(content: &str, page_extras: &str) -> Vec<u8> {
         let stream = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len() + 1,
+            content.len(),
             content
         );
         objects_pdf(&[
@@ -4509,7 +4779,7 @@ mod tests {
         let content = format!("q {image_ops} cm /Im1 Do Q");
         let stream = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len() + 1,
+            content.len(),
             content
         );
         objects_pdf(&[
@@ -4531,7 +4801,7 @@ mod tests {
         let content = "BT /F1 24 Tf 72 700 Td (Hello) Tj ET\nBT /F2 24 Tf 140 700 Td (World) Tj ET";
         let stream = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len() + 1,
+            content.len(),
             content
         );
         objects_pdf(&[
@@ -4732,7 +5002,7 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
                  /MediaBox [50 50 662 842] /Contents 5 0 R >>",
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            b"<< /Length 46 >>\nstream\nBT /F1 12 Tf 50 50 Td (Origin) Tj ET\nendstream",
+            b"<< /Length 36 >>\nstream\nBT /F1 12 Tf 50 50 Td (Origin) Tj ET\nendstream",
         ]);
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
         assert!(page.geometry.is_some());
@@ -4748,7 +5018,7 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
                  /MediaBox [50 50 662 842] /Contents 5 0 R >>",
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            b"<< /Length 46 >>\nstream\nBT /F1 24 Tf 100 700 Td (Hello) Tj ET\nendstream",
+            b"<< /Length 37 >>\nstream\nBT /F1 24 Tf 100 700 Td (Hello) Tj ET\nendstream",
         ]);
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
         assert_box_near(
@@ -4968,7 +5238,7 @@ mod tests {
         let content = "q 50 0 0 50 100 100 cm /Im1 Do Q\nq 60 0 0 60 300 400 cm /Im1 Do Q";
         let stream = format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
-            content.len() + 1
+            content.len()
         );
         let bytes = objects_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -5046,7 +5316,7 @@ mod tests {
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
                  /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
-            b"<< /Length 27 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
+            b"<< /Length 30 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
             &image_object,
         ]);
         let page = &page_layout(bytes, None, None, "pdf").unwrap()[0];
@@ -5238,7 +5508,7 @@ mod tests {
             objects.push(
                 format!(
                     "<< /Length {} >>\nstream\n{content}\nendstream",
-                    content.len() + 1
+                    content.len()
                 )
                 .into_bytes(),
             );
@@ -5639,9 +5909,13 @@ mod tests {
         );
         let content_stream = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len() + 1,
+            content.len(),
             content
         );
+        // The ToUnicode CMap's /Length is computed from its own payload, like
+        // every other stream here: ISO 32000-1 §7.3.8.2, EOL-exclusive.
+        let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Test-V def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0041> <0041>\n<0042> <0042>\nendbfchar\nendcmap\nend\nend";
+        let to_unicode_cmap = format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len());
         let mut objects: Vec<&[u8]> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -5651,7 +5925,7 @@ mod tests {
             content_stream.as_bytes(),
             b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestVert /CIDSystemInfo \
                << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>",
-            b"<< /Length 285 >>\nstream\n/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Test-V def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0041> <0041>\n<0042> <0042>\nendbfchar\nendcmap\nend\nend\nendstream",
+            to_unicode_cmap.as_bytes(),
         ];
         if control {
             objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
@@ -7291,7 +7565,7 @@ mod tests {
             objects.push(
                 format!(
                     "<< /Length {} >>\nstream\n{content}\nendstream",
-                    content.len() + 1
+                    content.len()
                 )
                 .into_bytes(),
             );
@@ -8324,7 +8598,7 @@ mod tests {
     fn images_pdf(content: &str, page_extras: &str, images: &[Vec<u8>]) -> Vec<u8> {
         let stream = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len() + 1,
+            content.len(),
             content
         );
         let xobjects = if images.is_empty() {
@@ -9866,7 +10140,7 @@ mod tests {
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] /Contents 4 0 R >>",
-            b"<< /Length 33 >>\nstream\nBT /F1 12 Tf 50 50 Td (Hi) Tj ET\nendstream",
+            b"<< /Length 32 >>\nstream\nBT /F1 12 Tf 50 50 Td (Hi) Tj ET\nendstream",
         ]);
         let page = page_text_chars(bytes, None, None, "pdf").unwrap().remove(0);
         assert_eq!(page.chars, Vec::new());
@@ -10282,6 +10556,33 @@ mod tests {
     }
 
     #[test]
+    fn prescan_falls_back_to_endstream_when_length_overruns_the_payload() {
+        // A malformed stream can declare bytes beyond its real terminator.
+        // The scan must recover at `endstream`, not trust that length and
+        // skip the nested object that follows it.
+        let payload = b"BT /F1 12 Tf 50 700 Td (Hello world) Tj ET";
+        let nested = format!(
+            "{}{}",
+            "[".repeat(MAX_OBJECT_NESTING + 1),
+            "]".repeat(MAX_OBJECT_NESTING + 1)
+        );
+        let declared_length = payload.len() + b"\nendstream\n".len() + nested.len();
+        let mut pdf =
+            format!("%PDF-1.7\n1 0 obj\n<< /Length {declared_length} >>\nstream\n").into_bytes();
+        pdf.extend_from_slice(payload);
+        pdf.extend_from_slice(b"\nendstream\n");
+        pdf.extend_from_slice(nested.as_bytes());
+        pdf.extend_from_slice(b"\nendobj\n%%EOF");
+
+        let err = scan_document(&pdf).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("nests arrays/dictionaries"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn prescan_enforces_cumulative_inflation_and_stream_count_budgets() {
         let compressed = zlib_flow(&vec![b' '; 4096]);
         let mut doc = b"%PDF-1.7\n".to_vec();
@@ -10386,8 +10687,12 @@ mod tests {
             );
             assert!(link_uris(pdf.clone(), None).is_err(), "{label}: link_uris");
             assert!(
-                markdown_pages(pdf, None, None).is_err(),
+                markdown_pages(pdf.clone(), None, None).is_err(),
                 "{label}: markdown_pages"
+            );
+            assert!(
+                page_markdown(pdf, None, None).is_err(),
+                "{label}: page_markdown"
             );
         }
     }

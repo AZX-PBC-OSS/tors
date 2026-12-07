@@ -361,7 +361,19 @@ impl std::fmt::Display for DocumentError {
     }
 }
 
-impl std::error::Error for DocumentError {}
+impl std::error::Error for DocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Io(io) => Some(io),
+            DocumentError::UnknownFormat(_)
+            | DocumentError::UnsupportedBackend { .. }
+            | DocumentError::Pages(_)
+            | DocumentError::ExcludeTags(_)
+            | DocumentError::NeedsOcr { .. }
+            | Convert(_) => None,
+        }
+    }
+}
 
 /// The engine a (format, backend) pair runs on. Derived, never stored: the
 /// routing table is one function, the single place the decision exists.
@@ -421,7 +433,7 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
 /// the value, name the lack, point at the fix.
 ///
 /// `format` selects the doctrine text: `"pdf"` is the byte-pinned
-/// historical message (the four PDF-only calls' text, unchanged); any
+/// historical message (the seven PDF-only calls' text, unchanged); any
 /// other format name is the geometry surface's office-family refusal —
 /// same shape, the format named, the lack restated for the lane anydoc
 /// has no geometry surface on at all. Both strings are pinned in the
@@ -1108,7 +1120,7 @@ pub fn provisional_read_ceiling(
 /// - `Err(refusal)`: the probed format is on a row anydoc cannot serve
 ///   (the pdf row, the office row — the refusal names the container, so
 ///   an OLE workbook says `xls`). The binding raises it under the GIL,
-///   before the detach and before the read: the four PDF-only siblings'
+///   before the detach and before the read: the seven PDF-only siblings'
 ///   exact ordering, which this surface could not keep while its refusal
 ///   needed a resolved format. (§6's resolve-first clause is why the
 ///   probe cannot fire on an unresolvable prefix — a refusal cannot name
@@ -6320,6 +6332,33 @@ mod tests {
 
     use super::*;
 
+    /// `DocumentError::Io` carries the underlying read failure as its
+    /// `Error::source()` (a Rust caller's anyhow/downcast chain sees the
+    /// real I/O error); the refusal variants are the failure themselves,
+    /// with nothing underneath.
+    #[test]
+    fn io_error_forwards_the_underlying_io_error_as_source() {
+        use std::error::Error as _;
+
+        let io_err = DocumentError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not-there.docx",
+        ));
+        let source = io_err
+            .source()
+            .expect("DocumentError::Io must expose the wrapped std::io::Error as source()");
+        assert!(
+            matches!(source.downcast_ref::<std::io::Error>(), Some(err) if err.kind() == std::io::ErrorKind::NotFound),
+            "source() must forward the wrapped std::io::Error"
+        );
+
+        let refusal = DocumentError::Pages("empty selection".into());
+        assert!(
+            refusal.source().is_none(),
+            "a selection refusal is the leaf error, with no underlying source"
+        );
+    }
+
     /// The polluted-head HTML fixture: title, style, and script all noise a
     /// web-page converter must not let into the body markdown, around a
     /// structure-bearing body.
@@ -8312,7 +8351,7 @@ mod tests {
         // (UnsupportedBackend's message shape (backend and value, the
         // lack, the fix) with the capability named per call and the
         // anydoc PDF surface pointed at): the binding layer raises this
-        // exact text, under the GIL, for all four functions, so the
+        // exact text, under the GIL, for all seven functions, so the
         // string is the contract and lives with the routing table.
         let err = anydoc_capability_refusal(
             "the per-page text probe (the OCR-routing signal)",

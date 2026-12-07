@@ -249,7 +249,6 @@ def test_ci_lint_runs_the_version_gate_used_by_make_lint() -> None:
         workflow.split("\n  lint:\n", 1)[1],
         maxsplit=1,
     )[0]
-
     assert re.search(r"^\s+run: make check-version\s*$", lint_job, re.MULTILINE)
 
 

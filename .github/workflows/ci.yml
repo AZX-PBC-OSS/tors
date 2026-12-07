@@ -46,14 +46,15 @@ jobs:
         # tors-documents: the payload crate is deliberately NOT a cargo workspace
         # member (its Cargo.toml's header), so it builds into its own target dir the
         # root key would never cache; the same reason the fuzz job maps fuzz/ below,
-        # and the wasm-node job maps tors-wasm/ (the third standalone manifest). The
-        # second half of each entry is resolved RELATIVE to the workspace path, so a
-        # standalone crate's own target dir is spelled `-> target`, not
-        # `-> <crate>/target` (which would name `<crate>/<crate>/target` and cache
-        # nothing).
+        # the wasm-node job maps tors-wasm/ (the third standalone manifest), and the
+        # fuzz compile check maps fuzz/ (a dependency graph no other key here
+        # covers). The second half of each entry is resolved RELATIVE to the
+        # workspace path, so a standalone crate's own target dir is spelled
+        # `-> target`, not `-> <crate>/target` (which would name
+        # `<crate>/<crate>/target` and cache nothing).
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target\ntors-documents -> target\ntors-wasm -> target"
+          workspaces: ". -> target\ntors-documents -> target\ntors-wasm -> target\nfuzz -> target"
 
       - name: Cargo fmt
         run: cargo fmt --check
@@ -165,6 +166,19 @@ jobs:
         # clippy, the configuration the wasm-node job's `cargo test` builds.
         # `make lint` runs this same line locally.
         run: cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
+
+      - name: Cargo check (fuzz crate)
+        # Placed after clippy so fast clippy failures surface first on a cold
+        # fuzz cache. The fuzz crate's binaries — including the two
+        # pdf_oxide-excluded harnesses (documents_markdown, documents_inspect)
+        # that no fuzz run list ever executes — must stay type-checked against
+        # tors-core on every PR. Running on this stable-toolchain lint job (not
+        # fuzz-smoke's nightly) keeps local `make lint` and CI equivalent and
+        # constrains fuzz target syntax to stable Rust; it uses `cargo check`
+        # rather than `clippy -D warnings` because fuzz/ carries pre-existing
+        # stylistic clippy diagnostics (bringing it to parity is a separate
+        # bounded change over the affected targets).
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
       - name: Cargo deny (licenses, advisories, bans, sources)
         # The repo-wide, permanent licensing gate (spec v0.4 item 6): the
@@ -612,8 +626,9 @@ jobs:
         # page_tables, page_images, page_text_chars, pdf_page_labels,
         # pdf_security), seven of which parse PDF bytes through that same
         # uncapped parser. Both targets stay built and committed as repro
-        # harnesses and join the run lists when pdf_oxide ships a
-        # recursion cap.
+        # harnesses (documents_markdown also differential-checks the per-page
+        # markdown join against the whole-document conversion) and join the
+        # run lists when pdf_oxide ships a recursion cap.
         #
         # Each target runs against the gitignored `corpus/$t` (libFuzzer
         # writes newly discovered units only into its FIRST corpus dir) plus

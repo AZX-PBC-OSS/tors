@@ -37,7 +37,9 @@ level: a green run that validated nothing on the document side.
 
 `make lint` wraps the fmt/clippy/ruff/rustdoc lines (clippy across every shipped
 feature-and-manifest config, the lean `redaction,utf16` graph included) plus the
-version-lockstep check, the strict docs build, and pyright; `make test` wraps the
+version-lockstep check, a compile check of the fuzz crate's binaries (the two
+pdf_oxide-excluded harnesses are in no run list, so this is the only gate that
+keeps them building), the strict docs build, and pyright; `make test` wraps the
 pytest and Rust test lines (cargo-nextest when it is on PATH, `cargo test`
 otherwise) plus the extension rebuild. The pytest suite has a `timing` marker for
 the measurement cells

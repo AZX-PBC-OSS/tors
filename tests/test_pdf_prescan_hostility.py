@@ -46,13 +46,19 @@ import pytest
 
 from tors.documents import (
     page_geometry,
+    page_images,
     page_layout,
+    page_tables,
+    page_text_chars,
     pdf_classify,
     pdf_extract,
     pdf_link_uris,
     pdf_page_count,
     pdf_page_labels,
+    pdf_page_markdown,
     pdf_security,
+    to_markdown,
+    to_text,
 )
 
 
@@ -123,10 +129,16 @@ def _objstm_document(
 
 
 _ENTRY_POINTS = [
+    to_markdown,
+    to_text,
     page_geometry,
     page_layout,
+    page_tables,
+    page_images,
+    page_text_chars,
     pdf_page_count,
     pdf_page_labels,
+    pdf_page_markdown,
     pdf_security,
     pdf_extract,
     pdf_classify,
@@ -305,9 +317,9 @@ class TestTheDictShapes:
         _assert_catchable(_probe(blob), "an ObjStm nested inside an ObjStm payload")
 
     def test_every_entry_point_agrees_on_the_abbreviation_bomb(self) -> None:
-        """The four public entry points all open through the same
-        pre-scan: the /Fl bomb is a catchable refusal on each, in-process
-        (the scan refuses before the engine, so no child is needed)."""
+        """The public entry points all open through the same pre-scan:
+        the /Fl bomb is a catchable refusal on each, in-process (the scan
+        refuses before the engine, so no child is needed)."""
         blob = _objstm_document(b"/Fl", n=400_000)
         for fn in _ENTRY_POINTS:
             with pytest.raises(ValueError, match="nests arrays/dictionaries"):

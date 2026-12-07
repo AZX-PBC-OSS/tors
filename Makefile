@@ -159,8 +159,13 @@ dev:
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
 # `redaction,utf16` the lean WASM-safe graph), plus the lean graph's crate
-# and clock invariants, and ruff over the Python side (tests/, tools/,
-# python/; config in pyproject.toml, the dev-group ruff runs it).
+# and clock invariants, a compile check over the fuzz crate's binaries (the
+# two pdf_oxide-excluded harnesses are deliberately absent from every run
+# list, so this is the only gate that keeps them building against tors-core;
+# `cargo check` rather than `clippy -D warnings` because fuzz/ carries
+# pre-existing stylistic diagnostics),
+# and ruff over the Python side (tests/, tools/, python/; config in
+# pyproject.toml, the dev-group ruff runs it).
 lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
@@ -180,6 +185,7 @@ lint: check-version
 	# the file list is exactly what the lean graph compiles, so it moves with
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
+	cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
 	# needs its own call: the crate is deliberately not a workspace member
@@ -360,8 +366,10 @@ gen-html-table:
 # pdf_page_labels, pdf_security), seven of which parse PDF bytes through
 # that same uncapped pdf_oxide parser (document_structure refuses PDF
 # outright and is parked alongside the rest). Both targets stay built
-# and committed as repro harnesses and join the run lists when pdf_oxide
-# ships a recursion cap.
+# and committed as repro harnesses (documents_markdown also
+# differential-checks the per-page markdown join against the
+# whole-document conversion) and join the run lists when pdf_oxide ships
+# a recursion cap.
 #
 # The nine never-wired targets joined the run lists 2026-10-29:
 # chunk-budget, chunk-text, detect-encoding, first-invalid-charset,

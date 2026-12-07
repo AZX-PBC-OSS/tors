@@ -61,6 +61,9 @@ from tors_documents.aio import (
     pdf_page_labels as pdf_page_labels,
 )
 from tors_documents.aio import (
+    pdf_page_markdown as pdf_page_markdown,
+)
+from tors_documents.aio import (
     pdf_security as pdf_security,
 )
 from tors_documents.aio import (
@@ -84,6 +87,7 @@ __all__ = [
     "pdf_link_uris",
     "pdf_page_count",
     "pdf_page_labels",
+    "pdf_page_markdown",
     "pdf_security",
     "to_markdown",
     "to_text",

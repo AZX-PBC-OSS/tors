@@ -60,6 +60,7 @@ _WRAPPED = (
     "pdf_link_uris",
     "pdf_page_count",
     "pdf_page_labels",
+    "pdf_page_markdown",
     "pdf_security",
     "to_markdown",
     "to_text",

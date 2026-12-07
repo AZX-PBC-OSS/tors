@@ -167,6 +167,7 @@ try:  # the payload wheel (tors[documents])
         pdf_extract,
         pdf_page_count,
         pdf_page_labels,
+        pdf_page_markdown,
         pdf_security,
         sniff,
         to_markdown,
@@ -207,6 +208,7 @@ except ImportError:  # pragma: no cover - the in-base wiring alternative
             pdf_extract,
             pdf_page_count,
             pdf_page_labels,
+            pdf_page_markdown,
             pdf_security,
             sniff,
             to_markdown,
@@ -1594,6 +1596,7 @@ class TestPayloadAdversarialSurface:
             pdf_extract,
             pdf_classify,
             pdf_page_count,
+            pdf_page_markdown,
             pdf_link_uris,
         ):
             with pytest.raises(OSError):
@@ -1706,7 +1709,7 @@ class TestPayloadAdversarialSurface:
 
 
 class TestPdfFamilyBackendAndBudget:
-    """The four PDF-only entry points join the conversion pair's parameter
+    """The PDF-only entry points join the conversion pair's parameter
     vocabulary (``backend=`` and ``max_bytes=``) with honest engine
     routing: ``"auto"``/``"oxide"`` are the pdf_oxide lane (the mapping
     ``engine_for`` makes for PDF, byte-identical either way), and
@@ -1714,8 +1717,8 @@ class TestPdfFamilyBackendAndBudget:
     work runs. Red, captured verbatim on this tree before the params
     existed: ``pdf_extract(path, backend="anydoc")`` died as
     ``TypeError: pdf_extract() got an unexpected keyword argument
-    'backend'`` (all four functions, ``max_bytes=`` the same shape) the
-    vocabulary was simply absent. The refusal is deliberately not the
+    'backend'`` (across the PDF-only family, ``max_bytes=`` the same shape)
+    the vocabulary was simply absent. The refusal is deliberately not the
     format-level UnsupportedBackend (PDF+anydoc is a usable conversion
     pair, pinned elsewhere in this suite): anydoc's entire PDF surface
     is whole-document markdown (~anydoc-0.2.4/src/formats/pdf.rs: no
@@ -1733,7 +1736,7 @@ class TestPdfFamilyBackendAndBudget:
         this call. On both source spellings (``path=`` and ``data=``) and
         through the enum member: the doctrine text is one helper in the
         core (next to the routing table), so one full pin plus the
-        capability names for the other three calls."""
+        capability names for the other calls."""
         from tors_documents import Backend, pdf_link_uris
 
         path = _materialize(tmp_path, "pdf_two_page")
@@ -1742,6 +1745,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_extract: "the per-page text probe",
             pdf_page_count: "the page tree",
             pdf_page_labels: "the /PageLabels numbering tree",
+            pdf_page_markdown: "per-page GFM markdown",
             pdf_security: "the /Encrypt security state",
             pdf_classify: "per-page classification",
             pdf_link_uris: "the /Annots link walk",
@@ -1770,7 +1774,14 @@ class TestPdfFamilyBackendAndBudget:
         from tors_documents import page_layout, pdf_link_uris
 
         locked = _encrypted_pdf()
-        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris, page_layout):
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            page_layout,
+        ):
             with pytest.raises(ValueError, match="cannot serve") as raised:
                 call(data=locked, backend="anydoc")
             assert "encrypted" not in str(raised.value)
@@ -1783,9 +1794,13 @@ class TestPdfFamilyBackendAndBudget:
         the missing path would fail, so the caller learns the argument is
         wrong, not that a file they cannot use is also absent."""
         missing = str(tmp_path / "not-there.pdf")
-        with pytest.raises(ValueError, match="cannot serve the per-page text probe") as raised:
-            pdf_extract(path=missing, backend="anydoc")
-        assert not isinstance(raised.value, OSError)
+        capabilities = {
+            pdf_extract: "the per-page text probe",
+            pdf_page_markdown: "per-page GFM markdown",
+        }
+        for call, capability in capabilities.items():
+            with pytest.raises(ValueError, match=f"cannot serve {capability}"):
+                call(path=missing, backend="anydoc")
 
     def test_the_same_bytes_convert_on_the_pair_and_refuse_on_the_probe(
         self, tmp_path: Path
@@ -1812,7 +1827,7 @@ class TestPdfFamilyBackendAndBudget:
     def test_oxide_is_the_default_lane_byte_identically(self, tmp_path: Path) -> None:
         """"oxide" is the oxide-family engine for PDF (the same mapping
         ``engine_for`` makes) so forcing it changes nothing: byte-identical
-        outputs on all four calls, both source spellings where cheap (the
+        outputs on the exercised calls, both source spellings where cheap (the
         default's preference for pdf_oxide is a routing choice, never a
         behavior difference between the two spellings). The link walk's
         identity pin rides the link-bearing fixture: the real URI list,
@@ -1824,6 +1839,8 @@ class TestPdfFamilyBackendAndBudget:
         data = ENGINES_CORPUS["pdf_two_page"]
         assert pdf_extract(path, backend="oxide") == pdf_extract(path)
         assert pdf_extract(data=data, backend="oxide") == pdf_extract(data=data)
+        assert pdf_page_markdown(path, backend="oxide") == pdf_page_markdown(path)
+        assert pdf_page_markdown(data=data, backend="oxide") == pdf_page_markdown(data=data)
         assert pdf_page_count(path, backend="oxide") == pdf_page_count(path) == 2
         link_path = _materialize(tmp_path, "pdf_link")
         assert pdf_link_uris(link_path, backend="oxide") == pdf_link_uris(link_path) == [
@@ -1846,7 +1863,7 @@ class TestPdfFamilyBackendAndBudget:
         from tors_documents import Backend, pdf_link_uris
 
         path = _materialize(tmp_path, "pdf_two_page")
-        for call in (pdf_extract, pdf_page_count, pdf_link_uris, page_layout):
+        for call in (pdf_extract, pdf_page_count, pdf_link_uris, pdf_page_markdown, page_layout):
             for lane in ("auto", Backend.AUTO, Backend.OXIDE):
                 assert call(path, backend=lane) == call(path)
         by_default = pdf_classify(path)
@@ -1868,7 +1885,14 @@ class TestPdfFamilyBackendAndBudget:
         so arbitrary bytes carry the pin, no fixture needed."""
         from tors_documents import pdf_link_uris
 
-        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris, page_layout):
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            page_layout,
+        ):
             for bad in (True, 1, 1.5, b"anydoc"):
                 with pytest.raises(TypeError, match="backend must be one of"):
                     call(data=b"junk bytes", backend=bad)
@@ -1890,6 +1914,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_count,
             pdf_classify,
             pdf_link_uris,
+            pdf_page_markdown,
             page_layout,
             page_tables,
             page_images,
@@ -1908,7 +1933,7 @@ class TestPdfFamilyBackendAndBudget:
         # through to the CORE's sequenced check (§6: after resolve/
         # capability/password-kind) — on resolvable bytes it is the zero
         # refusal, on junk the resolve error (resolve first)
-        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris):
+        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris, pdf_page_markdown):
             with pytest.raises(ValueError, match="positive"):
                 call(data=b"junk bytes", max_bytes=0)
         with pytest.raises(ValueError, match="max_bytes must be positive"):
@@ -1944,7 +1969,14 @@ class TestPdfFamilyBackendAndBudget:
 
         path = _materialize(tmp_path, "pdf_two_page")
         data = ENGINES_CORPUS["pdf_two_page"]
-        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris, page_layout):
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            page_layout,
+        ):
             for source in ({"path": path}, {"data": data}):
                 with pytest.raises(ValueError, match="ceiling") as raised:
                     call(**source, max_bytes=1)
@@ -1994,8 +2026,9 @@ class TestPdfFamilyBackendAndBudget:
     def test_aio_carries_the_new_params_through_the_thread_hop(self, tmp_path: Path) -> None:
         """aio parity for the new params (the existing aio gates' loop
         pattern, both the payload's aio and the base shim's re-export),
-        all four functions: ``backend="oxide"`` through the hop is the
-        default lane's byte-identical answer, ``backend="anydoc"`` the
+        for the PDF family: a representative ``backend="oxide"`` success
+        through the hop is the default lane's byte-identical answer,
+        ``backend="anydoc"`` the
         same capability refusal (each call's own capability named), and
         an explicit budget the same pre-read ceiling: the awaitable
         spellings wrap the typed wrappers, so the contract rides along
@@ -2010,6 +2043,7 @@ class TestPdfFamilyBackendAndBudget:
             "pdf_extract": "the per-page text probe",
             "pdf_page_count": "the page tree",
             "pdf_page_labels": "the /PageLabels numbering tree",
+            "pdf_page_markdown": "per-page GFM markdown",
             "pdf_security": "the /Encrypt security state",
             "pdf_classify": "per-page classification",
             "pdf_link_uris": "the /Annots link walk",
@@ -2074,9 +2108,9 @@ class TestBytesInputAndLinkWalk:
         assert to_markdown(data=fragment, format="html")[0] == Format.HTML
 
     def test_the_pdf_family_takes_data_everywhere(self, tmp_path: Path) -> None:
-        """All four PDF-only entry points take ``data=`` with the same
+        """These PDF-only entry points take ``data=`` with the same
         answers as ``path=`` (the probe, the page tree, the preflight,
-        and the link walk) one source-resolution spine, four functions."""
+        and the link walk) through one source-resolution spine."""
         from tors_documents import pdf_link_uris
 
         path = _materialize(tmp_path, "pdf_link")
@@ -2105,7 +2139,13 @@ class TestBytesInputAndLinkWalk:
                 convert()
         from tors_documents import pdf_link_uris
 
-        for pdf_call in (pdf_extract, pdf_classify, pdf_page_count, pdf_link_uris):
+        for pdf_call in (
+            pdf_extract,
+            pdf_classify,
+            pdf_page_count,
+            pdf_page_markdown,
+            pdf_link_uris,
+        ):
             with pytest.raises(ValueError, match="either path or data"):
                 pdf_call(path, data)
             with pytest.raises(TypeError, match="missing required argument"):
@@ -2205,11 +2245,11 @@ class TestEncryptedPdfs:
     own test below, never in this loop."""
 
     def test_every_entry_fails_closed_without_a_password(self) -> None:
-        """All ten raise-entries (both convert modes, the five PDF-only
-        probes including ``pdf_page_labels``, and the three geometry-lane
-        probes) refuse a locked PDF with pdf_oxide's ValueError naming
-        the encryption, before any engine work — ``pdf_security`` is the
-        deliberate carve-out (it reports state instead; its own
+        """Every raise-entry (both convert modes, the PDF-only probes
+        including ``pdf_page_labels`` and ``pdf_page_markdown``, and the
+        geometry-lane probes) refuse a locked PDF with pdf_oxide's ValueError
+        naming the encryption, before any engine work — ``pdf_security`` is
+        the deliberate carve-out (it reports state instead; its own
         agreement test below pins that both doors answer the same
         question). The defect this gate makes
         impossible to regress: the pre-fix wheel's to_markdown/pdf_extract
@@ -2231,6 +2271,7 @@ class TestEncryptedPdfs:
             pdf_extract,
             pdf_page_count,
             pdf_page_labels,
+            pdf_page_markdown,
             pdf_link_uris,
         )
         for entry in entries:
@@ -2244,7 +2285,7 @@ class TestEncryptedPdfs:
         into the generic no-access error would send the caller hunting
         the wrong knob)."""
         locked = _encrypted_pdf()
-        for entry in (to_markdown, pdf_extract, pdf_classify):
+        for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown):
             with pytest.raises(ValueError, match="did not unlock"):
                 entry(data=locked, password="not-the-password")
 

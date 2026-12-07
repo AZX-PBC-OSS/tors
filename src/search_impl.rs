@@ -395,7 +395,16 @@ impl std::fmt::Display for ReplaceError {
     }
 }
 
-impl std::error::Error for ReplaceError {}
+impl std::error::Error for ReplaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReplaceError::Build(err) => Some(err),
+            ReplaceError::OutputOverCeiling { .. } | ReplaceError::ReservationRefused { .. } => {
+                None
+            }
+        }
+    }
+}
 
 impl From<BuildError> for ReplaceError {
     fn from(err: BuildError) -> Self {
@@ -885,6 +894,26 @@ impl CompiledPatterns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The output ceiling and the failed reservation are the failure
+    /// themselves — leaf errors with nothing underneath; `Build` forwards
+    /// its `aho_corasick::BuildError` (arm type-checked by the compiler:
+    /// the type implements `Error + 'static`).
+    #[test]
+    fn replace_refusals_are_leaf_errors_with_no_source() {
+        use std::error::Error as _;
+
+        assert!(
+            ReplaceError::OutputOverCeiling { requested: 1 }
+                .source()
+                .is_none()
+        );
+        assert!(
+            ReplaceError::ReservationRefused { requested: 1 }
+                .source()
+                .is_none()
+        );
+    }
 
     fn find(patterns: &[&str], text: &str) -> Vec<(usize, usize, usize)> {
         find_patterns(patterns, text)

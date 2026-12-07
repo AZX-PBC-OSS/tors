@@ -369,6 +369,38 @@ def test_sniff_is_package_only_in_the_stubs_as_it_is_at_runtime() -> None:
         assert "sniff" not in _stub_functions(stub), f"{stub}: sniff must stay sync-only"
 
 
+def test_every_non_sniff_sync_function_has_an_aio_twin() -> None:
+    """Derive the required async surface directly from the live sync
+    exports rather than trusting ``aio.__all__`` to stay in sync by hand:
+    every public function in ``tors_documents.__all__`` except the
+    microsecond-scale ``sniff`` must appear as a coroutine twin in both
+    ``tors_documents.aio.__all__`` and ``tors.documents.aio.__all__``."""
+    from tors.documents import aio as shim_aio
+
+    sync_functions = {
+        name
+        for name in tors_documents.__all__
+        if inspect.isfunction(getattr(tors_documents, name))
+    }
+    expected_aio = sync_functions - {"sniff"}
+    assert expected_aio, "expected live sync functions on tors_documents"
+    assert set(payload_aio.__all__) == expected_aio, (
+        f"tors_documents.aio.__all__ drifted from sync functions: "
+        f"missing {sorted(expected_aio - set(payload_aio.__all__))}; "
+        f"extra {sorted(set(payload_aio.__all__) - expected_aio)}"
+    )
+    assert set(shim_aio.__all__) == expected_aio, (
+        f"tors.documents.aio.__all__ drifted from sync functions: "
+        f"missing {sorted(expected_aio - set(shim_aio.__all__))}; "
+        f"extra {sorted(set(shim_aio.__all__) - expected_aio)}"
+    )
+    for mod in (payload_aio, shim_aio):
+        for name in expected_aio:
+            assert inspect.iscoroutinefunction(getattr(mod, name)), (
+                f"{mod.__name__}.{name} must be an async coroutine function"
+            )
+
+
 # --- the PageGeometry getter pin --------------------------------------------------
 
 

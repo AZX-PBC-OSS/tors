@@ -96,6 +96,9 @@ from tors_documents._tors_documents import (
     pdf_page_labels as _native_pdf_page_labels,
 )
 from tors_documents._tors_documents import (
+    pdf_page_markdown as _native_pdf_page_markdown,
+)
+from tors_documents._tors_documents import (
     pdf_security as _native_pdf_security,
 )
 from tors_documents._tors_documents import sniff as _native_sniff
@@ -159,6 +162,7 @@ __all__ = [
     "pdf_link_uris",
     "pdf_page_count",
     "pdf_page_labels",
+    "pdf_page_markdown",
     "pdf_security",
     "sniff",
     "to_markdown",
@@ -520,6 +524,33 @@ def pdf_page_labels(
     under the finite 512 MiB backstop (a memory-safety floor, raised
     with an explicit ``max_bytes=``)."""
     return _native_pdf_page_labels(_coerce_path(path), data, password, backend, max_bytes)
+
+
+def pdf_page_markdown(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = Backend.AUTO,
+    pages: int | list[int] | tuple[int, int] | None = None,
+    max_bytes: int | None = None,
+) -> list[str]:
+    """One GFM markdown string per selected page, from ONE open and one
+    parse (the full contract is the native function's docstring): the
+    per-page sibling of ``to_markdown``, whose output is this list joined
+    with ``"\\n---\\n\\n"``. ``path`` or ``data=``; ``pages=None`` is
+    every physical page in document order (blank and scanned pages stay
+    ``""`` at their own index), while ``pages=`` normalizes exactly as
+    ``to_markdown`` does (sorted, deduped into document order: the result
+    is parallel to that normalized selection, so a skipped scan is omitted;
+    carry the normalized physical indices when mapping a subset back to the
+    full document). ``password=`` for an
+    encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
+    lane, byte-identical; ``"anydoc"`` is refused: its PDF surface is the
+    whole-document ``to_markdown``/``to_text`` conversion pair); an
+    explicit ``max_bytes=`` binds before the read, ``None`` reads the pdf
+    lane under the finite 512 MiB backstop (a memory-safety floor, raised
+    with an explicit ``max_bytes=``)."""
+    return _native_pdf_page_markdown(_coerce_path(path), data, password, backend, pages, max_bytes)
 
 
 def pdf_security(
