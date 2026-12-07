@@ -1003,7 +1003,8 @@ def pdf_page_markdown(
     ``""`` at their own index; a zero-page PDF is ``[]``); ``pages=``
     normalizes exactly as ``to_markdown``'s does (sorted, deduped into
     document order), and the result is parallel to that normalized
-    selection, so a page can be skipped without shifting later indices.
+    selection; carry the normalized physical indices when mapping a subset
+    back to the full document.
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
     is a capability refusal: its PDF surface is the ``to_markdown``/
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF

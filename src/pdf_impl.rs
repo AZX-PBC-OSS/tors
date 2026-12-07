@@ -1199,8 +1199,9 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// The identity adaptor: the four PDF-only entry points' error type is
-/// already `PdfError`.
+/// The identity adaptor: the seven entry points that take it (the six
+/// PDF-only calls plus the format-aware `page_geometry`) already answer
+/// `PdfError`; the `pages=`-taking probes answer `PagesError` instead.
 fn pdf_error_identity(err: PdfError) -> PdfError {
     err
 }
@@ -4103,8 +4104,9 @@ fn markdown_pages_pass(
 /// or image-only page stays `""` at its own index rather than being omitted.
 /// `Some(pages)` is normalized exactly as [`markdown_pages`] normalizes it
 /// (sorted, deduped, document order) and the result is parallel to that
-/// normalized selection, so a caller can skip a page it cannot read (a scan)
-/// without shifting every later page's index. Every selection refusal is
+/// normalized selection, so a caller can skip a page it cannot read (a scan);
+/// the normalized physical indices map the subset back to the full document.
+/// Every selection refusal is
 /// [`PagesError::Pages`]; the byte-for-byte join oracle is
 /// `page_markdown(bytes, pages, password)?.join(PAGE_SEPARATOR)` ==
 /// `markdown_pages(bytes, pages, password)?`.

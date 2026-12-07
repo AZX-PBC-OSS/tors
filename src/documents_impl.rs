@@ -421,7 +421,7 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
 /// the value, name the lack, point at the fix.
 ///
 /// `format` selects the doctrine text: `"pdf"` is the byte-pinned
-/// historical message (the four PDF-only calls' text, unchanged); any
+/// historical message (the seven PDF-only calls' text, unchanged); any
 /// other format name is the geometry surface's office-family refusal —
 /// same shape, the format named, the lack restated for the lane anydoc
 /// has no geometry surface on at all. Both strings are pinned in the
@@ -1108,7 +1108,7 @@ pub fn provisional_read_ceiling(
 /// - `Err(refusal)`: the probed format is on a row anydoc cannot serve
 ///   (the pdf row, the office row — the refusal names the container, so
 ///   an OLE workbook says `xls`). The binding raises it under the GIL,
-///   before the detach and before the read: the four PDF-only siblings'
+///   before the detach and before the read: the seven PDF-only siblings'
 ///   exact ordering, which this surface could not keep while its refusal
 ///   needed a resolved format. (§6's resolve-first clause is why the
 ///   probe cannot fire on an unresolvable prefix — a refusal cannot name
@@ -8312,7 +8312,7 @@ mod tests {
         // (UnsupportedBackend's message shape (backend and value, the
         // lack, the fix) with the capability named per call and the
         // anydoc PDF surface pointed at): the binding layer raises this
-        // exact text, under the GIL, for all four functions, so the
+        // exact text, under the GIL, for all seven functions, so the
         // string is the contract and lives with the routing table.
         let err = anydoc_capability_refusal(
             "the per-page text probe (the OCR-routing signal)",

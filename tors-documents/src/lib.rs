@@ -560,10 +560,10 @@ pub fn pdf_page_labels(
 /// never an error. `pages=` selects 0-based page indices exactly as
 /// `to_markdown` does (an `int`, a list, or a `(start, stop)` half-open
 /// tuple; sorted, deduped into document order), and the result is parallel
-/// to that normalized `sorted(set(pages))` selection, not the caller's
-/// input order: a caller can skip a page it cannot read (a scan routed to
-/// OCR) without shifting every later page's index. Selecting a scanned
-/// page returns its own `""`; skipping it drops it from the list entirely.
+/// to that normalized selection (`sorted(set(pages))` for an explicit list),
+/// not the caller's input order. Selecting a scanned page returns its own
+/// `""`; skipping it omits that entry, so carry the normalized physical
+/// indices when mapping a subset back to the full document.
 ///
 /// The join oracle: `"\n---\n\n".join(pdf_page_markdown(..., pages=p)) ==
 /// to_markdown(..., pages=p)[1]` byte-for-byte for every PDF and selection,
@@ -1177,7 +1177,7 @@ pub fn page_geometry(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — under the GIL, before the
     // detach and before any byte of the document is read — exactly where
-    // the four PDF-only siblings fire theirs. They can name their format
+    // the seven PDF-only siblings fire theirs. They can name their format
     // without resolving (PDF-only by construction); this surface's
     // refusal is format-aware, so the format resolves first (the helper
     // below). When even the prefix cannot resolve the format, the
@@ -6026,7 +6026,7 @@ impl Source<'_> {
     /// runs: the path stat, the open-fd fstat, and the `data=` slice,
     /// all before a byte is read or copied, because a budget that
     /// skipped this family would be a budget the pdf lane never saw (the
-    /// `max_bytes=` the four functions now take had nowhere to land
+    /// `max_bytes=` the seven functions now take had nowhere to land
     /// before). `None` runs no lane-specific policy on the pdf lane, the
     /// unchanged doctrine: the 32 MiB default is the core's post-read
     /// check on the amplified lanes (anydoc/office_oxide/html): lanes
@@ -6738,7 +6738,7 @@ fn parse_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<Backend> {
 
 /// The PDF family's `backend="anydoc"` gate: `documents_impl`'s
 /// capability refusal (the doctrine text lives with the routing table,
-/// so the four functions' messages cannot drift), raised here: under
+/// so the seven functions' messages cannot drift), raised here: under
 /// the GIL, at argument-contract time, ahead of the detach and the
 /// encrypted door check. The ordering is the point: a contract failure
 /// precedes work, so an encrypted PDF under `backend="anydoc"` surfaces

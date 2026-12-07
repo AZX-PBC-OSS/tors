@@ -541,8 +541,9 @@ def pdf_page_markdown(
     every physical page in document order (blank and scanned pages stay
     ``""`` at their own index), while ``pages=`` normalizes exactly as
     ``to_markdown`` does (sorted, deduped into document order: the result
-    is parallel to that normalized selection, so a scan can be skipped
-    without shifting every later page's index). ``password=`` for an
+    is parallel to that normalized selection, so a skipped scan is omitted;
+    carry the normalized physical indices when mapping a subset back to the
+    full document). ``password=`` for an
     encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
     lane, byte-identical; ``"anydoc"`` is refused: its PDF surface is the
     whole-document ``to_markdown``/``to_text`` conversion pair); an

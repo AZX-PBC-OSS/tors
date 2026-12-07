@@ -128,7 +128,54 @@ labels[:3]     # ["cover", "i", "ii"] — or None where the file declares none
 page sits before the first range. Falling back to the ordinal is your
 choice; the surface never fabricates one.
 
-## 6. Before the loop: `pdf_security`
+## 6. The page's text, cited: `pdf_page_markdown`
+
+The quotation a citation carries is per-page markdown from one open — not a
+split of `to_markdown`'s whole-document output (a literal `---` line inside a
+page's content makes that split lie) and not a reopen-per-page
+`to_markdown(..., pages=[i])` loop (a full parse paid once per page):
+
+```python
+from pathlib import Path
+
+from tors.documents import page_layout, pdf_page_labels, pdf_page_markdown
+
+raw = Path("report.pdf").read_bytes()
+marks = pdf_page_markdown(data=raw)
+labels = pdf_page_labels(data=raw)
+boxes = page_layout(data=raw)
+
+# the citation record, one per page that carries text: the label a reader
+# sees (the ordinal fallback is yours — labels answers None where the file
+# declares none; test explicitly for None because "" is a declared label),
+# the page's own markdown, and the boxes that locate it
+citations = {
+    page: {
+        "label": labels[page] if labels[page] is not None else f"page {page}",
+        "markdown": markdown,
+        "layout": boxes[page],
+    }
+    for page, markdown in enumerate(marks)
+    if markdown
+}
+```
+
+The three lists are parallel (one entry per page, document order; a blank or
+scanned page keeps its own `""` in `marks` and its own entry in the other
+two) only because every call read the **same bytes**: hand one `data=raw`
+object to each surface rather than re-reading `report.pdf` per call, and a
+concurrent rewrite of the file on disk (an atomic replace, a new revision
+landing between calls) cannot skew the page indices the surfaces align on.
+
+A `pages=` selection is normalized into document order — for an explicit
+list, the output is parallel to `sorted(set(pages))`, never the caller's input
+order. Selecting a scanned page returns its own `""`; dropping it omits that
+entry, so carry the normalized physical indices when mapping a subset back to
+the full document. Joined with the whole-document separator (`"\n---\n\n"`),
+the list is `to_markdown`'s output byte-for-byte, so either shape feeds the
+same downstream text.
+
+## 7. Before the loop: `pdf_security`
 
 For a batch, `pdf_security` answers "can I read this, and what does it
 allow" without touching content:
@@ -148,7 +195,7 @@ owner_password_only`. The `/P` permissions are advisory — the PDF format
 never enforces them; enforce them in your product if your threat model
 cares.
 
-## 7. Office and HTML: structure without coordinates
+## 8. Office and HTML: structure without coordinates
 
 DOCX, XLSX, and HTML have no per-block page geometry, and none is invented:
 

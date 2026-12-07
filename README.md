@@ -180,7 +180,7 @@ edge cases are in the [API reference](docs/api.md).
 | Near-duplicate detection & dedup | `simhash_distance`, `shingle_jaccard`, `shingle_dice`, `dedup_near_dup` (greedy keep-first over small candidate sets), `lsh_candidates`/`lsh_probability`/`lsh_threshold` (stateless MinHash banding over `minhash_signature` output; no persistent LSH index) |
 | UUIDv7 field operations | `uuid7_timestamp_ms`, `uuid_version`, `uuid_parse` |
 | Text-processing pipelines | `apply_pipeline`, `CompiledLemmaDict` |
-| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `sniff`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_page_labels`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, `page_text_chars`, `document_structure` |
+| Document-format extraction (`tors.documents`) | `to_markdown`, `to_text`, `html_title`, `html_extract`, `sniff`, `pdf_extract`, `pdf_page_count`, `pdf_classify`, `pdf_link_uris`, `pdf_page_labels`, `pdf_page_markdown`, `pdf_security`, `page_geometry`, `page_layout`, `page_tables`, `page_images`, `page_text_chars`, `document_structure` |
 
 ## Highlights
 

@@ -1357,8 +1357,9 @@ class TestChunkQualityExamples:
 
 
 class TestDocumentsGeometryExamples:
-    """docs/api.md's page_geometry / page_layout section examples and the
-    class sections' repr literals, pinned the same way every other docs
+    """docs/api.md's page_geometry / page_layout / page_tables examples, the
+    class sections' repr literals, and the PDF-only family's page_labels /
+    page_markdown / security examples, pinned the same way every other docs
     example here is: re-derived against the built extension, byte-exact
     (the native classes' reprs included, the F9 Python-shape pins)."""
 
@@ -1453,6 +1454,83 @@ class TestDocumentsGeometryExamples:
         # ordinal (the doc's None example)
         treeless = tors.documents.pdf_page_labels("tests/engines_corpus/engines_two_page.pdf")
         assert treeless == [None, None]
+
+    def test_pdf_page_markdown_examples(self) -> None:
+        """docs/api.md's pdf_page_markdown section examples, re-derived
+        against the built extension: the per-page list, the join oracle,
+        the normalized selection, and the same-bytes citation loop."""
+        from pathlib import Path
+
+        import tors.documents
+
+        raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+
+        # one entry per physical page, document order (the doc's first example)
+        assert tors.documents.pdf_page_markdown(data=raw) == [
+            "first page line\n",
+            "second page line\n",
+        ]
+
+        # the join oracle: the list IS the whole-document conversion,
+        # page-marked (the doc's True literal)
+        assert (
+            "\n---\n\n".join(tors.documents.pdf_page_markdown(data=raw))
+            == tors.documents.to_markdown(data=raw)[1]
+        )
+
+        # a selection normalizes into document order: parallel to
+        # sorted(set(pages)), never the caller's input order
+        assert tors.documents.pdf_page_markdown(data=raw, pages=[1, 0, 1]) == [
+            "first page line\n",
+            "second page line\n",
+        ]
+
+        # the citation loop: labels and per-page markdown from the SAME
+        # bytes object, so the surfaces can never skew their alignment
+        labels = tors.documents.pdf_page_labels(data=raw)
+        marks = tors.documents.pdf_page_markdown(data=raw)
+        citations = [
+            (
+                labels[page] if labels[page] is not None else f"page {page}",
+                markdown,
+            )
+            for page, markdown in enumerate(marks)
+            if markdown
+        ]
+        assert citations == [
+            ("page 0", "first page line\n"),
+            ("page 1", "second page line\n"),
+        ]
+
+    def test_pdf_page_markdown_citations_preserve_declared_empty_labels(self) -> None:
+        """Only None invites an ordinal fallback; "" is a declared label."""
+        import io
+
+        from pypdf import PdfWriter
+
+        import tors.documents
+
+        writer = PdfWriter(clone_from="tests/engines_corpus/engines_two_page.pdf")
+        writer.set_page_label(0, 1, prefix="")
+        output = io.BytesIO()
+        writer.write(output)
+        raw = output.getvalue()
+
+        labels = tors.documents.pdf_page_labels(data=raw)
+        marks = tors.documents.pdf_page_markdown(data=raw)
+        assert labels == ["", ""]
+        citations = [
+            (
+                labels[page] if labels[page] is not None else f"page {page}",
+                markdown,
+            )
+            for page, markdown in enumerate(marks)
+            if markdown
+        ]
+        assert citations == [
+            ("", "first page line\n"),
+            ("", "second page line\n"),
+        ]
 
     def test_pdf_security_examples(self) -> None:
         """docs/api.md's pdf_security section examples, re-derived
