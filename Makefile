@@ -385,7 +385,15 @@ gen-html-table:
 # the compiled spec's span/report/identity contract plus checked max_spans
 # over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
 # with no documents surface behind them.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf
+#
+# xlsx_temporal joined with the XLSX temporal decoder: a pure target over the
+# ECMA-376 §18.8.31 number-format classifier, built-in/declared format
+# resolution, and the 1900/1904 serial math, with no ZIP container in the
+# loop (curated seeds under fuzz/seeds/xlsx_temporal/ reach the format tokens
+# and boundary serials immediately). documents_nonpdf carries the same
+# temporal and text-bound invariants through the real document_structure
+# path.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

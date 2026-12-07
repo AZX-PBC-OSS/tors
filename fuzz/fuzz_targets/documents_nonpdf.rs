@@ -13,10 +13,14 @@ use std::io::Cursor;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, Kind, MAX_XLSX_NUMBER_FORMAT_CHARS, StructureOptions,
-    StructurePayload, document_structure, html_extract, html_title, probe_structure_capability,
-    read_bounded_into, sniff, to_markdown_with, to_text_with,
+    Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_XLSX_NUMBER_FORMAT_CHARS,
+    MAX_XLSX_STRUCTURE_TEXT_BYTES, StructureOptions, StructurePayload, XlsxScalar, XlsxStructure,
+    document_structure, html_extract, html_title, probe_structure_capability, read_bounded_into,
+    sniff, to_markdown_with, to_text_with,
 };
+
+#[path = "temporal_iso.rs"]
+mod temporal_iso;
 
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
@@ -184,47 +188,8 @@ fuzz_target!(|input: Input| {
         if let Ok(report) =
             document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts)
         {
-            // XLSX temporal decoding's contract holds on arbitrary bytes: a
-            // raw serial appears only on a numeric cell classified as
-            // temporal, the kind vocabulary is closed, and a reported number
-            // format never exceeds its cap.
             if let StructurePayload::Xlsx(xlsx) = report.payload {
-                for sheet in &xlsx.sheets {
-                    for cell in &sheet.cells {
-                        assert!(
-                            matches!(
-                                cell.kind,
-                                "number"
-                                    | "string"
-                                    | "boolean"
-                                    | "error"
-                                    | "date"
-                                    | "datetime"
-                                    | "time"
-                                    | "duration"
-                                    | "empty"
-                            ),
-                            "xlsx cell kind escaped the vocabulary: {:?}",
-                            cell.kind
-                        );
-                        if cell.raw_serial.is_some() {
-                            // The serial is kept verbatim, so a non-finite
-                            // `<v>NaN</v>` is legal here (refused as a
-                            // calendar value, still the file's number).
-                            assert!(
-                                matches!(cell.kind, "date" | "datetime" | "time" | "duration"),
-                                "raw serial leaked onto a {} cell",
-                                cell.kind
-                            );
-                        }
-                        if let Some(format) = &cell.number_format {
-                            assert!(
-                                format.chars().count() <= MAX_XLSX_NUMBER_FORMAT_CHARS,
-                                "number format over the cap reached the payload"
-                            );
-                        }
-                    }
-                }
+                assert_xlsx_structure_contract(&xlsx);
             }
         }
     }
@@ -273,3 +238,86 @@ fuzz_target!(|input: Input| {
         );
     }
 });
+
+/// The XLSX structure payload's contract on whatever workbook the bytes happen
+/// to make: a closed cell-kind vocabulary, per-cell text capped at
+/// `DEFAULT_XLSX_CELL_CHARS`, cumulative emitted cell text inside
+/// `MAX_XLSX_STRUCTURE_TEXT_BYTES`, number formats inside their cap, a raw
+/// serial only on a numeric temporal cell, and every temporal value strict
+/// ISO-8601.
+fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
+    let mut text_bytes = 0usize;
+    for sheet in &xlsx.sheets {
+        for cell in &sheet.cells {
+            assert!(
+                matches!(
+                    cell.kind,
+                    "number"
+                        | "string"
+                        | "boolean"
+                        | "error"
+                        | "date"
+                        | "datetime"
+                        | "time"
+                        | "duration"
+                        | "empty"
+                ),
+                "xlsx cell kind escaped the vocabulary: {:?}",
+                cell.kind
+            );
+            if let Some(format) = &cell.number_format {
+                assert!(
+                    format.chars().count() <= MAX_XLSX_NUMBER_FORMAT_CHARS,
+                    "number format over the cap reached the payload"
+                );
+            }
+            if let Some(XlsxScalar::Text(text)) = &cell.value {
+                let codepoints = text.chars().count();
+                assert!(
+                    codepoints <= DEFAULT_XLSX_CELL_CHARS,
+                    "cell text over the per-cell cap reached the payload: {codepoints} codepoints"
+                );
+                text_bytes += text.len();
+            }
+            match cell.kind {
+                "date" | "datetime" | "time" | "duration" => {
+                    match (&cell.value, cell.raw_serial) {
+                        (Some(XlsxScalar::Text(value)), _) => {
+                            temporal_iso::assert_strict_iso(cell.kind, value);
+                        }
+                        (Some(other), _) => {
+                            panic!("a {} cell must carry ISO text, not {other:?}", cell.kind)
+                        }
+                        // The file's number is not a calendar value Excel can
+                        // represent (the phantom 1900-02-29 included), so the
+                        // serial is kept verbatim and no value is invented.
+                        (None, Some(_)) => {}
+                        (None, None) => panic!(
+                            "a {} cell carries neither a value nor a raw serial",
+                            cell.kind
+                        ),
+                    }
+                    assert!(
+                        !cell.value_truncated,
+                        "a {} value is bounded by construction and never truncated",
+                        cell.kind
+                    );
+                }
+                _ => {
+                    // The serial is kept verbatim, so a non-finite `<v>NaN</v>`
+                    // is legal here (refused as a calendar value, still the
+                    // file's number).
+                    assert!(
+                        cell.raw_serial.is_none(),
+                        "raw serial leaked onto a {} cell",
+                        cell.kind
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        text_bytes <= MAX_XLSX_STRUCTURE_TEXT_BYTES,
+        "emitted cell text exceeded the cumulative byte budget: {text_bytes}"
+    );
+}

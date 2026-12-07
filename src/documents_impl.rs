@@ -5205,65 +5205,127 @@ mod xlsx_temporal {
                 xf
             };
             let id = effective.number_format_id;
-            // A built-in id's meaning comes from the reserved table, never
-            // from re-lexing its canonical code: the table is the single
-            // source of truth, and the code text is provenance. A workbook's
-            // explicit `<numFmt>` override is lexed, because the workbook
-            // authored that string and may have redefined the id entirely.
-            match self.format_code(styles, id) {
-                FormatCode::General => CompiledStyle {
-                    // General suppresses the code, not a declared id's
-                    // provenance. Only the unoverridden built-in id 0 has no
-                    // effective id to report.
-                    number_format_id: (id != 0 || styles.number_formats.contains_key(&id))
-                        .then_some(id),
-                    ..CompiledStyle::default()
-                },
-                FormatCode::Declared(code) => CompiledStyle {
-                    number_format_id: Some(id),
-                    number_format: Some(code.clone()),
-                    sections: classify(&code),
-                },
-                FormatCode::Builtin { id, code } => CompiledStyle {
-                    number_format_id: Some(id),
-                    number_format: code,
-                    sections: SectionKinds::uniform(builtin_temporal_kind(id)),
-                },
-                FormatCode::Omitted => {
-                    self.number_format_omitted = true;
-                    CompiledStyle {
-                        number_format_id: Some(id),
-                        ..CompiledStyle::default()
-                    }
-                }
+            let code = self.format_code(styles, id);
+            if matches!(code, FormatCode::Omitted) {
+                self.number_format_omitted = true;
             }
+            compile_style(id, styles.number_formats.contains_key(&id), code)
         }
 
-        /// Resolve the effective code for `id`, memoized by id. An explicit
-        /// `<numFmt>` wins over the built-in table (ECMA-376 §18.8.30 lets a
-        /// workbook redefine built-in ids), and a code past the cap is
-        /// detected in O(255) without scanning the rest.
+        /// Resolve the effective code for `id`, memoized by id: one
+        /// resolution per distinct format id feeds every style that names it.
         fn format_code(&mut self, styles: &StyleSheet, id: u32) -> FormatCode {
             if let Some(hit) = self.codes.get(&id) {
                 return hit.clone();
             }
-            let resolved = match styles.number_formats.get(&id) {
-                Some(code) => declared_code(code),
-                None => match builtin_format_code(id) {
-                    Some(code) if code.eq_ignore_ascii_case("General") => FormatCode::General,
-                    // The canonical text rides as provenance; the reserved
-                    // table supplies the classification.
-                    Some(code) => FormatCode::Builtin {
-                        id,
-                        code: Some(Arc::from(code)),
-                    },
-                    // No canonical text (the locale 27–36/50–58, or an id
-                    // the workbook neither declares nor the table spells).
-                    None => FormatCode::Builtin { id, code: None },
-                },
-            };
+            let resolved =
+                resolve_format_code(styles.number_formats.get(&id).map(String::as_str), id);
             self.codes.insert(id, resolved.clone());
             resolved
+        }
+    }
+
+    /// The compiled form of a resolved number format: its provenance plus the
+    /// per-section temporal classification. `declared` says the workbook
+    /// declared the code itself (an explicit `<numFmt>`), which keeps an
+    /// otherwise-General id's provenance. A built-in id's meaning comes from
+    /// the reserved table, never from re-lexing its canonical code: the table
+    /// is the single source of truth, and the code text is provenance. A
+    /// workbook's explicit `<numFmt>` override is lexed, because the workbook
+    /// authored that string and may have redefined the id entirely.
+    fn compile_style(id: u32, declared: bool, code: FormatCode) -> CompiledStyle {
+        match code {
+            FormatCode::General => CompiledStyle {
+                // General suppresses the code, not a declared id's
+                // provenance. Only the unoverridden built-in id 0 has no
+                // effective id to report.
+                number_format_id: (id != 0 || declared).then_some(id),
+                ..CompiledStyle::default()
+            },
+            FormatCode::Declared(code) => CompiledStyle {
+                number_format_id: Some(id),
+                number_format: Some(code.clone()),
+                sections: classify(&code),
+            },
+            FormatCode::Builtin { id, code } => CompiledStyle {
+                number_format_id: Some(id),
+                number_format: code,
+                sections: SectionKinds::uniform(builtin_temporal_kind(id)),
+            },
+            FormatCode::Omitted => CompiledStyle {
+                number_format_id: Some(id),
+                ..CompiledStyle::default()
+            },
+        }
+    }
+
+    /// The effective code for `id`: an explicit `<numFmt>` wins over the
+    /// built-in table (ECMA-376 §18.8.30 lets a workbook redefine built-in
+    /// ids), and a code past the cap is detected in O(255) without scanning
+    /// the rest. Shared by the workbook's memoized compiler and the
+    /// container-free sample below, so both resolve a format identically.
+    fn resolve_format_code(declared: Option<&str>, id: u32) -> FormatCode {
+        match declared {
+            Some(code) => declared_code(code),
+            None => match builtin_format_code(id) {
+                Some(code) if code.eq_ignore_ascii_case("General") => FormatCode::General,
+                // The canonical text rides as provenance; the reserved
+                // table supplies the classification.
+                Some(code) => FormatCode::Builtin {
+                    id,
+                    code: Some(Arc::from(code)),
+                },
+                // No canonical text (the locale 27–36/50–58, or an id
+                // the workbook neither declares nor the table spells).
+                None => FormatCode::Builtin { id, code: None },
+            },
+        }
+    }
+
+    /// One numeric cell's format resolution, classification and serial decode
+    /// with no workbook around it: the same steps the structure walk performs
+    /// once it has a cell's effective format id.
+    ///
+    /// [`xlsx_temporal_sample`] is re-exported beside it, `#[doc(hidden)]`, for
+    /// the standalone fuzz crate's `xlsx_temporal` target only: the decoder is
+    /// otherwise reachable only through a parsed ZIP container, which a pure
+    /// classifier target cannot supply. Not part of the supported API.
+    #[derive(Clone, Debug, PartialEq)]
+    #[non_exhaustive]
+    pub struct XlsxTemporalSample {
+        /// The effective number-format id, `None` for the unoverridden
+        /// General.
+        pub number_format_id: Option<u32>,
+        /// The effective format code at or under the cap, `None` when
+        /// General, absent, or omitted for size.
+        pub number_format: Option<Arc<str>>,
+        /// True when the declared code exceeded the cap and was omitted.
+        pub number_format_omitted: bool,
+        /// The temporal kind the format declares for `serial`'s sign.
+        pub declared: Option<&'static str>,
+        /// The decoded kind and strict ISO-8601 value, `None` when nothing
+        /// temporal is declared or the serial is not representable.
+        pub decoded: Option<(&'static str, String)>,
+    }
+
+    pub fn xlsx_temporal_sample(
+        number_format_id: u32,
+        declared_code: Option<&str>,
+        date1904: bool,
+        serial: f64,
+    ) -> XlsxTemporalSample {
+        let code = resolve_format_code(declared_code, number_format_id);
+        let number_format_omitted = matches!(code, FormatCode::Omitted);
+        let style = compile_style(number_format_id, declared_code.is_some(), code);
+        let declared = style.sections.for_value(serial);
+        XlsxTemporalSample {
+            number_format_id: style.number_format_id,
+            number_format: style.number_format,
+            number_format_omitted,
+            declared: declared.map(TemporalKind::as_str),
+            decoded: declared
+                .and_then(|kind| decode_serial(serial, date1904, kind))
+                .map(|(kind, value)| (kind.as_str(), value)),
         }
     }
 
@@ -6152,8 +6214,44 @@ mod xlsx_temporal {
                 (TemporalKind::DateTime, "2026-01-02T03:04:05.12".into())
             );
         }
+
+        /// The container-free sample the standalone fuzz target drives agrees
+        /// with the workbook style compiler: one resolution, one
+        /// classification, one decoded value — so a fuzz finding is a finding
+        /// about the real structure walk.
+        #[test]
+        fn the_sample_seam_matches_the_workbook_style_compiler() {
+            let sheet = stylesheet(
+                vec![cell_xf(14), cell_xf(164), cell_xf(0)],
+                Vec::new(),
+                &[(14, "0.00"), (164, "[h]:mm:ss")],
+            );
+            let mut compiler = StyleCompiler::new(Some(&sheet));
+            for (index, id) in [(0, 14), (1, 164), (2, 0)] {
+                let compiled = compiler
+                    .compiled(Some(index))
+                    .expect("the cellXfs entry exists");
+                let declared_code = sheet.number_formats.get(&id).map(String::as_str);
+                for serial in [46037.5, 0.0, -0.5, 60.5] {
+                    let sampled = xlsx_temporal_sample(id, declared_code, false, serial);
+                    assert_eq!(sampled.number_format_id, compiled.number_format_id);
+                    assert_eq!(sampled.number_format, compiled.number_format);
+                    let declared = compiled.sections.for_value(serial);
+                    assert_eq!(sampled.declared, declared.map(TemporalKind::as_str));
+                    assert_eq!(
+                        sampled.decoded,
+                        declared
+                            .and_then(|kind| decode_serial(serial, false, kind))
+                            .map(|(kind, value)| (kind.as_str(), value)),
+                    );
+                }
+            }
+        }
     }
 }
+
+#[doc(hidden)]
+pub use xlsx_temporal::{XlsxTemporalSample, xlsx_temporal_sample};
 
 /// The seam's own re-derivation of the office_oxide block-text/heading
 /// helpers it needs for the structure payload (the crate keeps them

@@ -62,14 +62,13 @@ stale doc is treated as a defect, the same severity as a stale test.
 ## Fuzzing
 
 `fuzz/` holds `cargo-fuzz` (libFuzzer) targets for the parsing/decoding/scoring
-cores most exposed to raw adversarial input: `decode_utf8`, `decode_utf16`,
-`b64_decode`, `canon`, `html_unescape`, `fence`, `chunk_hierarchical`, `normalize`,
-`search`, `segmentation`, `diff`, `grounded`, `phonetic`, `bm25`, `tfidf`,
-`truncate_ellipsis`, `controls`, `scrub_log_text`, `json_repair`, `gfm_strip`,
-`unescaped`, `hash`, `minhash`, `random`, and `pii` (the current
-list is `fuzz/Cargo.toml`'s `[[bin]]` entries; treat that file, not this one,
-as the source of truth if the two ever disagree). These call the `*_impl.rs`
-cores directly (no pyo3 boundary, no Python interpreter needed) and check
+cores most exposed to raw adversarial input — encoding and canonicalisation,
+chunking, grounding, JSON repair, redaction, PII/secret scanning, and the
+document inspection/structure surfaces. `fuzz/Cargo.toml`'s `[[bin]]` entries are
+the source of truth for the list and the CI run lists are kept in lockstep with
+it; this paragraph deliberately does not enumerate them (a hand-copied list
+drifts). These call the `*_impl.rs` cores directly (no pyo3 boundary, no Python
+interpreter needed) and check
 crash-freedom plus a few cross-function invariants (`utf8_is_valid` must never
 disagree with `decode_utf8`'s own success/failure; a zero-cost identity return
 must never be a false positive). This is a different bug class than the
