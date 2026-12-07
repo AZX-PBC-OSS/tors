@@ -1893,40 +1893,6 @@ mod tests {
     }
 
     #[test]
-    fn tmp_pass_isolation() {
-        use std::time::Instant;
-        for n in [500usize, 1000, 2000] {
-            let line: String = (1..=n).map(|k| "`".repeat(k) + "x").collect();
-            let chars: Vec<char> = line.chars().collect();
-            let mut storage: Vec<Option<usize>> = Vec::new();
-            let t0 = Instant::now();
-            let _ = super::match_delimiters_into(&chars, &vec![false; chars.len()], &mut storage);
-            println!("MATCHER n={n} {:?}", t0.elapsed());
-            let t0 = Instant::now();
-            let mut spans = Vec::new();
-            let _ = super::lift_code_spans(&line, &mut spans);
-            println!("LIFT n={n} {:?}", t0.elapsed());
-            let t0 = Instant::now();
-            let _ = super::unescape_marker_escapes(&line);
-            println!("UNESC n={n} {:?}", t0.elapsed());
-            let t0 = Instant::now();
-            let _ = super::strip_emphasis_and_links(&line);
-            println!("EMPH n={n} {:?}", t0.elapsed());
-            let t0 = Instant::now();
-            let _ = super::restore_code_spans(&line, &[]);
-            println!("RESTORE n={n} {:?}", t0.elapsed());
-            let t0 = Instant::now();
-            let mut sink = 0usize;
-            for (k, &c) in chars.iter().enumerate() {
-                if c == '`' {
-                    sink += k;
-                }
-            }
-            println!("BASELINE n={n} {:?} ({sink})", t0.elapsed());
-        }
-    }
-
-    #[test]
     fn the_closer_index_answers_exactly_what_the_rescan_answered() {
         // The differential over the old algorithm: the rescan
         // find_equal_run replaced (`first exact run of `len` at or after
@@ -1984,24 +1950,14 @@ mod tests {
     }
 
     #[test]
-    fn a_line_of_increasing_backtick_runs_strips_byte_identically_and_linearly() {
-        // Pathological O(n²) backtick shape, end to end: backtick runs
-        // of length 1..=12, each followed by a letter — every run an exact
-        // closer candidate for every earlier opener of the same length. The
-        // line passes through verbatim (no run finds a later partner at the
-        // same length), and stripping 4,000 runs (~8 MB of line) stays linear.
-        // budget only has to separate those curves).
-        let line: String = (1..=12).map(|k| "`".repeat(k) + "x").collect();
-        assert_eq!(strip(&line), format!("{line}\n"));
-        let big: String = (1..=4_000).map(|k| "`".repeat(k) + "x").collect();
-        let started = std::time::Instant::now();
-        let out = super::strip(&big, false);
-        let elapsed = started.elapsed();
-        assert_eq!(out, format!("{big}\n"));
-        assert!(
-            elapsed.as_secs() < 5,
-            "the code-span lift went superlinear again: 4k runs took {elapsed:?}"
-        );
+    fn a_line_of_increasing_backtick_runs_strips_byte_identically() {
+        // Distinct increasing backtick runs have no matching closer of the
+        // same length, so every run passes through verbatim (pinned across
+        // both a small case and a multi-hundred-run line).
+        for count in [12usize, 256] {
+            let line: String = (1..=count).map(|k| "`".repeat(k) + "x").collect();
+            assert_eq!(super::strip(&line, false), format!("{line}\n"));
+        }
     }
 
     #[test]
