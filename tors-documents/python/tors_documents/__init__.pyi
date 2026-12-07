@@ -1009,9 +1009,9 @@ def pdf_page_markdown(
     is a capability refusal: its PDF surface is the ``to_markdown``/
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
     (the fail-closed door governs unchanged); an explicit ``max_bytes=``
-    binds before the read, ``None`` leaves the lane unmetered. Runs
-    GIL-free. ⚠ A malformed PDF can crash the process (uncatchable native
-    stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
+    binds before the read, ``None`` retains the finite 512 MiB read
+    backstop. Runs GIL-free. ⚠ A malformed PDF can crash the process
+    (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
     (docs/documents.md, SECURITY.md)."""
 
 def pdf_security(

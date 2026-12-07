@@ -353,7 +353,7 @@ class TestPdfPageMarkdown:
         pages = pdf_page_markdown(path)
         labels = pdf_page_labels(path)
         layout = page_layout(path)
-        assert len(pages) == len(labels) == len(layout) == 4
+        assert len(pages) == pdf_page_count(path) == len(labels) == len(layout) == 4
         for index, (markdown, label, unit) in enumerate(zip(pages, labels, layout, strict=True)):
             assert isinstance(markdown, str), index
             assert isinstance(label, str), index

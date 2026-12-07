@@ -3986,14 +3986,14 @@ impl std::error::Error for PagesError {}
 pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 
 /// The `pages=` selection's shape normalization, shared by every
-/// `pages=`-taking probe ([`markdown_pages_pass`], [`page_layout_pass`]):
-/// sort + dedup into document order, then the empty-selection refusal. The
+/// `pages=`-taking probe: sort + dedup into document order, then the
+/// empty-selection refusal. The
 /// range check is [`validate_selection_range`] (it needs the page count,
-/// which both passes fetch only after this shape half — the error
+/// which each pass fetches only after this shape half — the error
 /// precedence the Python tests pin). The error strings are byte-pinned
 /// (the binding layer's Python tests assert them verbatim), which is why
-/// the two probes share these functions rather than re-spelling the
-/// checks: the messages cannot drift apart.
+/// the probes share these functions rather than re-spelling the checks:
+/// the messages cannot drift apart.
 fn normalize_selection(pages: &[usize]) -> Result<Vec<usize>, PagesError> {
     // Sort + dedup the caller's selection: duplicates would repeat a
     // page, an unsorted one would join out of document order.
