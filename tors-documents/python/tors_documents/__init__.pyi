@@ -1283,8 +1283,8 @@ class DocumentStructure:
         spelling, the container-aware ``xls``/``xlsx`` case included):
         provenance, and the same spelling the refusals use."""
     @property
-    def payload(self) -> DocxStructure | XlsxStructure | HtmlStructure:
-        """The per-format structure: exactly one of the three payload
+    def payload(self) -> DocxStructure | XlsxStructure | HtmlStructure | MsgStructure:
+        """The per-format structure: exactly one of the four payload
         classes by construction. A fresh native object per access,
         structurally equal to its siblings."""
 
@@ -1867,6 +1867,123 @@ class HtmlAnnotation:
     def title(self) -> str | None:
         """Link: the ``title`` attribute, when declared."""
 
+class MsgStructure:
+    """The msg payload: the crate's own MS-OXMSG reader. The sender and the
+    To/Cc/Bcc recipients (an SMTP address preferred over an X.500 DN, the
+    directory named by ``address_type``), the envelope fields, and every
+    body part raw — ``body_format`` says which part conversion renders,
+    ``body_text``/``body_html`` carry what the message actually stores.
+    Attachments are metadata only: payload bytes never cross this surface.
+    ``==`` is structural (all seventeen fields)."""
+    @property
+    def sender(self) -> MsgPerson | None:
+        """The sender (the ``From:`` parts), when the message names one."""
+    @property
+    def to(self) -> list[MsgPerson]:
+        """The To recipients, in the message's recipient order."""
+    @property
+    def cc(self) -> list[MsgPerson]:
+        """The Cc recipients."""
+    @property
+    def bcc(self) -> list[MsgPerson]:
+        """The Bcc recipients."""
+    @property
+    def subject(self) -> str | None:
+        """``PidTagSubject``, verbatim (trailing NULs stripped)."""
+    @property
+    def message_class(self) -> str | None:
+        """``PidTagMessageClass`` ("IPM.Note", …)."""
+    @property
+    def sent_at(self) -> str | None:
+        """``PidTagClientSubmitTime``, RFC 3339 UTC; never conflated with
+        ``received_at``."""
+    @property
+    def received_at(self) -> str | None:
+        """``PidTagMessageDeliveryTime``, RFC 3339 UTC."""
+    @property
+    def message_id(self) -> str | None:
+        """``PidTagInternetMessageId``."""
+    @property
+    def in_reply_to(self) -> str | None:
+        """``PidTagInReplyToId``."""
+    @property
+    def body_format(self) -> str:
+        """Which body part the conversion lane would render: ``"html"``,
+        ``"rtf"``, ``"plain"``, or ``"none"``."""
+    @property
+    def body_text(self) -> str | None:
+        """The raw ``PR_BODY`` text, decoded through the message
+        codepage."""
+    @property
+    def body_html(self) -> str | None:
+        """The raw decoded ``PR_HTML``. ``None`` for an MS-OXRTFEX
+        ``\\fromhtml1`` message: V1 does not de-encapsulate the HTML, and
+        the payload says so rather than handing back markup it did not
+        extract."""
+    @property
+    def has_rtf(self) -> bool:
+        """Whether an RTF body property is present."""
+    @property
+    def attachments(self) -> list[MsgAttachment]:
+        """The attachments, metadata only, in the message's own order."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Independent metadata losses the parse worked around (an
+        unassigned codepage, an unrepresentable timestamp, a missing value
+        or payload stream, a recipient without a usable type), capped at
+        32; a resource-safety failure refuses the call instead."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when a list cap stopped the build (the recipient and
+        attachment caps or the ``unreadable_parts`` cap); never set for a
+        resource-safety refusal, which fails the call."""
+
+class MsgPerson:
+    """One message address (a sender or a recipient); ``==`` is structural
+    (all three fields)."""
+    @property
+    def name(self) -> str | None:
+        """The display name."""
+    @property
+    def address(self) -> str | None:
+        """The address: an SMTP spelling wins over an X.500 DN."""
+    @property
+    def address_type(self) -> str | None:
+        """``"SMTP"`` when the address came from an SMTP property;
+        otherwise the message's own address type (``"EX"`` for an X.500
+        DN)."""
+
+class MsgAttachment:
+    """One attachment's metadata; the payload bytes never cross this
+    surface. ``==`` is structural (all seven fields)."""
+    @property
+    def index(self) -> int:
+        """The message's own attachment number
+        (``__attach_version1.0_#<hex>``)."""
+    @property
+    def filename(self) -> str | None:
+        """The filename (long over short over display name), NUL-stripped
+        and UNTRUSTED: the message chooses it, so never use it as a path
+        without the caller's own containment check."""
+    @property
+    def mime_type(self) -> str | None:
+        """``PidTagAttachMimeTag``."""
+    @property
+    def content_id(self) -> str | None:
+        """``PidTagAttachContentId``, the inline-part identifier."""
+    @property
+    def size_bytes(self) -> int | None:
+        """The payload stream's declared length, read from the container's
+        directory entry; the bytes are never read."""
+    @property
+    def method(self) -> str:
+        """``"by_value" | "embedded_msg" | "reference" | "ole" |
+        "other"``."""
+    @property
+    def is_inline(self) -> bool:
+        """Whether the attachment is an inline part (``content_id``
+        present)."""
+
 def document_structure(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,
@@ -1878,6 +1995,7 @@ def document_structure(
     """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure`
+    / :class:`MsgStructure`
     (isinstance narrowing). docx: the raw layer's blocks (headings via the
     ladder — ``level`` clamped 1..=6 plus the raw ``outline_level`` —
     effective-property list state, block text, table grids with
@@ -1892,32 +2010,36 @@ def document_structure(
     unreadable_sheets, unreadable_parts; html: the conversion lane's own
     parse with the structure collector on (the nine reachable node kinds,
     heading id attributes, link annotations with byte ranges, table grids with
-    spans/header flags) — the conversion output discarded. Entries carry
+    spans/header flags) — the conversion output discarded; msg: the
+    crate's own MS-OXMSG reader (sender, To/Cc/Bcc with SMTP over X.500
+    spellings, envelope fields, sent/received kept apart, every body part
+    raw, metadata-only attachments, ``unreadable_parts``). Entries carry
     container anchors, never boxes. Every refused format (pdf,
     doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
     with a format-level ValueError fired before any read (pdf's answer is
     already page_layout/page_tables; "no structure surface", never
     "unreadable"); the served office rows refuse ``"anydoc"`` as a
-    capability; html's forced backends are conversion's own
+    capability; html's and msg's forced backends are conversion's own
     UnsupportedBackend pair; an OLE container under the Excel kind
     refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
-    32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap (shared across metadata entries and cells on xlsx, just as across
+    32 MiB default ceiling on every served row; the office/html 200,000-entry
+    payload cap (shared across metadata entries and cells on xlsx, just as across
     blocks/cells on docx and nodes/grid-cells on html) truncates with
-    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
-    emitted file-controlled variable-length xlsx text field (worksheet names,
-    declared dimensions, worksheet damage notices, merged-cell ranges,
-    chartsheet, unreadable-sheet, and unreadable-part names, defined names,
-    hyperlinks, comments, cell values, and formulas) in Unicode scalar values
-    (``None`` applies the 32,768 default), and all
-    file-controlled variable-length text across the payload (including
-    per-cell ``number_format`` strings) also stays inside a 64 MiB
+    ``entries_truncated``, never refusing; msg has its own caps of 2,048
+    recipients, 2,048 attachments, and 32 unreadable-part records.
+    ``max_cell_chars=`` bounds each emitted file-controlled variable-length
+    xlsx text field (worksheet names, declared dimensions, worksheet damage
+    notices, merged-cell ranges, chartsheet, unreadable-sheet, and
+    unreadable-part names, defined names, hyperlinks, comments, cell values,
+    and formulas) in Unicode scalar values (``None`` applies the 32,768
+    default), and all file-controlled variable-length text across the payload
+    (including per-cell ``number_format`` strings) also stays inside a 64 MiB
     cumulative emitted-text budget; capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/html is a ``ValueError``. A number-format code
-    past 255 scalar values is omitted, reported on
+    non-``None`` cap on docx/html/msg is a ``ValueError``. A number-format
+    code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

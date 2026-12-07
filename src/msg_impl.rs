@@ -1,8 +1,8 @@
 //! The Outlook `.msg` engine (MS-OXMSG): an OLE2/[MS-CFB] compound-file
 //! container holding a MAPI property table, a body (HTML, compressed RTF,
-//! or plain text), and — for later surfaces — recipients and attachments.
-//! Pure Rust, no pyo3: `documents_impl` routes `Kind::Msg` here and the
-//! binding layer releases the GIL around the whole pass.
+//! or plain text), and the recipients and attachments of the structure
+//! surface. Pure Rust, no pyo3: `documents_impl` routes `Kind::Msg` here
+//! and the binding layer releases the GIL around the whole pass.
 //!
 //! # Why this module exists
 //!
@@ -36,15 +36,30 @@
 //! entry count from the FAT before that allocation and rejects an
 //! under-declared DIFAT chain before cfb can amplify its repeated FAT reads.
 //!
-//! Attachments are metadata-only in V1: the engine never opens an
-//! attachment sub-storage, so a `37010102` payload is never read (the
-//! conversion tests prove the property with an unreadable payload chain).
+//! Attachments are metadata-only in V1: the structure lane reads an
+//! attachment's property table and its payload stream's *declared* length,
+//! never the payload bytes — a `37010102` payload is never opened (the
+//! regression tests prove it with an unreadable payload chain), and the
+//! conversion lane does not touch an attachment sub-storage at all.
+//!
+//! # Two lanes, one reader
+//!
+//! The conversion lane (`parse`) fails closed: a body or header field it
+//! cannot read is a refusal, because a rendered document that silently
+//! dropped its text is worse than no document. The structure lane
+//! (`structure`) reports each independent metadata loss in the payload's
+//! `unreadable_parts` and carries on, since every field stands on its own.
+//! Both share one reader and one set of bounds; only the loss policy
+//! differs, so a fix to the container handling lands on both.
 //!
 //! # Properties and bodies
 //!
 //! The root `__properties_version1.0` stream is a 32-byte header followed
-//! by 16-byte entries ([MS-OXMSG] 2.4.1.1/2.4.2). Fixed-length values are
-//! inline; variable-length values live in `__substg1.0_<tag>` streams.
+//! by 16-byte entries ([MS-OXMSG] 2.4.1.1/2.4.2); a recipient or
+//! attachment sub-storage repeats the stream with an 8-byte header.
+//! Fixed-length values are inline; variable-length values live in
+//! `__substg1.0_<PPPP><TTTT>` streams, the property id then its type
+//! ([MS-OXMSG] 2.2.2.1).
 //! Strings decode as UTF-16LE (`PtypString`) or through the message/
 //! internet codepage (`PtypString8`), with Windows-1252 as the unknown-
 //! codepage fallback. `PtypTime` is a FILETIME, converted with a checked
@@ -126,25 +141,91 @@ const CFB_FREE_SECTOR: u32 = 0xFFFF_FFFF;
 const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const CFB_MAX_REGULAR_SECTOR: u32 = 0xFFFF_FFFA;
 
-/// MS-OXMSG property ids the V1 conversion surface reads. The `PidTag*`
-/// names are the protocol's own, so a reader can look a value up in
-/// [MS-OXPROPS] without a second table.
+/// MS-OXMSG property ids the conversion and structure surfaces read. The
+/// `PidTag*` names are the protocol's own, so a reader can look a value up
+/// in [MS-OXPROPS] without a second table.
+const PID_TAG_MESSAGE_CLASS: u16 = 0x001A;
 const PID_TAG_SUBJECT: u16 = 0x0037;
 const PID_TAG_CLIENT_SUBMIT_TIME: u16 = 0x0039;
 const PID_TAG_SENT_REPRESENTING_NAME: u16 = 0x0042;
+const PID_TAG_SENT_REPRESENTING_ADDRESS_TYPE: u16 = 0x0064;
 const PID_TAG_SENT_REPRESENTING_EMAIL_ADDRESS: u16 = 0x0065;
 const PID_TAG_BODY: u16 = 0x1000;
 const PID_TAG_RTF_COMPRESSED: u16 = 0x1009;
 const PID_TAG_HTML: u16 = 0x1013;
+const PID_TAG_INTERNET_MESSAGE_ID: u16 = 0x1035;
+const PID_TAG_IN_REPLY_TO_ID: u16 = 0x1042;
+const PID_TAG_RECIPIENT_TYPE: u16 = 0x0C15;
 const PID_TAG_SENDER_NAME: u16 = 0x0C1A;
+const PID_TAG_SENDER_ADDRESS_TYPE: u16 = 0x0C1E;
 const PID_TAG_SENDER_EMAIL_ADDRESS: u16 = 0x0C1F;
 const PID_TAG_DISPLAY_CC: u16 = 0x0E03;
 const PID_TAG_DISPLAY_TO: u16 = 0x0E04;
 const PID_TAG_MESSAGE_DELIVERY_TIME: u16 = 0x0E06;
+const PID_TAG_DISPLAY_NAME: u16 = 0x3001;
+const PID_TAG_ADDRESS_TYPE: u16 = 0x3002;
+const PID_TAG_EMAIL_ADDRESS: u16 = 0x3003;
+const PID_TAG_ATTACH_DATA_BINARY: u16 = 0x3701;
+const PID_TAG_ATTACH_SHORT_FILENAME: u16 = 0x3704;
+const PID_TAG_ATTACHMENT_METHOD: u16 = 0x3705;
+const PID_TAG_ATTACH_LONG_FILENAME: u16 = 0x3707;
+const PID_TAG_ATTACH_MIME_TAG: u16 = 0x370E;
+const PID_TAG_ATTACH_CONTENT_ID: u16 = 0x3712;
+const PID_TAG_SMTP_ADDRESS: u16 = 0x39FE;
 const PID_TAG_MESSAGE_CODEPAGE: u16 = 0x3FFD;
 const PID_TAG_INTERNET_CODEPAGE: u16 = 0x3FDE;
 const PID_TAG_SENDER_SMTP_ADDRESS: u16 = 0x5D01;
 const PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS: u16 = 0x5D02;
+
+/// The sender's display-name spellings, in precedence order.
+const SENDER_NAMES: &[u16] = &[PID_TAG_SENT_REPRESENTING_NAME, PID_TAG_SENDER_NAME];
+
+/// The sender's SMTP spellings, in precedence order: an SMTP address is
+/// the address the sender actually used, so it wins over an X.500 DN.
+const SENDER_SMTP_ADDRESSES: &[u16] = &[
+    PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS,
+    PID_TAG_SENDER_SMTP_ADDRESS,
+];
+
+/// The sender's non-SMTP address spellings, each with the address-type
+/// property that names the directory it belongs to (`EX` for an X.500 DN).
+const SENDER_EMAIL_ADDRESSES: &[(u16, u16)] = &[
+    (
+        PID_TAG_SENT_REPRESENTING_EMAIL_ADDRESS,
+        PID_TAG_SENT_REPRESENTING_ADDRESS_TYPE,
+    ),
+    (PID_TAG_SENDER_EMAIL_ADDRESS, PID_TAG_SENDER_ADDRESS_TYPE),
+];
+
+/// The top-level property-table stream name ([MS-OXMSG] 2.4.1.1): required
+/// in the root storage and repeated inside every recipient and attachment
+/// sub-storage.
+const PROPERTY_STREAM_NAME: &str = "__properties_version1.0";
+
+/// The sub-storage name prefixes and the fixed width of their hexadecimal
+/// object numbers ([MS-OXMSG] 2.2.1/2.2.2).
+const RECIPIENT_STORAGE_PREFIX: &str = "__recip_version1.0_#";
+const ATTACHMENT_STORAGE_PREFIX: &str = "__attach_version1.0_#";
+const OBJECT_NUMBER_DIGITS: usize = 8;
+
+/// The root property stream's fixed header ([MS-OXMSG] 2.4.2) and the
+/// shorter one every recipient/attachment property stream carries.
+const ROOT_PROPERTY_HEADER_LEN: usize = 32;
+const OBJECT_PROPERTY_HEADER_LEN: usize = 8;
+
+/// The codepage an unassigned `PidTagMessageCodepage` falls back to: the
+/// protocol's default single-byte codepage.
+const DEFAULT_CODEPAGE: u32 = 1252;
+
+/// [MS-OXCDATA] `PidTagRecipientType` values: the To/Cc/Bcc partition.
+const RECIPIENT_TYPE_TO: u32 = 1;
+const RECIPIENT_TYPE_CC: u32 = 2;
+const RECIPIENT_TYPE_BCC: u32 = 3;
+
+/// The structure lane's `unreadable_parts` cap: enough to describe several
+/// independent losses, small enough that a metadata bomb cannot inflate
+/// the report.
+pub const MAX_UNREADABLE_PARTS: usize = 32;
 
 /// Declared recipient/attachment counts are bounded even on the conversion
 /// lane, which does not walk either collection. The structure lane reuses
@@ -363,15 +444,132 @@ pub(crate) struct Message {
     pub body: Body,
 }
 
+/// One message's structured metadata ([MS-OXMSG] properties, recipients,
+/// attachments), the structure surface's payload. Every body part is
+/// reported raw: the conversion lane's HTML/RTF engines never run here, so
+/// `body_html` is the decoded `PR_HTML` and `body_text` the decoded
+/// `PR_BODY`, each independently present or absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MsgStructure {
+    /// The sender, when the message names one.
+    pub sender: Option<MsgPerson>,
+    /// Recipients by `PidTagRecipientType`: 1 is To, 2 Cc, 3 Bcc. A
+    /// recipient whose type is missing or unknown is reported in
+    /// [`MsgStructure::unreadable_parts`] instead of guessed into a list.
+    pub to: Vec<MsgPerson>,
+    pub cc: Vec<MsgPerson>,
+    pub bcc: Vec<MsgPerson>,
+    pub subject: Option<String>,
+    /// `PidTagMessageClass` ("IPM.Note", …).
+    pub message_class: Option<String>,
+    /// `PidTagClientSubmitTime` — when the sender submitted the message.
+    /// Never conflated with [`MsgStructure::received_at`].
+    pub sent_at: Option<String>,
+    /// `PidTagMessageDeliveryTime` — when the transport delivered it.
+    pub received_at: Option<String>,
+    /// `PidTagInternetMessageId`.
+    pub message_id: Option<String>,
+    /// `PidTagInReplyToId`.
+    pub in_reply_to: Option<String>,
+    /// Which body part the conversion lane would render: `"html"`,
+    /// `"rtf"`, `"plain"`, or `"none"` when no body part is selected.
+    pub body_format: &'static str,
+    /// The raw `PR_BODY` text, decoded through the message codepage.
+    pub body_text: Option<String>,
+    /// The raw decoded `PR_HTML`, `None` when the message carries none
+    /// (V1 does not de-encapsulate MS-OXRTFEX `\fromhtml1`, so an
+    /// HTML-in-RTF message honestly reports `body_format == "rtf"` here).
+    pub body_html: Option<String>,
+    /// Whether an RTF body property is present.
+    pub has_rtf: bool,
+    /// Metadata-only attachments, in the message's own attachment order.
+    pub attachments: Vec<MsgAttachment>,
+    /// Independent metadata losses the parse worked around, each a fixed
+    /// phrase plus numeric identifiers (never container-chosen text): an
+    /// unassigned codepage, an out-of-range FILETIME, a missing value or
+    /// payload stream, a recipient without a usable type. Capped at
+    /// [`MAX_UNREADABLE_PARTS`].
+    pub unreadable_parts: Vec<String>,
+    /// True when a list cap stopped the build — the 2,048-recipient and
+    /// 2,048-attachment caps (declared or actual) or
+    /// [`MAX_UNREADABLE_PARTS`]. Never set for a resource-safety refusal:
+    /// those fail the call.
+    pub entries_truncated: bool,
+}
+
+/// One address: a display name and/or an address with the directory its
+/// type names.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct MsgPerson {
+    /// The display name (`PidTagDisplayName` on a recipient,
+    /// `PidTagSenderName`/`PidTagSentRepresentingName` on the sender).
+    pub name: Option<String>,
+    /// The address. An SMTP spelling wins over an X.500 DN.
+    pub address: Option<String>,
+    /// `"SMTP"` when the address came from an SMTP property; otherwise the
+    /// message's own `PidTagAddressType` (`"EX"` for an X.500 DN).
+    pub address_type: Option<String>,
+}
+
+/// One attachment's metadata. The payload bytes never cross this surface:
+/// `size_bytes` is the container's declared stream length and the payload
+/// stream is never opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MsgAttachment {
+    /// The message's own attachment number, from the
+    /// `__attach_version1.0_#<hex>` storage name.
+    pub index: u32,
+    /// The filename: long (`PidTagAttachLongFilename`) over short
+    /// (`PidTagAttachShortFilename`) over display name, NUL-stripped and
+    /// untrusted.
+    pub filename: Option<String>,
+    /// `PidTagAttachMimeTag`.
+    pub mime_type: Option<String>,
+    /// `PidTagAttachContentId`, the inline-part identifier.
+    pub content_id: Option<String>,
+    /// The declared size of the by-value payload stream, never read.
+    pub size_bytes: Option<u64>,
+    /// `"by_value" | "embedded_msg" | "reference" | "ole" | "other"`,
+    /// from `PidTagAttachMethod`. A missing method reports `"other"`.
+    pub method: &'static str,
+    /// Whether the attachment is an inline part (`content_id.is_some()`).
+    pub is_inline: bool,
+}
+
+/// The structure lane's bounded record of independent metadata losses.
+/// Every part is a fixed phrase plus numeric identifiers, so no
+/// container-chosen text (a display name, a stream name) can reach the
+/// report; past [`MAX_UNREADABLE_PARTS`] the list stops and the
+/// truncation flag is set.
+#[derive(Debug, Default)]
+struct Losses {
+    parts: Vec<String>,
+    capped: bool,
+}
+
+impl Losses {
+    fn record(&mut self, part: String) {
+        if self.parts.len() < MAX_UNREADABLE_PARTS {
+            self.parts.push(part);
+        } else {
+            self.capped = true;
+        }
+    }
+}
+
 /// The canonical property tag: property id in the low 16 bits, type in
 /// the high 16.
 const fn property_tag(id: u16, typ: u16) -> u32 {
     ((typ as u32) << 16) | id as u32
 }
 
-/// The `__substg1.0_<tag>` stream name for a property tag.
-fn substg_stream_name(tag: u32) -> String {
-    format!("__substg1.0_{tag:08X}")
+/// The `__substg1.0_<PPPP><TTTT>` value-stream name of a property
+/// ([MS-OXMSG] 2.2.2.1): the property id, then its type.
+fn substg_stream_name(id: u16, typ: u16) -> String {
+    format!("__substg1.0_{id:04X}{typ:04X}")
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -638,7 +836,7 @@ pub(crate) fn is_msg_ole(bytes: &[u8]) -> bool {
     // The sniff reads the directory entry, not the stream: a message whose
     // property chain is corrupt is still a message, and claiming one should
     // cost the container parse rather than a property-table read.
-    let Ok(entry) = container.entry("__properties_version1.0") else {
+    let Ok(entry) = container.entry(PROPERTY_STREAM_NAME) else {
         return false;
     };
     // The 32-byte header is the minimum; the conversion lane's property
@@ -703,47 +901,28 @@ struct Properties {
 }
 
 impl Properties {
-    /// Parse the 32-byte top-level header ([MS-OXMSG] 2.4.1.1) plus 16-byte
-    /// entries. A zero tag is unallocated padding and is skipped; duplicate
-    /// tags keep the first entry, the spec's one-entry-per-property shape.
-    fn parse(bytes: &[u8]) -> Result<Self, MsgError> {
-        if bytes.len() < 32 {
-            return Err(MsgError::CorruptProperties(format!(
-                "the property stream is {} bytes, shorter than its 32-byte header",
-                bytes.len()
-            )));
-        }
-        let declared_recipients = le32(bytes, 16).ok_or_else(|| {
-            MsgError::CorruptProperties("the 32-byte header has no recipient count".into())
-        })?;
-        let declared_attachments = le32(bytes, 20).ok_or_else(|| {
-            MsgError::CorruptProperties("the 32-byte header has no attachment count".into())
-        })?;
-        let body = &bytes[32..];
-        let (chunks, remainder) = body.as_chunks::<16>();
-        if !remainder.is_empty() {
-            return Err(MsgError::CorruptProperties(format!(
-                "the property stream has a {}-byte trailing partial entry",
-                remainder.len()
-            )));
-        }
-        let mut entries = HashMap::with_capacity(chunks.len());
-        for entry in chunks {
-            // `as_chunks` hands over a fixed 16-byte array: these reads
-            // are in-bounds by the type, not by a runtime check.
-            let tag = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-            if tag == 0 {
-                continue;
-            }
-            let flags = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-            let mut value = [0u8; 8];
-            value.copy_from_slice(&entry[8..16]);
-            entries.entry(tag).or_insert(PropertyEntry { flags, value });
-        }
+    /// Parse the root property stream: the 32-byte header ([MS-OXMSG]
+    /// 2.4.2) carrying the declared recipient/attachment counts, plus the
+    /// 16-byte entries.
+    fn parse_root(bytes: &[u8]) -> Result<Self, MsgError> {
+        let entries = parse_entries(bytes, ROOT_PROPERTY_HEADER_LEN)?;
+        // The entry parser refused a stream shorter than the header, so
+        // both count windows exist.
         Ok(Self {
             entries,
-            declared_recipients,
-            declared_attachments,
+            declared_recipients: le32(bytes, 16).unwrap_or(0),
+            declared_attachments: le32(bytes, 20).unwrap_or(0),
+        })
+    }
+
+    /// Parse a recipient/attachment property stream: the 8-byte object
+    /// header plus the 16-byte entries. Only the root table declares the
+    /// collection counts.
+    fn parse_object(bytes: &[u8]) -> Result<Self, MsgError> {
+        Ok(Self {
+            entries: parse_entries(bytes, OBJECT_PROPERTY_HEADER_LEN)?,
+            declared_recipients: 0,
+            declared_attachments: 0,
         })
     }
 
@@ -786,33 +965,94 @@ impl Properties {
             .readable()
             .then(|| u32::from(u16::from_le_bytes([entry.value[0], entry.value[1]])))
     }
+}
 
-    /// A `PtypTime` property's raw FILETIME ticks. Zero is the protocol's
-    /// "no time" sentinel, so it is `None` here rather than a timestamp
-    /// the header would print as 1601.
-    fn time(&self, id: u16) -> Option<u64> {
-        let entry = self.get(property_tag(id, PT_TIME))?;
-        entry
-            .readable()
-            .then(|| entry.u64_value())
-            .filter(|ticks| *ticks != 0)
+/// Parse the 16-byte entries that follow a `header_len`-byte property
+/// stream header. A zero tag is unallocated padding and is skipped;
+/// duplicate tags keep the first entry, the spec's one-entry-per-property
+/// shape.
+fn parse_entries(bytes: &[u8], header_len: usize) -> Result<HashMap<u32, PropertyEntry>, MsgError> {
+    let body = bytes.get(header_len..).ok_or_else(|| {
+        MsgError::CorruptProperties(format!(
+            "the property stream is {} bytes, shorter than its {header_len}-byte header",
+            bytes.len()
+        ))
+    })?;
+    let (chunks, remainder) = body.as_chunks::<16>();
+    if !remainder.is_empty() {
+        return Err(MsgError::CorruptProperties(format!(
+            "the property stream has a {}-byte trailing partial entry",
+            remainder.len()
+        )));
     }
+    let mut entries = HashMap::with_capacity(chunks.len());
+    for entry in chunks {
+        // `as_chunks` hands over a fixed 16-byte array: these reads are
+        // in-bounds by the type, not by a runtime check.
+        let tag = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        if tag == 0 {
+            continue;
+        }
+        let flags = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&entry[8..16]);
+        entries.entry(tag).or_insert(PropertyEntry { flags, value });
+    }
+    Ok(entries)
 }
 
 /// A bounded stream reader over one opened container. Every read is
 /// checked against the stream's own ceiling, the declared length, and the
 /// shared cumulative budget before any bytes are buffered.
+///
+/// The reader also owns the lane's loss policy: a reader opened with
+/// [`MessageReader::open_reporting_losses`] records each per-property
+/// defect and carries on (the structure surface), while one opened with
+/// [`MessageReader::open`] refuses it (the conversion surface, where a
+/// selected body or header field that cannot be read is worse than no
+/// document at all). Resource-safety refusals fail both lanes.
 struct MessageReader<'a> {
     container: cfb::CompoundFile<Cursor<&'a [u8]>>,
     budget: ReadBudget,
+    losses: Option<Losses>,
 }
 
 impl<'a> MessageReader<'a> {
+    /// The conversion lane's reader: a per-property defect is an error.
     fn open(bytes: &'a [u8]) -> Result<Self, MsgError> {
         Ok(Self {
             container: open_guarded(Cursor::new(bytes))?,
             budget: ReadBudget::for_input(bytes.len()),
+            losses: None,
         })
+    }
+
+    /// The structure lane's reader: a per-property defect is recorded in
+    /// the payload's `unreadable_parts` instead of failing the call.
+    fn open_reporting_losses(bytes: &'a [u8]) -> Result<Self, MsgError> {
+        Ok(Self {
+            container: open_guarded(Cursor::new(bytes))?,
+            budget: ReadBudget::for_input(bytes.len()),
+            losses: Some(Losses::default()),
+        })
+    }
+
+    /// The accumulated loss record, taken from the reader at the end of a
+    /// structure parse.
+    fn take_losses(&mut self) -> Losses {
+        self.losses.take().unwrap_or_default()
+    }
+
+    /// A per-property defect: recorded and reported as absent when this
+    /// reader reports losses, refused otherwise.
+    fn lost<T>(&mut self, part: String) -> Result<Option<T>, MsgError> {
+        match &mut self.losses {
+            Some(losses) => {
+                losses.record(part);
+                Ok(None)
+            }
+            None => Err(MsgError::Corrupt(part)),
+        }
     }
 
     /// Read one stream by name. `None` means the stream is absent; a
@@ -850,9 +1090,14 @@ impl<'a> MessageReader<'a> {
             });
         }
         if bytes.len() as u64 != declared {
-            return Err(MsgError::Corrupt(format!(
-                "stream {name:?} declares {declared} bytes but yielded {}",
-                bytes.len()
+            // The directory entry and the chain disagree: a container
+            // defect, not a single property's metadata loss.
+            return Err(MsgError::Container(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "stream {name:?} declares {declared} bytes but yielded {}",
+                    bytes.len()
+                ),
             )));
         }
         self.budget.charge(bytes.len())?;
@@ -860,59 +1105,135 @@ impl<'a> MessageReader<'a> {
     }
 
     /// Read a `PtypString`/`PtypString8` property: Unicode first, then the
-    /// codepage-encoded spelling. `None` means neither tag is present;
-    /// a present tag whose value stream is missing is corrupt.
+    /// codepage-encoded spelling. `None` means neither tag is present; a
+    /// present tag whose value stream is missing is a loss (see
+    /// [`MessageReader::lost`]). An empty value stream is `Some("")`:
+    /// presence is the caller's question.
     fn string_property(
         &mut self,
-        properties: &Properties,
+        fields: &Fields,
         id: u16,
         codepage: u32,
         ceiling: usize,
     ) -> Result<Option<String>, MsgError> {
         for typ in [PT_STRING, PT_STRING8] {
             let tag = property_tag(id, typ);
-            let Some(entry) = properties.get(tag) else {
+            let Some(entry) = fields.properties.get(tag) else {
                 continue;
             };
             if !entry.readable() {
-                return Err(MsgError::Corrupt(format!(
-                    "property {id:#06X} is marked unreadable"
-                )));
+                return self.lost(format!("property {id:#06X} is marked unreadable"));
             }
-            let name = substg_stream_name(tag);
-            let bytes = self.read_stream(&name, ceiling)?.ok_or_else(|| {
-                MsgError::Corrupt(format!(
-                    "property {id:#06X} has no value stream ({name} is missing)"
-                ))
-            })?;
-            return Ok(non_empty(decode_string(&bytes, typ, codepage)));
+            let path = fields.stream_path(substg_stream_name(id, typ));
+            let Some(bytes) = self.read_stream(&path, ceiling)? else {
+                return self.lost(format!("property {id:#06X} has no value stream"));
+            };
+            return Ok(Some(decode_string(&bytes, typ, codepage)));
         }
         Ok(None)
     }
 
     /// Read a `PtypBinary` property. `None` means the tag is absent; a
-    /// present tag whose value stream is missing is corrupt.
+    /// present tag whose value stream is missing is a loss.
     fn binary_property(
         &mut self,
-        properties: &Properties,
+        fields: &Fields,
         id: u16,
         ceiling: usize,
     ) -> Result<Option<Vec<u8>>, MsgError> {
         let tag = property_tag(id, PT_BINARY);
-        let Some(entry) = properties.get(tag) else {
+        let Some(entry) = fields.properties.get(tag) else {
             return Ok(None);
         };
         if !entry.readable() {
-            return Err(MsgError::Corrupt(format!(
-                "property {id:#06X} is marked unreadable"
-            )));
+            return self.lost(format!("property {id:#06X} is marked unreadable"));
         }
-        let name = substg_stream_name(tag);
-        self.read_stream(&name, ceiling)?.map(Some).ok_or_else(|| {
-            MsgError::Corrupt(format!(
-                "property {id:#06X} has no value stream ({name} is missing)"
-            ))
-        })
+        let path = fields.stream_path(substg_stream_name(id, PT_BINARY));
+        let Some(bytes) = self.read_stream(&path, ceiling)? else {
+            return self.lost(format!("property {id:#06X} has no value stream"));
+        };
+        Ok(Some(bytes))
+    }
+
+    /// The first present, non-empty text property among `ids`, in
+    /// precedence order.
+    fn first_text(
+        &mut self,
+        fields: &Fields,
+        ids: &[u16],
+        codepage: u32,
+        ceiling: usize,
+    ) -> Result<Option<String>, MsgError> {
+        for &id in ids {
+            if let Some(text) = self.string_property(fields, id, codepage, ceiling)?
+                && !text.is_empty()
+            {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The root storage's direct child storages carrying `prefix`, ordered
+    /// by the object number in their name — the message's own attachment or
+    /// recipient order — with a name that carries no number last. The walk
+    /// is one level deep (no `walk`/`walk_storage`) over a directory the
+    /// pre-open guard already capped, and reads no stream bytes.
+    fn sub_storage_names(&self, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .container
+            .read_root_storage()
+            .filter(|entry| entry.is_storage() && entry.name().starts_with(prefix))
+            .map(|entry| entry.name().to_string())
+            .collect();
+        let order = |name: &str| object_number(name, prefix).map_or((true, 0), |n| (false, n));
+        names.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| a.cmp(b)));
+        names
+    }
+
+    /// Read one sub-storage's property table. `Ok(None)` means the storage
+    /// carries no readable property table; `subject` names the object in the
+    /// loss record (a fixed phrase plus its number, never the container's
+    /// own storage name).
+    fn object_fields(&mut self, storage: &str, subject: &str) -> Result<Option<Fields>, MsgError> {
+        let path = format!("{storage}/{PROPERTY_STREAM_NAME}");
+        let Some(bytes) = self.read_stream(&path, MAX_PROPERTIES_STREAM_BYTES)? else {
+            return self.lost(format!("{subject} has no property table"));
+        };
+        // A missing table is an independent metadata loss; a present but
+        // malformed table makes the container's property encoding
+        // untrustworthy and fails closed like the root table.
+        let properties = Properties::parse_object(&bytes)?;
+        Ok(Some(Fields {
+            properties,
+            storage: Some(storage.to_string()),
+        }))
+    }
+}
+
+/// One MS-OXMSG property table plus the storage its value streams live in —
+/// the root storage's table, or a recipient/attachment sub-storage's — so a
+/// field read never has to reconstruct the path (and cannot forget it).
+struct Fields {
+    properties: Properties,
+    /// The storage holding the value streams; `None` for the root storage.
+    storage: Option<String>,
+}
+
+impl Fields {
+    fn root(properties: Properties) -> Self {
+        Self {
+            properties,
+            storage: None,
+        }
+    }
+
+    /// The container path of one value stream.
+    fn stream_path(&self, name: String) -> String {
+        match &self.storage {
+            Some(storage) => format!("{storage}/{name}"),
+            None => name,
+        }
     }
 }
 
@@ -927,9 +1248,17 @@ fn decode_string(bytes: &[u8], typ: u16, codepage: u32) -> String {
         let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[..even]);
         trim_nul(text.into_owned())
     } else {
-        let (text, _, _) = encoding_for_codepage(codepage).decode(bytes);
-        trim_nul(text.into_owned())
+        decode_codepage(bytes, codepage).0
     }
+}
+
+/// Decode `bytes` through `codepage`, falling back to Windows-1252 for an
+/// unassigned id. The flag reports whether the declared codepage was
+/// assigned, so the structure lane can put the fallback on record.
+fn decode_codepage(bytes: &[u8], codepage: u32) -> (String, bool) {
+    let known = decoder_for_codepage(codepage);
+    let (text, _, _) = known.unwrap_or(encoding_rs::WINDOWS_1252).decode(bytes);
+    (trim_nul(text.into_owned()), known.is_some())
 }
 
 fn trim_nul(mut text: String) -> String {
@@ -942,17 +1271,12 @@ fn trim_nul(mut text: String) -> String {
     text
 }
 
-fn non_empty(text: String) -> Option<String> {
-    (!text.is_empty()).then_some(text)
-}
-
-/// Map a Windows code page identifier to its [WHATWG] decoder. The ids are
-/// the ones [MS-OXMSG] writers use for `PidTagMessageCodepage` and
-/// `PidTagInternetCodepage`; an unknown id falls back to Windows-1252, the
-/// protocol's default single-byte codepage.
-fn encoding_for_codepage(codepage: u32) -> &'static encoding_rs::Encoding {
+/// Map a Windows code page identifier to its [WHATWG] decoder, `None` for
+/// an unassigned id. The ids are the ones [MS-OXMSG] writers use for
+/// `PidTagMessageCodepage` and `PidTagInternetCodepage`.
+fn decoder_for_codepage(codepage: u32) -> Option<&'static encoding_rs::Encoding> {
     use encoding_rs::*;
-    match codepage {
+    Some(match codepage {
         874 => WINDOWS_874,
         932 => SHIFT_JIS,
         936 => GBK,
@@ -988,15 +1312,16 @@ fn encoding_for_codepage(codepage: u32) -> &'static encoding_rs::Encoding {
         51932 => EUC_JP,
         54936 => GB18030,
         65001 => UTF_8,
-        _ => WINDOWS_1252,
-    }
+        _ => return None,
+    })
 }
 
 /// Collapse a property value to one line: header fields are single-line
-/// markdown, and a message's subject/display names may contain CR/LF.
+/// markdown, and a message's subject/display names may contain CR/LF. An
+/// empty result is `None`: a header field with no visible text is absent.
 fn one_line(text: String) -> Option<String> {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    non_empty(collapsed)
+    (!collapsed.is_empty()).then_some(collapsed)
 }
 
 /// A `From:` value from a display name and/or an address. The SMTP
@@ -1200,104 +1525,516 @@ fn push_bounded(out: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), MsgErro
 pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
     let mut reader = MessageReader::open(bytes)?;
     let properties_bytes = reader
-        .read_stream("__properties_version1.0", MAX_PROPERTIES_STREAM_BYTES)?
+        .read_stream(PROPERTY_STREAM_NAME, MAX_PROPERTIES_STREAM_BYTES)?
         .ok_or(MsgError::NotMsg)?;
-    let properties = Properties::parse(&properties_bytes)?;
+    let properties = Properties::parse_root(&properties_bytes)?;
     properties.enforce_conversion_entry_caps()?;
 
-    let message_codepage = properties.integer(PID_TAG_MESSAGE_CODEPAGE).unwrap_or(1252);
-    let internet_codepage = properties
-        .integer(PID_TAG_INTERNET_CODEPAGE)
-        .unwrap_or(message_codepage);
+    let message_codepage =
+        reader.codepage_property(&properties, PID_TAG_MESSAGE_CODEPAGE, DEFAULT_CODEPAGE)?;
+    let internet_codepage =
+        reader.codepage_property(&properties, PID_TAG_INTERNET_CODEPAGE, message_codepage)?;
+    let fields = Fields::root(properties);
 
-    let subject = match reader.string_property(
-        &properties,
-        PID_TAG_SUBJECT,
-        message_codepage,
-        MAX_METADATA_STREAM_BYTES,
-    )? {
-        Some(text) => one_line(text),
-        None => None,
-    };
-    let to = match reader.string_property(
-        &properties,
-        PID_TAG_DISPLAY_TO,
-        message_codepage,
-        MAX_METADATA_STREAM_BYTES,
-    )? {
-        Some(text) => one_line(text),
-        None => None,
-    };
-    let cc = match reader.string_property(
-        &properties,
-        PID_TAG_DISPLAY_CC,
-        message_codepage,
-        MAX_METADATA_STREAM_BYTES,
-    )? {
-        Some(text) => one_line(text),
-        None => None,
+    let subject = reader
+        .first_text(
+            &fields,
+            &[PID_TAG_SUBJECT],
+            message_codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?
+        .and_then(one_line);
+    let to = reader
+        .first_text(
+            &fields,
+            &[PID_TAG_DISPLAY_TO],
+            message_codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?
+        .and_then(one_line);
+    let cc = reader
+        .first_text(
+            &fields,
+            &[PID_TAG_DISPLAY_CC],
+            message_codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?
+        .and_then(one_line);
+    let from = reader
+        .sender(&fields, message_codepage)?
+        .and_then(|sender| {
+            person_line(
+                sender.name.and_then(one_line),
+                sender.address.and_then(one_line),
+            )
+        });
+    let date = match reader.field_time(&fields.properties, PID_TAG_CLIENT_SUBMIT_TIME, "sent_at")? {
+        Some(date) => Some(date),
+        None => reader.field_time(
+            &fields.properties,
+            PID_TAG_MESSAGE_DELIVERY_TIME,
+            "received_at",
+        )?,
     };
 
-    let mut from_name = None;
-    for id in [PID_TAG_SENT_REPRESENTING_NAME, PID_TAG_SENDER_NAME] {
-        if let Some(text) =
-            reader.string_property(&properties, id, message_codepage, MAX_METADATA_STREAM_BYTES)?
+    let body =
+        if let Some(html) = reader.binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)? {
+            // PR_HTML is a byte string in the internet codepage; decode it
+            // once so the HTML engine receives valid UTF-8.
+            Body::Html(decode_codepage(&html, internet_codepage).0.into_bytes())
+        } else if let Some(rtf) =
+            reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
         {
-            from_name = one_line(text);
-            break;
-        }
-    }
-    let mut from_address = None;
-    for id in [
-        PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS,
-        PID_TAG_SENDER_SMTP_ADDRESS,
-        PID_TAG_SENT_REPRESENTING_EMAIL_ADDRESS,
-        PID_TAG_SENDER_EMAIL_ADDRESS,
-    ] {
-        if let Some(text) =
-            reader.string_property(&properties, id, message_codepage, MAX_METADATA_STREAM_BYTES)?
-        {
-            from_address = one_line(text);
-            break;
-        }
-    }
-    let date = properties
-        .time(PID_TAG_CLIENT_SUBMIT_TIME)
-        .or_else(|| properties.time(PID_TAG_MESSAGE_DELIVERY_TIME))
-        .and_then(filetime_to_rfc3339);
-
-    let body = if let Some(html) =
-        reader.binary_property(&properties, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
-    {
-        // PR_HTML is a byte string in the internet codepage; decode it
-        // once so the HTML engine receives valid UTF-8.
-        let (text, _, _) = encoding_for_codepage(internet_codepage).decode(&html);
-        Body::Html(trim_nul(text.into_owned()).into_bytes())
-    } else if let Some(rtf) =
-        reader.binary_property(&properties, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
-    {
-        Body::Rtf(decompress_rtf(&rtf)?)
-    } else if let Some(text) = reader.string_property(
-        &properties,
-        PID_TAG_BODY,
-        message_codepage,
-        MAX_BODY_STREAM_BYTES,
-    )? {
-        Body::Plain(text)
-    } else {
-        Body::None
-    };
+            Body::Rtf(decompress_rtf(&rtf)?)
+        } else if let Some(text) = reader.string_property(
+            &fields,
+            PID_TAG_BODY,
+            message_codepage,
+            MAX_BODY_STREAM_BYTES,
+        )? {
+            Body::Plain(text)
+        } else {
+            Body::None
+        };
 
     Ok(Message {
         header: Header {
             subject,
-            from: person_line(from_name, from_address),
+            from,
             to,
             cc,
             date,
         },
         body,
     })
+}
+
+/// Extract one message's structured metadata: the root properties, the
+/// recipients partitioned by `PidTagRecipientType`, the attachments'
+/// metadata, and every body part raw.
+///
+/// # Degradation versus refusal
+///
+/// Per-field metadata loss — an unreadable property flag, a missing value
+/// stream, an unassigned codepage, an out-of-range FILETIME, a recipient
+/// without a usable type, an attachment whose payload was stripped — is
+/// recorded in [`MsgStructure::unreadable_parts`] and the parse carries on,
+/// because each part stands on its own. Every resource-safety refusal (the
+/// directory cap, a per-stream ceiling, the cumulative read budget, a
+/// malformed container or property stream) fails the call: truncating past
+/// one of those would hide the reason the parse could not be trusted.
+///
+/// Attachment payloads are never opened: `size_bytes` reads the container's
+/// declared stream length, so a by-value attachment costs no payload read
+/// at all.
+pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
+    let mut reader = MessageReader::open_reporting_losses(bytes)?;
+    let properties_bytes = reader
+        .read_stream(PROPERTY_STREAM_NAME, MAX_PROPERTIES_STREAM_BYTES)?
+        .ok_or(MsgError::NotMsg)?;
+    let fields = Fields::root(Properties::parse_root(&properties_bytes)?);
+
+    let message_codepage = reader.codepage_property(
+        &fields.properties,
+        PID_TAG_MESSAGE_CODEPAGE,
+        DEFAULT_CODEPAGE,
+    )?;
+    let internet_codepage = reader.codepage_property(
+        &fields.properties,
+        PID_TAG_INTERNET_CODEPAGE,
+        message_codepage,
+    )?;
+
+    let subject = reader.first_text(
+        &fields,
+        &[PID_TAG_SUBJECT],
+        message_codepage,
+        MAX_METADATA_STREAM_BYTES,
+    )?;
+    let message_class = reader.first_text(
+        &fields,
+        &[PID_TAG_MESSAGE_CLASS],
+        message_codepage,
+        MAX_METADATA_STREAM_BYTES,
+    )?;
+    let message_id = reader.first_text(
+        &fields,
+        &[PID_TAG_INTERNET_MESSAGE_ID],
+        message_codepage,
+        MAX_METADATA_STREAM_BYTES,
+    )?;
+    let in_reply_to = reader.first_text(
+        &fields,
+        &[PID_TAG_IN_REPLY_TO_ID],
+        message_codepage,
+        MAX_METADATA_STREAM_BYTES,
+    )?;
+    let sent_at = reader.field_time(&fields.properties, PID_TAG_CLIENT_SUBMIT_TIME, "sent_at")?;
+    let received_at = reader.field_time(
+        &fields.properties,
+        PID_TAG_MESSAGE_DELIVERY_TIME,
+        "received_at",
+    )?;
+    let sender = reader.sender(&fields, message_codepage)?;
+
+    let body_text = reader.string_property(
+        &fields,
+        PID_TAG_BODY,
+        message_codepage,
+        MAX_BODY_STREAM_BYTES,
+    )?;
+    let body_html = reader
+        .binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
+        .map(|html| decode_codepage(&html, internet_codepage).0);
+    let has_rtf = fields
+        .properties
+        .get(property_tag(PID_TAG_RTF_COMPRESSED, PT_BINARY))
+        .is_some();
+    let body_format = if body_html.is_some() {
+        "html"
+    } else if has_rtf {
+        "rtf"
+    } else if body_text.is_some() {
+        "plain"
+    } else {
+        "none"
+    };
+
+    let recipients = reader.recipients(&fields, message_codepage)?;
+    let (attachments, attachments_truncated) = reader.attachments(&fields, message_codepage)?;
+    let losses = reader.take_losses();
+
+    Ok(MsgStructure {
+        sender,
+        to: recipients.to,
+        cc: recipients.cc,
+        bcc: recipients.bcc,
+        subject,
+        message_class,
+        sent_at,
+        received_at,
+        message_id,
+        in_reply_to,
+        body_format,
+        body_text,
+        body_html,
+        has_rtf,
+        attachments,
+        unreadable_parts: losses.parts,
+        entries_truncated: recipients.truncated || attachments_truncated || losses.capped,
+    })
+}
+
+impl MessageReader<'_> {
+    /// Record a warning-level note (a codepage fallback, an unrepresentable
+    /// timestamp): only a reader that keeps a loss record reports it.
+    fn note(&mut self, part: String) {
+        if let Some(losses) = &mut self.losses {
+            losses.record(part);
+        }
+    }
+
+    /// A message codepage property. An id the decoder map does not assign
+    /// decodes as Windows-1252, the protocol's default, and is noted; the
+    /// conversion lane keeps its fallback silent because an unknown
+    /// codepage is common in the wild and the message must still convert.
+    fn codepage_property(
+        &mut self,
+        properties: &Properties,
+        id: u16,
+        fallback: u32,
+    ) -> Result<u32, MsgError> {
+        let Some(codepage) = self.integer_property(properties, id)? else {
+            return Ok(fallback);
+        };
+        if decoder_for_codepage(codepage).is_none() {
+            self.note(format!(
+                "codepage {codepage} is unassigned; text decoded as windows-1252"
+            ));
+        }
+        Ok(codepage)
+    }
+
+    /// An integer property read under the active lane's loss policy. An
+    /// unreadable entry refuses conversion and degrades to the caller's
+    /// fallback with a loss record during structure extraction.
+    fn integer_property(
+        &mut self,
+        properties: &Properties,
+        id: u16,
+    ) -> Result<Option<u32>, MsgError> {
+        for typ in [PT_I4, PT_I2] {
+            let Some(entry) = properties.get(property_tag(id, typ)) else {
+                continue;
+            };
+            if !entry.readable() {
+                return self.lost(format!("property {id:#06X} is marked unreadable"));
+            }
+            let value = if typ == PT_I4 {
+                entry.u32_value()
+            } else {
+                u32::from(u16::from_le_bytes([entry.value[0], entry.value[1]]))
+            };
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    /// A `PtypTime` field rendered as RFC 3339 UTC. An unreadable or
+    /// out-of-range FILETIME follows the active lane's loss policy; zero is
+    /// the protocol's "no time" and reports nothing.
+    fn field_time(
+        &mut self,
+        properties: &Properties,
+        id: u16,
+        field: &str,
+    ) -> Result<Option<String>, MsgError> {
+        let Some(entry) = properties.get(property_tag(id, PT_TIME)) else {
+            return Ok(None);
+        };
+        if !entry.readable() {
+            return self.lost(format!("property {id:#06X} is marked unreadable"));
+        }
+        let ticks = entry.u64_value();
+        if ticks == 0 {
+            return Ok(None);
+        }
+        match filetime_to_rfc3339(ticks) {
+            Some(text) => Ok(Some(text)),
+            None => self.lost(format!("{field} is outside the representable range")),
+        }
+    }
+
+    /// The sender's name and address from the message's own spellings: an
+    /// SMTP address wins over an X.500 DN, and the chosen spelling's
+    /// address-type property names its directory (`"SMTP"` when the SMTP
+    /// property supplied it, the message's own type otherwise).
+    fn sender(&mut self, fields: &Fields, codepage: u32) -> Result<Option<MsgPerson>, MsgError> {
+        let name = self.first_text(fields, SENDER_NAMES, codepage, MAX_METADATA_STREAM_BYTES)?;
+        let mut address = self.first_text(
+            fields,
+            SENDER_SMTP_ADDRESSES,
+            codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?;
+        let mut address_type = address.as_ref().map(|_| "SMTP".to_string());
+        if address.is_none() {
+            for &(email_id, type_id) in SENDER_EMAIL_ADDRESSES {
+                if let Some(text) =
+                    self.first_text(fields, &[email_id], codepage, MAX_METADATA_STREAM_BYTES)?
+                {
+                    address = Some(text);
+                    address_type =
+                        self.first_text(fields, &[type_id], codepage, MAX_METADATA_STREAM_BYTES)?;
+                    break;
+                }
+            }
+        }
+        if name.is_none() && address.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(MsgPerson {
+            name,
+            address,
+            address_type,
+        }))
+    }
+
+    /// One recipient's address parts. The SMTP property is the address the
+    /// writer actually used; the generic email property carries an X.500 DN
+    /// alongside its own address type.
+    fn person(&mut self, fields: &Fields, codepage: u32) -> Result<MsgPerson, MsgError> {
+        let name = self.first_text(
+            fields,
+            &[PID_TAG_DISPLAY_NAME],
+            codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?;
+        let smtp = self.first_text(
+            fields,
+            &[PID_TAG_SMTP_ADDRESS],
+            codepage,
+            MAX_METADATA_STREAM_BYTES,
+        )?;
+        let (address, address_type) = match smtp {
+            Some(address) => (Some(address), Some("SMTP".to_string())),
+            None => {
+                let address = self.first_text(
+                    fields,
+                    &[PID_TAG_EMAIL_ADDRESS],
+                    codepage,
+                    MAX_METADATA_STREAM_BYTES,
+                )?;
+                let address_type = if address.is_some() {
+                    self.first_text(
+                        fields,
+                        &[PID_TAG_ADDRESS_TYPE],
+                        codepage,
+                        MAX_METADATA_STREAM_BYTES,
+                    )?
+                } else {
+                    None
+                };
+                (address, address_type)
+            }
+        };
+        Ok(MsgPerson {
+            name,
+            address,
+            address_type,
+        })
+    }
+
+    /// The recipients partitioned by `PidTagRecipientType`. A recipient
+    /// whose type is missing or unknown cannot be placed in To/Cc/Bcc
+    /// without guessing, so it is reported as a loss and left out. The
+    /// declared count and the actual sub-storage count share the cap; either
+    /// one over it marks the payload truncated.
+    fn recipients(&mut self, fields: &Fields, codepage: u32) -> Result<RecipientLists, MsgError> {
+        let cap = MAX_RECIPIENT_COUNT as usize;
+        let names = self.sub_storage_names(RECIPIENT_STORAGE_PREFIX);
+        let truncated =
+            names.len() > cap || fields.properties.declared_recipients > MAX_RECIPIENT_COUNT;
+        let mut lists = RecipientLists {
+            truncated,
+            ..Default::default()
+        };
+        for (position, name) in names.iter().take(cap).enumerate() {
+            let Some(recipient) = self.object_fields(name, &format!("recipient {position}"))?
+            else {
+                continue;
+            };
+            let target = match recipient.properties.integer(PID_TAG_RECIPIENT_TYPE) {
+                Some(RECIPIENT_TYPE_TO) => &mut lists.to,
+                Some(RECIPIENT_TYPE_CC) => &mut lists.cc,
+                Some(RECIPIENT_TYPE_BCC) => &mut lists.bcc,
+                _ => {
+                    self.note(format!("recipient {position} has no usable recipient type"));
+                    continue;
+                }
+            };
+            target.push(self.person(&recipient, codepage)?);
+        }
+        Ok(lists)
+    }
+
+    /// The attachments' metadata, in the message's own attachment order. The
+    /// payload stream is never opened: `size_bytes` is the container's
+    /// declared length. The declared count and the actual sub-storage count
+    /// share the cap; either one over it marks the payload truncated.
+    fn attachments(
+        &mut self,
+        fields: &Fields,
+        codepage: u32,
+    ) -> Result<(Vec<MsgAttachment>, bool), MsgError> {
+        let cap = MAX_ATTACHMENT_COUNT as usize;
+        let names = self.sub_storage_names(ATTACHMENT_STORAGE_PREFIX);
+        let truncated =
+            names.len() > cap || fields.properties.declared_attachments > MAX_ATTACHMENT_COUNT;
+        let mut out = Vec::new();
+        for name in names.iter().take(cap) {
+            let Some(index) = object_number(name, ATTACHMENT_STORAGE_PREFIX) else {
+                self.note("an attachment sub-storage name carries no object number".into());
+                continue;
+            };
+            let Some(attachment) = self.object_fields(name, &format!("attachment {index}"))? else {
+                continue;
+            };
+            let filename = self.first_text(
+                &attachment,
+                &[
+                    PID_TAG_ATTACH_LONG_FILENAME,
+                    PID_TAG_ATTACH_SHORT_FILENAME,
+                    PID_TAG_DISPLAY_NAME,
+                ],
+                codepage,
+                MAX_METADATA_STREAM_BYTES,
+            )?;
+            let mime_type = self.first_text(
+                &attachment,
+                &[PID_TAG_ATTACH_MIME_TAG],
+                codepage,
+                MAX_METADATA_STREAM_BYTES,
+            )?;
+            let content_id = self.first_text(
+                &attachment,
+                &[PID_TAG_ATTACH_CONTENT_ID],
+                codepage,
+                MAX_METADATA_STREAM_BYTES,
+            )?;
+            let method = attachment_method(
+                self.integer_property(&attachment.properties, PID_TAG_ATTACHMENT_METHOD)?,
+            );
+            let size_bytes = self.payload_size(name, index, method);
+            out.push(MsgAttachment {
+                index,
+                filename,
+                mime_type,
+                is_inline: content_id.is_some(),
+                content_id,
+                size_bytes,
+                method,
+            });
+        }
+        Ok((out, truncated))
+    }
+
+    /// The declared length of a by-value attachment's payload stream, read
+    /// from the container's directory entry and never from the stream
+    /// itself. An absent payload on a by-value attachment is the
+    /// DLP-stripped shape and is noted; every other method keeps its payload
+    /// elsewhere (an embedded message or OLE storage, or outside the
+    /// container), so there is no size to declare.
+    fn payload_size(&mut self, storage: &str, index: u32, method: &str) -> Option<u64> {
+        if method != "by_value" {
+            return None;
+        }
+        let path = format!(
+            "{storage}/{}",
+            substg_stream_name(PID_TAG_ATTACH_DATA_BINARY, PT_BINARY)
+        );
+        match self.container.entry(&path) {
+            Ok(entry) if entry.is_stream() => Some(entry.len()),
+            _ => {
+                self.note(format!("attachment {index} payload stream is missing"));
+                None
+            }
+        }
+    }
+}
+
+/// The structure payload's recipients by recipient type, and whether the
+/// cap stopped the walk.
+#[derive(Default)]
+struct RecipientLists {
+    to: Vec<MsgPerson>,
+    cc: Vec<MsgPerson>,
+    bcc: Vec<MsgPerson>,
+    truncated: bool,
+}
+
+/// `PidTagAttachMethod` to the surface's vocabulary. A missing or
+/// unassigned value is `"other"`: the attachment exists, its storage shape
+/// is simply not one this surface names.
+fn attachment_method(method: Option<u32>) -> &'static str {
+    match method {
+        Some(1) => "by_value",
+        Some(2..=4) => "reference",
+        Some(5) => "embedded_msg",
+        Some(6) => "ole",
+        _ => "other",
+    }
+}
+
+/// The object number a recipient/attachment sub-storage's name carries
+/// (`__attach_version1.0_#0000000A` is 10), `None` when the suffix is not a
+/// fixed-width hexadecimal number.
+fn object_number(name: &str, prefix: &str) -> Option<u32> {
+    let digits = name.strip_prefix(prefix)?;
+    if digits.len() != OBJECT_NUMBER_DIGITS || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
 }
 
 #[cfg(test)]
@@ -1313,12 +2050,18 @@ pub(crate) mod fixtures {
     /// The property flags a readable, writable writer sets.
     pub(crate) const READABLE_WRITABLE: u32 = 0x2 | 0x4;
 
+    /// `PidTagAttachDataObject`: an embedded-message or OLE payload, the
+    /// same property id as the by-value payload with the object type
+    /// ([MS-OXMSG] 2.2.3.1).
+    pub(crate) const PID_TAG_ATTACH_DATA_OBJECT: u16 = super::PID_TAG_ATTACH_DATA_BINARY;
+    pub(crate) const PT_OBJECT: u16 = 0x000D;
+
     fn property_tag(id: u16, typ: u16) -> u32 {
         ((typ as u32) << 16) | id as u32
     }
 
-    fn substg_stream_name(tag: u32) -> String {
-        format!("__substg1.0_{tag:08X}")
+    fn substg_stream_name(id: u16, typ: u16) -> String {
+        super::substg_stream_name(id, typ)
     }
 
     /// A UTF-16LE stream value with the protocol's terminating NUL.
@@ -1328,19 +2071,45 @@ pub(crate) mod fixtures {
         bytes
     }
 
-    /// An incrementally built message.
+    /// An incrementally built [MS-OXMSG] property table and its container.
+    /// [`MsgBuilder::new`] builds a message (the 32-byte root header and its
+    /// value streams); [`MsgBuilder::object`] builds one recipient or
+    /// attachment sub-storage (the 8-byte object header), which a message
+    /// embeds with [`MsgBuilder::recipient`]/[`MsgBuilder::attachment`].
     #[derive(Default)]
     pub(crate) struct MsgBuilder {
+        header_len: usize,
         // 8 reserved, next recipient id, next attachment id, recipient
         // count, attachment count, 8 reserved.
         property_header: [u8; 32],
         entries: Vec<(u32, u32, [u8; 8])>,
         streams: Vec<(String, Vec<u8>)>,
+        objects: Vec<(String, MsgBuilder)>,
+        write_property_stream: bool,
     }
 
     impl MsgBuilder {
+        /// A message: the root property table ([MS-OXMSG] 2.4.2).
         pub(crate) fn new() -> Self {
-            Self::default()
+            Self {
+                header_len: super::ROOT_PROPERTY_HEADER_LEN,
+                property_header: [0u8; 32],
+                entries: Vec::new(),
+                streams: Vec::new(),
+                objects: Vec::new(),
+                write_property_stream: true,
+            }
+        }
+
+        /// A recipient/attachment sub-storage's property table ([MS-OXMSG]
+        /// 2.5.2): the shorter object header. A depth-0 embedded message is
+        /// [`MsgBuilder::new`] nested in a storage instead (it is a message
+        /// container of its own).
+        pub(crate) fn object() -> Self {
+            Self {
+                header_len: super::OBJECT_PROPERTY_HEADER_LEN,
+                ..Self::new()
+            }
         }
 
         pub(crate) fn declared_counts(&mut self, recipients: u32, attachments: u32) -> &mut Self {
@@ -1349,10 +2118,17 @@ pub(crate) mod fixtures {
             self
         }
 
+        /// Omit the property stream, the shape of a sub-storage whose
+        /// metadata cannot be read at all.
+        pub(crate) fn without_property_stream(&mut self) -> &mut Self {
+            self.write_property_stream = false;
+            self
+        }
+
         fn variable(&mut self, id: u16, typ: u16, value: Vec<u8>, flags: u32) -> &mut Self {
             let tag = property_tag(id, typ);
             self.entries.push((tag, flags, [0u8; 8]));
-            self.streams.push((substg_stream_name(tag), value));
+            self.streams.push((substg_stream_name(id, typ), value));
             self
         }
 
@@ -1410,31 +2186,38 @@ pub(crate) mod fixtures {
             self
         }
 
-        /// A raw stream, at any path (a nested path creates the parent
-        /// storage through `cfb`'s path handling only if it already
-        /// exists; callers that need a storage add it explicitly).
+        /// A raw stream, relative to this table's storage.
         pub(crate) fn raw_stream(&mut self, name: &str, bytes: &[u8]) -> &mut Self {
             self.streams.push((name.to_string(), bytes.to_vec()));
             self
         }
 
-        /// A nested attachment storage holding one stream, for the
-        /// metadata-only non-read tests.
-        pub(crate) fn attachment_storage(
-            &mut self,
-            index: u32,
-            stream: &str,
-            bytes: &[u8],
-        ) -> &mut Self {
-            let storage = format!("__attach_version1.0_#{index:08X}");
-            self.streams.push((storage.clone(), Vec::new()));
-            self.streams
-                .push((format!("{storage}/{stream}"), bytes.to_vec()));
+        /// Embed a named sub-storage with its own table — a recipient, an
+        /// attachment, or an embedded message's `__substg1.0_3701000D`
+        /// storage.
+        pub(crate) fn storage(&mut self, name: &str, table: MsgBuilder) -> &mut Self {
+            self.objects.push((name.to_string(), table));
             self
         }
 
+        /// Embed a recipient sub-storage.
+        pub(crate) fn recipient(&mut self, index: u32, table: MsgBuilder) -> &mut Self {
+            self.storage(
+                &format!("{}{index:08X}", super::RECIPIENT_STORAGE_PREFIX),
+                table,
+            )
+        }
+
+        /// Embed an attachment sub-storage.
+        pub(crate) fn attachment(&mut self, index: u32, table: MsgBuilder) -> &mut Self {
+            self.storage(
+                &format!("{}{index:08X}", super::ATTACHMENT_STORAGE_PREFIX),
+                table,
+            )
+        }
+
         fn property_stream(&self) -> Vec<u8> {
-            let mut out = self.property_header.to_vec();
+            let mut out = self.property_header[..self.header_len].to_vec();
             for (tag, flags, value) in &self.entries {
                 out.extend_from_slice(&tag.to_le_bytes());
                 out.extend_from_slice(&flags.to_le_bytes());
@@ -1443,42 +2226,47 @@ pub(crate) mod fixtures {
             out
         }
 
-        /// Build the CFB v3 container. The properties stream is always
+        /// Build the CFB v3 container. The root properties stream is always
         /// present (even with no entries) because [MS-OXMSG] requires it.
         pub(crate) fn build(&self) -> Vec<u8> {
             let mut compound: CompoundFile<Cursor<Vec<u8>>> =
                 CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
                     .expect("an in-memory CFB v3 writer is infallible");
-            {
-                let mut stream = compound
-                    .create_stream("__properties_version1.0")
-                    .expect("the property stream name is valid");
-                stream
-                    .write_all(&self.property_stream())
-                    .expect("writing to an in-memory CFB stream succeeds");
-                stream
-                    .flush()
-                    .expect("flushing an in-memory CFB stream succeeds");
-            }
-            for (name, bytes) in &self.streams {
-                if name.starts_with("__attach_version1.0_#") && !name.contains('/') {
-                    compound
-                        .create_storage(name)
-                        .expect("the attachment storage name is valid");
-                    continue;
-                }
-                let mut stream = compound
-                    .create_stream(name)
-                    .expect("the fixture stream path is valid");
-                stream
-                    .write_all(bytes)
-                    .expect("writing to an in-memory CFB stream succeeds");
-                stream
-                    .flush()
-                    .expect("flushing an in-memory CFB stream succeeds");
-            }
+            self.write_into(&mut compound, "");
             compound.into_inner().into_inner()
         }
+
+        fn write_into(&self, compound: &mut CompoundFile<Cursor<Vec<u8>>>, prefix: &str) {
+            if self.write_property_stream {
+                write_stream(
+                    compound,
+                    &format!("{prefix}{}", super::PROPERTY_STREAM_NAME),
+                    &self.property_stream(),
+                );
+            }
+            for (name, bytes) in &self.streams {
+                write_stream(compound, &format!("{prefix}{name}"), bytes);
+            }
+            for (name, object) in &self.objects {
+                let path = format!("{prefix}{name}");
+                compound
+                    .create_storage(&path)
+                    .expect("the fixture storage name is valid");
+                object.write_into(compound, &format!("{path}/"));
+            }
+        }
+    }
+
+    fn write_stream(compound: &mut CompoundFile<Cursor<Vec<u8>>>, name: &str, bytes: &[u8]) {
+        let mut stream = compound
+            .create_stream(name)
+            .expect("the fixture stream path is valid");
+        stream
+            .write_all(bytes)
+            .expect("writing to an in-memory CFB stream succeeds");
+        stream
+            .flush()
+            .expect("flushing an in-memory CFB stream succeeds");
     }
 
     /// The official [MS-OXRTFCP] 3.1.1 Example 1 stream: a `LZFu` payload
@@ -1803,28 +2591,33 @@ mod tests {
     }
 
     #[test]
-    fn the_codepage_map_covers_the_protocol_vocabulary_and_defaults_to_1252() {
-        assert_eq!(encoding_for_codepage(1252).name(), "windows-1252");
-        assert_eq!(encoding_for_codepage(65001).name(), "UTF-8");
-        assert_eq!(encoding_for_codepage(932).name(), "Shift_JIS");
-        assert_eq!(encoding_for_codepage(936).name(), "GBK");
-        assert_eq!(encoding_for_codepage(949).name(), "EUC-KR");
-        assert_eq!(encoding_for_codepage(950).name(), "Big5");
-        assert_eq!(encoding_for_codepage(28591).name(), "windows-1252");
-        assert_eq!(encoding_for_codepage(28592).name(), "ISO-8859-2");
-        assert_eq!(encoding_for_codepage(28603).name(), "ISO-8859-13");
-        assert_eq!(encoding_for_codepage(28605).name(), "ISO-8859-15");
-        for unassigned in [28600, 28601, 28604] {
-            assert_eq!(encoding_for_codepage(unassigned).name(), "windows-1252");
+    fn the_codepage_map_covers_the_protocol_vocabulary_and_leaves_unassigned_ids_unknown() {
+        let name = |codepage| decoder_for_codepage(codepage).map(encoding_rs::Encoding::name);
+        assert_eq!(name(1252), Some("windows-1252"));
+        assert_eq!(name(65001), Some("UTF-8"));
+        assert_eq!(name(932), Some("Shift_JIS"));
+        assert_eq!(name(936), Some("GBK"));
+        assert_eq!(name(949), Some("EUC-KR"));
+        assert_eq!(name(950), Some("Big5"));
+        assert_eq!(name(28591), Some("windows-1252"));
+        assert_eq!(name(28592), Some("ISO-8859-2"));
+        assert_eq!(name(28603), Some("ISO-8859-13"));
+        assert_eq!(name(28605), Some("ISO-8859-15"));
+        for unassigned in [28600, 28601, 28604, 0xDEAD] {
+            assert_eq!(name(unassigned), None, "codepage {unassigned}");
+            // The fallback decodes the protocol's default single-byte set.
+            assert_eq!(
+                decode_codepage(b"\xe9", unassigned),
+                ("é".to_string(), false)
+            );
         }
-        assert_eq!(encoding_for_codepage(0xDEAD).name(), "windows-1252");
     }
 
     #[test]
     fn a_trailing_partial_property_entry_fails_closed() {
         // A property stream is a 32-byte header plus whole 16-byte entries;
         // a leftover byte is corruption, not padding to ignore.
-        let err = Properties::parse(&[0u8; 33]).unwrap_err();
+        let err = Properties::parse_root(&[0u8; 33]).unwrap_err();
         assert!(matches!(err, MsgError::CorruptProperties(_)), "got {err:?}");
         assert!(err.to_string().contains("partial entry"), "{err}");
     }
@@ -1884,6 +2677,21 @@ mod tests {
         );
         assert_eq!(message.body, Body::Plain("Hello, world.".into()));
         assert!(is_msg_ole(&bytes));
+    }
+
+    #[test]
+    fn conversion_falls_back_to_delivery_time_when_submission_is_unset() {
+        for submission in [None, Some(0)] {
+            let mut builder = MsgBuilder::new();
+            builder.time(PID_TAG_MESSAGE_DELIVERY_TIME, 134_411_344_000_000_000);
+            if let Some(ticks) = submission {
+                builder.time(PID_TAG_CLIENT_SUBMIT_TIME, ticks);
+            }
+
+            let message = parse(&builder.build()).unwrap();
+
+            assert_eq!(message.header.date.as_deref(), Some("2026-12-07T16:26:40Z"));
+        }
     }
 
     #[test]
@@ -1953,7 +2761,7 @@ mod tests {
         let bytes = MsgBuilder::new()
             .integer(PID_TAG_MESSAGE_CODEPAGE, 1201)
             .raw_entry(PID_TAG_BODY, PT_STRING8, READABLE_WRITABLE, [0u8; 8])
-            .raw_stream("__substg1.0_001E1000", &[0x00, 0x41, 0x00, 0x00])
+            .raw_stream("__substg1.0_1000001E", &[0x00, 0x41, 0x00, 0x00])
             .build();
         assert_eq!(parse(&bytes).unwrap().body, Body::Plain("A".into()));
     }
@@ -2004,6 +2812,36 @@ mod tests {
         let err = parse(&bytes).unwrap_err();
         assert!(matches!(err, MsgError::Corrupt(_)), "got {err:?}");
         assert!(err.to_string().contains("unreadable"), "{err}");
+    }
+
+    #[test]
+    fn conversion_refuses_an_unreadable_codepage_instead_of_guessing() {
+        let bytes = MsgBuilder::new()
+            .raw_entry(PID_TAG_MESSAGE_CODEPAGE, PT_I4, 0x4, [0; 8])
+            .string8(PID_TAG_BODY, b"caf\xe9")
+            .build();
+
+        let err = parse(&bytes).unwrap_err();
+
+        assert!(matches!(err, MsgError::Corrupt(_)), "got {err:?}");
+        assert!(err.to_string().contains("0x3FFD"), "{err}");
+        assert!(err.to_string().contains("unreadable"), "{err}");
+    }
+
+    #[test]
+    fn conversion_refuses_dates_it_cannot_read_or_represent() {
+        let unreadable = MsgBuilder::new()
+            .raw_entry(PID_TAG_CLIENT_SUBMIT_TIME, PT_TIME, 0x4, [0; 8])
+            .build();
+        let unrepresentable = MsgBuilder::new()
+            .time(PID_TAG_CLIENT_SUBMIT_TIME, u64::MAX)
+            .build();
+
+        for (bytes, context) in [(unreadable, "0x0039"), (unrepresentable, "sent_at")] {
+            let err = parse(&bytes).unwrap_err();
+            assert!(matches!(err, MsgError::Corrupt(_)), "got {err:?}");
+            assert!(err.to_string().contains(context), "{err}");
+        }
     }
 
     #[test]
@@ -2062,7 +2900,7 @@ mod tests {
         // container before any stream chain is built.
         let body = "x".repeat(8192);
         let mut bytes = MsgBuilder::new().string(PID_TAG_BODY, &body).build();
-        let name = substg_stream_name(property_tag(PID_TAG_BODY, PT_STRING));
+        let name = substg_stream_name(PID_TAG_BODY, PT_STRING);
         let (start, size) = stream_location(&bytes, &name).expect("the body stream is locatable");
         assert!(size > 4096, "the body stream must be regular-FAT sized");
         assert!(patch_fat_entry(&mut bytes, start + 2, start + 1));
@@ -2072,6 +2910,527 @@ mod tests {
             err.to_string().contains("pointed to twice") || err.to_string().contains("cycle"),
             "{err}"
         );
+    }
+
+    // --- the structure surface ------------------------------------------
+
+    /// One recipient's property table.
+    fn recipient_table(kind: u32, name: &str, address_type: &str, address: &str) -> MsgBuilder {
+        let mut table = MsgBuilder::object();
+        table
+            .integer(PID_TAG_RECIPIENT_TYPE, kind)
+            .string(PID_TAG_DISPLAY_NAME, name)
+            .string(PID_TAG_ADDRESS_TYPE, address_type)
+            .string(PID_TAG_EMAIL_ADDRESS, address);
+        table
+    }
+
+    #[test]
+    fn a_message_structure_reports_every_root_property() {
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_SUBJECT, "Quarterly & <numbers>")
+            .string(PID_TAG_MESSAGE_CLASS, "IPM.Note")
+            .string(PID_TAG_INTERNET_MESSAGE_ID, "<id@example.com>")
+            .string(PID_TAG_IN_REPLY_TO_ID, "<parent@example.com>")
+            .time(PID_TAG_CLIENT_SUBMIT_TIME, 134_411_343_950_000_000)
+            .time(PID_TAG_MESSAGE_DELIVERY_TIME, 134_411_344_000_000_000)
+            .string(PID_TAG_SENT_REPRESENTING_NAME, "Alice & Bob")
+            .string(PID_TAG_SENT_REPRESENTING_SMTP_ADDRESS, "alice@example.com")
+            .string(PID_TAG_BODY, "Hello, world.")
+            .build();
+        let structure = structure(&bytes).expect("a well-formed message has a structure");
+        assert_eq!(
+            structure.sender,
+            Some(MsgPerson {
+                name: Some("Alice & Bob".into()),
+                address: Some("alice@example.com".into()),
+                address_type: Some("SMTP".into()),
+            })
+        );
+        assert_eq!(structure.subject.as_deref(), Some("Quarterly & <numbers>"));
+        assert_eq!(structure.message_class.as_deref(), Some("IPM.Note"));
+        assert_eq!(structure.message_id.as_deref(), Some("<id@example.com>"));
+        assert_eq!(
+            structure.in_reply_to.as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(structure.sent_at.as_deref(), Some("2026-12-07T16:26:35Z"));
+        assert_eq!(
+            structure.received_at.as_deref(),
+            Some("2026-12-07T16:26:40Z")
+        );
+        assert_eq!(structure.body_format, "plain");
+        assert_eq!(structure.body_text.as_deref(), Some("Hello, world."));
+        assert_eq!(structure.body_html, None);
+        assert!(!structure.has_rtf);
+        assert!(structure.attachments.is_empty());
+        assert!(structure.to.is_empty() && structure.cc.is_empty() && structure.bcc.is_empty());
+        assert!(
+            structure.unreadable_parts.is_empty(),
+            "{:?}",
+            structure.unreadable_parts
+        );
+        assert!(!structure.entries_truncated);
+    }
+
+    #[test]
+    fn recipients_partition_by_recipient_type_with_their_address_types() {
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_BODY, "body")
+            .recipient(
+                0,
+                recipient_table(RECIPIENT_TYPE_TO, "Bob", "SMTP", "bob@example.com"),
+            )
+            // An X.500 DN: the email property carries the DN and its own
+            // address type is preserved rather than normalized.
+            .recipient(
+                1,
+                recipient_table(
+                    RECIPIENT_TYPE_CC,
+                    "Carol",
+                    "EX",
+                    "/o=Contoso/ou=People/cn=Carol",
+                ),
+            )
+            .recipient(
+                2,
+                recipient_table(RECIPIENT_TYPE_BCC, "Dave", "SMTP", "dave@example.com"),
+            )
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(
+            structure.to,
+            vec![MsgPerson {
+                name: Some("Bob".into()),
+                address: Some("bob@example.com".into()),
+                address_type: Some("SMTP".into()),
+            }]
+        );
+        assert_eq!(
+            structure.cc,
+            vec![MsgPerson {
+                name: Some("Carol".into()),
+                address: Some("/o=Contoso/ou=People/cn=Carol".into()),
+                address_type: Some("EX".into()),
+            }]
+        );
+        assert_eq!(structure.bcc.len(), 1);
+        assert_eq!(
+            structure.bcc[0].address.as_deref(),
+            Some("dave@example.com")
+        );
+    }
+
+    #[test]
+    fn the_smtp_property_wins_over_an_x500_recipient_address() {
+        let mut table = MsgBuilder::object();
+        table
+            .integer(PID_TAG_RECIPIENT_TYPE, RECIPIENT_TYPE_TO)
+            .string(PID_TAG_DISPLAY_NAME, "Bob")
+            .string(PID_TAG_ADDRESS_TYPE, "EX")
+            .string(PID_TAG_EMAIL_ADDRESS, "/o=Contoso/cn=Bob")
+            .string(PID_TAG_SMTP_ADDRESS, "bob@example.com");
+        let bytes = MsgBuilder::new().recipient(0, table).build();
+        let (person,) = {
+            let structure = structure(&bytes).unwrap();
+            (structure.to.into_iter().next().unwrap(),)
+        };
+        assert_eq!(person.address.as_deref(), Some("bob@example.com"));
+        assert_eq!(person.address_type.as_deref(), Some("SMTP"));
+    }
+
+    #[test]
+    fn a_recipient_without_a_usable_type_is_reported_rather_than_guessed() {
+        let mut untyped = MsgBuilder::object();
+        untyped.string(PID_TAG_DISPLAY_NAME, "Nobody");
+        let mut unknown = MsgBuilder::object();
+        unknown
+            .integer(PID_TAG_RECIPIENT_TYPE, 7)
+            .string(PID_TAG_DISPLAY_NAME, "Somebody");
+        let bytes = MsgBuilder::new()
+            .recipient(0, untyped)
+            .recipient(1, unknown)
+            .recipient(
+                2,
+                recipient_table(RECIPIENT_TYPE_TO, "Bob", "SMTP", "bob@e"),
+            )
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.to.len(), 1, "only the typed recipient lands");
+        assert!(structure.cc.is_empty() && structure.bcc.is_empty());
+        assert_eq!(
+            structure.unreadable_parts,
+            vec![
+                "recipient 0 has no usable recipient type".to_string(),
+                "recipient 1 has no usable recipient type".to_string(),
+            ]
+        );
+        assert!(!structure.entries_truncated, "a loss is not a truncation");
+    }
+
+    #[test]
+    fn the_submission_and_delivery_times_stay_distinct() {
+        let bytes = MsgBuilder::new()
+            .time(PID_TAG_CLIENT_SUBMIT_TIME, 134_411_343_950_000_000)
+            .time(PID_TAG_MESSAGE_DELIVERY_TIME, 134_411_344_000_000_000)
+            .build();
+        let submission = structure(&bytes).unwrap();
+        assert_eq!(submission.sent_at.as_deref(), Some("2026-12-07T16:26:35Z"));
+        assert_eq!(
+            submission.received_at.as_deref(),
+            Some("2026-12-07T16:26:40Z")
+        );
+
+        // An unrepresentable FILETIME loses only its own field.
+        let bytes = MsgBuilder::new()
+            .time(PID_TAG_CLIENT_SUBMIT_TIME, 134_411_343_950_000_000)
+            .time(PID_TAG_MESSAGE_DELIVERY_TIME, u64::MAX)
+            .build();
+        let undelivered = structure(&bytes).unwrap();
+        assert_eq!(undelivered.sent_at.as_deref(), Some("2026-12-07T16:26:35Z"));
+        assert_eq!(undelivered.received_at, None);
+        assert_eq!(
+            undelivered.unreadable_parts,
+            vec!["received_at is outside the representable range".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_raw_body_parts_are_reported_without_conversion() {
+        // Both parts present: the format names the one conversion renders,
+        // and each part is reported as the message carries it.
+        let bytes = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<p>caf\xe9</p>")
+            .integer(PID_TAG_INTERNET_CODEPAGE, 1252)
+            .string(PID_TAG_BODY, "plain body")
+            .build();
+        let both = structure(&bytes).unwrap();
+        assert_eq!(both.body_format, "html");
+        assert_eq!(both.body_html.as_deref(), Some("<p>café</p>"));
+        assert_eq!(both.body_text.as_deref(), Some("plain body"));
+        assert!(!both.has_rtf);
+
+        // An HTML-in-RTF message (the \fromhtml1 shape): no PR_HTML stream,
+        // an RTF body present, and the payload says exactly that.
+        let bytes = MsgBuilder::new()
+            .binary(PID_TAG_RTF_COMPRESSED, MS_OXRTFCP_EXAMPLE_1)
+            .string(PID_TAG_BODY, "plain body")
+            .build();
+        let html_in_rtf = structure(&bytes).unwrap();
+        assert_eq!(html_in_rtf.body_format, "rtf");
+        assert_eq!(html_in_rtf.body_html, None);
+        assert!(html_in_rtf.has_rtf);
+        assert_eq!(html_in_rtf.body_text.as_deref(), Some("plain body"));
+
+        // No body part at all.
+        let bodiless = structure(&MsgBuilder::new().build()).unwrap();
+        assert_eq!(bodiless.body_format, "none");
+        assert_eq!(bodiless.body_text, None);
+        assert_eq!(bodiless.body_html, None);
+        assert!(!bodiless.has_rtf);
+
+        // Presence and content are distinct: an explicitly empty plain body
+        // is still the raw PR_BODY part, not an absent body.
+        let empty = structure(&MsgBuilder::new().string(PID_TAG_BODY, "").build()).unwrap();
+        assert_eq!(empty.body_format, "plain");
+        assert_eq!(empty.body_text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn attachment_metadata_is_reported_without_reading_the_payload() {
+        let marker = b"ATTACHMENT-PAYLOAD-MARKER";
+        let mut payload = marker.to_vec();
+        payload.resize(8192, 0xAB);
+        let mut by_value = MsgBuilder::object();
+        by_value
+            .integer(PID_TAG_ATTACHMENT_METHOD, 1)
+            .string(PID_TAG_ATTACH_SHORT_FILENAME, "SHORT.TXT")
+            .string(PID_TAG_ATTACH_LONG_FILENAME, "report.txt")
+            .string(PID_TAG_ATTACH_MIME_TAG, "text/plain")
+            .string(PID_TAG_ATTACH_CONTENT_ID, "part-1")
+            .binary(PID_TAG_ATTACH_DATA_BINARY, &payload);
+        // A depth-0 embedded message: `PidTagAttachDataObject` is a real
+        // nested message container, reported as metadata only and never
+        // walked (its own subject must not surface on the outer payload).
+        let mut forwarded = MsgBuilder::new();
+        forwarded
+            .string(PID_TAG_SUBJECT, "forwarded subject")
+            .string(PID_TAG_BODY, "forwarded body");
+        let mut embedded = MsgBuilder::object();
+        embedded
+            .integer(PID_TAG_ATTACHMENT_METHOD, 5)
+            .string(PID_TAG_ATTACH_LONG_FILENAME, "forwarded.msg")
+            .raw_entry(
+                PID_TAG_ATTACH_DATA_OBJECT,
+                PT_OBJECT,
+                READABLE_WRITABLE,
+                [0; 8],
+            )
+            .storage("__substg1.0_3701000D", forwarded);
+        let mut bytes = MsgBuilder::new()
+            .attachment(10, by_value)
+            .attachment(2, embedded)
+            .build();
+        assert!(
+            sever_stream_chain(&mut bytes, marker),
+            "the payload chain is severed"
+        );
+        let structure = structure(&bytes).expect("the payload is never read");
+        assert_eq!(structure.attachments.len(), 2);
+        // The message's own numbering, not the directory's order.
+        assert_eq!(structure.attachments[0].index, 2);
+        assert_eq!(structure.attachments[1].index, 10);
+        assert_eq!(
+            structure.subject, None,
+            "the embedded message's own properties are not walked"
+        );
+        let embedded = &structure.attachments[0];
+        assert_eq!(embedded.method, "embedded_msg");
+        assert_eq!(embedded.filename.as_deref(), Some("forwarded.msg"));
+        assert_eq!(embedded.size_bytes, None, "a storage has no stream size");
+        assert!(!embedded.is_inline);
+        let attached = &structure.attachments[1];
+        assert_eq!(attached.method, "by_value");
+        assert_eq!(attached.filename.as_deref(), Some("report.txt"));
+        assert_eq!(attached.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(attached.content_id.as_deref(), Some("part-1"));
+        assert!(attached.is_inline);
+        assert_eq!(attached.size_bytes, Some(payload.len() as u64));
+        assert!(structure.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn reference_attachment_methods_share_the_reference_classification() {
+        // MS-OXMSG's by-reference, by-reference-resolve, and
+        // by-reference-only methods all keep their payload outside the
+        // container; none is an unknown attachment kind.
+        for method in 2..=4 {
+            let mut table = MsgBuilder::object();
+            table.integer(PID_TAG_ATTACHMENT_METHOD, method);
+            let bytes = MsgBuilder::new().attachment(0, table).build();
+            let structure = structure(&bytes).unwrap();
+            assert_eq!(structure.attachments[0].method, "reference", "{method}");
+            assert_eq!(structure.attachments[0].size_bytes, None, "{method}");
+        }
+    }
+
+    #[test]
+    fn unreadable_scalar_properties_are_reported_while_their_fields_degrade() {
+        let ticks = 134_411_343_950_000_000u64.to_le_bytes();
+        let mut attachment = MsgBuilder::object();
+        attachment.raw_entry(PID_TAG_ATTACHMENT_METHOD, PT_I4, 0x4, [0; 8]);
+        let bytes = MsgBuilder::new()
+            .raw_entry(PID_TAG_MESSAGE_CODEPAGE, PT_I4, 0x4, [0; 8])
+            .raw_entry(PID_TAG_CLIENT_SUBMIT_TIME, PT_TIME, 0x4, ticks)
+            .string8(PID_TAG_BODY, b"caf\xe9")
+            .attachment(0, attachment)
+            .build();
+
+        let structure = structure(&bytes).unwrap();
+
+        assert_eq!(structure.body_text.as_deref(), Some("café"));
+        assert_eq!(structure.sent_at, None);
+        assert_eq!(structure.attachments[0].method, "other");
+        assert_eq!(
+            structure.unreadable_parts,
+            vec![
+                "property 0x3FFD is marked unreadable".to_string(),
+                "property 0x0039 is marked unreadable".to_string(),
+                "property 0x3705 is marked unreadable".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_sub_storage_values_do_not_echo_container_names() {
+        let mut recipient = MsgBuilder::object();
+        recipient
+            .integer(PID_TAG_RECIPIENT_TYPE, RECIPIENT_TYPE_TO)
+            .raw_entry(PID_TAG_DISPLAY_NAME, PT_STRING, READABLE_WRITABLE, [0; 8]);
+        let bytes = MsgBuilder::new()
+            .storage("__recip_version1.0_#SECRET", recipient)
+            .build();
+
+        let structure = structure(&bytes).unwrap();
+
+        assert_eq!(
+            structure.unreadable_parts,
+            vec!["property 0x3001 has no value stream".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_malformed_attachment_property_table_fails_closed() {
+        let mut attachment = MsgBuilder::object();
+        attachment
+            .without_property_stream()
+            .raw_stream(PROPERTY_STREAM_NAME, &[0; OBJECT_PROPERTY_HEADER_LEN + 1]);
+        let bytes = MsgBuilder::new().attachment(0, attachment).build();
+
+        let err = structure(&bytes).unwrap_err();
+
+        assert!(matches!(err, MsgError::CorruptProperties(_)), "got {err:?}");
+        assert!(err.to_string().contains("partial entry"), "{err}");
+    }
+
+    #[test]
+    fn a_stripped_attachment_payload_is_reported_as_a_loss() {
+        // The DLP-stripped shape: metadata intact, payload removed.
+        let mut table = MsgBuilder::object();
+        table
+            .integer(PID_TAG_ATTACHMENT_METHOD, 1)
+            .string(PID_TAG_ATTACH_LONG_FILENAME, "stripped.txt");
+        let bytes = MsgBuilder::new().attachment(0, table).build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.attachments.len(), 1);
+        assert_eq!(structure.attachments[0].size_bytes, None);
+        assert_eq!(
+            structure.unreadable_parts,
+            vec!["attachment 0 payload stream is missing".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_unreadable_parts_list_is_capped_and_marks_the_truncation() {
+        let mut builder = MsgBuilder::new();
+        for index in 0..(MAX_UNREADABLE_PARTS as u32 + 4) {
+            let mut table = MsgBuilder::object();
+            table.string(PID_TAG_DISPLAY_NAME, "nameless");
+            builder.recipient(index, table);
+        }
+        let structure = structure(&builder.build()).unwrap();
+        assert_eq!(structure.unreadable_parts.len(), MAX_UNREADABLE_PARTS);
+        assert!(structure.entries_truncated, "the cap is on record");
+        assert_eq!(
+            structure.unreadable_parts[MAX_UNREADABLE_PARTS - 1],
+            format!(
+                "recipient {} has no usable recipient type",
+                MAX_UNREADABLE_PARTS - 1
+            )
+        );
+    }
+
+    #[test]
+    fn a_declared_collection_count_over_the_cap_truncates_instead_of_refusing() {
+        // Conversion refuses these messages (its entry caps fail closed); the
+        // structure lane reports the truncation and keeps the metadata it
+        // can trust. The declared count binds even when the storages are
+        // fewer: the message claims more than it carries.
+        for (recipients, attachments) in
+            [(MAX_RECIPIENT_COUNT + 1, 0), (0, MAX_ATTACHMENT_COUNT + 1)]
+        {
+            let bytes = MsgBuilder::new()
+                .declared_counts(recipients, attachments)
+                .string(PID_TAG_SUBJECT, "over-cap")
+                .build();
+            assert!(parse(&bytes).is_err(), "conversion fails closed");
+            let structure = structure(&bytes).unwrap();
+            assert_eq!(structure.subject.as_deref(), Some("over-cap"));
+            assert!(structure.to.is_empty());
+            assert!(structure.attachments.is_empty());
+            assert!(structure.entries_truncated, "{recipients}/{attachments}");
+        }
+
+        // At the cap the counters are inclusive and nothing is truncated.
+        let bytes = MsgBuilder::new()
+            .declared_counts(MAX_RECIPIENT_COUNT, MAX_ATTACHMENT_COUNT)
+            .build();
+        assert!(!structure(&bytes).unwrap().entries_truncated);
+    }
+
+    #[test]
+    fn a_sub_storage_without_a_property_table_reports_the_loss() {
+        let mut table = MsgBuilder::object();
+        table.without_property_stream();
+        let bytes = MsgBuilder::new().attachment(3, table).build();
+        let structure = structure(&bytes).unwrap();
+        assert!(structure.attachments.is_empty());
+        assert_eq!(
+            structure.unreadable_parts,
+            vec!["attachment 3 has no property table".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_unassigned_codepage_is_reported_and_decoded_as_windows_1252() {
+        let bytes = MsgBuilder::new()
+            .integer(PID_TAG_MESSAGE_CODEPAGE, 0xDEAD)
+            .string8(PID_TAG_BODY, b"caf\xe9")
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.body_text.as_deref(), Some("café"));
+        assert_eq!(
+            structure.unreadable_parts,
+            vec!["codepage 57005 is unassigned; text decoded as windows-1252".to_string()]
+        );
+        // Conversion still decodes the same message: the fallback is common
+        // in the wild and a message must not stop converting over it.
+        assert_eq!(parse(&bytes).unwrap().body, Body::Plain("café".into()));
+    }
+
+    #[test]
+    fn a_property_loss_is_reported_while_the_rest_of_the_metadata_survives() {
+        // PR_HTML exists but its value stream is missing: the loss is on
+        // record and the plain body still comes through, unlike conversion
+        // which refuses the unreadable selected body.
+        let bytes = MsgBuilder::new()
+            .raw_entry(PID_TAG_HTML, PT_BINARY, READABLE_WRITABLE, [0u8; 8])
+            .string(PID_TAG_BODY, "plain body")
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.body_format, "plain");
+        assert_eq!(structure.body_text.as_deref(), Some("plain body"));
+        assert_eq!(
+            structure.unreadable_parts,
+            vec![format!(
+                "property {:#06X} has no value stream",
+                PID_TAG_HTML
+            )]
+        );
+        assert!(parse(&bytes).is_err(), "conversion fails closed");
+    }
+
+    #[test]
+    fn resource_safety_failures_fail_the_structure_call() {
+        // A stream that lies about its size: the structure lane must refuse,
+        // never truncate past it.
+        let mut bytes = MsgBuilder::new().build();
+        assert!(patch_stream_declared_size(
+            &mut bytes,
+            "__properties_version1.0",
+            u64::from(u32::MAX) * 2,
+        ));
+        let err = structure(&bytes).unwrap_err();
+        assert!(
+            matches!(err, MsgError::StreamTooLarge { .. }),
+            "got {err:?}"
+        );
+
+        // The directory cap is the guarded open's shared refusal.
+        let err = structure(&directory_chain_fixture(12_501)).unwrap_err();
+        assert!(
+            matches!(err, MsgError::DirectoryTooLarge { .. }),
+            "got {err:?}"
+        );
+
+        // A non-message container has no structure at all.
+        assert!(matches!(
+            structure(&dir_without_a_property_table()),
+            Err(MsgError::NotMsg)
+        ));
+    }
+
+    /// A CFB container with no MAPI property table.
+    fn dir_without_a_property_table() -> Vec<u8> {
+        let mut compound: cfb::CompoundFile<Cursor<Vec<u8>>> =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                .unwrap();
+        compound
+            .create_stream("WordDocument")
+            .unwrap()
+            .write_all(b"not a message")
+            .unwrap();
+        compound.into_inner().into_inner()
     }
 
     // --- fixture helpers ------------------------------------------------

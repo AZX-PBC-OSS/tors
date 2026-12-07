@@ -1279,7 +1279,7 @@ class TestDocumentStructure:
         assert message == (
             "document_structure cannot serve pdf: pdf has no structure surface here — "
             "page_layout and page_tables serve PDF pages (spans, lines, images, per-cell "
-            "table boxes); document_structure serves the office/html families' containers"
+            "table boxes); document_structure serves the office/html/msg families' containers"
         )
         expected = {
             "doc": "converter-internal IR (no raw layer)",

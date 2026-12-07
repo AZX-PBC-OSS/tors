@@ -46,10 +46,10 @@
 //!   gate's refused marker (`tables_refused`) on every entry
 //! - [`document_structure`]: the multi-format structure probe — one
 //!   report whose resolved `format` discriminates and whose payload is
-//!   exactly one of the three per-format structures (the docx
+//!   exactly one of the four per-format structures (the docx
 //!   heading/list/table/link surface, the xlsx sheets/cells/types
-//!   surface, the html node surface; the refused rows answer the
-//!   format-level table's own ValueError)
+//!   surface, the html node surface, the msg MAPI metadata surface; the
+//!   refused rows answer the format-level table's own ValueError)
 //!
 //! GIL model (the crate-wide discipline, applied per function): the
 //! argument borrow of the path string plus argument validation happen
@@ -62,6 +62,7 @@
 //! `to_markdown`/`to_text`'s two-string tuple.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -3603,7 +3604,7 @@ impl TextChar {
 /// `tors.documents.document_structure(path, data=None, format=None,
 /// backend=None, max_bytes=None, max_cell_chars=None) -> DocumentStructure`: or
 /// `document_structure(data=...)`: one report whose resolved `format`
-/// discriminates and whose `payload` is exactly one of the three
+/// discriminates and whose `payload` is exactly one of the four
 /// per-format structures:
 ///
 /// - **docx** (`DocxStructure`): the body's blocks in document order from
@@ -3636,6 +3637,21 @@ impl TextChar {
 ///   ranges and url/title, table grids with row/col/spans/header cells —
 ///   the conversion output is discarded; the surface returns structure
 ///   only.
+/// - **msg** (`MsgStructure`): the crate's own MS-OXMSG reader — the
+///   sender and the To/Cc/Bcc recipients (an SMTP address preferred over
+///   an X.500 DN, the directory named by `address_type`), subject,
+///   message class, internet message id, in-reply-to, `sent_at` and
+///   `received_at` kept apart, and every body part raw (`body_format`
+///   says which one conversion would render; `body_html` is `None` for an
+///   MS-OXRTFEX `\fromhtml1` message, which V1 does not de-encapsulate).
+///   Attachments are metadata only — name, MIME type, content id, the
+///   declared payload size, method, inline flag — and a by-value payload
+///   is never opened. Independent metadata losses (an unassigned
+///   codepage, an unrepresentable timestamp, a missing value or payload
+///   stream, a recipient without a usable type) are reported in
+///   `unreadable_parts` (capped at 32), while `entries_truncated` records
+///   the recipient/attachment and loss-list caps; a resource-safety refusal
+///   fails the call instead of truncating.
 ///
 /// Entries carry container anchors, never boxes — no coordinates anywhere
 /// (a docx section index, a cell reference, a node id: those are the
@@ -3654,8 +3670,8 @@ impl TextChar {
 /// rtf/odt/ods/odp/epub/csv (no parse tree anywhere — the format converts
 /// fine; "no structure surface", never "unreadable"). The served office
 /// rows refuse `backend="anydoc"` as a capability (`ValueError`); html's
-/// forced backends are conversion's own `UnsupportedBackend` pair
-/// byte-identical.
+/// and msg's forced backends are conversion's own `UnsupportedBackend`
+/// pair, byte-identical.
 ///
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive; the container aliases `docm`/`xlsm` resolve onto
@@ -3668,9 +3684,10 @@ impl TextChar {
 /// full legacy parse) and refuses with the union message naming both.
 ///
 /// There is NO `password=` parameter: no served format accepts one (the
-/// engines are office_oxide's raw readers and the html collector; an
-/// encrypted OOXML package is a typed engine `ValueError`, and a PDF refuses
-/// first). The core's `StructureOptions` has no password field either.
+/// engines are office_oxide's raw readers, the html collector, and the msg
+/// reader; an encrypted OOXML package is a typed engine `ValueError`, and a
+/// PDF refuses first). The core's `StructureOptions` has no password field
+/// either.
 ///
 /// `max_bytes` is the caller's input budget in bytes (a positive `int`):
 /// an explicit budget binds pre-read exactly as on every other entry
@@ -3678,9 +3695,9 @@ impl TextChar {
 /// (the office legs' audit-and-ceiling pairing and the html lane's
 /// — the conversion lane's ~23× measured amplification is a LOWER bound
 /// for the structure lane, which also holds the node array). Zero is
-/// refused core-side, sequenced after the capability refusal. The entry
-/// cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`] — 200,000 —
-/// bounds the PAYLOAD's entry lists in document order as ONE RUNNING
+/// refused core-side, sequenced after the capability refusal. The
+/// office/html entry cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`]
+/// — 200,000 — bounds their entry lists in document order as ONE RUNNING
 /// BUDGET that counts every materialized entry object: docx blocks AND
 /// their table cells, xlsx metadata entries (worksheets, chartsheets,
 /// unreadable sheets, unreadable parts, defined names, merged cells,
@@ -3688,7 +3705,8 @@ impl TextChar {
 /// `entries_truncated` on the affected payload (XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives
 /// cell-count truncation while hostile metadata counts stay bounded) — a
-/// marshalling bound, never a refusal.
+/// marshalling bound, never a refusal. The msg row's own caps are 2,048
+/// recipients, 2,048 attachments, and 32 unreadable parts.
 ///
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
 /// xlsx text field (worksheet names, declared dimensions, worksheet damage
@@ -3708,7 +3726,7 @@ impl TextChar {
 /// shared string is interned once and capped once, and charged per
 /// referencing cell), and either bound sets `XlsxStructure.text_truncated`.
 /// A `bool`/non-`int` is a `TypeError`, a non-positive value a
-/// `ValueError`, and a non-`None` value on a docx or html row a
+/// `ValueError`, and a non-`None` value on a docx, html, or msg row a
 /// `ValueError` (the knob serves xlsx; it is never silently ignored). Both
 /// option refusals are sequenced after the capability refusal, like
 /// `max_bytes`; zero is refused core-side.
@@ -3886,9 +3904,10 @@ impl DocumentStructure {
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
-    /// `XlsxStructure`, or `HtmlStructure` — narrow with `isinstance`.
-    /// A fresh native object per access (the `PageLayout.geometry`
-    /// precedent), structurally equal to its siblings.
+    /// `XlsxStructure`, `HtmlStructure`, or `MsgStructure` — narrow with
+    /// `isinstance`. A fresh native object per access (the
+    /// `PageLayout.geometry` precedent), structurally equal to its
+    /// siblings.
     #[getter]
     fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.inner.payload {
@@ -3910,6 +3929,13 @@ impl DocumentStructure {
                 py,
                 HtmlStructure {
                     inner: inner.clone(),
+                },
+            )?
+            .into_any()),
+            documents_impl::StructurePayload::Msg(inner) => Ok(Py::new(
+                py,
+                MsgStructure {
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
@@ -3943,6 +3969,7 @@ fn structure_payload_repr(payload: &documents_impl::StructurePayload) -> String 
         documents_impl::StructurePayload::Docx(inner) => docx_structure_repr(inner),
         documents_impl::StructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
         documents_impl::StructurePayload::Html(inner) => html_structure_repr(inner),
+        documents_impl::StructurePayload::Msg(inner) => msg_structure_repr(inner),
         _ => "UnknownStructure(...)".to_string(),
     }
 }
@@ -4235,6 +4262,57 @@ fn html_structure_repr(html: &documents_impl::HtmlStructure) -> String {
         "HtmlStructure(nodes={}, entries_truncated={})",
         structure_list_repr(&html.nodes, html_node_repr),
         html.entries_truncated,
+    )
+}
+
+fn msg_person_repr(person: &tors::msg_impl::MsgPerson) -> String {
+    format!(
+        "MsgPerson(name={}, address={}, address_type={})",
+        option_str_repr(person.name.as_deref()),
+        option_str_repr(person.address.as_deref()),
+        option_str_repr(person.address_type.as_deref()),
+    )
+}
+
+fn msg_attachment_repr(attachment: &tors::msg_impl::MsgAttachment) -> String {
+    format!(
+        "MsgAttachment(index={}, filename={}, mime_type={}, content_id={}, size_bytes={}, method={:?}, is_inline={})",
+        attachment.index,
+        option_str_repr(attachment.filename.as_deref()),
+        option_str_repr(attachment.mime_type.as_deref()),
+        option_str_repr(attachment.content_id.as_deref()),
+        option_match_repr(attachment.size_bytes),
+        attachment.method,
+        attachment.is_inline,
+    )
+}
+
+/// The msg payload's repr. `body_text`/`body_html` stay out of it: each can
+/// be a 16 MiB body, and a repr that materializes one is a debugging hazard
+/// rather than a help (the getters carry them).
+fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
+    let sender = message
+        .sender
+        .as_ref()
+        .map(msg_person_repr)
+        .unwrap_or_else(|| "None".to_string());
+    format!(
+        "MsgStructure(sender={}, to={}, cc={}, bcc={}, subject={}, message_class={}, sent_at={}, received_at={}, message_id={}, in_reply_to={}, body_format={:?}, has_rtf={}, attachments={}, unreadable_parts={}, entries_truncated={})",
+        sender,
+        structure_list_repr(&message.to, msg_person_repr),
+        structure_list_repr(&message.cc, msg_person_repr),
+        structure_list_repr(&message.bcc, msg_person_repr),
+        option_str_repr(message.subject.as_deref()),
+        option_str_repr(message.message_class.as_deref()),
+        option_str_repr(message.sent_at.as_deref()),
+        option_str_repr(message.received_at.as_deref()),
+        option_str_repr(message.message_id.as_deref()),
+        option_str_repr(message.in_reply_to.as_deref()),
+        message.body_format,
+        message.has_rtf,
+        structure_list_repr(&message.attachments, msg_attachment_repr),
+        structure_list_repr(&message.unreadable_parts, |part| format!("{part:?}")),
+        message.entries_truncated,
     )
 }
 
@@ -5443,6 +5521,253 @@ impl HtmlAnnotation {
 
     fn __repr__(&self) -> String {
         html_annotation_repr(&self.inner)
+    }
+}
+
+/// The msg payload (the `document_structure` report's `payload` for a
+/// `.msg` message): thin getters over the core's plain struct; `==` is
+/// structural. Every body part is reported raw — no engine ran on it —
+/// and the attachments are metadata only (payload bytes never cross this
+/// surface).
+#[pyclass(module = "_tors_documents")]
+pub struct MsgStructure {
+    inner: Arc<tors::msg_impl::MsgStructure>,
+}
+
+#[pymethods]
+impl MsgStructure {
+    /// The sender (the `From:` parts), when the message names one.
+    #[getter]
+    fn sender(&self) -> Option<MsgPerson> {
+        self.inner.sender.clone().map(|inner| MsgPerson { inner })
+    }
+
+    /// The To recipients, in the message's recipient order.
+    #[getter]
+    fn to(&self) -> Vec<MsgPerson> {
+        people(&self.inner.to)
+    }
+
+    /// The Cc recipients.
+    #[getter]
+    fn cc(&self) -> Vec<MsgPerson> {
+        people(&self.inner.cc)
+    }
+
+    /// The Bcc recipients.
+    #[getter]
+    fn bcc(&self) -> Vec<MsgPerson> {
+        people(&self.inner.bcc)
+    }
+
+    /// `PidTagSubject`, verbatim (trailing NULs stripped).
+    #[getter]
+    fn subject(&self) -> Option<String> {
+        self.inner.subject.clone()
+    }
+
+    /// `PidTagMessageClass` ("IPM.Note", …).
+    #[getter]
+    fn message_class(&self) -> Option<String> {
+        self.inner.message_class.clone()
+    }
+
+    /// `PidTagClientSubmitTime`, RFC 3339 UTC; never conflated with
+    /// `received_at`.
+    #[getter]
+    fn sent_at(&self) -> Option<String> {
+        self.inner.sent_at.clone()
+    }
+
+    /// `PidTagMessageDeliveryTime`, RFC 3339 UTC.
+    #[getter]
+    fn received_at(&self) -> Option<String> {
+        self.inner.received_at.clone()
+    }
+
+    /// `PidTagInternetMessageId`.
+    #[getter]
+    fn message_id(&self) -> Option<String> {
+        self.inner.message_id.clone()
+    }
+
+    /// `PidTagInReplyToId`.
+    #[getter]
+    fn in_reply_to(&self) -> Option<String> {
+        self.inner.in_reply_to.clone()
+    }
+
+    /// Which body part the conversion lane would render: `"html"`,
+    /// `"rtf"`, `"plain"`, or `"none"`.
+    #[getter]
+    fn body_format(&self) -> &str {
+        self.inner.body_format
+    }
+
+    /// The raw `PR_BODY` text, decoded through the message codepage.
+    #[getter]
+    fn body_text(&self) -> Option<String> {
+        self.inner.body_text.clone()
+    }
+
+    /// The raw decoded `PR_HTML`. `None` for an MS-OXRTFEX `\fromhtml1`
+    /// message: V1 does not de-encapsulate the HTML, and the payload says
+    /// so rather than handing back markup it did not extract.
+    #[getter]
+    fn body_html(&self) -> Option<String> {
+        self.inner.body_html.clone()
+    }
+
+    /// Whether an RTF body property is present.
+    #[getter]
+    fn has_rtf(&self) -> bool {
+        self.inner.has_rtf
+    }
+
+    /// The attachments, metadata only, in the message's own order.
+    #[getter]
+    fn attachments(&self) -> Vec<MsgAttachment> {
+        self.inner
+            .attachments
+            .iter()
+            .map(|attachment| MsgAttachment {
+                inner: attachment.clone(),
+            })
+            .collect()
+    }
+
+    /// Independent metadata losses the parse worked around (an unassigned
+    /// codepage, an unrepresentable timestamp, a missing value or payload
+    /// stream, a recipient without a usable type), capped at 32.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<String> {
+        self.inner.unreadable_parts.clone()
+    }
+
+    /// True when a list cap stopped the build (the recipient/attachment
+    /// caps or the `unreadable_parts` cap); never set for a resource-safety
+    /// refusal, which fails the call.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// Structural equality (all seventeen fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_structure_repr(&self.inner)
+    }
+}
+
+fn people(entries: &[tors::msg_impl::MsgPerson]) -> Vec<MsgPerson> {
+    entries
+        .iter()
+        .map(|person| MsgPerson {
+            inner: person.clone(),
+        })
+        .collect()
+}
+
+/// One message address (a sender or a recipient).
+#[pyclass(module = "_tors_documents")]
+pub struct MsgPerson {
+    inner: tors::msg_impl::MsgPerson,
+}
+
+#[pymethods]
+impl MsgPerson {
+    /// The display name.
+    #[getter]
+    fn name(&self) -> Option<String> {
+        self.inner.name.clone()
+    }
+
+    /// The address: an SMTP spelling wins over an X.500 DN.
+    #[getter]
+    fn address(&self) -> Option<String> {
+        self.inner.address.clone()
+    }
+
+    /// `"SMTP"` when the address came from an SMTP property; otherwise the
+    /// message's own address type (`"EX"` for an X.500 DN).
+    #[getter]
+    fn address_type(&self) -> Option<String> {
+        self.inner.address_type.clone()
+    }
+
+    /// Structural equality (all three fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_person_repr(&self.inner)
+    }
+}
+
+/// One attachment's metadata. The payload bytes never cross this surface.
+#[pyclass(module = "_tors_documents")]
+pub struct MsgAttachment {
+    inner: tors::msg_impl::MsgAttachment,
+}
+
+#[pymethods]
+impl MsgAttachment {
+    /// The message's own attachment number (`__attach_version1.0_#<hex>`).
+    #[getter]
+    fn index(&self) -> u32 {
+        self.inner.index
+    }
+
+    /// The filename (long over short over display name), NUL-stripped and
+    /// UNTRUSTED: the message chooses it, so never use it as a path
+    /// without the caller's own containment check.
+    #[getter]
+    fn filename(&self) -> Option<String> {
+        self.inner.filename.clone()
+    }
+
+    /// `PidTagAttachMimeTag`.
+    #[getter]
+    fn mime_type(&self) -> Option<String> {
+        self.inner.mime_type.clone()
+    }
+
+    /// `PidTagAttachContentId`, the inline-part identifier.
+    #[getter]
+    fn content_id(&self) -> Option<String> {
+        self.inner.content_id.clone()
+    }
+
+    /// The payload stream's declared length, read from the container's
+    /// directory entry; the bytes are never read.
+    #[getter]
+    fn size_bytes(&self) -> Option<u64> {
+        self.inner.size_bytes
+    }
+
+    /// `"by_value" | "embedded_msg" | "reference" | "ole" | "other"`.
+    #[getter]
+    fn method(&self) -> &str {
+        self.inner.method
+    }
+
+    /// Whether the attachment is an inline part (`content_id` present).
+    #[getter]
+    fn is_inline(&self) -> bool {
+        self.inner.is_inline
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_attachment_repr(&self.inner)
     }
 }
 
@@ -7365,6 +7690,9 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HtmlGrid>()?;
     m.add_class::<HtmlGridCell>()?;
     m.add_class::<HtmlAnnotation>()?;
+    m.add_class::<MsgStructure>()?;
+    m.add_class::<MsgPerson>()?;
+    m.add_class::<MsgAttachment>()?;
     m.add_class::<HtmlExtractResult>()?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;

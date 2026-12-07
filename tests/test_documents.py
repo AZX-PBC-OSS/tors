@@ -50,6 +50,7 @@ from documents import (
     MARKDOWN_TEXT,
     MARKDOWN_UNESCAPED,
     extract,
+    generate_msg_structure,
     write_corpus,
 )
 from reference import (
@@ -82,6 +83,14 @@ def test_regeneration_into_a_fresh_directory_is_byte_identical(tmp_path: Path) -
     write_corpus(tmp_path)
     for kind, name in _FILE_NAMES.items():
         assert (tmp_path / name).read_bytes() == CORPUS[kind]
+
+
+def test_the_msg_fixture_builds_byte_identical_containers() -> None:
+    """The `.msg` fixture builder pins every CFB header, directory-entry,
+    and MAPI property timestamp, so two builds are byte-identical: a clock
+    or platform detail leaking into the container fails here rather than
+    shipping non-hermetic fixtures to the suites that share it."""
+    assert generate_msg_structure() == generate_msg_structure()
 
 
 @pytest.mark.parametrize("kind", _KINDS)

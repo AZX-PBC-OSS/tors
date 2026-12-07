@@ -3519,7 +3519,7 @@ pub struct StructureOptions {
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
     /// fields, cell string/error values, and cell formulas. Serves the
-    /// xlsx row only: a `Some` value on the docx or html rows is a
+    /// xlsx row only: a `Some` value on the docx, html, or msg rows is a
     /// `Convert` refusal, never a silently-ignored knob. Decoded ISO-8601
     /// temporal values are bounded by construction and are never cut (they
     /// still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes
@@ -3572,6 +3572,7 @@ enum StructureLane {
     Docx,
     Xlsx,
     Html,
+    Msg,
 }
 
 /// The structure surface's format-level refusal template: "document_structure
@@ -3588,10 +3589,10 @@ fn structure_refusal(format: &str, why: &str) -> DocumentError {
 
 /// The pdf row's doctrine text: PDF's structure answer is already two
 /// surfaces (page_layout's spans/lines/images, page_tables' per-cell
-/// boxes), and this one serves the office/html families' containers.
+/// boxes), and this one serves the office/html/msg families' containers.
 const PDF_STRUCTURE_WHY: &str = "pdf has no structure surface here — page_layout and \
      page_tables serve PDF pages (spans, lines, images, per-cell table boxes); \
-     document_structure serves the office/html families' containers";
+     document_structure serves the office/html/msg families' containers";
 
 /// The legacy trio's row: office_oxide parses doc/xls/ppt into its
 /// converter-internal IR only (no `as_doc()`/`as_xls()`/`as_ppt()` raw
@@ -3607,13 +3608,6 @@ const LEGACY_STRUCTURE_WHY: &str = "office_oxide reads {format} only through its
 /// getter makes a fourth variant additive later).
 const PPTX_STRUCTURE_WHY: &str = "pptx's raw layer is reachable but its structure \
      surface is not built yet (slides/shapes/notes)";
-
-/// The `.msg` row: the message converts fine, and its MAPI metadata
-/// structure (subject, recipients, attachments) is the next surface, not
-/// this one. The wording names what is missing so a caller never reads
-/// the refusal as "unreadable".
-const MSG_STRUCTURE_WHY: &str = "msg's MAPI metadata structure (sender, recipients, \
-     attachments) is not built yet; to_markdown/to_text serve the message";
 
 /// The ODF/rtf/epub/csv row: these formats convert fine (anydoc's
 /// whole-document markdown), but nothing exposes a parse tree: no raw
@@ -3675,6 +3669,7 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
 /// - html: html-to-markdown-rs's structure collector (a runtime option on
 ///   the conversion lane's own parse — no second parser, no second
 ///   opinion).
+/// - msg: the crate's own MS-OXMSG reader ([`msg_impl::structure`]).
 ///
 /// Every other kind is a format-level refusal ([`structure_refusal`]),
 /// fired for EVERY backend (anydoc included, before the backend check —
@@ -3712,7 +3707,6 @@ fn structure_engine(
             Err(structure_refusal(format_name, &why))
         }
         (Kind::Pptx, _) => Err(structure_refusal(format_name, PPTX_STRUCTURE_WHY)),
-        (Kind::Msg, _) => Err(structure_refusal(format_name, MSG_STRUCTURE_WHY)),
         (Kind::Rtf | Kind::Odt | Kind::Ods | Kind::Odp | Kind::Epub | Kind::Csv, _) => {
             let why = no_structure_surface_why(format_name);
             Err(structure_refusal(format_name, &why))
@@ -3722,6 +3716,14 @@ fn structure_engine(
         (Kind::Html, Backend::Auto) => Ok(StructureLane::Html),
         (Kind::Html, _) => Err(DocumentError::UnsupportedBackend {
             format: "html",
+            backend: backend_name(backend),
+        }),
+        // The .msg lane is this crate's own, exactly as conversion routes
+        // it: no third-party engine reads MS-OXMSG, so a forced backend is
+        // the same capability refusal conversion raises.
+        (Kind::Msg, Backend::Auto) => Ok(StructureLane::Msg),
+        (Kind::Msg, _) => Err(DocumentError::UnsupportedBackend {
+            format: "msg",
             backend: backend_name(backend),
         }),
         (Kind::Docx | Kind::Excel, Backend::Anydoc) => Err(structure_anydoc_refusal(format_name)),
@@ -3778,7 +3780,7 @@ pub struct StructureReport {
     pub payload: StructurePayload,
 }
 
-/// The one-of payload: a core enum, compile-time total — three
+/// The one-of payload: a core enum, compile-time total — separate
 /// optional getters would make the invariant untypable and `format`
 /// un-narrowable for every static checker. The core owns plain
 /// `#[derive(Clone, Debug, PartialEq)]` structs (office_oxide's own types
@@ -3793,6 +3795,11 @@ pub enum StructurePayload {
     Docx(DocxStructure),
     Xlsx(XlsxStructure),
     Html(HtmlStructure),
+    /// Shared: the msg payload carries seventeen fields (eight optional
+    /// strings) and is the enum's largest variant by far. The indirection
+    /// keeps every `StructurePayload` small and lets the Python payload
+    /// getter share the immutable value instead of copying its body strings.
+    Msg(Arc<msg_impl::MsgStructure>),
 }
 
 /// The DOCX structure payload: the body's blocks in document
@@ -4400,11 +4407,13 @@ pub struct HtmlAnnotation {
 }
 
 /// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
-/// `payload` is exactly one of the three per-format structures — the
+/// `payload` is exactly one of the four per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
-/// the xlsx sheets/cells/types surface from the same, and the html
+/// the xlsx sheets/cells/types surface from the same, the html
 /// heading/link/image/table surface from the conversion lane's own
-/// structure collector (one parse, no second opinion).
+/// structure collector (one parse, no second opinion), and the msg
+/// MAPI metadata surface (sender, recipients, attachments, raw body parts)
+/// from the crate's own MS-OXMSG reader.
 ///
 /// The spine mirrors [`page_geometry`]'s exactly (resolve → capability
 /// table → option validation → engine doors), with the surface's own
@@ -4436,13 +4445,13 @@ pub struct HtmlAnnotation {
 /// accepts one, so the Rust seam cannot be handed one at all.
 ///
 /// Per-format payload laws live on the payload structs
-/// ([`DocxStructure`]/[`XlsxStructure`]/[`HtmlStructure`]) and their
-/// entries; the surface-wide laws: entries carry container anchors,
+/// ([`DocxStructure`]/[`XlsxStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
+/// and their entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and
 /// the marshalling caps ([`MAX_STRUCTURE_ENTRIES`],
-/// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]) truncate with a marker rather than
-/// refusing.
+/// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`], and msg's per-list caps) truncate
+/// with a marker rather than refusing.
 pub fn document_structure(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -4524,6 +4533,18 @@ pub fn document_structure(
                 return Err(input_ceiling_refusal(Engine::Html2Md, bytes.len(), limit));
             }
             StructurePayload::Html(structure_html(&bytes)?)
+        }
+        StructureLane::Msg => {
+            // The msg leg holds the container plus its bounded
+            // property/body streams: the conversion lane's own 32 MiB
+            // default and message shape.
+            let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+            if bytes.len() > limit {
+                return Err(input_ceiling_refusal(Engine::Msg, bytes.len(), limit));
+            }
+            StructurePayload::Msg(Arc::new(
+                msg_impl::structure(&bytes).map_err(|err| Convert(format!("msg: {err}")))?,
+            ))
         }
     };
     Ok(StructureReport {
@@ -10299,28 +10320,105 @@ mod tests {
     }
 
     #[test]
-    fn a_message_structure_fails_closed_until_its_metadata_surface_lands() {
+    fn a_message_structure_reports_its_metadata_through_every_entry_point() {
         let bytes = message_with_plain_body("body");
-        let err = probe_structure_capability(&bytes, None, Some("msg"), Backend::Auto).unwrap_err();
-        assert!(err.to_string().contains("not built yet"), "{err}");
-        assert!(err.to_string().contains("to_markdown/to_text"), "{err}");
+        assert_eq!(
+            probe_structure_capability(&bytes, None, Some("msg"), Backend::Auto).unwrap(),
+            Some(Kind::Msg)
+        );
+        assert_eq!(
+            probe_structure_capability(&bytes, None, None, Backend::Auto).unwrap(),
+            Some(Kind::Msg),
+            "the content marker resolves the \".msg\" row"
+        );
+        let report = document_structure(
+            bytes.clone(),
+            None,
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, "msg");
+        let StructurePayload::Msg(message) = report.payload else {
+            panic!("the msg row serves MsgStructure");
+        };
+        assert_eq!(message.subject.as_deref(), Some("Quarterly & <numbers>"));
+        assert_eq!(message.body_format, "plain");
+        assert_eq!(message.body_text.as_deref(), Some("body"));
+        // The explicit name and the path-hint spelling reach the same row.
+        for (format, hint) in [(Some("msg"), None), (None, Some("message.msg"))] {
+            let report = document_structure(
+                bytes.clone(),
+                hint,
+                format,
+                Backend::Auto,
+                &StructureOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(report.payload, StructurePayload::Msg(_)));
+        }
+        assert!(matches!(
+            structure_engine(Kind::Msg, Backend::Auto, b""),
+            Ok(StructureLane::Msg)
+        ));
+    }
+
+    #[test]
+    fn a_message_structure_refuses_a_forced_backend_like_conversion() {
+        for backend in [Backend::Oxide, Backend::Anydoc] {
+            let mine = structure_engine(Kind::Msg, backend, b"").unwrap_err();
+            assert_eq!(
+                mine.to_string(),
+                engine_for(Kind::Msg, backend).unwrap_err().to_string()
+            );
+            let err = document_structure(
+                message_with_plain_body("body"),
+                None,
+                Some("msg"),
+                backend,
+                &StructureOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DocumentError::UnsupportedBackend { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_message_structure_lane_meters_and_refuses_xlsx_only_cell_cap() {
+        let bytes = message_with_plain_body("body");
+        let limit = bytes.len() - 1;
+        let err = document_structure(
+            bytes.clone(),
+            None,
+            Some("msg"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_bytes(limit),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("input ceiling"), "{text}");
+        assert!(
+            text.contains(&format!("msg engine lane's input ceiling is {limit} bytes")),
+            "{text}"
+        );
+
+        // `max_cell_chars` serves xlsx only; on msg it refuses before engine work.
         let err = document_structure(
             bytes,
             None,
             Some("msg"),
             Backend::Auto,
-            &ConvertOptions::default(),
+            &StructureOptions::default().with_max_cell_chars(10),
         )
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("document_structure cannot serve msg"),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            "max_cell_chars serves xlsx only: the resolved format is msg"
         );
-        assert!(matches!(
-            structure_engine(Kind::Msg, Backend::Auto, b""),
-            Err(DocumentError::Convert(_))
-        ));
     }
 
     #[test]
@@ -10328,9 +10426,11 @@ mod tests {
         let marker = b"ATTACHMENT-PAYLOAD-MARKER";
         let mut payload = marker.to_vec();
         payload.resize(8192, 0xAB);
+        let mut attachment = MsgBuilder::object();
+        attachment.binary(0x3701, &payload);
         let mut bytes = MsgBuilder::new()
             .string(0x1000, "body text")
-            .attachment_storage(0, "__substg1.0_37010102", &payload)
+            .attachment(0, attachment)
             .build();
         assert!(sever_stream_chain(&mut bytes, marker));
         let markdown = to_markdown(bytes.clone(), None, None, Backend::Auto, None).unwrap();
@@ -11126,10 +11226,12 @@ mod tests {
                 other => panic!("pptx x {backend:?}: {other:?}"),
             }
             match structure_engine(Kind::Msg, backend, b"") {
-                Err(DocumentError::Convert(what)) => {
-                    assert!(what.contains("MAPI metadata structure"), "{what}");
-                    assert!(what.contains("not built yet"), "{what}");
-                    assert!(what.contains("to_markdown/to_text"), "{what}");
+                Ok(StructureLane::Msg) => assert_eq!(backend, Backend::Auto),
+                Err(DocumentError::UnsupportedBackend {
+                    format,
+                    backend: refused,
+                }) => {
+                    assert_eq!((format, refused), ("msg", backend_name(backend)));
                 }
                 other => panic!("msg x {backend:?}: {other:?}"),
             }
@@ -11163,7 +11265,7 @@ mod tests {
                         "document_structure cannot serve pdf: pdf has no structure surface \
                          here — page_layout and page_tables serve PDF pages (spans, lines, \
                          images, per-cell table boxes); document_structure serves the \
-                         office/html families' containers"
+                         office/html/msg families' containers"
                     );
                 }
                 other => panic!("pdf x {backend:?}: {other:?}"),

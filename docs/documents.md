@@ -639,8 +639,8 @@ chars; the whole-span box is the span's own, never the union.
 
 `document_structure` is the third capability table's surface: one report
 whose resolved `format` discriminates and whose `payload` is exactly one of
-`DocxStructure` / `XlsxStructure` / `HtmlStructure` (narrow with
-`isinstance(report.payload, ...)`). It answers a different question from
+`DocxStructure` / `XlsxStructure` / `HtmlStructure` / `MsgStructure` (narrow
+with `isinstance(report.payload, ...)`). It answers a different question from
 everything above — not "how do I render this document" and not "where is
 its content on a page", but **who can parse structure at all**: which
 formats hand over a parse tree (headings, list state, table grids, cell
@@ -651,6 +651,7 @@ values, sheet bounds) as their own engines see it.
 | docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
 | xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
 | html / htm / xhtml | `HtmlStructure` — the node array (the nine kinds), link annotations, table grids | html-to-markdown-rs (the conversion lane's own parse + structure collector) | the conversion output is discarded; the surface returns structure only |
+| msg | `MsgStructure` — sender, To/Cc/Bcc, envelope fields, raw body parts, metadata-only attachments | the crate's own MS-OXMSG reader | SMTP preferred over X.500; `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message (v1 does not de-encapsulate it) |
 | pdf | refused | — | PDF's structure answer is already two surfaces: `page_layout` + `page_tables` |
 | doc / xls / ppt | refused | — | office_oxide's converter-internal IR is not a raw layer (the converter's structure is a rendering choice) |
 | pptx (incl. `ppsx`) | refused (v1) | raw layer reachable | "reachable, not built yet" — the message never claims impossibility |
@@ -670,8 +671,9 @@ only the bounded 64 KiB prefix, never the whole buffer (keeping the GIL
 hold bounded on large buffers; the authoritative resolve on the full bytes
 stays post-detach). The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
-whole-document markdown; the raw layers are office_oxide's). html's forced
-backends are conversion's own `UnsupportedBackend` pair, byte-identical. An
+whole-document markdown; the raw layers are office_oxide's). html's and
+msg's forced backends are conversion's own `UnsupportedBackend` pair,
+byte-identical. An
 OLE container under the Excel kind refuses with the union message — it is a
 legacy xls workbook OR an encrypted xlsx package, both CFB, and the seam
 cannot disambiguate without a full legacy parse, so it never diagnoses one.
@@ -693,9 +695,15 @@ The surface-wide laws:
   `XlsxStructure.unreadable_parts`. When a worksheet's XML is malformed or
   truncated part-way through, the rows before the damage are salvaged and
   `XlsxSheet.damage` records what was kept and where parsing stopped.
-- **One entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
-  (200,000) bounds the payload's entry lists in document order as ONE
-  running budget that counts every materialized entry OBJECT: docx
+  `MsgStructure.unreadable_parts` does the same for a message's
+  independent metadata losses (an unassigned codepage, an unrepresentable
+  FILETIME, a missing value or payload stream, a recipient without a
+  usable type), capped at 32; a resource-safety refusal fails the msg
+  call instead of truncating, and its own list caps (2,048 recipients,
+  2,048 attachments) raise `entries_truncated`.
+- **The office/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
+  (200,000) bounds the office/html payload's entry lists in document order as
+  ONE running budget that counts every materialized entry OBJECT: docx
   blocks AND the table cells inside a table block, xlsx metadata entries
   (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
   names, merged cells, hyperlinks, comments) AND cells, html nodes AND
@@ -711,7 +719,9 @@ The surface-wide laws:
   sheet whose comment list stopped early). Entry-cap truncation alone
   does not set `XlsxStructure.text_truncated`. It bounds PAYLOAD
   MARSHALLING, not the parse — the engine has already materialized
-  everything by the time the cap applies — and it never refuses.
+  everything by the time the cap applies — and it never refuses. The msg
+  row's caps are its own (2,048 recipients, 2,048 attachments, 32
+  `unreadable_parts`; see the loss law above).
 - **One text budget, truncate-with-marker.** XLSX text is additionally
   bounded on the payload side. `max_cell_chars` caps every file-controlled
   variable-length XLSX text field in Unicode scalar values on UTF-8
@@ -762,7 +772,7 @@ The surface-wide laws:
   followers, never incremented for local `max_cell_chars` formula capping),
   and `XlsxSheet.comments_truncated` reports upstream or local comment-list
   omission.
-  A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
+  A non-`None` `max_cell_chars` on a docx, html, or msg row is a `ValueError`;
   the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
   marshalling runs under the GIL, while zero is refused core-side after the

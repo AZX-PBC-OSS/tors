@@ -9538,8 +9538,8 @@ Document-format extraction: PDF, the office and text formats (doc/docx, xls/xlsx
 ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), and HTML, converted to GitHub-Flavored
 Markdown or plain text, one GIL-released native pass per call, the same discipline as
 every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
-probe serves the office/html families' parse trees — the structure surface for
-docx/xlsx/html; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
+probe serves the office/html/msg families' parse trees — the structure surface for
+docx/xlsx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`page_images`](#torsdocumentspage_images), and
@@ -11063,7 +11063,8 @@ The structure surface: one report whose resolved
 `format` discriminates and whose `payload` is exactly one of
 [`DocxStructure`](#torsdocumentsdocxstructure) /
 [`XlsxStructure`](#torsdocumentsxlsxstructure) /
-[`HtmlStructure`](#torsdocumentshtmlstructure) — narrow with
+[`HtmlStructure`](#torsdocumentshtmlstructure) /
+[`MsgStructure`](#torsdocumentsmsgstructure) — narrow with
 `isinstance(report.payload, ...)`. The full routing table, refusal
 families, and per-format disclosures are the [Document structure
 section](documents.md#document-structure) of
@@ -11095,13 +11096,21 @@ section](documents.md#document-structure) of
   ranges and url/title, table grids with row/col/spans/header cells; the
   conversion output is discarded. Declared image dimensions are NOT
   served (the collector drops img attributes — the disclosed v1 gap).
+- **msg**: the crate's own Outlook `.msg` reader — the sender and the
+  To/Cc/Bcc recipients (an SMTP address preferred over an X.500 DN, the
+  directory named by `address_type`), subject, message class, internet
+  message id, in-reply-to, `sent_at` and `received_at` kept apart, and
+  every body part raw (`body_format` names the part conversion renders;
+  `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message, which v1
+  does not de-encapsulate). Attachments are metadata only — the payload
+  stream's declared size, never its bytes.
 
 Entries carry container anchors, never boxes — no coordinates anywhere
 (the coordinate surfaces are `page_geometry`/`page_tables`/`page_layout`).
 Every refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv)
 refuses on EVERY backend with a format-level `ValueError` fired before
 any read; the served office rows refuse `backend="anydoc"` as a
-capability; html's forced backends are conversion's own
+capability; html's and msg's forced backends are conversion's own
 `UnsupportedBackend` pair; an OLE container under the Excel kind refuses
 with the legacy-xls-or-encrypted-xlsx union message. There is NO
 `password=` parameter: no served format accepts one. An explicit
@@ -11114,7 +11123,10 @@ and cells, html nodes and their grid cells) that truncates with
 `entries_truncated` (the kept prefix keeps the reading-order invariants;
 on xlsx, metadata is marshalled in Phase 1 before cells in Phase 2 so
 normal-sized metadata survives cell-count truncation while hostile
-metadata counts stay bounded), never refusing.
+metadata counts stay bounded), never refusing. The msg row's own caps
+are separate and smaller (2,048 recipients, 2,048 attachments, 32
+`unreadable_parts`); a resource-safety refusal fails the call there
+instead of truncating.
 `max_cell_chars=` bounds each emitted file-controlled variable-length xlsx
 text field (worksheet names, declared dimensions, worksheet damage notices,
 merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part names,
@@ -11133,7 +11145,7 @@ flag (`value_truncated`, `formula_truncated`, or `text_truncated`), any cap
 or budget stop sets `text_truncated` on the payload (and omitting sheets,
 cells, or metadata entries sets `entries_truncated`, plus
 `XlsxSheet.comments_truncated` if a sheet's comment list stopped early),
-and a non-`None` cap on a docx or html row is a `ValueError` (never
+and a non-`None` cap on a docx, html, or msg row is a `ValueError` (never
 silently ignored). A number-format code past 255 scalar values is omitted
 and reported on `number_format_omitted`, never truncated mid-token.
 `format=` is trusted and never re-sniffed — the fix-it is
@@ -11199,10 +11211,10 @@ The `document_structure` report: the resolved format's name plus exactly
 one per-format payload (the compile-time one-of is the core's enum). `==`
 is structural (both fields). Attributes: `format: str` (the resolved
 format's vocabulary name — the same spelling the refusals use, provenance
-only) and `payload: DocxStructure | XlsxStructure | HtmlStructure` (a
-fresh native object per access, structurally equal to its siblings;
-`isinstance` is the narrowing — a `format` string cannot narrow it
-statically).
+only) and `payload: DocxStructure | XlsxStructure | HtmlStructure |
+MsgStructure` (a fresh native object per access, structurally equal to
+its siblings; `isinstance` is the narrowing — a `format` string cannot
+narrow it statically).
 
 ## `tors.documents.DocxStructure`
 
@@ -11440,6 +11452,47 @@ verbatim href, the `title` attribute). A link's enclosing section is the
 nearest GROUP ancestor (walk `parent`); headings have no children — a
 heading CREATES a Group sibling — and a link on a heading lives on the
 Heading node itself.
+
+## `tors.documents.MsgStructure`
+
+The msg payload: the crate's own Outlook `.msg` reader over the MESSAGE's
+MAPI properties. `==` is structural (all seventeen fields). Attributes:
+`sender: MsgPerson | None`, `to: list[MsgPerson]`, `cc: list[MsgPerson]`,
+`bcc: list[MsgPerson]` (the `PidTagRecipientType` partition), `subject:
+str | None`, `message_class: str | None`, `sent_at: str | None`
+(`PidTagClientSubmitTime`) and `received_at: str | None`
+(`PidTagMessageDeliveryTime`) as separate RFC 3339 UTC fields,
+`message_id: str | None`, `in_reply_to: str | None`, `body_format: str`
+(`"html" | "rtf" | "plain" | "none"` — the part the conversion lane
+renders), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
+None` (the raw decoded `PR_HTML`; `None` for an MS-OXRTFEX `\fromhtml1`
+message, whose HTML v1 does not de-encapsulate), `has_rtf: bool`,
+`attachments: list[MsgAttachment]` (metadata only), `unreadable_parts:
+list[str]` (independent metadata losses — an unassigned codepage, an
+unrepresentable FILETIME, a missing value or payload stream, a recipient
+without a usable type — capped at 32), and `entries_truncated: bool`
+(true when the 2,048-recipient, 2,048-attachment, or 32-part cap was hit;
+never set for a resource-safety refusal, which fails the call).
+
+## `tors.documents.MsgPerson`
+
+One message address; `==` is structural (all three fields). Attributes:
+`name: str | None` (the display name), `address: str | None` (an SMTP
+spelling wins over an X.500 DN), `address_type: str | None` (`"SMTP"`
+when the address came from an SMTP property; otherwise the message's own
+`PidTagAddressType`, e.g. `"EX"` for an X.500 DN).
+
+## `tors.documents.MsgAttachment`
+
+One attachment's metadata — the payload bytes never cross this surface;
+`==` is structural (all seven fields). Attributes: `index: int` (the
+message's own attachment number), `filename: str | None` (long over short
+over display name, NUL-stripped — UNTRUSTED, the message chooses it),
+`mime_type: str | None`, `content_id: str | None`, `size_bytes: int |
+None` (the payload stream's declared length, never read), `method: str`
+(`"by_value" | "embedded_msg" | "reference" | "ole" | "other"`, a
+depth-0 embedded `.msg` reporting `"embedded_msg"`), `is_inline: bool`
+(`content_id` present).
 
 ## `tors.documents.PageGeometry`
 
