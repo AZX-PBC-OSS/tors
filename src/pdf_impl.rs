@@ -51,7 +51,10 @@
 //! The page-subset conversion (`markdown_pages`) joins per-page markdown
 //! with pdf_oxide's own inter-page separator, measured: `to_markdown_all`
 //! is that join, so a full document range selected through `pages=`
-//! reproduces the whole-document conversion byte-for-byte.
+//! reproduces the whole-document conversion byte-for-byte. Its sibling
+//! `page_markdown` serves the same per-page conversions as a list instead of
+//! a join: one open, one parse, and no guessing where a page ends from a
+//! separator a page's own content may contain.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
 //!
@@ -4016,6 +4019,30 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
     Ok(())
 }
 
+/// A `pages=` selection resolved against the open document: normalized into
+/// document order ([`normalize_selection`]) and range-checked against the
+/// counted page tree ([`validate_selection_range`]). Shared by both markdown
+/// surfaces so their selection contract cannot drift; the shape half runs
+/// before the count, preserving the byte-pinned refusal precedence.
+fn selected_pages(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, PagesError> {
+    let selected = normalize_selection(pages)?;
+    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    validate_selection_range(&selected, count)?;
+    Ok(selected)
+}
+
+/// One selected page's GFM markdown: the per-page conversion both markdown
+/// surfaces make ([`markdown_pages`] joins the results, [`page_markdown`]
+/// returns them). The error mapping lives here so the two cannot report
+/// different failures for the same page.
+fn page_markdown_at(
+    doc: &PdfDocument,
+    page: usize,
+    options: &ConversionOptions,
+) -> Result<String, PagesError> {
+    doc.to_markdown(page, options).map_err(PagesError::Pdf)
+}
+
 /// Convert in-memory PDF bytes to markdown over a page subset. `None` is
 /// the whole document (`to_markdown_all`); `Some(pages)`: normalized
 /// here (sorted, deduped) into document order, so a Rust caller's
@@ -4048,19 +4075,74 @@ fn markdown_pages_pass(
 ) -> Result<String, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let options = ConversionOptions::default();
-    let Some(selected) = pages else {
+    let Some(pages) = pages else {
         let _ = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
-    let selected = normalize_selection(selected)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    validate_selection_range(&selected, count)?;
+    let selected = selected_pages(&doc, pages)?;
     let mut out = String::new();
     for (position, page) in selected.iter().enumerate() {
         if position > 0 {
             out.push_str(PAGE_SEPARATOR);
         }
-        out.push_str(&doc.to_markdown(*page, &options).map_err(PagesError::Pdf)?);
+        out.push_str(&page_markdown_at(&doc, *page, &options)?);
+    }
+    Ok(out)
+}
+
+/// Convert in-memory PDF bytes to one GFM markdown string per selected page,
+/// in document order: the per-page surface whose join is
+/// [`markdown_pages`]' output. One open and one parse serve every selected
+/// page, so a caller that needs each page separately pays the same document
+/// cost once instead of reopening it per page (the repeated-open loop), and
+/// needs no assumption that [`PAGE_SEPARATOR`] never occurs inside a page's
+/// own markdown (a literal `---` line does).
+///
+/// `None` is the whole document: the result is parallel to the page count,
+/// one string per physical page (`[]` for a zero-page document), and a blank
+/// or image-only page stays `""` at its own index rather than being omitted.
+/// `Some(pages)` is normalized exactly as [`markdown_pages`] normalizes it
+/// (sorted, deduped, document order) and the result is parallel to that
+/// normalized selection, so a caller can skip a page it cannot read (a scan)
+/// without shifting every later page's index. Every selection refusal is
+/// [`PagesError::Pages`]; the byte-for-byte join oracle is
+/// `page_markdown(bytes, pages, password)?.join(PAGE_SEPARATOR)` ==
+/// `markdown_pages(bytes, pages, password)?`.
+///
+/// The whole pass runs under [`with_depth_headroom`], like every entry point.
+pub fn page_markdown(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let selected = pages.map(<[usize]>::to_vec);
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || page_markdown_pass(bytes, selected.as_deref(), password.as_deref()),
+        PagesError::Pdf,
+    )
+}
+
+/// The pass [`page_markdown`] runs under [`with_depth_headroom`], its own fn
+/// for [`markdown_pages_pass`]'s reason: the public signature stays
+/// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
+/// selections.
+fn page_markdown_pass(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let doc = open(bytes, password).map_err(PagesError::Pdf)?;
+    let options = ConversionOptions::default();
+    let selected = match pages {
+        Some(pages) => selected_pages(&doc, pages)?,
+        // The whole document: the index list is bounded by MAX_PAGES (400 KiB
+        // of usize at the cap), a fraction of the per-page output it feeds.
+        None => (0..checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
+    };
+    let mut out = Vec::with_capacity(selected.len());
+    for page in selected {
+        out.push(page_markdown_at(&doc, page, &options)?);
     }
     Ok(out)
 }
@@ -4130,6 +4212,34 @@ mod tests {
         ])
     }
 
+    /// The mixed document an OCR-routing caller sees: born-digital text on
+    /// page 0, an image-only XObject page on page 1 (a 64x64 grayscale
+    /// raster, no text operators: the scanned shape, not a blank page).
+    fn text_then_scanned_pdf() -> Vec<u8> {
+        let text = content_stream("born-digital line");
+        let text_stream = {
+            let mut v = format!("<< /Length {} >>\nstream\n", text.len()).into_bytes();
+            v.extend_from_slice(&text);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+        let mut image = b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4096 >>\nstream\n"
+            .to_vec();
+        image.extend_from_slice(&[0u8; 4096]);
+        image.extend_from_slice(b"\nendstream");
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &text_stream,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 7 0 R >> >> /Contents 8 0 R >>",
+            &image,
+            b"<< /Length 27 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
+        ])
+    }
+
     #[test]
     fn a_full_page_range_reproduces_the_whole_document_byte_for_byte() {
         let bytes = two_page_pdf("Alpha page text", "Beta page text");
@@ -4182,6 +4292,131 @@ mod tests {
             markdown_pages(bytes, Some(&[1, 1, 1]), None).unwrap(),
             only_second
         );
+    }
+
+    /// The per-page surface's exact join oracle: whatever the selection
+    /// spelling (whole document, one page, unsorted, duplicated), the list
+    /// joins with [`PAGE_SEPARATOR`] back to the byte-identical
+    /// `markdown_pages` answer, and the whole document is parallel to the
+    /// page count.
+    #[test]
+    fn page_markdown_joins_byte_for_byte_to_the_whole_document_conversion() {
+        let bytes = two_page_pdf("Alpha page text", "Beta page text");
+        let selections: [Option<&[usize]>; 5] = [
+            None,
+            Some(&[0, 1]),
+            Some(&[1, 0]),
+            Some(&[0, 0, 1, 1]),
+            Some(&[1]),
+        ];
+        for selection in selections {
+            let pages = page_markdown(bytes.clone(), selection, None).unwrap();
+            assert_eq!(
+                pages.join(PAGE_SEPARATOR),
+                markdown_pages(bytes.clone(), selection, None).unwrap(),
+                "selection {selection:?}"
+            );
+        }
+        let whole = page_markdown(bytes, None, None).unwrap();
+        assert_eq!(whole.len(), 2, "one entry per physical page");
+        assert!(whole[0].contains("Alpha page text"));
+        assert!(whole[1].contains("Beta page text"));
+    }
+
+    /// A page whose own markdown is a literal `---` line stays one page:
+    /// the page boundary is the list position, so a rule a page's content
+    /// carries is content, never a boundary.
+    #[test]
+    fn page_markdown_keeps_a_literal_separator_line_inside_its_page() {
+        let bytes = two_page_pdf("Alpha page text", "---");
+        let pages = page_markdown(bytes.clone(), None, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[1].lines().collect::<Vec<_>>(), vec!["---"]);
+        assert_eq!(
+            pages.join(PAGE_SEPARATOR),
+            markdown_pages(bytes, None, None).unwrap()
+        );
+    }
+
+    /// A zero-page document has no pages to convert: the per-page answer is
+    /// the empty list (the joined form the empty string), not an error.
+    #[test]
+    fn page_markdown_of_a_zero_page_document_is_empty() {
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert_eq!(
+            page_markdown(bytes.clone(), None, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(markdown_pages(bytes, None, None).unwrap(), "");
+    }
+
+    /// Contentless blank and image-only XObject pages stay `""` at their
+    /// own index (never omitted), and selecting the born-digital page alone
+    /// skips the scan cleanly: the selection is a page-index set, not a
+    /// join whose positions shift.
+    #[test]
+    fn page_markdown_preserves_empty_pages_and_can_skip_a_scanned_one() {
+        let blank = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        assert_eq!(
+            page_markdown(blank.clone(), None, None).unwrap(),
+            vec![String::new()]
+        );
+        assert_eq!(markdown_pages(blank, None, None).unwrap(), "");
+
+        let mixed = text_then_scanned_pdf();
+        let pages = page_markdown(mixed.clone(), None, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("born-digital line"));
+        assert_eq!(pages[1], "");
+        assert_eq!(
+            pages.join(PAGE_SEPARATOR),
+            markdown_pages(mixed.clone(), None, None).unwrap()
+        );
+        let only_text = page_markdown(mixed.clone(), Some(&[0]), None).unwrap();
+        assert_eq!(only_text, vec![pages[0].clone()]);
+        assert_eq!(
+            only_text.join(PAGE_SEPARATOR),
+            markdown_pages(mixed, Some(&[0]), None).unwrap()
+        );
+    }
+
+    /// The encrypted door governs the per-page surface unchanged: a locked
+    /// document refuses, a wrong password refuses in its own words, and the
+    /// right password unlocks into the contentless page's empty string.
+    #[test]
+    fn page_markdown_keeps_the_fail_closed_encryption_door() {
+        let locked = encrypted_pdf("torque", "owner-pw");
+        assert!(matches!(
+            page_markdown(locked.clone(), None, None),
+            Err(PagesError::Pdf(PdfError::EncryptedPdf))
+        ));
+        let err = page_markdown(locked.clone(), None, Some("not-the-password")).unwrap_err();
+        assert!(err.to_string().contains("did not unlock"), "{err}");
+        assert_eq!(
+            page_markdown(locked, None, Some("torque")).unwrap(),
+            vec![String::new()]
+        );
+    }
+
+    /// The selection refusals are the same bytes as `markdown_pages`': one
+    /// shared normalization owns them, so the per-page surface cannot drift
+    /// into its own wording or precedence.
+    #[test]
+    fn page_markdown_reports_the_shared_selection_refusals() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        for selection in [Vec::new(), vec![2]] {
+            let per_page = page_markdown(bytes.clone(), Some(&selection), None).unwrap_err();
+            let joined = markdown_pages(bytes.clone(), Some(&selection), None).unwrap_err();
+            assert!(matches!(per_page, PagesError::Pages(_)), "{per_page:?}");
+            assert_eq!(per_page.to_string(), joined.to_string());
+        }
     }
 
     #[test]
@@ -10386,8 +10621,12 @@ mod tests {
             );
             assert!(link_uris(pdf.clone(), None).is_err(), "{label}: link_uris");
             assert!(
-                markdown_pages(pdf, None, None).is_err(),
+                markdown_pages(pdf.clone(), None, None).is_err(),
                 "{label}: markdown_pages"
+            );
+            assert!(
+                page_markdown(pdf, None, None).is_err(),
+                "{label}: page_markdown"
             );
         }
     }

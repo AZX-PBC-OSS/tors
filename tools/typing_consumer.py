@@ -109,6 +109,25 @@ extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
 assert extracted.title == plain
 assert extracted.markdown == markdown
 
+# The per-page PDF markdown surface (sync and async): one string per page,
+# the output `to_markdown` would join with "\n---\n\n". A one-page PDF with
+# a single text line is enough to spell the typed shape.
+pdf_page = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
+    b" /MediaBox [0 0 612 792] /Contents 5 0 R >>\nendobj\n"
+    b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+    b"5 0 obj\n<< /Length 39 >>\nstream\nBT /F1 12 Tf 50 700 Td (Page one) Tj ET\n"
+    b"endstream\nendobj\n"
+    b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+    b"0000000115 00000 n \n0000000241 00000 n \n0000000311 00000 n \n"
+    b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n400\n%%EOF\n"
+)
+page_strings: list[str] = tors.documents.pdf_page_markdown(data=pdf_page)
+assert len(page_strings) == 1 and "Page one" in page_strings[0]
+
 
 async def _consume_aio() -> None:
     aio_fmt, aio_markdown = await tors.documents.aio.to_markdown(
@@ -121,6 +140,9 @@ async def _consume_aio() -> None:
     )
     assert aio_extracted.title == await tors.documents.aio.html_title(data=page) == plain
     assert aio_extracted == extracted
+
+    aio_page_strings: list[str] = await tors.documents.aio.pdf_page_markdown(data=pdf_page)
+    assert aio_page_strings == page_strings
 
 
 asyncio.run(_consume_aio())

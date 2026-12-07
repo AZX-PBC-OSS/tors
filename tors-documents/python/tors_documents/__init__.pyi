@@ -988,6 +988,31 @@ def pdf_page_labels(
     (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
 
+def pdf_page_markdown(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = ...,
+    pages: int | list[int] | tuple[int, int] | None = None,
+    max_bytes: int | None = None,
+) -> list[str]:
+    """One GFM markdown string per selected page, from one open and one
+    parse: the per-page sibling of ``to_markdown``, whose output is this
+    list joined with ``"\n---\n\n"`` byte-for-byte. ``pages=None`` is
+    every physical page in document order (blank and scanned pages stay
+    ``""`` at their own index; a zero-page PDF is ``[]``); ``pages=``
+    normalizes exactly as ``to_markdown``'s does (sorted, deduped into
+    document order), and the result is parallel to that normalized
+    selection, so a page can be skipped without shifting later indices.
+    ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
+    is a capability refusal: its PDF surface is the ``to_markdown``/
+    ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
+    (the fail-closed door governs unchanged); an explicit ``max_bytes=``
+    binds before the read, ``None`` leaves the lane unmetered. Runs
+    GIL-free. ⚠ A malformed PDF can crash the process (uncatchable native
+    stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
+    (docs/documents.md, SECURITY.md)."""
+
 def pdf_security(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,
