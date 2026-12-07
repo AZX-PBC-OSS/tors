@@ -632,6 +632,8 @@ pub mod pipeline_impl;
 pub mod random_impl;
 #[cfg(feature = "full")]
 pub mod rank_fusion_impl;
+#[cfg(feature = "documents")]
+mod xlsx_temporal;
 // The declarative redaction engine (`tors.CompiledRedactor`,
 // `tors.CompiledKeyMatcher`): built on the redaction family's already-
 // direct `aho-corasick`/`memchr` deps and its validators, so it rides on
