@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.4](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.3...v0.23.4) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** bump serde_json to 1.0.157 (RUSTSEC-2026-0649/0650) and enforce lock/cooldown gates ([#310](https://github.com/AZX-PBC-OSS/tors/issues/310)) ([2fb9ba5](https://github.com/AZX-PBC-OSS/tors/commit/2fb9ba555949c1b1e4ddb4c3345a5048f5c2d46d))
+
 ## [0.23.3](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.2...v0.23.3) (2026-12-07)
 
 

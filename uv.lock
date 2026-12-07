@@ -1427,7 +1427,7 @@ wheels = [
 
 [[package]]
 name = "tors"
-version = "0.23.3"
+version = "0.23.4"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1485,7 +1485,7 @@ docs = [
 
 [[package]]
 name = "tors-documents"
-version = "0.23.3"
+version = "0.23.4"
 source = { editable = "tors-documents" }
 
 [[package]]
