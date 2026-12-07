@@ -128,6 +128,34 @@ pdf_page = (
 page_strings: list[str] = tors.documents.pdf_page_markdown(data=pdf_page)
 assert len(page_strings) == 1 and "Page one" in page_strings[0]
 
+# Every `pages=` union arm and optional keyword, on the 1-page fixture:
+# (0, 1) is a half-open range selecting page 0, so every arm yields the
+# same single-page list.
+page_by_int: list[str] = tors.documents.pdf_page_markdown(data=pdf_page, pages=0)
+page_by_list: list[str] = tors.documents.pdf_page_markdown(data=pdf_page, pages=[0])
+page_by_range: list[str] = tors.documents.pdf_page_markdown(data=pdf_page, pages=(0, 1))
+page_all_kwargs: list[str] = tors.documents.pdf_page_markdown(
+    data=pdf_page,
+    password=None,
+    backend="oxide",
+    max_bytes=len(pdf_page) + 1,
+)
+page_oxide_enum: list[str] = tors.documents.pdf_page_markdown(
+    data=pdf_page, backend=tors.documents.Backend.OXIDE
+)
+page_none_kwargs: list[str] = tors.documents.pdf_page_markdown(
+    data=pdf_page, pages=None, password=None, max_bytes=None
+)
+assert (
+    page_by_int
+    == page_by_list
+    == page_by_range
+    == page_all_kwargs
+    == page_oxide_enum
+    == page_none_kwargs
+    == page_strings
+)
+
 
 async def _consume_aio() -> None:
     aio_fmt, aio_markdown = await tors.documents.aio.to_markdown(
@@ -143,6 +171,36 @@ async def _consume_aio() -> None:
 
     aio_page_strings: list[str] = await tors.documents.aio.pdf_page_markdown(data=pdf_page)
     assert aio_page_strings == page_strings
+
+    # The remaining `pages=` arms and optional keywords, mirroring the sync
+    # consumer above.
+    aio_pages_by_int: list[str] = await tors.documents.aio.pdf_page_markdown(
+        data=pdf_page, pages=0
+    )
+    aio_pages_by_list: list[str] = await tors.documents.aio.pdf_page_markdown(
+        data=pdf_page, pages=[0]
+    )
+    aio_pages_by_range: list[str] = await tors.documents.aio.pdf_page_markdown(
+        data=pdf_page,
+        pages=(0, 1),
+        password=None,
+        backend="oxide",
+        max_bytes=len(pdf_page) + 1,
+    )
+    aio_pages_none_kwargs: list[str] = await tors.documents.aio.pdf_page_markdown(
+        data=pdf_page,
+        pages=None,
+        password=None,
+        backend=tors.documents.Backend.OXIDE,
+        max_bytes=None,
+    )
+    assert (
+        aio_pages_by_int
+        == aio_pages_by_list
+        == aio_pages_by_range
+        == aio_pages_none_kwargs
+        == page_strings
+    )
 
 
 asyncio.run(_consume_aio())

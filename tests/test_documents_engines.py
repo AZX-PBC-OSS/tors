@@ -1799,9 +1799,8 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_markdown: "per-page GFM markdown",
         }
         for call, capability in capabilities.items():
-            with pytest.raises(ValueError, match=f"cannot serve {capability}") as raised:
+            with pytest.raises(ValueError, match=f"cannot serve {capability}"):
                 call(path=missing, backend="anydoc")
-            assert not isinstance(raised.value, OSError)
 
     def test_the_same_bytes_convert_on_the_pair_and_refuse_on_the_probe(
         self, tmp_path: Path

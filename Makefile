@@ -159,13 +159,17 @@ dev:
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
 # `redaction,utf16` the lean WASM-safe graph), plus the lean graph's crate
-# and clock invariants, and ruff over the Python side (tests/, tools/,
-# python/; config in pyproject.toml, the dev-group ruff runs it).
+# and clock invariants, a compile check over the fuzz crate's binaries (the
+# two pdf_oxide-excluded harnesses are deliberately absent from every run
+# list, so this is the only gate that keeps them building against tors-core),
+# and ruff over the Python side (tests/, tools/, python/; config in
+# pyproject.toml, the dev-group ruff runs it).
 lint: check-version
 	cargo fmt --check
 	cargo fmt --check --manifest-path tors-documents/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
 	cargo fmt --check --manifest-path tors-wasm/Cargo.toml
+	cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings

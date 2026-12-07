@@ -242,15 +242,18 @@ def test_each_wheel_manifest_owns_the_optimized_unwinding_release_profile(
     assert re.search(r"^\s*panic\s*=", profile, re.MULTILINE) is None
 
 
-def test_ci_lint_runs_the_version_gate_used_by_make_lint() -> None:
+def _ci_lint_job() -> str:
+    """The ci.yml `lint` job's block: the PR gate `make lint` mirrors locally."""
     workflow = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    lint_job = re.split(
+    return re.split(
         r"\n  [a-z][a-z0-9-]*:\n",
         workflow.split("\n  lint:\n", 1)[1],
         maxsplit=1,
     )[0]
 
-    assert re.search(r"^\s+run: make check-version\s*$", lint_job, re.MULTILINE)
+
+def test_ci_lint_runs_the_version_gate_used_by_make_lint() -> None:
+    assert re.search(r"^\s+run: make check-version\s*$", _ci_lint_job(), re.MULTILINE)
 
 
 def test_make_wasm_test_matches_the_ci_lane() -> None:

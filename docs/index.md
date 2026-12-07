@@ -79,7 +79,8 @@ Worked, end-to-end pipelines composing several functions together:
 - [Ingesting a real document](recipe-ingest.md): arbitrary bytes to clean,
   chunked text.
 - [Evidence-grounded extraction with page coordinates](recipe-evidence.md):
-  bounding boxes, tables, page labels, security, and office/HTML structure.
+  bounding boxes, tables, page labels, per-page Markdown citations, security,
+  and office/HTML structure.
 - [A lightweight retrieval/reranking pipeline](recipe-retrieval.md): a
   small-corpus, no-embeddings search pipeline.
 - [Chunking threads and transcripts](recipe-transcripts.md): chat threads and

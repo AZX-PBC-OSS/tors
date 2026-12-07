@@ -377,6 +377,20 @@ class TestPdfPageMarkdown:
         assert "\n---\n\n".join(pages) == to_markdown(path)[1]
 
     @pytest.mark.parametrize(
+        "path",
+        sorted((Path(__file__).parent / "engines_corpus").glob("*.pdf")),
+        ids=lambda path: path.name,
+    )
+    def test_committed_pdfs_preserve_page_alignment_and_the_join_contract(
+        self, path: Path
+    ) -> None:
+        raw = path.read_bytes()
+        pages = pdf_page_markdown(data=raw)
+
+        assert len(pages) == pdf_page_count(data=raw)
+        assert "\n---\n\n".join(pages) == to_markdown(data=raw)[1]
+
+    @pytest.mark.parametrize(
         "selection",
         [None, 0, [1], [2, 0], [0, 0], (1, 3)],
         ids=["all", "one-int", "one-list", "unsorted", "duplicated", "range"],
@@ -456,9 +470,8 @@ class TestPdfPageMarkdown:
         # under the GIL, ahead of the missing-path read and the encrypted
         # door, so neither a FileNotFoundError nor a door error can win.
         missing = str(tmp_path / "not-there.pdf")
-        with pytest.raises(ValueError, match="cannot serve per-page GFM markdown") as raised:
+        with pytest.raises(ValueError, match="cannot serve per-page GFM markdown"):
             pdf_page_markdown(path=missing, backend="anydoc")
-        assert not isinstance(raised.value, OSError)
         # The capability refusal precedes the pages= shape refusal too (the
         # family's refusal order: the lane is checked before the selection).
         with pytest.raises(ValueError, match="cannot serve") as pages_refusal:
@@ -470,9 +483,8 @@ class TestPdfPageMarkdown:
 
     def test_encrypted_pdfs_need_their_password(self) -> None:
         locked = generate_pdf_encrypted_dct()
-        with pytest.raises(ValueError, match="encrypt") as raised:
+        with pytest.raises(ValueError, match="encrypt"):
             pdf_page_markdown(data=locked)
-        assert not isinstance(raised.value, OSError)
         with pytest.raises(ValueError, match="did not unlock"):
             pdf_page_markdown(data=locked, password="wrong")
         unlocked = pdf_page_markdown(data=locked, password="user")

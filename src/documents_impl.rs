@@ -361,7 +361,19 @@ impl std::fmt::Display for DocumentError {
     }
 }
 
-impl std::error::Error for DocumentError {}
+impl std::error::Error for DocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Io(io) => Some(io),
+            DocumentError::UnknownFormat(_)
+            | DocumentError::UnsupportedBackend { .. }
+            | DocumentError::Pages(_)
+            | DocumentError::ExcludeTags(_)
+            | DocumentError::NeedsOcr { .. }
+            | Convert(_) => None,
+        }
+    }
+}
 
 /// The engine a (format, backend) pair runs on. Derived, never stored: the
 /// routing table is one function, the single place the decision exists.
@@ -6319,6 +6331,33 @@ fn anydoc_error(err: AnydocError) -> DocumentError {
 mod tests {
 
     use super::*;
+
+    /// `DocumentError::Io` carries the underlying read failure as its
+    /// `Error::source()` (a Rust caller's anyhow/downcast chain sees the
+    /// real I/O error); the refusal variants are the failure themselves,
+    /// with nothing underneath.
+    #[test]
+    fn io_error_forwards_the_underlying_io_error_as_source() {
+        use std::error::Error as _;
+
+        let io_err = DocumentError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not-there.docx",
+        ));
+        let source = io_err
+            .source()
+            .expect("DocumentError::Io must expose the wrapped std::io::Error as source()");
+        assert!(
+            matches!(source.downcast_ref::<std::io::Error>(), Some(err) if err.kind() == std::io::ErrorKind::NotFound),
+            "source() must forward the wrapped std::io::Error"
+        );
+
+        let refusal = DocumentError::Pages("empty selection".into());
+        assert!(
+            refusal.source().is_none(),
+            "a selection refusal is the leaf error, with no underlying source"
+        );
+    }
 
     /// The polluted-head HTML fixture: title, style, and script all noise a
     /// web-page converter must not let into the body markdown, around a

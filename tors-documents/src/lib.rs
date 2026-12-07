@@ -6441,12 +6441,13 @@ fn input_document_error(err: InputError) -> DocumentError {
 
 /// The PDF family's detach-pass error: the engine's own `PdfError`, the
 /// `pages=` selection refusal kept distinct from it, or the input
-/// refusal. The distinctions are the point: `PdfError`'s only
-/// string-carrying variant renders as "Invalid PDF: {message}", and
-/// neither an input refusal nor a selection refusal was ever a statement
-/// about the document's bytes (a FIFO path or an oversized file was never
-/// read, let alone parsed; an out-of-range page index is the caller's
-/// argument), so "invalid PDF" about either would be a lie in the message.
+/// refusal. The distinctions are the point: only `PdfError::InvalidPdf`
+/// renders with the `"Invalid PDF: "` prefix (the other `PdfError`
+/// variants carry their own error shapes), and neither an input refusal nor
+/// a selection refusal was ever a statement about the document's bytes (a
+/// FIFO path or an oversized file was never read, let alone parsed; an
+/// out-of-range page index is the caller's argument), so "invalid PDF"
+/// about either would be a lie in the message.
 /// Each arm maps to its own `PyErr` after the GIL is reacquired.
 enum PdfLaneError {
     Pdf(tors::pdf_impl::PdfError),
