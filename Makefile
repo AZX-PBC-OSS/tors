@@ -268,10 +268,10 @@ fmt:
 # Requires cargo-deny on PATH
 # (`cargo install cargo-deny --locked`, ~1min).
 deny:
-	cargo deny check licenses advisories bans sources
-	cargo deny --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
-	cargo deny --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
-	cargo deny --manifest-path tors-wasm/Cargo.toml check licenses advisories bans sources
+	cargo deny --locked check licenses advisories bans sources
+	cargo deny --locked --manifest-path tors-documents/Cargo.toml check licenses advisories bans sources
+	cargo deny --locked --manifest-path fuzz/Cargo.toml check licenses advisories bans sources
+	cargo deny --locked --manifest-path tors-wasm/Cargo.toml check licenses advisories bans sources
 
 # The WASM lane. `wasm` is the single build command (the release profile and
 # its wasm-opt flags live in tors-wasm/Cargo.toml); requires wasm-pack on PATH

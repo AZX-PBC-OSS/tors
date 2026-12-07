@@ -107,6 +107,10 @@ docs = [
 
 [tool.uv]
 default-groups = ["dev"]
+# Enforce a minimum publish-age cooldown on routine Python resolutions so new
+# releases age before adoption. Override for an urgent security fix with
+# `uv lock --exclude-newer-package <pkg>=false` (or `UV_EXCLUDE_NEWER=false`).
+exclude-newer = "3 days"
 # The payload crate as a uv workspace member: `tors[documents]` (the extra
 # above) resolves it from THIS tree — never from an index — so `uv sync
 # --extra documents` builds and installs the extraction surface locally.

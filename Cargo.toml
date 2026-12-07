@@ -137,7 +137,7 @@ jsonschema = { version = "0.64", default-features = false, optional = true }
 # schema/`Value` boundary conversions speak). Already in the tree as
 # criterion's transitive, so the direct edge adds no new package — the same
 # precedent as aho-corasick and encoding_rs.
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 # The random-generation surface (`src/random_impl.rs`): `rand::rngs::SysRng`,
 # the per-call OS CSPRNG handle (backed by `getrandom`'s OS syscall) behind
 # the unseeded spelling of random_string/random_hex/random_b62/random_b64url/

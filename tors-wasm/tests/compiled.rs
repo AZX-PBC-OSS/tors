@@ -1044,6 +1044,16 @@ fn unknown_vocabulary_and_bad_values_fail_closed() {
 }
 
 #[test]
+fn deeply_nested_json_specs_fail_closed_at_parse_limit() {
+    // Pins the parser's recursion-depth boundary documented under `# Hostile specs`:
+    // inputs beyond serde_json's nesting cap are rejected as invalid JSON before
+    // spec conversion runs.
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert_err(Redactor::from_json(&deep), ErrorCode::InvalidJson);
+    assert_err(KeyMatcher::from_json(&deep), ErrorCode::InvalidJson);
+}
+
+#[test]
 fn an_empty_rules_array_is_the_identity() {
     let redactor = compiled(json!({"rules": []}));
     assert_eq!(redactor.scrub("unchanged").expect("a scan"), "unchanged");
