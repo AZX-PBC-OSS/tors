@@ -84,7 +84,7 @@ pub fn apply_pipeline(
     // story), before any identity short-circuit: a `TypeError` on a
     // non-`str` element must fire even when every transform step is off,
     // never silently pass through untouched.
-    let out = borrow_str_list(&texts, EmptyPolicy::Allow, |_items, borrowed| {
+    let out = borrow_str_list(&texts, EmptyPolicy::Allow, |borrowed| {
         if !nfd
             && !lowercase
             && !strip_accents

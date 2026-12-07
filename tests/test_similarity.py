@@ -75,6 +75,15 @@ Argument-boundary pins (measured, difflib's messages in mind):
   NaN or infinity; a huge-but-finite budget is legal and saturates to
   unbounded (identical results to the default); non-numeric values
   raise ``TypeError``.
+- ``possibilities`` (``get_close_matches``): accepts any ``Iterable[str]``
+  (exact ``list``/``tuple``, ``set``, ``frozenset``, ``dict``/views,
+  generators, custom iterables, and ``list``/``tuple`` subclasses honoring
+  custom ``__iter__``); ``str``, ``bytes``, and ``bytearray`` (including
+  subclasses) raise ``TypeError``; elements are validated lazily as
+  pulled; non-exact-``list``/non-exact-``tuple`` iterables abort with a
+  generic ``ValueError`` past the batch-size backstop, while already-
+  materialized exact ``list`` and ``tuple`` inputs are exempt from that
+  cap.
 """
 
 from __future__ import annotations
@@ -86,6 +95,8 @@ import itertools
 import keyword
 import random
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Iterable, Iterator
 
 import pytest
@@ -689,11 +700,9 @@ class TestGetCloseMatches:
         ):
             get_close_matches("ab", ["abc"], deadline_ms=bad)
 
-    def test_non_str_word_or_possibilities_raise_type_error(self) -> None:
-        """``word`` must be ``str`` and ``possibilities`` an iterable of ``str``
-        (bare ``str`` / ``bytes`` / ``bytearray`` are rejected up front to prevent
-        silent character splitting or empty-bytes no-ops)."""
-        bad_calls = [
+    @pytest.mark.parametrize(
+        "bad_call",
+        [
             lambda: get_close_matches(123, ["abc"]),  # type: ignore[arg-type]
             lambda: get_close_matches(None, ["abc"]),  # type: ignore[arg-type]
             lambda: get_close_matches("ab", "abc"),
@@ -708,10 +717,59 @@ class TestGetCloseMatches:
             lambda: get_close_matches("ab", ("a", 1)),  # type: ignore[arg-type]
             lambda: get_close_matches("ab", {"a", 1}),  # type: ignore[arg-type]
             lambda: get_close_matches("ab", (x for x in ["a", 1])),  # type: ignore[arg-type]
-        ]
-        for bad_call in bad_calls:
+        ],
+        ids=[
+            "int-word",
+            "none-word",
+            "bare-str",
+            "empty-str",
+            "bare-bytes",
+            "empty-bytes",
+            "bare-bytearray",
+            "empty-bytearray",
+            "none-possibilities",
+            "int-possibilities",
+            "non-str-in-list",
+            "non-str-in-tuple",
+            "non-str-in-set",
+            "non-str-in-generator",
+        ],
+    )
+    def test_non_str_word_or_possibilities_raise_type_error(
+        self, bad_call: Callable[[], object]
+    ) -> None:
+        """``word`` must be ``str`` and ``possibilities`` an iterable of ``str``
+        (``str`` / ``bytes`` / ``bytearray`` are rejected up front to prevent
+        silent character splitting or empty-bytes no-ops)."""
+        with pytest.raises(TypeError):
+            bad_call()
+
+    def test_str_bytes_bytearray_subclasses_raise_type_error(self) -> None:
+        """Subclasses of ``str``, ``bytes``, and ``bytearray`` (even a ``str``
+        subclass overriding ``__iter__``) are rejected up front via instance
+        checks rather than exact-type checks."""
+
+        class StrSub(str):
+            pass
+
+        class IterStrSub(str):
+            def __iter__(self) -> Iterator[str]:
+                yield "apple"
+
+        class BytesSub(bytes):
+            pass
+
+        class ByteArraySub(bytearray):
+            pass
+
+        for bad in (
+            StrSub("apple"),
+            IterStrSub("apple"),
+            BytesSub(b"apple"),
+            ByteArraySub(b"apple"),
+        ):
             with pytest.raises(TypeError):
-                bad_call()
+                get_close_matches("appel", bad)  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
         "make_possibilities",
@@ -819,9 +877,58 @@ class TestGetCloseMatches:
         with pytest.raises(UnicodeEncodeError):
             get_close_matches("ab", (s for s in ("ac", "\ud800")))
 
-    def test_unbounded_string_iterator_raises_value_error(self) -> None:
-        with pytest.raises(ValueError, match="too many items"):
-            get_close_matches("ab", itertools.repeat("abc"))
+    def test_generic_iterable_cap_boundary_and_exact_list_tuple_exemption(self) -> None:
+        """Pin both sides of the generic-iterable batch cap and the exact
+        ``list``/``tuple`` exemption: a finite generic iterable at the cap
+        succeeds, cap + 1 aborts with a generic ``ValueError`` (no numeric cap
+        value leaked, and no false "unbounded" claim), while already-
+        materialized exact ``list`` and ``tuple`` inputs of the same size are
+        accepted."""
+        cap = 1_000_000
+        assert get_close_matches("ab", itertools.repeat("z", cap), cutoff=1.0) == []
+
+        with pytest.raises(ValueError, match="too many items") as excinfo:
+            get_close_matches("ab", itertools.repeat("z", cap + 1), cutoff=1.0)
+        message = str(excinfo.value)
+        assert "1000000" not in message
+        assert "1_000_000" not in message
+        assert "unbounded" not in message.lower()
+
+        assert get_close_matches("ab", ["z"] * (cap + 1), cutoff=1.0) == []
+        assert get_close_matches("ab", ("z",) * (cap + 1), cutoff=1.0) == []
+
+    def test_endless_string_iterator_aborts_with_value_error_in_subprocess(self) -> None:
+        """An endless iterator aborts cleanly with ``ValueError``; run in a
+        disposable subprocess so a cap regression fails on timeout instead of
+        hanging or OOMing the pytest worker."""
+        probe = (
+            "import itertools, tors\n"
+            "try:\n"
+            "    tors.get_close_matches('ab', itertools.repeat('abc'))\n"
+            "except ValueError as exc:\n"
+            "    print('REFUSED ' + str(exc))\n"
+            "else:\n"
+            "    print('RETURNED')\n"
+            "    raise SystemExit(3)\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "get_close_matches consumed an endless iterator until the 60s "
+                "timeout: the generic-iterable walk is unbounded"
+            )
+        assert proc.returncode == 0, f"the probe child failed: {proc.stderr[-800:]}"
+        head, _, message = proc.stdout.strip().partition(" ")
+        assert head == "REFUSED", proc.stdout
+        assert "too many items" in message
+        assert "1000000" not in message
+        assert "1_000_000" not in message
 
     def test_aio_accepts_non_list_iterables(self) -> None:
         result = asyncio.run(

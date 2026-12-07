@@ -1,12 +1,11 @@
 """The typed-surface consumer scratch: the calls a real integrator spells,
-fully annotated. Pyright checks this file in strict mode (ci.yml's lint
-job) so a stub regression — a wrong annotation, a lost overload, a broken
-type import — fails CI instead of the consumer's build. The example calls
-are the docs' own examples, with their real outputs asserted; the runtime
-behavior itself is pinned by the test suite (tests/test_docs_examples.py
-for the doc literals, tests/test_pyi_drift.py for stub-vs-runtime
-signatures, which is also where default-value drift is caught — a type
-checker cannot see a default's value)."""
+fully annotated. Pyright checks this file statically in strict mode (ci.yml's
+lint job) — CI does not execute it — so a stub regression (a wrong annotation,
+a lost overload, a broken type import) fails CI instead of the consumer's
+build. The example calls mirror the docs' examples; runtime behavior itself is
+pinned by the test suite (tests/test_docs_examples.py for the doc literals,
+tests/test_pyi_drift.py for stub-vs-runtime signatures, which is also where
+default-value drift is caught — a type checker cannot see a default's value)."""
 
 from __future__ import annotations
 

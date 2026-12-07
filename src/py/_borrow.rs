@@ -1,7 +1,9 @@
 //! The pyo3 layer's shared argument walks and argument validators, the
 //! code every list/dict-taking binding repeated per file until it had one
 //! home: the GIL-held collect-handles-then-borrow walks (`&str` lists,
-//! `&[u8]` lists, `&str` dict pairs), the single-argument str-in
+//! `&str` iterables — pinning strong `PyString` refs for generator-yielded
+//! strings that no outer container holds — `&[u8]` lists, `&str` dict pairs),
+//! the single-argument str-in
 //! conversion, the `[0.0, 1.0]` closed-interval check, the chunkers'
 //! count/overlap triple, the `TimeoutError` construction, and the
 //! surrogate-safe str-in boundary ([`SurrogateSafeStr`],
@@ -38,7 +40,6 @@ use pyo3::types::{
 /// `find_patterns` contract), a candidate/corpus/texts walk allows one
 /// (an empty candidate scores `0.0` unless the query is empty too,
 /// difflib's own behavior; an empty document is simply a document).
-#[derive(Clone, Copy)]
 pub(crate) enum EmptyPolicy {
     /// An empty entry raises `ValueError("empty pattern")`.
     Refuse,
@@ -50,22 +51,21 @@ pub(crate) enum EmptyPolicy {
 /// `tf_idf`/`bm25_rank`'s corpus, `grounding_report`'s sources, and
 /// `apply_pipeline`'s texts: collect the item handles, borrow each
 /// entry's UTF-8 (the standard str-in class), optionally refuse an empty
-/// entry, then run `run` over the handles and the borrows while both are
-/// in scope.
+/// entry, then run `run` over the borrows while the handles are in scope.
 ///
-/// Soundness, the one place this story lives (each call site keeps a
-/// one-line pointer here): the borrows `run` receives point into the str
-/// objects' immutable UTF-8 buffers (for a non-ASCII object, the UTF-8
-/// copy pyo3 caches on the object at first extraction), valid for as
-/// long as the objects are referenced. The caller's list argument holds
-/// the objects and this walk's handle vector re-pins that for the
-/// compiler, so the borrows are readable everywhere inside `run`,
-/// including across a `py.detach` it performs. This is the same
-/// soundness argument as every str-in borrow in this crate.
+/// Soundness, the one place this story lives (each call site — and sibling
+/// walks such as [`borrow_str_iterable`] — keeps a pointer here): the
+/// borrows `run` receives point into the str objects' immutable UTF-8
+/// buffers (for a non-ASCII object, the UTF-8 copy pyo3 caches on the
+/// object at first extraction), valid for as long as the objects are
+/// referenced. The caller's list argument holds the objects and this walk's
+/// handle vector re-pins that for the compiler, so the borrows are readable
+/// everywhere inside `run`, including across a `py.detach` it performs.
+/// This is the same soundness argument as every str-in borrow in this crate.
 pub(crate) fn borrow_str_list<R>(
     list: &Bound<'_, PyList>,
     empty: EmptyPolicy,
-    run: impl FnOnce(&[Bound<'_, PyAny>], &[&str]) -> PyResult<R>,
+    run: impl FnOnce(&[&str]) -> PyResult<R>,
 ) -> PyResult<R> {
     let items: Vec<_> = list.iter().collect();
     let mut borrowed: Vec<&str> = Vec::with_capacity(items.len());
@@ -76,26 +76,28 @@ pub(crate) fn borrow_str_list<R>(
         }
         borrowed.push(s);
     }
-    run(&items, &borrowed)
+    run(&borrowed)
 }
 
 /// General batch materialization cap for GIL-held iterable/sequence walks
-/// (`first_invalid_charset`, `get_close_matches`): bounds arbitrary iterators
-/// so an unbounded generator or custom `__iter__` aborts with a catchable
-/// `ValueError` instead of holding the GIL until OOM.
+/// (`first_invalid_charset`'s `borrow_str_sequence` and `get_close_matches`'
+/// generic-iterable branch in [`borrow_str_iterable`]): a batch of str
+/// borrows is pulled to completion under the GIL without trusting `__len__`,
+/// so an unbounded generator or custom `__iter__` would hold the GIL growing
+/// the handle vector until the process dies. Past this many pulled items the
+/// walk aborts with `ValueError`. Parity with `canon_impl`'s protocol walk
+/// (`crate::py::canon::MAX_PROTOCOL_ITEMS`, same value, same generic-message
+/// discipline): legitimate streamed batches sit orders of magnitude below it
+/// (e.g. `first_invalid_charset`'s scale battery pins 100k), and the message
+/// is deliberately generic (no numeric cap value): the bound is a DoS
+/// backstop, not a contract to advertise to callers.
 pub(crate) const MAX_BATCH_ITEMS: usize = 1_000_000;
 
-/// Validate one element of a `&str` iterable walk: narrow to `PyString`,
-/// validate/cache its UTF-8 buffer, and enforce `empty`.
-fn validate_str_item<'py>(
-    item: Bound<'py, PyAny>,
-    empty: EmptyPolicy,
-) -> PyResult<Bound<'py, PyString>> {
+/// Validate one element of a `&str` iterable walk: narrow to `PyString`
+/// and validate/cache its immutable UTF-8 buffer while the GIL is held.
+fn validate_str_item<'py>(item: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
     let s_obj = item.cast_into::<PyString>()?;
-    let s = s_obj.to_str()?;
-    if matches!(empty, EmptyPolicy::Refuse) && s.is_empty() {
-        return Err(PyValueError::new_err("empty pattern"));
-    }
+    let _ = s_obj.to_str()?;
     Ok(s_obj)
 }
 
@@ -103,24 +105,26 @@ fn validate_str_item<'py>(
 /// to every yielded `PyString` while borrowing its UTF-8 buffer across `run`
 /// (including across any `py.detach` `run` performs).
 ///
-/// Exact `list` and `tuple` inputs take a direct-slot fast path (subclasses
-/// fall through to `try_iter()` so custom `__iter__` overrides are honored).
-/// Bare `str`, `bytes`, and `bytearray` are rejected up front with `TypeError`
-/// to prevent silent character splitting or empty-bytes no-ops. General
-/// iterables validate each element as it is pulled and enforce `max_items` as
-/// an unbounded-iterator backstop (`ValueError`).
+/// Exact `list` and `tuple` inputs take a direct-slot path with no item cap
+/// (they are already materialized by the caller with known length and no
+/// user `__iter__` hook); subclasses fall through to `try_iter()` so custom
+/// `__iter__` overrides are honored. `str`, `bytes`, and `bytearray`
+/// (including subclasses) are rejected up front with `TypeError` to prevent
+/// silent character splitting or empty-bytes no-ops. Non-exact-`list`/
+/// non-exact-`tuple` iterables validate each element as it is pulled and
+/// enforce `max_items` (`ValueError`) as a DoS backstop against huge or
+/// non-terminating iterators.
 ///
-/// Soundness: `items` owns a strong reference to every yielded `PyString`
-/// (including freshly created strings from generators not held by any outer
-/// container), and `validate_str_item` populates each object's immutable UTF-8
-/// buffer while the GIL is held, so every `&str` in `borrowed` stays valid for
-/// the entire scope of `run`, including across `py.detach`.
+/// Soundness: follows [`borrow_str_list`]'s invariant, with one additional
+/// obligation — `items` owns strong `Bound<'_, PyString>` references so
+/// freshly created strings yielded by generators (not held by any outer
+/// container) stay alive across `run` (including `py.detach`) and can be
+/// returned directly to Python by reference.
 pub(crate) fn borrow_str_iterable<R>(
     function: &str,
     param: &str,
     iterable: &Bound<'_, PyAny>,
     max_items: usize,
-    empty: EmptyPolicy,
     run: impl FnOnce(&[Bound<'_, PyString>], &[&str]) -> PyResult<R>,
 ) -> PyResult<R> {
     if iterable.is_instance_of::<PyString>()
@@ -138,7 +142,7 @@ pub(crate) fn borrow_str_iterable<R>(
             .expect("exact PyList checked above");
         let mut out = Vec::with_capacity(list.len());
         for item in list.iter() {
-            out.push(validate_str_item(item, empty)?);
+            out.push(validate_str_item(item)?);
         }
         out
     } else if iterable.is_exact_instance_of::<PyTuple>() {
@@ -147,16 +151,16 @@ pub(crate) fn borrow_str_iterable<R>(
             .expect("exact PyTuple checked above");
         let mut out = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
-            out.push(validate_str_item(item, empty)?);
+            out.push(validate_str_item(item)?);
         }
         out
     } else {
         let mut out = Vec::new();
         for item in iterable.try_iter()? {
-            let s_obj = validate_str_item(item?, empty)?;
+            let s_obj = validate_str_item(item?)?;
             if out.len() >= max_items {
                 return Err(PyValueError::new_err(format!(
-                    "{function}() {param} iterable yielded too many items: refusing an unbounded batch"
+                    "{function}() {param} iterable yielded too many items (pass a list or tuple for larger materialized inputs)"
                 )));
             }
             out.push(s_obj);
@@ -222,8 +226,8 @@ pub(crate) fn borrow_dict_pairs<R>(
 
 /// The bounded list-parameter walk's cap: past this many yielded items
 /// the walk aborts with a catchable `ValueError` (the
-/// `borrow_str_sequence` discipline, `src/py/charset.rs`
-/// MAX_BATCH_ITEMS — never trust a reported size, walk under a cap).
+/// `borrow_str_sequence` discipline, [`MAX_BATCH_ITEMS`] — never trust a
+/// reported size, walk under a cap).
 /// One order of magnitude looser than the honest population any current
 /// caller's config parameter carries (`scrub_pii`'s closed rule/family
 /// sets, `chunk_hierarchical`'s separator hierarchy), so a legitimate
@@ -602,8 +606,8 @@ pub(crate) fn validate_count_overlap(count_name: &str, count: i64, overlap: i64)
 /// reported size, walk under a cap). The manual walk never reads
 /// `__len__`, so the cap is the only bound it needs: past this many
 /// yielded items the walk aborts with a catchable `ValueError` — the
-/// `borrow_str_sequence` discipline (`src/py/charset.rs`
-/// MAX_BATCH_ITEMS, the content_hash walk cap's spirit), one order of
+/// `borrow_str_sequence` discipline ([`MAX_BATCH_ITEMS`], the
+/// content_hash walk cap's spirit), one order of
 /// magnitude tighter because the honest population here is tiny (the
 /// rules are closed sets of names): a legitimate call carries a handful
 /// of strings, and anything past 100_000 is not a miscounted batch, it is

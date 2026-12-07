@@ -5067,11 +5067,14 @@ inputs (`"y" + "x"*300` vs `"x"*300`: difflib `0.0`) while tors keeps the
 un-heuristic'd answer (`0.9983…`), exact agreement holding with `autojunk=False` —
 the oracle's spelling above (`tests/test_similarity.py` pins the threshold).
 
-`get_close_matches` accepts any `Iterable[str]` for `possibilities` (fast-pathing
-`list` and `tuple`, and iterating `set`, `frozenset`, `dict` keys, generators, or
-custom iterables; bare `str`, `bytes`, and `bytearray` raise `TypeError` to prevent
-silent character splitting, and unbounded iterators abort with `ValueError`). It
-keeps every candidate scoring `similarity_ratio(candidate, word)
+`get_close_matches` accepts any `Iterable[str]` for `possibilities` (`list`,
+`tuple`, `set`, `frozenset`, `dict` keys, generators, or custom iterables).
+`str`, `bytes`, and `bytearray` (including subclasses) raise `TypeError` to
+prevent silent character splitting or empty-bytes no-ops. Non-`list`/non-`tuple`
+iterables (including `list`/`tuple` subclasses) are bounded by a batch-size
+backstop and raise `ValueError` if they yield too many items; materialize larger
+inputs as a `list` or `tuple` to bypass the generic-iterable cap. It keeps every
+candidate scoring `similarity_ratio(candidate, word)
 >= cutoff` and returns the top `n` sorted by score descending, then by the candidate
 string descending: `heapq.nlargest`'s tuple order, the stdlib's own tie-break (`ac`
 sorts after `ca`, so `get_close_matches("ab", ["ac", "ca"], 2, 0.5)` returns `["ca",

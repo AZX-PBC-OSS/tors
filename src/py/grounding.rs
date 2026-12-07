@@ -185,7 +185,7 @@ pub fn grounding_report(
     // detach by the walk's own soundness argument (src/py/_borrow.rs).
     // An empty source entry is legal (an empty source aligns nothing,
     // highlight's documented degenerate answer).
-    borrow_str_list(&sources, EmptyPolicy::Allow, |_items, borrowed| {
+    borrow_str_list(&sources, EmptyPolicy::Allow, |borrowed| {
         let result =
             py.detach(|| grounding_impl::grounding_report(text, borrowed, query, threshold));
         let n = result.sentences.len();

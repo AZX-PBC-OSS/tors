@@ -79,7 +79,7 @@ pub fn tf_idf(
     let lemma_dict = resolve_lemma_dict(lemma_dict)?;
     // The shared walk (`_borrow.rs`'s soundness story: handles alive
     // across the detach by construction), empty documents legal.
-    borrow_str_list(&corpus, EmptyPolicy::Allow, |_items, borrowed| {
+    borrow_str_list(&corpus, EmptyPolicy::Allow, |borrowed| {
         Ok(py.detach(|| {
             tfidf_impl::tf_idf(
                 borrowed,

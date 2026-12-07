@@ -6,7 +6,7 @@ use pyo3::{Py, PyAny};
 
 use crate::fuzzy_impl;
 use crate::py::_borrow::{
-    EmptyPolicy, MAX_BATCH_ITEMS, borrow_str_iterable, timeout_err, validate_unit_interval,
+    MAX_BATCH_ITEMS, borrow_str_iterable, timeout_err, validate_unit_interval,
 };
 use crate::validate_deadline_ms;
 
@@ -43,10 +43,12 @@ pub fn similarity_ratio(
 /// truncated to `n`. The sort is difflib's own `heapq.nlargest` tuple order:
 /// score descending, then the candidate string descending (`get_close_matches("ab",
 /// ["ac", "ca"], 2, 0.5)` → `["ca", "ac"]`); equal (score, string) pairs
-/// keep input order. `possibilities` accepts any `Iterable[str]` (exact
-/// `list` and `tuple` take a direct-slot fast path; `set`, `frozenset`,
-/// `dict` keys, generators, and custom iterables iterate under the batch
-/// backstop; bare `str`/`bytes`/`bytearray` raise `TypeError`). The returned
+/// keep input order. `possibilities` accepts any `Iterable[str]`: exact
+/// `list` and `tuple` inputs take a direct-slot path with no item cap;
+/// `set`, `frozenset`, `dict` keys, generators, custom iterables, and
+/// `list`/`tuple` subclasses iterate under the generic batch backstop
+/// (`ValueError` if an iterable yields too many items); `str`, `bytes`,
+/// and `bytearray` (including subclasses) raise `TypeError`. The returned
 /// strings are the original candidate objects: references, zero marshalling,
 /// exactly what the stdlib hands back. `n` must be `> 0` and `cutoff` in
 /// `[0.0, 1.0]` (difflib's own `ValueError` messages, pinned). `deadline_ms`
@@ -78,17 +80,15 @@ pub fn get_close_matches(
     validate_unit_interval("cutoff", cutoff, true)?;
     validate_deadline_ms(deadline_ms)?;
     // The shared candidate walk (`_borrow.rs`'s soundness story: handles
-    // alive across the detach by construction), with no empty-refusal
-    // (an empty candidate is legal, difflib scores it 0.0 unless word is
-    // empty too); the handles are still in scope on the marshalling side
-    // because the original candidate objects are what the return hands
-    // back, selected by index.
+    // alive across the detach by construction); empty candidates are legal
+    // (difflib scores them 0.0 unless word is empty too), and the handles
+    // stay in scope on the marshalling side because the original candidate
+    // objects are returned by index.
     let out = borrow_str_iterable(
         "get_close_matches",
         "possibilities",
         &possibilities,
         MAX_BATCH_ITEMS,
-        EmptyPolicy::Allow,
         |items, candidates| {
             let indices = py
                 .detach(|| diff_impl::close_matches(word, candidates, n, cutoff, deadline_ms))

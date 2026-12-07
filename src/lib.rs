@@ -211,9 +211,12 @@
 //! stdlib's own spellings are pure Python and GIL-held whole-text.
 //! `similarity_ratio` is the diff classes (two str-in borrows, the Myers
 //! search under `py.detach`, a single float out); `get_close_matches`
-//! walks the candidate list under the GIL (the standard borrow class) and
-//! returns references to the original candidate str objects: zero
-//! marshalling, difflib's own shape. The three fuzzy metrics are O(n·m)
+//! walks any candidate `Iterable[str]` under the GIL (direct-slot walk
+//! for exact `list`/`tuple`, bounded iterator pull for other iterables,
+//! validating UTF-8 per element and pinning strong `PyString` handles
+//! across `py.detach` — the standard borrow class) and returns references
+//! to the original candidate str objects: zero marshalling, difflib's own
+//! shape. The three fuzzy metrics are O(n·m)
 //! DP/Jaro passes under `py.detach` with a per-row/phase deadline check
 //! (the `deadline_ms` DoS discipline: the uninterruptible-`strsim` route
 //! could not meet it, which is why the formulas live in this crate with
@@ -381,8 +384,9 @@
 //! offender-detail spelling `first_invalid_offender`, two projections of
 //! the one core scan) is `count_matches`' extreme point over a batch
 //! argument: one GIL-held walk of the items sequence (the standard str-in
-//! borrow class, O(items) handles — the `get_close_matches` candidate-walk
-//! shape, over any `Sequence`), then the set builds and the whole batch
+//! borrow class, O(items) handles — the `_borrow::borrow_str_list`
+//! collect-handles-then-borrow shape, over any `Sequence`), then the set
+//! builds and the whole batch
 //! scan under one `py.detach`, then a single int return (the offender
 //! spelling: one small tuple, built only when an offender is found) — no
 //! marshalling class at all. At the batch sizes that motivate the
