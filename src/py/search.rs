@@ -25,7 +25,7 @@ fn run_over_borrowed_patterns<R: Send>(
     text: &str,
     run: impl FnOnce(&[&str], &str) -> Result<R, search_impl::BuildError> + Send,
 ) -> PyResult<R> {
-    borrow_str_list(patterns, EmptyPolicy::Refuse, |_items, borrowed| {
+    borrow_str_list(patterns, EmptyPolicy::Refuse, |borrowed| {
         py.detach(|| run(borrowed, text))
             .map_err(|err| PyValueError::new_err(err.to_string()))
     })

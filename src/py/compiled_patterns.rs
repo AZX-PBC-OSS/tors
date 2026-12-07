@@ -102,7 +102,7 @@ impl CompiledPatterns {
         // The shared pattern-list walk (`_borrow.rs`'s soundness story:
         // handles alive across the detach by construction), patterns
         // refused empty, then one detached build.
-        let core = borrow_str_list(patterns, EmptyPolicy::Refuse, |_items, borrowed| {
+        let core = borrow_str_list(patterns, EmptyPolicy::Refuse, |borrowed| {
             py.detach(|| search_impl::CompiledPatterns::build(borrowed))
                 .map_err(|err| PyValueError::new_err(err.to_string()))
         })?;
