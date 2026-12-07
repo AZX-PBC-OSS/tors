@@ -57,7 +57,9 @@ class Format(str, Enum):
     strings the Rust validator accepts (container variants like
     ``docm``/``xlsm``/``ppsx``, and ``tsv`` as an input name) keep working
     without enum churn. ``tsv`` maps onto the csv kind: it is an accepted
-    INPUT name, never a resolved or sniffed one (those report ``csv``)."""
+    INPUT name, never a resolved or sniffed one (those report ``csv``).
+    ``msg`` is the Outlook message engine this wheel ships itself: both an
+    accepted ``format=`` name and a resolved/sniffed one."""
 
     PDF = "pdf"
     HTML = "html"
@@ -74,6 +76,7 @@ class Format(str, Enum):
     EPUB = "epub"
     CSV = "csv"
     TSV = "tsv"
+    MSG = "msg"
 
 class PageKind(str, Enum):
     """One page's ``pdf_classify`` verdict. ``EMPTY`` is distinct from

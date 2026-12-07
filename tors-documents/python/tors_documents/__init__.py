@@ -181,7 +181,7 @@ class Backend(str, Enum):
     (``page_geometry``/``page_layout``) ``AUTO`` and ``OXIDE`` are
     additionally identical for every format (the geometry lane is a
     property of the format, not a choice), and the no-geometry formats
-    (html/csv/rtf/epub/odt/ods/odp) answer the same single entry on every
+    (html/csv/rtf/epub/odt/ods/odp/msg) answer the same single entry on every
     backend — ``ANYDOC`` included: no engine runs there, so nothing is
     refused and nothing is fallen back (documented divergences from this
     enum's conversion contract)."""
@@ -196,7 +196,9 @@ class Format(str, Enum):
     values, and ``sniff``'s answers. Members are their strings, so
     ``format="docx"`` and ``format=Format.DOCX`` are the same call, and
     plain strings the Rust validator accepts (container variants like
-    ``docm``/``xlsm``/``ppsx``) keep working without enum churn. The set is
+    ``docm``/``xlsm``/``ppsx``) keep working without enum churn. ``msg`` is
+    the Outlook message engine this wheel ships itself: both an accepted
+    ``format=`` name and a resolved/sniffed one. The set is
     maintained in lockstep with the engine's vocabulary; a resolved name
     outside it is a bug, surfaced as ``ValueError``."""
 
@@ -215,6 +217,7 @@ class Format(str, Enum):
     EPUB = "epub"
     CSV = "csv"
     TSV = "tsv"
+    MSG = "msg"
 
 
 class PageKind(str, Enum):
@@ -289,7 +292,7 @@ def to_markdown(
     encrypted PDF (the PDF kinds only; a password on any other format is
     a clean error); an explicit ``max_bytes=`` is binding on every engine
     lane, checked before a byte is read or copied, while ``None`` bounds
-    the read in two phases: the metered anydoc/oxide/HTML lanes refuse during
+    the read in two phases: the metered anydoc/oxide/HTML/MSG lanes refuse during
     the read at the 32 MiB default ceiling (HTML amplifies ~23x input,
     measured), and the pdf lane reads
     under the finite 512 MiB backstop. ``exclude_tags=`` drops HTML
@@ -415,9 +418,10 @@ def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what
     ``to_markdown`` would resolve ``data`` to with no path and no
     extension. ``None`` = the content names no format. Not a bounded
-    marker scan: anydoc's detect parses the package containers; a
-    120 KiB zip measured 267 MiB peak RSS to answer docx (the full cost
-    is the native docstring's)."""
+    marker scan: anydoc's detect parses the package containers, and an
+    OLE container anydoc cannot name is checked for the ``.msg`` property
+    table (a 120 KiB zip measured 267 MiB peak RSS to answer docx; the
+    full cost is the native docstring's)."""
     name = _native_sniff(data)
     return None if name is None else Format(name)
 

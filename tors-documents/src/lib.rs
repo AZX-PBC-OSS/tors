@@ -1087,7 +1087,7 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// layer's kind filter, the structure surface's sheet list's own rule:
 /// the surfaces agree on the same workbook, pre-fix they counted apart);
 /// legacy doc/xls/ppt → all `None` at the converter's
-/// section count; html/csv/rtf/epub/odt/ods/odp → exactly one entry,
+/// section count; html/csv/rtf/epub/odt/ods/odp/msg → exactly one entry,
 /// `None` (unit = whole document, single-flow — never `[]`). `[]` is
 /// reachable exactly when the resolved unit count is zero (a zero-page
 /// PDF, a zero-slide deck). A per-unit box read that fails on an index
@@ -1120,17 +1120,16 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// `max_bytes` is the caller's input budget in bytes (a positive `int`):
 /// an explicit budget binds pre-read (the `path=`'s stat, the `data=`
 /// length) exactly as on every other entry point, and `None` keeps the
-/// 32 MiB default ceiling as the OFFICE leg's post-read check (the
-/// office parse amplifies its container into resident memory) — the pdf
-/// row and the no-geometry row carry no default ceiling on this surface
-/// (the pdf lane's own limits govern; no engine runs on the no-geometry
-/// row), the read bounded only by the finite 512 MiB backstop. Zero is
+/// 32 MiB default ceiling on the OFFICE leg (whose parse amplifies its
+/// container) and content-resolved MSG (whose OLE sniff must be bounded).
+/// The pdf row and other no-geometry rows carry no default ceiling here,
+/// reading under the finite 512 MiB backstop. Zero is
 /// refused as the nonsense it is — but CORE-side, sequenced (§6) after
 /// the capability and password-kind refusals, never pre-empting them the
 /// way the other surfaces' binding-side parse does.
 ///
 /// With an explicit `format=` naming a no-geometry format
-/// (html/csv/rtf/epub/odt/ods/odp), the answer is format-determined —
+/// (html/csv/rtf/epub/odt/ods/odp/msg), the answer is format-determined —
 /// `[None]` — and the file is never read: the regular-file gates still
 /// run (a missing path is the same `OSError`, a FIFO the same refusal),
 /// but the bytes are consulted by nobody.
@@ -5549,7 +5548,7 @@ pub fn pdf_link_uris(
 /// exclude_tags=None)
 /// -> (format, markdown)` (or `to_markdown(data=...)`): convert
 /// any working-format document: pdf, doc/docx, xls/xlsx, ppt/pptx, rtf,
-/// odt/ods/odp, epub, csv, html, to GitHub-Flavored Markdown, on the
+/// odt/ods/odp, epub, csv, html, msg, to GitHub-Flavored Markdown, on the
 /// measured-best engine for its format. Exactly one of `path` (a file, the
 /// only positional) or `data` (the document's bytes: the in-memory
 /// caller's entry, no temp-file roundtrip; a `data=` call has no name to
@@ -5597,9 +5596,10 @@ pub fn pdf_link_uris(
 /// and actual, XML depth 256 on a 16 MiB parse stack) but still has no
 /// total-across-parts cap and no output cap (a 399 KiB zip carrying a
 /// 400 MiB part converts at ~1.6 GiB peak; a 600 MiB part is refused
-/// pre-decompression), and HTML (~23x input: the converter holds the
+/// pre-decompression), HTML (~23x input: the converter holds the
 /// whole input and output at once; a 48 MiB doctype HTML peaked at
-/// 1118 MiB, measured). The pdf lane runs no lane-specific 32 MiB
+/// 1118 MiB, measured), and msg (the whole container plus bounded MAPI
+/// streams, with a 16 MiB decompressed-RTF cap). The pdf lane runs no lane-specific 32 MiB
 /// policy under the default (pdf_oxide's own resource limits govern
 /// there), but it no longer reads unbounded either: it reads under
 /// [`MAX_INPUT_READ`], the finite 512 MiB backstop, a memory-safety
@@ -5608,9 +5608,10 @@ pub fn pdf_link_uris(
 /// `backend` picks the engine where they overlap: `"auto"` (the default;
 /// the native layer takes `None` as the same choice) routes by the
 /// measured table in `tors-core`'s `documents_impl`: PDF to pdf_oxide (two-column reading order, link annotations, line structure),
-/// HTML to html-to-markdown-rs (script/style dropped by construction), the
-/// office and text formats to anydoc (style-based docx headings, list
-/// markers, rtf/odt/epub/csv coverage); `"oxide"` forces the oxide family
+/// HTML to html-to-markdown-rs (script/style dropped by construction),
+/// Outlook msg to the bounded native MAPI engine, and the office/text
+/// formats to anydoc (style-based docx headings, list markers,
+/// rtf/odt/epub/csv coverage); `"oxide"` forces the oxide family
 /// (pdf_oxide for PDF, office_oxide for docx/xlsx/pptx and legacy
 /// doc/xls/ppt) and `"anydoc"` forces anydoc: both raise `ValueError` on
 /// a format the forced engine cannot read, never a silent fallback.
@@ -6104,8 +6105,12 @@ pub fn html_extract(
 /// Cost: `sniff` is not a bounded marker scan. anydoc's detect
 /// opens the ZIP/OLE package and parses its metadata (rels and
 /// content-types, with a fallback into the main part when the markers
-/// need it), so a classification-only pipeline pays a container-level
-/// parse of the package, measured: a 120 KiB zip peaked at
+/// need it). An OLE container anydoc cannot name is then opened behind
+/// the `.msg` engine's guarded directory check, so a `.msg` verdict is a
+/// directory-entry check on top of the container parse, never a header
+/// peek. A classification-only
+/// pipeline therefore pays a container-level parse of the package,
+/// measured: a 120 KiB zip peaked at
 /// 267 MiB RSS to answer "docx". Budget a `sniff` call like a small
 /// open, not like a header peek. (A `max_bytes` knob for `sniff` alone
 /// is deliberately out of scope: the convert lane's ceiling is the
@@ -6234,7 +6239,7 @@ impl Source<'_> {
     /// `max_bytes=` the seven functions now take had nowhere to land
     /// before). `None` runs no lane-specific policy on the pdf lane, the
     /// unchanged doctrine: the 32 MiB default is the core's post-read
-    /// check on the amplified lanes (anydoc/office_oxide/html): lanes
+    /// check on the amplified lanes (anydoc/office_oxide/html/msg): lanes
     /// these PDF-only calls never run; the pdf lane instead reads under
     /// [`MAX_INPUT_READ`], the finite 512 MiB backstop.
     fn into_bytes(self, max_bytes: Option<usize>) -> Result<Vec<u8>, InputError> {
@@ -6257,8 +6262,8 @@ impl Source<'_> {
     /// on `/dev/zero` would read forever before a post-read check ran,
     /// and a caller budgeting on a PDF would still get a full read).
     /// `None` keeps the core's post-read 32 MiB check on the
-    /// amplified lanes (anydoc, office_oxide, and now HTML, which
-    /// measures ~23x input) exactly as before; the pdf lane runs no
+    /// amplified lanes (anydoc, office_oxide, HTML, and msg) exactly as
+    /// before; the pdf lane runs no
     /// lane-specific policy, but reads under
     /// [`MAX_INPUT_READ`], the finite 512 MiB backstop this function
     /// enforces via the two-phase read below, rather than unbounded.
@@ -6278,8 +6283,8 @@ impl Source<'_> {
     ///
     /// - the provisional read ceiling (the `None` budget's two-phase
     ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling`]
-    ///   — only the office row meters at the 32 MiB default; the pdf row
-    ///   and the no-geometry row read under [`MAX_INPUT_READ`], so a
+    ///   — the office and content-resolved msg rows meter at 32 MiB; the
+    ///   pdf row and other no-geometry rows read under [`MAX_INPUT_READ`], so a
     ///   40 MiB HTML answers `[None]` on `path=` exactly as on `data=`
     ///   (the parity the conversion table's ceiling broke), and a 34 MiB
     ///   PDF is read (its own limits govern) instead of refused by a
@@ -6470,10 +6475,10 @@ impl Source<'_> {
 /// Which routing table keys the two-phase read's provisional ceiling (and
 /// whether the no-read door exists): the conversion spine's own
 /// ([`documents_impl::provisional_read_ceiling`] — the anydoc,
-/// office_oxide, and HTML lanes meter at the 32 MiB default) or the
+/// office_oxide, HTML, and msg lanes meter at the 32 MiB default) or the
 /// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling`]
-/// — the office row alone meters; the pdf row and the no-geometry row
-/// carry no default ceiling). The structure spine
+/// — the office and content-resolved msg rows meter; the pdf row and other
+/// no-geometry rows carry no default ceiling). The structure spine
 /// ([`Source::into_structure_input`]) is the third: no no-read door, and
 /// every served row meters at the 32 MiB default.
 #[derive(Clone, Copy, PartialEq)]
@@ -6524,7 +6529,7 @@ fn refuse_non_regular(
 /// sizes. Where the core's message names the engine lane (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
-/// core's post-read check on the anydoc/oxide/HTML lanes. `None` never
+/// core's post-read check on the anydoc/oxide/HTML/msg lanes. `None` never
 /// refuses here. Directories flow past untouched, the same deliberate
 /// pass `refuse_non_regular` gives them: a directory is a kind refusal
 /// (the read's own EISDIR `OSError`, the pinned doctrine), never a size
@@ -6563,7 +6568,7 @@ fn refuse_over_ceiling(
         "the document is {} and the input ceiling is {} (an explicit max_bytes is binding \
          on every engine lane — pdf and HTML included — and is checked before any work \
          runs; under the default max_bytes=None the read is bounded in two phases: the \
-         metered anydoc, office_oxide, and HTML lanes refuse during the read at the 32 MiB \
+         metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB \
          ceiling, while the pdf lane reads under the 512 MiB backstop): split \
          the file, or pass a larger max_bytes",
         render_size(size as usize),
@@ -6789,7 +6794,7 @@ fn parse_password(password: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String
 /// Marshal the `max_bytes=` argument under the GIL: `None` (the default:
 /// the measured 32 MiB engine-lane ceiling, see the core's
 /// `DEFAULT_ANYDOC_INPUT_LIMIT`: the name is historical, the ceiling
-/// covers the anydoc, office_oxide, and HTML lanes) or a positive `int` the
+/// covers the anydoc, office_oxide, HTML, and msg lanes) or a positive `int` the
 /// caller budgets instead. An explicit budget is binding on every lane
 /// and is enforced pre-read by the binding itself (see
 /// [`Source::into_input`]); `None` keeps the core's post-read default

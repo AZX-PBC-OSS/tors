@@ -95,6 +95,7 @@ const fn kind_supports_structure(kind: Kind) -> bool {
     match kind {
         Kind::Html | Kind::Docx | Kind::Excel => true,
         Kind::Pdf
+        | Kind::Msg
         | Kind::Doc
         | Kind::Ppt
         | Kind::Pptx
