@@ -611,9 +611,9 @@ jobs:
         # html_extract, document_structure, page_geometry, page_layout,
         # page_tables, page_images, page_text_chars, pdf_page_labels,
         # pdf_security), seven of which parse PDF bytes through that same
-        # uncapped parser. Both targets stay built and committed as repro
-        # harnesses and join the run lists when pdf_oxide ships a
-        # recursion cap.
+        # uncapped parser. Both targets stay built and committed as repro/
+        # differential harnesses and join the run lists when pdf_oxide ships
+        # a recursion cap.
         #
         # Each target runs against the gitignored `corpus/$t` (libFuzzer
         # writes newly discovered units only into its FIRST corpus dir) plus

@@ -360,8 +360,10 @@ gen-html-table:
 # pdf_page_labels, pdf_security), seven of which parse PDF bytes through
 # that same uncapped pdf_oxide parser (document_structure refuses PDF
 # outright and is parked alongside the rest). Both targets stay built
-# and committed as repro harnesses and join the run lists when pdf_oxide
-# ships a recursion cap.
+# and committed as repro harnesses (documents_markdown also
+# differential-checks the per-page markdown join against the
+# whole-document conversion) and join the run lists when pdf_oxide ships
+# a recursion cap.
 #
 # The nine never-wired targets joined the run lists 2026-10-29:
 # chunk-budget, chunk-text, detect-encoding, first-invalid-charset,

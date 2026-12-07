@@ -624,6 +624,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_classify,
             pdf_link_uris,
             pdf_page_labels,
+            pdf_page_markdown,
             pdf_security,
             to_markdown,
             to_text,
@@ -634,6 +635,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_extract,
             pdf_classify,
             pdf_page_labels,
+            pdf_page_markdown,
             pdf_security,
             page_geometry,
             page_layout,
@@ -692,6 +694,7 @@ class TestMalformedPageTreesAndMaxPages:
         for fn in (
             pdf_page_count,
             pdf_extract,
+            pdf_page_markdown,
         ):
             with pytest.raises(ValueError, match="max_pages"):
                 fn(data=blob)
