@@ -1677,6 +1677,38 @@ class TestDocumentStructureExamples:
         cell = payload.sheets[0].cells[0]
         assert (cell.ref, cell.type, cell.value) == ("A1", "string", "unit label")
 
+    def test_document_structure_temporal_and_cell_cap_examples(self) -> None:
+        """The temporal-decoding and max_cell_chars worked example, re-derived
+        against the built extension: decoded types/values, the file's own
+        serial and format provenance, and the per-cell cap's markers."""
+        import sys
+
+        import tors.documents
+
+        sys.path.insert(0, "tests")
+        from documents import generate_xlsx_shared_text, generate_xlsx_temporal
+
+        report = tors.documents.document_structure(data=generate_xlsx_temporal())
+        cells = report.payload.sheets[0].cells
+        assert [(c.ref, c.type, c.value, c.raw_serial) for c in cells[:4]] == [
+            ("A1", "date", "2026-01-02", 46024.0),
+            ("A2", "datetime", "2026-01-02T03:04:05.12", 46024.12783703703),
+            ("A3", "time", "12:30:15", 0.5210069444444444),
+            ("A4", "duration", "PT36H30M", 1.520833333333333),
+        ]
+        assert (cells[0].number_format_id, cells[0].number_format) == (164, "yyyy-mm-dd")
+
+        big = tors.documents.document_structure(
+            data=generate_xlsx_shared_text("x" * 40_000, cells=2),
+            max_cell_chars=100,
+        )
+        cell = big.payload.sheets[0].cells[0]
+        assert (
+            len(cell.value),
+            cell.value_truncated,
+            big.payload.cell_text_truncated,
+        ) == (100, True, True)
+
 
 class TestPageContentExamples:
     """docs/api.md's page_images / page_text_chars section examples,

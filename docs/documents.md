@@ -757,7 +757,13 @@ Per-format disclosures a consumer should read before relying on the fields:
   values `date`/`datetime`/`time`/`duration`. A numeric cell whose
   number format is a date, datetime, time, or elapsed-duration format is
   decoded in place: the date system (`date1904`) and the stylesheet's
-  number formats are honoured, the value is strict ISO-8601
+  number formats are honoured (the cell's `cellXfs` entry names its
+  format; an explicit `<numFmt>` code overrides the built-in id table's
+  temporal ids 14–22, 27–36, 45–47 and 50–58; a cell that applies no
+  number format of its own — `numFmtId="0"` with `applyNumberFormat`
+  false or absent — inherits its named `cellStyleXfs` style one level
+  deep, never chained further), the value
+  is strict ISO-8601
   (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
   duration like `PT36H30M` / `-PT12H`; fractional seconds are
   ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides

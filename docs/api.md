@@ -11103,6 +11103,34 @@ cell = payload.sheets[0].cells[0]
 # ("A1", "string", "unit label")
 ```
 
+Temporal decoding and the cell-text cap, against real workbooks:
+
+```python
+import sys
+sys.path.insert(0, "tests")
+import tors.documents
+
+from documents import generate_xlsx_temporal, generate_xlsx_shared_text
+
+report = tors.documents.document_structure(data=generate_xlsx_temporal())
+cells = report.payload.sheets[0].cells
+[(c.ref, c.type, c.value, c.raw_serial) for c in cells[:4]]
+# [("A1", "date", "2026-01-02", 46024.0),
+#  ("A2", "datetime", "2026-01-02T03:04:05.12", 46024.12783703703),
+#  ("A3", "time", "12:30:15", 0.5210069444444444),
+#  ("A4", "duration", "PT36H30M", 1.520833333333333)]
+cells[0].number_format_id, cells[0].number_format
+# (164, "yyyy-mm-dd")
+
+big = tors.documents.document_structure(
+    data=generate_xlsx_shared_text("x" * 40_000, cells=2),
+    max_cell_chars=100,
+)
+cell = big.payload.sheets[0].cells[0]
+(len(cell.value), cell.value_truncated, big.payload.cell_text_truncated)
+# (100, True, True)
+```
+
 **Async**: `await tors.documents.aio.document_structure(...)` runs this
 under `asyncio.to_thread` so the event loop stays responsive across the
 call.
