@@ -2711,15 +2711,18 @@ class CompiledPatterns:
     ) -> str: ...
 ```
 
-The `re.compile()` answer to `find_patterns`/`replace_many`'s per-call automaton build
-(the same `tors.CompiledLemmaDict` pattern, applied to pattern search instead of
+The `re.compile()` answer to the per-call automaton build paid by `find_patterns`,
+`count_matches`, `replace_many_masked`, and multi-key `replace_many` (single-distinct-key
+`replace_many` skips automaton construction and scans with `str::match_indices` directly;
+the same `tors.CompiledLemmaDict` pattern, applied to pattern search instead of
 lemmatization; see `tors.apply_pipeline`'s docs below): building the Aho-Corasick
-automaton is the expensive part of every one of these calls, and a fixed vocabulary
-scanned over many documents (a redaction pipeline, a tagger) otherwise rebuilds it on
-every single call for no reason. `CompiledPatterns(patterns)` builds it once under one
-GIL-released pass; every method after that is the free function's exact scan minus the
-automaton build, sharing the compiled automaton by one `Arc` clone per call, sound to
-reuse across many calls and threads with no synchronization beyond that refcount.
+automaton is the expensive part of every multi-key search or replace call, and a fixed
+vocabulary scanned over many documents (a redaction pipeline, a tagger) otherwise
+rebuilds it on every single call for no reason. `CompiledPatterns(patterns)` builds it
+once under one GIL-released pass; every method after that is the free function's exact
+scan minus the automaton build, sharing the compiled automaton by one `Arc` clone per
+call, sound to reuse across many calls and threads with no synchronization beyond that
+refcount.
 The `*_iter` objects are the opposite: an iterator returned by e.g.
 `word_bounds_iter` holds a mutable native cursor, belongs to one thread, and must
 not be drained concurrently — a concurrent `__next__` raises `RuntimeError: Already

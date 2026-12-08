@@ -184,8 +184,10 @@ pub fn find_patterns_iter(
 /// at each match's end), and the replacement output is never re-scanned (a
 /// value that itself contains a key does not cascade, the double-replace
 /// guard, the `&#38;amp;` discipline). No offset conversion exists here
-/// (the output is spliced strings, not reported offsets); one automaton
-/// build + one scan + one output build, O(text + output).
+/// (the output is spliced strings, not reported offsets): a single-distinct-key
+/// map scans directly with `str::match_indices` (no automaton build), while a
+/// multi-key map builds one automaton, runs one sizing scan, and splices in
+/// O(text + output).
 ///
 /// This is the replace primitive CPython does not have: chained
 /// `str.replace` calls are N whole-text GIL-held passes, and `re.sub` with
@@ -210,9 +212,11 @@ pub fn find_patterns_iter(
 /// lone surrogates raise `UnicodeEncodeError` at the argument boundary (the
 /// standard str-in boundary, paid by the text and every key and value).
 /// Dict order cannot matter (leftmost-longest, unique keys), pinned.
-/// An automaton build can still fail on engine limits (a key spanning more
-/// than the engine's u32 offset budget, 4 GiB); that maps to a
-/// `ValueError` carrying the engine's message.
+/// On multi-key maps, automaton construction can still fail on engine limits
+/// (a key spanning more than the engine's u32 offset budget, 4 GiB); that
+/// maps to a `ValueError` carrying the engine's message (single-distinct-key
+/// calls use `str::match_indices` without building an automaton, so they
+/// cannot hit automaton build limits).
 ///
 /// Output ceiling (`search_impl::MAX_OUTPUT_BYTES`, docs/api.md): the
 /// spliced output's byte size is computed before anything is allocated
@@ -228,7 +232,8 @@ pub fn find_patterns_iter(
 /// GIL-held walk borrowing each key and value (the standard str-in borrow
 /// class, O(entries) handles; the one-time O(input) UTF-8 materialization
 /// applies per non-ASCII key/value object on first call, and to `text` as
-/// usual), then automaton build + scan + splice under one `py.detach`, and
+/// usual), then scan + splice (with the automaton build on multi-key maps;
+/// single-distinct-key maps skip the build) under one `py.detach`, and
 /// either the identity return (zero marshalling) or the O(output) string
 /// marshalling. No list-shape class exists: the return is one string.
 #[pyfunction]

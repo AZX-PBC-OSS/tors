@@ -385,7 +385,10 @@ pub fn replace_many<'a>(
 /// * [`ReplaceError::ReservationRefused`]: the allocator refused a
 ///   SUB-ceiling reservation (`try_reserve`, not `with_capacity`, so the
 ///   refusal is this catchable error, never an abort).
+/// * [`ReplaceError::MissingValue`]: a caller invoked a compiled replace
+///   method with a `values` map missing an entry for a compiled pattern key.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ReplaceError {
     /// The automaton build failed on an engine limit.
     Build(BuildError),
@@ -393,6 +396,8 @@ pub enum ReplaceError {
     OutputOverCeiling { requested: usize },
     /// The allocator refused the output reservation (under the ceiling).
     ReservationRefused { requested: usize },
+    /// A compiled pattern key had no entry in the call-time replacement map.
+    MissingValue { pattern: String },
 }
 
 impl std::fmt::Display for ReplaceError {
@@ -411,6 +416,12 @@ impl std::fmt::Display for ReplaceError {
                 "replace_many could not reserve {requested} bytes for the output \
                  (the allocator refused a reservation under the ceiling)"
             ),
+            ReplaceError::MissingValue { pattern } => {
+                write!(
+                    f,
+                    "missing replacement value for compiled pattern {pattern:?}"
+                )
+            }
         }
     }
 }
@@ -419,9 +430,9 @@ impl std::error::Error for ReplaceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ReplaceError::Build(err) => Some(err),
-            ReplaceError::OutputOverCeiling { .. } | ReplaceError::ReservationRefused { .. } => {
-                None
-            }
+            ReplaceError::OutputOverCeiling { .. }
+            | ReplaceError::ReservationRefused { .. }
+            | ReplaceError::MissingValue { .. } => None,
         }
     }
 }
@@ -896,17 +907,13 @@ impl CompiledPatterns {
     /// The replace spelling: routes a single distinct compiled pattern
     /// through the `str::match_indices` fast path (`scan_replace_single`) and
     /// multi-key sets through `scan_replace` over the held automaton and a
-    /// dense per-call `Vec<&str>` value table indexed by `first_id`. Fallible
-    /// for the splice bounds only (the build already happened): the computed
-    /// output over [`MAX_OUTPUT_BYTES`], or the allocator refusing the
-    /// reservation — [`ReplaceError`], the free spelling's error type, so
-    /// both wrappers map one set of messages to `ValueError`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `values` is missing an entry for any compiled pattern key
-    /// (on both the single-key and multi-key lanes). Callers should obtain
-    /// `values` from [`CompiledPatterns::replace_values`].
+    /// dense per-call `Vec<&str>` value table indexed by `first_id`. Returns
+    /// [`ReplaceError::MissingValue`] if `values` omits any compiled pattern
+    /// key (callers normally obtain `values` from
+    /// [`CompiledPatterns::replace_values`]), [`ReplaceError::OutputOverCeiling`]
+    /// if the computed output exceeds [`MAX_OUTPUT_BYTES`], or
+    /// [`ReplaceError::ReservationRefused`] if the allocator refuses the
+    /// reservation.
     pub fn replace_many<'a>(
         &self,
         text: &'a str,
@@ -914,13 +921,14 @@ impl CompiledPatterns {
     ) -> Result<Cow<'a, str>, ReplaceError> {
         if self.first_index.len() == 1 {
             let key = self.patterns[0].as_str();
-            let value = values
-                .get(key)
-                .copied()
-                .expect("every compiled pattern key must be present in values");
+            let Some(&value) = values.get(key) else {
+                return Err(ReplaceError::MissingValue {
+                    pattern: key.to_owned(),
+                });
+            };
             return scan_replace_single(text, key, value);
         }
-        let values = self.values_by_id(values);
+        let values = self.values_by_id(values)?;
         scan_replace(&self.ac, &self.first_id, &values, text)
     }
 
@@ -930,39 +938,49 @@ impl CompiledPatterns {
     /// (`masked_values_by_id`'s shape over the validated pairs; the
     /// table is per-call like the values themselves, and the routing is
     /// the same first-index arithmetic the free spelling pays at its
-    /// own seam).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `values` is missing an entry for any compiled pattern key.
-    /// Callers should obtain `values` from [`CompiledPatterns::replace_values`].
+    /// own seam). Returns [`ReplaceError::MissingValue`] if `values` omits
+    /// any compiled pattern key (callers normally obtain `values` from
+    /// [`CompiledPatterns::replace_values`]).
     pub fn replace_many_masked<'a>(
         &self,
         text: &'a str,
         values: &HashMap<&str, &str>,
         mask: char,
-    ) -> Cow<'a, str> {
+    ) -> Result<Cow<'a, str>, ReplaceError> {
         let by_id: Vec<(&str, usize)> = self
-            .values_by_id(values)
+            .values_by_id(values)?
             .into_iter()
             .map(|value| (value, value.chars().count()))
             .collect();
-        scan_replace_masked(&self.ac, &self.first_id, &by_id, text, mask)
+        Ok(scan_replace_masked(
+            &self.ac,
+            &self.first_id,
+            &by_id,
+            text,
+            mask,
+        ))
     }
 
     /// Route validated call-time values into the first-index space the
-    /// replace scans read. Panics if any compiled pattern key is absent
-    /// from `values` rather than silently substituting an empty string.
-    fn values_by_id<'v>(&self, values: &HashMap<&str, &'v str>) -> Vec<&'v str> {
+    /// replace scans read. Iterates `self.patterns` in compiled order so
+    /// missing-key reporting is deterministic.
+    fn values_by_id<'v>(
+        &self,
+        values: &HashMap<&str, &'v str>,
+    ) -> Result<Vec<&'v str>, ReplaceError> {
         let mut by_id = vec![""; self.first_id.len()];
-        for (pattern, &idx) in &self.first_index {
-            let value = values
-                .get(pattern.as_str())
-                .copied()
-                .expect("every compiled pattern key must be present in values");
+        for (idx, pattern) in self.patterns.iter().enumerate() {
+            if self.first_id[idx] != idx {
+                continue;
+            }
+            let Some(&value) = values.get(pattern.as_str()) else {
+                return Err(ReplaceError::MissingValue {
+                    pattern: pattern.clone(),
+                });
+            };
             by_id[idx] = value;
         }
-        by_id
+        Ok(by_id)
     }
 }
 
@@ -987,6 +1005,13 @@ mod tests {
             ReplaceError::ReservationRefused { requested: 1 }
                 .source()
                 .is_none()
+        );
+        assert!(
+            ReplaceError::MissingValue {
+                pattern: "cat".to_string()
+            }
+            .source()
+            .is_none()
         );
     }
 
@@ -2010,7 +2035,9 @@ mod tests {
                     matches!(&want, Cow::Borrowed(_)),
                     "Cow contract: pairs {set:?} over {text:?}"
                 );
-                let masked = cp.replace_many_masked(text, &values_map, '#');
+                let masked = cp
+                    .replace_many_masked(text, &values_map, '#')
+                    .unwrap_or_else(|err| panic!("masked splice refused on {text:?}: {err}"));
                 let want_masked = replace_masked(set, text, '#');
                 assert_eq!(
                     &*masked, &*want_masked,
@@ -2298,27 +2325,78 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "every compiled pattern key must be present in values")]
-    fn compiled_replace_single_key_panics_on_missing_value() {
+    fn compiled_replace_single_key_returns_missing_value_error() {
         let cp = compiled(&["cat"]);
         let empty = HashMap::new();
-        let _ = cp.replace_many("cat", &empty);
+        let err = cp.replace_many("cat", &empty).unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "cat"),
+            "expected MissingValue naming 'cat', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"cat\""
+        );
     }
 
     #[test]
-    #[should_panic(expected = "every compiled pattern key must be present in values")]
-    fn compiled_replace_multi_key_panics_on_missing_value() {
-        let cp = compiled(&["cat", "dog"]);
+    fn compiled_replace_multi_key_returns_missing_value_error() {
+        let cp = compiled(&["cat", "dog", "bird"]);
         let partial = HashMap::from([("cat", "X")]);
-        let _ = cp.replace_many("cat and dog", &partial);
+        let err = cp.replace_many("cat and dog", &partial).unwrap_err();
+        // Deterministic compiled-order reporting: "dog" precedes "bird".
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "dog"),
+            "expected MissingValue naming first missing pattern 'dog', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"dog\""
+        );
     }
 
     #[test]
-    #[should_panic(expected = "every compiled pattern key must be present in values")]
-    fn compiled_replace_masked_panics_on_missing_value() {
+    fn compiled_replace_masked_returns_missing_value_error() {
         let cp = compiled(&["cat", "dog"]);
         let partial = HashMap::from([("cat", "X")]);
-        let _ = cp.replace_many_masked("cat and dog", &partial, '*');
+        let err = cp
+            .replace_many_masked("cat and dog", &partial, '*')
+            .unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "dog"),
+            "expected MissingValue naming 'dog', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"dog\""
+        );
+    }
+
+    #[test]
+    fn single_key_multibyte_shrink_matches_multi_key_and_preserves_identity() {
+        // Multibyte key shrinking to a shorter ASCII value (and to empty),
+        // exercising the `value.len() < key.len()` closed-form byte arithmetic
+        // in `scan_replace_single`, exact output byte length, multi-key parity,
+        // and the `Cow::Borrowed` identity contract.
+        let text = "pre-🦀🦀-mid-🦀-post";
+        let single = replace_many(text, &[("🦀", "x")]).expect("single-key shrink");
+        let multi =
+            replace_many(text, &[("🦀", "x"), ("NEVER_MATCHES", "y")]).expect("multi-key shrink");
+        assert_eq!(&*single, "pre-xx-mid-x-post");
+        assert_eq!(single.len(), text.len() - 3 * ("🦀".len() - "x".len()));
+        assert_eq!(&*single, &*multi);
+        assert!(matches!(single, Cow::Owned(_)));
+
+        // Shrinking to empty deletes every multibyte match cleanly.
+        let deleted = replace_many(text, &[("🦀", "")]).expect("single-key delete");
+        assert_eq!(&*deleted, "pre--mid--post");
+        assert_eq!(deleted.len(), text.len() - 3 * "🦀".len());
+
+        // Identity cases come back borrowed without allocating a new buffer.
+        let same = replace_many(text, &[("🦀", "🦀")]).expect("single-key identity");
+        assert!(matches!(same, Cow::Borrowed(s) if s == text));
+        let absent = replace_many(text, &[("東京", "x")]).expect("single-key no-match");
+        assert!(matches!(absent, Cow::Borrowed(s) if s == text));
     }
 
     #[test]

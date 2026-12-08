@@ -2,11 +2,13 @@
 //! `re.compile()` answer to the per-call automaton build every free
 //! search spelling pays.
 //!
-//! The cost being amortized: each of `find_patterns` /
-//! `find_patterns_iter` / `count_matches` / `replace_many` /
-//! `replace_many_masked` builds its aho-corasick automaton (and the
-//! duplicate-id remap or first-value map) from the pattern list on every
-//! call, linear in the total pattern bytes. For a one-off call that is
+//! The cost being amortized: `find_patterns` / `find_patterns_iter` /
+//! `count_matches` / `replace_many_masked` and multi-key `replace_many`
+//! calls build an aho-corasick automaton (and the duplicate-id remap or
+//! first-value map) from the pattern list on every call, linear in the total
+//! pattern bytes (single-distinct-key `replace_many` skips the automaton
+//! build and scans with `str::match_indices` directly). For a one-off call
+//! that is
 //! the right shape; for a pipeline that runs the same fixed vocabulary
 //! (a redaction list, a terminology rewrite table) over many texts or
 //! many times, the build is a fixed cost the work keeps re-paying for an
@@ -257,7 +259,9 @@ impl CompiledPatterns {
         let core = self.core.clone();
         let out = borrow_dict_pairs(&replacements, |pairs| {
             py.detach(|| match core.replace_values(pairs) {
-                Ok(values) => Ok(core.replace_many_masked(s, &values, mask_char)),
+                Ok(values) => core
+                    .replace_many_masked(s, &values, mask_char)
+                    .map_err(|err| err.to_string()),
                 Err(mismatch) => Err(mismatch.message()),
             })
             .map_err(PyValueError::new_err)

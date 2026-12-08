@@ -708,15 +708,16 @@ def diff_opcodes_lines(
 ) -> list[tuple[str, int, int, int, int]]: ...
 
 # GIL note: the find_patterns argument shape over a dict: one GIL-held walk
-# borrowing each key and value, then automaton build + scan + splice with
-# the GIL released, then either the identity return (no key matched, or the
-# net effect is the identity: tors.replace_many(s, m) is s exactly when s is
-# surrogate-free and tors.replace_many(s, m) == s) or the O(output) string
-# marshalling. Lone surrogates in `text` neutralize 1:1 to U+FFFD at the
-# boundary (keys and values stay strict UTF-8). No list-shape class: the
-# return is one string. Leftmost-longest semantics (not re.sub's
-# leftmost-first), non-overlapping, replacements never re-scanned; dict order
-# cannot matter.
+# borrowing each key and value, then scan + splice (single-key maps scan
+# directly with `str::match_indices` without building an automaton; multi-key
+# maps build the automaton, scan, and splice) with the GIL released, then
+# either the identity return (no key matched, or the net effect is the
+# identity: tors.replace_many(s, m) is s exactly when s is surrogate-free and
+# tors.replace_many(s, m) == s) or the O(output) string marshalling. Lone
+# surrogates in `text` neutralize 1:1 to U+FFFD at the boundary (keys and
+# values stay strict UTF-8). No list-shape class: the return is one string.
+# Leftmost-longest semantics (not re.sub's leftmost-first), non-overlapping,
+# replacements never re-scanned; dict order cannot matter.
 def replace_many(text: str, replacements: dict[str, str]) -> str: ...
 
 # GIL note (the word_bounds list-shape precedent, again): the automaton build,
