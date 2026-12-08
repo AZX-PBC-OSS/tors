@@ -25,6 +25,10 @@ mod temporal_iso;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Committed XLSX seed framed for [`Input`] (`<u32 LE selector><u16 LE ceiling><raw ZIP>`).
+/// Do not drop a raw ZIP (`PK\x03\x04`) into `fuzz/seeds/documents_nonpdf/`:
+/// its leading bytes (`0x04034b50`) decode as variant 0 (`NonPdfFormat::Html`),
+/// silently bypassing the XLSX lane. Validated once at startup by `verify_xlsx_seed`.
 const XLSX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/xlsx_temporal_structure");
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
@@ -103,6 +107,10 @@ const fn kind_supports_structure(kind: Kind) -> bool {
     }
 }
 
+/// Binary `Arbitrary` framing for `documents_nonpdf` corpus entries:
+/// 4-byte `<u32 LE selector>` (`NonPdfFormat`), 2-byte `<u16 LE ceiling>`,
+/// followed by the remaining raw payload bytes borrowed directly via
+/// `arbitrary_take_rest` (zero-copy, no length-prefix corruption of ZIP bytes).
 #[derive(Arbitrary, Debug)]
 struct Input<'a> {
     format: NonPdfFormat,

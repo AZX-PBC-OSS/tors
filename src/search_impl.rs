@@ -61,8 +61,11 @@
 //!
 //! # The compiled spelling
 //!
-//! The free functions below build their automaton (and the duplicate-id
-//! remap, and value tables) from the pattern list on every call:
+//! The free functions below generally build their automaton (and the
+//! duplicate-id remap, and value tables) from the pattern list on every call
+//! — the single-distinct-key `replace_many` fast path skips the automaton
+//! build and runs `str::match_indices` directly, while multi-key calls and
+//! `replace_many_masked` build the automaton per call:
 //! the right shape for a one-off call, the wrong shape for a pipeline
 //! that runs the same fixed vocabulary (a redaction list, a terminology
 //! rewrite table) over many texts or many times, where the per-call build
@@ -2247,7 +2250,7 @@ mod tests {
         // Length-preserving in CHARACTERS; on this all-ASCII shape the
         // byte size is the input's too, so a short key cannot amplify and
         // the masked splice runs uncapped (the ceiling lives in
-        // scan_replace only). 33 MiB in, 33 MiB out. The multibyte side —
+        // splice_bounded for both unmasked lanes). 33 MiB in, 33 MiB out. The multibyte side —
         // bytes may grow, bounded by 4 × chars — is pinned by
         // masked_byte_length_is_bounded_by_four_times_the_chars.
         let text = "a".repeat(MAX_OUTPUT_BYTES + 1);

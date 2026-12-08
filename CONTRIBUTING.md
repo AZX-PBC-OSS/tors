@@ -88,9 +88,21 @@ runs them without a time limit (stop with Ctrl-C). Both pass the target's
 gitignored `fuzz/corpus/<target>/` directory first (libFuzzer writes newly
 discovered units only there) and, when the target has one, the tracked
 `fuzz/seeds/<target>/` directory as a read-only corpus second: a curated seed
-is what makes a short pass reach an exact 36-byte UUID, ISO date, or IPv4 shape
-an unseeded run cannot synthesize, so add the input as a small UTF-8 file there
-rather than only relying on the campaign to find it. The `fuzz/` crate is
+is what makes a short pass reach an exact 36-byte UUID, ISO date, IPv4, or
+OOXML shape an unseeded run cannot synthesize. For raw byte-slice targets, add
+the input as a small UTF-8 file there; for typed `Arbitrary` targets such as
+`documents_nonpdf`, seeds are binary-framed for `Input<'a>` as
+`<u32 selector><u16 LE ceiling><remaining payload>` (a raw ZIP starting with
+`PK\x03\x04` dropped into `fuzz/seeds/documents_nonpdf/` has selector bytes
+`0x04034b50`, which `arbitrary` maps to variant 0 — `NonPdfFormat::Html` —
+silently testing HTML instead of XLSX). To regenerate the XLSX seed, build a
+deterministic workbook ZIP with `_xlsx_package` in `tests/documents.py`,
+prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))` (selecting
+`NonPdfFormat::Xlsx` with `ceiling == len(zip_bytes)`), write it to
+`fuzz/seeds/documents_nonpdf/xlsx_temporal_structure`, and confirm startup
+validation passes with `cargo +nightly fuzz run documents_nonpdf
+fuzz/seeds/documents_nonpdf -- -runs=0` (which runs `verify_xlsx_seed` in the
+target's `init` hook and replays the seed read-only). The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly

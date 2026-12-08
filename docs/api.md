@@ -2229,8 +2229,10 @@ the argument walk plus the O(output) marshalling, measured at the ping floor
 even on a 1.28M-replacement dense map.
 
 **Output ceiling.** The spliced output's byte size is computed before anything is
-allocated (saturating arithmetic over the match spans) and refused past **32 MiB**
-with a catchable `ValueError` naming the refused size and the ceiling — the
+allocated — via saturating closed-form length arithmetic on the single-key path
+(`str::match_indices`) or a saturating span sum over the automaton matches on
+the multi-key path — and refused past **32 MiB** before `try_reserve` with a
+catchable `ValueError` naming the refused size and the ceiling — the
 documents layer's own byte contract (`DEFAULT_ANYDOC_INPUT_LIMIT`), one
 convention for how many bytes is one tors object. The unit is UTF-8 bytes, and no
 replacement value is ever truncated mid-character: values are spliced whole or
