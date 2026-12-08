@@ -405,3 +405,32 @@ async def _consume_fusion_aio() -> tuple[list[tuple[int, float]], list[tuple[str
 
 
 assert asyncio.run(_consume_fusion_aio()) == (fused_ints, score_fused_strs, ndcg_f)
+
+# Verify every public typing alias and TypedDict re-exported from `tors._types`
+# through `tors/__init__.pyi` resolves under strict Pyright checking.
+_public_reexports: tuple[object, ...] = (
+    tors.CandidatePairs,
+    tors.ChunkQuality,
+    tors.DedupResult,
+    tors.GroundingReport,
+    tors.GroundingReportAggregate,
+    tors.GroundingReportSentence,
+    tors.GroundingResult,
+    tors.GroundingSnippet,
+    tors.JSONValue,
+    tors.LogRuleName,
+    tors.PiiRuleName,
+    tors.RedactorMatchMode,
+    tors.RedactorReport,
+    tors.RedactorRule,
+    tors.RedactorSpan,
+    tors.RepairAction,
+    tors.ScrubPiiReport,
+    tors.ScrubSecretsReport,
+    tors.SecretRuleName,
+    tors.SecretRulePreset,
+    tors.SentenceGrounding,
+    tors.Span,
+    tors.StemmerLanguage,
+)
+assert len(_public_reexports) == 23

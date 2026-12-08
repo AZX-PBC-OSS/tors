@@ -226,37 +226,15 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
 def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
     """The exported tuples are valid inputs only while their element alias
     names every rule the runtime accepts; the preset alias is the same
-    closed-set contract for the two string spellings."""
-    aliases: dict[str, tuple[str, ...]] = {}
-    for node in ast.parse(_PYI.read_text(encoding="utf-8")).body:
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
-            continue
-        if not isinstance(node.value.value, ast.Name) or node.value.value.id != "Literal":
-            continue
-        for target in node.targets:
-            if isinstance(target, ast.Name) and target.id in {
-                "SecretRuleName",
-                "SecretRulePreset",
-                "LogRuleName",
-                "PiiRuleName",
-            }:
-                values = ast.literal_eval(node.value.slice)
-                assert isinstance(values, tuple)
-                aliases[target.id] = values
+    closed-set contract for the two string spellings. The aliases are defined
+    once in ``tors._types`` and re-exported by both ``tors`` and
+    ``tors/__init__.pyi``."""
+    from typing import get_args
 
-    assert aliases.keys() == {
-        "SecretRuleName",
-        "SecretRulePreset",
-        "LogRuleName",
-        "PiiRuleName",
-    }
-    assert len(aliases["SecretRuleName"]) == len(set(aliases["SecretRuleName"]))
-    assert set(aliases["SecretRuleName"]) == set(tors.SECRET_RULES_ALL)
-    assert set(aliases["SecretRulePreset"]) == {"default", "all"}
-    assert len(aliases["LogRuleName"]) == len(set(aliases["LogRuleName"]))
-    assert set(aliases["LogRuleName"]) == set(tors.LOG_RULES_ALL)
-    assert len(aliases["PiiRuleName"]) == len(set(aliases["PiiRuleName"]))
-    assert set(aliases["PiiRuleName"]) == set(tors.PII_RULES_ALL)
+    assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
+    assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
+    assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
+    assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
 
 
 def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
@@ -525,11 +503,12 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
     base = _PYI.read_text(encoding="utf-8")
 
     inherited = base + (
-        "\nclass ScrubPiiReportExtended(ScrubPiiReport):\n    extra: int\n"
+        "\nclass _BaseReport(TypedDict):\n    ok: bool\n"
+        "\nclass _ExtendedReport(_BaseReport):\n    extra: int\n"
     )
     defs = _stub_defs(inherited)
-    assert "ScrubPiiReportExtended" not in defs
-    assert "ScrubPiiReport" not in defs
+    assert "_ExtendedReport" not in defs
+    assert "_BaseReport" not in defs
 
     value_class = base + "\nclass NotATypedDict:\n    pass\n"
     try:
@@ -541,12 +520,9 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
 
 
 def test_promised_runtime_types_are_importable_from_tors() -> None:
-    """Every public type alias and TypedDict re-exported from ``tors._types``
-    must be directly importable from ``tors`` at runtime without
-    ``TYPE_CHECKING`` guards, stay out of ``tors.__all__``, and keep the
-    closed rule-name Literals aligned with the runtime preset tuples."""
-    from typing import get_args
-
+    """Every public type alias and TypedDict defined in ``tors._types`` must
+    be directly importable from ``tors`` at runtime without ``TYPE_CHECKING``
+    guards, stay out of ``tors.__all__``, and keep internal helpers private."""
     import tors._types as _types
     from tors import (
         CandidatePairs,
@@ -606,7 +582,6 @@ def test_promised_runtime_types_are_importable_from_tors() -> None:
         assert getattr(_types, name) is value
         assert name not in exported, f"{name} is a type-only export and must stay out of __all__"
 
-    assert set(get_args(SecretRuleName)) == set(tors.SECRET_RULES_ALL)
-    assert set(get_args(SecretRulePreset)) == {"default", "all"}
-    assert set(get_args(LogRuleName)) == set(tors.LOG_RULES_ALL)
-    assert set(get_args(PiiRuleName)) == set(tors.PII_RULES_ALL)
+    for private_name in ("_JSONMapping", "_DecodedJSON"):
+        assert hasattr(_types, private_name)
+        assert not hasattr(tors, private_name), f"{private_name} must remain internal to _types"

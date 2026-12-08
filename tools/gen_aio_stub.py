@@ -30,6 +30,7 @@ against the committed file, and both sides are the formatted spelling.
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -93,10 +94,10 @@ def _spells_name(node: ast.FunctionDef, name: str) -> bool:
     """Whether one sync stub signature's annotations spell a given bare
     name (``Any``, ``Hashable``).
 
-    Walks the annotation subtrees (parameters and return) only: a comment
-    or docstring elsewhere in the source may name the type in prose, and
-    the header must import a name exactly when a signature needs it (an
-    unused import in the stub is as stale as a missing one).
+    Walks the annotation subtrees (parameters, type-parameter bounds, and
+    return) only: a comment or docstring elsewhere in the source may name the
+    type in prose, and the header must import a name exactly when a signature
+    needs it (an unused import in the stub is as stale as a missing one).
     """
     args = node.args
     annotations = [
@@ -134,7 +135,6 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     needs_any = False
     needs_hashable = False
     used_type_names: set[str] = set()
-    import re
 
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef) or node.name not in wrapped:
@@ -149,12 +149,12 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
         translated += 1
         needs_any = needs_any or _spells_any(node)
         needs_hashable = needs_hashable or _spells_name(node, "Hashable")
-        # The sync stub's type-layer names (the structural TypedDicts and
-        # the recursive alias, all module-level assigns in
-        # ``__init__.pyi``): a translated signature that spells one must
-        # import it — the generated stub is a standalone module, and
-        # ruff's F821 gate reads it. Word-boundary match: a name must
-        # appear as ITSELF, not as a substring of another identifier.
+        # The sync stub's type-layer names (the public aliases, TypedDicts,
+        # and protocols re-exported by ``__init__.pyi``): a translated
+        # signature that spells one must import it — the generated stub is a
+        # standalone module, and ruff's F821 gate reads it. Word-boundary
+        # match: a name must appear as ITSELF, not as a substring of another
+        # identifier.
 
         for type_name in (
             "CandidatePairs",

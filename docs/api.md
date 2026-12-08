@@ -6217,7 +6217,7 @@ is a microsecond pass, prefer the sync spelling there.
 ## `tors.content_hash`
 
 ```python
-def content_hash(obj: str | int | float | bool | None | list | tuple | dict) -> str: ...
+def content_hash(obj: JSONValue) -> str: ...
 ```
 
 The object content hash: the lowercase-hex SHA-256 of the object's
@@ -6262,7 +6262,13 @@ they raise `UnicodeEncodeError` where `json.dumps` succeeds, the
 documented divergence below), `int` (arbitrary precision), `float`,
 `bool`, `None`. Containers: `list`, `tuple`, `dict`. Anything else raises
 `TypeError` naming the type (`set`, `frozenset`, `bytes`, `bytearray`,
-custom classes, plain `Enum`, views, iterators alike). Circular references
+`range`, `memoryview`, `MappingProxyType`, custom `Mapping`s, custom
+classes, plain `Enum`, views, iterators alike). The static `JSONValue`
+alias uses covariant structural `Sequence` and mapping protocols for
+caller ergonomics (so typed `dict[str, str]` or `list[int]` values pass
+strict type checkers without casts); it is therefore statically wider
+than the runtime `list`/`tuple`/`dict` container check, which remains
+enforced via `TypeError`. Circular references
 raise `ValueError` on both sides (`json.dumps`'s own marker semantics: a
 shared sibling is fine, only a true cycle raises). One scoped exception-type
 divergence: *doubly* invalid input — a circular dict that also carries a

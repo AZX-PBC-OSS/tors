@@ -1,8 +1,8 @@
-"""Runtime definitions for the typing aliases and TypedDicts declared in
-``tors/__init__.pyi``.
+"""Single source of truth for tors's public typing aliases and TypedDicts.
 
-Importing ``from tors import JSONValue, SecretRuleName, Span`` works at runtime
-as well as during static type checking, without adding type-only symbols to
+Re-exported by both ``tors/__init__.py`` (runtime) and ``tors/__init__.pyi``
+(static type checking) so ``from tors import JSONValue, SecretRuleName, Span``
+resolves to one definition without adding type-only symbols to
 ``tors.__all__``.
 """
 
@@ -12,6 +12,25 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, Protocol, TypedDict
 
 
+# Structural covariant JSON value alias used for input parameters such as
+# `content_hash(obj)`.
+#
+# Container positions use structural `Sequence` and `_JSONMapping` so callers
+# can pass typed containers like `dict[str, str]`, `dict[str | int, float]`,
+# or `list[int]` under strict type checking without casts (invariant
+# `list`/`dict` and key-invariant `Mapping` would reject them). Because those
+# protocols are structural, static typing is intentionally wider than the
+# runtime container check in `content_hash` — which accepts only `list`,
+# `tuple`, and `dict` (and their subclasses) and raises `TypeError` for other
+# sequences or mappings such as `bytes`, `bytearray`, `range`, `memoryview`,
+# or `MappingProxyType`.
+#
+# Dict keys are restricted to `str | int | float | bool | None` (anything else
+# is a `TypeError`). Non-str keys hash as their JSON spelling ("1", "1.0",
+# "true", "null"), so dicts that compare equal under Python's key aliasing
+# ({True: x} == {1: x} == {1.0: x}) hash differently; canonicalize numeric-key
+# dicts before using `content_hash` as a cache or dedup key. Recursive aliases
+# use forward references on every level below the top.
 class _JSONMapping(Protocol):
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[str | int | float | bool | None]: ...
@@ -28,6 +47,10 @@ JSONValue = (
     | _JSONMapping
 )
 
+# Concrete decoded JSON output shape (used by `RepairAction["from"]` /
+# `RepairAction["to"]`): strictly a subtype of covariant `JSONValue` so
+# `content_hash(action["from"])` works directly, while preserving concrete
+# `isinstance(v, dict)` narrowing without `Unknown`.
 _DecodedJSON = (
     str
     | int
@@ -39,12 +62,19 @@ _DecodedJSON = (
 )
 
 
+# The scrub report's one redaction span, ordered by start, codepoint
+# indices into the INPUT text.
 class Span(TypedDict):
     type: str
     start: int
     end: int
 
 
+# `scrub_pii_report`'s shape, all four keys present every time:
+# `text` is the scrubbed output (== scrub_pii(...) byte-exact),
+# `redacted` the per-rule + per-family counts (lowercase family names,
+# absent types omitted), `skipped` the detected-but-preserved families
+# (always {} when families=None), `spans` the redaction spans.
 class ScrubPiiReport(TypedDict):
     text: str
     redacted: dict[str, int]
@@ -52,6 +82,13 @@ class ScrubPiiReport(TypedDict):
     spans: list[Span]
 
 
+# `scrub_secrets_report`'s shape, all three keys present every time:
+# `text` is the scrubbed output (== scrub_secrets(...) byte-exact),
+# `redacted` the per-kind counts (lowercase names, absent kinds omitted;
+# the stripe rule reports stripe_live / stripe_test separately and the
+# github lanes report github_token / github_pat / github_legacy_token),
+# `spans` the redaction spans (one scan, input codepoint indices, no offset
+# mapping).
 class ScrubSecretsReport(TypedDict):
     text: str
     redacted: dict[str, int]
@@ -102,6 +139,8 @@ LogRuleName = Literal[
     "pem_key_truncated",
 ]
 
+# The `scrub_pii` `rules=` closed set: the two contact rules, the keys rule,
+# and the four opt-in structured rules.
 PiiRuleName = Literal[
     "contact_email",
     "contact_phone",
@@ -113,6 +152,10 @@ PiiRuleName = Literal[
 ]
 
 
+# One `highlight` snippet: CHARACTER offsets (`start`/`end`, Python
+# codepoint indices) into the ORIGINAL text argument — `text[start:end]`
+# is exactly `text`, and the span's ROUGE-W-shaped F1 against the query
+# (`score`, in [0.0, 1.0]).
 class GroundingSnippet(TypedDict):
     text: str
     start: int
@@ -120,21 +163,32 @@ class GroundingSnippet(TypedDict):
     score: float
 
 
+# `highlight`'s shape, both keys present every time: `snippets` ordered by
+# position, non-overlapping (empty when there is no overlap at all), and
+# `score` the best snippet's score (0.0 when `snippets` is empty).
 class GroundingResult(TypedDict):
     snippets: list[GroundingSnippet]
     score: float
 
 
+# `ground_sentences`' shape: one GroundingSnippet-shaped entry per UAX #29
+# sentence of the text, in position order, and `score` the best sentence's
+# score (the MAX, not the mean; 0.0 when `sentences` is empty).
 class SentenceGrounding(TypedDict):
     sentences: list[GroundingSnippet]
     score: float
 
 
+# `chunk_quality`'s shape, both keys present every time, both in [0.0, 1.0]:
+# `integrity` the fraction of UAX #29 sentences no chunk boundary crosses,
+# `cohesion` the mean within-chunk sentence-to-chunk Dice similarity over
+# width-3 word shingles (lexical proxy).
 class ChunkQuality(TypedDict):
     integrity: float
     cohesion: float
 
 
+# One `grounding_report` sentence entry, all six keys present every time.
 class GroundingReportSentence(TypedDict):
     text: str
     start: int
@@ -144,6 +198,7 @@ class GroundingReportSentence(TypedDict):
     grounded: bool
 
 
+# `grounding_report`'s aggregate, all seven keys present every time.
 class GroundingReportAggregate(TypedDict):
     grounded_ratio: float
     grounded: int
@@ -154,11 +209,16 @@ class GroundingReportAggregate(TypedDict):
     query_score: float
 
 
+# `grounding_report`'s shape, both keys present every time.
 class GroundingReport(TypedDict):
     sentences: list[GroundingReportSentence]
     aggregate: GroundingReportAggregate
 
 
+# One `repair_json_diagnostics` entry, all six keys present every time
+# (`from`/`to`/`suggestion` are None when the action did not move a value
+# or offer a hint — a stable shape consumers can index blindly). Functional
+# spelling because `from` is a keyword.
 RepairAction = TypedDict(
     "RepairAction",
     {
@@ -171,6 +231,9 @@ RepairAction = TypedDict(
     },
 )
 
+# The Snowball languages `rust-stemmers` ships: see tokenize_impl.rs's
+# STEMMER_LANGUAGES (this is that same list, spelled as a type). Shared by
+# tf_idf's, bm25_rank's, and apply_pipeline's stemmer= parameter.
 StemmerLanguage = Literal[
     "arabic",
     "danish",
@@ -193,6 +256,8 @@ StemmerLanguage = Literal[
 ]
 
 
+# One redaction span, in codepoint indices of the input text: the rule and
+# label names that produced it, ordered by start.
 class RedactorSpan(TypedDict):
     start: int
     end: int
@@ -200,6 +265,9 @@ class RedactorSpan(TypedDict):
     label: str
 
 
+# `scrub_report`'s shape, all three keys present every time: `text` is the
+# scrubbed output (identical to `scrub(text)`), `counts` the per-rule
+# redacted counts (absent rules omitted), `spans` the redaction spans.
 class RedactorReport(TypedDict):
     text: str
     counts: dict[str, int]
@@ -210,11 +278,15 @@ RedactorRule = Mapping[str, Any]
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
 
+# `dedup_near_dup`'s result, all three keys present every time, all
+# indices into the INPUT order.
 class DedupResult(TypedDict):
     kept: list[int]
     dropped: list[int]
     groups: list[list[int]]
 
 
+# `lsh_candidates`'s result: `pairs` is the deduplicated candidate pair list,
+# each pair (i, j) with i < j, in ascending (i, j) order.
 class CandidatePairs(TypedDict):
     pairs: list[tuple[int, int]]
