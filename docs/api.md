@@ -1078,13 +1078,24 @@ order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
 `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
 credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
-runs before `pg_detail_lines` with a fail-closed escaped-DETAIL boundary so
-neither a password nor a DETAIL payload survives when both appear on one line:
-`scrub("pg://u:p\\nDETAIL:x@h')")` and
-`scrub("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')")` both return
-`"pg://u:***')"`, while
-`scrub("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')")` returns
-`"pg://u:***@h')"`; and `auth_headers` runs before `jwt_tokens` so
+runs before `pg_detail_lines` with an unconditional fail-closed escaped-DETAIL
+boundary recognizing the same `(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:`
+prefix as `pg_detail_lines`, so neither a password nor a DETAIL payload
+survives when both appear on one line:
+`scrub("pg://u:p\\nDETAIL:x@h')")`,
+`scrub("pg://u:hunter2\\n    +   | DETAIL:x@h')")`,
+`scrub("pg://u:hunter2\\nDETAIL:no-at')")`, and
+`scrub("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')")` all return
+`"pg://u:***')"`; as a deliberate fail-closed trade-off, a pathless
+`host:port` or `@host` glued directly to an escaped `DETAIL:` marker
+over-redacts to `***` —
+`scrub("https://example.com:8080\\nDETAIL:connection refused')")` returns
+`"https://example.com:***')"`, while URIs separated by `/`, `?`, `#`, or
+whitespace before the escaped `DETAIL:` preserve host and port:
+`scrub("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")` returns
+`"pg://u:***@db:5432/app')"` and
+`scrub("https://example.com:8080/api\\nDETAIL:connection refused')")` returns
+`"https://example.com:8080/api')"`; and `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the

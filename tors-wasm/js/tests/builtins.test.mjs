@@ -97,6 +97,12 @@ test("scrubLogText converges in one call for a single named rule", () => {
     [["uri_userinfo"], "http://a?b:c@d", "http://a?b:c@d"],
     [["uri_userinfo"], "http://a#b:c@d", "http://a#b:c@d"],
     [["uri_userinfo"], "pg://u:p\\nDETAIL:x@h')", "pg://u:***\\nDETAIL:x@h')"],
+    [
+      ["uri_userinfo"],
+      "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+      "pg://u:***\\n    +   | DETAIL:x@h')",
+    ],
+    [["uri_userinfo"], "pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***\\nDETAIL:no-at')"],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
@@ -107,9 +113,16 @@ test("scrubLogText converges in one call for a single named rule", () => {
 
   for (const [text, expected] of [
     ["pg://u:p\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\n    +   | DETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\n\t| DETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***')"],
+    ["pg://u:foo\\r\\r\\nDETAIL:x@h')", "pg://u:***')"],
     ["pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"],
     ["pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"],
-    ["pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***@h')"],
+    ["pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***')"],
+    ["pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***@db:5432/app')"],
+    ["https://example.com:8080\\nDETAIL:connection refused')", "https://example.com:***')"],
+    ["https://example.com:8080/api\\nDETAIL:connection refused')", "https://example.com:8080/api')"],
   ]) {
     const once = scrubLogText(text);
     assert.equal(once, expected, text);

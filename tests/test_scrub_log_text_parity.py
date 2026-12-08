@@ -14,7 +14,7 @@ extension is pinned against them exactly (
         re.MULTILINE,
     )
     _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
-    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[|+]*DETAIL:")
+    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -176,7 +176,7 @@ QUOTED_PATTERNS: dict[str, str] = {
         r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
-    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[|+]*DETAIL:",
+    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
@@ -288,10 +288,11 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
 
 # The rule lanes every corpus case runs under: the full chain, each rule
 # alone, and the interaction pairs (pg+userinfo, the pair whose interaction
-# is the canonical-order contract — a DETAIL deletion can eat the `@` the
-# userinfo mask anchors on; the two conninfo names together, the pair
-# that must run as ONE combined pass; and auth+jwt, the pair whose order
-# keeps `Authorization: Bearer ***` whole).
+# is the canonical-order contract — `uri_userinfo` runs before
+# `pg_detail_lines` with a fail-closed escaped-DETAIL boundary so neither a
+# password nor a DETAIL payload survives when both appear on one line; the two
+# conninfo names together, the pair that must run as ONE combined pass; and
+# auth+jwt, the pair whose order keeps `Authorization: Bearer ***` whole).
 RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("full", None),
     ("uri_userinfo", ["uri_userinfo"]),
@@ -365,10 +366,13 @@ def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
 class TestQuotedPin:
     @pytest.mark.parametrize("name", sorted(QUOTED_PATTERNS))
     def test_reference_patterns_are_the_quoted_pin(self, name: str) -> None:
+        # Pins the pure-Python reference oracle's compiled regexes against the
+        # quoted pin table above (behavioral parity against Rust's hand-rolled
+        # byte scanners is enforced by the corpus and Hypothesis lanes below).
         assert _COMPILED_PATTERNS[name].pattern == QUOTED_PATTERNS[name], (
             f"reference.py's {name} drifted from the quoted pin in this "
-            "file's header: a re-sync (deliberate, against the live module) "
-            "or a bug; either way the two spellings must not diverge silently"
+            "file's header: a deliberate grammar re-sync or a bug; either way "
+            "the two spellings must not diverge silently"
         )
 
     def test_the_cred_param_names_are_the_quoted_pin(self) -> None:
@@ -741,11 +745,19 @@ _CORPUS: list[str] = [
     "pg://u:p\\nDETAIL:x@h')",
     "pg://u:p\\r\\nDETAIL:x@h')",
     "pg://u:p\\n||+DETAIL:x@h')",
+    "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+    "pg://u:hunter2\\n\t| DETAIL:x@h')",
+    "pg://u:hunter2\\nDETAIL:no-at')",
+    "pg://u:foo\\r\\r\\nDETAIL:x@h')",
+    "pg://u:foo\\r\\nbar\\r\\nDETAIL:x@h')",
     "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
     "pg://u:p@ss\\nDETAIL:x@h')",
     "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+    "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
     "pg://u:\\nDETAIL:x@h')",
+    "pg://u:\\n    +   | DETAIL:x@h')",
     "https://example.com:8080\\nDETAIL:connection refused')",
+    "https://example.com:8080/api\\nDETAIL:connection refused')",
     "a://u:p\\nDETAIL:x@h",
     "a://u:p@h more text?password=zz",
     "postgres://w:pw@a.b/c?passphrase=sec&other=1",
@@ -1122,8 +1134,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_504
-_RULE_LANE_COUNT = 18  # 12,504 x 18 = 225,072 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_512
+_RULE_LANE_COUNT = 18  # 12,512 x 18 = 225,216 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1181,9 +1193,9 @@ class TestCorpusDifferential:
 
     @pytest.mark.parametrize(("lane", "rules"), RULE_LANES, ids=[lane for lane, _ in RULE_LANES])
     def test_tors_matches_the_chain(self, lane: str, rules: list[str] | None) -> None:
-        # One item per lane over the whole case list: 18 items instead of
-        # 18 x 12,489. The loop covers every pair, the executed-count pin at
-        # its end proves the coverage, and `_case_label` names the case a
+        # One item per lane over the whole case list instead of one item per
+        # (lane, text) pair. The loop covers every pair, the executed-count pin
+        # at its end proves the coverage, and `_case_label` names the case a
         # failure came from.
         assert len(RULE_LANES) == _RULE_LANE_COUNT, (
             f"expected {_RULE_LANE_COUNT} rule lanes, found {len(RULE_LANES)}"
@@ -1222,10 +1234,15 @@ _DETAIL_PIECES = st.lists(
         [
             "\\n",
             "\\r\\n",
+            "\\r",
             "DETAIL:",
             "DETAIL",
             " ",
             "\t",
+            "|",
+            "+",
+            "| ",
+            "+ ",
             "'",
             "')",
             "x",
@@ -1233,6 +1250,7 @@ _DETAIL_PIECES = st.lists(
             "HINT:",
             '"',
             ")",
+            "pg://u:",
             "a://u:p@h",
             "?password=v",
             "?api_key=v",
@@ -1303,15 +1321,15 @@ class TestHypothesisDifferential:
     @settings(max_examples=250, deadline=None)
     def test_detail_piece_composite_alphabet(self, pieces: list[str]) -> None:
         # Pieces, not chars: random chars almost never spell `DETAIL:`, so
-        # the escaped-pass's lazy-scan/lookahead machinery needs its inputs
-        # assembled from the real shapes (escaped separators, quote
-        # closers, real newlines, HINT lines, DSNs).
+        # the escaped-pass's lazy-scan/lookahead machinery and the
+        # userinfo/DETAIL boundary need inputs assembled from the real shapes
+        # (escaped separators, ExceptionGroup gutters, quote closers, real
+        # newlines, HINT lines, DSNs).
         text = "".join(pieces)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
-        assert tors.scrub_log_text(text, ["pg_detail_lines"]) == (
-            reference_scrub_log_text(text, ["pg_detail_lines"])
-        )
-        _assert_one_round_parity(text, ["pg_detail_lines"])
+        for rules in (["pg_detail_lines"], ["uri_userinfo"], ["uri_userinfo", "pg_detail_lines"]):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
 
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)

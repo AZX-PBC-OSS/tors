@@ -10,7 +10,7 @@ use crate::scrub_impl::{self, RuleSet};
 /// closed-set-of-strings convention as `errors=`/`boundary=` (the
 /// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
 /// accepted set; the names dedupe and apply in canonical order
-/// (`pg_detail_lines` → `uri_userinfo` → `auth_headers` → `oauth_tokens` →
+/// (`uri_userinfo` → `pg_detail_lines` → `auth_headers` → `oauth_tokens` →
 /// `jwt_tokens` → `presigned_url_sigs` → the combined conninfo pass → the
 /// unified secret pass), so caller order is irrelevant by construction.
 fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {

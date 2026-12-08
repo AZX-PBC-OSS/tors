@@ -1540,6 +1540,31 @@ class TestCanonicalOrder:
                 "pg://u:***\\r\\nDETAIL:x@h')",
             ),
             (
+                "pg://u:p\\n||+DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n||+DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n    +   | DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\n\t| DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n\t| DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\nDETAIL:no-at')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:no-at')",
+            ),
+            (
+                "pg://u:foo\\r\\r\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\r\\nDETAIL:x@h')",
+            ),
+            (
                 "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
                 "pg://u:***')",
                 "pg://u:***\\nDETAIL:email=a@b,ssn=123')",
@@ -1551,8 +1576,26 @@ class TestCanonicalOrder:
             ),
             (
                 "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
-                "pg://u:***@h')",
-                "pg://u:***@h\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            (
+                "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***@db:5432/app')",
+                "pg://u:***@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            # Deliberately fail-closed on pathless `host:port` glued directly to
+            # an escaped `DETAIL:` marker; path `/` ends authority before the
+            # marker and preserves host and port.
+            (
+                "https://example.com:8080\\nDETAIL:connection refused')",
+                "https://example.com:***')",
+                "https://example.com:***\\nDETAIL:connection refused')",
+            ),
+            (
+                "https://example.com:8080/api\\nDETAIL:connection refused')",
+                "https://example.com:8080/api')",
+                "https://example.com:8080/api\\nDETAIL:connection refused')",
             ),
             (
                 "a://u:p\\nDETAIL:x@h",
@@ -1564,10 +1607,11 @@ class TestCanonicalOrder:
     def test_userinfo_runs_before_detail_with_fail_closed_escaped_detail_boundary(
         self, text: str, want_full: str, want_userinfo_only: str
     ) -> None:
-        # `uri_userinfo` runs before `pg_detail_lines` and treats an authority-
-        # inline escaped `DETAIL:` marker followed by `@` as a fail-closed
-        # boundary, masking the password span while leaving `\nDETAIL:...`
-        # intact for `pg_detail_lines` to drop.
+        # `uri_userinfo` runs before `pg_detail_lines` and treats any
+        # authority-inline escaped `DETAIL:` marker (sharing `pg_detail_lines`'
+        # full gutter grammar) as an unconditional fail-closed boundary, masking
+        # the password span while leaving the marker intact for `pg_detail_lines`
+        # to drop.
         full = scrub_log_text(text)
         assert full == want_full
         assert scrub_log_text(full) == full
@@ -2042,19 +2086,45 @@ class TestHypothesisInvariants:
     @given(_ANY_TEXT)
     @settings(max_examples=300)
     def test_the_userinfo_mask_always_claims_the_whole_password(self, text: str) -> None:
-        # The exact masked shape, not a substring check: the template's
-        # outer match always fires (fixed scheme/username/separator, the
-        # `@` right after the payload), and no earlier pass can break it —
-        # an escaped-DETAIL deletion inside the payload only shrinks what
-        # gets masked — so the output is exactly the masked template
-        # whatever the payload (a short payload like `a` or `*` would
-        # trivially "survive" a substring check inside the scaffold or the
-        # `***` itself).
+        # The exact masked shape, not a substring check: `_legal_credential_payload`
+        # excludes backslashes so the template exercises the userinfo value class
+        # in isolation (fixed scheme/username/separator, `@` right after the
+        # payload), so the output is exactly the masked template whatever the
+        # payload (a short payload like `a` or `*` would trivially "survive" a
+        # substring check inside the scaffold or the `***` itself).
         payload = _legal_credential_payload(text)
         if payload:
             assert scrub_log_text(f"a://u:{payload}@h") == "a://u:***@h"
         else:
             assert scrub_log_text("a://u:@h") == "a://u:@h"  # empty password: no mask
+
+    @given(
+        text=_ANY_TEXT,
+        sep=st.sampled_from(["\\n", "\\r\\n", "\\r\\r\\n"]),
+        gutter=st.sampled_from(["", "  ", "\t", "| ", "+ ", "    +   | ", "\t| ", "||+"]),
+        detail_tail=st.sampled_from(["x@h", "no-at", "  Key (email)=(a@b)", "secret-row"]),
+    )
+    @settings(max_examples=300)
+    def test_the_userinfo_escaped_detail_boundary_always_masks_and_drops_detail(
+        self, text: str, sep: str, gutter: str, detail_tail: str
+    ) -> None:
+        # Combined userinfo + escaped-DETAIL: with any legal password payload
+        # before any accepted escaped-DETAIL spelling (plain, CRLF, double-\r,
+        # guttered) and any DETAIL tail (with or without `@`), `uri_userinfo`
+        # masks the password unconditionally before `pg_detail_lines` drops the
+        # DETAIL tail, leaving `"a://u:***')"`.
+        payload = _legal_credential_payload(text)
+        if payload:
+            assert (
+                scrub_log_text(f"a://u:{payload}{sep}{gutter}DETAIL:{detail_tail}')")
+                == "a://u:***')"
+            )
+        else:
+            # Empty password before `\n`/`\r\n`: nothing to mask; DETAIL still
+            # drops. Under `\r\r\n`, the leading `\r` precedes `\r\nDETAIL:` and
+            # masks to `***`.
+            want = "a://u:***')" if sep == "\\r\\r\\n" else "a://u:')"
+            assert scrub_log_text(f"a://u:{sep}{gutter}DETAIL:{detail_tail}')") == want
 
     @example(text='a"b')
     @example(text="a'b")

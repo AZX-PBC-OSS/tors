@@ -331,6 +331,16 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             "pg://u:p\\nDETAIL:x@h')",
             "pg://u:***\\nDETAIL:x@h')",
         ),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+            "pg://u:***\\n    +   | DETAIL:x@h')",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:hunter2\\nDETAIL:no-at')",
+            "pg://u:***\\nDETAIL:no-at')",
+        ),
         (r#"["uri_query_creds"]"#, "?pwd='a b'c&x=1", "?pwd=***&x=1"),
     ] {
         let once = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
@@ -344,11 +354,24 @@ fn log_scrub_converges_for_a_single_rule_selection() {
 
     for (text, expected) in [
         ("pg://u:p\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\n    +   | DETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\n\t| DETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***')"),
+        ("pg://u:foo\\r\\r\\nDETAIL:x@h')", "pg://u:***')"),
         ("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"),
         ("pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***')"),
         (
-            "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
-            "pg://u:***@h')",
+            "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+            "pg://u:***@db:5432/app')",
+        ),
+        (
+            "https://example.com:8080\\nDETAIL:connection refused')",
+            "https://example.com:***')",
+        ),
+        (
+            "https://example.com:8080/api\\nDETAIL:connection refused')",
+            "https://example.com:8080/api')",
         ),
     ] {
         let once = core::scrub_log_text(text, None).expect("default rules");

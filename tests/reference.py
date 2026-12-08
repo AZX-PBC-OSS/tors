@@ -753,12 +753,15 @@ def reference_first_invalid_offender(
 _PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
 # The escaped twin's gutter run is the same group: a grouped exception's
 # repr()-flattened DETAIL run reads `...\\n    +   | DETAIL: row-848`.
+# Shared by both `pg_detail_lines` and `uri_userinfo`'s fail-closed boundary
+# so both passes recognize the exact same escaped `DETAIL:` prefix.
+_PG_DETAIL_ESCAPED_PREFIX = r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:"
 _PG_DETAIL_ESCAPED_RE = re.compile(
-    r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
+    _PG_DETAIL_ESCAPED_PREFIX + r".*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
 _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
-_URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\r)?\\n[|+]*DETAIL:")
+_URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
 
 #: The password-family parameter names, from the live module's
 #: ``_CRED_PARAM_NAMES`` (``sslpassword`` is the client-TLS key's
@@ -1027,25 +1030,38 @@ _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
 
 
 def _uri_userinfo_mask(text: str) -> str:
-    """The `uri_userinfo` pass: split at the last `@` within the authority
-    component (before `/`, `?`, `#`, whitespace, or EOF), or treat the earliest
-    authority-inline repr-escaped PostgreSQL `DETAIL:` marker as a fail-closed
-    boundary when an `@` appears after it inside the same authority scan."""
+    """The `uri_userinfo` pass: treat the earliest authority-inline
+    repr-escaped PostgreSQL `DETAIL:` marker (sharing
+    `_PG_DETAIL_ESCAPED_PREFIX` with `pg_detail_lines`) as an unconditional
+    fail-closed boundary, or otherwise split at the last `@` within the
+    authority component (before `/`, `?`, `#`, whitespace, or EOF)."""
     out: list[str] = []
     pos = 0
+    n = len(text)
     while (m := _URI_CRED_RE.search(text, pos)) is not None:
         tail = m.group(2)
         auth_start = m.start(2)
-        detail_m = _URI_ESCAPED_DETAIL_RE.search(tail)
-        if detail_m is not None and "@" in tail[detail_m.end() :]:
-            end_rel = detail_m.start()
+        auth_end = m.end(2)
+        detail_m: re.Match[str] | None = None
+        if "\\n" in tail:
+            # A marker starting before `auth_end` ends at most after the
+            # `[ \t|+]*` gutter following `auth_end` plus `DETAIL:`. Bounding
+            # `endpos` keeps the oracle linear on inputs with many `\n` misses.
+            scan_end = auth_end
+            while scan_end < n and text[scan_end] in " \t|+":
+                scan_end += 1
+            detail_m = _URI_ESCAPED_DETAIL_RE.search(
+                text, auth_start, scan_end + len("DETAIL:")
+            )
+        if detail_m is not None and detail_m.start() < auth_end:
+            end = detail_m.start()
         else:
-            end_rel = tail.rfind("@")
-        if end_rel <= 0:
+            at_rel = tail.rfind("@")
+            end = auth_start + at_rel if at_rel > 0 else auth_start
+        if end <= auth_start:
             out.append(text[pos:auth_start])
             pos = auth_start
             continue
-        end = auth_start + end_rel
         out.append(text[pos:auth_start])
         out.append("***")
         pos = end

@@ -116,6 +116,26 @@ class TestApiReferenceExamples:
             )
             == "connect dsn=postgresql://worker:***@db.internal:5432/prod"
         )
+        # Canonical-order escaped-DETAIL boundary examples in docs/api.md:
+        for example in (
+            "pg://u:p\\nDETAIL:x@h')",
+            "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+            "pg://u:hunter2\\nDETAIL:no-at')",
+            "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+        ):
+            assert tors.scrub_log_text(example) == "pg://u:***')"
+        assert (
+            tors.scrub_log_text("https://example.com:8080\\nDETAIL:connection refused')")
+            == "https://example.com:***')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")
+            == "pg://u:***@db:5432/app')"
+        )
+        assert (
+            tors.scrub_log_text("https://example.com:8080/api\\nDETAIL:connection refused')")
+            == "https://example.com:8080/api')"
+        )
 
     def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
         # docs/api.md's one-call fixed-point contract: the corner needs

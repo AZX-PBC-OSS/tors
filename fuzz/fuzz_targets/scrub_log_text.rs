@@ -123,6 +123,17 @@ fuzz_target!(|s: &str| {
         format!("x\n| | DETAIL:{secret}\ny"),
         format!("E('x\\nDETAIL:{secret}')"),
         format!("E('x\\n+ DETAIL:{secret}')"),
+        // Combined userinfo + escaped-DETAIL shapes: neither a password nor a
+        // DETAIL payload may survive under plain, CRLF, double-\r, guttered,
+        // or no-`@` spellings.
+        format!("pg://u:{secret}\\nDETAIL:x@h')"),
+        format!("pg://u:{secret}\\r\\nDETAIL:x@h')"),
+        format!("pg://u:{secret}\\n    +   | DETAIL:x@h')"),
+        format!("pg://u:{secret}\\n\t| DETAIL:x@h')"),
+        format!("pg://u:{secret}\\nDETAIL:no-at')"),
+        format!("pg://u:{secret}\\r\\r\\nDETAIL:x@h')"),
+        format!("pg://u:p@h\\nDETAIL:{secret}')"),
+        format!("pg://u:p\\n    +   | DETAIL:{secret}')"),
         // The protocol rules' shapes: the value classes all accept an
         // alnum-only secret whole, so a survivor is unambiguously a miss.
         format!("Authorization: Bearer {secret}"),
@@ -214,9 +225,9 @@ fuzz_target!(|s: &str| {
         "E('x')"
     );
     // Escaped-DETAIL boundary & canonical order: `uri_userinfo` runs before
-    // `pg_detail_lines`, and stops at the earliest authority-inline escaped
-    // `DETAIL:` marker when an `@` follows it so neither the password nor the
-    // DETAIL tail leaks.
+    // `pg_detail_lines`, and stops unconditionally at the earliest
+    // authority-inline escaped `DETAIL:` marker (sharing `pg_detail_lines`'
+    // full gutter grammar) so neither the password nor the DETAIL tail leaks.
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
         "pg://u:***')"
@@ -224,6 +235,22 @@ fuzz_target!(|s: &str| {
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::URI_USERINFO).as_ref(),
         "pg://u:***\\nDETAIL:x@h')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:hunter2\\n    +   | DETAIL:x@h')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:hunter2\\n\t| DETAIL:x@h')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:hunter2\\nDETAIL:no-at')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:foo\\r\\r\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", RuleSet::ALL).as_ref(),
@@ -235,7 +262,31 @@ fuzz_target!(|s: &str| {
     );
     assert_eq!(
         scrub_log_text("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", RuleSet::ALL).as_ref(),
-        "pg://u:***@h')"
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text(
+            "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+            RuleSet::ALL
+        )
+        .as_ref(),
+        "pg://u:***@db:5432/app')"
+    );
+    assert_eq!(
+        scrub_log_text(
+            "https://example.com:8080\\nDETAIL:connection refused')",
+            RuleSet::ALL
+        )
+        .as_ref(),
+        "https://example.com:***')"
+    );
+    assert_eq!(
+        scrub_log_text(
+            "https://example.com:8080/api\\nDETAIL:connection refused')",
+            RuleSet::ALL
+        )
+        .as_ref(),
+        "https://example.com:8080/api')"
     );
     // Empty user is a real shape (masked); empty password is not a mask.
     assert_eq!(
