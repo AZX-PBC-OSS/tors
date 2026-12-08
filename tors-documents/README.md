@@ -2,12 +2,13 @@
 
 The `tors.documents` payload wheel: document-format extraction to
 GitHub-Flavored Markdown or plain text, GIL-free. PDF, the office and text
-formats (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), and
-HTML, converted on the engine measured best for each family (pdf_oxide for
-PDF, anydoc for the office/text families, html-to-markdown-rs for HTML,
-office_oxide as the caller-selectable `backend="oxide"` lane). The whole
-read + sniff + convert pass runs under one `py.detach`, so the GIL stays
-free for the rest of your program while a large document converts.
+formats (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv),
+Outlook `.msg`, and HTML, converted on the engine measured best for each family
+(pdf_oxide for PDF, anydoc for the office/text families, html-to-markdown-rs
+for HTML, the crate's own MS-OXMSG reader for `.msg`, office_oxide as the
+caller-selectable `backend="oxide"` lane). The whole read + sniff + convert
+pass runs under one `py.detach`, so the GIL stays free for the rest of your
+program while a large document converts.
 
 ## Install
 
@@ -24,7 +25,7 @@ pip install tors-documents
 The base `tors` wheel ships no engines at all; this payload is what
 `pip install tors[documents]` pulls in. The split is the lazy-import design
 too: `import tors` never touches this wheel, and `import tors.documents`
-peaks under 19 MB in a fresh process despite all four engines compiled into
+peaks under 19 MB in a fresh process despite every engine compiled into
 the one payload `.so` (demand paging). The measured import-cost numbers are
 in the `tors.documents` section of the full API reference (linked below).
 

@@ -9535,9 +9535,9 @@ tors.__version__
 ## `tors.documents`
 
 Document-format extraction: PDF, the office and text formats (doc/docx, xls/xlsx,
-ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), and HTML, converted to GitHub-Flavored
-Markdown or plain text, one GIL-released native pass per call, the same discipline as
-every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
+ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML, converted
+to GitHub-Flavored Markdown or plain text, one GIL-released native pass per call, the same
+discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
 probe serves the office/html/msg families' parse trees — the structure surface for
 docx/xlsx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
@@ -9560,19 +9560,22 @@ processes, `/proc/self/status` `VmHWM`): a bare `python` peaks at
 11.9 MB; `import tors` at 14.7 MB, with `tors.documents` absent from `sys.modules`
 (the base wheel carries no engine code at all, so the import has nothing to touch;
 a subprocess gate in the suite pins the absence); `import tors.documents` at
-18.7 MB despite all four engines being compiled into the one payload `.so`, by
+18.7 MB despite every engine being compiled into the one payload `.so`, by
 demand paging: the engine code pages only materialize as conversions first run. You
 pay nothing for documents unless you install and import them.
 
 The engines are chosen per format family by head-to-head measurement (the
-comparison and its fixtures are documented in the `documents_impl` crate docs, and the
-suite that pins them is `tests/test_documents_engines.py`):
+`.msg` row is the crate's own reader, since no third-party engine in the tree
+reads MS-OXMSG). The comparison and its fixtures are documented in the
+`documents_impl` crate docs, and the suite that pins them is
+`tests/test_documents_engines.py`:
 
 | format family | engine | why (measured) |
 |---|---|---|
 | PDF | pdf_oxide 0.3.78 | two-column layouts come back as separate reading-order blocks (not interleaved), `/Link` annotations render as `[text](uri)`, heading detection on |
 | HTML | html-to-markdown-rs 3.19.1 | drops `<script>`/`<style>` by construction (the disqualifying failure of the alternatives, which leak CSS/JS text into the body); padded GFM tables, indented nested lists, clean code fences |
 | office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.5 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
+| Outlook `.msg` | the crate's own MS-OXMSG reader | no engine in the tree reads MS-OXMSG, and the format shares the OLE magic with the legacy office containers: the bounded CFB/MAPI reader (codepage/UTF-16LE decoding, bounded LZFu/MELA decompression) is the lane `auto` routes, and the forced third-party backends are capability refusals |
 | `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: seam decompression audit refusing containers whose parts inflate past 512 MiB in total — declared sizes summed, then parts re-inflated under a hard per-part bound — with office_oxide's own 512 MiB per-part cap underneath; details in the `max_bytes=` paragraph below) |
 
 **The input is `path` OR `data`**: every path-taking function also accepts the
@@ -9673,7 +9676,7 @@ or `data=` (its bytes: the same conversion, byte-identical output;
 no name to consult, so resolution rests on `format=` and the content markers).
 `format=` names the format explicitly (`"pdf"`, `"html"`/`"htm"`/`"xhtml"`,
 `"docx"`, `"xlsx"`, `"pptx"`, `"doc"`, `"xls"`, `"ppt"`, `"rtf"`, `"odt"`, `"ods"`,
-`"odp"`, `"epub"`, `"csv"`, `"tsv"`, plus the container variants
+`"odp"`, `"epub"`, `"csv"`, `"tsv"`, `"msg"`, plus the container variants
 `"docm"`/`"xlsm"`/`"ppsx"` mapping onto these: the same OOXML packages with the
 content-type override naming the macro/show variant, resolved and sniffed as their
 base kinds; `"xlsb"` routes the Excel kind as vocabulary sugar, but genuine xlsb
@@ -9812,6 +9815,20 @@ its absence. There is no
 sheet-selection argument: whole-document output is the shape downstream callers
 consume.
 
+**Outlook messages (`.msg`)** render as a concise GFM header block — `# Subject`,
+`**From:**`, `**To:**`, `**Cc:**`, `**Date:**`, a `---` rule — over the
+highest-priority body part present: `PR_HTML`, else compressed RTF (through the
+crate's bounded LZFu decompressor and anydoc's RTF reader), else plain
+`PR_BODY`. Only present fields appear, and the header values are the message's
+own literal text (`to_text` never unescapes or Markdown-strips them); a message
+with no body part renders the header alone. V1 does
+not de-encapsulate MS-OXRTFEX `\fromhtml1`, so an HTML-in-RTF message renders
+its RTF text; attachments are metadata-only and a depth-0 embedded `.msg` is
+reported, never walked. `backend="oxide"`/`"anydoc"` and `pages=`/`password=`/
+`exclude_tags=` are refused by name, and the full V1 boundaries, the untrusted
+`MsgAttachment.filename` guidance, and the lane's resource bounds are in the
+[Outlook messages section](documents.md#outlook-messages-msg).
+
 ```python
 import tors.documents
 
@@ -9849,6 +9866,24 @@ tors.documents.to_markdown("upload.bin")
 data = Path("engines_report.docx").read_bytes()
 tors.documents.to_markdown(data=data) == tors.documents.to_markdown("engines_report.docx")
 # True: byte-identical, the pinned contract of the in-memory entry
+```
+
+An Outlook message renders its header block over the selected body part:
+
+```python
+import sys
+sys.path.insert(0, "tests")
+import tors.documents
+
+from documents import generate_msg_structure
+
+fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+# (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
+#  <alice@example.com>\n\n**Date:** 2026-12-07T16:26:35Z\n\n---\n\nHTML body\n")
+fmt, text = tors.documents.to_text(data=generate_msg_structure())
+# (Format.MSG, "Quarterly & <numbers> é\n\nFrom: Alice & Bob
+#  <alice@example.com>\n\nDate: 2026-12-07T16:26:35Z\n\nHTML body\n")
+#  the message's own `&` and `<` in the header stay literal in both spellings
 ```
 
 **Async**: `await tors.documents.aio.to_markdown(...)` / `to_text(...)` run under
@@ -10027,7 +10062,10 @@ is the surface.)
 `None` is not an error: it is the answer "the content names no format", a
 signature-less text format such as CSV (name it via `format=` or let the extension),
 or not a document at all. The routing caller's mislabeled-download answer: the bytes'
-verdict overrides any label the download carried.
+verdict overrides any label the download carried. An Outlook message is a CFB
+container whose MAPI property table makes it one; the legacy `doc`/`xls`/`ppt`
+containers and encrypted OOXML packages share the OLE magic but not that table,
+so they keep their own answers (`None` for the encrypted package).
 
 ```python
 import tors.documents
@@ -10598,6 +10636,12 @@ tors.documents.page_geometry("tests/engines_corpus/engines_two_page.pdf")
 tors.documents.page_geometry(data=b"unit,status\nT-101,healthy\nT-102,failing\n")
 # [None]: a single-flow format's one entry, unit = whole document
 ```
+
+A message is also a single flow of no declared geometry (`[None]` here, and
+one empty unit on `page_layout`/`page_tables`/`page_images`/`page_text_chars`);
+`format=None` bounds its OLE sniff at the 32 MiB default, while explicit
+`format="msg"` takes the zero-read door, so the file's contents are never read
+(its path is still validated).
 
 **Async**: `await tors.documents.aio.page_geometry(...)` runs this under
 `asyncio.to_thread` so the event loop stays responsive across the call.
@@ -11174,6 +11218,25 @@ payload.chartsheets
 cell = payload.sheets[0].cells[0]
 (cell.ref, cell.type, cell.value)
 # ("A1", "string", "unit label")
+
+from documents import generate_msg_structure
+
+message = tors.documents.document_structure(data=generate_msg_structure()).payload
+isinstance(message, tors.documents.MsgStructure)
+# True
+(message.sender.name, message.sender.address, message.sender.address_type)
+# ("Alice & Bob", "alice@example.com", "SMTP"): the SMTP spelling wins over an X.500 DN
+[(person.name, person.address, person.address_type) for person in message.cc]
+# [("Carol", "/o=Contoso/cn=Carol", "EX")]: the directory is preserved
+(message.sent_at, message.received_at)
+# ("2026-12-07T16:26:35Z", "2026-12-07T16:26:40Z"): submission, delivery — never conflated
+(message.body_format, message.body_html, message.body_text, message.has_rtf)
+# ("html", "<p>HTML body</p>", "Plain body text.", False): every raw body part
+attachment = message.attachments[0]
+(attachment.index, attachment.filename, attachment.size_bytes, attachment.method)
+# (0, "quarterly.txt", 16, "by_value"): metadata only, the payload never read
+message.attachments[1].method
+# "embedded_msg": a depth-0 embedded message, reported and not walked
 ```
 
 Temporal decoding and the cell-text cap, against real workbooks:
@@ -11212,7 +11275,9 @@ call.
 
 The `document_structure` report: the resolved format's name plus exactly
 one per-format payload (the compile-time one-of is the core's enum). `==`
-is structural (both fields). Attributes: `format: str` (the resolved
+is structural (both fields). The structure payload classes and their nested
+entries are read-only native classes: attributes have getters only.
+Attributes: `format: str` (the resolved
 format's vocabulary name — the same spelling the refusals use, provenance
 only) and `payload: DocxStructure | XlsxStructure | HtmlStructure |
 MsgStructure` (a fresh native object per access, structurally equal to
@@ -11492,10 +11557,13 @@ One attachment's metadata — the payload bytes never cross this surface;
 message's own attachment number), `filename: str | None` (long over short
 over display name, NUL-stripped — UNTRUSTED, the message chooses it),
 `mime_type: str | None`, `content_id: str | None`, `size_bytes: int |
-None` (the payload stream's declared length, never read), `method: str`
+None` (a by-value payload stream's declared length, never read; `None` for
+every other `method`, which keeps its payload elsewhere), `method: str`
 (`"by_value" | "embedded_msg" | "reference" | "ole" | "other"`, a
 depth-0 embedded `.msg` reporting `"embedded_msg"`), `is_inline: bool`
-(`content_id` present).
+(`content_id` present). `filename` is untrusted email metadata: never join it
+to a filesystem path without sanitization (see
+[Outlook messages](documents.md#outlook-messages-msg)).
 
 ## `tors.documents.PageGeometry`
 
@@ -11696,6 +11764,7 @@ class Format(str, Enum):
     EPUB = "epub"
     CSV = "csv"
     TSV = "tsv"  # name-only vocabulary: accepted as format= input, never a resolved or sniffed answer (tsv bytes resolve and sniff as csv)
+    MSG = "msg"  # Outlook message: both an accepted format= name and a resolved/sniffed answer
 ```
 
 `str` enums: each member is its accepted string (`Backend.AUTO == "auto"` is `True`),

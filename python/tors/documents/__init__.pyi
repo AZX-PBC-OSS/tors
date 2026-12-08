@@ -836,7 +836,7 @@ def to_markdown(
     exclude_tags: Sequence[str] | None = None,
 ) -> tuple[Format, str]:
     """Convert any working-format document (pdf, doc/docx, xls/xlsx,
-    ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html) to GitHub-Flavored
+    ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv, html, msg) to GitHub-Flavored
     Markdown on the measured-best engine for its format. ``path=`` must
     name a regular file (FIFOs/devices/sockets are refused before the
     read). ``password=`` unlocks an encrypted PDF (the PDF kinds only);
@@ -1988,8 +1988,9 @@ class MsgAttachment:
         """``PidTagAttachContentId``, the inline-part identifier."""
     @property
     def size_bytes(self) -> int | None:
-        """The payload stream's declared length, read from the container's
-        directory entry; the bytes are never read."""
+        """A by-value payload stream's declared length, read from the
+        container's directory entry; the bytes are never read. ``None`` for
+        every other method, which keeps its payload elsewhere."""
     @property
     def method(self) -> str:
         """``"by_value" | "embedded_msg" | "reference" | "ole" |

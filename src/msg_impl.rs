@@ -1690,10 +1690,7 @@ pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
     let body_html = reader
         .binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
         .map(|html| decode_codepage(&html, internet_codepage).0);
-    let has_rtf = fields
-        .properties
-        .get(property_tag(PID_TAG_RTF_COMPRESSED, PT_BINARY))
-        .is_some();
+    let has_rtf = reader.rtf_body_present(&fields)?;
     let body_format = if body_html.is_some() {
         "html"
     } else if has_rtf {
@@ -1887,6 +1884,36 @@ impl MessageReader<'_> {
             address,
             address_type,
         })
+    }
+
+    /// Whether the RTF property entry is present, reporting an unreadable
+    /// flag or missing value stream without decompressing RTF. Presence is
+    /// the raw structure fact; conversion separately refuses the unusable
+    /// body, while structure must not hide either the presence or the loss.
+    fn rtf_body_present(&mut self, fields: &Fields) -> Result<bool, MsgError> {
+        let tag = property_tag(PID_TAG_RTF_COMPRESSED, PT_BINARY);
+        let Some(entry) = fields.properties.get(tag) else {
+            return Ok(false);
+        };
+        if !entry.readable() {
+            self.lost::<()>(format!(
+                "property {PID_TAG_RTF_COMPRESSED:#06X} is marked unreadable"
+            ))?;
+            return Ok(true);
+        }
+        let path = fields.stream_path(substg_stream_name(PID_TAG_RTF_COMPRESSED, PT_BINARY));
+        let present = match self.container.entry(&path) {
+            Ok(entry) => entry.is_stream(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(MsgError::Container(err)),
+        };
+        if present {
+            return Ok(true);
+        }
+        self.lost::<()>(format!(
+            "property {PID_TAG_RTF_COMPRESSED:#06X} has no value stream"
+        ))?;
+        Ok(true)
     }
 
     /// The recipients partitioned by `PidTagRecipientType`. A recipient

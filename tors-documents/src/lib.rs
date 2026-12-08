@@ -1423,7 +1423,7 @@ impl PageGeometry {
 /// legacy doc/xls/ppt → one per converter section — every office row
 /// carrying its declared geometry with EMPTY spans/lines/images (no
 /// office engine exposes text/image boxes: PDF-only for layout), and
-/// html/csv/rtf/epub/odt/ods/odp → exactly one entry, geometry None
+/// html/csv/rtf/epub/odt/ods/odp/msg → exactly one entry, geometry None
 /// (unit = whole document, single-flow). `pages=` is PDF-ONLY (a page
 /// index cannot name a section): a non-None selection on any non-PDF row
 /// is the conversion lane's own typed refusal, never a silent
@@ -5742,8 +5742,9 @@ impl MsgAttachment {
         self.inner.content_id.clone()
     }
 
-    /// The payload stream's declared length, read from the container's
-    /// directory entry; the bytes are never read.
+    /// A by-value payload stream's declared length, read from the
+    /// container's directory entry; the bytes are never read. `None` for
+    /// every other method, which keeps its payload elsewhere.
     #[getter]
     fn size_bytes(&self) -> Option<u64> {
         self.inner.size_bytes
@@ -5884,7 +5885,7 @@ pub fn pdf_link_uris(
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive: `"pdf"`, `"html"`, `"docx"`, `"xlsx"`, `"pptx"`,
 /// `"doc"`, `"xls"`, `"ppt"`, `"rtf"`, `"odt"`, `"ods"`, `"odp"`,
-/// `"epub"`, `"csv"`, plus container variants like `"docm"`/`"xlsm"`).
+/// `"epub"`, `"csv"`, `"msg"`, plus container variants like `"docm"`/`"xlsm"`).
 /// `None` (the default) sniffs it from the file's content markers: the
 /// PDF header, the RTF open group, OLE stream names, the ZIP package
 /// mimetype, the HTML document marker: with the path's extension as the

@@ -9,10 +9,13 @@ What this gate pins:
   ``EncryptedPackage``, the other OLE shape that shares the magic).
 - conversion: the body priority (HTML, then LZFu-compressed RTF, then
   plain), the published MS-OXRTFCP ``LZFu`` vector, uncompressed ``MELA``
-  RTF, and plain bodies through UTF-16, CP1252, and Shift-JIS. The
-  header block carries the message's own literals (``&amp;``, ``\\``)
-  untouched in both modes, while only the anydoc-authored RTF body takes
-  the entity/escape and hard-break stripping pass in ``to_text``.
+  RTF, the MS-OXRTFEX ``\fromhtml1`` shape V1 routes through the RTF
+  reader (prose, list, table, and HYPERLINK preserved; the encapsulating
+  HTML destinations dropped), and plain bodies through UTF-16, CP1252,
+  and Shift-JIS. The header block carries the message's own literals
+  (``&amp;``, ``\\``) untouched in both modes, while only the anydoc-authored
+  RTF body takes the entity/escape and hard-break stripping pass in
+  ``to_text``.
 - the refusals: forced ``backend=``, the PDF-only ``pages=``/
   ``password=``, a non-empty ``exclude_tags=``, an explicit ``max_bytes=``
   smaller than the input, a declared recipient/attachment count over its
@@ -45,6 +48,7 @@ builder — the corpus's single ``.msg`` writer.
 from __future__ import annotations
 
 import asyncio
+import re
 import struct
 from pathlib import Path
 
@@ -111,6 +115,33 @@ def _mela(rtf: bytes) -> bytes:
     COMPSIZE counts the payload plus the 12 remaining header bytes, and the
     spec forbids validating the zero CRC."""
     return struct.pack("<II", len(rtf) + 12, len(rtf)) + b"MELA" + struct.pack("<I", 0) + rtf
+
+
+# An MS-OXRTFEX ``\fromhtml1`` body: the shape Outlook writes for an HTML
+# message, where the HTML lives inside RTF as ``\*\htmltag`` destinations,
+# a ``\pn`` bulleted list, a ``\trowd`` grid, and a ``HYPERLINK`` field. V1
+# hands the decompressed RTF to the RTF reader instead of de-encapsulating
+# it, so this is what that lane has to preserve (docs/documents.md's
+# disclosed boundary).
+FROMHTML1_RTF = (
+    rb"{\rtf1\ansi\ansicpg1252\fromhtml1\deff0"
+    rb"{\fonttbl{\f0\fswiss Arial;}}"
+    rb"{\*\htmltag64 <html>}{\*\htmltag16 <body>}"
+    rb"\pard\plain\f0\fs24 Prose paragraph about bushing torque.\par"
+    rb"{\*\htmltag33 <ul>}"
+    rb"\pard{\pntext\f2\'B7\tab}{\*\pn\pnlvlblt\pnf2\pnindent0{\pntxtb\'B7}}First item\par"
+    rb"{\pntext\f2\'B7\tab}Second item\par"
+    rb"{\*\htmltag34 </ul>}"
+    rb"{\*\htmltag96 <table>}"
+    rb"\pard\intbl\trowd\trgaph108\cellx2000\cellx4000 "
+    rb"Cell A1\cell Cell B1\cell\row"
+    rb"\trowd\trgaph108\cellx2000\cellx4000 Cell A2\cell Cell B2\cell\row"
+    rb"{\*\htmltag97 </table>}"
+    rb'\pard{\field{\*\fldinst{HYPERLINK "http://example.com/guide"}}'
+    rb"{\fldrslt{\ul the linked text}}}\par"
+    rb"{\*\htmltag17 </body>}{\*\htmltag65 </html>}"
+    rb"}"
+)
 
 
 HTML_PARAGRAPH = b"<p>The bushing torque spec is 42 Nm; see the field handbook.</p>"
@@ -192,6 +223,30 @@ class TestMsgConversion:
         for rendered in (to_markdown(data=raw)[1], to_text(data=raw)[1]):
             assert "hello world" in rendered, rendered
             assert "Compressed" in rendered, rendered
+
+    def test_an_encapsulated_html_body_renders_through_the_rtf_reader(self) -> None:
+        """The disclosed V1 ``\\fromhtml1`` boundary: an HTML body Outlook
+        stored as encapsulated RTF comes back with its prose, list items,
+        table grid, and HYPERLINK target intact, and none of the
+        encapsulating HTML destinations leak in as prose. The structure
+        surface reports what happened — ``body_format="rtf"`` with
+        ``body_html=None``, never HTML it did not de-encapsulate."""
+        raw = MsgBuilder().binary(0x1009, _mela(FROMHTML1_RTF)).build()
+
+        markdown = to_markdown(data=raw)[1]
+        assert "Prose paragraph about bushing torque." in markdown
+        assert re.search(r"^-\s.*First item$", markdown, re.MULTILINE), markdown
+        assert re.search(r"^-\s.*Second item$", markdown, re.MULTILINE), markdown
+        assert "| Cell A1 | Cell B1 |" in markdown
+        assert "[the linked text](http://example.com/guide)" in markdown
+        tags = ("<html>", "<body>", "<ul>", "<table>", "</html>")
+        leaked = [tag for tag in tags if tag in markdown]
+        assert not leaked, f"the encapsulation leaked into the body: {leaked}"
+
+        assert "the linked text (http://example.com/guide)" in to_text(data=raw)[1]
+
+        message = document_structure(data=raw).payload
+        assert (message.body_format, message.body_html, message.has_rtf) == ("rtf", None, True)
 
     def test_only_the_anydoc_body_takes_the_entity_and_hard_break_pass(self) -> None:
         """The header carries the message's own literals: ``to_text`` must not
@@ -553,6 +608,34 @@ class TestMsgStructure:
             ("logo.png", "logo-1", True),
             ("report.txt", None, False),
         ]
+
+    def test_rtf_metadata_losses_are_reported_without_changing_body_presence(self) -> None:
+        """``has_rtf`` records the raw property's presence, not conversion
+        success. An unreadable entry or missing value stream is nevertheless an
+        independent loss, with the readable plain body preserved alongside it."""
+        cases = (
+            (
+                "missing-stream",
+                MsgBuilder().raw_entry(0x1009, 0x0102),
+                "property 0x1009 has no value stream",
+            ),
+            (
+                "unreadable-entry",
+                MsgBuilder().raw_entry(0x1009, 0x0102, flags=0x4),
+                "property 0x1009 is marked unreadable",
+            ),
+        )
+        for case, builder, loss in cases:
+            raw = builder.string(0x1000, "plain body").build()
+
+            msg = document_structure(data=raw).payload
+
+            assert (msg.body_format, msg.body_text, msg.has_rtf) == (
+                "rtf",
+                "plain body",
+                True,
+            ), case
+            assert msg.unreadable_parts == [loss], case
 
     def test_forced_backends_and_the_ceiling_bind_the_structure_parse(self) -> None:
         """The structure lane reuses conversion's backend row and its own

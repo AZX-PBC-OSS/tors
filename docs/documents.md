@@ -2,9 +2,10 @@
 
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
-odt/ods/odp, epub, csv/tsv), and HTML. The whole read + sniff + convert pass
-runs inside one `py.detach`, so the GIL stays free for the rest of your program
-while a large document converts. It ships as a second wheel:
+odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. The whole
+read + sniff + convert pass runs inside one `py.detach`, so the GIL stays free
+for the rest of your program while a large document converts. It ships as a
+second wheel:
 
 ```sh
 pip install tors[documents]
@@ -132,7 +133,9 @@ The rules in brief:
   the format from content markers (the PDF header, the RTF open group, OLE
   stream names, the ZIP package mimetype, the HTML document marker, with a
   delimiter-agreement heuristic for signature-less CSV), with the path's
-  extension as the fallback, so a mislabeled file still converts. The returned
+  extension as the fallback, so a mislabeled file still converts. OLE stream
+  names are corroborated by the message's MAPI property table, so a legacy
+  `doc`/`xls`/`ppt` container is never taken for an Outlook message. The returned
   `Format` is what the conversion actually used, and the Excel family reports
   its container honestly: `"xls"` for OLE bytes, `"xlsx"` for a ZIP package,
   regardless of what the explicit name said.
@@ -267,9 +270,12 @@ see SECURITY.md for the coordination status.
 
 ## The engine matrix
 
-Four engines, routed per format family by head-to-head measurement (the full
-comparison lives in the `documents_impl` crate docs; the suite pinning it is
-`tests/test_documents_engines.py`). `backend="auto"` is the measured-best
+Five engines — the four third-party engines plus the crate's own `.msg`
+reader — routed per format family: head-to-head measurement for the
+third-party families, and the crate's own reader for `.msg`, which no
+third-party engine in the tree reads. The full comparison lives in the
+`documents_impl` crate docs; the suite pinning it is
+`tests/test_documents_engines.py`. `backend="auto"` is the measured-best
 lane; a forced backend raises on a format its engine cannot read, never a
 silent fallback:
 
@@ -285,6 +291,7 @@ silent fallback:
 | odt / ods / odp | anydoc | `ValueError` | anydoc |
 | epub | anydoc | `ValueError` | anydoc |
 | csv / tsv | anydoc | `ValueError` | anydoc |
+| msg | the crate's own MS-OXMSG reader | `ValueError` | `ValueError` |
 
 `xlsb` is absent on purpose: the name routes the Excel kind, but genuine xlsb
 content (BIFF12 `.bin` sheets, not worksheet XML) is refused by both engines.
@@ -320,6 +327,12 @@ inflate past 512 MiB in total (declared sizes summed first, then the parts
 re-inflated under a hard per-part bound: a lying header cannot get past
 it), the multi-part shape every per-part cap alone slips under.
 
+The `.msg` row has no third-party candidate: no engine in the tree reads
+MS-OXMSG, so the crate ships its own bounded CFB/MAPI reader and the forced
+third-party lanes are capability refusals, never silent fallbacks. See
+[Outlook messages](#outlook-messages-msg) below for the lane's scope and
+bounds.
+
 Every probe-able cell above was verified against the committed fixtures in
 `tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
 `ppsx` fixtures are [Content_Types].xml rewrites of the base generators,
@@ -327,7 +340,97 @@ converted byte-identically to their bases and pinned as such). The legacy
 `doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
 in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
 the crate-side tests (`src/documents_impl.rs`) and the Python suite
-(`tests/test_documents_engines.py`).
+(`tests/test_documents_engines.py`). The `.msg` row's conversions and refusals
+run against the suite's deterministic CFB v3 message builder in
+`tests/documents.py`, since no Outlook-authored sample is committed.
+
+## Outlook messages (.msg)
+
+A `.msg` is an Outlook message: an OLE2/[MS-CFB] compound file whose MAPI
+property table carries the envelope, the body, and the recipient and
+attachment metadata. It shares the OLE magic with the legacy `doc`/`xls`/`ppt`
+containers and with encrypted OOXML packages, so the format is named by the
+message's own `__properties_version1.0` stream (at least its 32-byte header),
+never by the signature alone: `sniff` answers `Format.MSG` only for that shape,
+and a legacy workbook or an `EncryptedPackage` never resolves as a message
+(they keep their own answer, or `None`).
+
+`backend="auto"` routes a message to the crate's own reader; a forced
+`backend="oxide"` or `"anydoc"` is the conversion lane's `UnsupportedBackend`
+refusal, and `pages=`, `password=`, and `exclude_tags=` are refused by name — a
+message has no pages, no encryption door, and no HTML boilerplate filter.
+
+`to_markdown` renders a concise GFM header block from the message's own fields,
+then the body: `# <Subject>`, one bold line each for the sender, To, Cc, and
+Date, a `---` rule, and only the fields the message actually has (no YAML
+frontmatter, no attachments prose block). The body is the highest-priority part
+present: `PR_HTML` through the HTML engine; else compressed RTF through the
+bounded MS-OXRTFCP decompressor and anydoc's RTF reader; else the plain
+`PR_BODY` literally (a plain body is already text, so Markdown punctuation in
+it is not stripped). A message with no body part renders the header block alone.
+`to_text` renders the same header as plain text and keeps its values literal,
+so `&amp;` and backslashes in an untrusted subject or display name survive
+untouched.
+
+V1 scope, disclosed rather than hidden:
+
+- **`\fromhtml1` is not de-encapsulated.** MS-OXRTFEX stores an HTML body
+  inside compressed RTF; V1 decompresses the RTF and hands it to the RTF
+  reader, which preserves prose, lists, tables, and `HYPERLINK` fields. The
+  structure surface reports what actually happened there:
+  `body_format="rtf"` with `body_html=None`, never HTML it does not have.
+- **Attachments are metadata only.** Conversion never opens an attachment
+  sub-storage; `document_structure` reports each attachment's filename, MIME
+  type, content id, declared payload size, and method, never its bytes. The
+  declared size is a by-value attachment's: every other method keeps its
+  payload elsewhere (an embedded message or OLE storage, or outside the
+  container), so `size_bytes` is `None` for it. A depth-0 embedded `.msg`
+  reports `method="embedded_msg"` and is not walked; recursive
+  embedded-message extraction and opt-in payload bytes are deferred.
+- **Named properties and calendar schemas are deferred.** The envelope, body
+  parts, recipients, and attachment metadata above are the V1 surface.
+
+**`MsgAttachment.filename` is untrusted email metadata.** The sender chooses
+it, and it arrives with whatever path separators, `..` segments, control
+characters, or reserved names the message carries. Never join it to a
+filesystem path to save or open an attachment without sanitizing it first
+(strip directory components, reject absolute and traversal forms, and confine
+the result under a directory you own); it is safe as a display label, not as a
+path.
+
+Resource bounds are the lane's own, enforced before and during the parse: the
+32 MiB input ceiling (the metered lanes' default, overridable with
+`max_bytes=`); a 50,000-entry CFB directory cap checked from the FAT before
+the container is materialized; per-stream ceilings (256 KiB for a metadata
+string, 2 MiB for a property table, 16 MiB for a body or RTF stream) and one
+cumulative stream-read budget of `min(max(4 × input, 8 MiB), 64 MiB)` across
+the whole parse, which defeats a container that aliases streams over shared
+sectors; and a 16 MiB cap on LZFu/MELA decompression, with LZFu's exact
+CRC-32 verified before its RTF is trusted (MELA is uncompressed, and the
+protocol's zero CRC there is not checked). Those bounds, and the untrusted
+filename guidance, are summarized in SECURITY.md. Conversion fails closed on
+a corrupt selected body or a bound violation with `ValueError`, never a
+partial document; the structure lane reports independent metadata losses in
+`unreadable_parts` instead (see [Document structure](#document-structure)).
+On the geometry surfaces a message is a single flow with no declared geometry:
+`page_geometry` answers `[None]` and the four sibling probes answer one empty
+unit (see the geometry table below). `format=None` bounds the OLE sniff at the
+same 32 MiB default, while explicit `format="msg"` takes the zero-read door.
+The conversion pair, `document_structure`, and the geometry probes all have
+their `tors.documents.aio` twins, the same `asyncio.to_thread` discipline as
+every other document call.
+
+```python
+import sys
+sys.path.insert(0, "tests")
+import tors.documents
+
+from documents import generate_msg_structure
+
+fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+# (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
+#  <alice@example.com>\n\n...")
+```
 
 ## Page geometry and layout
 

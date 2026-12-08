@@ -31,15 +31,19 @@ When reporting, include:
 - **Memory safety** in the Rust extension, especially anything reachable from
   untrusted Python-side input (`tors`'s functions take arbitrary `str`/`bytes`).
 - **Native parsing of untrusted documents**: `tors.documents` hands four native
-  engines (`pdf_oxide`, `anydoc`, `office_oxide`, `html-to-markdown-rs`) document
-  bytes a caller cannot trust, so parser-level memory safety, hangs, and crashes
-  are in scope on every entry point (`to_markdown`/`to_text`, the PDF-only
-  calls, and `page_geometry`/`page_layout`/`page_tables`, by `path=` or `data=`). The resource-ceiling
+  third-party engines (`pdf_oxide`, `anydoc`, `office_oxide`,
+  `html-to-markdown-rs`) document bytes a caller cannot trust, and parses
+  Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), so parser-level
+  memory safety, hangs, and crashes are in scope on every entry point
+  (`sniff`, `to_markdown`/`to_text`, `document_structure`, the PDF-only calls,
+  and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
+  `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
   (anydoc, office_oxide — the geometry surfaces' office leg included, on
   `page_geometry`, `page_layout`, and `page_tables` alike; their PDF row
-  and their no-geometry row carry no default ceiling), and the decompression
+  and their other no-geometry rows carry no default ceiling, with the
+  content-resolved MSG exception below), and the decompression
   caps: anydoc's per-entry and total package limits;
   office_oxide's 512 MiB per-part cap plus the tors-documents seam's own
   512 MiB total-across-parts audit on the oxide lane (`backend="oxide"`),
@@ -47,6 +51,24 @@ When reporting, include:
   (declared sizes summed, then the parts re-inflated under a hard per-part
   bound so a lying header cannot get past it). A bypass, degradation, or
   regression of those caps is a security finding here, not just a bug.
+  The `.msg` lane carries its own bounds, all security findings under the same
+  rule: CFB access is non-recursive and guarded before `cfb` materializes the
+  container (the directory chain is walked from the FAT under a 50,000-entry
+  cap); every stream is read through a per-stream ceiling (256 KiB metadata
+  string, 2 MiB property table, 16 MiB body/RTF) and a cumulative per-parse
+  budget of `min(max(4 × input, 8 MiB), 64 MiB)`, so a container that aliases
+  streams over shared sectors cannot amplify one read into unbounded memory;
+  LZFu/MELA decompression is capped at 16 MiB, and LZFu's exact CRC-32 is
+  verified (IEEE reflected, all-zero initial state, no final XOR) before its
+  RTF is trusted; MELA is uncompressed and its protocol zero CRC is not
+  checked. A bad header, LZFu CRC, truncation, or cap overflow fails closed;
+  the 32 MiB input ceiling covers the lane on every entry point (conversion,
+  structure, and the `format=None` geometry sniff); and attachments are
+  metadata only — an attachment's `37010102` payload stream is never opened or
+  read, with `size_bytes` reporting a by-value payload's container-declared
+  length (`None` for every other attach method).
+  `MsgAttachment.filename` is untrusted email metadata: never join it to a
+  filesystem path without sanitization.
    One crash class was found here and is mitigated in-repo while its
    upstream fix ships: pdf_oxide 0.3.78's `parse_object`/`parse_array`
    recursion has no depth cap (its `max_nesting` config is dead code; a
