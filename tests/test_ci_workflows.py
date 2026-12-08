@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -98,6 +99,97 @@ def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
     assert wasm_pin_drift.returncode != 0, (
         "a drifted unicode-normalization version in tors-wasm passed the lean-graph step"
     )
+
+    # The .msg engine's container and CRC crates ship only with `documents`:
+    # a regression that reaches either lean graph through that feature must
+    # fail, on the root graph and on tors-wasm's own copy of the guard.
+    for crate in ("cfb v0.14.4", "crc32fast v1.5.6"):
+        name = crate.split()[0]
+        lean_documents = _run_lean_graph_script(
+            tmp_path / f"lean-{name}",
+            f"memchr v2.8.3\n{crate}",
+            wasm_tree=clean_wasm,
+        )
+        assert lean_documents.returncode != 0, (
+            f"{name} in the lean redaction,utf16 graph passed the lean-graph step"
+        )
+        wasm_documents = _run_lean_graph_script(
+            tmp_path / f"wasm-{name}",
+            "memchr v2.8.3",
+            wasm_tree=f"{clean_wasm}\n{crate}",
+        )
+        assert wasm_documents.returncode != 0, (
+            f"{name} in tors-wasm's normal graph passed the lean-graph step"
+        )
+
+
+def test_fuzz_loops_run_the_same_targets_and_supply_msg_seeds(tmp_path: Path) -> None:
+    """The local and automated loops execute one target sequence, and the
+    dedicated message target receives its real seed directory."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        "{\n"
+        "  printf 'call'\n"
+        '  for arg in "$@"; do printf \' %s\' "$arg"; done\n'
+        "  printf '\\n'\n"
+        '} >> "$TORS_TEST_CARGO_LOG"\n',
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    shutil.copy2(_REPO / "Makefile", tmp_path / "Makefile")
+    seeds = tmp_path / "fuzz/seeds/documents_msg"
+    seeds.mkdir(parents=True)
+    (seeds / "message.msg").write_bytes(b"seed")
+
+    def run(label: str, command: list[str], cwd: Path) -> list[list[str]]:
+        log = tmp_path / f"{label}.log"
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        env["TORS_TEST_CARGO_LOG"] = str(log)
+        done = subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        return [line.split()[1:] for line in log.read_text(encoding="utf-8").splitlines()]
+
+    make_calls = run(
+        "make",
+        [shutil.which("make") or "make", "--no-print-directory", "fuzz-quick"],
+        tmp_path,
+    )
+    ci_script = _step_script(_job_block(_CI_WORKFLOW, "fuzz-smoke"), "Fuzz (15s per target)")
+    ci_calls = run(
+        "ci",
+        ["bash", "--noprofile", "--norc", "-o", "pipefail", "-c", ci_script],
+        tmp_path / "fuzz",
+    )
+    weekly_script = _step_script(
+        _job_block(_REPO / ".github/workflows/fuzz.yml", "fuzz"),
+        "Fuzz (30s per target)",
+    )
+    weekly_calls = run(
+        "weekly",
+        ["bash", "--noprofile", "--norc", "-o", "pipefail", "-c", weekly_script],
+        tmp_path / "fuzz",
+    )
+
+    target_sequences = [
+        [call[3] for call in calls] for calls in (make_calls, ci_calls, weekly_calls)
+    ]
+    assert target_sequences[0] == target_sequences[1] == target_sequences[2]
+    assert "documents_msg" in target_sequences[0]
+    for calls in (make_calls, ci_calls, weekly_calls):
+        msg = next(call for call in calls if call[3] == "documents_msg")
+        assert any(arg.endswith("seeds/documents_msg") for arg in msg), msg
 
 
 def test_release_lock_sync_rewrites_both_npm_lockfile_versions(tmp_path: Path) -> None:

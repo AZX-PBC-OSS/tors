@@ -3650,8 +3650,8 @@ impl TextChar {
 ///   codepage, an unrepresentable timestamp, a missing value or payload
 ///   stream, a recipient without a usable type) are reported in
 ///   `unreadable_parts` (capped at 32), while `entries_truncated` records
-///   the recipient/attachment and loss-list caps; a resource-safety refusal
-///   fails the call instead of truncating.
+///   a recipient, attachment, or loss-list truncation; a resource-safety
+///   refusal fails the call instead of truncating.
 ///
 /// Entries carry container anchors, never boxes — no coordinates anywhere
 /// (a docx section index, a cell reference, a node id: those are the

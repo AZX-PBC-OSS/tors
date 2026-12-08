@@ -229,9 +229,11 @@ pub const MAX_UNREADABLE_PARTS: usize = 32;
 
 /// Declared recipient/attachment counts are bounded even on the conversion
 /// lane, which does not walk either collection. The structure lane reuses
-/// these limits when it materializes the metadata.
-pub(crate) const MAX_RECIPIENT_COUNT: u32 = 2_048;
-pub(crate) const MAX_ATTACHMENT_COUNT: u32 = 2_048;
+/// these limits when it materializes the metadata, so a [`MsgStructure`]
+/// never carries more recipients or attachments than this; public so a
+/// consumer can pin the bound the payload guarantees.
+pub const MAX_RECIPIENT_COUNT: u32 = 2_048;
+pub const MAX_ATTACHMENT_COUNT: u32 = 2_048;
 
 /// [MS-OXCDATA] property types this engine reads.
 const PT_I2: u16 = 0x0002;
@@ -492,7 +494,7 @@ pub struct MsgStructure {
     /// [`MAX_UNREADABLE_PARTS`].
     pub unreadable_parts: Vec<String>,
     /// True when a list cap stopped the build — the 2,048-recipient and
-    /// 2,048-attachment caps (declared or actual) or
+    /// 2,048-attachment caps (declared or actual) or an entry past
     /// [`MAX_UNREADABLE_PARTS`]. Never set for a resource-safety refusal:
     /// those fail the call.
     pub entries_truncated: bool,
@@ -2555,6 +2557,34 @@ mod tests {
         let mut unknown = MS_OXRTFCP_EXAMPLE_1.to_vec();
         unknown[8..12].copy_from_slice(b"ZZZZ");
         assert!(decompress_rtf(&unknown).is_err());
+    }
+
+    #[test]
+    fn lzfu_output_stops_at_the_declared_size() {
+        // Two literals followed by ENDRUN at the then-current write position
+        // (207 + 2 = 209). The exact declaration succeeds; one byte less
+        // must stop the second literal rather than returning an over-cap vec.
+        let contents = [0x04, b'A', b'B', 0x0D, 0x10];
+        let stream = |raw_size: u32| {
+            let mut out = Vec::new();
+            out.extend_from_slice(
+                &u32::try_from(contents.len() + RTF_COMPSIZE_HEADER_TAIL)
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            out.extend_from_slice(&raw_size.to_le_bytes());
+            out.extend_from_slice(RTF_COMPTYPE_COMPRESSED);
+            out.extend_from_slice(&rtf_crc32(&contents).to_le_bytes());
+            out.extend_from_slice(&contents);
+            out
+        };
+
+        assert_eq!(decompress_rtf(&stream(2)).unwrap(), b"AB");
+        let err = decompress_rtf(&stream(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the 1-byte declared size"),
+            "{err}"
+        );
     }
 
     #[test]

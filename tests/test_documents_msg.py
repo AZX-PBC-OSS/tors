@@ -517,6 +517,18 @@ class TestMsgStructure:
         assert msg.unreadable_parts[-1] == "recipient 31 has no usable recipient type"
         assert msg.entries_truncated is True
 
+    def test_exactly_the_loss_list_cap_is_not_truncated(self) -> None:
+        """The cap is inclusive: exactly 32 losses all fit, so none was dropped
+        and ``entries_truncated`` stays false until a 33rd loss arrives."""
+        builder = MsgBuilder()
+        for index in range(32):
+            builder.recipient(index, MsgBuilder.object().string(0x3001, "nameless"))
+
+        msg = document_structure(data=builder.build()).payload
+
+        assert len(msg.unreadable_parts) == 32
+        assert msg.entries_truncated is False
+
     @pytest.mark.parametrize("recipients,attachments", [(2049, 0), (0, 2049)])
     def test_a_declared_collection_over_its_cap_marks_the_truncation(
         self, recipients: int, attachments: int

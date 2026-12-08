@@ -184,7 +184,7 @@ lint: check-version
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
-	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
+	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
 	# needs its own call: the crate is deliberately not a workspace member
 	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
@@ -193,7 +193,7 @@ lint: check-version
 	# folding feature, so `unicode-normalization` is expected there — held at
 	# UCD 16.0.0 (`=0.1.25`, the version the other three locks resolve) — while
 	# every host-, Python-, regex-, and document-bound crate stays forbidden.
-	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
+	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
 	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs src/controls_impl.rs
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
@@ -393,7 +393,14 @@ gen-html-table:
 # and boundary serials immediately). documents_nonpdf carries the same
 # temporal and text-bound invariants through the real document_structure
 # path.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal
+#
+# documents_msg joined with the .msg (OLE2/MAPI) container engine and its
+# MS-OXRTFCP decompressor: every container surface is driven with an explicit
+# format="msg" (never a sniffed answer, so pdf_oxide stays unreachable) and
+# arbitrary bytes go straight into the bounded LZFu/MELA lane. Its tracked
+# seeds (fuzz/seeds/documents_msg/) are what make a short pass reach a valid
+# CFB directory instead of only the refusal paths.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

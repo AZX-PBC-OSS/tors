@@ -463,3 +463,10 @@ path = "fuzz_targets/xlsx_temporal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "documents_msg"
+path = "fuzz_targets/documents_msg.rs"
+test = false
+doc = false
+bench = false

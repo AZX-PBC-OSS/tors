@@ -11474,8 +11474,8 @@ message, whose HTML v1 does not de-encapsulate), `has_rtf: bool`,
 list[str]` (independent metadata losses — an unassigned codepage, an
 unrepresentable FILETIME, a missing value or payload stream, a recipient
 without a usable type — capped at 32), and `entries_truncated: bool`
-(true when the 2,048-recipient, 2,048-attachment, or 32-part cap was hit;
-never set for a resource-safety refusal, which fails the call).
+(true when the 2,048-recipient, 2,048-attachment, or 32-part cap was
+exceeded; never set for a resource-safety refusal, which fails the call).
 
 ## `tors.documents.MsgPerson`
 
