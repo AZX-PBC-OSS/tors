@@ -751,11 +751,12 @@ def reference_first_invalid_offender(
 # is a deliberate grammar change
 # landed in both files together, never a silent tors behavior change.
 _PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
-# The escaped twin's gutter run is the same group: a grouped exception's
-# repr()-flattened DETAIL run reads `...\\n    +   | DETAIL: row-848`.
-# Shared by both `pg_detail_lines` and `uri_userinfo`'s fail-closed boundary
-# so both passes recognize the exact same escaped `DETAIL:` prefix.
-_PG_DETAIL_ESCAPED_PREFIX = r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:"
+# The escaped twin's gutter run matches the exact same language as
+# `(?:[ \t]*[|+][ \t]*)*[ \t]*` and `escaped_detail_prefix_end` in
+# `src/scrub_impl.rs`, written as a flat character class so Python's
+# backtracking engine stays linear on long gutter misses. Shared by both
+# `pg_detail_lines` and `uri_userinfo`'s fail-closed boundary.
+_PG_DETAIL_ESCAPED_PREFIX = r"(?:\\r)?\\n[ \t|+]*DETAIL:"
 _PG_DETAIL_ESCAPED_RE = re.compile(
     _PG_DETAIL_ESCAPED_PREFIX + r".*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,

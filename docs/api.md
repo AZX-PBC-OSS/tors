@@ -939,11 +939,12 @@ Eleven names, one closed set:
   userinfo, and splitting userinfo at the last `@` within the authority
   component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
   containing unencoded `@` are redacted whole without crossing into the path,
-  query, or fragment. When an authority-inline repr-escaped PostgreSQL
-  `DETAIL:` marker (`(?:\\r)?\\n[|+]*DETAIL:`) precedes an `@` within the
-  same authority scan, the marker start acts as a fail-closed boundary: the
-  span up to the marker masks to `***`, leaving the escaped `DETAIL:` run
-  intact for `pg_detail_lines` to drop.
+  query, or fragment. The authority scan ends at `/`, `?`, `#`, or whitespace;
+  when an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
+  (`(?:\\r)?\\n[ \t|+]*DETAIL:`) starts before the authority ends, its start
+  acts as an unconditional fail-closed boundary: the span from `:` up to the
+  marker masks to `***`, leaving the escaped `DETAIL:` run intact for
+  `pg_detail_lines` to drop.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -1079,10 +1080,11 @@ order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
 `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
 credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
-runs before `pg_detail_lines` with an unconditional fail-closed escaped-DETAIL
-boundary recognizing the same `(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:`
-prefix as `pg_detail_lines`, so neither a password nor a DETAIL payload
-survives when both appear on one line:
+runs before `pg_detail_lines` with an unconditional fail-closed boundary for
+authority-inline escaped `DETAIL:` markers recognizing the same
+`(?:\\r)?\\n[ \t|+]*DETAIL:` prefix as `pg_detail_lines`, so neither an
+authority-inline password nor a `DETAIL:` payload survives when both appear on
+one line:
 `scrub("pg://u:p\\nDETAIL:x@h')")`,
 `scrub("pg://u:hunter2\\n    +   | DETAIL:x@h')")`,
 `scrub("pg://u:hunter2\\nDETAIL:no-at')")`, and
@@ -1091,12 +1093,19 @@ survives when both appear on one line:
 `host:port` or `@host` glued directly to an escaped `DETAIL:` marker
 over-redacts to `***` —
 `scrub("https://example.com:8080\\nDETAIL:connection refused')")` returns
-`"https://example.com:***')"`, while URIs separated by `/`, `?`, `#`, or
-whitespace before the escaped `DETAIL:` preserve host and port:
+`"https://example.com:***')"`. Authority terminators (`/`, `?`, `#`, and
+whitespace) end the authority scan before any later escaped `DETAIL:` marker:
+URIs with a path/query/fragment or a genuine `@` before the terminator still
+mask userinfo and preserve host and port —
 `scrub("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")` returns
-`"pg://u:***@db:5432/app')"` and
+`"pg://u:***@db:5432/app')"`,
 `scrub("https://example.com:8080/api\\nDETAIL:connection refused')")` returns
-`"https://example.com:8080/api')"`; and `auth_headers` runs before `jwt_tokens` so
+`"https://example.com:8080/api')"`, and
+`scrub("pg://u:pw@h \\nDETAIL:x@h')")` returns `"pg://u:***@h ')"` — while
+authority-shaped text with no `@` separated from the escaped `DETAIL:` marker
+by whitespace ends at that whitespace and is not masked by the authority-inline
+boundary (`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`).
+And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the

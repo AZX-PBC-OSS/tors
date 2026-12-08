@@ -77,6 +77,7 @@ import collections.abc
 import itertools
 import json
 import re
+import traceback
 
 import pytest
 from hypothesis import example, given, settings
@@ -208,6 +209,31 @@ class TestPgDetailEscaped:
         assert scrub_log_text("  | DETAIL: v\nnext") == "\nnext"
         assert scrub_log_text("||DETAIL: v") == ""
         assert scrub_log_text("  | ExceptionGroup: x\n") == "  | ExceptionGroup: x\n"
+
+    def test_real_exception_group_traceback_scrubs_detail_lines(self) -> None:
+        # Independent anchor against live CPython `traceback.format_exception`
+        # rendering for nested `ExceptionGroup`s (both real-newline lines and
+        # `repr()`-flattened summaries).
+        inner = ExceptionGroup(
+            "inner",
+            [RuntimeError("duplicate key\nDETAIL:  Key (email)=(alice@example.com) exists.")],
+        )
+        outer = ExceptionGroup("outer", [inner])
+        rendered = "".join(traceback.format_exception(outer))
+        assert "DETAIL:" in rendered
+        assert "alice@example.com" in rendered
+        scrubbed = scrub_log_text(rendered)
+        assert "DETAIL:" not in scrubbed
+        assert "alice@example.com" not in scrubbed
+        assert "duplicate key" in scrubbed
+        assert scrubbed == reference_scrub_log_text(rendered)
+        # Also verify `repr(outer)` flattens and scrubs cleanly.
+        flattened = repr(outer)
+        assert "alice@example.com" in flattened
+        scrubbed_repr = scrub_log_text(flattened)
+        assert "alice@example.com" not in scrubbed_repr
+        assert "DETAIL:" not in scrubbed_repr
+        assert scrubbed_repr == reference_scrub_log_text(flattened)
 
     def test_no_terminator_is_fail_closed_through_end_of_line(self) -> None:
         # Fail-closed leg: a delimiter miss (no closing quote, no trailing
@@ -1596,6 +1622,26 @@ class TestCanonicalOrder:
                 "https://example.com:8080/api\\nDETAIL:connection refused')",
                 "https://example.com:8080/api')",
                 "https://example.com:8080/api\\nDETAIL:connection refused')",
+            ),
+            # Whitespace terminates the authority scan before any escaped
+            # `DETAIL:` marker: genuine `@` before the space still masks
+            # userinfo and preserves host; credential-shaped text without `@`
+            # ends at the space and is not covered by the authority-inline
+            # marker boundary; `host:port` preserves host and port.
+            (
+                "pg://u:pw@h \\nDETAIL:x@h')",
+                "pg://u:***@h ')",
+                "pg://u:***@h \\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:s3cret \\nDETAIL:x@h')",
+                "pg://u:s3cret ')",
+                "pg://u:s3cret \\nDETAIL:x@h')",
+            ),
+            (
+                "https://example.com:8080 \\nDETAIL:connection refused')",
+                "https://example.com:8080 ')",
+                "https://example.com:8080 \\nDETAIL:connection refused')",
             ),
             (
                 "a://u:p\\nDETAIL:x@h",

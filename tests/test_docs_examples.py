@@ -136,6 +136,14 @@ class TestApiReferenceExamples:
             tors.scrub_log_text("https://example.com:8080/api\\nDETAIL:connection refused')")
             == "https://example.com:8080/api')"
         )
+        assert (
+            tors.scrub_log_text("pg://u:pw@h \\nDETAIL:x@h')")
+            == "pg://u:***@h ')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:s3cret \\nDETAIL:x@h')")
+            == "pg://u:s3cret ')"
+        )
 
     def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
         # docs/api.md's one-call fixed-point contract: the corner needs

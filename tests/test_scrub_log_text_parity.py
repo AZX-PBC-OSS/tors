@@ -9,12 +9,12 @@ extension is pinned against them exactly (
 
     _PG_DETAIL_RE = re.compile(r"^(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*$", re.MULTILINE)
     _PG_DETAIL_ESCAPED_RE = re.compile(
-        r"(?:\\\\r)?\\\\n(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*?"
+        r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:.*?"
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
     _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
-    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:")
+    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -173,10 +173,10 @@ _QUOTED_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
 QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_RE": r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$",
     "_PG_DETAIL_ESCAPED_RE": (
-        r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
+        r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
-    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:",
+    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
@@ -1502,21 +1502,32 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
 
 @pytest.mark.timing
 def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
-    """C1 linearity contract as a wall band: K=2000 failed userinfo anchors
+    """Linearity contract as a wall band: K=2000 failed userinfo anchors
     sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@`` anywhere) scrubs
-    inside 60ms. PRE-fix this shape cost ~486ms here (each of the K anchors
-    re-walks the tail: O(K*M)); the memoized/fail-skip pass is linear and
-    measures <1ms, so 60ms is a ~60x+ margin only a complexity regression
-    can reach. Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR
-    legs deselect it."""
+    inside 60ms. Without fail-skip, each of the K anchors re-walks the tail
+    (O(K*M)); the fail-skip pass is linear and measures <1ms, so 60ms is a
+    ~60x+ margin only a complexity regression can reach. Timing-lane
+    (``-m timing``): the 3.12 leg runs it, per-PR legs deselect it."""
     text = _userinfo_fail_chain(2000, 200_000)
-    # Parity first: the shape is a no-match (no @), so tors must agree with
-    # the chain exactly (identity), even though the chain itself is
-    # quadratic here (~4s) — availability wins, output stays identical.
     assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
         text, ["uri_userinfo"]
     )
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
+
+
+@pytest.mark.timing
+def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
+    """Linearity contract for the widened `[ \\t|+]*` escaped-DETAIL gutter
+    scan: a 40KB gutter flood after an authority-inline `\\n` with no `DETAIL:`
+    terminator must complete in one linear pass (measuring <1ms on release)
+    inside the 60ms ceiling, and match the pure-Python oracle."""
+    text = "a://u:\\n" + "    +   | " * 4_000
+    assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
+        text, ["uri_userinfo"]
+    )
+    assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text)) < 60.0
 
 
 @pytest.mark.timing

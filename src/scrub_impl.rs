@@ -20,13 +20,13 @@
 //!   ending at the last `@` within the authority component (before `/`,
 //!   `?`, `#`, whitespace, or EOF), and the `\b` word boundary before the
 //!   scheme honored exactly (see `WORD_DEMOTE_RANGES` for the Unicode seam
-//!   that makes a naive `is_alphanumeric` check under-redact). When an
-//!   authority-inline repr-escaped PostgreSQL `DETAIL:` marker
-//!   (`(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:`, shared with
-//!   `pg_detail_lines`) appears before `/`, `?`, `#`, or whitespace, the
-//!   earliest marker start acts as an unconditional fail-closed boundary:
-//!   the span from `:` up to the marker masks to `***`, leaving the escaped
-//!   `DETAIL:` segment intact for `pg_detail_lines` to drop.
+//!   that makes a naive `is_alphanumeric` check under-redact). The authority
+//!   scan stops at `/`, `?`, `#`, or whitespace; if an authority-inline
+//!   repr-escaped PostgreSQL `DETAIL:` marker (`(?:\\r)?\\n[ \t|+]*DETAIL:`,
+//!   shared with `pg_detail_lines`) starts before the authority ends, its
+//!   earliest start acts as an unconditional fail-closed boundary — the span
+//!   from `:` up to the marker masks to `***`, leaving the escaped `DETAIL:`
+//!   segment intact for `pg_detail_lines` to drop.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
 //!   name — real-newline lines (`^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$`
@@ -36,14 +36,14 @@
 //!   indentation `traceback.format_exception` renders for every line of an
 //!   `ExceptionGroup`/`except*` sub-exception, one layer per nesting
 //!   level), and the `repr()`-flattened runs a traceback's final line
-//!   carries (`\n[ \t]*DETAIL:...` with the literal two-character
-//!   `\n`/`\r\n` separators, consumed up to the first position where the
-//!   chain's lookahead succeeds: another escaped separator, or the repr
-//!   tail — a quote followed by the run of `)`/`]` closers `repr()` ends
-//!   with (`')` plain, `')])` once the exception sits in an
-//!   ExceptionGroup's list, one more `])` per nesting level) with only
-//!   whitespace to the end of the line, which is what preserves a repr's
-//!   trailing `')"`.
+//!   carries (`(?:\\r)?\\n[ \t|+]*DETAIL:...` with the literal two-character
+//!   `\n`/`\r\n` separators and optional ExceptionGroup gutter, consumed up
+//!   to the first position where the chain's lookahead succeeds: another
+//!   escaped separator, or the repr tail — a quote followed by the run of
+//!   `)`/`]` closers `repr()` ends with (`')` plain, `')])` once the
+//!   exception sits in an ExceptionGroup's list, one more `])` per nesting
+//!   level) with only whitespace to the end of the line, which is what
+//!   preserves a repr's trailing `')"`.
 //!
 //!   > [!WARNING]
 //!   > Security policy: the lookahead's final bare `$` leg is FAIL-CLOSED. An
