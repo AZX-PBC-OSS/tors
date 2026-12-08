@@ -759,26 +759,36 @@ Per-format disclosures a consumer should read before relying on the fields:
   decoded in place: the date system (`date1904`) and the stylesheet's
   number formats are honoured (the cell's `cellXfs` entry names its
   format; an explicit `<numFmt>` code overrides the built-in id table's
-  temporal ids 14–22, 27–36, 45–47 and 50–58; a cell that applies no
-  number format of its own — `numFmtId="0"` with `applyNumberFormat`
-  false or absent — inherits its named `cellStyleXfs` style one level
-  deep, never chained further), the value
+  temporal ids 14–22, 45–47, and the unambiguous CJK locale intersection
+  from 27–36 / 50–58 — dates 27–31, 36, 50–51, 54, 57–58 and times
+  32–33 — while locale-ambiguous ids 34, 35, 52, 53, 55, 56 stay
+  ordinary numeric cells unless overridden by an explicit `<numFmt>`; a
+  cell that applies no number format of its own — `numFmtId="0"` with
+  `applyNumberFormat` false or absent — inherits its named
+  `cellStyleXfs` style one level deep, never chained further), the value
   is strict ISO-8601
   (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
   duration like `PT36H30M` / `-PT12H`; fractional seconds are
   ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides
-  `raw_serial`. Provenance rides every styled cell: `number_format_id`
+  `raw_serial`. Calendar formats normalize by value: a date format on a
+  fractional serial emits `datetime`, while a datetime format at exact
+  midnight emits `date`. Time-only formats decode the fractional time of
+  day even on full datetime serials (wrapping a fraction that rounds up
+  to 24:00 cleanly to `00:00:00`) while preserving the full `raw_serial`.
+  Provenance rides every styled cell: `number_format_id`
   and `number_format` (the effective `<numFmt>` code, canonical built-in
   or workbook-declared; a locale built-in whose canonical text is not
-  carried — 27–36/50–58 — reports its id and classification with
+  carried — 27–36/50–58 — reports its `number_format_id` with
   `number_format=None`, and size omission is reported separately on
-  `number_format_omitted`). A serial Excel cannot represent — the phantom
-  1900-02-29, a negative date, a date past 9999-12-31, a time at or past
-  24:00, a non-finite `<v>` — keeps its declared `type` with `value: None`
+  `number_format_omitted`). A serial that is out of range for the format
+  — the phantom 1900-02-29, a negative date or time, a date past
+  9999-12-31, a serial past the calendar/duration magnitude guard, or a
+  non-finite `<v>` — keeps its declared `type` with `value: None`
   and `raw_serial` set (non-finite values surface as the file states
   them). `t="d"` cells are re-normalized to the same strict
   ISO spelling (the raw layer's own display uses a space and drops
-  milliseconds). Number-format classification is conservative: currency,
+  milliseconds; any trailing timezone offset is stripped as wall-clock
+  Excel semantics). Number-format classification is conservative: currency,
   percentage, scientific, text-placeholder, and literal-suffix codes are
   never temporal, each `positive;negative;zero` section is classified
   separately (so `0.00;[Red]yyyy-mm-dd` decodes only the negative sign),

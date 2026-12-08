@@ -11242,8 +11242,13 @@ One xlsx cell; `==` is structural (all eleven fields). Attributes:
 (`"number" | "string" | "boolean" | "error" | "date" | "datetime" |
 "time" | "duration" | "empty"` — a numeric cell whose number format is
 a date, datetime, time or elapsed-duration format is decoded to strict
-ISO-8601; a serial Excel cannot represent keeps its declared type with
-`value=None` and `raw_serial` set), `value: bool | float | str | None`
+ISO-8601; a date format with a fractional serial emits `"datetime"` and
+a datetime format at exact midnight emits `"date"`; a time-only format
+on a datetime serial decodes its fractional time of day and wraps a
+midnight-rounding fraction to `"00:00:00"`; `t="d"` cells strip any
+trailing timezone offset as wall-clock Excel semantics; an out-of-range,
+phantom `1900-02-29`, negative calendar/time, or non-finite serial keeps
+its declared type with `value=None` and `raw_serial` set), `value: bool | float | str | None`
 (the file's own value, discriminated by `type`, never coerced; text is
 bounded at the per-cell cap — 32,768 Unicode scalar values by default —
 on codepoint boundaries with no ellipsis; decoded ISO-8601 values are
@@ -11257,8 +11262,11 @@ serial included — `<v>NaN</v>` surfaces as NaN, as the file states it;
 `number_format: str | None` (the effective number format's id and code;
 the id is `None` when unstyled or on unoverridden General, and the code is
 `None` on General, when omitted for size, or when a built-in id's canonical
-text is not carried — the locale
-27–36/50–58 formats, which still report their id and classification), and
+text is not carried — for reserved CJK locale ids 27–36 and 50–58, the
+four-locale intersection classifies 27–31, 36, 50–51, 54, 57–58 as dates
+and 32–33 as times, while locale-ambiguous 34, 35, 52, 53, 55, 56 stay
+ordinary numeric cells with `number_format_id` preserved unless overridden
+by an explicit `<numFmt>`), and
 `value_truncated: bool` (this cell's text was cut at the
 per-cell cap; numeric, boolean, temporal and empty cells are never
 truncated).

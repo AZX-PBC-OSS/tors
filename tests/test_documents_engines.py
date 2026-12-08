@@ -28,9 +28,11 @@ in-base wrappers: whichever wiring ships, the gates are the same.
 from __future__ import annotations
 
 import asyncio
+import io
 import random
 import threading
 import zipfile
+from datetime import datetime, time
 from pathlib import Path
 
 import pytest
@@ -67,6 +69,7 @@ from documents import (
     STRUCTURE_H1,
     STRUCTURE_H2,
     STRUCTURE_LINK_URL,
+    _xlsx_temporal_package,
     generate_docx_blocks,
     generate_docx_margins_only,
     generate_docx_pgsz,
@@ -6106,6 +6109,90 @@ class TestDocumentStructure:
         a8 = by_ref["A8"]
         assert (a8.type, a8.value) == ("date", None)
         assert a8.raw_serial == -3.5
+
+    def test_xlsx_time_format_on_datetime_serial_decodes_time_of_day(self) -> None:
+        """A time-only format applied to a datetime serial (days + fraction)
+        decodes the fractional time of day and keeps the full ``raw_serial``."""
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet["A1"] = datetime(2026, 1, 2, 12, 30, 15)
+        sheet["A1"].number_format = "h:mm:ss"
+        sheet["A2"] = time(12, 30, 15)
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+
+        by_ref = {
+            cell.ref: cell
+            for cell in document_structure(data=buffer.getvalue()).payload.sheets[0].cells
+        }
+        assert (by_ref["A2"].type, by_ref["A2"].value) == ("time", "12:30:15")
+        assert (by_ref["A1"].type, by_ref["A1"].value) == ("time", "12:30:15")
+        assert by_ref["A1"].raw_serial == pytest.approx(46024.521006944444)
+
+    def test_xlsx_locale_builtin_ids_classify_unambiguous_and_leave_ambiguous_numeric(
+        self,
+    ) -> None:
+        """Reserved CJK locale ids (27-36, 50-58) classify only where the
+        four-locale tables agree: 32/33 as time, representative 27/36/57 as
+        date, locale-ambiguous 34/35/52/53/55/56 as ordinary numbers unless
+        overridden by an explicit ``<numFmt>``."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+        def single_cell_xlsx(
+            num_format_id: int, serial: str, override: str | None = None
+        ) -> bytes:
+            sheet = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<worksheet xmlns="{main}"><sheetData>'
+                f'<row r="1"><c r="A1" s="0"><v>{serial}</v></c></row>'
+                "</sheetData></worksheet>"
+            )
+            num_fmts = (
+                f'<numFmts count="1">'
+                f'<numFmt numFmtId="{num_format_id}" formatCode="{override}"/>'
+                f"</numFmts>"
+                if override is not None
+                else ""
+            )
+            styles = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<styleSheet xmlns="{main}">{num_fmts}'
+                f'<cellXfs count="1"><xf numFmtId="{num_format_id}"/></cellXfs>'
+                "</styleSheet>"
+            )
+            return _xlsx_temporal_package(sheet, styles)
+
+        for num_id in (32, 33):
+            cell = document_structure(
+                data=single_cell_xlsx(num_id, "0.5")
+            ).payload.sheets[0].cells[0]
+            assert (cell.type, cell.value) == ("time", "12:00:00")
+            assert (cell.number_format_id, cell.number_format) == (num_id, None)
+            assert cell.raw_serial == 0.5
+
+        for num_id in (27, 36, 57):
+            cell = document_structure(
+                data=single_cell_xlsx(num_id, "46037")
+            ).payload.sheets[0].cells[0]
+            assert (cell.type, cell.value) == ("date", "2026-01-15")
+            assert (cell.number_format_id, cell.number_format) == (num_id, None)
+            assert cell.raw_serial == 46037.0
+
+        for num_id in (34, 35, 52, 53, 55, 56):
+            cell = document_structure(
+                data=single_cell_xlsx(num_id, "0.5")
+            ).payload.sheets[0].cells[0]
+            assert (cell.type, cell.value, cell.raw_serial) == ("number", 0.5, None)
+            assert (cell.number_format_id, cell.number_format) == (num_id, None)
+
+        overridden = document_structure(
+            data=single_cell_xlsx(34, "0.5", override="h:mm:ss")
+        ).payload.sheets[0].cells[0]
+        assert (overridden.type, overridden.value) == ("time", "12:00:00")
+        assert (overridden.number_format_id, overridden.number_format) == (34, "h:mm:ss")
+        assert overridden.raw_serial == 0.5
 
     def test_xlsx_oversized_number_format_is_omitted_not_copied(self) -> None:
         """A hostile 5 MiB ``formatCode`` is omitted after the O(255) cap

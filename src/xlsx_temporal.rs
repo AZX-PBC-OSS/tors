@@ -333,11 +333,21 @@ fn exceeds_format_cap(code: &str) -> bool {
 /// classification authority for every built-in id; the canonical code
 /// text (where the table spells one) is provenance only, so the
 /// reserved-id contract and its rendering cannot drift apart.
+///
+/// For the locale-dependent reserved ids (`27..=36` and `50..=58`), only
+/// the exact intersection that agrees across the CJK locale tables
+/// (`zh-TW`, `zh-CN`, `ja-JP`, `ko-KR`) is classified without an explicit
+/// `<numFmt>`: `27..=31`, `36`, `50..=51`, `54`, `57..=58` are always
+/// dates, and `32..=33` are always times. The locale-ambiguous ids
+/// (`34`, `35`, `52`, `53`, `55`, `56` — dates in some locales, times in
+/// others) stay `None` (ordinary numeric cells carrying
+/// `number_format_id=Some(id)` and `number_format=None`) unless the
+/// workbook supplies an explicit `<numFmt>` override.
 fn builtin_temporal_kind(id: u32) -> SectionKind {
     match id {
-        14..=17 | 27..=36 | 50..=58 => Some(TemporalKind::Date),
+        14..=17 | 27..=31 | 36 | 50..=51 | 54 | 57..=58 => Some(TemporalKind::Date),
         22 => Some(TemporalKind::DateTime),
-        18..=21 | 45 | 47 => Some(TemporalKind::Time),
+        18..=21 | 32..=33 | 45 | 47 => Some(TemporalKind::Time),
         46 => Some(TemporalKind::Duration),
         _ => None,
     }
@@ -665,9 +675,10 @@ fn next_letter(section: &str, mut i: usize) -> Option<u8> {
 }
 
 /// Decode a numeric serial under a temporal style. `None` means the serial
-/// is not a value Excel's calendar can represent (non-finite, negative, the
-/// phantom 1900-02-29, past 9999-12-31, a time past 24:00): the caller
-/// reports the declared kind with no value and keeps `raw_serial`.
+/// is not a value Excel's calendar can represent (non-finite, negative for
+/// calendar/time formats, the phantom 1900-02-29, past 9999-12-31, or
+/// beyond the serial/duration guard): the caller reports the declared kind
+/// with no value and keeps `raw_serial`.
 pub(crate) fn decode_serial(
     serial: f64,
     date1904: bool,
@@ -743,15 +754,7 @@ fn civil_date(days: i64, date1904: bool) -> Option<jiff::civil::Date> {
 }
 
 fn decode_time(serial: f64) -> Option<(TemporalKind, String)> {
-    if !(0.0..1.0).contains(&serial) {
-        return None;
-    }
-    let millis = (serial * 86_400_000.0).round() as i64;
-    // A time that rounds up to 24:00 has carried into the next day, which
-    // a time-only value cannot represent.
-    if millis >= 86_400_000 {
-        return None;
-    }
+    let (_, millis) = split_serial(serial)?;
     Some((TemporalKind::Time, civil_time(millis)?.to_string()))
 }
 
@@ -850,14 +853,16 @@ mod tests {
 
     /// The temporal contract over the whole built-in id range: the ids
     /// Excel reserves for dates, datetimes, times and elapsed durations,
-    /// whether the canonical code text is in the built-in table (14–22,
-    /// 45–47) or only the id is (the locale 27–36 and 50–58).
+    /// including the unambiguous CJK locale intersection (dates `27..=31`,
+    /// `36`, `50..=51`, `54`, `57..=58`; times `32..=33`) while leaving
+    /// locale-ambiguous ids (`34`, `35`, `52`, `53`, `55`, `56`) unclassified
+    /// unless the workbook overrides them with an explicit `<numFmt>`.
     #[test]
     fn builtin_number_format_ids_classify_across_the_reserved_table() {
         let expected = |id: u32| match id {
-            14..=17 | 27..=36 | 50..=58 => Some(TemporalKind::Date),
+            14..=17 | 27..=31 | 36 | 50..=51 | 54 | 57..=58 => Some(TemporalKind::Date),
             22 => Some(TemporalKind::DateTime),
-            18..=21 | 45 | 47 => Some(TemporalKind::Time),
+            18..=21 | 32..=33 | 45 | 47 => Some(TemporalKind::Time),
             46 => Some(TemporalKind::Duration),
             _ => None,
         };
@@ -866,6 +871,18 @@ mod tests {
             let style = compiled(&sheet, 0);
             assert_eq!(style.sections.positive, expected(id), "built-in id {id}");
             assert_eq!(style.sections.negative, expected(id), "built-in id {id}");
+            if matches!(id, 34 | 35 | 52 | 53 | 55 | 56) {
+                assert_eq!(style.number_format_id, Some(id));
+                assert_eq!(style.number_format, None);
+            }
+        }
+        // An explicit `<numFmt>` override on a locale-ambiguous id still wins.
+        for id in [34, 35, 52, 53, 55, 56] {
+            let sheet = stylesheet(vec![cell_xf(id)], Vec::new(), &[(id, "h:mm:ss")]);
+            let style = compiled(&sheet, 0);
+            assert_eq!(style.number_format_id, Some(id));
+            assert_eq!(style.number_format.as_deref(), Some("h:mm:ss"));
+            assert_eq!(style.sections.positive, Some(TemporalKind::Time));
         }
     }
 
@@ -1120,24 +1137,48 @@ mod tests {
     }
 
     #[test]
-    fn time_serials_are_bounded_to_one_day() {
-        assert_eq!(
-            decode_serial(0.5, false, TemporalKind::Time),
-            Some((TemporalKind::Time, "12:00:00".into()))
-        );
+    fn time_serials_decode_the_fractional_day_and_wrap_midnight() {
         assert_eq!(
             decode_serial(0.0, false, TemporalKind::Time),
             Some((TemporalKind::Time, "00:00:00".into()))
         );
-        // A time format never attaches a date, in either epoch; a serial
-        // at or past one day, or one that rounds to 24:00, is not a time.
+        assert_eq!(
+            decode_serial(0.5, false, TemporalKind::Time),
+            Some((TemporalKind::Time, "12:00:00".into()))
+        );
+        // A time-only format on a full datetime serial decodes its time of day,
+        // independent of the workbook epoch or phantom-day date rules.
+        assert_eq!(
+            decode_serial(1.0, false, TemporalKind::Time),
+            Some((TemporalKind::Time, "00:00:00".into()))
+        );
+        assert_eq!(
+            decode_serial(46024.521006944444, false, TemporalKind::Time),
+            Some((TemporalKind::Time, "12:30:15".into()))
+        );
+        assert_eq!(
+            decode_serial(60.5, false, TemporalKind::Time),
+            Some((TemporalKind::Time, "12:00:00".into()))
+        );
         assert_eq!(
             decode_serial(0.75, true, TemporalKind::Time),
             Some((TemporalKind::Time, "18:00:00".into()))
         );
-        assert_eq!(decode_serial(1.0, false, TemporalKind::Time), None);
-        assert_eq!(decode_serial(-0.5, false, TemporalKind::Time), None);
-        assert_eq!(decode_serial(0.999999999, false, TemporalKind::Time), None);
+        // A fraction that rounds up to 24:00 wraps cleanly to 00:00:00.
+        assert_eq!(
+            decode_serial(0.999999999, false, TemporalKind::Time),
+            Some((TemporalKind::Time, "00:00:00".into()))
+        );
+        // Negative, non-finite, and out-of-magnitude serials still fail closed.
+        for bad in [
+            -0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            MAX_DECODABLE_SERIAL_DAYS + 1.0,
+        ] {
+            assert_eq!(decode_serial(bad, false, TemporalKind::Time), None, "{bad}");
+        }
     }
 
     #[test]
