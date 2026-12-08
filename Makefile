@@ -210,9 +210,11 @@ lint: check-version
 	# link fails the PR instead of red main's deploy after merge; the
 	# deploy itself stays the docs workflow's, main-push-only).
 	uv run --no-sync mkdocs build --strict --site-dir /tmp/tors-docs-site
-	# The typed-surface gate: strict pyright over the stubs and the
-	# consumer scratch (pyrightconfig.json); uvx pins the version the
-	# config is verified against, so the gate is deterministic.
+	# The typed-surface gate: strict pyright over python/tors/_types.py
+	# (the deliberate source-file exception — single declaration source for
+	# the public type aliases and TypedDicts), the stubs, and the consumer
+	# scratch (pyrightconfig.json); uvx pins the version the config is
+	# verified against, so the gate is deterministic.
 	uvx pyright@1.1.414
 
 # Rust unit tests (extension-module off: it doesn't link libpython) in both

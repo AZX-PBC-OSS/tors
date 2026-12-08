@@ -16,7 +16,9 @@ GIL-yielding chunks on multi-million-entry maps). The heartbeat cells
 in `tests/test_gil_release.py` cover the fold-family functions' native
 passes behaviorally.
 Signatures below are the typed surface of
-`python/tors/__init__.pyi`, pinned to the live functions by
+`python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
+defined in `python/tors/_types.py` and re-exported by both `tors` and
+`python/tors/__init__.pyi`), pinned to the live functions by
 `tests/test_pyi_drift.py`.
 
 ## Lone surrogates
@@ -6264,12 +6266,13 @@ documented divergence below), `int` (arbitrary precision), `float`,
 `TypeError` naming the type (`set`, `frozenset`, `bytes`, `bytearray`,
 `range`, `memoryview`, `MappingProxyType`, custom `Mapping`s, custom
 classes, plain `Enum`, views, iterators alike). The static `JSONValue`
-alias uses covariant structural `Sequence` and mapping protocols for
-caller ergonomics (so typed `dict[str, str]` or `list[int]` values pass
-strict type checkers without casts); it is therefore statically wider
-than the runtime `list`/`tuple`/`dict` container check, which remains
-enforced via `TypeError`. Circular references
-raise `ValueError` on both sides (`json.dumps`'s own marker semantics: a
+alias (defined in `python/tors/_types.py` and re-exported as
+`tors.JSONValue`) uses covariant structural `Sequence` and mapping protocols
+for caller ergonomics (so typed `dict[str, str]` or `list[int]` values pass
+strict type checkers without casts); it is therefore statically wider than
+the runtime `list`/`tuple`/`dict` container check, which remains enforced
+via `TypeError`. Circular references raise `ValueError` on both sides
+(`json.dumps`'s own marker semantics: a
 shared sibling is fine, only a true cycle raises). One scoped exception-type
 divergence: *doubly* invalid input — a circular dict that also carries a
 non-coercible key — raises `ValueError` from `json.dumps` (its per-pair

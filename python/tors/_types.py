@@ -180,15 +180,22 @@ class SentenceGrounding(TypedDict):
 
 
 # `chunk_quality`'s shape, both keys present every time, both in [0.0, 1.0]:
-# `integrity` the fraction of UAX #29 sentences no chunk boundary crosses,
-# `cohesion` the mean within-chunk sentence-to-chunk Dice similarity over
-# width-3 word shingles (lexical proxy).
+# `integrity` the fraction of the text's UAX #29 sentences no chunk boundary
+# crosses (Block Integrity), `cohesion` the mean within-chunk
+# sentence-to-chunk Dice similarity over width-3 word shingles (tors's
+# dependency-free lexical proxy for the study's embedding-cosine ICC, not a
+# drop-in for its numbers).
 class ChunkQuality(TypedDict):
     integrity: float
     cohesion: float
 
 
-# One `grounding_report` sentence entry, all six keys present every time.
+# One `grounding_report` sentence entry, all six keys present every time:
+# the UAX #29 sentence's exact bounds (`text[start:end]` is `text`),
+# `best_source` the index of the best-aligning source (`None` when there are
+# no sources or no source shares a token), `score` that alignment's ROUGE-W
+# F1 in [0.0, 1.0] (0.0 when `best_source` is None), and `grounded` the
+# threshold verdict (`score >= threshold` and an alignment exists).
 class GroundingReportSentence(TypedDict):
     text: str
     start: int
@@ -198,7 +205,13 @@ class GroundingReportSentence(TypedDict):
     grounded: bool
 
 
-# `grounding_report`'s aggregate, all seven keys present every time.
+# `grounding_report`'s aggregate, all seven keys present every time:
+# `grounded_ratio` the grounded fraction of sentences (0.0 for no sentences),
+# `grounded`/`sentences` the counts, `mean_score`/`best_score` the
+# per-sentence score mean/max, `coverage` the text-level token utilization
+# against the newline-joined sources (`grounding_coverage`'s recall reading,
+# 0.0 with no sources), and `query_score` the optional query's
+# `ground_sentences` aggregate (0.0 when no query was given).
 class GroundingReportAggregate(TypedDict):
     grounded_ratio: float
     grounded: int
@@ -217,8 +230,10 @@ class GroundingReport(TypedDict):
 
 # One `repair_json_diagnostics` entry, all six keys present every time
 # (`from`/`to`/`suggestion` are None when the action did not move a value
-# or offer a hint — a stable shape consumers can index blindly). Functional
-# spelling because `from` is a keyword.
+# or offer a hint — a stable shape consumers can index blindly). The action
+# vocabulary is documented as closed (coerce/.../unwrap_root_array), but the
+# runtime spell stays plain `str`: a `Literal` would over-claim what Rust
+# enforces. Functional spelling because `from` is a keyword.
 RepairAction = TypedDict(
     "RepairAction",
     {
@@ -278,8 +293,14 @@ RedactorRule = Mapping[str, Any]
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
 
-# `dedup_near_dup`'s result, all three keys present every time, all
-# indices into the INPUT order.
+# `dedup_near_dup`'s result, all three keys present every time, all indices
+# into the INPUT order: `kept` the representatives (ascending; text i is
+# kept iff no earlier kept text is within threshold of it, so input order is
+# the tie-break), `dropped` the absorbed texts (ascending), `groups` a full
+# partition of range(len(texts)) in representative order (each group is one
+# kept representative followed by the texts it absorbed);
+# `kept == [g[0] for g in groups]` and
+# `sorted(kept + dropped) == list(range(len(texts)))` always hold.
 class DedupResult(TypedDict):
     kept: list[int]
     dropped: list[int]
@@ -287,6 +308,7 @@ class DedupResult(TypedDict):
 
 
 # `lsh_candidates`'s result: `pairs` is the deduplicated candidate pair list,
-# each pair (i, j) with i < j, in ascending (i, j) order.
+# each pair (i, j) with i < j, in ascending (i, j) order. An empty corpus
+# (or one with no bucket-sharing signatures) yields `{"pairs": []}`.
 class CandidatePairs(TypedDict):
     pairs: list[tuple[int, int]]

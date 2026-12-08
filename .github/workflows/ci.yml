@@ -268,16 +268,20 @@ jobs:
         run: uv run --no-sync mkdocs build --strict --site-dir /tmp/tors-docs-site
 
       - name: Pyright
-        # The typed-surface gate: strict checking over the stubs and the
-        # consumer scratch (pyrightconfig.json owns the scope — the stubs
-        # plus tools/typing_consumer.py; source trees are NOT in scope:
-        # the Rust binding's .py companions are pyo3-macros' business,
-        # clippy's lane, and the test suite speaks pytest). uvx pins
-        # the version the config is verified against (1.1.414), so the
-        # gate is deterministic; --no-install-project means `import tors`
-        # resolves through the stubs via pyrightconfig's extraPaths (the
-        # checker never executes the wheel, so the maturin build stays
-        # the test job's business).
+        # The typed-surface gate: strict checking over python/tors/_types.py,
+        # the stubs, and the consumer scratch (pyrightconfig.json owns the
+        # scope). python/tors/_types.py is the deliberate source-file exception
+        # because it is the single declaration source for the public type
+        # aliases and TypedDicts re-exported by both __init__.py and
+        # __init__.pyi, so it must stay explicitly included for those
+        # declarations to be checked directly. Other source trees remain out
+        # of scope (the Rust binding's .py companions are pyo3-macros'
+        # business, clippy's lane, and the test suite speaks pytest). uvx pins
+        # the version the config is verified against (1.1.414), so the gate is
+        # deterministic; --no-install-project means `import tors` resolves
+        # through the stubs via pyrightconfig's extraPaths (the checker never
+        # executes the wheel, so the maturin build stays the test job's
+        # business).
         run: uvx pyright@1.1.414
 
   msrv:

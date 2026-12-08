@@ -1515,13 +1515,12 @@ def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*"
 # TypeError naming the type (note: the static `JSONValue` alias uses
 # covariant structural `Sequence` and mapping protocols for ergonomics, so
 # it is statically wider than the runtime `list`/`tuple`/`dict` check);
-# circular references raise ValueError; a str
-# holding lone surrogates raises UnicodeEncodeError where json.dumps
-# accepts it (the crate-wide str-borrow divergence, documented in
-# docs/api.md). Deterministic: any dict key order yields the same hash,
-# except a dict holding two distinct NaN keys — their output order is
-# timsort's over an inconsistent comparator, insertion-order-dependent,
-# matching the json oracle (see docs/api.md).
+# circular references raise ValueError; a str holding lone surrogates
+# raises UnicodeEncodeError where json.dumps accepts it (the crate-wide
+# str-borrow divergence, documented in docs/api.md). Deterministic: any dict
+# key order yields the same hash, except a dict holding two distinct NaN
+# keys — their output order is timsort's over an inconsistent comparator,
+# insertion-order-dependent, matching the json oracle (see docs/api.md).
 #
 # GIL note: the object walk and leaf spellings run under the GIL (the
 # standard arg-walk class, O(tree): one borrow+copy per str, one storage
