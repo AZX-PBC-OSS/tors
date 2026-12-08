@@ -8,10 +8,15 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parent.parent
 _CI_WORKFLOW = _REPO / ".github/workflows/ci.yml"
 _PUBLISH_WORKFLOW = _REPO / ".github/workflows/publish.yml"
 _RELEASE_LOCK_SYNC_WORKFLOW = _REPO / ".github/workflows/release-lock-sync.yml"
+
+
+_JOB_HEADER_RE = re.compile(r"(?m)^  (?=[A-Za-z_][A-Za-z0-9_-]*:)")
 
 
 def _uncommented(block: str) -> str:
@@ -19,13 +24,36 @@ def _uncommented(block: str) -> str:
     return "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
 
 
+def _parse_job_blocks(workflow_text: str) -> list[tuple[str, str]]:
+    """Return every top-level ``(job_name, block)`` from a workflow's ``jobs:`` section."""
+
+    jobs_header = re.search(r"(?m)^jobs:\s*$", workflow_text)
+    if jobs_header is None:
+        return []
+    jobs = workflow_text[jobs_header.end() :]
+    next_top_level = re.search(r"(?m)^[A-Za-z_][A-Za-z0-9_-]*:", jobs)
+    if next_top_level is not None:
+        jobs = jobs[: next_top_level.start()]
+    blocks = _JOB_HEADER_RE.split(jobs)
+    out: list[tuple[str, str]] = []
+    for block in blocks:
+        if not block.strip():
+            continue
+        header_match = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):", block.splitlines()[0])
+        if header_match is not None:
+            out.append((header_match.group(1), block))
+    return out
+
+
+def _all_job_blocks(workflow_path: Path) -> list[tuple[str, str]]:
+    """Return every top-level ``(job_name, block)`` from a GitHub Actions workflow."""
+    return _parse_job_blocks(workflow_path.read_text(encoding="utf-8"))
+
+
 def _job_block(workflow_path: Path, name: str) -> str:
     """Return a top-level job block from a GitHub Actions workflow without PyYAML."""
 
-    workflow = workflow_path.read_text(encoding="utf-8")
-    jobs = workflow.split("\njobs:\n", 1)[1]
-    blocks = re.split(r"(?m)^  (?=[a-z][a-z0-9-]*:)", jobs)
-    matches = [block for block in blocks if block.startswith(f"{name}:")]
+    matches = [block for job_name, block in _all_job_blocks(workflow_path) if job_name == name]
     assert len(matches) == 1, f"{workflow_path.name} does not have exactly one {name} job"
     return matches[0]
 
@@ -224,27 +252,50 @@ def test_npm_publish_step_is_idempotent_and_uses_provenance_flags(tmp_path: Path
     ]
 
 
-def _all_job_blocks(workflow_path: Path) -> list[tuple[str, str]]:
-    """Return every top-level ``(job_name, block)`` from a GitHub Actions workflow."""
-
-    workflow = workflow_path.read_text(encoding="utf-8")
-    if "\njobs:\n" not in workflow:
-        return []
-    jobs = workflow.split("\njobs:\n", 1)[1]
-    blocks = re.split(r"(?m)^  (?=[a-z][a-z0-9-]*:)", jobs)
-    out: list[tuple[str, str]] = []
-    for block in blocks:
-        header = block.splitlines()[0].strip() if block.strip() else ""
-        if header.endswith(":"):
-            out.append((header[:-1], block))
-    return out
+def _workflow_paths(workflows_dir: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in workflows_dir.iterdir()
+        if path.suffix in {".yml", ".yaml"} and path.is_file()
+    )
 
 
 def _unquote_yaml_scalar(value: str) -> str:
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        return value[1:-1]
-    return value
+    if len(value) >= 2 and value[0] in {"'", '"'}:
+        end = value.find(value[0], 1)
+        if end != -1:
+            return value[1:end]
+    return value.split(" #", 1)[0].strip()
+
+
+def _assert_setup_uv_jobs_pin_uv_python(workflow: Path) -> list[str]:
+    checked: list[str] = []
+    for job_name, block in _all_job_blocks(workflow):
+        active = _uncommented(block)
+        setup_uv = re.search(
+            r"uses:\s*astral-sh/setup-uv@\S+[\s\S]*?(?=\n      - |\Z)",
+            active,
+        )
+        if setup_uv is None:
+            continue
+        py_match = re.search(r"(?m)^\s+python-version:\s*(.+?)\s*$", setup_uv.group(0))
+        if py_match is None:
+            continue
+        expected = _unquote_yaml_scalar(py_match.group(1))
+        job_header = active.split("\n    steps:\n", 1)[0]
+        env_match = re.search(r"(?m)^      UV_PYTHON:\s*(.+?)\s*$", job_header)
+        assert env_match is not None, (
+            f"{workflow.name}:{job_name} sets setup-uv python-version={expected!r} "
+            "without job-level UV_PYTHON (repo-root .python-version would override uv)"
+        )
+        actual = _unquote_yaml_scalar(env_match.group(1))
+        assert actual == expected, (
+            f"{workflow.name}:{job_name} UV_PYTHON={actual!r} != "
+            f"setup-uv python-version={expected!r}"
+        )
+        checked.append(job_name)
+    return checked
 
 
 def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
@@ -256,30 +307,8 @@ def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
 
     assert (_REPO / ".python-version").is_file()
     checked: list[tuple[str, str]] = []
-    for workflow in sorted((_REPO / ".github/workflows").glob("*.yml")):
-        for job_name, block in _all_job_blocks(workflow):
-            active = _uncommented(block)
-            setup_uv = re.search(
-                r"uses:\s*astral-sh/setup-uv@\S+[\s\S]*?(?=\n      - |\Z)",
-                active,
-            )
-            if setup_uv is None:
-                continue
-            py_match = re.search(r"(?m)^\s+python-version:\s*(.+?)\s*$", setup_uv.group(0))
-            if py_match is None:
-                continue
-            expected = _unquote_yaml_scalar(py_match.group(1))
-            job_header = active.split("\n    steps:\n", 1)[0]
-            env_match = re.search(r"(?m)^      UV_PYTHON:\s*(.+?)\s*$", job_header)
-            assert env_match is not None, (
-                f"{workflow.name}:{job_name} sets setup-uv python-version={expected!r} "
-                "without job-level UV_PYTHON (repo-root .python-version would override uv)"
-            )
-            actual = _unquote_yaml_scalar(env_match.group(1))
-            assert actual == expected, (
-                f"{workflow.name}:{job_name} UV_PYTHON={actual!r} != "
-                f"setup-uv python-version={expected!r}"
-            )
+    for workflow in _workflow_paths(_REPO / ".github/workflows"):
+        for job_name in _assert_setup_uv_jobs_pin_uv_python(workflow):
             checked.append((workflow.name, job_name))
 
     assert set(checked) >= {
@@ -287,3 +316,69 @@ def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
         ("ci.yml", "test-heavy"),
         ("wasm.yml", "pyodide"),
     }
+
+
+def test_workflow_guard_checks_underscore_and_mixed_case_job_ids(tmp_path: Path) -> None:
+    """GitHub job IDs allow letters, digits, hyphens, and underscores (starting
+    with a letter or underscore). A job like ``test_heavy`` following a compliant
+    job must be parsed as its own block and fail the guard when ``UV_PYTHON`` is
+    omitted."""
+
+    missing_pin = tmp_path / "ci_custom.yaml"
+    missing_pin.write_text(
+        "name: Synthetic\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    env:\n"
+        '      UV_PYTHON: "3.13"\n'
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v10\n"
+        "        with:\n"
+        '          python-version: "3.13"\n'
+        "  test_heavy:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v10\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        "  _Verify_314:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    env:\n"
+        '      UV_PYTHON: "3.14" # matches setup-uv\n'
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v10\n"
+        "        with:\n"
+        '          python-version: "3.14" # pinned\n',
+        encoding="utf-8",
+    )
+
+    assert _workflow_paths(tmp_path) == [missing_pin]
+    assert [name for name, _ in _all_job_blocks(missing_pin)] == [
+        "test",
+        "test_heavy",
+        "_Verify_314",
+    ]
+    assert _job_block(missing_pin, "test_heavy").startswith("test_heavy:")
+
+    with pytest.raises(AssertionError, match=r"ci_custom\.yaml:test_heavy.*UV_PYTHON"):
+        _assert_setup_uv_jobs_pin_uv_python(missing_pin)
+
+    fixed_pin = tmp_path / "ci_fixed.yaml"
+    fixed_pin.write_text(
+        missing_pin.read_text(encoding="utf-8").replace(
+            "  test_heavy:\n    runs-on: ubuntu-latest\n    steps:\n",
+            "  test_heavy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    env:\n"
+            '      UV_PYTHON: "3.12"\n'
+            "    steps:\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert _assert_setup_uv_jobs_pin_uv_python(fixed_pin) == [
+        "test",
+        "test_heavy",
+        "_Verify_314",
+    ]

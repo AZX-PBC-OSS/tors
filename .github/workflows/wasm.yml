@@ -35,9 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # Pin UV_PYTHON to match setup-uv so the repo-root `.python-version`
-      # does not silently override `uvx` away from the load-bearing 3.14
-      # interpreter.
+      # Pin UV_PYTHON to match setup-uv so `uvx` uses the load-bearing 3.14
+      # interpreter instead of selecting an arbitrary PATH or managed Python.
       UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
