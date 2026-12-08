@@ -6231,6 +6231,10 @@ fn convert(
 /// max_chars=None) -> str | None` (or `html_title(data=...)`): the
 /// document's own `<title>` text, read from a file or from bytes.
 ///
+/// Raw HTML bytes are decoded at the boundary via BOM sniffing (UTF-8,
+/// UTF-16LE, UTF-16BE), a bounded 1,024-byte WHATWG `<meta>` prescan, a
+/// zero-copy valid UTF-8 fast path, and a bounded `chardetng` fallback.
+///
 /// Exactly one of `path` (a regular file: FIFOs, devices, and sockets are
 /// refused before the read, and the read is bounded) or `data` (the
 /// page's bytes: no name to consult). `None` is the ordinary answer for a
@@ -6377,8 +6381,10 @@ fn text_preview_repr(text: &str) -> String {
 
 /// `tors.documents.html_extract(path=None, *, data=None, exclude_tags=None,
 /// max_bytes=None, max_title_chars=None) -> HtmlExtractResult` (or
-/// `html_extract(data=...)`): one HTML file read, one native pass, and the
-/// document's own title plus its boilerplate-stripped GFM markdown.
+/// `html_extract(data=...)`): one HTML file read, one byte-boundary encoding
+/// decode (BOM → 1,024-byte `<meta>` prescan → UTF-8 → bounded `chardetng`
+/// fallback), one native pass, and the document's own title plus its
+/// boilerplate-stripped GFM markdown.
 ///
 /// The fused pass for HTML ingestion: the caller that wants both answers
 /// would otherwise read the file twice and run two detached native calls.
@@ -6456,7 +6462,10 @@ pub fn html_extract(
 /// content-marker format detector: what `to_markdown`/`to_text` would
 /// resolve these bytes to from content alone, with no path and no
 /// extension: the PDF header, the RTF open group, OLE stream names, the
-/// ZIP package mimetype, the HTML document marker. The routing caller's
+/// ZIP package mimetype, the HTML document marker (after a UTF-8, UTF-16LE,
+/// or UTF-16BE BOM, whitespace, and optional `<?xml …?>` prologue; UTF-16
+/// marker detection inspects at most the first 2,048 bytes / 1,024 code units
+/// after the BOM). The routing caller's
 /// mislabeled-download answer: the bytes' verdict overrides any label the
 /// download carried.
 ///

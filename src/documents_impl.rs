@@ -122,6 +122,8 @@ use std::sync::Arc;
 
 use anydoc::ConvertError as AnydocError;
 use anydoc::Format;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::Encoding;
 use memchr::memchr;
 
 use crate::documents_impl::DocumentError::{Convert, Io};
@@ -1118,8 +1120,8 @@ fn route(
     Ok((kind, engine, resolved_name(kind, bytes)))
 }
 
-/// Render the bytes on the routed engine: the one engine match in the
-/// crate, shared by [`convert`] and [`html_extract`].
+/// Render the bytes on the routed engine: the one engine match in
+/// [`convert`].
 fn render(
     engine: Engine,
     bytes: Vec<u8>,
@@ -1186,7 +1188,7 @@ fn message_markdown(bytes: &[u8]) -> Result<Rendered, DocumentError> {
     let message = msg_impl::parse(bytes).map_err(|err| Convert(format!("msg: {err}")))?;
     let body = match message.body {
         msg_impl::Body::Html(html) => MessageBody::Markdown {
-            markdown: html_markdown(&html, &[])?,
+            markdown: html_markdown_from_str(&html, &[])?,
             unescape_entities: false,
         },
         msg_impl::Body::Rtf(rtf) => MessageBody::Markdown {
@@ -1527,24 +1529,10 @@ fn skip_leading_utf8_whitespace(mut bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// The HTML document marker: after a UTF-8 BOM, whitespace, and one
-/// optional XML declaration (XHTML's `<?xml version="1.0"…?>` prologue,
-/// which precedes the doctype and would hide it from a prefix-anchored
-/// check), the first markup is a document type declaration or the
-/// `<html>` element open (case-insensitive: both `<!DOCTYPE html…` and
-/// `<HTML…` are real-world spellings). A leading comment (`<!--`) is not
-/// taken as a marker: it is not specific to HTML, and comment-prefixed
-/// non-HTML text is rare enough that the extension fallback should decide
-/// it. Nor is any leading `<tag`: an HTML fragment (no doctype, no
-/// `<html>`, e.g. starting `<div>`/`<p>`) is deliberately not
-/// content-resolvable: every XML vocabulary opens with a tag (`<svg`,
-/// `<book`, …), so a fragment marker would claim all of them as HTML. A
-/// fragment needs `format="html"` or an `.html`-family extension, both of
-/// which resolve it through the shared name vocabulary.
-fn looks_like_html(bytes: &[u8]) -> bool {
-    let head = bytes
-        .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-        .unwrap_or(bytes);
+/// The HTML document marker on UTF-8 bytes (after any BOM has already been
+/// stripped): whitespace, one optional XML declaration (`<?xml …?>`, bounded
+/// to 1 KiB), then `<!doctype html` or `<html` (ASCII case-insensitive).
+fn looks_like_html_utf8(head: &[u8]) -> bool {
     let mut probe = skip_leading_utf8_whitespace(head);
     if probe.starts_with(b"<?xml") {
         // `?>` is ASCII, so the byte-level search cannot land mid-codepoint;
@@ -1566,6 +1554,40 @@ fn looks_like_html(bytes: &[u8]) -> bool {
         || probe
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case(b"<html"))
+}
+
+/// The HTML document marker: after a UTF-8, UTF-16LE, or UTF-16BE BOM,
+/// whitespace, and one optional XML declaration (XHTML's
+/// `<?xml version="1.0"…?>` prologue, which precedes the doctype and would
+/// hide it from a prefix-anchored check), the first markup is a document type
+/// declaration or the `<html>` element open (case-insensitive: both
+/// `<!DOCTYPE html…` and `<HTML…` are real-world spellings). A leading
+/// comment (`<!--`) is not taken as a marker: it is not specific to HTML, and
+/// comment-prefixed non-HTML text is rare enough that the extension fallback
+/// should decide it. Nor is any leading `<tag`: an HTML fragment (no doctype,
+/// no `<html>`, e.g. starting `<div>`/`<p>`) is deliberately not
+/// content-resolvable: every XML vocabulary opens with a tag (`<svg`,
+/// `<book`, …), so a fragment marker would claim all of them as HTML. A
+/// fragment needs `format="html"` or an `.html`-family extension, both of
+/// which resolve it through the shared name vocabulary.
+fn looks_like_html(bytes: &[u8]) -> bool {
+    match Encoding::for_bom(bytes) {
+        None => looks_like_html_utf8(bytes),
+        Some((enc, bom_len)) if enc == encoding_rs::UTF_8 => {
+            looks_like_html_utf8(&bytes[bom_len..])
+        }
+        Some((enc, bom_len)) => {
+            // UTF-16LE / UTF-16BE: decode a bounded, even-length prefix
+            // (at most 2,048 bytes = 1,024 UTF-16 code units after the BOM,
+            // bounding the scan for leading whitespace, an optional XML
+            // declaration, and the HTML marker) and run the same UTF-8
+            // marker check.
+            let rest = &bytes[bom_len..];
+            let prefix_len = rest.len().min(2048) & !1;
+            let decoded = enc.decode_without_bom_handling(&rest[..prefix_len]).0;
+            looks_like_html_utf8(decoded.as_bytes())
+        }
+    }
 }
 
 /// The CSV heuristic: the last resort of content resolution, after every
@@ -6005,10 +6027,11 @@ mod docx_prose {
 /// measured with. `extract_metadata: false` suppresses the YAML frontmatter
 /// its default configuration emits for `<title>`/`<meta>`: the body is the
 /// IR, and the title is not body content (a document's own `<h1>` carries
-/// the identity). The UTF-8 BOM is stripped at the door: it is an encoding
-/// signature, not content, and left in place it rides into the markdown as
-/// an invisible U+FEFF (measured on a BOM-prefixed page: the output opened
-/// with one, and a BOM-only file converted to its BOM and nothing else).
+/// the identity). [`html_text`] decodes bytes at the door (BOM sniffing for
+/// UTF-8/UTF-16LE/UTF-16BE with BOM stripping, 1,024-byte WHATWG `<meta>`
+/// prescan, valid UTF-8 fast path, and bounded `chardetng` fallback): a BOM
+/// is an encoding signature, not content, and left in place it would ride
+/// into the markdown as an invisible U+FEFF.
 ///
 /// `exclude_tags` are the caller's element exclusions (validated bare tag
 /// names), handed to the engine as `exclude_selectors`: its DOM-walk pass
@@ -6018,13 +6041,18 @@ mod docx_prose {
 /// an unparseable selector as matching nothing, which is why the names are
 /// validated at the boundary rather than passed through.
 fn html_markdown(bytes: &[u8], exclude_tags: &[String]) -> Result<String, DocumentError> {
-    let html = html_prepared(bytes);
+    let html = html_text(bytes);
+    html_markdown_from_str(&html, exclude_tags)
+}
+
+fn html_markdown_from_str(html: &str, exclude_tags: &[String]) -> Result<String, DocumentError> {
+    let prepared = close_unterminated_script_or_style(html);
     let options = html_to_markdown_rs::ConversionOptions {
         extract_metadata: false,
         exclude_selectors: exclude_tags.to_vec(),
         ..Default::default()
     };
-    html_to_markdown_rs::convert(&html, options)
+    html_to_markdown_rs::convert(&prepared, options)
         .map_err(|e| Convert(format!("html-to-markdown-rs: {e}")))
         .and_then(|result| {
             result
@@ -6196,17 +6224,303 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
     }
 }
 
-/// The HTML lane's text: the input decoded lossily as UTF-8 (invalid
-/// sequences become U+FFFD, the same contract html-to-markdown-rs gets)
-/// with the UTF-8 BOM stripped at the door: it is an encoding signature,
-/// not content, and left in place it rides into the output as an
-/// invisible U+FEFF.
+/// WHATWG HTML §13.2.3.2 prescan window: only the first 1,024 bytes are
+/// scanned for `<meta charset>` / `<meta http-equiv="content-type">`.
+const HTML_META_PRESCAN_BYTES: usize = 1024;
+
+/// Bounded `chardetng` fallback sample window when an HTML document has no
+/// BOM, no recognized `<meta>` charset, and fails UTF-8 validation.
+const HTML_CHARDET_SAMPLE_BYTES: usize = 64 * 1024;
+
+fn is_html_whitespace(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+}
+
+/// WHATWG HTML §13.2.3.2 "get an attribute" over a bounded prescan slice.
+/// Zero-alloc: returns raw `(name, value)` byte slices and strictly advances
+/// `pos` whenever `Some` is returned.
+fn next_meta_attribute<'a>(head: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
+    while *pos < head.len() && (is_html_whitespace(head[*pos]) || head[*pos] == b'/') {
+        *pos += 1;
+    }
+    if *pos >= head.len() || head[*pos] == b'>' {
+        return None;
+    }
+    let name_start = *pos;
+    let name_end;
+    let mut has_equals = false;
+    loop {
+        if *pos >= head.len() {
+            return None;
+        }
+        let b = head[*pos];
+        if b == b'=' && *pos > name_start {
+            name_end = *pos;
+            *pos += 1;
+            has_equals = true;
+            break;
+        }
+        if is_html_whitespace(b) {
+            name_end = *pos;
+            break;
+        }
+        if b == b'/' || b == b'>' {
+            return Some((&head[name_start..*pos], b""));
+        }
+        *pos += 1;
+    }
+    let name = &head[name_start..name_end];
+    if !has_equals {
+        while *pos < head.len() && is_html_whitespace(head[*pos]) {
+            *pos += 1;
+        }
+        if *pos >= head.len() {
+            return None;
+        }
+        if head[*pos] != b'=' {
+            return Some((name, b""));
+        }
+        *pos += 1;
+    }
+    while *pos < head.len() && is_html_whitespace(head[*pos]) {
+        *pos += 1;
+    }
+    if *pos >= head.len() {
+        return None;
+    }
+    match head[*pos] {
+        b'"' | b'\'' => {
+            let quote = head[*pos];
+            *pos += 1;
+            let val_start = *pos;
+            let Some(rel_end) = memchr(quote, &head[val_start..]) else {
+                *pos = head.len();
+                return None;
+            };
+            let val = &head[val_start..val_start + rel_end];
+            *pos = val_start + rel_end + 1;
+            Some((name, val))
+        }
+        b'>' => Some((name, b"")),
+        _ => {
+            let val_start = *pos;
+            while *pos < head.len() && !is_html_whitespace(head[*pos]) && head[*pos] != b'>' {
+                *pos += 1;
+            }
+            if *pos >= head.len() {
+                // Truncated at the 1,024-byte cap (or EOF without '>'):
+                // ignore an incomplete unquoted value.
+                return None;
+            }
+            Some((name, &head[val_start..*pos]))
+        }
+    }
+}
+
+/// WHATWG HTML §2.5.4 "extract an encoding from a meta element" `content`
+/// attribute value (supporting double-quoted, single-quoted, and unquoted
+/// `charset=`), ignoring `REPLACEMENT` encodings via
+/// `Encoding::for_label_no_replacement`.
+fn extract_charset_from_content(value: &[u8]) -> Option<&'static Encoding> {
+    const NEEDLE: &[u8; 7] = b"charset";
+    let mut pos = 0;
+    while pos + NEEDLE.len() <= value.len() {
+        let rel = value[pos..]
+            .windows(NEEDLE.len())
+            .position(|w| w.eq_ignore_ascii_case(NEEDLE))?;
+        pos += rel + NEEDLE.len();
+        while pos < value.len() && is_html_whitespace(value[pos]) {
+            pos += 1;
+        }
+        if pos >= value.len() || value[pos] != b'=' {
+            continue;
+        }
+        pos += 1;
+        while pos < value.len() && is_html_whitespace(value[pos]) {
+            pos += 1;
+        }
+        if pos >= value.len() {
+            return None;
+        }
+        let label = match value[pos] {
+            b'"' | b'\'' => {
+                let quote = value[pos];
+                let start = pos + 1;
+                let rel_end = memchr(quote, &value[start..])?;
+                &value[start..start + rel_end]
+            }
+            _ => {
+                let start = pos;
+                while pos < value.len() && !is_html_whitespace(value[pos]) && value[pos] != b';' {
+                    pos += 1;
+                }
+                &value[start..pos]
+            }
+        };
+        return Encoding::for_label_no_replacement(label);
+    }
+    None
+}
+
+/// WHATWG HTML §13.2.3.2 remapping for `<meta>`-declared encodings:
+/// ASCII-compatible `<meta>` bytes declaring UTF-16 map to UTF-8, and
+/// `x-user-defined` maps to Windows-1252.
+fn remap_meta_encoding(enc: &'static Encoding) -> &'static Encoding {
+    if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else if enc == encoding_rs::X_USER_DEFINED {
+        encoding_rs::WINDOWS_1252
+    } else {
+        enc
+    }
+}
+
+/// Bounded WHATWG `<meta>` charset prescan over the first 1,024 bytes.
+/// Linear and zero-allocation; stops at the first `<meta>` yielding a
+/// non-replacement encoding.
+fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
+    let head = &bytes[..bytes.len().min(HTML_META_PRESCAN_BYTES)];
+    let mut pos = 0;
+    while let Some(rel) = memchr(b'<', &head[pos..]) {
+        pos += rel;
+        if head[pos..].starts_with(b"<!--") {
+            // Advance to the first '>' preceded by '--', which also closes
+            // the short forms `<!-->` and `<!--->`.
+            if let Some(end) = head[pos + 2..].windows(3).position(|w| w == b"-->") {
+                pos += 2 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if head
+            .get(pos + 1..pos + 5)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"meta"))
+            && head
+                .get(pos + 5)
+                .is_some_and(|&b| is_html_whitespace(b) || b == b'/')
+        {
+            pos += 5;
+            let mut got_pragma = false;
+            let mut need_pragma: Option<bool> = None;
+            let mut charset: Option<&'static Encoding> = None;
+            let mut seen_http_equiv = false;
+            let mut seen_content = false;
+            let mut seen_charset = false;
+
+            while let Some((name, value)) = next_meta_attribute(head, &mut pos) {
+                if name.eq_ignore_ascii_case(b"http-equiv") {
+                    if !seen_http_equiv {
+                        seen_http_equiv = true;
+                        if value.eq_ignore_ascii_case(b"content-type") {
+                            got_pragma = true;
+                        }
+                    }
+                } else if name.eq_ignore_ascii_case(b"content") {
+                    if !seen_content {
+                        seen_content = true;
+                        if charset.is_none()
+                            && let Some(enc) = extract_charset_from_content(value)
+                        {
+                            charset = Some(enc);
+                            need_pragma = Some(true);
+                        }
+                    }
+                } else if name.eq_ignore_ascii_case(b"charset") && !seen_charset {
+                    seen_charset = true;
+                    charset = Encoding::for_label_no_replacement(value);
+                    need_pragma = Some(false);
+                }
+            }
+            if pos < head.len() && head[pos] == b'>' {
+                pos += 1;
+            }
+            if let (Some(requires_pragma), Some(enc)) = (need_pragma, charset)
+                && (!requires_pragma || got_pragma)
+            {
+                return Some(remap_meta_encoding(enc));
+            }
+            continue;
+        }
+        match head.get(pos + 1) {
+            Some(&b) if b.is_ascii_alphabetic() => {
+                pos += 2;
+                while pos < head.len()
+                    && !is_html_whitespace(head[pos])
+                    && head[pos] != b'/'
+                    && head[pos] != b'>'
+                {
+                    pos += 1;
+                }
+                while next_meta_attribute(head, &mut pos).is_some() {}
+                if pos < head.len() && head[pos] == b'>' {
+                    pos += 1;
+                }
+            }
+            Some(b'/') if head.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) => {
+                pos += 3;
+                while pos < head.len()
+                    && !is_html_whitespace(head[pos])
+                    && head[pos] != b'/'
+                    && head[pos] != b'>'
+                {
+                    pos += 1;
+                }
+                while next_meta_attribute(head, &mut pos).is_some() {}
+                if pos < head.len() && head[pos] == b'>' {
+                    pos += 1;
+                }
+            }
+            Some(b'!' | b'/' | b'?') => {
+                if let Some(rel_gt) = memchr(b'>', &head[pos + 2..]) {
+                    pos += 2 + rel_gt + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    None
+}
+
+/// The HTML lane's single-source-of-truth byte-boundary decoder:
+///
+/// 1. **BOM sniffing** (`Encoding::for_bom` for UTF-8, UTF-16LE, UTF-16BE):
+///    strips the BOM and overrides any conflicting `<meta>` declaration.
+/// 2. **Bounded WHATWG `<meta>` prescan** (first 1,024 bytes): recognizes
+///    `<meta charset>` and `<meta http-equiv="content-type" content="...; charset=...">`,
+///    ignores `REPLACEMENT` encodings, and applies WHATWG remapping
+///    (UTF-16 → UTF-8, `x-user-defined` → Windows-1252).
+/// 3. **Full-input valid UTF-8 fast path**: zero-copy `Cow::Borrowed` when
+///    the bytes are already valid UTF-8.
+/// 4. **Bounded `chardetng` fallback** (only when UTF-8 validation failed):
+///    feeds up to 64 KiB starting two bytes before the first non-ASCII byte
+///    with `Utf8Detection::Allow` and `Iso2022JpDetection::Deny`, then decodes
+///    the full buffer lossily (`U+FFFD`) via `decode_without_bom_handling`.
 fn html_text(bytes: &[u8]) -> Cow<'_, str> {
-    String::from_utf8_lossy(
-        bytes
-            .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-            .unwrap_or(bytes),
-    )
+    if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
+        return enc.decode_without_bom_handling(&bytes[bom_len..]).0;
+    }
+    if let Some(enc) = prescan_meta_charset(bytes) {
+        return enc.decode_without_bom_handling(bytes).0;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
+    }
+    let first_non_ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(0);
+    let start = first_non_ascii.saturating_sub(2);
+    let end = bytes
+        .len()
+        .min(start.saturating_add(HTML_CHARDET_SAMPLE_BYTES));
+    // WHATWG browser-oriented policy: deny ISO-2022-JP so ESC sequences in
+    // HTML never trigger stateful shift decoding (unlike `encoding_impl::detect`,
+    // which uses `Allow` for general-purpose text files).
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(&bytes[start..end], true);
+    let guessed = detector.guess(None, Utf8Detection::Allow);
+    guessed.decode_without_bom_handling(bytes).0
 }
 
 /// One fused HTML pass: the document's own title and its
@@ -6223,9 +6537,10 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
 /// not body content, and a body that legitimately opens with `---` keeps
 /// its own rule.
 ///
-/// One read and one render: [`route`] enforces the lane's input ceiling and
-/// the exclusion contract before either output is built, [`html_title`]
-/// scans, and [`render`] converts, all on the one byte vector.
+/// One read, one decode, and one render: [`route`] enforces the lane's input
+/// ceiling and the exclusion contract before either output is built,
+/// [`html_text`] decodes the bytes once, and both the title scan and markdown
+/// render borrow that decoded string.
 /// `max_title_chars` bounds the title's codepoints (the binding validates
 /// it as a positive int; `Some(0)` degenerates to `None`).
 pub fn html_extract(
@@ -6233,10 +6548,12 @@ pub fn html_extract(
     max_title_chars: Option<usize>,
     options: ConvertOptions<'_>,
 ) -> Result<HtmlExtracted, DocumentError> {
-    let (kind, engine, _resolved) =
+    let (_kind, engine, _resolved) =
         route(&bytes, None, Some("html"), Backend::Auto, None, &options)?;
-    let title = html_title(&bytes, max_title_chars);
-    let markdown = render(engine, bytes, kind, None, &options)?.into_markdown();
+    debug_assert_eq!(engine, Engine::Html2Md);
+    let html = html_text(&bytes);
+    let title = html_title_from_str(&html, max_title_chars);
+    let markdown = html_markdown_from_str(&html, options.exclude_tags.unwrap_or_default())?;
     Ok(HtmlExtracted { title, markdown })
 }
 
@@ -6262,7 +6579,11 @@ pub fn html_extract(
 /// that closes the first `<title>` (or enters a frameset / `<plaintext>`).
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
     let html = html_text(bytes);
-    let raw = title_text(&html)?;
+    html_title_from_str(&html, max_chars)
+}
+
+fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Option<String> {
+    let raw = title_text(html)?;
     // Strip the RCDATA's literal markup first, then decode character
     // references once. `title_text` returns the title element's text as
     // the SOURCE spells it (see `title_text`): html5ever's own decode is
@@ -6422,8 +6743,7 @@ struct TitleTokenSink {
 }
 
 fn any_not_html_whitespace(text: &str) -> bool {
-    text.bytes()
-        .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+    text.bytes().any(|b| !is_html_whitespace(b))
 }
 
 fn is_hidden_input(tag: &Tag) -> bool {
@@ -8240,15 +8560,347 @@ mod tests {
     }
 
     #[test]
-    fn html_title_decodes_lossily_and_strips_the_bom() {
-        // The HTML lane's UTF-8 contract: invalid sequences become U+FFFD.
-        let mut bytes = b"<title>caf\xe9".to_vec();
-        bytes.extend_from_slice(b"</title>");
-        assert_eq!(html_title(&bytes, None), Some("caf\u{fffd}".to_string()));
+    fn html_title_decodes_unlabeled_and_explicit_utf8_and_strips_bom() {
+        // Unlabeled non-UTF-8 bytes fall back to chardetng (Windows-1252 here).
+        let mut unlabeled = b"<title>caf\xe9".to_vec();
+        unlabeled.extend_from_slice(b"</title>");
+        assert_eq!(html_title(&unlabeled, None), Some("café".to_string()));
+        // An explicit UTF-8 BOM or `<meta charset=utf-8>` pins UTF-8 so invalid
+        // byte sequences decode lossily to U+FFFD rather than guessing a legacy
+        // encoding.
+        let mut bom_invalid = b"\xef\xbb\xbf".to_vec();
+        bom_invalid.extend_from_slice(&unlabeled);
+        assert_eq!(
+            html_title(&bom_invalid, None),
+            Some("caf\u{fffd}".to_string())
+        );
+        let mut meta_invalid = b"<meta charset=utf-8>".to_vec();
+        meta_invalid.extend_from_slice(&unlabeled);
+        assert_eq!(
+            html_title(&meta_invalid, None),
+            Some("caf\u{fffd}".to_string())
+        );
         // A BOM is an encoding signature, not title text.
         let mut bom = b"\xef\xbb\xbf".to_vec();
         bom.extend_from_slice(b"<title>Real</title>");
         assert_eq!(html_title(&bom, None), Some("Real".to_string()));
+    }
+
+    fn encode_utf16_with_bom(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(if little_endian {
+            &[0xFF, 0xFE]
+        } else {
+            &[0xFE, 0xFF]
+        });
+        for unit in text.encode_utf16() {
+            let pair = if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            out.extend_from_slice(&pair);
+        }
+        out
+    }
+
+    #[test]
+    fn html_auto_encoding_bom_tiers_and_utf16_sniffing() {
+        let page = "<!DOCTYPE html><html><head><title>Café 日本語</title></head>\
+                    <body><h1>Résumé</h1><p>Naïve façade</p></body></html>";
+        for (label, bytes) in [
+            ("utf8-bom", {
+                let mut v = vec![0xEF, 0xBB, 0xBF];
+                v.extend_from_slice(page.as_bytes());
+                v
+            }),
+            ("utf16le-bom", encode_utf16_with_bom(page, true)),
+            ("utf16be-bom", encode_utf16_with_bom(page, false)),
+        ] {
+            assert_eq!(sniff(&bytes), Some("html"), "{label}: sniff");
+            // Extensionless and `.txt` routing both resolve via content marker.
+            let md = to_markdown(bytes.clone(), None, None, Backend::Auto, None).unwrap();
+            assert_eq!(md.format, "html", "{label}: extensionless format");
+            assert!(md.output.contains("Résumé"), "{label}: md heading");
+            assert!(md.output.contains("Naïve façade"), "{label}: md body");
+            let txt = to_text(bytes.clone(), Some("notes.txt"), None, Backend::Auto, None).unwrap();
+            assert_eq!(txt.format, "html", "{label}: .txt format");
+            assert!(txt.output.contains("Naïve façade"), "{label}: text body");
+            assert_eq!(
+                html_title(&bytes, None).as_deref(),
+                Some("Café 日本語"),
+                "{label}: html_title"
+            );
+            let extracted = html_extract(bytes.clone(), None, ConvertOptions::default()).unwrap();
+            assert_eq!(
+                extracted.title.as_deref(),
+                Some("Café 日本語"),
+                "{label}: html_extract title"
+            );
+            assert!(
+                extracted.markdown.contains("Naïve façade"),
+                "{label}: html_extract md"
+            );
+            let report = document_structure(
+                bytes,
+                None,
+                None,
+                Backend::Auto,
+                &StructureOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(report.format, "html", "{label}: structure format");
+            let StructurePayload::Html(structure) = report.payload else {
+                panic!("{label}: expected HtmlStructure");
+            };
+            assert!(
+                structure
+                    .nodes
+                    .iter()
+                    .any(|n| n.text.as_deref().is_some_and(|t| t.contains("Résumé"))),
+                "{label}: structure heading"
+            );
+        }
+
+        // UTF-16 XHTML with <?xml ...?> prologue sniffs as HTML.
+        let xhtml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<!DOCTYPE html><html><body>hi</body></html>";
+        assert_eq!(sniff(&encode_utf16_with_bom(xhtml, true)), Some("html"));
+        assert_eq!(sniff(&encode_utf16_with_bom(xhtml, false)), Some("html"));
+
+        // UTF-16 fragment without doctype/<html> preserves the no-fragment rule.
+        assert_eq!(
+            sniff(&encode_utf16_with_bom("<div>fragment</div>", true)),
+            None
+        );
+        assert_eq!(
+            sniff(&encode_utf16_with_bom("<div>fragment</div>", false)),
+            None
+        );
+
+        // BOM overrides a conflicting <meta charset>.
+        let mut bom_vs_meta = vec![0xEF, 0xBB, 0xBF];
+        bom_vs_meta.extend_from_slice(
+            "<html><head><meta charset=\"windows-1252\"><title>Café</title></head><body><p>Café</p></body></html>"
+                .as_bytes(),
+        );
+        assert_eq!(html_title(&bom_vs_meta, None).as_deref(), Some("Café"));
+        let extracted = html_extract(bom_vs_meta, None, ConvertOptions::default()).unwrap();
+        assert_eq!(extracted.title.as_deref(), Some("Café"));
+        assert!(extracted.markdown.contains("Café"));
+    }
+
+    #[test]
+    fn html_auto_encoding_meta_prescan_and_whatwg_rules() {
+        // 1. Double-quoted windows-1252.
+        let win1252 = b"<html><head><meta charset=\"windows-1252\"><title>Caf\xe9 \x80</title></head><body><p>Caf\xe9 \x80</p></body></html>";
+        let ext = html_extract(win1252.to_vec(), None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext.title.as_deref(), Some("Café €"));
+        assert!(ext.markdown.contains("Café €"));
+
+        // 2. Single-quoted shift_jis.
+        let (sjis_word, _, _) = encoding_rs::SHIFT_JIS.encode("日本語テスト");
+        let mut sjis = b"<html><head><meta charset='shift_jis'><title>".to_vec();
+        sjis.extend_from_slice(&sjis_word);
+        sjis.extend_from_slice(b"</title></head><body><p>");
+        sjis.extend_from_slice(&sjis_word);
+        sjis.extend_from_slice(b"</p></body></html>");
+        let ext = html_extract(sjis, None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext.title.as_deref(), Some("日本語テスト"));
+        assert!(ext.markdown.contains("日本語テスト"));
+
+        // 3. http-equiv="Content-Type" with GBK.
+        let (gbk_word, _, _) = encoding_rs::GBK.encode("简体中文");
+        let mut gbk = b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gbk\"><title>".to_vec();
+        gbk.extend_from_slice(&gbk_word);
+        gbk.extend_from_slice(b"</title></head><body><p>");
+        gbk.extend_from_slice(&gbk_word);
+        gbk.extend_from_slice(b"</p></body></html>");
+        let ext = html_extract(gbk, None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext.title.as_deref(), Some("简体中文"));
+        assert!(ext.markdown.contains("简体中文"));
+
+        // 4. Unquoted EUC-KR.
+        let (euckr_word, _, _) = encoding_rs::EUC_KR.encode("한국어");
+        let mut euckr = b"<html><head><meta charset=euc-kr><title>".to_vec();
+        euckr.extend_from_slice(&euckr_word);
+        euckr.extend_from_slice(b"</title></head><body><p>");
+        euckr.extend_from_slice(&euckr_word);
+        euckr.extend_from_slice(b"</p></body></html>");
+        let ext = html_extract(euckr, None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext.title.as_deref(), Some("한국어"));
+        assert!(ext.markdown.contains("한국어"));
+
+        // 5. Commented-out <meta> (plus short forms <!--> and <!--->) is ignored.
+        let commented = "<!--><!---><!-- <meta charset=\"shift_jis\"> --><title>Café</title>";
+        assert_eq!(
+            html_title(commented.as_bytes(), None).as_deref(),
+            Some("Café")
+        );
+
+        // 6. <meta> inside an attribute value of an earlier tag is ignored.
+        let in_attr =
+            "<html data-x=\"<meta charset='shift_jis'>\"><head><title>Café</title></head></html>";
+        assert_eq!(
+            html_title(in_attr.as_bytes(), None).as_deref(),
+            Some("Café")
+        );
+
+        // 7. Duplicate attributes follow WHATWG (first wins).
+        let dup_charset =
+            b"<meta charset=\"windows-1252\" charset=\"shift_jis\"><title>Caf\xe9</title>";
+        assert_eq!(html_title(dup_charset, None).as_deref(), Some("Café"));
+        let dup_pragma = b"<meta http-equiv=\"refresh\" http-equiv=\"content-type\" content=\"text/html; charset=shift_jis\"><title>Caf\xc3\xa9</title>";
+        assert_eq!(html_title(dup_pragma, None).as_deref(), Some("Café"));
+
+        // 8. <meta> past the 1,024-byte prescan boundary is ignored, both after
+        // a comment and at the exact comment-free unquoted-value truncation
+        // boundary (`>` at offset 1,023 honored vs offset 1,024 ignored).
+        let mut late_meta = b"<html><head><!-- ".to_vec();
+        late_meta.resize(1030, b'x');
+        late_meta.extend_from_slice(b" --><meta charset=\"windows-1252\"><title>");
+        late_meta.extend_from_slice("Café".as_bytes());
+        late_meta.extend_from_slice(b"</title></head></html>");
+        assert_eq!(html_title(&late_meta, None).as_deref(), Some("Café"));
+
+        let meta_tag = b"<meta charset=windows-1252>";
+        let lead = b"<html><head>";
+        let tail = "<title>Café</title></head><body><p>Café</p></body></html>".as_bytes();
+
+        let mut at_1023 = lead.to_vec();
+        at_1023.resize(HTML_META_PRESCAN_BYTES - meta_tag.len(), b' ');
+        at_1023.extend_from_slice(meta_tag);
+        assert_eq!(at_1023[HTML_META_PRESCAN_BYTES - 1], b'>');
+        at_1023.extend_from_slice(tail);
+        assert_eq!(html_title(&at_1023, None).as_deref(), Some("CafÃ©"));
+
+        let mut at_1024 = lead.to_vec();
+        at_1024.resize(HTML_META_PRESCAN_BYTES + 1 - meta_tag.len(), b' ');
+        at_1024.extend_from_slice(meta_tag);
+        assert_eq!(at_1024[HTML_META_PRESCAN_BYTES], b'>');
+        at_1024.extend_from_slice(tail);
+        assert_eq!(html_title(&at_1024, None).as_deref(), Some("Café"));
+
+        // 8b. Tier 2 (<meta>) outranks tier 3 (valid UTF-8): valid UTF-8 `Café`
+        // declaring windows-1252 decodes as `CafÃ©`, while a UTF-8 BOM (tier 1)
+        // overrides it back to `Café`.
+        let mislabeled_utf8 = "<html><head><meta charset=\"windows-1252\"><title>Café</title></head><body><p>Café</p></body></html>";
+        let ext = html_extract(
+            mislabeled_utf8.as_bytes().to_vec(),
+            None,
+            ConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(ext.title.as_deref(), Some("CafÃ©"));
+        assert!(ext.markdown.contains("CafÃ©"));
+
+        let mut mislabeled_with_bom = vec![0xEF, 0xBB, 0xBF];
+        mislabeled_with_bom.extend_from_slice(mislabeled_utf8.as_bytes());
+        let ext_bom = html_extract(mislabeled_with_bom, None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext_bom.title.as_deref(), Some("Café"));
+        assert!(ext_bom.markdown.contains("Café"));
+
+        // 9. WHATWG remapping: <meta charset="utf-16"> on ASCII-compatible UTF-8 -> UTF-8.
+        let meta_utf16 = "<html><head><meta charset=\"utf-16\"><title>Café</title></head></html>";
+        assert_eq!(
+            html_title(meta_utf16.as_bytes(), None).as_deref(),
+            Some("Café")
+        );
+
+        // 10. WHATWG remapping: <meta charset="x-user-defined"> -> Windows-1252.
+        let x_user_defined = b"<meta charset=\"x-user-defined\"><title>Caf\xe9 \x80</title>";
+        assert_eq!(html_title(x_user_defined, None).as_deref(), Some("Café €"));
+
+        // 11. REPLACEMENT encoding (<meta charset="hz-gb-2312">) is ignored instead
+        // of erasing the entire document into U+FFFD.
+        let replacement_meta = "<html><head><meta charset=\"hz-gb-2312\"><title>Readable Title</title></head><body><p>Body text</p></body></html>";
+        let ext = html_extract(
+            replacement_meta.as_bytes().to_vec(),
+            None,
+            ConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(ext.title.as_deref(), Some("Readable Title"));
+        assert!(ext.markdown.contains("Body text"));
+    }
+
+    #[test]
+    fn html_auto_encoding_utf8_fast_path_and_bounded_chardetng_fallback() {
+        // Valid UTF-8 (unlabeled, with BOM, or with `<meta charset="utf-8">`)
+        // borrows zero-copy.
+        let utf8 = "<html><head><title>Café 日本語</title></head></html>";
+        assert!(matches!(html_text(utf8.as_bytes()), Cow::Borrowed(_)));
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(utf8.as_bytes());
+        assert!(matches!(html_text(&utf8_bom), Cow::Borrowed(_)));
+        let utf8_meta =
+            "<html><head><meta charset=\"utf-8\"><title>Café 日本語</title></head></html>";
+        assert!(matches!(html_text(utf8_meta.as_bytes()), Cow::Borrowed(_)));
+
+        // Valid ASCII/UTF-8 containing ESC (\x1b) stays untouched as UTF-8.
+        let with_esc = b"<html><body><p>Before \x1b$B test</p></body></html>";
+        let decoded = html_text(with_esc);
+        assert!(matches!(decoded, Cow::Borrowed(_)));
+        assert!(decoded.contains("\x1b$B"));
+
+        // Unlabeled Shift_JIS after >64 KiB of ASCII <head> padding is still
+        // detected via the non-ASCII-anchored sample window.
+        let (sjis_body, _, _) =
+            encoding_rs::SHIFT_JIS.encode("日本語の文章と漢字かな交じり文のテストです。");
+        let mut padded_sjis = b"<!DOCTYPE html><html><head><style>".to_vec();
+        padded_sjis.resize(70 * 1024, b' ');
+        padded_sjis.extend_from_slice(b"</style><title>");
+        padded_sjis.extend_from_slice(&sjis_body);
+        padded_sjis.extend_from_slice(b"</title></head><body><p>");
+        padded_sjis.extend_from_slice(&sjis_body);
+        padded_sjis.extend_from_slice(b"</p></body></html>");
+        let ext = html_extract(padded_sjis, None, ConvertOptions::default()).unwrap();
+        assert_eq!(
+            ext.title.as_deref(),
+            Some("日本語の文章と漢字かな交じり文のテストです。")
+        );
+        assert!(
+            ext.markdown
+                .contains("日本語の文章と漢字かな交じり文のテストです。")
+        );
+
+        // Unlabeled Windows-1252 after >64 KiB of ASCII <head> padding.
+        let mut padded_win1252 = b"<!DOCTYPE html><html><head><style>".to_vec();
+        padded_win1252.resize(70 * 1024, b' ');
+        padded_win1252.extend_from_slice(
+            b"</style><title>R\xe9sum\xe9</title></head><body><p>Caf\xe9 na\xefve</p></body></html>",
+        );
+        let ext = html_extract(padded_win1252, None, ConvertOptions::default()).unwrap();
+        assert_eq!(ext.title.as_deref(), Some("Résumé"));
+        assert!(ext.markdown.contains("Café naïve"));
+    }
+
+    #[test]
+    fn html_auto_encoding_preserves_binary_refusal_and_max_bytes() {
+        // Binary DOCX bytes forced as HTML still hit the binary-input refusal.
+        let docx = write_docx_bytes();
+        let err = to_markdown(docx.clone(), None, Some("html"), Backend::Auto, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("binary data"), "unexpected error: {err}");
+        let err = html_extract(docx, None, ConvertOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("binary data"), "unexpected error: {err}");
+
+        // max_bytes is enforced before decoding runs.
+        let sjis =
+            b"<html><head><meta charset='shift_jis'></head><body><p>abcdef</p></body></html>";
+        let err = html_extract(
+            sjis.to_vec(),
+            None,
+            ConvertOptions {
+                max_bytes: Some(16),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ceiling"), "unexpected error: {err}");
     }
 
     #[test]
@@ -10261,6 +10913,62 @@ mod tests {
         assert!(markdown.output.contains("from plain"));
         let text = to_text(plain, None, None, Backend::Auto, None).unwrap();
         assert!(text.output.contains("from plain"));
+    }
+
+    #[test]
+    fn html_msg_bodies_with_legacy_meta_charset_decode_once_without_mojibake() {
+        let cp1252_html = "<html><head>\
+            <meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\">\
+            </head><body><p>café naïve</p></body></html>";
+        let (cp1252_bytes, _, had_unmapped) = encoding_rs::WINDOWS_1252.encode(cp1252_html);
+        assert!(!had_unmapped);
+        let cp1252_msg = MsgBuilder::new()
+            .integer(0x3FDE, 1252)
+            .binary(0x1013, &cp1252_bytes)
+            .build();
+
+        let markdown = to_markdown(cp1252_msg.clone(), None, None, Backend::Auto, None).unwrap();
+        assert_eq!(markdown.output.trim(), "café naïve");
+        let text = to_text(cp1252_msg.clone(), None, None, Backend::Auto, None).unwrap();
+        assert_eq!(text.output.trim(), "café naïve");
+        let report = document_structure(
+            cp1252_msg,
+            None,
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        let StructurePayload::Msg(message) = report.payload else {
+            panic!("expected MsgStructure");
+        };
+        assert_eq!(message.body_html.as_deref(), Some(cp1252_html));
+
+        let sjis_html = "<html><head><meta charset=\"shift_jis\"></head>\
+            <body><p>日本語テスト</p></body></html>";
+        let (sjis_bytes, _, had_unmapped) = encoding_rs::SHIFT_JIS.encode(sjis_html);
+        assert!(!had_unmapped);
+        let sjis_msg = MsgBuilder::new()
+            .integer(0x3FDE, 932)
+            .binary(0x1013, &sjis_bytes)
+            .build();
+
+        let markdown = to_markdown(sjis_msg.clone(), None, None, Backend::Auto, None).unwrap();
+        assert_eq!(markdown.output.trim(), "日本語テスト");
+        let text = to_text(sjis_msg.clone(), None, None, Backend::Auto, None).unwrap();
+        assert_eq!(text.output.trim(), "日本語テスト");
+        let report = document_structure(
+            sjis_msg,
+            None,
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        let StructurePayload::Msg(message) = report.payload else {
+            panic!("expected MsgStructure");
+        };
+        assert_eq!(message.body_html.as_deref(), Some(sjis_html));
     }
 
     #[test]

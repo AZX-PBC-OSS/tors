@@ -33,9 +33,14 @@ the detector Firefox ships), not a validator: it always returns some codec
 name, so it only belongs after `utf8_is_valid` has already ruled out the
 common case. The returned name is a real `bytes.decode()` codec name
 (`"windows-1252"` above), so the final decode is a plain stdlib call, not a
-`tors` function: `tors` doesn't ship a decoder for encodings it can only
-guess at, since a wrong guess should surface as a normal `UnicodeDecodeError`
-from the stdlib, not a silently-successful call into `tors`.
+`tors` function: the general text-encoding helpers (`detect_encoding` + stdlib
+decode) deliberately do not ship a decoder for guessed encodings, so a wrong
+guess surfaces as a normal `UnicodeDecodeError` from the stdlib instead of a
+silently-successful call. (By contrast, the HTML document ingestion lane in
+`tors.documents` decodes raw HTML bytes automatically at the boundary — BOM,
+WHATWG `<meta>` prescan, valid UTF-8, and a bounded lossy `chardetng` fallback
+— because HTML carries in-band charset metadata and browser-style recovery rules;
+see [HTML ingestion](documents.md#html-ingestion).)
 
 If the source is already known-UTF-16 (a Windows-authored `.txt`, some SDK
 exports), `tors.decode_utf16(raw, byteorder=...)` is the equivalent entry

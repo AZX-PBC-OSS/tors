@@ -350,6 +350,52 @@ class TestMsgConversion:
         )
         assert "café & more" in to_markdown(data=raw)[1]
 
+    @pytest.mark.parametrize(
+        ("codepage", "encoding", "html", "expected_text"),
+        [
+            (
+                1252,
+                "cp1252",
+                '<html><head><meta charset="windows-1252"></head>'
+                "<body><p>café naïve</p></body></html>",
+                "café naïve",
+            ),
+            (
+                1252,
+                "cp1252",
+                '<html><head><meta http-equiv="Content-Type" '
+                'content="text/html; charset=windows-1252"></head>'
+                "<body><p>café naïve</p></body></html>",
+                "café naïve",
+            ),
+            (
+                932,
+                "cp932",
+                '<html><head><meta charset="shift_jis"></head>'
+                "<body><p>日本語</p></body></html>",
+                "日本語",
+            ),
+        ],
+        ids=["cp1252-meta-charset", "cp1252-http-equiv", "cp932-shift-jis-meta"],
+    )
+    def test_html_body_with_meta_charset_is_not_double_decoded(
+        self,
+        codepage: int,
+        encoding: str,
+        html: str,
+        expected_text: str,
+    ) -> None:
+        """``PR_HTML`` is decoded once from ``PidTagInternetCodepage``; an
+        in-band legacy ``<meta charset>`` must not trigger a second decode
+        through the raw-HTML path, and conversion and structure must agree."""
+        raw = MsgBuilder().integer(0x3FDE, codepage).binary(0x1013, html.encode(encoding)).build()
+
+        assert to_markdown(data=raw)[1].strip() == expected_text
+        assert to_text(data=raw)[1].strip() == expected_text
+        report = document_structure(data=raw)
+        assert isinstance(report.payload, MsgStructure)
+        assert report.payload.body_html == html
+
     def test_the_header_block_names_only_the_present_fields(self) -> None:
         """A subject-only message renders one heading and no separator rule
         (there is no body to separate); the full header uses the concise

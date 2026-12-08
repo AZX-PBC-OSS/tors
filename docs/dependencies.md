@@ -40,7 +40,7 @@ Every base crate below is an optional dependency owned by a cargo feature
 `redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four
 third-party engines (plus html5ever, flate2, cfb, crc32fast, encoding_rs,
-jiff, and memchr), and `full` owns the rest of the base set. That split is what
+chardetng, jiff, and memchr), and `full` owns the rest of the base set. That split is what
 makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
 binding ships) a WASM-safe pure-Rust graph. Only the engines' rows
 name their feature (the `*(optional, ...)*` marks); every normal-dependency
@@ -64,8 +64,8 @@ rows remain non-optional within the host-only test/bench dependency table.
 | aho-corasick | 1.1.5 | Unlicense OR MIT | leftmost-longest multi-pattern search engine |
 | rs_merkle | 1.5.0 | Apache-2.0 OR MIT | merkle_root/merkle_diff's tree structure (domain-separated SHA-256 Hasher supplied by tors, see merkle_impl.rs) |
 | fastcdc | 5.0.0 | MIT | chunk_cdc's FastCDC 2020 content-defined chunking |
-| chardetng | 1.0.0 | Apache-2.0 OR MIT | detect_encoding's guesser (the engine Firefox ships) |
-| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | one crate, two consumers: the `Encoding` type chardetng's guess returns (named directly to call `.name()` on it, since chardetng does not re-export it), and the `.msg` engine's text decoding (`src/msg_impl.rs`: UTF-16LE for `PtypString`, the Windows codepage map for `PtypString8`, windows-1252 as the unassigned-id fallback — why `documents` names `dep:encoding_rs`); already pulled in transitively by chardetng, so no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
+| chardetng | 1.0.0 | Apache-2.0 OR MIT | detect_encoding's guesser (the engine Firefox ships) and the HTML lane's bounded fallback detector for unlabeled non-UTF-8 bytes (`full` and `documents`) |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | one crate, three consumers: the `Encoding` type chardetng's guess returns (named directly to call `.name()` on it, since chardetng does not re-export it), the `.msg` engine's text decoding (`src/msg_impl.rs`: UTF-16LE for `PtypString`, the Windows codepage map for `PtypString8`, windows-1252 as the unassigned-id fallback), and the HTML lane's BOM sniffing, WHATWG `<meta>` charset lookup, and byte-boundary decoding (`full` and `documents`); already pulled in transitively by chardetng, so no new package in the tree (the BSD-3-Clause conjunct is the WHATWG Encoding Standard data files' grant, inside the gate's BSD-3 allowance) |
 | rust-stemmers | 1.2.0 | MIT OR BSD-3-Clause | tf_idf's/bm25_rank's opt-in Snowball stemmer= knob (18 languages): pulls in serde/serde_derive as a non-optional dependency (an `Algorithm` enum derive, unused by tors's own call sites); recorded here because it is the one real transitive-weight addition in this table |
 | rphonetic | 4.0.2 | Apache-2.0 | soundex/metaphone's phonetic-code algorithms (an Apache Commons Codec port): pulls in enum-iterator/enum-iterator-derive (0BSD, the license-gate addition noted above), nom, and thiserror; tors pre-filters every input to ASCII letters before calling into it, working around a real, verified panic in the crate's own Soundex/DoubleMetaphone encoders on ordinary accented input (see the API docs) |
 | jsonschema | 0.64.1 | MIT | json_repair's schema-guided validation engine: the mature Rust JSON Schema validator (drafts 4-2020-12), maintained by a core maintainer of Python's own jsonschema; local `#/...` refs only (default-features off: its remote-$ref resolvers would pull a TLS stack); 0.64 dropped its former `fraction`/`num` transitive dependency tree |
