@@ -11069,16 +11069,23 @@ over every materialized entry OBJECT (docx blocks and their table cells,
 xlsx cells, html nodes and their grid cells — a cell is an entry object)
 that truncates with `entries_truncated` (metadata stays complete; the
 kept prefix keeps the reading-order invariants), never refusing.
-`max_cell_chars=` bounds each emitted xlsx text field (cell string/error
-values, cell formulas, comment text/authors, defined name/value/sheet-name
-fields, and hyperlink href/anchor/tooltip fields) in Unicode scalar values
-(`None` applies the 32,768 default; decoded ISO-8601 temporal values are
-bounded by construction and never cut) and the whole payload also stays
-inside a 64 MiB cumulative logical emitted-text budget (metadata first,
-then cells; interned shared strings charge per referencing cell); capped
-items set their truncation flag (`value_truncated`, `formula_truncated`,
-or `text_truncated`), any cap or budget stop sets `text_truncated` on the
-payload (and omitting entries sets `entries_truncated`, plus
+`max_cell_chars=` bounds each emitted file-controlled variable-length xlsx
+text field (worksheet names, declared dimensions, merged-cell ranges,
+chartsheet and unreadable-sheet names, defined name/value/sheet-name
+fields, hyperlink cell_ref/href/anchor/tooltip fields, comment
+cell_ref/author/text fields, cell string/error values, and cell formulas)
+in Unicode scalar values (`None` applies the 32,768 default — one above
+Excel's documented 32,767-character in-cell limit; decoded ISO-8601
+temporal values are bounded by construction and never cut) and all
+file-controlled variable-length text across the payload (including per-cell
+`number_format` codes; generated/static fields such as `XlsxCell.ref`,
+computed `used_range`, `type`, and `state` are bounded by construction)
+also stays inside a 64 MiB cumulative logical emitted-text budget (metadata
+first, then cells; interned shared strings and memoized `number_format`
+strings charge per referencing cell); capped items set their truncation
+flag (`value_truncated`, `formula_truncated`, or `text_truncated`), any cap
+or budget stop sets `text_truncated` on the payload (and omitting sheets,
+cells, or metadata entries sets `entries_truncated`, plus
 `XlsxSheet.comments_truncated` if a sheet's comment list stopped early),
 and a non-`None` cap on a docx or html row is a `ValueError` (never
 silently ignored). A number-format code past 255 scalar values is omitted
@@ -11219,12 +11226,14 @@ when not positive — an undeclared extent is 0), `inline: bool`,
 The xlsx payload; `==` is structural (all eight fields). Attributes:
 `sheets: list[XlsxSheet]` (kind-filtered from the raw layer's own
 worksheet list — hidden and macro sheets served, never zip'd against
-`workbook.sheets`), `chartsheets: list[str]` (the chart/dialog tab
-names), `defined_names: list[XlsxDefinedName]`, `date1904: bool`,
-`unreadable_sheets: list[str]`, `entries_truncated: bool` (the entry cap or the cumulative text budget
-omitted cells or metadata entries — never set merely because a field was
-shortened), `text_truncated: bool` (any covered text field was capped at
-`max_cell_chars`, or the cumulative text budget omitted an entry), and
+`workbook.sheets`), `chartsheets: list[str]` (the chart/dialog tab names,
+capped at `max_cell_chars`), `defined_names: list[XlsxDefinedName]`,
+`date1904: bool`, `unreadable_sheets: list[str]` (capped at
+`max_cell_chars`), `entries_truncated: bool` (the entry cap or the
+cumulative text budget omitted sheets, cells, or metadata entries — never
+set merely because a field was shortened), `text_truncated: bool` (any
+file-controlled variable-length text field was capped at `max_cell_chars`,
+or the cumulative text budget omitted an entry), and
 `number_format_omitted: bool` (a number format's code exceeded 255 scalar
 values and was omitted; its cells stay non-temporal with
 `number_format=None`).
@@ -11232,17 +11241,18 @@ values and was omitted; its cells stay non-temporal with
 ## `tors.documents.XlsxSheet`
 
 One xlsx worksheet; `==` is structural (all twelve fields). Attributes:
-`name: str`, `state: str` (`"visible" | "hidden" | "veryHidden"`),
-`used_range: str | None` (COMPUTED from the parsed cells — min/max over
-every present cell, styled-but-empty included — never the declared
-dimension), `declared_dimension: str | None` (verbatim, provenance),
-`max_row: int | None` / `max_col: int | None` (the used range's 0-based
-numeric bounds; `None` for an empty sheet), `cells: list[XlsxCell]`
-(row-major, sparse), `merged_cells: list[str]` (ref strings, verbatim),
-`hyperlinks: list[XlsxHyperlink]`, `comments: list[XlsxComment]`,
-`formulas_dropped: int` (count of formulas dropped upstream by the parser,
-such as an oversized shared-formula master > 8,192 chars and its followers
-or followers past the parser's text budget; never incremented for local
+`name: str` (capped at `max_cell_chars`), `state: str` (`"visible" |
+"hidden" | "veryHidden"`), `used_range: str | None` (COMPUTED from the
+parsed cells — min/max over every present cell, styled-but-empty included —
+never the declared dimension), `declared_dimension: str | None` (capped at
+`max_cell_chars`, provenance), `max_row: int | None` / `max_col: int |
+None` (the used range's 0-based numeric bounds; `None` for an empty sheet),
+`cells: list[XlsxCell]` (row-major, sparse), `merged_cells: list[str]`
+(ref strings, capped at `max_cell_chars`), `hyperlinks:
+list[XlsxHyperlink]`, `comments: list[XlsxComment]`, `formulas_dropped:
+int` (count of formulas dropped upstream by the parser, such as an
+oversized shared-formula master > 8,192 chars and its followers or
+followers past the parser's text budget; never incremented for local
 `max_cell_chars` capping), and `comments_truncated: bool` (True when
 comments were omitted upstream by the parser or locally by the 64 MiB
 cumulative text budget; not set merely for per-comment text capping).
@@ -11252,39 +11262,45 @@ cumulative text budget; not set merely for per-comment text capping).
 One xlsx cell; `==` is structural (all twelve fields). Attributes:
 `ref: str` ("B3"), `row: int` / `col: int` (0-based), `type: str`
 (`"number" | "string" | "boolean" | "error" | "date" | "datetime" |
-"time" | "duration" | "empty"` — a numeric cell whose number format is
-a date, datetime, time or elapsed-duration format is decoded to strict
-ISO-8601; a date format with a fractional serial emits `"datetime"` and
-a datetime format at exact midnight emits `"date"`; a time-only format
-on a datetime serial decodes its fractional time of day and wraps a
-midnight-rounding fraction to `"00:00:00"`; `t="d"` cells strip any
-trailing timezone offset as wall-clock Excel semantics; an out-of-range,
-phantom `1900-02-29`, negative calendar/time, or non-finite serial keeps
-its declared type with `value=None` and `raw_serial` set), `value: bool | float | str | None`
-(the file's own value, discriminated by `type`, never coerced; text is
-bounded at the per-field cap — 32,768 Unicode scalar values by default —
-on codepoint boundaries with no ellipsis; decoded ISO-8601 values are
-bounded by construction and never cut), `formula: str | None` (the
-resolved `<f>` formula text — including shared-formula follower expansion —
-capped at `max_cell_chars`), `has_cached_value: bool` (a formula whose
-cached `<v>` is absent reports False; a `t="e"` cell with no `<v>` parses
-to the empty error string and reports True; if upstream dropped a shared
-formula, `formula` is `None` and `has_cached_value` is `False` while the
-cached value itself remains on the cell), `raw_serial: float | None` (the serial on
-a numeric cell whose format decoded as temporal, a refused or non-finite
-serial included — `<v>NaN</v>` surfaces as NaN, as the file states it;
-`None` everywhere else), `number_format_id: int | None` and
-`number_format: str | None` (the effective number format's id and code;
-the id is `None` when unstyled or on unoverridden General, and the code is
-`None` on General, when omitted for size, or when a built-in id's canonical
-text is not carried — for reserved CJK locale ids 27–36 and 50–58, the
-four-locale intersection classifies 27–31, 36, 50–51, 54, 57–58 as dates
-and 32–33 as times, while locale-ambiguous 34, 35, 52, 53, 55, 56 stay
-ordinary numeric cells with `number_format_id` preserved unless overridden
-by an explicit `<numFmt>`), `value_truncated: bool` (this cell's value
-text was cut at `max_cell_chars`; numeric, boolean, temporal and empty
-cells are never truncated), and `formula_truncated: bool` (this cell's
-formula text was cut at `max_cell_chars`).
+"time" | "duration" | "empty"` — a numeric cell whose cell-level number
+format (`<c s="...">`, with one-level `cellStyleXfs` fallback; formats
+carried only on `<row s="...">` or `<col style="...">` are not inherited)
+is a date, datetime, time or elapsed-duration format is decoded to strict
+ISO-8601; unmodelled era tokens and `>3`-digit fractional seconds fall back
+conservatively to `"number"`; a date format with a fractional serial emits
+`"datetime"` and a datetime format at exact midnight emits `"date"`; a
+time-only format on a datetime serial decodes its fractional time of day
+and wraps a midnight-rounding fraction to `"00:00:00"`; `t="d"` cells strip
+any trailing timezone offset as wall-clock Excel semantics; an
+out-of-range, phantom `1900-02-29`, negative calendar/time, or non-finite
+serial keeps its declared type with `value=None` and `raw_serial` set),
+`value: bool | float | str | None` (the file's own value, discriminated by
+`type`, never coerced; text is bounded at the per-field cap — 32,768
+Unicode scalar values by default, one above Excel's documented 32,767
+in-cell limit — on codepoint boundaries with no ellipsis; decoded ISO-8601
+values are bounded by construction and never cut), `formula: str | None`
+(the resolved `<f>` formula text — including shared-formula follower
+expansion — capped at `max_cell_chars`), `has_cached_value: bool` (a
+formula whose cached `<v>` is absent reports False; a `t="e"` cell with no
+`<v>` parses to the empty error string and reports True; if upstream
+dropped a shared formula, `formula` is `None` and `has_cached_value` is
+`False` while the cached value itself remains on the cell), `raw_serial:
+float | None` (the serial on a numeric cell whose format decoded as
+temporal, a refused or non-finite serial included — `<v>NaN</v>` surfaces
+as NaN, as the file states it; `None` everywhere else), `number_format_id:
+int | None` and `number_format: str | None` (the effective cell-level
+number format's id and code — row- and column-carried styles on
+`<row s="...">` / `<col style="...">` are not inherited; the id is `None`
+when unstyled or on unoverridden General, and the code is `None` on
+General, when omitted for size, or when a built-in id's canonical text is
+not carried — for reserved CJK locale ids 27–36 and 50–58, the four-locale
+intersection classifies 27–31, 36, 50–51, 54, 57–58 as dates and 32–33 as
+times, while locale-ambiguous 34, 35, 52, 53, 55, 56 stay ordinary numeric
+cells with `number_format_id` preserved unless overridden by an explicit
+`<numFmt>`), `value_truncated: bool` (this cell's value text was cut at
+`max_cell_chars`; numeric, boolean, temporal and empty cells are never
+truncated), and `formula_truncated: bool` (this cell's formula text was cut
+at `max_cell_chars`).
 
 ## `tors.documents.XlsxDefinedName`
 
@@ -11299,19 +11315,19 @@ WORKBOOK's own sheet list — chartsheets included — verbatim),
 ## `tors.documents.XlsxHyperlink`
 
 One xlsx sheet hyperlink; `==` is structural (all five fields).
-Attributes: `cell_ref: str`, `href: str | None` / `anchor: str | None`
-(exactly one is set, the DocxLink split; capped at `max_cell_chars`),
-`tooltip: str | None` (capped at `max_cell_chars`), and
-`text_truncated: bool` (True when `href`, `anchor`, or `tooltip` was cut
-at `max_cell_chars`).
+Attributes: `cell_ref: str` (capped at `max_cell_chars`), `href: str |
+None` / `anchor: str | None` (exactly one is set, the DocxLink split;
+capped at `max_cell_chars`), `tooltip: str | None` (capped at
+`max_cell_chars`), and `text_truncated: bool` (True when `cell_ref`,
+`href`, `anchor`, or `tooltip` was cut at `max_cell_chars`).
 
 ## `tors.documents.XlsxComment`
 
 One xlsx cell comment; `==` is structural (all four fields).
-Attributes: `cell_ref: str`, `author: str | None` (capped at
-`max_cell_chars`), `text: str` (capped at `max_cell_chars`), and
-`text_truncated: bool` (True when `author` or `text` was cut at
-`max_cell_chars`).
+Attributes: `cell_ref: str` (capped at `max_cell_chars`), `author: str |
+None` (capped at `max_cell_chars`), `text: str` (capped at
+`max_cell_chars`), and `text_truncated: bool` (True when `cell_ref`,
+`author`, or `text` was cut at `max_cell_chars`).
 
 ## `tors.documents.HtmlStructure`
 

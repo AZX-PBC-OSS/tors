@@ -702,35 +702,50 @@ The surface-wide laws:
   materialized everything by the time the cap applies — and it never
   refuses.
 - **One text budget, truncate-with-marker.** XLSX text is additionally
-  bounded on the payload side. `max_cell_chars` caps every covered XLSX
-  text field in Unicode scalar values on UTF-8 codepoint boundaries with
-  no ellipsis (`None` applies `DEFAULT_XLSX_CELL_CHARS`, 32,768 — Excel's
-  own in-cell limit; a positive `int` overrides it; decoded ISO-8601
-  temporal values are bounded by construction and are never cut). Covered
-  fields are cell string/error values (`XlsxCell.value_truncated`), cell
-  formulas (`XlsxCell.formula_truncated`), comment text/authors
-  (`XlsxComment.text_truncated`), defined name/value/local-sheet-name
-  fields (`XlsxDefinedName.text_truncated`), and hyperlink
-  href/anchor/tooltip fields (`XlsxHyperlink.text_truncated`). The whole
-  payload additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`
-  (64 MiB) of cumulatively emitted UTF-8 text in two phases: bounded
-  metadata first (defined names, then per-sheet hyperlinks and comments),
-  followed by cells in document order (charging value + formula bytes
-  atomically per cell). This is a logical emitted-text budget (an interned
-  shared string is charged per referencing cell), not an exact process-RSS
-  ceiling. Any capped field or budget stop sets `text_truncated: true` on
-  the payload; `entries_truncated: true` is set only when entries are
-  omitted (and omitting comments also sets `XlsxSheet.comments_truncated`),
-  never merely because a field was shortened. Two-phase ordering ensures
-  small workbook/sheet metadata survives cell-text fan-out while hostile
-  metadata stays bounded. Shared strings are interned once per SST index,
-  so a string repeated across thousands of cells costs one allocation, and
-  the cap is applied to that one copy. Upstream parser loss is propagated
-  verbatim per sheet: `XlsxSheet.formulas_dropped` reports formulas the
-  parser dropped (such as a shared-formula master longer than Excel's
-  8,192-character limit and its followers, never incremented for local
-  `max_cell_chars` formula capping), and `XlsxSheet.comments_truncated`
-  reports upstream or local comment-list omission.
+  bounded on the payload side. `max_cell_chars` caps every file-controlled
+  variable-length XLSX text field in Unicode scalar values on UTF-8
+  codepoint boundaries with no ellipsis (`None` applies
+  `DEFAULT_XLSX_CELL_CHARS`, 32,768 — one above Excel's documented
+  32,767-character in-cell limit; a positive `int` overrides it; decoded
+  ISO-8601 temporal values are bounded by construction and are never cut,
+  and `number_format` codes keep their own 255-scalar-value cap). Covered
+  fields are worksheet names (`XlsxSheet.name`), declared dimensions
+  (`XlsxSheet.declared_dimension`), merged-cell range strings
+  (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
+  unreadable-sheet names (`XlsxStructure.unreadable_sheets`), defined
+  name/value/local-sheet-name fields (`XlsxDefinedName.text_truncated`),
+  hyperlink cell_ref/href/anchor/tooltip fields
+  (`XlsxHyperlink.text_truncated`), comment cell_ref/author/text fields
+  (`XlsxComment.text_truncated`), cell string/error values
+  (`XlsxCell.value_truncated`), and cell formulas
+  (`XlsxCell.formula_truncated`). All file-controlled variable-length text
+  across the payload (including per-cell `number_format` strings)
+  additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB —
+  twice the default 32 MiB input ceiling) of cumulatively emitted UTF-8
+  text in two phases: bounded metadata first (defined names, chartsheet
+  names, unreadable-sheet names, then worksheet headers, merged ranges,
+  hyperlinks, and comments), followed by cells in document order (charging
+  value + formula + `number_format` bytes atomically per cell). Generated
+  or static fields whose width is bounded by construction (`XlsxCell.ref`,
+  computed `XlsxSheet.used_range`, `XlsxCell.type`, `XlsxSheet.state`) do
+  not charge the budget. This is a logical emitted-text budget rather than
+  an exact process-RSS ceiling: interned shared strings and memoized
+  `number_format` strings are charged per referencing cell because Python
+  getters materialize a fresh `str` on each access. Any capped field or
+  budget stop sets `text_truncated: true` on the payload;
+  `entries_truncated: true` is set only when entries (or an entire sheet
+  whose header does not fit) are omitted (and omitting comments also sets
+  `XlsxSheet.comments_truncated`), never merely because a field was
+  shortened. Two-phase ordering ensures small workbook/sheet metadata
+  survives cell-text fan-out while hostile metadata stays bounded. Shared
+  strings are interned once per SST index, so a string repeated across
+  thousands of cells costs one allocation, and the cap is applied to that
+  one copy. Upstream parser loss is propagated verbatim per sheet:
+  `XlsxSheet.formulas_dropped` reports formulas the parser dropped (such as
+  a shared-formula master longer than Excel's 8,192-character limit and its
+  followers, never incremented for local `max_cell_chars` formula capping),
+  and `XlsxSheet.comments_truncated` reports upstream or local comment-list
+  omission.
   A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
   the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
@@ -771,16 +786,19 @@ Per-format disclosures a consumer should read before relying on the fields:
   values `date`/`datetime`/`time`/`duration`. A numeric cell whose
   number format is a date, datetime, time, or elapsed-duration format is
   decoded in place: the date system (`date1904`) and the stylesheet's
-  number formats are honoured (the cell's `cellXfs` entry names its
-  format; an explicit `<numFmt>` code overrides the built-in id table's
-  temporal ids 14–22, 45–47, and the unambiguous CJK locale intersection
-  from 27–36 / 50–58 — dates 27–31, 36, 50–51, 54, 57–58 and times
-  32–33 — while locale-ambiguous ids 34, 35, 52, 53, 55, 56 stay
-  ordinary numeric cells unless overridden by an explicit `<numFmt>`; a
-  cell that applies no number format of its own — `numFmtId="0"` with
-  `applyNumberFormat` false or absent — inherits its named
-  `cellStyleXfs` style one level deep, never chained further), the value
-  is strict ISO-8601
+  cell-level number formats are honoured (the cell's `<c s="...">` entry
+  into `cellXfs` names its format — formats carried only on `<row s="...">`
+  or `<col style="...">` without a cell `s` attribute are not inherited,
+  leaving such cells ordinary `"number"` cells with
+  `number_format_id=None`; an explicit `<numFmt>` code overrides the
+  built-in id table's temporal ids 14–22, 45–47, and the unambiguous CJK
+  locale intersection from 27–36 / 50–58 — dates 27–31, 36, 50–51, 54,
+  57–58 and times 32–33 — while locale-ambiguous ids 34, 35, 52, 53, 55,
+  56 stay ordinary numeric cells unless overridden by an explicit
+  `<numFmt>`; a cell that applies no number format of its own —
+  `numFmtId="0"` with `applyNumberFormat` false or absent — inherits its
+  named `cellStyleXfs` style one level deep, never chained further), the
+  value is strict ISO-8601
   (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
   duration like `PT36H30M` / `-PT12H`; fractional seconds are
   ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides
@@ -806,13 +824,18 @@ Per-format disclosures a consumer should read before relying on the fields:
   percentage, scientific, text-placeholder, and literal-suffix codes are
   never temporal, each `positive;negative;zero` section is classified
   separately (so `0.00;[Red]yyyy-mm-dd` decodes only the negative sign),
-  and a comparison-conditioned format is rejected rather than guessed
-  at. A `formatCode` past 255 scalar values is omitted (`number_format:
-  None`, `XlsxStructure.number_format_omitted: true`) and its cells stay
-  non-temporal. String, error, formula, comment, defined-name, and
-  hyperlink text is bounded at the per-field cap (32,768 scalar values by
-  default, see `max_cell_chars`), with per-item truncation flags
-  (`value_truncated`, `formula_truncated`, `text_truncated`) and
+  and comparison-conditioned formats, unmodelled era tokens (such as
+  `g`/`gg`/`ggg`), and fractional seconds wider than three digits
+  (`.0000`+) fall back conservatively to ordinary numeric cells rather
+  than guessing. A `formatCode` past 255 scalar values is omitted
+  (`number_format: None`, `XlsxStructure.number_format_omitted: true`) and
+  its cells stay non-temporal. All file-controlled variable-length text
+  (sheet names, declared dimensions, merged-cell ranges, chartsheet and
+  unreadable-sheet names, defined names, hyperlinks, comments, cell
+  string/error values, and formulas) is bounded at the per-field cap
+  (32,768 scalar values by default — one above Excel's documented 32,767-
+  character in-cell limit; see `max_cell_chars`), with per-item truncation
+  flags (`value_truncated`, `formula_truncated`, `text_truncated`) and
   `XlsxStructure.text_truncated`; decoded ISO-8601 temporal values
   (serial-decoded and `t="d"`) are bounded by construction and are never
   cut. Formulas report resolved text (including shared-formula follower
