@@ -186,6 +186,22 @@ class TestMsgSniffing:
                 format="msg",
             )
 
+    def test_ole_directory_guard_refuses_amplified_fat_on_sniff_and_conversion(
+        self, tmp_path: Path
+    ) -> None:
+        """An OLE container whose header declares more FAT sectors than the
+        file holds is rejected identically by ``sniff``, explicit-format
+        conversion, and extension-fallback conversion."""
+        crafted = bytearray((LEGACY_DIR / "t.doc").read_bytes())
+        struct.pack_into("<I", crafted, 44, 10_000)
+        raw = bytes(crafted)
+
+        assert sniff(raw) is None
+        with pytest.raises(ValueError, match="anydoc: "):
+            to_markdown(data=raw, format="doc")
+        with pytest.raises(ValueError, match="anydoc: "):
+            to_markdown(path=str(_write(tmp_path / "crafted.doc", raw)))
+
 
 # --- conversion --------------------------------------------------------------
 
@@ -589,10 +605,43 @@ class TestMsgStructure:
         self, recipients: int, attachments: int
     ) -> None:
         """The structure lane degrades instead of refusing: a declared count
-        over 2,048 truncates the payload and says so."""
+        over 2,048 truncates the payload and records the missing storages."""
         raw = MsgBuilder().declared_counts(recipients, attachments).build()
         msg = document_structure(data=raw).payload
         assert msg.entries_truncated is True
+        kind = "recipient" if recipients else "attachment"
+        plural = f"{kind}s"
+        assert msg.unreadable_parts == [f"declared 2049 {plural} but found 0 {kind} storages"]
+
+    def test_non_storage_collection_entries_and_declared_count_mismatches_report_loss(
+        self,
+    ) -> None:
+        """Prefix-matching root streams and root headers declaring more
+        recipients or attachments than sub-storages present are reported in
+        ``unreadable_parts`` rather than silently omitted."""
+        stream_entries = (
+            MsgBuilder()
+            .raw_stream("__recip_version1.0_#00000000", b"not a storage")
+            .raw_stream("__attach_version1.0_#00000000", b"also not a storage")
+            .build()
+        )
+        msg = document_structure(data=stream_entries).payload
+        assert msg.to == [] and msg.cc == [] and msg.bcc == []
+        assert msg.attachments == []
+        assert msg.entries_truncated is False
+        assert msg.unreadable_parts == [
+            "1 non-storage recipient root entry ignored",
+            "1 non-storage attachment root entry ignored",
+        ]
+
+        mismatched = MsgBuilder().declared_counts(2, 2).build()
+        msg = document_structure(data=mismatched).payload
+        assert msg.to == [] and msg.attachments == []
+        assert msg.entries_truncated is False
+        assert msg.unreadable_parts == [
+            "declared 2 recipients but found 0 recipient storages",
+            "declared 2 attachments but found 0 attachment storages",
+        ]
 
     def test_inline_and_regular_attachments_are_distinguished_by_content_id(self) -> None:
         """``is_inline`` is exactly the presence of a content id: an inline
@@ -782,6 +831,19 @@ class TestMsgFixtureContainerShape:
         assert [(a.size_bytes, a.method) for a in report.payload.attachments] == [
             (len(payload), "by_value")
         ]
+
+    def test_structure_fuzz_seed_matches_fixture_generator_byte_for_byte(self) -> None:
+        """The tracked fuzz seed stays byte-for-byte identical to the Python
+        fixture builder so generator updates do not silently diverge from the
+        seed corpus."""
+        seed = (
+            Path(__file__).resolve().parent.parent
+            / "fuzz"
+            / "seeds"
+            / "documents_msg"
+            / "structure-message.msg"
+        )
+        assert seed.read_bytes() == generate_msg_structure()
 
 
 # --- GIL release -------------------------------------------------------------

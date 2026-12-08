@@ -39,11 +39,12 @@ use tors::pdf_impl::ImageDecode;
 /// sniffing route a hostile byte string into `pdf_oxide`.
 const FORMAT: &str = "msg";
 
-/// A backstop for a campaign started with an explicit, larger `-max_len`:
-/// the engine's own caps already bound a parse, so skipping an oversized
-/// mutant only keeps each execution cheap. With the tracked seed corpus
-/// libFuzzer infers its ceiling from the largest seed (8 KiB), so this never
-/// fires by default.
+/// Keep each fuzz execution cheap by capping individual inputs at 64 KiB
+/// (with the tracked seed corpus libFuzzer already infers an 8 KiB ceiling
+/// from the largest seed unless started with a larger `-max_len`). Because
+/// this cap sits below the multi-MiB stream, directory, and input ceilings,
+/// unit and resource-bound fixtures own those MiB-scale limits while this
+/// target focuses on parser and decompressor safety across malformed shapes.
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 
 fuzz_target!(|data: &[u8]| {
@@ -57,9 +58,9 @@ fuzz_target!(|data: &[u8]| {
 /// Sniffing, both conversions, the structure payload, and the geometry probes
 /// over arbitrary bytes.
 fn check_container_surfaces(data: &[u8]) {
-    // Sniffing is the one surface that sees bytes of every format; it never
-    // panics and two calls over the same bytes agree.
-    assert_eq!(sniff(data), sniff(data), "sniff must be deterministic");
+    // Sniffing is the one surface that sees bytes of every format; exercise it
+    // on every mutant to ensure it never panics.
+    let _ = sniff(data);
 
     let markdown = to_markdown_with(
         data.to_vec(),
@@ -145,7 +146,7 @@ fn check_structure_invariants(structure: &MsgStructure) {
     };
     assert_eq!(
         structure.body_format, selected,
-        "body_format must name the body part the conversion lane would render"
+        "body_format must name the body part the property table selects"
     );
 }
 

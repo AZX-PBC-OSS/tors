@@ -932,10 +932,10 @@ class TestXlsxTextFanoutStaysBounded:
 # in a structure payload means attachment bytes were disclosed.
 MSG_PAYLOAD_MARKER = b"ATTACHMENT-PAYLOAD-MARKER"
 
-# The msg ceiling's headroom: an imported child converts the ~31 MiB fixture
-# below at ~52 MiB peak RSS on this tree, so 256 MiB sits several times above
-# the measurement while still catching any change that opens, inflates, or
-# encodes the payload.
+# Total resident-memory ceiling for converting and extracting the ~31 MiB
+# attachment fixture in a child process (measured ~52 MiB peak RSS on this
+# tree). The short-chain fixture in TestMsgAttachmentPayloadIsNeverRead is
+# the non-read proof; this cap bounds overall resident memory headroom.
 MSG_RSS_CAP_KB = 256 * 1024
 
 # The payload stream's [MS-OXMSG] 2.2.2.1 value name for
@@ -1047,6 +1047,7 @@ class TestMsgAttachmentPayloadIsNeverRead:
         assert [(a.filename, a.size_bytes, a.method) for a in structure.attachments] == [
             ("payload.bin", len(payload), "by_value")
         ]
+        assert structure.unreadable_parts == []
         assert MSG_PAYLOAD_MARKER.decode() not in repr(structure)
 
 

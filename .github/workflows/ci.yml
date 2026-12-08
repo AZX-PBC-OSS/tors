@@ -96,8 +96,8 @@ jobs:
       - name: Cargo clippy (full Rust library + documents feature)
         # Third pass, in the documents configuration the payload wheel builds
         # (tors-core with `full` + `documents` on): the engine surface
-        # (documents_impl/pdf_impl/gfm_strip_impl and its unit tests) is code
-        # the configs above never compile.
+        # (documents_impl/pdf_impl/gfm_strip_impl/msg_impl and its unit tests)
+        # is code the configs above never compile.
         run: cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 
       - name: Cargo clippy (documents feature alone)
@@ -239,9 +239,9 @@ jobs:
         #
         # Coverage boundary, named in the step for the same reason the
         # clippy steps name theirs: the documents-feature modules
-        # (documents_impl, pdf_impl, gfm_strip_impl) compile only under
-        # --features documents, so their doc links are NOT gated by this
-        # step. Widening it needs those three swept first.
+        # (documents_impl, pdf_impl, gfm_strip_impl, msg_impl) compile only
+        # under --features documents, so their doc links are NOT gated by this
+        # step. Widening it needs those four swept first.
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 
       - name: Install uv

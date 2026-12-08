@@ -42,10 +42,10 @@
 //!   alternative, never the default. `backend="oxide"` on any other format
 //!   is an error, never a silent fallback.
 //! - **Outlook `.msg` → this crate's own `msg_impl`.** No third-party
-//!   engine reads MS-OXMSG, and a `.msg` shares the OLE magic with the
-//!   legacy office containers, so the lane is the bounded CFB/MAPI engine:
-//!   guarded container open, codepage/UTF-16LE property decoding, and the
-//!   bounded LZFu/MELA RTF decompressor. Forced `backend="oxide"`/
+//!   engine in the tree reads MS-OXMSG, and a `.msg` shares the OLE magic
+//!   with the legacy office containers, so the lane is the bounded CFB/MAPI
+//!   engine: guarded container open, codepage/UTF-16LE property decoding,
+//!   and the bounded LZFu/MELA RTF decompressor. Forced `backend="oxide"`/
 //!   `"anydoc"` is a capability refusal there, never a silent fallback.
 //!
 //! The backend is caller-selectable where engines overlap:
@@ -863,16 +863,19 @@ pub fn to_text_with<'a>(
     })
 }
 
-/// The standalone content sniffer: what the conversion would resolve these
-/// bytes to from content alone: no path, no extension. The PDF header, the
+/// The standalone content sniffer: what a content-sniffed conversion
+/// (without an explicit `format=` override) would resolve these bytes to
+/// from content alone — no path, no extension. Checks the PDF header, the
 /// RTF open group, OLE stream names (including the `.msg` MAPI property
-/// table), the ZIP package mimetype, and the HTML document marker. `None` =
-/// the content names no format (a signature-less text format such as CSV, or
-/// not a document at all). The reported name is
-/// the conversion's own [`resolved_name`]: Excel's one container-aware
-/// case included: an OLE workbook sniffs as `xls`, a ZIP one as `xlsx`:
-/// so `sniff` and `to_markdown` can never disagree about what the bytes
-/// are.
+/// table, after a pre-open OLE directory and FAT walk capped at 50,000
+/// entries), the ZIP package mimetype, and the HTML document marker. `None`
+/// means the content names no format (a signature-less text format such as
+/// CSV, not a document at all, or an OLE container rejected by the pre-open
+/// directory guard, which conversion refuses on the same guard). The
+/// reported name is the conversion's own [`resolved_name`] — Excel's
+/// container-aware case included (an OLE workbook sniffs as `xls`, a ZIP
+/// one as `xlsx`) — so content-sniffed conversion and `sniff` agree on the
+/// container-true name, while an explicit `format=` overrides sniffing.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     sniff_kind(bytes).map(|kind| resolved_name(kind, bytes))
 }
@@ -1135,26 +1138,32 @@ fn render(
             markdown,
             unescape_entities: false,
         }),
-        Engine::Anydoc => match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
-            Ok(markdown) => Ok(Rendered::Whole {
-                markdown,
-                // anydoc HTML-escapes `&` (and friends) in its markdown;
-                // the other engines emit text literally, so un-escaping
-                // theirs would corrupt text that contains `&amp;`.
-                unescape_entities: true,
-            }),
-            Err(AnydocError::Malformed { ref detail, .. })
-                if kind == Kind::Pptx
-                    && detail == "presentation has no slide list"
-                    && is_valid_empty_pptx(&bytes) =>
-            {
-                Ok(Rendered::Whole {
-                    markdown: String::new(),
-                    unescape_entities: true,
-                })
+        Engine::Anydoc => {
+            if is_ole_container(&bytes) {
+                msg_impl::check_ole_directory(&bytes)
+                    .map_err(|err| Convert(format!("anydoc: {err}")))?;
             }
-            Err(err) => Err(anydoc_error(err)),
-        },
+            match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
+                Ok(markdown) => Ok(Rendered::Whole {
+                    markdown,
+                    // anydoc HTML-escapes `&` (and friends) in its markdown;
+                    // the other engines emit text literally, so un-escaping
+                    // theirs would corrupt text that contains `&amp;`.
+                    unescape_entities: true,
+                }),
+                Err(AnydocError::Malformed { ref detail, .. })
+                    if kind == Kind::Pptx
+                        && detail == "presentation has no slide list"
+                        && is_valid_empty_pptx(&bytes) =>
+                {
+                    Ok(Rendered::Whole {
+                        markdown: String::new(),
+                        unescape_entities: true,
+                    })
+                }
+                Err(err) => Err(anydoc_error(err)),
+            }
+        }
         Engine::Html2Md => {
             html_markdown(&bytes, options.exclude_tags.unwrap_or_default()).map(|markdown| {
                 Rendered::Whole {
@@ -4494,7 +4503,7 @@ pub struct HtmlAnnotation {
 ///    capability refusal.
 /// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
 /// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
-///    `Some` cell cap on the docx or html rows → a refusal naming the
+///    `Some` cell cap on the docx, html, or msg rows → a refusal naming the
 ///    xlsx-only knob (never silently ignored).
 /// 5. the engine doors — the office legs' audit + input ceiling (the
 ///    same 32 MiB default, the same message shape, as
@@ -7257,9 +7266,10 @@ mod tests {
 
     /// A stored (method 0, no compression) zip of the given parts: the
     /// container identity without any deflate dependency. CRC-32 is
-    /// computed bitwise (no crc crate in the tree); correctness matters
-    /// only so the archive reads as well-formed to anydoc's package
-    /// reader, which keys on part names, never on file content.
+    /// computed bitwise for implementation independence from the crate's
+    /// production checksum dependency; correctness matters only so the
+    /// archive reads as well-formed to anydoc's package reader, which keys
+    /// on part names, never on file content.
     fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -10262,6 +10272,40 @@ mod tests {
             assert_ne!(sniff(&ole), Some("msg"), "{name}");
             assert!(!crate::msg_impl::is_msg_ole(&ole), "{name}");
         }
+    }
+
+    #[test]
+    fn ole_directory_guard_refuses_amplified_fat_on_sniff_and_anydoc_conversion() {
+        let mut crafted = include_bytes!("../tests/legacy_corpus/t.doc").to_vec();
+        // Patch num_fat_sectors (CFB header bytes 44..48) past the file's
+        // sector count so the pre-open OLE directory guard rejects it.
+        crafted[44..48].copy_from_slice(&10_000u32.to_le_bytes());
+
+        assert_eq!(sniff(&crafted), None);
+
+        let explicit = to_markdown(crafted.clone(), None, Some("doc"), Backend::Auto, None);
+        assert!(
+            matches!(explicit, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
+            "explicit format=doc must fail the OLE directory guard: {explicit:?}"
+        );
+
+        let by_extension = to_markdown(
+            crafted.clone(),
+            Some("crafted.doc"),
+            None,
+            Backend::Auto,
+            None,
+        );
+        assert!(
+            matches!(by_extension, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
+            "extension fallback must fail the OLE directory guard: {by_extension:?}"
+        );
+
+        let text_by_extension = to_text(crafted, Some("crafted.doc"), None, Backend::Auto, None);
+        assert!(
+            matches!(text_by_extension, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
+            "to_text extension fallback must fail the OLE directory guard: {text_by_extension:?}"
+        );
     }
 
     #[test]

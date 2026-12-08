@@ -54,10 +54,12 @@ When reporting, include:
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry
-  cap); every stream is read through a per-stream ceiling (256 KiB metadata
-  string, 2 MiB property table, 16 MiB body/RTF) and a cumulative per-parse
-  budget of `min(max(4 × input, 8 MiB), 64 MiB)`, so a container that aliases
-  streams over shared sectors cannot amplify one read into unbounded memory;
+  cap, and `cfb`'s `Allocator::validate` rejects FAT/MiniFAT cycles and
+  duplicate-pointee sector aliases when opening the container); every stream
+  is read through a per-stream ceiling (256 KiB metadata string, 2 MiB
+  property table, 16 MiB body/RTF) and a cumulative per-parse read budget of
+  `min(max(4 × input, 8 MiB), 64 MiB)` capping total bytes read across streams
+  as defence in depth;
   LZFu/MELA decompression is capped at 16 MiB, and LZFu's exact CRC-32 is
   verified (IEEE reflected, all-zero initial state, no final XOR) before its
   RTF is trusted; MELA is uncompressed and its protocol zero CRC is not
@@ -68,7 +70,9 @@ When reporting, include:
   read, with `size_bytes` reporting a by-value payload's container-declared
   length (`None` for every other attach method).
   `MsgAttachment.filename` is untrusted email metadata: never join it to a
-  filesystem path without sanitization.
+  filesystem path without sanitization. `MsgStructure.body_html` is likewise
+  untrusted raw email HTML: sanitize it before rendering in a browser or
+  webview.
    One crash class was found here and is mitigated in-repo while its
    upstream fix ships: pdf_oxide 0.3.78's `parse_object`/`parse_array`
    recursion has no depth cap (its `max_nesting` config is dead code; a

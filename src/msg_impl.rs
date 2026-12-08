@@ -74,9 +74,10 @@
 //! Decompressed RTF is handed to the markdown lane's anydoc RTF reader,
 //! which keeps prose, lists, tables, and hyperlink fields; V1 deliberately
 //! does not de-encapsulate MS-OXRTFEX `\fromhtml1` HTML. The algorithm is
-//! in-crate rather than the published Microsoft `compressed-rtf` crate
-//! because the workspace's zero-new-package rule rules out a new lockfile
-//! entry; the protocol's two published examples pin the implementation.
+//! in-crate rather than the published `compressed-rtf` crate so this module
+//! owns its incremental decompression cap directly and keeps the dependency
+//! graph minimal (`docs/dependencies.md`); the protocol's two published
+//! examples and wrap-boundary tests pin the implementation.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -474,14 +475,16 @@ pub struct MsgStructure {
     pub message_id: Option<String>,
     /// `PidTagInReplyToId`.
     pub in_reply_to: Option<String>,
-    /// Which body part the conversion lane would render: `"html"`,
-    /// `"rtf"`, `"plain"`, or `"none"` when no body part is selected.
+    /// Which body part the property table selects: `"html"`, `"rtf"`,
+    /// `"plain"`, or `"none"` when no body part is selected.
     pub body_format: &'static str,
     /// The raw `PR_BODY` text, decoded through the message codepage.
     pub body_text: Option<String>,
     /// The raw decoded `PR_HTML`, `None` when the message carries none
     /// (V1 does not de-encapsulate MS-OXRTFEX `\fromhtml1`, so an
     /// HTML-in-RTF message honestly reports `body_format == "rtf"` here).
+    /// This is untrusted raw email HTML: sanitize it before rendering in a
+    /// browser or webview.
     pub body_html: Option<String>,
     /// Whether an RTF body property is present.
     pub has_rtf: bool,
@@ -490,8 +493,9 @@ pub struct MsgStructure {
     /// Independent metadata losses the parse worked around, each a fixed
     /// phrase plus numeric identifiers (never container-chosen text): an
     /// unassigned codepage, an out-of-range FILETIME, a missing value or
-    /// payload stream, a recipient without a usable type. Capped at
-    /// [`MAX_UNREADABLE_PARTS`].
+    /// payload stream, a recipient without a usable type, a non-storage
+    /// root entry carrying a collection prefix, or a declared collection
+    /// count above the storages found. Capped at [`MAX_UNREADABLE_PARTS`].
     pub unreadable_parts: Vec<String>,
     /// True when a list cap stopped the build — the 2,048-recipient and
     /// 2,048-attachment caps (declared or actual) or an entry past
@@ -719,7 +723,9 @@ fn check_directory_entries<R: Read + Seek>(reader: &mut R) -> Result<(), MsgErro
 
     let file_len = reader.seek(SeekFrom::End(0)).map_err(MsgError::Container)?;
     // Sector `i` starts at `(i + 1) * sector_size`, so a file of `L` bytes
-    // holds `floor(L / sector_size) - 1` sectors.
+    // holds `floor(L / sector_size) - 1` complete sectors. Intentionally
+    // stricter than `cfb::Sectors::new` (`div_ceil`) so a truncated trailing
+    // sector fails closed instead of being treated as addressable.
     let total_sectors = (file_len / sector_size as u64).saturating_sub(1);
     if total_sectors == 0 {
         return Err(MsgError::NotMsg);
@@ -1178,16 +1184,34 @@ impl<'a> MessageReader<'a> {
 
     /// The root storage's direct child storages carrying `prefix`, ordered
     /// by the object number in their name — the message's own attachment or
-    /// recipient order — with a name that carries no number last. The walk
-    /// is one level deep (no `walk`/`walk_storage`) over a directory the
+    /// recipient order — with a name that carries no number last. Any
+    /// non-storage root entry matching `prefix` is recorded as a sanitized
+    /// loss so collection entries are never silently dropped. The walk is
+    /// one level deep (no `walk`/`walk_storage`) over a directory the
     /// pre-open guard already capped, and reads no stream bytes.
-    fn sub_storage_names(&self, prefix: &str) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .container
-            .read_root_storage()
-            .filter(|entry| entry.is_storage() && entry.name().starts_with(prefix))
-            .map(|entry| entry.name().to_string())
-            .collect();
+    fn collect_sub_storages(&mut self, prefix: &str, collection: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut non_storage_matches = 0usize;
+        for entry in self.container.read_root_storage() {
+            if !entry.name().starts_with(prefix) {
+                continue;
+            }
+            if entry.is_storage() {
+                names.push(entry.name().to_string());
+            } else {
+                non_storage_matches += 1;
+            }
+        }
+        if non_storage_matches > 0 {
+            let noun = if non_storage_matches == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            self.note(format!(
+                "{non_storage_matches} non-storage {collection} root {noun} ignored"
+            ));
+        }
         let order = |name: &str| object_number(name, prefix).map_or((true, 0), |n| (false, n));
         names.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| a.cmp(b)));
         names
@@ -1250,17 +1274,16 @@ fn decode_string(bytes: &[u8], typ: u16, codepage: u32) -> String {
         let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[..even]);
         trim_nul(text.into_owned())
     } else {
-        decode_codepage(bytes, codepage).0
+        decode_codepage(bytes, codepage)
     }
 }
 
 /// Decode `bytes` through `codepage`, falling back to Windows-1252 for an
-/// unassigned id. The flag reports whether the declared codepage was
-/// assigned, so the structure lane can put the fallback on record.
-fn decode_codepage(bytes: &[u8], codepage: u32) -> (String, bool) {
-    let known = decoder_for_codepage(codepage);
-    let (text, _, _) = known.unwrap_or(encoding_rs::WINDOWS_1252).decode(bytes);
-    (trim_nul(text.into_owned()), known.is_some())
+/// unassigned id.
+fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
+    let decoder = decoder_for_codepage(codepage).unwrap_or(encoding_rs::WINDOWS_1252);
+    let (text, _, _) = decoder.decode(bytes);
+    trim_nul(text.into_owned())
 }
 
 fn trim_nul(mut text: String) -> String {
@@ -1585,7 +1608,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
         if let Some(html) = reader.binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)? {
             // PR_HTML is a byte string in the internet codepage; decode it
             // once so the HTML engine receives valid UTF-8.
-            Body::Html(decode_codepage(&html, internet_codepage).0.into_bytes())
+            Body::Html(decode_codepage(&html, internet_codepage).into_bytes())
         } else if let Some(rtf) =
             reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
         {
@@ -1689,7 +1712,7 @@ pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
     )?;
     let body_html = reader
         .binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
-        .map(|html| decode_codepage(&html, internet_codepage).0);
+        .map(|html| decode_codepage(&html, internet_codepage));
     let has_rtf = reader.rtf_body_present(&fields)?;
     let body_format = if body_html.is_some() {
         "html"
@@ -1923,9 +1946,15 @@ impl MessageReader<'_> {
     /// one over it marks the payload truncated.
     fn recipients(&mut self, fields: &Fields, codepage: u32) -> Result<RecipientLists, MsgError> {
         let cap = MAX_RECIPIENT_COUNT as usize;
-        let names = self.sub_storage_names(RECIPIENT_STORAGE_PREFIX);
-        let truncated =
-            names.len() > cap || fields.properties.declared_recipients > MAX_RECIPIENT_COUNT;
+        let names = self.collect_sub_storages(RECIPIENT_STORAGE_PREFIX, "recipient");
+        let declared = fields.properties.declared_recipients;
+        if usize::try_from(declared).map_or(true, |count| count > names.len()) {
+            self.note(format!(
+                "declared {declared} recipients but found {} recipient storages",
+                names.len()
+            ));
+        }
+        let truncated = names.len() > cap || declared > MAX_RECIPIENT_COUNT;
         let mut lists = RecipientLists {
             truncated,
             ..Default::default()
@@ -1959,9 +1988,15 @@ impl MessageReader<'_> {
         codepage: u32,
     ) -> Result<(Vec<MsgAttachment>, bool), MsgError> {
         let cap = MAX_ATTACHMENT_COUNT as usize;
-        let names = self.sub_storage_names(ATTACHMENT_STORAGE_PREFIX);
-        let truncated =
-            names.len() > cap || fields.properties.declared_attachments > MAX_ATTACHMENT_COUNT;
+        let names = self.collect_sub_storages(ATTACHMENT_STORAGE_PREFIX, "attachment");
+        let declared = fields.properties.declared_attachments;
+        if usize::try_from(declared).map_or(true, |count| count > names.len()) {
+            self.note(format!(
+                "declared {declared} attachments but found {} attachment storages",
+                names.len()
+            ));
+        }
+        let truncated = names.len() > cap || declared > MAX_ATTACHMENT_COUNT;
         let mut out = Vec::new();
         for name in names.iter().take(cap) {
             let Some(index) = object_number(name, ATTACHMENT_STORAGE_PREFIX) else {
@@ -2535,6 +2570,59 @@ mod tests {
     }
 
     #[test]
+    fn lzfu_back_reference_reads_across_the_4kib_ring_buffer_wrap() {
+        // 4,100 literals starting from LZFU_INITIAL_WRITE_POSITION (207) cross
+        // 4,096 and wrap past index 0, overwriting the initial 207-byte
+        // dictionary and landing at write_position = (207 + 4100) & 4095 = 211.
+        const LITERAL_COUNT: usize = 4_100;
+        const REF_OFFSET: usize = 4_090;
+        const REF_LEN: usize = 12;
+
+        let literals: Vec<u8> = (0..LITERAL_COUNT)
+            .map(|i| ((i * 37 + (i / 251) * 13 + 7) & 0xFF) as u8)
+            .collect();
+
+        let mut contents = Vec::new();
+        let full_chunks = LITERAL_COUNT / 8;
+        for chunk in 0..full_chunks {
+            contents.push(0x00);
+            contents.extend_from_slice(&literals[chunk * 8..(chunk + 1) * 8]);
+        }
+        // Final group: 4 literals (bits 0..4 = 0), 1 back-reference across
+        // 4090..4096 -> 0..6 (bit 4 = 1), and ENDRUN at write_position = 223
+        // (bit 5 = 1).
+        let remainder = &literals[full_chunks * 8..];
+        assert_eq!(remainder.len(), 4);
+        let end_write_pos =
+            (LZFU_INITIAL_WRITE_POSITION + LITERAL_COUNT + REF_LEN) & LZFU_DICTIONARY_MASK;
+        assert_eq!(end_write_pos, 223);
+        let back_ref = u16::try_from((REF_OFFSET << 4) | (REF_LEN - 2)).unwrap();
+        let end_ref = u16::try_from(end_write_pos << 4).unwrap();
+        contents.push(0b0011_0000);
+        contents.extend_from_slice(remainder);
+        contents.extend_from_slice(&back_ref.to_be_bytes());
+        contents.extend_from_slice(&end_ref.to_be_bytes());
+
+        let raw_size = u32::try_from(LITERAL_COUNT + REF_LEN).unwrap();
+        let comp_size = u32::try_from(contents.len() + RTF_COMPSIZE_HEADER_TAIL).unwrap();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&comp_size.to_le_bytes());
+        stream.extend_from_slice(&raw_size.to_le_bytes());
+        stream.extend_from_slice(RTF_COMPTYPE_COMPRESSED);
+        stream.extend_from_slice(&rtf_crc32(&contents).to_le_bytes());
+        stream.extend_from_slice(&contents);
+
+        // dictionary[4090..4096] holds literals[3883..3889] and
+        // dictionary[0..6] holds literals[3889..3895].
+        let wrap_start = REF_OFFSET - LZFU_INITIAL_WRITE_POSITION;
+        let mut expected = literals.clone();
+        expected.extend_from_slice(&literals[wrap_start..wrap_start + REF_LEN]);
+        assert_eq!(expected.len(), LITERAL_COUNT + REF_LEN);
+
+        assert_eq!(decompress_rtf(&stream).unwrap(), expected);
+    }
+
+    #[test]
     fn a_bad_lzfu_crc_fails_closed() {
         let mut corrupted = MS_OXRTFCP_EXAMPLE_1.to_vec();
         corrupted[12] ^= 0xFF;
@@ -2669,10 +2757,7 @@ mod tests {
         for unassigned in [28600, 28601, 28604, 0xDEAD] {
             assert_eq!(name(unassigned), None, "codepage {unassigned}");
             // The fallback decodes the protocol's default single-byte set.
-            assert_eq!(
-                decode_codepage(b"\xe9", unassigned),
-                ("é".to_string(), false)
-            );
+            assert_eq!(decode_codepage(b"\xe9", unassigned), "é");
         }
     }
 
@@ -3396,9 +3481,24 @@ mod tests {
         // structure lane reports the truncation and keeps the metadata it
         // can trust. The declared count binds even when the storages are
         // fewer: the message claims more than it carries.
-        for (recipients, attachments) in
-            [(MAX_RECIPIENT_COUNT + 1, 0), (0, MAX_ATTACHMENT_COUNT + 1)]
-        {
+        for (recipients, attachments, expected_loss) in [
+            (
+                MAX_RECIPIENT_COUNT + 1,
+                0,
+                format!(
+                    "declared {} recipients but found 0 recipient storages",
+                    MAX_RECIPIENT_COUNT + 1
+                ),
+            ),
+            (
+                0,
+                MAX_ATTACHMENT_COUNT + 1,
+                format!(
+                    "declared {} attachments but found 0 attachment storages",
+                    MAX_ATTACHMENT_COUNT + 1
+                ),
+            ),
+        ] {
             let bytes = MsgBuilder::new()
                 .declared_counts(recipients, attachments)
                 .string(PID_TAG_SUBJECT, "over-cap")
@@ -3409,13 +3509,68 @@ mod tests {
             assert!(structure.to.is_empty());
             assert!(structure.attachments.is_empty());
             assert!(structure.entries_truncated, "{recipients}/{attachments}");
+            assert_eq!(structure.unreadable_parts, vec![expected_loss]);
         }
 
-        // At the cap the counters are inclusive and nothing is truncated.
+        // At the cap the counters are inclusive and nothing is truncated,
+        // while missing sub-storages are still reported as losses.
         let bytes = MsgBuilder::new()
             .declared_counts(MAX_RECIPIENT_COUNT, MAX_ATTACHMENT_COUNT)
             .build();
-        assert!(!structure(&bytes).unwrap().entries_truncated);
+        let at_cap = structure(&bytes).unwrap();
+        assert!(!at_cap.entries_truncated);
+        assert_eq!(
+            at_cap.unreadable_parts,
+            vec![
+                format!("declared {MAX_RECIPIENT_COUNT} recipients but found 0 recipient storages"),
+                format!(
+                    "declared {MAX_ATTACHMENT_COUNT} attachments but found 0 attachment storages"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_storage_collection_entries_report_sanitized_loss() {
+        let bytes = MsgBuilder::new()
+            .raw_stream("__recip_version1.0_#00000000", b"not a storage")
+            .raw_stream("__attach_version1.0_#00000000", b"also not a storage")
+            .raw_stream("__attach_version1.0_#00000001", b"second stream")
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert!(structure.to.is_empty() && structure.cc.is_empty() && structure.bcc.is_empty());
+        assert!(structure.attachments.is_empty());
+        assert!(!structure.entries_truncated);
+        assert_eq!(
+            structure.unreadable_parts,
+            vec![
+                "1 non-storage recipient root entry ignored".to_string(),
+                "2 non-storage attachment root entries ignored".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn declared_collection_counts_above_found_storages_report_loss() {
+        let mut to = MsgBuilder::object();
+        to.integer(PID_TAG_RECIPIENT_TYPE, RECIPIENT_TYPE_TO)
+            .string(PID_TAG_DISPLAY_NAME, "Bob")
+            .string(PID_TAG_SMTP_ADDRESS, "bob@example.com");
+        let bytes = MsgBuilder::new()
+            .declared_counts(2, 2)
+            .recipient(0, to)
+            .build();
+        let structure = structure(&bytes).unwrap();
+        assert_eq!(structure.to.len(), 1);
+        assert!(structure.attachments.is_empty());
+        assert!(!structure.entries_truncated);
+        assert_eq!(
+            structure.unreadable_parts,
+            vec![
+                "declared 2 recipients but found 1 recipient storages".to_string(),
+                "declared 2 attachments but found 0 attachment storages".to_string(),
+            ]
+        );
     }
 
     #[test]

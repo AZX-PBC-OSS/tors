@@ -327,11 +327,16 @@ inflate past 512 MiB in total (declared sizes summed first, then the parts
 re-inflated under a hard per-part bound: a lying header cannot get past
 it), the multi-part shape every per-part cap alone slips under.
 
-The `.msg` row has no third-party candidate: no engine in the tree reads
-MS-OXMSG, so the crate ships its own bounded CFB/MAPI reader and the forced
-third-party lanes are capability refusals, never silent fallbacks. See
-[Outlook messages](#outlook-messages-msg) below for the lane's scope and
-bounds.
+No engine already in the dependency tree reads MS-OXMSG. Standalone
+third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
+LZFu), but `tors` ships its own bounded CFB/MAPI reader and LZFu/MELA
+decompressor so the engine directly owns its pre-open directory, per-stream,
+cumulative-read, and decompression bounds and the typed `MsgStructure` /
+`unreadable_parts` surface without trusting an unbounded downstream parser,
+while keeping the dependency graph minimal (`docs/dependencies.md`). Forced
+third-party lanes (`backend="oxide"` / `"anydoc"`) are capability refusals,
+never silent fallbacks. See [Outlook messages](#outlook-messages-msg) below
+for the lane's scope and bounds.
 
 Every probe-able cell above was verified against the committed fixtures in
 `tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
@@ -396,22 +401,26 @@ characters, or reserved names the message carries. Never join it to a
 filesystem path to save or open an attachment without sanitizing it first
 (strip directory components, reject absolute and traversal forms, and confine
 the result under a directory you own); it is safe as a display label, not as a
-path.
+path. **`MsgStructure.body_html` is likewise untrusted raw email HTML**:
+sanitize it before rendering in a browser or webview.
 
 Resource bounds are the lane's own, enforced before and during the parse: the
 32 MiB input ceiling (the metered lanes' default, overridable with
 `max_bytes=`); a 50,000-entry CFB directory cap checked from the FAT before
-the container is materialized; per-stream ceilings (256 KiB for a metadata
-string, 2 MiB for a property table, 16 MiB for a body or RTF stream) and one
-cumulative stream-read budget of `min(max(4 × input, 8 MiB), 64 MiB)` across
-the whole parse, which defeats a container that aliases streams over shared
-sectors; and a 16 MiB cap on LZFu/MELA decompression, with LZFu's exact
-CRC-32 verified before its RTF is trusted (MELA is uncompressed, and the
-protocol's zero CRC there is not checked). Those bounds, and the untrusted
-filename guidance, are summarized in SECURITY.md. Conversion fails closed on
-a corrupt selected body or a bound violation with `ValueError`, never a
-partial document; the structure lane reports independent metadata losses in
-`unreadable_parts` instead (see [Document structure](#document-structure)).
+the container is materialized; `cfb`'s `Allocator::validate`, which rejects
+FAT/MiniFAT cycles and duplicate-pointee sector aliases when opening the
+container; per-stream ceilings (256 KiB for a metadata string, 2 MiB for a
+property table, 16 MiB for a body or RTF stream) and one cumulative
+stream-read budget of `min(max(4 × input, 8 MiB), 64 MiB)` across the whole
+parse capping total bytes read across streams as defence in depth; and a
+16 MiB cap on LZFu/MELA decompression, with LZFu's exact CRC-32 verified
+before its RTF is trusted (MELA is uncompressed, and the protocol's zero CRC
+there is not checked). Those bounds, and the untrusted filename and HTML
+guidance, are summarized in SECURITY.md. Conversion fails closed on a corrupt
+selected body, an unreadable header or timestamp property, or a bound
+violation with `ValueError`, never a partial document; the structure lane
+reports independent metadata losses in `unreadable_parts` instead (see
+[Document structure](#document-structure)).
 On the geometry surfaces a message is a single flow with no declared geometry:
 `page_geometry` answers `[None]` and the four sibling probes answer one empty
 unit (see the geometry table below). `format=None` bounds the OLE sniff at the

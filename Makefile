@@ -202,9 +202,9 @@ lint: check-version
 	# surface without libpython; --no-deps keeps the cost to this crate's doc
 	# comments.
 	# Coverage boundary: the documents-feature modules (documents_impl,
-	# pdf_impl, gfm_strip_impl) compile only under --features documents, so
-	# their doc links are NOT gated here. Widening this needs those three
-	# swept first.
+	# pdf_impl, gfm_strip_impl, msg_impl) compile only under --features
+	# documents, so their doc links are NOT gated here. Widening this needs
+	# those four swept first.
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 	# The docs gate: the site builds strict (a broken nav entry or bad
 	# link fails the PR instead of red main's deploy after merge; the

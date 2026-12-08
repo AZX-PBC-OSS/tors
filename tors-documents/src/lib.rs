@@ -3642,14 +3642,17 @@ impl TextChar {
 ///   an X.500 DN, the directory named by `address_type`), subject,
 ///   message class, internet message id, in-reply-to, `sent_at` and
 ///   `received_at` kept apart, and every body part raw (`body_format`
-///   says which one conversion would render; `body_html` is `None` for an
-///   MS-OXRTFEX `\fromhtml1` message, which V1 does not de-encapsulate).
+///   names the part the property table selects; `body_html` is untrusted
+///   raw email HTML and is `None` for an MS-OXRTFEX `\fromhtml1` message,
+///   which V1 does not de-encapsulate).
 ///   Attachments are metadata only — name, MIME type, content id, the
 ///   declared payload size, method, inline flag — and a by-value payload
 ///   is never opened. Independent metadata losses (an unassigned
 ///   codepage, an unrepresentable timestamp, a missing value or payload
-///   stream, a recipient without a usable type) are reported in
-///   `unreadable_parts` (capped at 32), while `entries_truncated` records
+///   stream, a recipient without a usable type, a non-storage root entry
+///   carrying a collection prefix, or a declared collection count above
+///   the storages found) are reported in `unreadable_parts` (capped at
+///   32), while `entries_truncated` records
 ///   a recipient, attachment, or loss-list truncation; a resource-safety
 ///   refusal fails the call instead of truncating.
 ///
@@ -5597,7 +5600,7 @@ impl MsgStructure {
         self.inner.in_reply_to.clone()
     }
 
-    /// Which body part the conversion lane would render: `"html"`,
+    /// Which body part the property table selects: `"html"`,
     /// `"rtf"`, `"plain"`, or `"none"`.
     #[getter]
     fn body_format(&self) -> &str {
@@ -5610,9 +5613,11 @@ impl MsgStructure {
         self.inner.body_text.clone()
     }
 
-    /// The raw decoded `PR_HTML`. `None` for an MS-OXRTFEX `\fromhtml1`
-    /// message: V1 does not de-encapsulate the HTML, and the payload says
-    /// so rather than handing back markup it did not extract.
+    /// The raw decoded `PR_HTML` — UNTRUSTED raw email HTML, so sanitize
+    /// it before rendering in a browser or webview. `None` for an
+    /// MS-OXRTFEX `\fromhtml1` message: V1 does not de-encapsulate the
+    /// HTML, and the payload says so rather than handing back markup it
+    /// did not extract.
     #[getter]
     fn body_html(&self) -> Option<String> {
         self.inner.body_html.clone()
@@ -5638,7 +5643,9 @@ impl MsgStructure {
 
     /// Independent metadata losses the parse worked around (an unassigned
     /// codepage, an unrepresentable timestamp, a missing value or payload
-    /// stream, a recipient without a usable type), capped at 32.
+    /// stream, a recipient without a usable type, a non-storage root entry
+    /// carrying a collection prefix, or a declared collection count above
+    /// the storages found), capped at 32.
     #[getter]
     fn unreadable_parts(&self) -> Vec<String> {
         self.inner.unreadable_parts.clone()

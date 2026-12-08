@@ -915,13 +915,15 @@ def html_title(
     by the HTML lane's 32 MiB default ceiling. Runs GIL-free."""
 
 def sniff(data: bytes) -> Format | None:
-    """The content-marker format detector over bytes alone: what
-    ``to_markdown`` would resolve ``data`` to with no path and no
-    extension. ``None`` = not a document at all, or a guard-refused shape
-    such as JSON-lines (record lines the delimiter witness alone would
-    claim as csv). Not a bounded marker scan: the package containers are
-    parsed to answer (a 120 KiB zip measured 267 MiB peak RSS). Runs
-    GIL-free."""
+    """The content-marker format detector over bytes alone: what a
+    content-sniffed ``to_markdown`` call (without an explicit ``format=``
+    override) would resolve ``data`` to with no path and no extension.
+    ``None`` = not a document at all, an OLE container rejected by the
+    pre-open directory guard, or a guard-refused shape such as JSON-lines
+    (record lines the delimiter witness alone would claim as csv). ZIP
+    packages are inspected via bounded metadata reads and OLE containers
+    walk their directory/FAT chain behind a 50,000-entry guard before
+    opening. Runs GIL-free."""
 
 def pdf_classify(
     path: str | os.PathLike[str] | None = None,
@@ -1886,10 +1888,10 @@ class MsgStructure:
     """The msg payload: the crate's own MS-OXMSG reader. The sender and the
     To/Cc/Bcc recipients (an SMTP address preferred over an X.500 DN, the
     directory named by ``address_type``), the envelope fields, and every
-    body part raw — ``body_format`` says which part conversion renders,
-    ``body_text``/``body_html`` carry what the message actually stores.
-    Attachments are metadata only: payload bytes never cross this surface.
-    ``==`` is structural (all seventeen fields)."""
+    body part raw — ``body_format`` says which part the property table
+    selects, ``body_text``/``body_html`` carry what the message actually
+    stores. Attachments are metadata only: payload bytes never cross this
+    surface. ``==`` is structural (all seventeen fields)."""
     @property
     def sender(self) -> MsgPerson | None:
         """The sender (the ``From:`` parts), when the message names one."""
@@ -1923,7 +1925,7 @@ class MsgStructure:
         """``PidTagInReplyToId``."""
     @property
     def body_format(self) -> str:
-        """Which body part the conversion lane would render: ``"html"``,
+        """Which body part the property table selects: ``"html"``,
         ``"rtf"``, ``"plain"``, or ``"none"``."""
     @property
     def body_text(self) -> str | None:
@@ -1931,10 +1933,11 @@ class MsgStructure:
         codepage."""
     @property
     def body_html(self) -> str | None:
-        """The raw decoded ``PR_HTML``. ``None`` for an MS-OXRTFEX
-        ``\\fromhtml1`` message: V1 does not de-encapsulate the HTML, and
-        the payload says so rather than handing back markup it did not
-        extract."""
+        """The raw decoded ``PR_HTML`` — UNTRUSTED raw email HTML, so
+        sanitize it before rendering in a browser or webview. ``None`` for
+        an MS-OXRTFEX ``\\fromhtml1`` message: V1 does not de-encapsulate the
+        HTML, and the payload says so rather than handing back markup it did
+        not extract."""
     @property
     def has_rtf(self) -> bool:
         """Whether an RTF body property is present."""
@@ -1945,8 +1948,10 @@ class MsgStructure:
     def unreadable_parts(self) -> list[str]:
         """Independent metadata losses the parse worked around (an
         unassigned codepage, an unrepresentable timestamp, a missing value
-        or payload stream, a recipient without a usable type), capped at
-        32; a resource-safety failure refuses the call instead."""
+        or payload stream, a recipient without a usable type, a non-storage
+        root entry carrying a collection prefix, or a declared collection
+        count above the storages found), capped at 32; a resource-safety
+        failure refuses the call instead."""
     @property
     def entries_truncated(self) -> bool:
         """True when a list cap stopped the build (the recipient and

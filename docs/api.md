@@ -9729,10 +9729,10 @@ before any work runs: the file's size at open (a `path=` call never reads an
 over-budget byte), the buffer's length on entry (a `data=` call never copies
 one). `max_bytes=None` (the default) is the two-phase doctrine: the read is
 bounded from the start, a prefix sniff picks the lane, and then the metered
-lanes — the ones that amplify input into resident
-memory: anydoc, office_oxide, and HTML (~23x input; the HTML converter holds
-the whole input and output at once, a 48 MiB doctype HTML peaked at 1118 MiB)
-— refuse *during* the read at the 32 MiB default ceiling, while the
+lanes — the ones that hold or amplify input in resident memory: anydoc,
+office_oxide, HTML (~23x input; the HTML converter holds the whole input and
+output at once, a 48 MiB doctype HTML peaked at 1118 MiB), and msg — refuse
+*during* the read at the 32 MiB default ceiling, while the
 pdf lane reads under the finite 512 MiB backstop (a memory-safety
 floor, not a lane policy). The lane is unknowable before the container sniff,
 which is why only the explicit budget can be checked fully pre-read. Over the
@@ -10047,17 +10047,20 @@ bounded (a document-sized field is previewed, never serialized).
 def sniff(data: bytes) -> Format | None: ...
 ```
 
-The standalone content-marker format detector: what `to_markdown`/`to_text` would
-resolve these bytes to from content alone, with no path and no extension: the PDF
-header, the RTF open group, OLE stream names, the ZIP package mimetype, the HTML
-document marker. `sniff` opens and parses the container: anydoc's detection reads
-the ZIP/OLE package's metadata (and the main part when the markers need it), so the
-call's cost is a package parse, not a marker scan (a 120 KiB zip measured 267 MiB
-peak RSS to answer docx). Budget accordingly when sniffing
-untrusted leading bytes: the container is parsed before the format is named. (It
-still has no async twin: the call is a single short native pass, and the thread hop
-plus the parse would price the awaitable spelling above its value; the sync call
-is the surface.)
+The standalone content-marker format detector: what a content-sniffed
+`to_markdown`/`to_text` call (without an explicit `format=` override) would
+resolve these bytes to from content alone, with no path and no extension: the
+PDF header, the RTF open group, OLE stream names, the ZIP package mimetype,
+the HTML document marker. `sniff` inspects ZIP packages via bounded central-
+directory metadata reads and walks OLE container directories/FAT chains behind
+a pre-open 50,000-entry guard before opening the container (an OLE container
+that fails that guard returns `None` from `sniff` and is refused by the same
+guard on `anydoc` and `msg` conversion). For valid containers, detection opens
+the package metadata before naming the format (a 120 KiB zip measured 267 MiB
+peak RSS when uncompressed on older detectors; budget accordingly when sniffing
+untrusted leading bytes). (It still has no async twin: the call is a single
+short native pass, and the thread hop plus the parse would price the awaitable
+spelling above its value; the sync call is the surface.)
 
 `None` is not an error: it is the answer "the content names no format", a
 signature-less text format such as CSV (name it via `format=` or let the extension),
@@ -10095,9 +10098,12 @@ delimiter witness alone would claim them, and anydoc's csv parser would then man
 records that are not cells; json-lines is deliberately not a documents format,
 `None` is the answer, and `format=` is the escape hatch, the same hatch a
 csv whose first field opens with a brace takes (the guard reads the first
-non-empty line). And the answer is the container-true name a conversion would
-report: an OLE workbook sniffs `Format.XLS`, a ZIP-based one `Format.XLSX`, so
-`sniff` and `to_markdown` cannot disagree about what the bytes are.
+non-empty line). And the answer is the container-true name a content-sniffed
+conversion would report: an OLE workbook sniffs `Format.XLS`, a ZIP-based one
+`Format.XLSX`, so content-sniffed conversion and `sniff` agree on what the
+bytes are (an explicit `format=` overrides sniffing, while malformed or
+over-cap OLE containers are refused identically by the shared pre-open OLE
+directory guard).
 
 ## `tors.documents.pdf_extract`
 
@@ -11147,9 +11153,9 @@ section](documents.md#document-structure) of
   To/Cc/Bcc recipients (an SMTP address preferred over an X.500 DN, the
   directory named by `address_type`), subject, message class, internet
   message id, in-reply-to, `sent_at` and `received_at` kept apart, and
-  every body part raw (`body_format` names the part conversion renders;
-  `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message, which v1
-  does not de-encapsulate). Attachments are metadata only — the payload
+  every body part raw (`body_format` names the part the property table
+  selects; `body_html` is untrusted raw email HTML and is `None` for an
+  MS-OXRTFEX `\fromhtml1` message, which v1 does not de-encapsulate). Attachments are metadata only — the payload
   stream's declared size, never its bytes.
 
 Entries carry container anchors, never boxes — no coordinates anywhere
@@ -11531,14 +11537,17 @@ str | None`, `message_class: str | None`, `sent_at: str | None`
 (`PidTagClientSubmitTime`) and `received_at: str | None`
 (`PidTagMessageDeliveryTime`) as separate RFC 3339 UTC fields,
 `message_id: str | None`, `in_reply_to: str | None`, `body_format: str`
-(`"html" | "rtf" | "plain" | "none"` — the part the conversion lane
-renders), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
-None` (the raw decoded `PR_HTML`; `None` for an MS-OXRTFEX `\fromhtml1`
+(`"html" | "rtf" | "plain" | "none"` — the part the property table
+selects), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
+None` (the raw decoded `PR_HTML` — untrusted email HTML, sanitize before
+rendering in a browser or webview; `None` for an MS-OXRTFEX `\fromhtml1`
 message, whose HTML v1 does not de-encapsulate), `has_rtf: bool`,
 `attachments: list[MsgAttachment]` (metadata only), `unreadable_parts:
 list[str]` (independent metadata losses — an unassigned codepage, an
 unrepresentable FILETIME, a missing value or payload stream, a recipient
-without a usable type — capped at 32), and `entries_truncated: bool`
+without a usable type, a non-storage root entry carrying a collection prefix,
+or a declared collection count above the storages found — capped at 32), and
+`entries_truncated: bool`
 (true when the 2,048-recipient, 2,048-attachment, or 32-part cap was
 exceeded; never set for a resource-safety refusal, which fails the call).
 
