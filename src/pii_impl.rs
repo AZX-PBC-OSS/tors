@@ -3732,12 +3732,23 @@ fn iban_match_at(text: &str, bytes: &[u8], start: usize, may_hold_uuid: bool) ->
 }
 
 /// The `credit_card` candidate at `start`: a `13..=19`-digit run spelled
-/// with single optional space/hyphen separators, ending at a digit that no
-/// further digit follows, and Luhn-valid. Candidates are digit-group ends
-/// only, longest first, so the redaction boundary always falls between
-/// printed groups and never inside one — and a card followed by another
-/// number (`4111 1111 1111 1111 2025`) still matches the card, the
-/// failure mode a single maximal run has.
+/// with single optional space/hyphen separators, bounded immediately on
+/// both edges by a non-ASCII-alphanumeric byte, and Luhn-valid. That
+/// immediate edge check matches `iban_match_at` and `canonical_uuid_end_at`
+/// (whereas `us_ssn_match_at` checks digit/`-` and `ipv4_match_at` checks
+/// digit/`.`), so single-token embedded runs like commit SHAs
+/// (`0f9a4111111111111111b2`) or directly letter-glued numbers
+/// (`VISA4111111111111111`) stay untouched, while `_`, `-`, spaces, and
+/// non-ASCII bytes remain clean boundaries — delimiter-separated groups
+/// (`Order A123 4111 1111 1111 1111`, `deadbeef-4111-1111-1111-1111-cafe`,
+/// or a 13–19 digit Luhn-valid suffix after a space/hyphen in
+/// `VISA4102 3782 822463 10005`) still redact their cleanly bounded
+/// group(s). Candidates are evaluated per clean group end with the longest
+/// cleanly bounded candidate winning, so the redaction boundary always
+/// falls between printed groups and never inside one: a card followed by
+/// another number (`4111 1111 1111 1111 2025`) still redacts, and a longer
+/// letter-glued 19-digit number (`4111 1111 1111 1111 003a`) redacts its
+/// cleanly bounded prefix and leaves the trailing glued group verbatim.
 ///
 /// When `may_hold_uuid` is true, the scan stops before a separator that
 /// opens a bounded canonical UUID so a card (or shorter digit run) placed
@@ -3748,7 +3759,7 @@ fn credit_card_match_at(
     start: usize,
     may_hold_uuid: bool,
 ) -> Option<usize> {
-    if start > 0 && bytes[start - 1].is_ascii_digit() {
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
         return None;
     }
     let mut i = start;
@@ -3759,7 +3770,7 @@ fn credit_card_match_at(
         if b.is_ascii_digit() {
             digits += 1;
             i += 1;
-            let group_end = bytes.get(i).is_none_or(|n| !n.is_ascii_digit());
+            let group_end = bytes.get(i).is_none_or(|n| !n.is_ascii_alphanumeric());
             if group_end && digits >= 13 && luhn(text.get(start..i)?) {
                 best = Some(i);
             }
@@ -6604,6 +6615,107 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
     }
 
     #[test]
+    fn credit_card_enforces_non_alphanumeric_boundaries() {
+        let rules = structured_only(StructuredRule::CreditCard);
+        // Single-token embedded hex/alphanumeric runs (commit SHAs, directly
+        // letter-glued cards, and 19-digit Luhn runs followed by a letter)
+        // must stay untouched.
+        for text in [
+            "commit 0f9a4111111111111111b2 merged",
+            "VISA4111111111111111",
+            "x4111111111111111",
+            "4111111111111111a",
+            "4111-1111-1111-1111abc",
+            "sk-4111-1111-1111-1111x",
+            "4111111111111111110a",
+        ] {
+            assert!(
+                matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),
+                "{text:?} must stay untouched"
+            );
+            let rep = scrub_pii_report(text, rules, "");
+            assert_eq!(rep.text, text);
+            assert!(
+                rep.spans.is_empty(),
+                "{text:?} should emit no spans, got {}",
+                rep.spans.len()
+            );
+        }
+        // The 19-digit Luhn card itself still scrubs when bounded cleanly.
+        let card19 = "4111111111111111110";
+        assert_eq!(
+            scrub(card19, rules, ""),
+            format!("cc~{}", digest("", card19))
+        );
+
+        // Longest cleanly bounded candidate wins: clean 19-digit spaced card
+        // redacts whole as one token, while adding a glued letter to the final
+        // group falls back to the 16-digit prefix and leaves `" 003a"` verbatim.
+        let spaced = "4111 1111 1111 1111";
+        let spaced19 = "4111 1111 1111 1111 003";
+        let dashed = "4111-1111-1111-1111";
+        let compact = "4111111111111111";
+        let amex = "3782 822463 10005";
+        let spaced_tok = format!("cc~{}", digest("", spaced));
+        let spaced19_tok = format!("cc~{}", digest("", spaced19));
+        let dashed_tok = format!("cc~{}", digest("", dashed));
+        let compact_tok = format!("cc~{}", digest("", compact));
+        let amex_tok = format!("cc~{}", digest("", amex));
+
+        let clean19_rep = scrub_pii_report(spaced19, rules, "");
+        assert_eq!(clean19_rep.text, spaced19_tok);
+        assert_eq!(clean19_rep.spans.len(), 1);
+        assert_eq!(
+            &spaced19[clean19_rep.spans[0].start..clean19_rep.spans[0].end],
+            spaced19
+        );
+
+        let glued19 = format!("{spaced} 003a");
+        let glued19_rep = scrub_pii_report(&glued19, rules, "");
+        assert_eq!(glued19_rep.text, format!("{spaced_tok} 003a"));
+        assert_eq!(glued19_rep.spans.len(), 1);
+        assert_eq!(
+            &glued19[glued19_rep.spans[0].start..glued19_rep.spans[0].end],
+            spaced
+        );
+        assert_ne!(clean19_rep.text, spaced_tok);
+
+        // Delimiter-separated groups (spaces, hyphens, underscores, non-ASCII
+        // neighbors) still redact their cleanly bounded group(s), including a
+        // real card after an alphanumeric token or a cleanly space-bounded
+        // 13-19 digit Luhn-valid suffix.
+        for (input, expected) in [
+            (
+                format!("Order A123 {spaced}"),
+                format!("Order A123 {spaced_tok}"),
+            ),
+            (format!("VISA4102 {amex}"), format!("VISA4102 {amex_tok}")),
+            (
+                format!("deadbeef-{dashed}-cafe"),
+                format!("deadbeef-{dashed_tok}-cafe"),
+            ),
+            (format!("{spaced} 003a"), format!("{spaced_tok} 003a")),
+            (format!("{spaced} 00px"), format!("{spaced_tok} 00px")),
+            (format!("{spaced} 2025"), format!("{spaced_tok} 2025")),
+            (format!("_{compact}_bar"), format!("_{compact_tok}_bar")),
+            (
+                format!("card_{dashed}_bar"),
+                format!("card_{dashed_tok}_bar"),
+            ),
+            (format!("卡{dashed}元"), format!("卡{dashed_tok}元")),
+            (format!("{dashed}-abc"), format!("{dashed_tok}-abc")),
+            (format!("sk-{dashed}-x"), format!("sk-{dashed_tok}-x")),
+        ] {
+            let once = scrub(&input, rules, "");
+            assert_eq!(once, expected, "{input:?}");
+            assert!(
+                matches!(scrub_pii(&once, rules, ""), Cow::Borrowed(_)),
+                "{input:?} -> {once:?} must converge in one pass"
+            );
+        }
+    }
+
+    #[test]
     fn credit_card_preserves_bounded_canonical_uuids() {
         let rules = structured_only(StructuredRule::CreditCard);
         for text in [
@@ -6613,8 +6725,9 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             "id: 41111111-1111-1111-A000-000000000000,",
             // Nil UUID is all zeros (vacuously Luhn-valid over its leading 16 digits).
             "00000000-0000-0000-0000-000000000000",
-            // Interior decimal groups form a 16-digit Luhn-valid card.
-            "deadbeef-4111-1111-1111-1111deadbeef",
+            // Trailing groups (`4111-111111111111`) form a cleanly bounded 16-digit
+            // Luhn-valid card that would redact without canonical-UUID step-over.
+            "deadbeef-cafe-babe-4111-111111111111",
             "aa411111-1111-1111-111a-000000000000",
             // 12-digit non-card followed by a UUID whose head digits would complete Luhn.
             "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
@@ -6624,6 +6737,13 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 "{text:?} must stay untouched"
             );
         }
+        // Breaking the canonical-UUID framing restores redaction of the trailing
+        // 16-digit card, confirming the exclusion above relies on UUID step-over.
+        let unframed_uuid = "deadbeef0-cafe-babe-4111-111111111111";
+        assert_eq!(
+            scrub(unframed_uuid, rules, ""),
+            format!("deadbeef0-cafe-babe-cc~{}", digest("", "4111-111111111111"))
+        );
         // A real card adjacent to a canonical UUID scrubs only the card and
         // never swallows the UUID's leading decimal digits.
         let card = "4111-1111-1111-1111";
@@ -6643,7 +6763,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         );
         // With both `iban` and `credit_card` active, an IBAN prefix separated
         // by a space from a canonical UUID must not bridge into the UUID's head
-        // (nor leave the UUID's interior digits exposed to `credit_card`).
+        // (nor leave the UUID's trailing card digits exposed to `credit_card`).
         let both = PiiRules {
             email: false,
             phone: false,
@@ -6653,7 +6773,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 .with(StructuredRule::Iban)
                 .with(StructuredRule::CreditCard),
         };
-        let iban_uuid_bridge = "DE89 3704 0044 05 32013000-4111-1111-1111-1111deadbeef";
+        let iban_uuid_bridge = "DE89 3704 0044 05 32013000-cafe-babe-4111-111111111111";
         assert!(
             matches!(scrub_pii(iban_uuid_bridge, both, ""), Cow::Borrowed(_)),
             "IBAN prefix must not bridge into a canonical UUID"
@@ -6661,7 +6781,7 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // A complete valid IBAN immediately before a canonical UUID still scrubs
         // the IBAN cleanly and leaves the UUID untouched.
         let valid_iban = "DE89 3704 0044 0532 0130 00";
-        let uuid_with_card_tail = "32013000-4111-1111-1111-1111deadbeef";
+        let uuid_with_card_tail = "32013000-cafe-babe-4111-111111111111";
         let iban_then_uuid = format!("{valid_iban} {uuid_with_card_tail}");
         assert_eq!(
             scrub(&iban_then_uuid, both, ""),

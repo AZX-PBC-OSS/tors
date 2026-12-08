@@ -3465,6 +3465,78 @@ class TestStructuredPiiZoo:
             f"{_structured_token('cc', card)} 2025"
         )
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "commit 0f9a4111111111111111b2 merged",
+            "VISA4111111111111111",
+            "x4111111111111111",
+            "4111111111111111a",
+            "4111-1111-1111-1111abc",
+            "4111111111111111110a",
+        ],
+    )
+    def test_credit_card_rejects_ascii_alphanumeric_neighbors(self, text: str) -> None:
+        assert scrub_pii(text, ["credit_card"], salt="") is text
+        rep = scrub_pii_report(text, ["credit_card"], salt="")
+        assert rep["text"] == text
+        assert rep["spans"] == []
+
+    @pytest.mark.parametrize(
+        ("text", "card", "expected_template"),
+        [
+            (
+                "Order A123 4111 1111 1111 1111",
+                "4111 1111 1111 1111",
+                "Order A123 {tok}",
+            ),
+            (
+                "VISA4102 3782 822463 10005",
+                "3782 822463 10005",
+                "VISA4102 {tok}",
+            ),
+            (
+                "deadbeef-4111-1111-1111-1111-cafe",
+                "4111-1111-1111-1111",
+                "deadbeef-{tok}-cafe",
+            ),
+            ("4111 1111 1111 1111 003a", "4111 1111 1111 1111", "{tok} 003a"),
+            ("4111 1111 1111 1111 00px", "4111 1111 1111 1111", "{tok} 00px"),
+            ("4111 1111 1111 1111 2025", "4111 1111 1111 1111", "{tok} 2025"),
+            ("_4111111111111111_bar", "4111111111111111", "_{tok}_bar"),
+            ("card_4111-1111-1111-1111_bar", "4111-1111-1111-1111", "card_{tok}_bar"),
+            ("卡4111-1111-1111-1111元", "4111-1111-1111-1111", "卡{tok}元"),
+            ("4111-1111-1111-1111-abc", "4111-1111-1111-1111", "{tok}-abc"),
+        ],
+    )
+    def test_credit_card_keeps_clean_boundaries_and_earlier_clean_groups(
+        self, text: str, card: str, expected_template: str
+    ) -> None:
+        expected = expected_template.format(tok=_structured_token("cc", card))
+        once = scrub_pii(text, ["credit_card"], salt="")
+        assert once == expected
+        assert scrub_pii(once, ["credit_card"], salt="") is once
+
+    def test_credit_card_longest_clean_candidate_for_19_digit_clean_vs_glued(
+        self,
+    ) -> None:
+        clean = "4111 1111 1111 1111 003"
+        glued = "4111 1111 1111 1111 003a"
+        prefix = "4111 1111 1111 1111"
+
+        clean_rep = scrub_pii_report(clean, ["credit_card"], salt="")
+        assert clean_rep["text"] == _structured_token("cc", clean)
+        assert clean_rep["spans"] == [
+            {"type": "credit_card", "start": 0, "end": len(clean)}
+        ]
+
+        glued_rep = scrub_pii_report(glued, ["credit_card"], salt="")
+        assert glued_rep["text"] == f"{_structured_token('cc', prefix)} 003a"
+        assert glued_rep["spans"] == [
+            {"type": "credit_card", "start": 0, "end": len(prefix)}
+        ]
+        assert clean_rep["text"] != _structured_token("cc", prefix)
+
 
 class TestStructuredComposition:
     """Multi-rule composition, the canonical `Addendum 5` §3 order:
@@ -3526,14 +3598,18 @@ class TestStructuredComposition:
     def test_api_keys_run_before_the_structured_pass(self) -> None:
         # A key tail that spells a card is one credential: the keys pass
         # eats it whole, so the structured pass never sees it.
-        key = "sk-4111-1111-1111-1111x"
+        key = "sk-4111-1111-1111-1111-x"
         assert scrub_pii(key, PII_RULES_ALL, salt="") == _key_token("sk-", key)
         # Without the keys rule the card inside is what fires — the order
         # is what makes the credential win.
         card = "4111-1111-1111-1111"
         assert scrub_pii(key, ["credit_card"], salt="") == (
-            f"sk-{_structured_token('cc', card)}x"
+            f"sk-{_structured_token('cc', card)}-x"
         )
+        # With an ASCII letter glued directly to the final digit, the card
+        # rule declines the candidate on its own.
+        glued = "sk-4111-1111-1111-1111x"
+        assert scrub_pii(glued, ["credit_card"], salt="") is glued
 
     def test_all_composes_every_rule_in_one_pass(self) -> None:
         card = "4111-1111-1111-1111"
@@ -3801,7 +3877,7 @@ class TestStructuredReport:
             "41111111-1111-1111-a000-000000000000",
             "run_id=41111111-1111-1111-a000-000000000000",
             "00000000-0000-0000-0000-000000000000",
-            "deadbeef-4111-1111-1111-1111deadbeef",
+            "deadbeef-cafe-babe-4111-111111111111",
             "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
         ],
     )
@@ -3809,6 +3885,14 @@ class TestStructuredReport:
         assert scrub_pii(text, ["credit_card"], salt="") == text
         redactor = CompiledRedactor([Rule.builtin("cc", "pii:credit_card", replace="[REDACTED]")])
         assert redactor.scrub(text) == text
+
+    def test_credit_card_unframed_uuid_trailing_card_still_redacts(self) -> None:
+        # Breaking the canonical-UUID framing restores redaction of the
+        # trailing 16-digit card (`4111-111111111111`).
+        text = "deadbeef0-cafe-babe-4111-111111111111"
+        assert scrub_pii(text, ["credit_card"], salt="") == (
+            f"deadbeef0-cafe-babe-cc~{_hex12('4111-111111111111')}"
+        )
 
     def test_credit_card_scrubs_real_card_adjacent_to_canonical_uuid(self) -> None:
         card = "4111-1111-1111-1111"
@@ -3821,10 +3905,10 @@ class TestStructuredReport:
         assert redactor.scrub(text) == f"[REDACTED] {uuid}"
 
     def test_iban_and_credit_card_do_not_bridge_into_canonical_uuid(self) -> None:
-        text = "DE89 3704 0044 05 32013000-4111-1111-1111-1111deadbeef"
+        text = "DE89 3704 0044 05 32013000-cafe-babe-4111-111111111111"
         assert scrub_pii(text, ["iban", "credit_card"], salt="") == text
         valid_iban = "DE89 3704 0044 0532 0130 00"
-        uuid = "32013000-4111-1111-1111-1111deadbeef"
+        uuid = "32013000-cafe-babe-4111-111111111111"
         out = scrub_pii(f"{valid_iban} {uuid}", ["iban", "credit_card"], salt="")
         assert out == f"iban~{_hex12(valid_iban)} {uuid}"
 

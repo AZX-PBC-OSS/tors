@@ -334,6 +334,24 @@ test("scrubPiiReport names the key family that fired and the families a selectio
   assert.equal(skipped.text, `aws ${AWS_KEY}`);
 });
 
+test("scrubPii credit_card leaves commit SHAs untouched and keeps clean boundaries", () => {
+  const commit = "commit 0f9a4111111111111111b2 merged";
+  assert.equal(scrubPii(commit, ["credit_card"], ""), commit);
+  const report = scrubPiiReport(commit, ["credit_card"], "");
+  assert.equal(report.text, commit);
+  assert.deepEqual(report.spans, []);
+
+  const fallback = "4111 1111 1111 1111 003a";
+  const fallbackReport = scrubPiiReport(fallback, ["credit_card"], "");
+  assert.equal(fallbackReport.spans.length, 1);
+  assert.equal(fallbackReport.spans[0].type, "credit_card");
+  assert.equal(
+    fallback.slice(fallbackReport.spans[0].start, fallbackReport.spans[0].end),
+    "4111 1111 1111 1111",
+  );
+  assert.match(fallbackReport.text, /^cc~[0-9a-f]{12} 003a$/);
+});
+
 test("hasVisibleInk answers false for text that is only whitespace and invisible characters", () => {
   assert.equal(hasVisibleInk(" \u200b\u00a0\t\n"), false);
   assert.equal(hasVisibleInk("hi"), true);

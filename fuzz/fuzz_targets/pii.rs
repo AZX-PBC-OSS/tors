@@ -1566,8 +1566,10 @@ fuzz_target!(|s: &str| {
     // shape rules off, so a span can only come from one of the four
     // validators. No oracle transcribes a checksum; what is asserted is
     // that whatever fires is a valid candidate, that the accounting is
-    // the text, that neither credit_card nor iban overlaps any bounded
-    // canonical UUID, and that the pass converges in one run.
+    // the text, that every CreditCard span has non-ASCII-alphanumeric
+    // neighbors on both edges, that neither credit_card nor iban
+    // overlaps any bounded canonical UUID, and that the pass converges
+    // in one run.
     let structured_only = PiiRules {
         email: false,
         phone: false,
@@ -1611,6 +1613,23 @@ fuzz_target!(|s: &str| {
                 valid,
                 "{rule:?} emitted an invalid span {matched:?} on {s:?}"
             );
+            if rule == StructuredRule::CreditCard {
+                let bytes = s.as_bytes();
+                assert!(
+                    span.start == 0 || !bytes[span.start - 1].is_ascii_alphanumeric(),
+                    "CreditCard span {matched:?} ({}..{}) had an ASCII-alphanumeric left neighbor on {s:?}",
+                    span.start,
+                    span.end,
+                );
+                assert!(
+                    bytes
+                        .get(span.end)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric()),
+                    "CreditCard span {matched:?} ({}..{}) had an ASCII-alphanumeric right neighbor on {s:?}",
+                    span.start,
+                    span.end,
+                );
+            }
             if matches!(rule, StructuredRule::CreditCard | StructuredRule::Iban) {
                 for &(u_start, u_end) in &uuid_spans {
                     assert!(

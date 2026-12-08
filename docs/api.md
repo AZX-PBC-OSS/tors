@@ -538,21 +538,36 @@ redaction):
 
 - `credit_card` — 13–19 ASCII digits with optional single ASCII space or
   hyphen separators (`4111-1111-1111-1111`, `4111 1111 1111 1111`,
-  `4111111111111111`) at clean boundaries, validated by the ISO/IEC 7812
-  Luhn checksum. Candidates end only at digit-group ends, so the
-  redaction boundary never falls inside a printed group and a card
-  followed by another number (`… 2025`) still redacts instead of
-  leaking. Token: `cc~<digest>`. An all-zero run is vacuously Luhn-valid
+  `4111111111111111`) bounded immediately on both edges by a
+  non-ASCII-alphanumeric byte, validated by the ISO/IEC 7812 Luhn
+  checksum. That immediate edge check matches `iban` (whereas `us_ssn`
+  checks digit/`-` and `ipv4` checks digit/`.`), so single-token
+  embedded runs such as commit SHAs (`0f9a4111111111111111b2`) or
+  directly letter-glued numbers (`VISA4111111111111111`) stay untouched,
+  while `_`, `-`, spaces, and non-ASCII bytes remain clean boundaries —
+  delimiter-separated groups (`Order A123 4111 1111 1111 1111`,
+  `deadbeef-4111-1111-1111-1111-cafe`, or a 13–19 digit Luhn-valid
+  suffix after a space/hyphen in `VISA4102 3782 822463 10005`) still
+  redact their cleanly bounded group(s). Candidates are evaluated per
+  clean group end and the longest cleanly bounded candidate wins, so the
+  redaction boundary never falls inside a printed group: a card followed
+  by another number (`… 2025`) still redacts, and a longer letter-glued
+  19-digit number (`4111 1111 1111 1111 003a`) redacts its cleanly
+  bounded 16-digit prefix and leaves the trailing glued group (` 003a`)
+  verbatim (whereas clean `4111 1111 1111 1111 003` redacts whole as one
+  token). Token: `cc~<digest>`. An all-zero run is vacuously Luhn-valid
   and therefore matches — the spec'd grammar is digits + checksum, and
   redacting a placeholder is the safe direction.
-- `us_ssn` — the dashed `AAA-GG-SSSS` spelling only, with the SSA
-  assignment rules: area `001..=899` excluding `666`, group `01..=99`,
-  serial `0001..=9999`. `000-…`, `666-…`, `9xx-…`, `…-00-…` and
-  `…-0000` are the identity, as is an undashed nine-digit run. Token:
-  `ssn~<digest>`.
-- `iban` — ISO 13616: `[A-Z]{2}` country code + two check digits, the
-  country's registered total length (111 prefixes this version knows: the
-  89 ISO-registry rows plus the 22 national-format prefixes in use
+- `us_ssn` — the dashed `AAA-GG-SSSS` spelling only, bounded on both
+  edges against adjacent ASCII digits and `-` (so a fragment of a longer
+  number/date chain never fires), with the SSA assignment rules: area
+  `001..=899` excluding `666`, group `01..=99`, serial `0001..=9999`.
+  `000-…`, `666-…`, `9xx-…`, `…-00-…` and `…-0000` are the identity, as
+  is an undashed nine-digit run. Token: `ssn~<digest>`.
+- `iban` — ISO 13616: `[A-Z]{2}` country code + two check digits,
+  bounded immediately on both edges by a non-ASCII-alphanumeric byte,
+  the country's registered total length (111 prefixes this version knows:
+  the 89 ISO-registry rows plus the 22 national-format prefixes in use
   outside the registry, included because omitting one would leak that
   country's accounts), single-space grouping,
   and MOD-97 == 1 computed incrementally (no bigint). Lowercase is
@@ -694,6 +709,16 @@ timestamps:
   field concatenation without separators, the machine-plausible form.
   The composed call still scrubs the contact half; the key half leaks.
   Separate fields before scrubbing if concatenations are in threat.
+- Directly letter-glued ungrouped credit cards leak WHOLE: under the
+  immediate non-ASCII-alphanumeric boundary rule, a single-token run
+  such as `VISA4111111111111111` (or `4111111111111111a`) is declined by
+  `credit_card` and no later pass in `PII_RULES_ALL` recovers it — the
+  deliberate trade-off that prevents commit SHAs and similar embedded
+  hex identifiers from firing. Similarly, a letter glued onto the final
+  group of a 19-digit spaced card (`4111 1111 1111 1111 003a`) redacts
+  the cleanly bounded 16-digit prefix and leaves the trailing glued
+  group verbatim. Separate card labels from digits before scrubbing if
+  concatenated spellings are in threat.
 - Preserved-span cloaking under family selection: a span an unselected
   family spends whole stays whole — including any selected family's key
   inside it (a key in a deselected PEM block's body, a key shape inside
