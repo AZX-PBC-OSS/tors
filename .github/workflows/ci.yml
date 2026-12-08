@@ -268,16 +268,20 @@ jobs:
         run: uv run --no-sync mkdocs build --strict --site-dir /tmp/tors-docs-site
 
       - name: Pyright
-        # The typed-surface gate: strict checking over the stubs and the
-        # consumer scratch (pyrightconfig.json owns the scope — the stubs
-        # plus tools/typing_consumer.py; source trees are NOT in scope:
-        # the Rust binding's .py companions are pyo3-macros' business,
-        # clippy's lane, and the test suite speaks pytest). uvx pins
-        # the version the config is verified against (1.1.414), so the
-        # gate is deterministic; --no-install-project means `import tors`
-        # resolves through the stubs via pyrightconfig's extraPaths (the
-        # checker never executes the wheel, so the maturin build stays
-        # the test job's business).
+        # The typed-surface gate: strict checking over python/tors/_types.py,
+        # the stubs, and the consumer scratch (pyrightconfig.json owns the
+        # scope). python/tors/_types.py is the deliberate source-file exception
+        # because it is the single declaration source for the public type
+        # aliases and TypedDicts re-exported by both __init__.py and
+        # __init__.pyi, so it must stay explicitly included for those
+        # declarations to be checked directly. Other source trees remain out
+        # of scope (the Rust binding's .py companions are pyo3-macros'
+        # business, clippy's lane, and the test suite speaks pytest). uvx pins
+        # the version the config is verified against (1.1.414), so the gate is
+        # deterministic; --no-install-project means `import tors` resolves
+        # through the stubs via pyrightconfig's extraPaths (the checker never
+        # executes the wheel, so the maturin build stays the test job's
+        # business).
         run: uvx pyright@1.1.414
 
   msrv:
@@ -344,6 +348,10 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
+    env:
+      # Pin UV_PYTHON to the matrix leg so the repo-root `.python-version`
+      # does not silently override `uv sync` / `uv run` across 3.12/3.13/3.14.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -418,6 +426,10 @@ jobs:
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Pin UV_PYTHON to match setup-uv so the repo-root `.python-version`
+      # does not silently override `uv sync` / `uv run` away from 3.12.
+      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

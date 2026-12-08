@@ -1,194 +1,76 @@
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NoReturn, Protocol, SupportsIndex, TypedDict
+from typing import Any, Literal, NoReturn, Protocol, SupportsIndex
 
-# The recursive JSON value: what `content_hash` accepts — the JSON
-# grammar's set plus tuple, with dict keys restricted to
-# str/int/float/bool/None (anything else is a TypeError). Non-str keys
-# hash as their JSON spelling ("1", "1.0", "true", "null"), so dicts
-# that compare equal under Python's key aliasing ({True: x} == {1: x} ==
-# {1.0: x}) hash differently; canonicalize numeric-key dicts before
-# using content_hash as a cache or dedup key. Recursive aliases need
-# forward references on every level below the top.
-JSONValue = (
-    str
-    | int
-    | float
-    | bool
-    | None
-    | list["JSONValue"]
-    | tuple["JSONValue", ...]
-    | dict[str | int | float | bool | None, "JSONValue"]
+# Public typing aliases and TypedDicts live once in `tors._types` and are
+# re-exported explicitly here (PEP 484) and in `tors/__init__.py` (runtime).
+from ._types import (
+    CandidatePairs as CandidatePairs,
 )
-
-# The scrub report's one redaction span, ordered by start, codepoint
-# indices into the INPUT text.
-class Span(TypedDict):
-    type: str
-    start: int
-    end: int
-
-# `scrub_pii_report`'s shape, all four keys present every time:
-# `text` is the scrubbed output (== scrub_pii(...) byte-exact),
-# `redacted` the per-rule + per-family counts (lowercase family names,
-# absent types omitted), `skipped` the detected-but-preserved families
-# (always {} when families=None), `spans` the redaction spans.
-class ScrubPiiReport(TypedDict):
-    text: str
-    redacted: dict[str, int]
-    skipped: dict[str, int]
-    spans: list[Span]
-
-# `scrub_secrets_report`'s shape, all three keys present every time:
-# `text` is the scrubbed output (== scrub_secrets(...) byte-exact),
-# `redacted` the per-kind counts (lowercase names, absent kinds omitted;
-# the stripe rule reports stripe_live / stripe_test separately and the
-# github lanes report github_token / github_pat / github_legacy_token),
-# `spans` the
-# redaction spans (one scan, input codepoint indices, no offset mapping).
-class ScrubSecretsReport(TypedDict):
-    text: str
-    redacted: dict[str, int]
-    spans: list[Span]
-
-SecretRuleName = Literal[
-    "aws_access_key",
-    "slack_token",
-    "stripe_key",
-    "github_token",
-    "pem_key",
-    "github_pat",
-    "github_legacy_token",
-    "pem_key_truncated",
-    "airtable_token",
-    "sendgrid_key",
-    "webhook_secret",
-    "huggingface_token",
-    "groq_key",
-    "npm_token",
-    "pypi_token",
-    "openai_key",
-    "anthropic_key",
-    "google_api_key",
-    "xai_key",
-    "gcp_oauth_token",
-    "azure_account_key",
-    "gitlab_token",
-    "modal_token",
-    "fireworks_key",
-    "minted_token",
-    "jwt_token",
-]
-SecretRulePreset = Literal["default", "all"]
-
-LogRuleName = Literal[
-    "pg_detail_lines",
-    "uri_userinfo",
-    "auth_headers",
-    "oauth_tokens",
-    "jwt_tokens",
-    "presigned_url_sigs",
-    "uri_query_creds",
-    "uri_query_creds_extended",
-    "libpq_conninfo_creds",
-    "secret_tokens",
-    "pem_key_truncated",
-]
-
-# One `highlight` snippet: CHARACTER offsets (`start`/`end`, Python
-# codepoint indices) into the ORIGINAL text argument — `text[start:end]`
-# is exactly `text`, and the span's ROUGE-W-shaped F1 against the query
-# (`score`, in [0.0, 1.0]; the monotone max-on-match variant, see the
-# note on `highlight` below).
-class GroundingSnippet(TypedDict):
-    text: str
-    start: int
-    end: int
-    score: float
-
-# `highlight`'s shape, both keys present every time: `snippets` ordered by
-# position, non-overlapping (empty when there is no overlap at all), and
-# `score` the best snippet's score (0.0 when `snippets` is empty).
-class GroundingResult(TypedDict):
-    snippets: list[GroundingSnippet]
-    score: float
-
-# `ground_sentences`' shape: one GroundingSnippet-shaped entry per UAX #29
-# sentence of the text, in position order (its start/end are the sentence's
-# bounds, the exact tuples `tors.sentence_bounds(text)` returns, so
-# text[start:end] is exactly `text`, token-free sentences included), and
-# `score` the best sentence's score: the aggregate is the MAX, not the
-# mean (0.0 when `sentences` is empty).
-class SentenceGrounding(TypedDict):
-    sentences: list[GroundingSnippet]
-    score: float
-
-# `chunk_quality`'s shape, both keys present every time, both in
-# [0.0, 1.0]: `integrity` the fraction of the text's UAX #29 sentences no
-# chunk boundary crosses (the adaptive-chunking study's Block Integrity,
-# the suite's own segmentation as the gold blocks), `cohesion` the mean
-# within-chunk sentence-to-chunk Dice similarity over width-3 word
-# shingles (the study's Intra-Chunk Cohesion as tors's dependency-free
-# LEXICAL PROXY: the honest caveat is that the study's ICC uses embedding
-# cosine similarity, a different, weaker-but-usable signal here, never a
-# drop-in for the paper's numbers).
-class ChunkQuality(TypedDict):
-    integrity: float
-    cohesion: float
-
-# One `grounding_report` sentence entry, all six keys present every time:
-# the UAX #29 sentence's exact bounds (`text[start:end]` is exactly
-# `text`), `best_source` the index of the source holding the sentence's
-# best alignment (`None` when there is none: no sources, or no source
-# shares a token with the sentence), `score` that alignment's ROUGE-W F1
-# in [0.0, 1.0] (0.0 when `best_source` is None), `grounded` the
-# threshold verdict (score >= threshold AND an alignment exists).
-class GroundingReportSentence(TypedDict):
-    text: str
-    start: int
-    end: int
-    best_source: int | None
-    score: float
-    grounded: bool
-
-# `grounding_report`'s aggregate, all seven keys present every time:
-# `grounded_ratio` the grounded fraction of sentences (0.0 for no
-# sentences), `grounded`/`sentences` the counts, `mean_score`/`best_score`
-# the per-sentence score mean/max, `coverage` the text-level token
-# utilization of the text against the newline-joined sources
-# (`grounding_coverage`'s recall reading, 0.0 with no sources), and
-# `query_score` the optional query's `ground_sentences` aggregate (the
-# best sentence's F1 against the query; 0.0 when no query was given).
-class GroundingReportAggregate(TypedDict):
-    grounded_ratio: float
-    grounded: int
-    sentences: int
-    mean_score: float
-    best_score: float
-    coverage: float
-    query_score: float
-
-# `grounding_report`'s shape, both keys present every time.
-class GroundingReport(TypedDict):
-    sentences: list[GroundingReportSentence]
-    aggregate: GroundingReportAggregate
-
-# One `repair_json_diagnostics` entry, all six keys present every time
-# (`from`/`to`/`suggestion` are None when the action did not move a value
-# or offer a hint — a stable shape consumers can index blindly). The
-# action vocabulary is the docstring's closed list (coerce/... /
-# unwrap_root_array) but the runtime spell is a plain str: the stub does
-# not over-claim a Literal the Rust does not enforce. Functional spelling:
-# `from` is a keyword.
-RepairAction = TypedDict(
-    "RepairAction",
-    {
-        "action": str,
-        "path": str,
-        "detail": str,
-        "from": "JSONValue | None",
-        "to": "JSONValue | None",
-        "suggestion": str | None,
-    },
+from ._types import (
+    ChunkQuality as ChunkQuality,
+)
+from ._types import (
+    DedupResult as DedupResult,
+)
+from ._types import (
+    GroundingReport as GroundingReport,
+)
+from ._types import (
+    GroundingReportAggregate as GroundingReportAggregate,
+)
+from ._types import (
+    GroundingReportSentence as GroundingReportSentence,
+)
+from ._types import (
+    GroundingResult as GroundingResult,
+)
+from ._types import (
+    GroundingSnippet as GroundingSnippet,
+)
+from ._types import (
+    JSONValue as JSONValue,
+)
+from ._types import (
+    LogRuleName as LogRuleName,
+)
+from ._types import (
+    PiiRuleName as PiiRuleName,
+)
+from ._types import (
+    RedactorMatchMode as RedactorMatchMode,
+)
+from ._types import (
+    RedactorReport as RedactorReport,
+)
+from ._types import (
+    RedactorRule as RedactorRule,
+)
+from ._types import (
+    RedactorSpan as RedactorSpan,
+)
+from ._types import (
+    RepairAction as RepairAction,
+)
+from ._types import (
+    ScrubPiiReport as ScrubPiiReport,
+)
+from ._types import (
+    ScrubSecretsReport as ScrubSecretsReport,
+)
+from ._types import (
+    SecretRuleName as SecretRuleName,
+)
+from ._types import (
+    SecretRulePreset as SecretRulePreset,
+)
+from ._types import (
+    SentenceGrounding as SentenceGrounding,
+)
+from ._types import (
+    Span as Span,
+)
+from ._types import (
+    StemmerLanguage as StemmerLanguage,
 )
 
 # Structural protocol satisfied by any Pydantic v2 BaseModel subclass or
@@ -202,30 +84,6 @@ __version__: str
 (``importlib.metadata.version("tors")``) at import; ``"unknown"`` where
 the distribution metadata is absent (a source tree imported off-path) —
 never a second literal to drift against the wheel."""
-
-# The Snowball languages `rust-stemmers` ships: see tokenize_impl.rs's
-# STEMMER_LANGUAGES (this is that same list, spelled as a type). Shared by
-# tf_idf's and bm25_rank's stemmer= parameter rather than duplicated.
-StemmerLanguage = Literal[
-    "arabic",
-    "danish",
-    "dutch",
-    "english",
-    "finnish",
-    "french",
-    "german",
-    "greek",
-    "hungarian",
-    "italian",
-    "norwegian",
-    "portuguese",
-    "romanian",
-    "russian",
-    "spanish",
-    "swedish",
-    "tamil",
-    "turkish",
-]
 
 def normalize(text: str) -> str: ...
 def finalize(text: str) -> tuple[str, str]: ...
@@ -253,18 +111,6 @@ def strip_controls(
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
 ) -> str: ...
-
-# The `rules=` closed set: the two contact rules, the keys rule, and the
-# four opt-in structured rules.
-PiiRuleName = Literal[
-    "contact_email",
-    "contact_phone",
-    "api_keys",
-    "iban",
-    "credit_card",
-    "us_ssn",
-    "ipv4",
-]
 
 # The three `scrub_pii` rule presets, in their published order: the
 # default `rules=None` selects (contacts, then keys), the opt-in
@@ -906,25 +752,6 @@ class CompiledPatterns:
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
-
-# One redaction span, in codepoint indices of the input text: the rule and
-# label names that produced it, ordered by start.
-class RedactorSpan(TypedDict):
-    start: int
-    end: int
-    rule: str
-    label: str
-
-# `scrub_report`'s shape, all three keys present every time: `text` is the
-# scrubbed output (identical to `scrub(text)`), `counts` the per-rule
-# redacted counts (absent rules omitted), `spans` the redaction spans.
-class RedactorReport(TypedDict):
-    text: str
-    counts: dict[str, int]
-    spans: list[RedactorSpan]
-
-RedactorRule = Mapping[str, Any]
-RedactorMatchMode = Literal["exact", "segment", "substring"]
 
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, strictly
@@ -1685,13 +1512,15 @@ def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*"
 # -Infinity literals), bool, None; containers: list, tuple (serializes as
 # a list), dict (keys sorted BEFORE stringification; str/int/float/bool/
 # None keys coerced to their json string form). Anything else raises
-# TypeError naming the type; circular references raise ValueError; a str
-# holding lone surrogates raises UnicodeEncodeError where json.dumps
-# accepts it (the crate-wide str-borrow divergence, documented in
-# docs/api.md). Deterministic: any dict key order yields the same hash,
-# except a dict holding two distinct NaN keys — their output order is
-# timsort's over an inconsistent comparator, insertion-order-dependent,
-# matching the json oracle (see docs/api.md).
+# TypeError naming the type (note: the static `JSONValue` alias uses
+# covariant structural `Sequence` and mapping protocols for ergonomics, so
+# it is statically wider than the runtime `list`/`tuple`/`dict` check);
+# circular references raise ValueError; a str holding lone surrogates
+# raises UnicodeEncodeError where json.dumps accepts it (the crate-wide
+# str-borrow divergence, documented in docs/api.md). Deterministic: any dict
+# key order yields the same hash, except a dict holding two distinct NaN
+# keys — their output order is timsort's over an inconsistent comparator,
+# insertion-order-dependent, matching the json oracle (see docs/api.md).
 #
 # GIL note: the object walk and leaf spellings run under the GIL (the
 # standard arg-walk class, O(tree): one borrow+copy per str, one storage
@@ -2344,20 +2173,6 @@ def weighted_minhash_signature(
 # lsh_probability stay-sync class).
 def minhash_weighted_jaccard(sig_a: Sequence[int], sig_b: Sequence[int]) -> float: ...
 
-# `dedup_near_dup`'s result, all three keys present every time, all
-# indices into the INPUT order: `kept` the representatives (ascending;
-# text i is kept iff no EARLIER kept text is within threshold of it, so
-# input order is the tie-break), `dropped` the absorbed texts (ascending),
-# `groups` a full partition of range(len(texts)) in representative order
-# -- each group is one kept representative followed by the texts it
-# absorbed (singleton groups are kept texts with no duplicates);
-# kept == [g[0] for g in groups] and sorted(kept + dropped) ==
-# list(range(len(texts))) always hold.
-class DedupResult(TypedDict):
-    kept: list[int]
-    dropped: list[int]
-    groups: list[list[int]]
-
 # The Hamming distance between two simhash fingerprints (the values
 # simhash64/simhash128 return): the count of bit positions at which they
 # differ. Zero means an identical fingerprint (the near-dup gate's "same
@@ -2436,13 +2251,6 @@ def dedup_near_dup(
     threshold: float = 0.9,
     method: Literal["simhash", "shingle", "minhash"] = "simhash",
 ) -> DedupResult: ...
-
-# `lsh_candidates`'s result: `pairs` is the candidate pair list, each pair
-# (i, j) with i < j, deduplicated across bands, in ascending (i, j) order.
-# The empty corpus (or one with no bucket-sharing signatures) gives
-# {"pairs": []}.
-class CandidatePairs(TypedDict):
-    pairs: list[tuple[int, int]]
 
 # MinHash LSH banding: the near-duplicate candidate generator, the
 # stateless companion to minhash_signature (Broder, Glassman, Manasse,
@@ -2629,9 +2437,9 @@ def bm25_rank(
 # interpreter work: the content_hash arg-walk class) plus the weights walk
 # and validation when supplied, the score accumulation + sort under one
 # py.detach, then the O(distinct-ids) tuple marshalling.
-def rank_fuse(
-    ranked_lists: list[list[Hashable]], *, k: int = 60, weights: Sequence[float] | None = None
-) -> list[tuple[Hashable, float]]: ...
+def rank_fuse[T: Hashable](
+    ranked_lists: list[list[T]], *, k: int = 60, weights: Sequence[float] | None = None
+) -> list[tuple[T, float]]: ...
 
 # Normalized discounted cumulative gain at k (Järvelin & Kekäläinen, ACM
 # TOIS 20(4), 2002), in [0.0, 1.0]. ranked is a list of ids (best first);
@@ -2664,12 +2472,12 @@ def rank_fuse(
 # GIL note: the per-position gain walk (one __contains__/dict lookup per
 # ranked id -- interpreter hashing) under the GIL, the DCG/IDCG arithmetic
 # under one py.detach, a single float out.
-def ndcg_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def ndcg_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
-    gains: dict[Hashable, float] | None = None,
+    gains: dict[T, float] | dict[T, int] | None = None,
 ) -> float: ...
 
 # Reciprocal rank of the first relevant result (1/rank, ranks 1-based),
@@ -2682,9 +2490,9 @@ def ndcg_at_k(
 #
 # GIL note: the per-position membership walk under the GIL, the arithmetic
 # under one py.detach, a single float out.
-def mrr(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def mrr[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
 ) -> float: ...
 
 # recall@k: |relevant ∩ ranked[:k]| / |relevant| (the formula assumes
@@ -2696,9 +2504,9 @@ def mrr(
 # zeros: an empty ranked and an empty relevant both answer 0.0. k < 1
 # raises ValueError; a non-set relevant raises TypeError; an unhashable id
 # raises TypeError (Python's own hash error). Same GIL model as mrr.
-def recall_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def recall_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
 
@@ -2712,9 +2520,9 @@ def recall_at_k(
 # 0.0. k < 1 raises ValueError; a non-set relevant raises TypeError; an
 # unhashable id raises TypeError (Python's own hash error). Same GIL model
 # as mrr.
-def precision_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def precision_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
 
@@ -2764,13 +2572,13 @@ def precision_at_k(
 # supplied, the per-list min-max + normalization + weighted accumulation
 # + MNZ counts + sort under one py.detach, then the O(distinct-ids)
 # tuple marshalling.
-def score_fuse(
-    scored_lists: list[list[tuple[Hashable, float]]],
+def score_fuse[T: Hashable](
+    scored_lists: list[list[tuple[T, float]]],
     *,
     method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
-) -> list[tuple[Hashable, float]]: ...
+) -> list[tuple[T, float]]: ...
 
 # A stateless, general-purpose batch text preprocessor: every requested
 # step fused into one GIL-released pass over the whole texts list. Pure

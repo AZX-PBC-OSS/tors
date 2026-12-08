@@ -16,7 +16,9 @@ GIL-yielding chunks on multi-million-entry maps). The heartbeat cells
 in `tests/test_gil_release.py` cover the fold-family functions' native
 passes behaviorally.
 Signatures below are the typed surface of
-`python/tors/__init__.pyi`, pinned to the live functions by
+`python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
+defined in `python/tors/_types.py` and re-exported by both `tors` and
+`python/tors/__init__.pyi`), pinned to the live functions by
 `tests/test_pyi_drift.py`.
 
 ## Lone surrogates
@@ -6217,7 +6219,7 @@ is a microsecond pass, prefer the sync spelling there.
 ## `tors.content_hash`
 
 ```python
-def content_hash(obj: str | int | float | bool | None | list | tuple | dict) -> str: ...
+def content_hash(obj: JSONValue) -> str: ...
 ```
 
 The object content hash: the lowercase-hex SHA-256 of the object's
@@ -6262,8 +6264,15 @@ they raise `UnicodeEncodeError` where `json.dumps` succeeds, the
 documented divergence below), `int` (arbitrary precision), `float`,
 `bool`, `None`. Containers: `list`, `tuple`, `dict`. Anything else raises
 `TypeError` naming the type (`set`, `frozenset`, `bytes`, `bytearray`,
-custom classes, plain `Enum`, views, iterators alike). Circular references
-raise `ValueError` on both sides (`json.dumps`'s own marker semantics: a
+`range`, `memoryview`, `MappingProxyType`, custom `Mapping`s, custom
+classes, plain `Enum`, views, iterators alike). The static `JSONValue`
+alias (defined in `python/tors/_types.py` and re-exported as
+`tors.JSONValue`) uses covariant structural `Sequence` and mapping protocols
+for caller ergonomics (so typed `dict[str, str]` or `list[int]` values pass
+strict type checkers without casts); it is therefore statically wider than
+the runtime `list`/`tuple`/`dict` container check, which remains enforced
+via `TypeError`. Circular references raise `ValueError` on both sides
+(`json.dumps`'s own marker semantics: a
 shared sibling is fine, only a true cycle raises). One scoped exception-type
 divergence: *doubly* invalid input — a circular dict that also carries a
 non-coercible key — raises `ValueError` from `json.dumps` (its per-pair
@@ -8211,17 +8220,17 @@ tors.bm25_rank("cafe", ["café société", "totally unrelated text"], strip_acce
 ## `tors.rank_fuse` / `tors.ndcg_at_k` / `tors.mrr` / `tors.recall_at_k` / `tors.precision_at_k`
 
 ```python
-def rank_fuse(ranked_lists: list[list[Hashable]], *, k: int = 60, weights: Sequence[float] | None = None) -> list[tuple[Hashable, float]]: ...
-def ndcg_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def rank_fuse[T: Hashable](ranked_lists: list[list[T]], *, k: int = 60, weights: Sequence[float] | None = None) -> list[tuple[T, float]]: ...
+def ndcg_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
-    gains: dict[Hashable, float] | None = None,
+    gains: dict[T, float] | dict[T, int] | None = None,
 ) -> float: ...
-def mrr(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable]) -> float: ...
-def recall_at_k(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable], k: int) -> float: ...
-def precision_at_k(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable], k: int) -> float: ...
+def mrr[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T]) -> float: ...
+def recall_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
+def precision_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
 ```
 
 **Async**: each of the five has an awaitable twin under `asyncio.to_thread` (see [Async use](async.md)): `await tors.aio.rank_fuse(...)`, `await tors.aio.ndcg_at_k(...)`, `await tors.aio.mrr(...)`, `await tors.aio.recall_at_k(...)`, and `await tors.aio.precision_at_k(...)`. Honest caveat, measured: the fusion dedup walk and the metrics' membership walks are interpreter-side hashing and stay GIL-held inside the worker thread (ratios 0.56-0.62 at 200k entries against the bespoke 0.80 budget for `rank_fuse`, ceiling-only 0.85-0.91 at 100k ids for `ndcg_at_k`), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back.
@@ -8413,13 +8422,13 @@ tors.ndcg_at_k(ranked, relevant, gains={"cat-a": 3.0, "bird-c": 1.0})
 ## `tors.score_fuse`
 
 ```python
-def score_fuse(
-    scored_lists: list[list[tuple[Hashable, float]]],
+def score_fuse[T: Hashable](
+    scored_lists: list[list[tuple[T, float]]],
     *,
     method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
-) -> list[tuple[Hashable, float]]: ...
+) -> list[tuple[T, float]]: ...
 ```
 
 **Async**: `await tors.aio.score_fuse(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). Honest caveat, measured, the same one `rank_fuse`'s line carries: the pair walk (one dict op plus one score extraction per entry, interpreter hashing) and the O(distinct-ids) tuple marshalling are GIL-held inside the worker thread (ratios 0.52-0.74 at 100k entries across the three methods), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back. Evidence: `src/py/score_fusion.rs` holds the walk under the GIL and detaches the normalization/accumulation/sort; `tests/test_gil_release.py::test_score_fuse_in_a_thread_...` carries the band.

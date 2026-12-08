@@ -298,37 +298,37 @@ async def bm25_rank(
     stemmer: StemmerLanguage | None = None,
     lemma_dict: dict[str, str] | CompiledLemmaDict | None = None,
 ) -> list[tuple[int, float]]: ...
-async def rank_fuse(
-    ranked_lists: list[list[Hashable]], *, k: int = 60, weights: Sequence[float] | None = None
-) -> list[tuple[Hashable, float]]: ...
-async def ndcg_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+async def rank_fuse[T: Hashable](
+    ranked_lists: list[list[T]], *, k: int = 60, weights: Sequence[float] | None = None
+) -> list[tuple[T, float]]: ...
+async def ndcg_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
-    gains: dict[Hashable, float] | None = None,
+    gains: dict[T, float] | dict[T, int] | None = None,
 ) -> float: ...
-async def mrr(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+async def mrr[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
 ) -> float: ...
-async def recall_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+async def recall_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
-async def precision_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+async def precision_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
-async def score_fuse(
-    scored_lists: list[list[tuple[Hashable, float]]],
+async def score_fuse[T: Hashable](
+    scored_lists: list[list[tuple[T, float]]],
     *,
     method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
-) -> list[tuple[Hashable, float]]: ...
+) -> list[tuple[T, float]]: ...
 async def apply_pipeline(
     texts: list[str],
     *,

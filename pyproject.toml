@@ -98,6 +98,11 @@ dev = [
     # also accept models directly at runtime.
     "pydantic>=2",
     "pytest>=9.1.1",
+    # pyyaml parses .github/workflows/*.{yml,yaml} via yaml.BaseLoader in the
+    # shared workflow test helper (tests/workflow_yaml.py); already locked via
+    # mkdocs in the docs group, promoted here so CI's dev-only test lane can
+    # import it directly without --group docs.
+    "pyyaml>=6.0",
     "ruff>=0.16.6",
 ]
 docs = [
@@ -176,8 +181,7 @@ select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
 "tors-documents/python/tors_documents/__init__.pyi" = ["UP042"]
 
 [tool.ruff.lint.isort]
-# tors (the package under test), reference (the tests' shared oracle
-# module), and loop_harness (the timing cells' shared load-robustness
-# harness) are first-party, so their imports keep their own section after the
+# tors (the package under test) and the shared test-support modules in tests/
+# are first-party, so their imports keep their own section after the
 # third-party block — the layout every test file already uses.
-known-first-party = ["tors", "reference", "documents", "loop_harness"]
+known-first-party = ["tors", "reference", "documents", "loop_harness", "workflow_yaml"]

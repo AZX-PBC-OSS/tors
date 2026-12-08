@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from workflow_yaml import job_steps, step_run, uncommented_lines, workflow_job
+
 REPO = Path(__file__).resolve().parents[1]
 VERSION_INPUTS = (
     "pyproject.toml",
@@ -243,13 +245,13 @@ def test_each_wheel_manifest_owns_the_optimized_unwinding_release_profile(
 
 
 def test_ci_lint_runs_the_version_gate_used_by_make_lint() -> None:
-    workflow = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    lint_job = re.split(
-        r"\n  [a-z][a-z0-9-]*:\n",
-        workflow.split("\n  lint:\n", 1)[1],
-        maxsplit=1,
-    )[0]
-    assert re.search(r"^\s+run: make check-version\s*$", lint_job, re.MULTILINE)
+    lint_job = workflow_job(REPO / ".github/workflows/ci.yml", "lint")
+    runs = [
+        run.strip()
+        for step in job_steps(lint_job, context="ci.yml:lint")
+        if isinstance((run := step.get("run")), str)
+    ]
+    assert "make check-version" in runs
 
 
 def test_make_wasm_test_matches_the_ci_lane() -> None:
@@ -292,11 +294,25 @@ def test_release_automation_bumps_and_syncs_every_wasm_version_surface() -> None
     assert ("tors-wasm/js/package.json", "$.version") in extra_files
     assert "tors-wasm/js/src/constants.ts" in configured_files
 
-    sync = (REPO / ".github/workflows/release-lock-sync.yml").read_text(encoding="utf-8")
-    assert "cargo metadata --manifest-path tors-wasm/Cargo.toml" in sync
-    assert "npm install --package-lock-only --ignore-scripts" in sync
-    diff_allowlist = next(line for line in sync.splitlines() if "git diff --exit-code --" in line)
-    add_allowlist = next(line for line in sync.splitlines() if line.strip().startswith("git add "))
+    sync_job = workflow_job(REPO / ".github/workflows/release-lock-sync.yml", "sync-locks")
+    refresh_script = uncommented_lines(
+        step_run(
+            sync_job,
+            "Refresh lockfiles to the release PR's versions",
+            context="release-lock-sync.yml:sync-locks",
+        )
+    )
+    push_lines = uncommented_lines(
+        step_run(
+            sync_job,
+            "Push the sync back into the release PR",
+            context="release-lock-sync.yml:sync-locks",
+        )
+    ).splitlines()
+    assert "cargo metadata --manifest-path tors-wasm/Cargo.toml" in refresh_script
+    assert "npm install --package-lock-only --ignore-scripts" in refresh_script
+    diff_allowlist = next(line for line in push_lines if "git diff --exit-code --" in line)
+    add_allowlist = next(line for line in push_lines if line.strip().startswith("git add "))
     for path in ("tors-wasm/Cargo.lock", "tors-wasm/js/package-lock.json"):
         assert path in diff_allowlist
         assert path in add_allowlist

@@ -1,6 +1,11 @@
 {
   "typeCheckingMode": "strict",
-  "include": ["python/tors/*.pyi", "python/tors/documents/*.pyi", "tools/typing_consumer.py"],
+  "include": [
+    "python/tors/_types.py",
+    "python/tors/*.pyi",
+    "python/tors/documents/*.pyi",
+    "tools/typing_consumer.py"
+  ],
   "extraPaths": ["python"],
   "reportMissingImports": true,
   "reportMissingTypeStubs": false

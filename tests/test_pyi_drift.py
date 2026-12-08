@@ -44,9 +44,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import tors
 
 _PYI = Path(__file__).resolve().parent.parent / "python" / "tors" / "__init__.pyi"
+_TYPES_PY = Path(__file__).resolve().parent.parent / "python" / "tors" / "_types.py"
 
 # "No default at all", distinct from every legal default value (``None`` is
 # a real default: ``deadline_ms: float | None = None``), and from inspect's
@@ -69,10 +72,11 @@ def _stub_defs(source: str | None = None) -> dict[str, ast.FunctionDef]:
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
-        # TypedDict classes are type-only declarations (Span, ScrubPiiReport,
-        # and anything inheriting one): `import tors` exposes no such class,
-        # so the __init__ requirement — about runtime-constructible classes
-        # — does not apply to them.
+        # Protocol and TypedDict classes declared directly in the stub (for
+        # example JsonSchemaModel, or any future stub-only TypedDict; the
+        # public TypedDicts themselves are re-exported from tors._types) are
+        # structural typing shapes rather than runtime-constructible classes,
+        # so the __init__ requirement does not apply to them.
         if node.name in typed_dicts:
             continue
         inits = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
@@ -226,37 +230,15 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
 def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
     """The exported tuples are valid inputs only while their element alias
     names every rule the runtime accepts; the preset alias is the same
-    closed-set contract for the two string spellings."""
-    aliases: dict[str, tuple[str, ...]] = {}
-    for node in ast.parse(_PYI.read_text(encoding="utf-8")).body:
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
-            continue
-        if not isinstance(node.value.value, ast.Name) or node.value.value.id != "Literal":
-            continue
-        for target in node.targets:
-            if isinstance(target, ast.Name) and target.id in {
-                "SecretRuleName",
-                "SecretRulePreset",
-                "LogRuleName",
-                "PiiRuleName",
-            }:
-                values = ast.literal_eval(node.value.slice)
-                assert isinstance(values, tuple)
-                aliases[target.id] = values
+    closed-set contract for the two string spellings. The aliases are defined
+    once in ``tors._types`` and re-exported by both ``tors`` and
+    ``tors/__init__.pyi``."""
+    from typing import get_args
 
-    assert aliases.keys() == {
-        "SecretRuleName",
-        "SecretRulePreset",
-        "LogRuleName",
-        "PiiRuleName",
-    }
-    assert len(aliases["SecretRuleName"]) == len(set(aliases["SecretRuleName"]))
-    assert set(aliases["SecretRuleName"]) == set(tors.SECRET_RULES_ALL)
-    assert set(aliases["SecretRulePreset"]) == {"default", "all"}
-    assert len(aliases["LogRuleName"]) == len(set(aliases["LogRuleName"]))
-    assert set(aliases["LogRuleName"]) == set(tors.LOG_RULES_ALL)
-    assert len(aliases["PiiRuleName"]) == len(set(aliases["PiiRuleName"]))
-    assert set(aliases["PiiRuleName"]) == set(tors.PII_RULES_ALL)
+    assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
+    assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
+    assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
+    assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
 
 
 def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
@@ -525,11 +507,12 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
     base = _PYI.read_text(encoding="utf-8")
 
     inherited = base + (
-        "\nclass ScrubPiiReportExtended(ScrubPiiReport):\n    extra: int\n"
+        "\nclass _BaseReport(TypedDict):\n    ok: bool\n"
+        "\nclass _ExtendedReport(_BaseReport):\n    extra: int\n"
     )
     defs = _stub_defs(inherited)
-    assert "ScrubPiiReportExtended" not in defs
-    assert "ScrubPiiReport" not in defs
+    assert "_ExtendedReport" not in defs
+    assert "_BaseReport" not in defs
 
     value_class = base + "\nclass NotATypedDict:\n    pass\n"
     try:
@@ -540,73 +523,139 @@ def test_inherited_typeddict_is_exempt_from_the_init_requirement() -> None:
         raise AssertionError("a plain value class without __init__ was accepted")
 
 
-def test_promised_runtime_types_are_importable_from_tors() -> None:
-    """Every public type alias and TypedDict re-exported from ``tors._types``
-    must be directly importable from ``tors`` at runtime without
-    ``TYPE_CHECKING`` guards, stay out of ``tors.__all__``, and keep the
-    closed rule-name Literals aligned with the runtime preset tuples."""
-    from typing import get_args
-
-    import tors._types as _types
-    from tors import (
-        CandidatePairs,
-        ChunkQuality,
-        DedupResult,
-        GroundingReport,
-        GroundingReportAggregate,
-        GroundingReportSentence,
-        GroundingResult,
-        GroundingSnippet,
-        JSONValue,
-        LogRuleName,
-        PiiRuleName,
-        RedactorMatchMode,
-        RedactorReport,
-        RedactorRule,
-        RedactorSpan,
-        RepairAction,
-        ScrubPiiReport,
-        ScrubSecretsReport,
-        SecretRuleName,
-        SecretRulePreset,
-        SentenceGrounding,
-        Span,
-        StemmerLanguage,
-    )
-
-    runtime_types = {
-        "CandidatePairs": CandidatePairs,
-        "ChunkQuality": ChunkQuality,
-        "DedupResult": DedupResult,
-        "GroundingReport": GroundingReport,
-        "GroundingReportAggregate": GroundingReportAggregate,
-        "GroundingReportSentence": GroundingReportSentence,
-        "GroundingResult": GroundingResult,
-        "GroundingSnippet": GroundingSnippet,
-        "JSONValue": JSONValue,
-        "LogRuleName": LogRuleName,
-        "PiiRuleName": PiiRuleName,
-        "RedactorMatchMode": RedactorMatchMode,
-        "RedactorReport": RedactorReport,
-        "RedactorRule": RedactorRule,
-        "RedactorSpan": RedactorSpan,
-        "RepairAction": RepairAction,
-        "ScrubPiiReport": ScrubPiiReport,
-        "ScrubSecretsReport": ScrubSecretsReport,
-        "SecretRuleName": SecretRuleName,
-        "SecretRulePreset": SecretRulePreset,
-        "SentenceGrounding": SentenceGrounding,
-        "Span": Span,
-        "StemmerLanguage": StemmerLanguage,
+def _declared_type_names(source: str | None = None) -> tuple[set[str], set[str]]:
+    """Derive ``(public_names, private_names)`` directly from the top-level
+    declarations in ``python/tors/_types.py`` (excluding imports and the module
+    docstring) so adding a new alias or TypedDict updates the expected set
+    automatically instead of requiring hand-maintained lists."""
+    tree = ast.parse(source if source is not None else _TYPES_PY.read_text(encoding="utf-8"))
+    declared: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            continue
+        if isinstance(node, ast.ClassDef):
+            declared.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                assert isinstance(target, ast.Name), (
+                    f"tors._types: unsupported assignment target {ast.unparse(target)}"
+                )
+                declared.add(target.id)
+        elif isinstance(node, ast.AnnAssign):
+            assert isinstance(node.target, ast.Name), (
+                f"tors._types: unsupported annotated target {ast.unparse(node.target)}"
+            )
+            declared.add(node.target.id)
+        elif isinstance(node, ast.TypeAlias):
+            declared.add(node.name.id)
+        else:
+            raise AssertionError(
+                f"tors._types: unexpected top-level statement {type(node).__name__}: "
+                "teach _declared_type_names how to classify it"
+            )
+    public = {name for name in declared if not name.startswith("_")}
+    private = {
+        name
+        for name in declared
+        if name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
     }
-    assert len(runtime_types) == 23
+    return public, private
+
+
+def _stub_type_reexports(source: str | None = None) -> set[str]:
+    """Return every symbol explicitly re-exported from ``._types`` in
+    ``python/tors/__init__.pyi`` using PEP 484 ``X as X`` spelling."""
+    tree = ast.parse(source if source is not None else _PYI.read_text(encoding="utf-8"))
+    reexports: set[str] = set()
+    for node in tree.body:
+        if not (isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == "_types"):
+            continue
+        for alias in node.names:
+            assert alias.name != "*", (
+                "python/tors/__init__.pyi must not wildcard-reexport from ._types"
+            )
+            assert alias.asname == alias.name, (
+                f"python/tors/__init__.pyi: {alias.name} must use explicit PEP 484 "
+                f"re-export spelling `{alias.name} as {alias.name}`"
+            )
+            reexports.add(alias.name)
+    return reexports
+
+
+def _assert_stub_reexports_match_types(
+    types_source: str | None = None,
+    stub_source: str | None = None,
+) -> tuple[set[str], set[str]]:
+    """Assert ``__init__.pyi`` explicitly re-exports every public declaration in ``_types.py``."""
+    public_types, private_types = _declared_type_names(types_source)
+    assert public_types, "no public type declarations parsed from tors._types"
+    assert private_types, "no private helpers parsed from tors._types"
+
+    stub_reexports = _stub_type_reexports(stub_source)
+    assert stub_reexports == public_types, (
+        "python/tors/__init__.pyi re-exports from ._types drifted from tors._types: "
+        f"missing from stub: {sorted(public_types - stub_reexports)}; "
+        f"stale in stub: {sorted(stub_reexports - public_types)}"
+    )
+    return public_types, private_types
+
+
+def test_promised_runtime_types_are_importable_from_tors() -> None:
+    """Every public type alias and TypedDict defined in ``tors._types`` must
+    be explicitly re-exported by both runtime ``tors`` (with ``is`` identity,
+    outside ``tors.__all__``) and ``python/tors/__init__.pyi``, while internal
+    ``_``-prefixed helpers remain private to ``tors._types``."""
+    import tors._types as _types
+
+    public_types, private_types = _assert_stub_reexports_match_types()
+
     exported = set(tors.__all__)
-    for name, value in runtime_types.items():
-        assert getattr(tors, name) is value
-        assert getattr(_types, name) is value
+    missing_runtime = sorted(name for name in public_types if not hasattr(tors, name))
+    assert not missing_runtime, (
+        f"public types declared in tors._types missing from runtime tors: {missing_runtime}"
+    )
+    for name in sorted(public_types):
+        runtime_value = getattr(tors, name)
+        source_value = getattr(_types, name)
+        assert runtime_value is source_value, (
+            f"tors.{name} is not identical to tors._types.{name}"
+        )
         assert name not in exported, f"{name} is a type-only export and must stay out of __all__"
 
-    assert set(get_args(SecretRuleName)) == set(tors.SECRET_RULES_ALL)
-    assert set(get_args(SecretRulePreset)) == {"default", "all"}
-    assert set(get_args(LogRuleName)) == set(tors.LOG_RULES_ALL)
-    assert set(get_args(PiiRuleName)) == set(tors.PII_RULES_ALL)
+    for private_name in sorted(private_types):
+        assert hasattr(_types, private_name), (
+            f"tors._types is missing private helper {private_name}"
+        )
+        assert not hasattr(tors, private_name), f"{private_name} must remain internal to _types"
+
+
+def test_type_reexport_guard_catches_unexported_additions_and_implicit_imports() -> None:
+    """Adding a new public alias to ``tors._types`` without updating
+    ``__init__.pyi`` (or importing it without PEP 484 ``as X`` spelling) must
+    fail the derived membership check."""
+    base_types = _TYPES_PY.read_text(encoding="utf-8")
+    base_pyi = _PYI.read_text(encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="PairScore"):
+        _assert_stub_reexports_match_types(
+            base_types + "\nPairScore = tuple[int, float]\n_InternalScratch = int\n",
+            base_pyi,
+        )
+
+    _, private_with_helpers = _assert_stub_reexports_match_types(
+        base_types + "\n_InternalScratch = int\n__all__ = []\n",
+        base_pyi,
+    )
+    assert "_InternalScratch" in private_with_helpers
+    assert "__all__" not in private_with_helpers
+
+    implicit_reexport = base_pyi.replace("Span as Span", "Span", 1)
+    assert implicit_reexport != base_pyi, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="Span as Span"):
+        _assert_stub_reexports_match_types(base_types, implicit_reexport)
