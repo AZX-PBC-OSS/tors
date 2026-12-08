@@ -6432,23 +6432,22 @@ pub fn html_extract(
 /// mislabeled-download answer: the bytes' verdict overrides any label the
 /// download carried.
 ///
-/// `None` is not an error: the content names no format (a signature-less
-/// text format such as CSV (name it via `format=`) or not a document at
-/// all).
+/// `None` is not an error: it covers unrecognized content (a signature-less
+/// text format needing an extension or `format=`, a declined shape such as
+/// JSON-lines, or not a document at all), ZIP packages whose metadata
+/// exceeds the sniff caps, and OLE containers rejected by the pre-open
+/// directory guard.
 ///
-/// Cost: `sniff` is not a bounded marker scan. anydoc's detect
-/// opens the ZIP/OLE package and parses its metadata (rels and
-/// content-types, with a fallback into the main part when the markers
-/// need it). An OLE container anydoc cannot name is then opened behind
-/// the `.msg` engine's guarded directory check, so a `.msg` verdict is a
-/// directory-entry check on top of the container parse, never a header
-/// peek. A classification-only
-/// pipeline therefore pays a container-level parse of the package,
-/// measured: a 120 KiB zip peaked at
-/// 267 MiB RSS to answer "docx". Budget a `sniff` call like a small
-/// open, not like a header peek. (A `max_bytes` knob for `sniff` alone
-/// is deliberately out of scope: the convert lane's ceiling is the
-/// convert lane's.)
+/// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
+/// (reading the central directory and capped package metadata streams
+/// without inflating full document payloads) and walks OLE container
+/// directory/FAT chains behind a pre-open 50,000-entry directory guard
+/// before opening the container (for an OLE container anydoc cannot name,
+/// the `.msg` check then inspects the root `__properties_version1.0`
+/// directory entry under that same guard). It is a single short, bounded
+/// native pass rather than a full document parse. (A `max_bytes` knob for
+/// `sniff` alone is deliberately out of scope: the convert lane's ceiling is
+/// the convert lane's.)
 ///
 /// `data=` is strict `bytes`: anything else is a `TypeError` naming the
 /// argument, the house convention (the raw pyo3 cast error the manual
@@ -6458,7 +6457,7 @@ pub fn html_extract(
 /// lane's `data=`.
 ///
 /// GIL model: the bytes-in zero-copy borrow under the GIL, the
-/// detection pass (the package parse the cost paragraph above names)
+/// bounded detection pass described above
 /// under `py.detach`, and the `str | None` return (the name is `&'static`
 /// (the vocabulary's own spelling) so no owned String is built just to
 /// be copied into the Python str): the bytes-in family's

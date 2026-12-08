@@ -40,9 +40,9 @@ When reporting, include:
   `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
-  (anydoc, office_oxide — the geometry surfaces' office leg included, on
-  `page_geometry`, `page_layout`, and `page_tables` alike; their PDF row
-  and their other no-geometry rows carry no default ceiling, with the
+  (anydoc, office_oxide, html, msg — the geometry surfaces' office leg
+  included, on `page_geometry`, `page_layout`, and `page_tables` alike; their
+  PDF row and their other no-geometry rows carry no default ceiling, with the
   content-resolved MSG exception below), and the decompression
   caps: anydoc's per-entry and total package limits;
   office_oxide's 512 MiB per-part cap plus the tors-documents seam's own
@@ -54,8 +54,10 @@ When reporting, include:
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry
-  cap, and `cfb`'s `Allocator::validate` rejects FAT/MiniFAT cycles and
-  duplicate-pointee sector aliases when opening the container); every stream
+  cap; `cfb`'s `Allocator::validate` and `MiniAllocator::validate` reject
+  duplicate-pointee FAT and MiniFAT sector aliases on open, while chain
+  walking (`Chain::new`) and open-time duplicate DIFAT/directory-sector
+  checks reject cycles); every stream
   is read through a per-stream ceiling (256 KiB metadata string, 2 MiB
   property table, 16 MiB body/RTF) and a cumulative per-parse read budget of
   `min(max(4 × input, 8 MiB), 64 MiB)` capping total bytes read across streams

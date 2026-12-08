@@ -1619,9 +1619,9 @@ class TestPayloadAdversarialSurface:
         byte-identical (the forwarding pin beyond the path/data/password
         trio the other aio gates cover); and sniff has no async twin in
         either the payload's aio or the base shim's re-export, per the
-        house rule that the thread hop must pay for itself (sniff's cost
-        is a container parse, not a marker scan: measured 267 MiB peak
-        RSS on a 120 KiB zip; but it stays a sync caller's call: no
+        house rule that the thread hop must pay for itself (sniff is a
+        single short, bounded native pass—metadata-only ZIP preflight
+        and pre-open OLE directory guard—so it stays sync-only: no
         awaitable spelling ships)."""
         from tors_documents import Format
         from tors_documents import aio as payload_aio
@@ -2115,10 +2115,9 @@ class TestBytesInputAndLinkWalk:
         assert plain_uris == [[], []]
 
     def test_sniff_then_data_is_the_bytes_pipeline_shape(self, tmp_path: Path) -> None:
-        """The upload route's two-step: sniff the leading bytes (the true
-        cost is a container parse, not a marker scan: anydoc's detect
-        opens the ZIP/OLE package and reads its metadata; a 120 KiB zip
-        measured 267 MiB peak RSS to answer docx), then convert the full
+        """The upload route's two-step: sniff the leading bytes (via
+        bounded metadata-only ZIP preflight and the pre-open OLE
+        directory guard), then convert the full
         body in memory: no temp file anywhere in the flow, and both
         halves agree on what the bytes are."""
         from tors_documents import Format

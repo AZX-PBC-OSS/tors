@@ -29,10 +29,10 @@
 //! ceiling and a cumulative read budget derived from the input size. No
 //! `Vec::with_capacity(stream.len())` and no `read_to_end` on a declared
 //! size: a stream that aliases other sectors or lies about its length
-//! either fits the ceiling or fails closed. `cfb`'s own open validates the
-//! FAT and MiniFAT (its duplicate-pointee pass rejects chains that point at
-//! a sector twice, so a cycle cannot reach the crate's chain walker) and
-//! walks the directory chain with a full visited set. The guard decides the
+//! either fits the ceiling or fails closed. `cfb`'s `Allocator::validate`
+//! and `MiniAllocator::validate` reject duplicate-pointee FAT and MiniFAT
+//! sector aliases on open, while chain walking (`Chain::new`) and open-time
+//! duplicate DIFAT/directory-sector checks reject cycles. The guard decides the
 //! entry count from the FAT before that allocation and rejects an
 //! under-declared DIFAT chain before cfb can amplify its repeated FAT reads.
 //!
@@ -694,8 +694,10 @@ fn read_fat_sector_ids<R: Read + Seek>(
 /// whose FAT entry is outside that header window. The directory walk stops
 /// at the entry cap regardless of how the FAT sectors are reached.
 ///
-/// The crate's own open also validates the FAT and MiniFAT (including a
-/// full duplicate-pointee check, which rejects any cycle). The guard also
+/// `cfb`'s `Allocator::validate` and `MiniAllocator::validate` reject
+/// duplicate-pointee FAT and MiniFAT sector aliases on open, while chain
+/// walking (`Chain::new`) and open-time duplicate DIFAT/directory-sector
+/// checks reject cycles. The guard also
 /// rejects an under-declared DIFAT chain: cfb's permissive open otherwise
 /// walks it regardless of NUMFAT and can amplify repeated FAT references
 /// before validating the resulting table.
@@ -815,6 +817,25 @@ fn check_directory_entries<R: Read + Seek>(reader: &mut R) -> Result<(), MsgErro
 /// Office sniffer) opens the same untrusted container without a guard.
 pub(crate) fn check_ole_directory(bytes: &[u8]) -> Result<(), MsgError> {
     check_directory_entries(&mut Cursor::new(bytes))
+}
+
+/// Format an OLE pre-open directory guard error in lane-neutral wording for
+/// non-`.msg` callers (such as `Engine::Anydoc`), where `MsgError::NotMsg`
+/// indicates an invalid or truncated CFB header or sector layout rather than
+/// a missing MAPI property table.
+pub(crate) fn format_ole_guard_error(err: &MsgError) -> String {
+    match err {
+        MsgError::NotMsg => {
+            "OLE pre-open guard: invalid or truncated OLE/CFB header or sector layout".to_string()
+        }
+        MsgError::Container(_)
+        | MsgError::DirectoryTooLarge { .. }
+        | MsgError::StreamTooLarge { .. }
+        | MsgError::ReadBudgetExceeded { .. }
+        | MsgError::CorruptProperties(_)
+        | MsgError::Corrupt(_)
+        | MsgError::Rtf(_) => format!("OLE pre-open guard: {err}"),
+    }
 }
 
 /// Open a CFB container behind the directory guard, with a small stream
@@ -1065,9 +1086,11 @@ impl<'a> MessageReader<'a> {
 
     /// Read one stream by name. `None` means the stream is absent; a
     /// present but over-ceiling, aliased, or short stream is an error,
-    /// never a truncated value. `cfb`'s open rejects FAT/MiniFAT cycles and
-    /// aliases, bounding chain construction by the container's sector count;
-    /// `read_bounded_into` independently caps the bytes yielded here.
+    /// never a truncated value. `cfb`'s `Allocator::validate` and
+    /// `MiniAllocator::validate` reject duplicate-pointee FAT/MiniFAT sector
+    /// aliases and `Chain::new` rejects cycles, bounding chain construction by
+    /// the container's sector count; `read_bounded_into` independently caps
+    /// the bytes yielded here.
     fn read_stream(&mut self, name: &str, ceiling: usize) -> Result<Option<Vec<u8>>, MsgError> {
         let mut stream = match self.container.open_stream(name) {
             Ok(stream) => stream,
@@ -1939,6 +1962,19 @@ impl MessageReader<'_> {
         Ok(true)
     }
 
+    /// Record a loss when the root property header declares more items in a
+    /// collection (`"recipient"` or `"attachment"`) than direct sub-storages
+    /// were found.
+    fn note_declared_count_mismatch(&mut self, declared: u32, found: usize, collection: &str) {
+        if u64::try_from(found).is_ok_and(|count| u64::from(declared) > count) {
+            let declared_suffix = if declared == 1 { "" } else { "s" };
+            let storage_noun = if found == 1 { "storage" } else { "storages" };
+            self.note(format!(
+                "declared {declared} {collection}{declared_suffix} but found {found} {collection} {storage_noun}"
+            ));
+        }
+    }
+
     /// The recipients partitioned by `PidTagRecipientType`. A recipient
     /// whose type is missing or unknown cannot be placed in To/Cc/Bcc
     /// without guessing, so it is reported as a loss and left out. The
@@ -1948,12 +1984,7 @@ impl MessageReader<'_> {
         let cap = MAX_RECIPIENT_COUNT as usize;
         let names = self.collect_sub_storages(RECIPIENT_STORAGE_PREFIX, "recipient");
         let declared = fields.properties.declared_recipients;
-        if usize::try_from(declared).map_or(true, |count| count > names.len()) {
-            self.note(format!(
-                "declared {declared} recipients but found {} recipient storages",
-                names.len()
-            ));
-        }
+        self.note_declared_count_mismatch(declared, names.len(), "recipient");
         let truncated = names.len() > cap || declared > MAX_RECIPIENT_COUNT;
         let mut lists = RecipientLists {
             truncated,
@@ -1990,12 +2021,7 @@ impl MessageReader<'_> {
         let cap = MAX_ATTACHMENT_COUNT as usize;
         let names = self.collect_sub_storages(ATTACHMENT_STORAGE_PREFIX, "attachment");
         let declared = fields.properties.declared_attachments;
-        if usize::try_from(declared).map_or(true, |count| count > names.len()) {
-            self.note(format!(
-                "declared {declared} attachments but found {} attachment storages",
-                names.len()
-            ));
-        }
+        self.note_declared_count_mismatch(declared, names.len(), "attachment");
         let truncated = names.len() > cap || declared > MAX_ATTACHMENT_COUNT;
         let mut out = Vec::new();
         for name in names.iter().take(cap) {
@@ -3567,7 +3593,7 @@ mod tests {
         assert_eq!(
             structure.unreadable_parts,
             vec![
-                "declared 2 recipients but found 1 recipient storages".to_string(),
+                "declared 2 recipients but found 1 recipient storage".to_string(),
                 "declared 2 attachments but found 0 attachment storages".to_string(),
             ]
         );

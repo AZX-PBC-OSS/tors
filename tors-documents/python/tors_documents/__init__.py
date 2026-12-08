@@ -424,13 +424,15 @@ def html_title(
 
 
 def sniff(data: bytes) -> Format | None:
-    """The content-marker format detector over bytes alone: what
-    ``to_markdown`` would resolve ``data`` to with no path and no
-    extension. ``None`` = the content names no format. Not a bounded
-    marker scan: anydoc's detect parses the package containers, and an
-    OLE container anydoc cannot name is checked for the ``.msg`` property
-    table (a 120 KiB zip measured 267 MiB peak RSS to answer docx; the
-    full cost is the native docstring's)."""
+    """The content-marker format detector over bytes alone: what a
+    content-sniffed ``to_markdown`` call (without an explicit ``format=``
+    override) would resolve ``data`` to with no path and no extension.
+    Inspects ZIP packages via a bounded metadata-only preflight and walks
+    OLE container directory/FAT chains behind a pre-open 50,000-entry
+    directory guard before opening. ``None`` covers unrecognized content
+    (including declined shapes such as JSON-lines), ZIP packages whose
+    metadata exceeds the sniff caps, and OLE containers rejected by the
+    pre-open directory guard."""
     name = _native_sniff(data)
     return None if name is None else Format(name)
 

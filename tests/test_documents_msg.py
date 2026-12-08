@@ -189,18 +189,37 @@ class TestMsgSniffing:
     def test_ole_directory_guard_refuses_amplified_fat_on_sniff_and_conversion(
         self, tmp_path: Path
     ) -> None:
-        """An OLE container whose header declares more FAT sectors than the
-        file holds is rejected identically by ``sniff``, explicit-format
-        conversion, and extension-fallback conversion."""
-        crafted = bytearray((LEGACY_DIR / "t.doc").read_bytes())
-        struct.pack_into("<I", crafted, 44, 10_000)
-        raw = bytes(crafted)
+        """An OLE container that fails the pre-open directory guard—whether
+        due to amplified FAT headers, truncated sectors, or an unsupported
+        CFB version—returns ``None`` from ``sniff`` and fails conversion
+        with a lane-neutral OLE pre-open guard error (never blaming
+        ``anydoc:`` or ``Outlook .msg``)."""
+        valid_doc = (LEGACY_DIR / "t.doc").read_bytes()
 
-        assert sniff(raw) is None
-        with pytest.raises(ValueError, match="anydoc: "):
-            to_markdown(data=raw, format="doc")
-        with pytest.raises(ValueError, match="anydoc: "):
-            to_markdown(path=str(_write(tmp_path / "crafted.doc", raw)))
+        def _assert_neutral_guard(raw: bytes, filename: str) -> None:
+            assert sniff(raw) is None
+            for call in (
+                lambda: to_markdown(data=raw, format="doc"),
+                lambda: to_markdown(path=str(_write(tmp_path / filename, raw))),
+                lambda: to_text(path=str(_write(tmp_path / filename, raw))),
+            ):
+                with pytest.raises(ValueError, match=r"^OLE pre-open guard: ") as exc_info:
+                    call()
+                msg = str(exc_info.value)
+                assert "anydoc:" not in msg
+                assert "Outlook .msg" not in msg
+                assert "MAPI" not in msg
+
+        crafted = bytearray(valid_doc)
+        struct.pack_into("<I", crafted, 44, 10_000)
+        _assert_neutral_guard(bytes(crafted), "crafted.doc")
+
+        for prefix_len in (600, 900):
+            _assert_neutral_guard(valid_doc[:prefix_len], f"truncated-{prefix_len}.doc")
+
+        bad_version = bytearray(valid_doc)
+        struct.pack_into("<H", bad_version, 26, 5)
+        _assert_neutral_guard(bytes(bad_version), "bad-version.doc")
 
 
 # --- conversion --------------------------------------------------------------
@@ -634,12 +653,18 @@ class TestMsgStructure:
             "1 non-storage attachment root entry ignored",
         ]
 
-        mismatched = MsgBuilder().declared_counts(2, 2).build()
+        one_recipient = (
+            MsgBuilder.object()
+            .integer(0x0C15, 1)
+            .string(0x3001, "Bob")
+            .string(0x39FE, "bob@example.com")
+        )
+        mismatched = MsgBuilder().declared_counts(2, 2).recipient(0, one_recipient).build()
         msg = document_structure(data=mismatched).payload
-        assert msg.to == [] and msg.attachments == []
+        assert len(msg.to) == 1 and msg.attachments == []
         assert msg.entries_truncated is False
         assert msg.unreadable_parts == [
-            "declared 2 recipients but found 0 recipient storages",
+            "declared 2 recipients but found 1 recipient storage",
             "declared 2 attachments but found 0 attachment storages",
         ]
 

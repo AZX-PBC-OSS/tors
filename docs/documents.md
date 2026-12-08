@@ -140,10 +140,14 @@ The rules in brief:
   its container honestly: `"xls"` for OLE bytes, `"xlsx"` for a ZIP package,
   regardless of what the explicit name said.
 - `sniff(data)` answers the same content question standalone, over bytes alone
-  with no path: the mislabeled-download answer. It opens and parses the
-  container (anydoc's detection reads the ZIP/OLE package metadata; a 120 KiB
-  zip measured 267 MiB peak RSS to answer docx), so budget it like a parse,
-  not a marker scan. `None` is not an error: the content names no format.
+  with no path: the mislabeled-download answer. It inspects ZIP packages via
+  a bounded metadata-only preflight (central directory plus capped package
+  metadata streams, never inflating full document payloads) and walks OLE
+  container directory/FAT chains behind the pre-open 50,000-entry directory
+  guard before opening the container. `None` is not an error: it covers
+  unrecognized content (including signature-less text such as non-CSV prose or
+  JSON-lines), ZIP packages whose metadata exceeds the sniff caps, and OLE
+  containers rejected by the pre-open directory guard.
 - `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
@@ -331,9 +335,9 @@ No engine already in the dependency tree reads MS-OXMSG. Standalone
 third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
 LZFu), but `tors` ships its own bounded CFB/MAPI reader and LZFu/MELA
 decompressor so the engine directly owns its pre-open directory, per-stream,
-cumulative-read, and decompression bounds and the typed `MsgStructure` /
-`unreadable_parts` surface without trusting an unbounded downstream parser,
-while keeping the dependency graph minimal (`docs/dependencies.md`). Forced
+cumulative-read, and decompression limits and the typed `MsgStructure` /
+`unreadable_parts` surface without adding extra crate trees, keeping the
+dependency graph minimal (`docs/dependencies.md`). Forced
 third-party lanes (`backend="oxide"` / `"anydoc"`) are capability refusals,
 never silent fallbacks. See [Outlook messages](#outlook-messages-msg) below
 for the lane's scope and bounds.
@@ -407,9 +411,11 @@ sanitize it before rendering in a browser or webview.
 Resource bounds are the lane's own, enforced before and during the parse: the
 32 MiB input ceiling (the metered lanes' default, overridable with
 `max_bytes=`); a 50,000-entry CFB directory cap checked from the FAT before
-the container is materialized; `cfb`'s `Allocator::validate`, which rejects
-FAT/MiniFAT cycles and duplicate-pointee sector aliases when opening the
-container; per-stream ceilings (256 KiB for a metadata string, 2 MiB for a
+the container is materialized; `cfb`'s `Allocator::validate` and
+`MiniAllocator::validate`, which reject duplicate-pointee FAT and MiniFAT
+sector aliases when opening the container, alongside chain walking
+(`Chain::new`) and open-time duplicate DIFAT/directory-sector checks that
+reject cycles; per-stream ceilings (256 KiB for a metadata string, 2 MiB for a
 property table, 16 MiB for a body or RTF stream) and one cumulative
 stream-read budget of `min(max(4 × input, 8 MiB), 64 MiB)` across the whole
 parse capping total bytes read across streams as defence in depth; and a
@@ -813,7 +819,9 @@ The surface-wide laws:
   `MsgStructure.unreadable_parts` does the same for a message's
   independent metadata losses (an unassigned codepage, an unrepresentable
   FILETIME, a missing value or payload stream, a recipient without a
-  usable type), capped at 32; a resource-safety refusal fails the msg
+  usable type, a non-storage root entry carrying a collection prefix, or a
+  declared recipient/attachment count exceeding the storages found), capped
+  at 32; a resource-safety refusal fails the msg
   call instead of truncating, and its own list caps (2,048 recipients,
   2,048 attachments) raise `entries_truncated`.
 - **The office/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`

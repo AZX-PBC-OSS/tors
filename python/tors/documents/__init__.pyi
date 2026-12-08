@@ -918,12 +918,12 @@ def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what a
     content-sniffed ``to_markdown`` call (without an explicit ``format=``
     override) would resolve ``data`` to with no path and no extension.
-    ``None`` = not a document at all, an OLE container rejected by the
-    pre-open directory guard, or a guard-refused shape such as JSON-lines
-    (record lines the delimiter witness alone would claim as csv). ZIP
-    packages are inspected via bounded metadata reads and OLE containers
-    walk their directory/FAT chain behind a 50,000-entry guard before
-    opening. Runs GIL-free."""
+    ZIP packages are inspected via a bounded metadata-only preflight and
+    OLE containers walk their directory/FAT chain behind a pre-open
+    50,000-entry directory guard before opening. ``None`` covers
+    unrecognized content (including declined shapes such as JSON-lines),
+    ZIP packages whose metadata exceeds the sniff caps, and OLE containers
+    rejected by the pre-open directory guard. Runs GIL-free."""
 
 def pdf_classify(
     path: str | os.PathLike[str] | None = None,

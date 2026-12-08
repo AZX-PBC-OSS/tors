@@ -10051,20 +10051,21 @@ The standalone content-marker format detector: what a content-sniffed
 `to_markdown`/`to_text` call (without an explicit `format=` override) would
 resolve these bytes to from content alone, with no path and no extension: the
 PDF header, the RTF open group, OLE stream names, the ZIP package mimetype,
-the HTML document marker. `sniff` inspects ZIP packages via bounded central-
-directory metadata reads and walks OLE container directories/FAT chains behind
-a pre-open 50,000-entry guard before opening the container (an OLE container
-that fails that guard returns `None` from `sniff` and is refused by the same
-guard on `anydoc` and `msg` conversion). For valid containers, detection opens
-the package metadata before naming the format (a 120 KiB zip measured 267 MiB
-peak RSS when uncompressed on older detectors; budget accordingly when sniffing
-untrusted leading bytes). (It still has no async twin: the call is a single
-short native pass, and the thread hop plus the parse would price the awaitable
-spelling above its value; the sync call is the surface.)
+the HTML document marker. `sniff` inspects ZIP packages via a bounded
+metadata-only preflight (reading the central directory and capped package
+metadata streams without inflating full document payloads) and walks OLE
+container directory/FAT chains behind a pre-open 50,000-entry directory guard
+before opening the container (an OLE container that fails that guard returns
+`None` from `sniff` and is refused by the same guard on `anydoc` and `msg`
+conversion). It has no async twin: it is a single short, bounded native pass
+where a thread hop would cost more than the work itself, so the sync call is
+the surface.
 
-`None` is not an error: it is the answer "the content names no format", a
-signature-less text format such as CSV (name it via `format=` or let the extension),
-or not a document at all. The routing caller's mislabeled-download answer: the bytes'
+`None` is not an error: it covers unrecognized content (a signature-less text
+format whose extension or explicit `format=` is needed, a declined shape such
+as JSON-lines, or not a document at all), ZIP packages whose metadata exceeds
+the sniff caps, and OLE containers rejected by the pre-open directory guard.
+The routing caller's mislabeled-download answer: the bytes'
 verdict overrides any label the download carried. An Outlook message is a CFB
 container whose MAPI property table makes it one; the legacy `doc`/`xls`/`ppt`
 containers and encrypted OOXML packages share the OLE magic but not that table,

@@ -1141,7 +1141,7 @@ fn render(
         Engine::Anydoc => {
             if is_ole_container(&bytes) {
                 msg_impl::check_ole_directory(&bytes)
-                    .map_err(|err| Convert(format!("anydoc: {err}")))?;
+                    .map_err(|err| Convert(msg_impl::format_ole_guard_error(&err)))?;
             }
             match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
                 Ok(markdown) => Ok(Rendered::Whole {
@@ -10276,35 +10276,86 @@ mod tests {
 
     #[test]
     fn ole_directory_guard_refuses_amplified_fat_on_sniff_and_anydoc_conversion() {
+        let assert_neutral_ole_guard = |result: Result<Converted, DocumentError>, label: &str| {
+            let Err(DocumentError::Convert(msg)) = result else {
+                panic!("{label}: expected DocumentError::Convert, got {result:?}");
+            };
+            assert!(
+                msg.starts_with("OLE pre-open guard: "),
+                "{label}: expected neutral OLE pre-open guard prefix, got {msg:?}"
+            );
+            assert!(
+                !msg.contains("anydoc:") && !msg.contains("Outlook .msg") && !msg.contains("MAPI"),
+                "{label}: guard message must not blame anydoc or .msg/MAPI, got {msg:?}"
+            );
+        };
+
         let mut crafted = include_bytes!("../tests/legacy_corpus/t.doc").to_vec();
         // Patch num_fat_sectors (CFB header bytes 44..48) past the file's
         // sector count so the pre-open OLE directory guard rejects it.
         crafted[44..48].copy_from_slice(&10_000u32.to_le_bytes());
 
         assert_eq!(sniff(&crafted), None);
-
-        let explicit = to_markdown(crafted.clone(), None, Some("doc"), Backend::Auto, None);
-        assert!(
-            matches!(explicit, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
-            "explicit format=doc must fail the OLE directory guard: {explicit:?}"
+        assert_neutral_ole_guard(
+            to_markdown(crafted.clone(), None, Some("doc"), Backend::Auto, None),
+            "amplified FAT explicit format=doc",
+        );
+        assert_neutral_ole_guard(
+            to_markdown(
+                crafted.clone(),
+                Some("crafted.doc"),
+                None,
+                Backend::Auto,
+                None,
+            ),
+            "amplified FAT extension fallback",
+        );
+        assert_neutral_ole_guard(
+            to_text(crafted, Some("crafted.doc"), None, Backend::Auto, None),
+            "amplified FAT to_text extension fallback",
         );
 
-        let by_extension = to_markdown(
-            crafted.clone(),
-            Some("crafted.doc"),
-            None,
-            Backend::Auto,
-            None,
-        );
-        assert!(
-            matches!(by_extension, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
-            "extension fallback must fail the OLE directory guard: {by_extension:?}"
-        );
+        let valid_doc = include_bytes!("../tests/legacy_corpus/t.doc");
+        for prefix_len in [600usize, 900usize] {
+            let truncated = valid_doc[..prefix_len].to_vec();
+            assert_eq!(sniff(&truncated), None);
+            assert_neutral_ole_guard(
+                to_markdown(truncated.clone(), None, Some("doc"), Backend::Auto, None),
+                &format!("truncated {prefix_len}-byte .doc explicit format=doc"),
+            );
+            assert_neutral_ole_guard(
+                to_markdown(
+                    truncated.clone(),
+                    Some("truncated.doc"),
+                    None,
+                    Backend::Auto,
+                    None,
+                ),
+                &format!("truncated {prefix_len}-byte .doc extension fallback"),
+            );
+            assert_neutral_ole_guard(
+                to_text(truncated, Some("truncated.doc"), None, Backend::Auto, None),
+                &format!("truncated {prefix_len}-byte .doc to_text extension fallback"),
+            );
+        }
 
-        let text_by_extension = to_text(crafted, Some("crafted.doc"), None, Backend::Auto, None);
-        assert!(
-            matches!(text_by_extension, Err(DocumentError::Convert(ref msg)) if msg.starts_with("anydoc: ")),
-            "to_text extension fallback must fail the OLE directory guard: {text_by_extension:?}"
+        let mut bad_version = valid_doc.to_vec();
+        // Patch CFB major version (header bytes 26..28) to unsupported version 5.
+        bad_version[26..28].copy_from_slice(&5u16.to_le_bytes());
+        assert_eq!(sniff(&bad_version), None);
+        assert_neutral_ole_guard(
+            to_markdown(bad_version.clone(), None, Some("doc"), Backend::Auto, None),
+            "unsupported CFB major version explicit format=doc",
+        );
+        assert_neutral_ole_guard(
+            to_markdown(
+                bad_version,
+                Some("bad-version.doc"),
+                None,
+                Backend::Auto,
+                None,
+            ),
+            "unsupported CFB major version extension fallback",
         );
     }
 
