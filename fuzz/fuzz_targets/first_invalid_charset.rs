@@ -24,11 +24,10 @@ fuzz_target!(|data: &[u8]| {
         3 => (words[0], Some(words[1]), vec![words[2]]),
         _ => (words[0], Some(words[1]), vec![words[2], words[3]]),
     };
-    let items_ref: Vec<&str> = items.iter().copied().collect();
-    let verdict = scan_first_invalid(&items_ref, first, rest);
+    let verdict = scan_first_invalid(&items, first, rest);
 
     // The answer cross-checks the single-item question item by item.
-    for (idx, item) in items_ref.iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         let alone = scan_first_invalid(std::slice::from_ref(item), first, rest);
         match (&verdict, &alone) {
             (FirstInvalid::Clean, FirstInvalid::Clean) => {}
@@ -48,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     // The first-invalid INDEX: the items before the named one are valid
     // alone (the scan's own monotonicity contract).
     if let FirstInvalid::Offender { item: bad, .. } = &verdict {
-        for (idx, item) in items_ref.iter().enumerate().take(*bad) {
+        for (idx, item) in items.iter().enumerate().take(*bad) {
             assert!(
                 matches!(
                     scan_first_invalid(std::slice::from_ref(item), first, rest),

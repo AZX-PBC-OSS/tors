@@ -61,7 +61,7 @@ fn ascii_set(raw: &str) -> Charset {
 }
 
 fn named_charset(raw: &str, pick: u8) -> Charset {
-    if pick % 3 == 0 {
+    if pick.is_multiple_of(3) {
         ascii_set(raw)
     } else {
         let name = Charset::NAMES[pick as usize % Charset::NAMES.len()];
@@ -260,7 +260,7 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
     };
     spec.priority = i16::from(case.priority);
     spec.stage = case.stage % 4;
-    spec.validator = if case.validator % 4 == 0 {
+    spec.validator = if case.validator.is_multiple_of(4) {
         None
     } else {
         Some(

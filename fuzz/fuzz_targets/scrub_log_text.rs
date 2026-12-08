@@ -72,7 +72,7 @@ fuzz_target!(|s: &str| {
     let secret = format!(
         "{}{}",
         "s3cret",
-        &s.chars()
+        s.chars()
             .filter(char::is_ascii_alphanumeric)
             .take(24)
             .collect::<String>()

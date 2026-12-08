@@ -167,18 +167,16 @@ jobs:
         # `make lint` runs this same line locally.
         run: cargo clippy --locked --all-targets --manifest-path tors-wasm/Cargo.toml -- -D warnings
 
-      - name: Cargo check (fuzz crate)
-        # Placed after clippy so fast clippy failures surface first on a cold
-        # fuzz cache. The fuzz crate's binaries — including the two
-        # pdf_oxide-excluded harnesses (documents_markdown, documents_inspect)
-        # that no fuzz run list ever executes — must stay type-checked against
-        # tors-core on every PR. Running on this stable-toolchain lint job (not
+      - name: Cargo clippy (fuzz crate)
+        # Placed after the workspace/documents/wasm clippy passes so fast
+        # core failures surface first on a cold fuzz cache. The fuzz crate's
+        # targets — including the two pdf_oxide-excluded harnesses
+        # (documents_markdown, documents_inspect) that no fuzz run list ever
+        # executes — stay type-checked and clippy-clean against tors-core on
+        # every PR. Running on this stable-toolchain lint job (not
         # fuzz-smoke's nightly) keeps local `make lint` and CI equivalent and
-        # constrains fuzz target syntax to stable Rust; it uses `cargo check`
-        # rather than `clippy -D warnings` because fuzz/ carries pre-existing
-        # stylistic clippy diagnostics (bringing it to parity is a separate
-        # bounded change over the affected targets).
-        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+        # constrains fuzz target syntax to stable Rust.
+        run: cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
 
       - name: Cargo deny (licenses, advisories, bans, sources)
         # The repo-wide, permanent licensing gate (spec v0.4 item 6): the

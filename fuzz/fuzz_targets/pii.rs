@@ -470,7 +470,7 @@ enum TailClass {
 /// head glued to lowercase tail material is a shorter, non-matching
 /// head — the scanner's own maximal-run spelling).
 fn is_aws_tail_char(c: char) -> bool {
-    c.is_ascii_digit() || matches!(c, 'A'..='Z')
+    c.is_ascii_digit() || c.is_ascii_uppercase()
 }
 
 /// The Azure tail alphabet `[A-Za-z0-9+/=]`: the connection-string
@@ -879,7 +879,7 @@ fn email_match_at(chars: &[char], start: usize) -> Option<usize> {
             while j < run.len() && run[j].is_ascii_alphabetic() {
                 j += 1;
             }
-            if j - len - 1 >= 2 {
+            if j - len > 2 {
                 return Some(run_start + j);
             }
         }

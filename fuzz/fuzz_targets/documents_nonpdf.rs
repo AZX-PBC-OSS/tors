@@ -187,10 +187,9 @@ fuzz_target!(|input: Input| {
         let opts = StructureOptions::default();
         if let Ok(report) =
             document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts)
+            && let StructurePayload::Xlsx(xlsx) = report.payload
         {
-            if let StructurePayload::Xlsx(xlsx) = report.payload {
-                assert_xlsx_structure_contract(&xlsx);
-            }
+            assert_xlsx_structure_contract(&xlsx);
         }
     }
 

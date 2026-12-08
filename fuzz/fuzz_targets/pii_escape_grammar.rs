@@ -171,7 +171,7 @@ enum TailClass {
 fn tail_run_end(chars: &[char], at: usize, class: TailClass) -> usize {
     tail_run_until(chars, at, |c| match class {
         TailClass::Key => is_key_tail_char(c),
-        TailClass::Aws => c.is_ascii_digit() || matches!(c, 'A'..='Z'),
+        TailClass::Aws => c.is_ascii_digit() || c.is_ascii_uppercase(),
         TailClass::Azure => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='),
         TailClass::Whsec => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'),
         TailClass::Alnum => c.is_ascii_alphanumeric(),
