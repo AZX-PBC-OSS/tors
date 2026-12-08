@@ -9637,7 +9637,8 @@ a `Format` member; `sniff` returns `Format | None`. The rules live native; the t
 view adds typing only, never a second copy of a rule.
 
 **One page convention, everywhere**: every page number this surface names is a 0-based
-index: `pages=`, `PdfClassification.pages_needing_ocr`, `pdf_extract`'s list positions,
+index: `pages=`, `PdfClassification.pages_needing_ocr`,
+`PageClassification.page_index`, `pdf_extract`'s list positions,
 and `NeedsOcrError.pages`. anydoc internally reports 1-based page numbers; the core
 re-bases its list once, at the seam where the engine's answer crosses into this API, so
 a caller routing pages to OCR never has to remember which list carries which convention
@@ -10575,24 +10576,37 @@ def pdf_classify(
 ) -> PdfClassification: ...
 ```
 
-The cheap text-vs-image preflight over a PDF: no content conversion, no OCR,
-no rasterization. The answer to "does this PDF have a text layer, or is it an image
-we can do nothing with locally", as a `PdfClassification` (below): every page's
-`PageKind` verdict, the pages needing OCR, and the two derived routing booleans.
+The text-vs-image preflight over a PDF: no content conversion, no OCR,
+no page rasterization (note that `pdf_oxide`'s `gather_page_signals` inspects
+embedded images to measure image coverage and codec signals). The answer to
+"does this PDF have a text layer, or does it need OCR", as a `PdfClassification`
+(below): every page's `PageKind` verdict, the pages needing OCR, the two derived
+routing booleans, and per-page inspection signals via `.pages`.
 Encrypted documents fail closed on every entry (`ValueError` at open, pdf_oxide's
 security rule: a security state is never masked as "all pages empty" — the one
 carve-out is `pdf_security`, which reports the state instead of raising);
-`password=` unlocks one. `backend=`/`max_bytes=` follow the family's shared lane
+`password=` unlocks one. Errors returned by `classify_page` (such as a missing
+`/MediaBox`, a corrupt/null page object, or a `/Count` exceeding the `/Kids`
+tree) also fail closed with a `ValueError` (or `OSError` on I/O errors) naming
+the 0-based page index
+(unlike `classify_document`'s blanket downgrade to `"empty"`). Image or content
+decode failures swallowed inside `pdf_oxide 0.3.78`'s best-effort
+`gather_page_signals` (`extract_images(page).unwrap_or_default()` /
+`extract_images_filtered`) do not return an error from `classify_page` and can
+still classify a damaged scanned page as `"empty"` with `image_area_ratio == 0.0`,
+omitting it from `pages_needing_ocr`. `backend=`/`max_bytes=` follow the family's shared lane
 note in the [`pdf_extract`](#torsdocumentspdf_extract) section above: auto/oxide
 run pdf_oxide byte-identically, `backend="anydoc"` the capability refusal
 (per-page classification; that engine's only per-page knowledge is the binary
 needs-OCR refusal), an explicit budget binding pre-read.
 
 `PageKind` is the per-page vocabulary: `"text"` (a native text layer), `"scanned"`
-(image-dominated: OCR the page), `"image_text"` (hybrid), `"mixed"`, or `"empty"`.
+(image-dominated: OCR the page), `"image_text"` (hybrid: native text plus image
+regions), `"mixed"`, or `"empty"`.
 **`"empty"` is distinct from `"scanned"`**, and the distinction is the point: a blank
 page is neither extractable nor an image to recover (not an error, not OCR work),
-so `pages_needing_ocr` deliberately excludes it. `has_text` is true when at least one
+so `pages_needing_ocr` deliberately excludes it while including `"scanned"`,
+`"image_text"`, and `"mixed"` pages. `has_text` is true when at least one
 page is `text`/`image_text`/`mixed` (extraction will yield something); `image_only` is
 true when every page is `scanned` and there is at least one page (route the whole
 document to an OCR stage).
@@ -11059,11 +11073,54 @@ The `page_text_chars` classes, exposed directly; `==` is structural.
 
 The `pdf_classify` result: the preflight's answer with the routing rules derived
 exactly once (the `has_text`/`image_only` rules live in the native getters; the typed
-view adds typing only). Attributes: `page_count: int`, `page_kinds: list[PageKind]`
-(every page's verdict, page order), `pages_needing_ocr: list[int]` (the 0-based
-indices of the image-only pages: empty for a born-digital document, every page for a
-scan, the difference for a mixed one), `has_text: bool`, `image_only: bool`. The
-`repr` is the construction shape shown above.
+view adds typing only) and per-page inspection signals exposed lazily via `pages`.
+Attributes: `page_count: int`, `page_kinds: list[PageKind]` (every page's verdict,
+page order), `pages_needing_ocr: list[int]` (the 0-based indices of pages needing OCR:
+`"scanned"`, `"image_text"`, and `"mixed"` pages — empty for a born-digital document,
+every page for a scan, the difference for a mixed one; `"empty"` blank pages are
+excluded), `has_text: bool`, `image_only: bool`, and
+`pages: list[PageClassification]` (per-page verdicts and supporting signals in 0-based
+page order, materialized lazily as a fresh list on each access; bind `pages = cls.pages`
+once before indexed access in a loop to avoid repeated O(N) materialization). The `repr` is the
+construction shape shown above.
+
+## `tors.documents.PageClassification`
+
+One page's `pdf_classify` verdict and supporting inspection signals
+(`PdfClassification.pages[]`). Exposed directly as a native read-only pyclass
+(lazily materialized as a fresh list on each `.pages` access, avoiding eager per-page
+marshalling under the GIL); `==` is structural across all nine fields. Signal values
+reflect `pdf_oxide`'s best-effort `gather_page_signals` pass (`text_char_count` is the
+Unicode scalar count `s.text.chars().count()` of non-artifact native text, and
+`gather_page_signals` inspects embedded images to compute `image_area_ratio`; image or
+content decode failures swallowed inside `pdf_oxide 0.3.78`'s best-effort
+`gather_page_signals` can still classify a damaged scanned page as `"empty"` with
+`image_area_ratio == 0.0` and omit it from `pages_needing_ocr`).
+
+Attributes:
+
+- `page_index: int` — 0-based page index.
+- `kind: str` — per-page verdict string (`"text"`, `"scanned"`, `"image_text"`,
+  `"mixed"`, or `"empty"`), comparing equal to `PageKind` enum members.
+- `reason: Literal["ok", "native_text_high_confidence", "no_text_layer_present",
+  "text_layer_below_threshold", "glyph_mapping_missing",
+  "encrypted_no_extract_permission", "image_table_reconstructed",
+  "image_table_no_structure", "chart_not_transcribed",
+  "ocr_requested_but_unavailable", "ocr_low_confidence_fallback", "empty",
+  "unrecognized"]` —
+  machine-readable diagnostic reason for the verdict (frozen `snake_case` token
+  from the closed 13-value diagnostic vocabulary; `"unrecognized"` degrades an
+  unknown future upstream diagnostic reason without failing document routing).
+- `text_char_count: int` — non-artifact Unicode scalar count from the native text layer.
+- `text_area_ratio: float` — clamped `[0.0, 1.0]` ratio of native text-box area to
+  page area.
+- `image_area_ratio: float` — clamped `[0.0, 1.0]` ratio of summed CTM-transformed
+  image area to page area.
+- `invisible_text_ratio: float` — ratio `[0.0, 1.0]` of text-showing bytes drawn under
+  PDF rendering mode `3 Tr` (invisible OCR-sidecar text) to all text-showing bytes.
+- `garbled_ratio: float` — ratio `[0.0, 1.0]` of replacement (`U+FFFD`), control, and
+  private-use characters to total extracted text characters.
+- `vector_path_count: int` — count of painted vector paths on the page.
 
 ## `tors.documents.PdfSecurity`
 

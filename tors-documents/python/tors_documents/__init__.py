@@ -53,6 +53,7 @@ from tors_documents._tors_documents import (
     MsgStructure,
     NeedsOcrError,
     PageCharsData,
+    PageClassification,
     PageGeometry,
     PageImageEntry,
     PageImagesData,
@@ -134,6 +135,7 @@ __all__ = [
     "MsgStructure",
     "NeedsOcrError",
     "PageCharsData",
+    "PageClassification",
     "PageGeometry",
     "PageImageEntry",
     "PageImagesData",
@@ -451,14 +453,22 @@ def pdf_classify(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
 ) -> PdfClassification:
-    """The cheap text-vs-image preflight (the full contract is the native
-    function's docstring), as the typed view. ``path`` or ``data=``;
-    ``password=`` for an encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"``
-    (the pdf_oxide lane, byte-identical; ``"anydoc"`` is refused: its PDF
-    surface is the ``to_markdown``/``to_text`` conversion pair); an explicit
-    ``max_bytes=`` binds before the read, ``None`` reads the pdf lane
-    under the finite 512 MiB backstop (a memory-safety floor, raised with
-    an explicit ``max_bytes=``)."""
+    """The text-vs-image preflight (the full contract is the native
+    function's docstring), as the typed view: no content conversion, no OCR,
+    no page rasterization (``pdf_oxide``'s ``gather_page_signals`` inspects
+    embedded images to measure image coverage). Encrypted documents and errors
+    returned by ``classify_page`` fail closed (``ValueError``, or ``OSError``
+    on I/O errors), while image or
+    content decode failures swallowed inside ``pdf_oxide 0.3.78``'s best-effort
+    ``gather_page_signals`` can still classify a damaged scanned page as
+    ``"empty"`` with ``image_area_ratio == 0.0`` and omit it from
+    ``pages_needing_ocr``. ``path`` or ``data=``; ``password=`` for an
+    encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane,
+    byte-identical; ``"anydoc"`` is refused: its PDF surface is the
+    ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
+    binds before the read, ``None`` reads the pdf lane under the finite
+    512 MiB backstop (a memory-safety floor, raised with an explicit
+    ``max_bytes=``)."""
     return PdfClassification(
         _native_pdf_classify(_coerce_path(path), data, password, backend, max_bytes)
     )
@@ -992,8 +1002,9 @@ class PdfClassification:
 
     @property
     def pages_needing_ocr(self) -> list[int]:
-        """The 0-based indices of image-only pages (blank pages are
-        deliberately not listed; they are ``PageKind.EMPTY``)."""
+        """The 0-based indices of pages needing OCR (``PageKind.SCANNED``,
+        ``PageKind.IMAGE_TEXT``, and ``PageKind.MIXED``; blank pages are
+        deliberately not listed because they are ``PageKind.EMPTY``)."""
         return list(self._inner.pages_needing_ocr)
 
     @property
@@ -1003,8 +1014,16 @@ class PdfClassification:
 
     @property
     def image_only(self) -> bool:
-        """Every page is image-only: route the document to an OCR stage."""
+        """Every page is ``PageKind.SCANNED``: route the document to an OCR stage."""
         return self._inner.image_only
+
+    @property
+    def pages(self) -> list[PageClassification]:
+        """Per-page classification verdicts and supporting inspection signals
+        in 0-based page order (materialized lazily as a fresh list on each
+        access; bind ``pages = cls.pages`` once before indexed access in a loop
+        to avoid repeated O(N) materialization)."""
+        return self._inner.pages
 
     def __repr__(self) -> str:
         return (

@@ -52,7 +52,7 @@ fmt, markdown = tors.documents.to_markdown("report.docx")
 cls = tors.documents.pdf_classify("incoming.pdf")
 if cls.image_only:
     route_to_ocr("incoming.pdf")  # every page is a scan: nothing local can read it
-elif cls.pages_needing_ocr:  # 0-based indices of the image-only pages
+elif cls.pages_needing_ocr:  # 0-based indices of scanned / image_text / mixed pages
     ocr_pages("incoming.pdf", cls.pages_needing_ocr)
 
 try:
@@ -152,13 +152,28 @@ The rules in brief:
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
   caller's decision.
-- `pdf_classify` is the cheap text-vs-image preflight: `PdfClassification`
-  carries `.page_count`, `.page_kinds` (per page: `"text"`, `"scanned"`,
-  `"image_text"`, `"mixed"`, or `"empty"`; a blank page is a different thing
-  from a scan), `.pages_needing_ocr` (the 0-based indices of image-only pages,
-  excluding blanks), and the derived `.has_text` / `.image_only`. Encrypted
-  documents fail closed on every entry (`ValueError` without `password=`;
-  the carve-out is `pdf_security`, which reports state instead — below).
+- `pdf_classify` is the text-vs-image preflight (no content conversion, no OCR,
+  no page rasterization; `pdf_oxide`'s `gather_page_signals` inspects embedded
+  images to compute coverage): `PdfClassification` carries `.page_count`,
+  `.page_kinds` (per page: `"text"`, `"scanned"`, `"image_text"`, `"mixed"`, or
+  `"empty"`; a blank page is a different thing from a scan),
+  `.pages_needing_ocr` (the 0-based indices of `"scanned"`, `"image_text"`, and
+  `"mixed"` pages, excluding blanks), `.pages` (lazy per-page
+  `PageClassification` verdicts and best-effort inspection signals: `reason`,
+  `text_char_count`, `text_area_ratio`, `image_area_ratio`,
+  `invisible_text_ratio`, `garbled_ratio`, `vector_path_count`, returning a
+  fresh list on each access), and the derived `.has_text` / `.image_only`.
+  Encrypted documents and errors returned by `classify_page` (such as a missing
+  `/MediaBox`, a corrupt/null page object, or a truncated `/Kids` tree) fail
+  closed with `ValueError` (or `OSError` on I/O errors; naming the 0-based page
+  index on per-page failures;
+  the encryption carve-out is `pdf_security`, which reports state instead —
+  below). Image or content decode failures swallowed inside `pdf_oxide
+  0.3.78`'s best-effort `gather_page_signals`
+  (`extract_images(page).unwrap_or_default()` / `extract_images_filtered`) do
+  not return an error from `classify_page` and can still classify a damaged
+  scanned page as `"empty"` with `image_area_ratio == 0.0`, omitting it from
+  `pages_needing_ocr`.
 - `pdf_page_labels` returns the page label a reader displays, per page
   (`"i"`, `"A-1"`, `"12"`): the ISO 32000 §12.4.2 numbering tree. `None` means
   the page declares no label (no tree, or before the tree's first range) — the

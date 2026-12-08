@@ -67,8 +67,10 @@ else:
         HtmlStructure,
         ImageBox,
         MsgStructure,
+        PageClassification,
         PageLayout,
         PageTables,
+        PdfClassification,
         Row,
         Table,
         TextLine,
@@ -77,6 +79,7 @@ else:
         XlsxStructure,
         document_structure,
         page_geometry,
+        pdf_classify,
     )
     from tors_documents import aio as payload_aio
 
@@ -794,3 +797,75 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         for field in field_lists[type(instance).__name__]:
             with pytest.raises(AttributeError):
                 setattr(instance, field, None)
+
+
+def test_pdf_classification_and_page_classification_carry_read_only_fields() -> None:
+    """``PdfClassification`` and ``PageClassification`` declare exact read-only
+    property sets in both package stubs and match the live classes (rejecting
+    attribute assignment)."""
+    from documents import generate_pdf_mixed
+
+    field_lists = {
+        "PdfClassification": [
+            "page_count",
+            "page_kinds",
+            "pages_needing_ocr",
+            "has_text",
+            "image_only",
+            "pages",
+        ],
+        "PageClassification": [
+            "page_index",
+            "kind",
+            "reason",
+            "text_char_count",
+            "text_area_ratio",
+            "image_area_ratio",
+            "invisible_text_ratio",
+            "garbled_ratio",
+            "vector_path_count",
+        ],
+    }
+    for stub in (_PAYLOAD_STUB, _SHIM_STUB):
+        for name, fields in field_lists.items():
+            node = _stub_class(stub, name)
+            properties: set[str] = set()
+            setters: set[str] = set()
+            assignments: list[str] = []
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decorators = stmt.decorator_list
+                    if any(
+                        isinstance(dec, ast.Attribute) and dec.attr == "setter"
+                        for dec in decorators
+                    ):
+                        setters.add(stmt.name)
+                    elif any(
+                        isinstance(dec, ast.Name) and dec.id == "property" for dec in decorators
+                    ):
+                        properties.add(stmt.name)
+                elif isinstance(stmt, ast.AnnAssign):
+                    assignments.append(stmt.target.id)
+            assert properties == set(fields), f"{stub}: {name} property set drifted: {properties}"
+            assert not setters, f"{stub}: {name} grew a setter: {setters}"
+            assert not assignments, f"{stub}: {name} has a writable attribute: {assignments}"
+
+    cls = pdf_classify(data=generate_pdf_mixed())
+    assert isinstance(cls, PdfClassification)
+    assert len(cls.pages) == cls.page_count
+    page = cls.pages[0]
+    assert isinstance(page, PageClassification)
+
+    live_pdf_cls = {n for n in vars(PdfClassification) if not n.startswith("_")}
+    assert live_pdf_cls == set(field_lists["PdfClassification"])
+    live_page_cls = {n for n in vars(PageClassification) if not n.startswith("_")}
+    assert live_page_cls == set(field_lists["PageClassification"])
+
+    for field in field_lists["PdfClassification"]:
+        getattr(cls, field)
+        with pytest.raises(AttributeError):
+            setattr(cls, field, None)
+    for field in field_lists["PageClassification"]:
+        getattr(page, field)
+        with pytest.raises(AttributeError):
+            setattr(page, field, None)

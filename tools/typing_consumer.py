@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal, assert_never
 
 import tors
 import tors.aio
@@ -142,6 +143,59 @@ pdf_page = (
 page_strings: list[str] = tors.documents.pdf_page_markdown(data=pdf_page)
 assert len(page_strings) == 1 and "Page one" in page_strings[0]
 
+# Per-page PDF classification evidence (sync and async): PdfClassification.pages
+# returns native PageClassification entries with typed read-only fields.
+classification: tors.documents.PdfClassification = tors.documents.pdf_classify(data=pdf_page)
+classified_pages: list[tors.documents.PageClassification] = classification.pages
+assert len(classified_pages) == classification.page_count == 1
+first_classified: tors.documents.PageClassification = classified_pages[0]
+classified_idx: int = first_classified.page_index
+classified_kind: str = first_classified.kind
+classified_reason: Literal[
+    "ok",
+    "native_text_high_confidence",
+    "no_text_layer_present",
+    "text_layer_below_threshold",
+    "glyph_mapping_missing",
+    "encrypted_no_extract_permission",
+    "image_table_reconstructed",
+    "image_table_no_structure",
+    "chart_not_transcribed",
+    "ocr_requested_but_unavailable",
+    "ocr_low_confidence_fallback",
+    "empty",
+    "unrecognized",
+] = first_classified.reason
+classified_chars: int = first_classified.text_char_count
+classified_text_area: float = first_classified.text_area_ratio
+classified_image_area: float = first_classified.image_area_ratio
+classified_invisible: float = first_classified.invisible_text_ratio
+classified_garbled: float = first_classified.garbled_ratio
+classified_paths: int = first_classified.vector_path_count
+assert classified_idx == 0
+assert classified_kind == tors.documents.PageKind.TEXT
+match classified_reason:
+    case (
+        "ok"
+        | "native_text_high_confidence"
+        | "no_text_layer_present"
+        | "text_layer_below_threshold"
+        | "glyph_mapping_missing"
+        | "encrypted_no_extract_permission"
+        | "image_table_reconstructed"
+        | "image_table_no_structure"
+        | "chart_not_transcribed"
+        | "ocr_requested_but_unavailable"
+        | "ocr_low_confidence_fallback"
+        | "empty"
+        | "unrecognized"
+    ):
+        pass
+    case _:
+        assert_never(classified_reason)
+assert classified_chars > 0 and classified_text_area >= 0.0 and classified_image_area == 0.0
+assert classified_invisible == 0.0 and classified_garbled == 0.0 and classified_paths >= 0
+
 # Every `pages=` union arm and optional keyword, on the 1-page fixture:
 # (0, 1) is a half-open range selecting page 0, so every arm yields the
 # same single-page list.
@@ -217,6 +271,12 @@ async def _consume_aio() -> None:
 
     aio_page_strings: list[str] = await tors.documents.aio.pdf_page_markdown(data=pdf_page)
     assert aio_page_strings == page_strings
+
+    aio_classification: tors.documents.PdfClassification = await tors.documents.aio.pdf_classify(
+        data=pdf_page
+    )
+    aio_classified_pages: list[tors.documents.PageClassification] = aio_classification.pages
+    assert aio_classified_pages == classified_pages
 
     # The remaining `pages=` arms and optional keywords, mirroring the sync
     # consumer above.

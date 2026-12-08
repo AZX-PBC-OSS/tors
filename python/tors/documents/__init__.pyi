@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from enum import StrEnum
+from typing import Literal
 
 __version__: str
 """The payload wheel's version, re-exported from ``tors_documents``: the
@@ -101,10 +102,78 @@ class NeedsOcrError(ValueError):
     ``pages=`` and ``pages_needing_ocr``."""
     page_count: int
 
+class PageClassification:
+    """One page's ``pdf_classify`` verdict and supporting inspection signals:
+    the native pyclass returned by ``PdfClassification.pages`` (exposed
+    directly, lazily materialized as a fresh list on each ``.pages`` access;
+    ``==`` is structural across all nine fields).
+
+    Signal fields reflect ``pdf_oxide``'s best-effort ``gather_page_signals``
+    pass: ``text_char_count`` is the Unicode scalar count of non-artifact
+    native text, and ``gather_page_signals`` inspects embedded images to
+    compute ``image_area_ratio``. Image or content decode failures swallowed
+    inside ``pdf_oxide 0.3.78``'s best-effort ``gather_page_signals``
+    (``extract_images(page).unwrap_or_default()`` / ``extract_images_filtered``)
+    can still classify a damaged scanned page as ``"empty"`` with
+    ``image_area_ratio == 0.0`` and omit it from ``pages_needing_ocr``."""
+    @property
+    def page_index(self) -> int:
+        """The 0-based page index."""
+    @property
+    def kind(self) -> str:
+        """Per-page verdict string (``"text"``, ``"scanned"``,
+        ``"image_text"``, ``"mixed"``, or ``"empty"``), comparing equal to
+        ``PageKind`` enum members."""
+    @property
+    def reason(
+        self,
+    ) -> Literal[
+        "ok",
+        "native_text_high_confidence",
+        "no_text_layer_present",
+        "text_layer_below_threshold",
+        "glyph_mapping_missing",
+        "encrypted_no_extract_permission",
+        "image_table_reconstructed",
+        "image_table_no_structure",
+        "chart_not_transcribed",
+        "ocr_requested_but_unavailable",
+        "ocr_low_confidence_fallback",
+        "empty",
+        "unrecognized",
+    ]:
+        """Machine-readable diagnostic reason for the verdict (frozen
+        ``snake_case`` token from the closed 13-value diagnostic vocabulary,
+        e.g. ``"native_text_high_confidence"``; ``"unrecognized"`` for any
+        unknown future upstream diagnostic reason)."""
+    @property
+    def text_char_count(self) -> int:
+        """Non-artifact Unicode scalar count from the native text layer."""
+    @property
+    def text_area_ratio(self) -> float:
+        """Clamped ``[0.0, 1.0]`` ratio of native text-box area to page area."""
+    @property
+    def image_area_ratio(self) -> float:
+        """Clamped ``[0.0, 1.0]`` ratio of summed CTM-transformed image area
+        to page area."""
+    @property
+    def invisible_text_ratio(self) -> float:
+        """Ratio ``[0.0, 1.0]`` of text-showing bytes drawn under PDF text
+        rendering mode ``3 Tr`` (invisible OCR-sidecar text) to all
+        text-showing bytes."""
+    @property
+    def garbled_ratio(self) -> float:
+        """Ratio ``[0.0, 1.0]`` of replacement (``U+FFFD``), control, and
+        private-use characters to total extracted text characters."""
+    @property
+    def vector_path_count(self) -> int:
+        """Count of painted vector paths on the page."""
+
 class PdfClassification:
     """The ``pdf_classify`` result: the text-vs-image preflight's answer,
     with the routing rules (``has_text``/``image_only``) derived in the
-    native getters, exactly once."""
+    native getters, exactly once, and per-page inspection signals exposed
+    lazily via ``pages``."""
     @property
     def page_count(self) -> int:
         """Pages in the document."""
@@ -113,16 +182,23 @@ class PdfClassification:
         """Every page's verdict, page order."""
     @property
     def pages_needing_ocr(self) -> list[int]:
-        """The 0-based indices of image-only pages (blank pages are
-        deliberately not listed; they are ``PageKind.EMPTY``)."""
+        """The 0-based indices of pages needing OCR (``PageKind.SCANNED``,
+        ``PageKind.IMAGE_TEXT``, and ``PageKind.MIXED``; blank pages are
+        deliberately not listed because they are ``PageKind.EMPTY``)."""
     @property
     def has_text(self) -> bool:
         """At least one page carries a text layer: extraction will yield
         something."""
     @property
     def image_only(self) -> bool:
-        """Every page is image-only: nothing local can read this
+        """Every page is ``PageKind.SCANNED``: nothing local can read this
         document; route it to an OCR stage."""
+    @property
+    def pages(self) -> list[PageClassification]:
+        """Per-page classification verdicts and supporting inspection signals
+        in 0-based page order (materialized lazily as a fresh list on each
+        access; bind ``pages = cls.pages`` once before indexed access in a loop
+        to avoid repeated O(N) materialization)."""
 
 class HtmlExtractResult:
     """One ``html_extract`` answer: the document's own ``<title>`` text
@@ -940,15 +1016,21 @@ def pdf_classify(
     backend: Backend | str = ...,
     max_bytes: int | None = None,
 ) -> PdfClassification:
-    """The cheap text-vs-image preflight over an open PDF: no content
-    conversion, no OCR, no rasterization. Encrypted documents fail closed
-    (``ValueError``). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
-    lane; ``"anydoc"`` is a capability refusal: its PDF surface is the
-    ``to_markdown``/``to_text`` conversion pair); an explicit
-    ``max_bytes=`` binds before the read, ``None`` leaves the lane
-    unmetered. Runs GIL-free. ⚠ A malformed PDF can crash the process
-    (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox
-    untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    """The text-vs-image preflight over an open PDF: no content conversion,
+    no OCR, no page rasterization (``pdf_oxide``'s ``gather_page_signals``
+    inspects embedded images to measure image coverage). Encrypted documents
+    and errors returned by ``classify_page`` fail closed (``ValueError``, or
+    ``OSError`` on I/O errors),
+    while image or content decode failures swallowed inside ``pdf_oxide
+    0.3.78``'s best-effort ``gather_page_signals`` can still classify a
+    damaged scanned page as ``"empty"`` with ``image_area_ratio == 0.0`` and
+    omit it from ``pages_needing_ocr``. ``backend=`` is ``"auto"``/``"oxide"``
+    (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: its PDF surface
+    is the ``to_markdown``/``to_text`` conversion pair); an explicit
+    ``max_bytes=`` binds before the read, ``None`` leaves the lane unmetered.
+    Runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable native
+    stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
+    (docs/documents.md, SECURITY.md)."""
 
 def pdf_extract(
     path: str | os.PathLike[str] | None = None,

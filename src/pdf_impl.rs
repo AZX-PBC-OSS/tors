@@ -36,9 +36,10 @@
 //! ("does this page carry a text layer at all") to route scanned PDFs to OCR
 //! instead of indexing them as empty, and (b) the document's IR for
 //! chunking/embedding. For (a), `extract_text(page)` is pdf_oxide's per-page
-//! plain-text surface (glyph-walk assembly), and `classify_document()` is
-//! the cheap whole-document preflight (no OCR, no rasterization) that names
-//! the image-only pages outright. For (b), `to_markdown` per page (joined
+//! plain-text surface (glyph-walk assembly), and per-page `classify_page(page)`
+//! is the text-vs-image preflight (no OCR, no page rasterization; fails closed
+//! on errors returned by `classify_page`) that names pages needing OCR and
+//! exposes per-page classification signals. For (b), `to_markdown` per page (joined
 //! with [`PAGE_SEPARATOR`], byte-identical to `to_markdown_all`) with default
 //! `ConversionOptions`: measured to be the structure-preserving choice:
 //! heading detection on, images off (no base64 bloat in IR),
@@ -204,19 +205,19 @@ impl PageKind {
         }
     }
 
-    fn from_engine(kind: pdf_oxide::extractors::auto::PageKind) -> PageKind {
+    /// Map `pdf_oxide`'s `#[non_exhaustive]` `PageKind` into this seam's
+    /// vocabulary, failing closed on any unrecognized future variant instead
+    /// of silently degrading it to [`PageKind::Empty`].
+    fn try_from_engine(kind: pdf_oxide::extractors::auto::PageKind) -> Result<PageKind, PdfError> {
         match kind {
-            pdf_oxide::extractors::auto::PageKind::TextLayer => PageKind::TextLayer,
-            pdf_oxide::extractors::auto::PageKind::Scanned => PageKind::Scanned,
-            pdf_oxide::extractors::auto::PageKind::ImageText => PageKind::ImageText,
-            pdf_oxide::extractors::auto::PageKind::Mixed => PageKind::Mixed,
-            pdf_oxide::extractors::auto::PageKind::Empty => PageKind::Empty,
-            // pdf_oxide's PageKind is #[non_exhaustive]: a future kind maps
-            // conservatively: no text claimed (has_text stays false) and
-            // no OCR fabricated (the OCR list comes from pdf_oxide's own
-            // classify_document, never derived here), which is exactly the
-            // Empty verdict's contract: neither extract nor OCR.
-            _ => PageKind::Empty,
+            pdf_oxide::extractors::auto::PageKind::TextLayer => Ok(PageKind::TextLayer),
+            pdf_oxide::extractors::auto::PageKind::Scanned => Ok(PageKind::Scanned),
+            pdf_oxide::extractors::auto::PageKind::ImageText => Ok(PageKind::ImageText),
+            pdf_oxide::extractors::auto::PageKind::Mixed => Ok(PageKind::Mixed),
+            pdf_oxide::extractors::auto::PageKind::Empty => Ok(PageKind::Empty),
+            other => Err(PdfError::Unsupported(format!(
+                "unrecognized PDF page classification kind from pdf_oxide: {other:?}"
+            ))),
         }
     }
 
@@ -227,25 +228,167 @@ impl PageKind {
             PageKind::TextLayer | PageKind::ImageText | PageKind::Mixed
         )
     }
+
+    /// Whether the page requires OCR routing (matches `pdf_oxide`'s rule
+    /// verbatim: `Scanned`, `ImageText`, and `Mixed`; `Empty` is excluded).
+    pub fn needs_ocr(self) -> bool {
+        matches!(
+            self,
+            PageKind::Scanned | PageKind::ImageText | PageKind::Mixed
+        )
+    }
+}
+
+/// Machine-readable diagnostic reason for a page's classification verdict,
+/// mapped from `pdf_oxide::extractors::auto::ReasonCode` onto this seam's
+/// own vocabulary (no upstream engine type crosses the seam).
+///
+/// Synced mirrors (keep vocabulary in lockstep on any variant change):
+/// `tors-documents/python/tors_documents/__init__.pyi`,
+/// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
+/// `tools/typing_consumer.py`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassifyReason {
+    /// Extracted or classified cleanly (for example, hybrid `ImageText`).
+    Ok,
+    /// Native text present and high-confidence.
+    NativeTextHighConfidence,
+    /// No usable text layer on the page.
+    NoTextLayerPresent,
+    /// Text layer present but below the usable-quality or coverage threshold.
+    TextLayerBelowThreshold,
+    /// Glyphs without usable ToUnicode/`(cid:NN)`/garbled mapping.
+    GlyphMappingMissing,
+    /// Encrypted and not authorised to extract.
+    EncryptedNoExtractPermission,
+    /// An image-table was reconstructed into structured table data.
+    ImageTableReconstructed,
+    /// A table region was detected but structure could not be recovered.
+    ImageTableNoStructure,
+    /// A chart/figure was detected; its internal data is not transcribed.
+    ChartNotTranscribed,
+    /// OCR was needed but unavailable.
+    OcrRequestedButUnavailable,
+    /// OCR ran but confidence was low.
+    OcrLowConfidenceFallback,
+    /// Page yielded no recoverable content.
+    Empty,
+    /// Fallback for an unrecognized future diagnostic reason emitted by
+    /// `pdf_oxide` so an append-only upstream diagnostic addition degrades
+    /// only this token without failing document routing.
+    Unrecognized,
+}
+
+impl ClassifyReason {
+    /// Frozen `snake_case` diagnostic wire name (matches `pdf_oxide`'s
+    /// `ReasonCode` serde spelling verbatim, plus `"unrecognized"` for any
+    /// unknown future upstream variant).
+    pub fn name(self) -> &'static str {
+        match self {
+            ClassifyReason::Ok => "ok",
+            ClassifyReason::NativeTextHighConfidence => "native_text_high_confidence",
+            ClassifyReason::NoTextLayerPresent => "no_text_layer_present",
+            ClassifyReason::TextLayerBelowThreshold => "text_layer_below_threshold",
+            ClassifyReason::GlyphMappingMissing => "glyph_mapping_missing",
+            ClassifyReason::EncryptedNoExtractPermission => "encrypted_no_extract_permission",
+            ClassifyReason::ImageTableReconstructed => "image_table_reconstructed",
+            ClassifyReason::ImageTableNoStructure => "image_table_no_structure",
+            ClassifyReason::ChartNotTranscribed => "chart_not_transcribed",
+            ClassifyReason::OcrRequestedButUnavailable => "ocr_requested_but_unavailable",
+            ClassifyReason::OcrLowConfidenceFallback => "ocr_low_confidence_fallback",
+            ClassifyReason::Empty => "empty",
+            ClassifyReason::Unrecognized => "unrecognized",
+        }
+    }
+
+    /// Map `pdf_oxide`'s `#[non_exhaustive]` `ReasonCode` into this seam's
+    /// diagnostic vocabulary, degrading any unknown future variant to
+    /// [`ClassifyReason::Unrecognized`] so document routing stays intact.
+    fn from_engine(raw: pdf_oxide::extractors::auto::ReasonCode) -> Self {
+        use pdf_oxide::extractors::auto::ReasonCode;
+        match raw {
+            ReasonCode::Ok => Self::Ok,
+            ReasonCode::NativeTextHighConfidence => Self::NativeTextHighConfidence,
+            ReasonCode::NoTextLayerPresent => Self::NoTextLayerPresent,
+            ReasonCode::TextLayerBelowThreshold => Self::TextLayerBelowThreshold,
+            ReasonCode::GlyphMappingMissing => Self::GlyphMappingMissing,
+            ReasonCode::EncryptedNoExtractPermission => Self::EncryptedNoExtractPermission,
+            ReasonCode::ImageTableReconstructed => Self::ImageTableReconstructed,
+            ReasonCode::ImageTableNoStructure => Self::ImageTableNoStructure,
+            ReasonCode::ChartNotTranscribed => Self::ChartNotTranscribed,
+            ReasonCode::OcrRequestedButUnavailable => Self::OcrRequestedButUnavailable,
+            ReasonCode::OcrLowConfidenceFallback => Self::OcrLowConfidenceFallback,
+            ReasonCode::Empty => Self::Empty,
+            _ => Self::Unrecognized,
+        }
+    }
+}
+
+/// Per-page classification verdict and supporting inspection signals from
+/// `pdf_oxide`'s `classify_page` preflight.
+///
+/// Signal values reflect `pdf_oxide`'s best-effort `gather_page_signals` pass
+/// (native text spans, embedded images, content-stream `Tr` operators, and
+/// vector paths). Note that `gather_page_signals` decodes embedded raster
+/// images to measure image coverage and codec signals; image or content decode
+/// failures swallowed inside `pdf_oxide 0.3.78`'s `extract_images` /
+/// `extract_images_filtered` can still yield [`PageKind::Empty`] with
+/// `image_area_ratio == 0.0` instead of returning an error.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/python/tors_documents/__init__.pyi`,
+/// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
+/// `tools/typing_consumer.py`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageClassification {
+    /// 0-based page index.
+    pub page_index: usize,
+    /// Decided per-page classification verdict.
+    pub kind: PageKind,
+    /// Machine-readable diagnostic reason for the verdict.
+    pub reason: ClassifyReason,
+    /// Non-artifact Unicode scalar count from the native text layer
+    /// (`pdf_oxide`'s `text_glyph_count`, computed as `s.text.chars().count()`).
+    pub text_char_count: usize,
+    /// Clamped `[0.0, 1.0]` ratio of native text-box area intersected with
+    /// the page box to total page area.
+    pub text_area_ratio: f32,
+    /// Clamped `[0.0, 1.0]` ratio of summed CTM-transformed image-box area
+    /// intersected with the page box to total page area.
+    pub image_area_ratio: f32,
+    /// Ratio `[0.0, 1.0]` of text-showing bytes drawn under PDF text
+    /// rendering mode `3 Tr` (invisible OCR-sidecar text) to all text-showing
+    /// bytes.
+    pub invisible_text_ratio: f32,
+    /// Ratio `[0.0, 1.0]` of replacement (`U+FFFD`), control, and private-use
+    /// characters to total extracted text characters.
+    pub garbled_ratio: f32,
+    /// Count of painted vector paths on the page.
+    pub vector_path_count: usize,
 }
 
 /// One `pdf_classify` result: the page tree's text-vs-image preflight.
 pub struct Classification {
     /// Pages in the document.
     pub page_count: usize,
-    /// Every page's verdict, page order: the full answer, because the
-    /// OCR list alone cannot derive it (an `Empty` page is neither text
-    /// nor an image to recover).
+    /// Every page's verdict, page order, derived from [`Self::pages`]
+    /// (`pages.iter().map(|page| page.kind).collect()`): the full answer,
+    /// because the OCR list alone cannot derive it (an `Empty` page is
+    /// neither text nor an image to recover).
     pub page_kinds: Vec<PageKind>,
-    /// The 0-based indices of image-only pages (pdf_oxide's
-    /// `classify_document`, the cheap preflight: no OCR, no rasterization):
-    /// empty for a born-digital document, every page for a scan, the
-    /// difference for a mixed document. Blank pages are not listed (they
+    /// The 0-based indices of pages needing OCR (`Scanned`, `ImageText`, or
+    /// `Mixed`): empty for a born-digital document, every page for a scan,
+    /// the difference for a mixed document. Blank pages are not listed (they
     /// are `Empty`, not `Scanned`: see [`PageKind::Empty`]). The routing
     /// rules are the caller's: all pages listed = "we cannot do anything
     /// with this locally", an empty list = extract, a partial list =
     /// per-page or whole-doc OCR.
     pub pages_needing_ocr: Vec<usize>,
+    /// Per-page classification verdicts and supporting inspection signals,
+    /// in 0-based page order.
+    pub pages: Vec<PageClassification>,
 }
 
 /// The object-nesting ceiling the scans enforce: pdf_oxide 0.3.78's own
@@ -1519,26 +1662,75 @@ fn render_alpha(mut n: u64, uppercase: bool) -> String {
     result
 }
 
-/// The cheap text-vs-image preflight: page count plus the image-only page
-/// list, no content conversion. Encrypted documents fail closed
-/// (pdf_oxide's security rule, propagated as-is): a security state is never
-/// masked as "all pages empty". Runs under [`with_depth_headroom`], like
-/// every entry point.
+/// Attach 0-based page-index context to a per-page classification failure
+/// while preserving `PdfError::Io`, `PdfError::EncryptedPdf`, and
+/// `PdfError::Unsupported` variants cleanly.
+fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
+    match err {
+        PdfError::Io(io) => PdfError::Io(std::io::Error::new(
+            io.kind(),
+            format!("PDF page {page} classification failed: {io}"),
+        )),
+        PdfError::EncryptedPdf => PdfError::EncryptedPdf,
+        PdfError::Unsupported(msg) => {
+            PdfError::Unsupported(format!("PDF page {page} classification failed: {msg}"))
+        }
+        other => PdfError::InvalidPdf(format!("PDF page {page} classification failed: {other}")),
+    }
+}
+
+/// The text-vs-image preflight: page count, per-page verdicts, OCR routing
+/// list (`Scanned`, `ImageText`, or `Mixed`), and per-page inspection signals
+/// from one explicit `for page in 0..page_count` `classify_page(page)` pass.
+///
+/// Fails closed on encrypted documents (`PdfError::EncryptedPdf`) and on every
+/// error returned by `classify_page` (with 0-based page index context) instead
+/// of `pdf_oxide::PdfDocument::classify_document`'s blanket downgrade to
+/// `Empty`. Image or content decode failures swallowed inside `pdf_oxide
+/// 0.3.78`'s best-effort `gather_page_signals` (`extract_images(page)
+/// .unwrap_or_default()` / `extract_images_filtered`) do not return an error
+/// from `classify_page` and can still classify a damaged scanned page as
+/// [`PageKind::Empty`] with `image_area_ratio == 0.0`, omitting it from
+/// `pages_needing_ocr`. Runs under [`with_depth_headroom`], like every entry
+/// point.
 pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification, PdfError> {
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let page_count = checked_page_count(&doc, MAX_PAGES)?;
-            let classification = doc.classify_document()?;
+            let mut pages = Vec::with_capacity(page_count);
+            let mut pages_needing_ocr = Vec::new();
+            for page in 0..page_count {
+                let raw = doc
+                    .classify_page(page)
+                    .map_err(|err| contextualize_classify_page_error(page, err))?;
+                let kind = PageKind::try_from_engine(raw.kind)
+                    .map_err(|err| contextualize_classify_page_error(page, err))?;
+                let reason = ClassifyReason::from_engine(raw.reason);
+                if kind.needs_ocr() {
+                    pages_needing_ocr.push(page);
+                }
+                pages.push(PageClassification {
+                    page_index: page,
+                    kind,
+                    reason,
+                    text_char_count: raw.signals.text_glyph_count,
+                    text_area_ratio: raw.signals.text_area_ratio,
+                    image_area_ratio: raw.signals.image_area_ratio,
+                    invisible_text_ratio: raw.signals.invisible_text_ratio,
+                    garbled_ratio: raw.signals.garbled_ratio,
+                    vector_path_count: raw.signals.vector_path_count,
+                });
+            }
+            // Derive `page_kinds` once from `pages` so the two fields share a
+            // single source of truth and cannot diverge.
+            let page_kinds = pages.iter().map(|page| page.kind).collect();
             Ok(Classification {
                 page_count,
-                page_kinds: classification
-                    .pages
-                    .iter()
-                    .map(|k| PageKind::from_engine(*k))
-                    .collect(),
-                pages_needing_ocr: classification.pages_needing_ocr,
+                page_kinds,
+                pages_needing_ocr,
+                pages,
             })
         },
         pdf_error_identity,
@@ -4582,6 +4774,394 @@ mod tests {
         // text) without fabricating content.
         let extracted = extract(bytes, None).unwrap();
         assert_eq!(extracted.pages, vec![String::new()]);
+    }
+
+    #[test]
+    fn classify_reason_and_page_kind_mappings_cover_all_engine_variants() {
+        use pdf_oxide::extractors::auto::{PageKind as EngineKind, ReasonCode as EngineReason};
+
+        let kind_cases = [
+            (
+                EngineKind::TextLayer,
+                PageKind::TextLayer,
+                "text",
+                true,
+                false,
+            ),
+            (
+                EngineKind::Scanned,
+                PageKind::Scanned,
+                "scanned",
+                false,
+                true,
+            ),
+            (
+                EngineKind::ImageText,
+                PageKind::ImageText,
+                "image_text",
+                true,
+                true,
+            ),
+            (EngineKind::Mixed, PageKind::Mixed, "mixed", true, true),
+            (EngineKind::Empty, PageKind::Empty, "empty", false, false),
+        ];
+        for (engine, expected, name, has_text, needs_ocr) in kind_cases {
+            let mapped = PageKind::try_from_engine(engine).unwrap();
+            assert_eq!(mapped, expected);
+            assert_eq!(mapped.name(), name);
+            assert_eq!(mapped.has_text(), has_text);
+            assert_eq!(mapped.needs_ocr(), needs_ocr);
+        }
+
+        let reason_cases = [
+            (EngineReason::Ok, ClassifyReason::Ok, "ok"),
+            (
+                EngineReason::NativeTextHighConfidence,
+                ClassifyReason::NativeTextHighConfidence,
+                "native_text_high_confidence",
+            ),
+            (
+                EngineReason::NoTextLayerPresent,
+                ClassifyReason::NoTextLayerPresent,
+                "no_text_layer_present",
+            ),
+            (
+                EngineReason::TextLayerBelowThreshold,
+                ClassifyReason::TextLayerBelowThreshold,
+                "text_layer_below_threshold",
+            ),
+            (
+                EngineReason::GlyphMappingMissing,
+                ClassifyReason::GlyphMappingMissing,
+                "glyph_mapping_missing",
+            ),
+            (
+                EngineReason::EncryptedNoExtractPermission,
+                ClassifyReason::EncryptedNoExtractPermission,
+                "encrypted_no_extract_permission",
+            ),
+            (
+                EngineReason::ImageTableReconstructed,
+                ClassifyReason::ImageTableReconstructed,
+                "image_table_reconstructed",
+            ),
+            (
+                EngineReason::ImageTableNoStructure,
+                ClassifyReason::ImageTableNoStructure,
+                "image_table_no_structure",
+            ),
+            (
+                EngineReason::ChartNotTranscribed,
+                ClassifyReason::ChartNotTranscribed,
+                "chart_not_transcribed",
+            ),
+            (
+                EngineReason::OcrRequestedButUnavailable,
+                ClassifyReason::OcrRequestedButUnavailable,
+                "ocr_requested_but_unavailable",
+            ),
+            (
+                EngineReason::OcrLowConfidenceFallback,
+                ClassifyReason::OcrLowConfidenceFallback,
+                "ocr_low_confidence_fallback",
+            ),
+            (EngineReason::Empty, ClassifyReason::Empty, "empty"),
+        ];
+        for (engine, expected, name) in reason_cases {
+            let mapped = ClassifyReason::from_engine(engine);
+            assert_eq!(mapped, expected);
+            assert_eq!(mapped.name(), name);
+        }
+        assert_eq!(ClassifyReason::Unrecognized.name(), "unrecognized");
+    }
+
+    #[test]
+    fn classify_fails_closed_on_per_page_errors_with_page_index() {
+        let c0 = stream_object(b"", &content_stream("Page zero succeeds"));
+
+        // Missing /MediaBox on page 1 of a 2-page PDF.
+        let missing_mediabox = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+            b"<< /Type /Page /Parent 2 0 R >>",
+        ]);
+        let err = classify(missing_mediabox, None)
+            .err()
+            .expect("missing MediaBox on page 1 must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("page 1"),
+            "missing MediaBox error must name 0-based page 1, got: {msg}"
+        );
+
+        // Null page object on page 1 of a 2-page PDF.
+        let null_page = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+            b"null",
+        ]);
+        let err = classify(null_page, None)
+            .err()
+            .expect("null page object on page 1 must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("page 1"),
+            "null page object error must name 0-based page 1, got: {msg}"
+        );
+
+        // /Count 3 over 1 /Kids entry: page 0 succeeds, page 1 fails.
+        let truncated_kids = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 3 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+        ]);
+        let err = classify(truncated_kids, None)
+            .err()
+            .expect("/Count 3 over 1 /Kids entry must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("page 1"),
+            "truncated /Kids error must name 0-based page 1, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn classify_zero_page_pdf_returns_empty_lists() {
+        let zero_pages = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        let cls = classify(zero_pages, None).unwrap();
+        assert_eq!(cls.page_count, 0);
+        assert!(cls.page_kinds.is_empty());
+        assert!(cls.pages_needing_ocr.is_empty());
+        assert!(cls.pages.is_empty());
+    }
+
+    #[test]
+    fn classify_exposes_per_page_signals_and_image_text_hybrid_rule() {
+        let pixels = vec![0u8; 64 * 64];
+        let image_obj = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &pixels,
+        );
+        // Page 0: born-digital text.
+        let text_stream = stream_object(
+            b"",
+            b"BT /F1 12 Tf 50 700 Td (Quarterly engineering report with clean native text.) Tj ET",
+        );
+        // Page 1: scanned full-page image-only.
+        let scan_stream = stream_object(b"", b"q 612 0 0 792 0 0 cm /Im0 Do Q");
+        // Page 2: hybrid ImageText (clean >=24 char text + sub-page image with 0.05 < area < 0.80).
+        let hybrid_stream = stream_object(
+            b"",
+            b"q 200 0 0 250 50 50 cm /Im0 Do Q\nBT /F1 12 Tf 50 700 Td (Quarterly financial report with embedded chart figure.) Tj ET",
+        );
+        // Page 3: OCR-sidecar invisible 3 Tr text over a full-page scan.
+        let sidecar_stream = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over scanned page.) Tj ET",
+        );
+        // Page 4: vector-path page (two stroked paths, no text, no image).
+        let vector_stream = stream_object(b"", b"50 50 200 100 re S\n100 200 m 300 400 l S");
+
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] /Count 6 >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &image_obj,
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /MediaBox [0 0 612 792] /Contents 11 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 12 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 13 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 14 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 15 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            &text_stream,
+            &scan_stream,
+            &hybrid_stream,
+            &sidecar_stream,
+            &vector_stream,
+        ]);
+
+        let cls = classify(bytes, None).unwrap();
+        assert_eq!(cls.page_count, 6);
+        assert_eq!(cls.pages.len(), 6);
+        assert_eq!(
+            cls.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::ImageText,
+                PageKind::TextLayer,
+                PageKind::Empty,
+                PageKind::Empty,
+            ]
+        );
+        assert_eq!(cls.pages_needing_ocr, vec![1, 2]);
+        for (idx, page) in cls.pages.iter().enumerate() {
+            assert_eq!(page.page_index, idx);
+            assert_eq!(page.kind, cls.page_kinds[idx]);
+        }
+
+        // Page 0: born-digital text.
+        assert_eq!(
+            cls.pages[0].reason,
+            ClassifyReason::NativeTextHighConfidence
+        );
+        assert!(cls.pages[0].text_char_count >= 24);
+        assert!(cls.pages[0].text_area_ratio > 0.0);
+        assert_eq!(cls.pages[0].image_area_ratio, 0.0);
+        assert_eq!(cls.pages[0].invisible_text_ratio, 0.0);
+        assert_eq!(cls.pages[0].garbled_ratio, 0.0);
+
+        // Page 1: scanned image-only.
+        assert_eq!(cls.pages[1].reason, ClassifyReason::NoTextLayerPresent);
+        assert_eq!(cls.pages[1].text_char_count, 0);
+        assert!(cls.pages[1].image_area_ratio >= 0.99);
+
+        // Page 2: ImageText hybrid.
+        assert_eq!(cls.pages[2].reason, ClassifyReason::Ok);
+        assert!(cls.pages[2].text_char_count >= 24);
+        assert!(cls.pages[2].image_area_ratio > 0.05 && cls.pages[2].image_area_ratio < 0.80);
+
+        // Page 3: OCR-sidecar 3 Tr invisible text over full-page scan.
+        assert_eq!(
+            cls.pages[3].reason,
+            ClassifyReason::NativeTextHighConfidence
+        );
+        assert!(cls.pages[3].invisible_text_ratio >= 0.99);
+        assert!(cls.pages[3].image_area_ratio >= 0.99);
+
+        // Page 4: vector paths.
+        assert!(cls.pages[4].vector_path_count > 0);
+        assert_eq!(cls.pages[4].text_char_count, 0);
+
+        // Page 5: blank page.
+        assert_eq!(cls.pages[5].reason, ClassifyReason::Empty);
+        assert_eq!(cls.pages[5].text_char_count, 0);
+        assert_eq!(cls.pages[5].image_area_ratio, 0.0);
+        assert_eq!(cls.pages[5].vector_path_count, 0);
+    }
+
+    #[test]
+    fn contextualize_classify_page_error_preserves_contract_variants() {
+        let io_err = contextualize_classify_page_error(
+            3,
+            PdfError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated stream",
+            )),
+        );
+        match io_err {
+            PdfError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::UnexpectedEof);
+                let msg = io.to_string();
+                assert!(
+                    msg.contains("page 3"),
+                    "expected page 3 context, got: {msg}"
+                );
+                assert!(
+                    msg.contains("truncated stream"),
+                    "expected original io detail, got: {msg}"
+                );
+            }
+            other => panic!("expected PdfError::Io, got {other:?}"),
+        }
+
+        let enc_err = contextualize_classify_page_error(2, PdfError::EncryptedPdf);
+        assert!(
+            matches!(enc_err, PdfError::EncryptedPdf),
+            "expected PdfError::EncryptedPdf, got {enc_err:?}"
+        );
+
+        let unsup_err =
+            contextualize_classify_page_error(4, PdfError::Unsupported("unrecognized kind".into()));
+        match unsup_err {
+            PdfError::Unsupported(msg) => {
+                assert!(
+                    msg.contains("page 4"),
+                    "expected page 4 context, got: {msg}"
+                );
+                assert!(
+                    msg.contains("unrecognized kind"),
+                    "expected original unsupported detail, got: {msg}"
+                );
+            }
+            other => panic!("expected PdfError::Unsupported, got {other:?}"),
+        }
+
+        let invalid_err =
+            contextualize_classify_page_error(1, PdfError::InvalidPdf("missing MediaBox".into()));
+        match invalid_err {
+            PdfError::InvalidPdf(msg) => {
+                assert!(
+                    msg.contains("page 1"),
+                    "expected page 1 context, got: {msg}"
+                );
+                assert!(
+                    msg.contains("missing MediaBox"),
+                    "expected original invalid detail, got: {msg}"
+                );
+            }
+            other => panic!("expected PdfError::InvalidPdf, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_corrupt_flate_image_stream_pins_upstream_best_effort_limit() {
+        use std::io::Write as _;
+
+        let pixels = vec![0u8; 64 * 64];
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&pixels).unwrap();
+        let healthy_flate = encoder.finish().unwrap();
+
+        let make_single_image_pdf = |image_stream: &[u8]| {
+            let image_obj = stream_object(
+                b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                image_stream,
+            );
+            let scan_stream = stream_object(b"", b"q 612 0 0 792 0 0 cm /Im0 Do Q");
+            objects_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                &image_obj,
+                &scan_stream,
+            ])
+        };
+
+        // Healthy Flate-compressed full-page image classifies as Scanned and needs OCR.
+        let healthy = classify(make_single_image_pdf(&healthy_flate), None).unwrap();
+        assert_eq!(healthy.page_kinds, vec![PageKind::Scanned]);
+        assert_eq!(healthy.pages_needing_ocr, vec![0]);
+        assert_eq!(healthy.pages[0].reason, ClassifyReason::NoTextLayerPresent);
+        assert!(healthy.pages[0].image_area_ratio >= 0.99);
+
+        // Corrupt Flate payload on the identical full-page image: under pdf_oxide 0.3.78's
+        // best-effort `gather_page_signals` (`extract_images(page).unwrap_or_default()` /
+        // `extract_images_filtered`), the image decode failure is swallowed rather than
+        // returned as `Err`, so the page currently classifies as `Empty` with zero image
+        // coverage and is omitted from `pages_needing_ocr`. Pin this behavior so any future
+        // upstream tightening makes the contract improvement visible.
+        let corrupt = classify(
+            make_single_image_pdf(b"\xff\xfe\xfd\xfcnot-valid-zlib-stream"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(corrupt.page_kinds, vec![PageKind::Empty]);
+        assert!(corrupt.pages_needing_ocr.is_empty());
+        assert_eq!(corrupt.pages[0].reason, ClassifyReason::Empty);
+        assert_eq!(corrupt.pages[0].image_area_ratio, 0.0);
     }
 
     /// The per-page probe + whole-document markdown, on a two-page
