@@ -4,14 +4,14 @@
 //! tracebacks before any of it reaches a log line, a span, or an
 //! exported attribute.
 //!
-//! Eleven rules, one name each. Ten are pinned to the documented grammar
-//! (the compiled regexes this module implements are quoted in
-//! `tests/reference.py` and differentially enforced by
-//! `tests/test_scrub_log_text_parity.py`); the eleventh, `pem_key_truncated`,
+//! Twelve rules, one name each. Eleven are pinned to the documented grammar
+//! (the reference implementation this module implements lives in
+//! `tests/reference.py` and is differentially enforced by
+//! `tests/test_scrub_log_text_parity.py`); the twelfth, `pem_key_truncated`,
 //! is the opt-in lane of the unified secret pass, which delegates to
 //! `secret_impl`'s cited vendor grammars and splices each span to `***`.
 //! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
-//! the ten high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
+//! the eleven high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
 //! truncated-PEM lane:
 //!
 //! * `uri_userinfo`: `scheme://user:password@host` →
@@ -72,6 +72,17 @@
 //!   standalone it must also carry at least 16 bytes of value with an ASCII
 //!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
+//! * `cookie_headers`: HTTP `Cookie` and `Set-Cookie` headers — raw,
+//!   JSON/repr quoted, escaped, or wrapper-quoted (`curl -H 'Cookie: …'`,
+//!   `Error('Cookie: …')`). Header name, optional quotes, and `[ \t]*:[ \t]*`
+//!   are preserved verbatim while the entire cookie value (all pairs and
+//!   attributes, including `Expires=` dates with commas and colons) masks to
+//!   `***`. To avoid false positives on prose (`"cookie: chocolate chip"`)
+//!   and keep masked output a strict 1-round fixed point (`"Cookie: ***"`),
+//!   the value must begin with an RFC 6265 `<cookie-name>=` token
+//!   (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after `auth_headers`, so
+//!   cookie values mask whole before `oauth_tokens`, `jwt_tokens`, conninfo,
+//!   and `secret_tokens`.
 //! * `oauth_tokens`: RFC 6749's `access_token`/`refresh_token`, OpenID
 //!   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`,
 //!   RFC 7523 §2.2's `client_assertion`, and the camelCase JSON spellings
@@ -97,16 +108,16 @@
 //!   through end of text (fail-closed — a cut-off log line cannot leave key
 //!   bytes behind).
 //! * `uri_query_creds`: the URI-query anchor of the conninfo credential
-//!   pass — `[?&]name=value` → `[?&]name=***` over the five shared
+//!   pass — `[?&]name=value` → `[?&]name=***` over the six shared
 //!   credential names, the grammar documented under
 //!   `libpq_conninfo_creds` below.
 //! * `uri_query_creds_extended`: the SAME `[?&]` anchor over the
-//!   EXTENDED credential-key set — the five shared names plus the
+//!   EXTENDED credential-key set — the six shared names plus the
 //!   ops-standard query-parameter names the adoption verdict flagged
 //!   (`sig=`, `api_key=`, `sas_token=`) and the evidenced cloud, webhook,
 //!   OAuth, and signing credential names (`access_key`, `access_token`,
 //!   `account_key`, `api_key`, `apikey`, `auth`, `auth_token`,
-//!   `aws_secret_access_key`, `aws_session_token`, `bearer_token`,
+//!   `aws_session_token`, `bearer_token`,
 //!   `client_assertion`, `client_secret`, `key`, `oauth_token`,
 //!   `passkey`, `private_key`, `pw`, `refresh_token`, `sas_token`,
 //!   `secret`, `secret_access_key`, `secret_key`, `session_token`,
@@ -141,7 +152,7 @@
 //!   the scrub's guarantee caller-configurable in exactly the way the
 //!   named-rule surface exists to refuse: a pinned contract you can
 //!   widen is not pinned. The extended set is a SUPERSET of the shared
-//!   five, so `["uri_query_creds_extended"]` answers everything
+//!   six, so `["uri_query_creds_extended"]` answers everything
 //!   `["uri_query_creds"]` does; when BOTH (or either with
 //!   `libpq_conninfo_creds`) are selected the conninfo pass still runs
 //!   ONCE, each `=` position matched against the widest list its
@@ -149,8 +160,11 @@
 //! * `libpq_conninfo_creds`: the keyword/value anchor of the SAME pass —
 //!   `name=value` where the name is not the tail of a longer word (the
 //!   live chain's `(?<![A-Za-z0-9_])` lookbehind), so libpq conninfo text
-//!   (`host=db password='hun ter2'` — no `://`, no `?`) masks too, and
-//!   `cpwd=` is not mistaken for `pwd=`. The conninfo pass's names select
+//!   (`host=db password='hun ter2'` — no `://`, no `?`) and `=`-delimited
+//!   env/INI/logfmt assignments (`AWS_SECRET_ACCESS_KEY=...`) mask too, and
+//!   `cpwd=` is not mistaken for `pwd=`. (JSON/YAML colon forms such as
+//!   `"aws_secret_access_key": "..."` belong to `CompiledRedactor` /
+//!   `Rule.kv`.) The conninfo pass's names select
 //!   its anchor grammars and key sets of ONE pass, exactly the live
 //!   chain's single combined regex (anchor alternation
 //!   `[?&]|(?<![A-Za-z0-9_])`); the
@@ -159,20 +173,21 @@
 //!   become a new anchor for the other anchor grammar inside the same round.
 //!   Selection is per anchor
 //!   grammar and key set, so `["uri_query_creds"]` alone masks only
-//!   `?`/`&`-anchored params over the shared five,
+//!   `?`/`&`-anchored params over the shared six,
 //!   `["uri_query_creds_extended"]` the same anchor over the extended
 //!   set, and `["libpq_conninfo_creds"]` alone only keyword-anchored
 //!   ones.
 //!
-//!   The shared value grammar, both anchors: the five credential parameter
-//!   names (`password`, `passphrase`, `passwd`, `pwd`, `sslpassword` —
-//!   `sslpassword` is the client-TLS key's passphrase, a credential in its
-//!   own right) matched CASE-INSENSITIVELY (libpq names are
-//!   case-insensitive and operators' DSNs echo back whatever casing was
-//!   written; the one classification seam: CPython `re.IGNORECASE` also
-//!   folds exotic Unicode variants of ASCII letters — `ſ` U+017F folds to
-//!   `s`, `K` U+212A to `k` — where the scanner folds ASCII only; the
-//!   same accepted-seam class as `WORD_DEMOTE_RANGES`, hyp-lane policed).
+//!   The shared value grammar, both anchors: the six credential parameter
+//!   names (`aws_secret_access_key`, `password`, `passphrase`, `passwd`,
+//!   `pwd`, `sslpassword` — `sslpassword` is the client-TLS key's
+//!   passphrase, a credential in its own right) matched CASE-INSENSITIVELY
+//!   (libpq names are case-insensitive and operators' DSNs and env dumps
+//!   echo back whatever casing was written; the one classification seam:
+//!   CPython `re.IGNORECASE` also folds exotic Unicode variants of ASCII
+//!   letters — `ſ` U+017F folds to `s`, `K` U+212A to `k` — where the
+//!   scanner folds ASCII only; the same accepted-seam class as
+//!   `WORD_DEMOTE_RANGES`, hyp-lane policed).
 //!   `[ \t]*` may surround the `=` (PostgreSQL's conninfo grammar tolerates
 //!   `password = 'x'`; horizontal whitespace only, never a newline), and
 //!   the value is a libpq single-quoted string — which may
@@ -187,7 +202,7 @@
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): `uri_userinfo`, then `pg_detail_lines` (real pass, then escaped
-//! pass), then the protocol rules — `auth_headers`,
+//! pass), then the protocol rules — `auth_headers`, `cookie_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their three names), then the unified secret
@@ -617,10 +632,10 @@ impl RuleSet {
     pub const PG_DETAIL_LINES: Self = Self(1);
     /// Mask `scheme://user:password@host` userinfo passwords.
     pub const URI_USERINFO: Self = Self(2);
-    /// Mask password-family query parameters (`[?&]`-anchored, the five
+    /// Mask shared credential query parameters (`[?&]`-anchored, the six
     /// shared credential names).
     pub const URI_QUERY_CREDS: Self = Self(4);
-    /// Mask password-family conninfo keywords (libpq lookbehind-anchored;
+    /// Mask shared credential conninfo keywords (libpq lookbehind-anchored;
     /// see the module docs — the two conninfo names select the two anchor
     /// grammars of ONE pass).
     pub const LIBPQ_CONNINFO_CREDS: Self = Self(8);
@@ -630,7 +645,7 @@ impl RuleSet {
     /// major-service vendor grammars), each span spliced to `***`.
     pub const SECRET_TOKENS: Self = Self(16);
     /// Mask the EXTENDED credential-key set under the same `[?&]` anchor
-    /// (the shared five plus the ops-standard query-parameter names; see
+    /// (the shared six plus the ops-standard query-parameter names; see
     /// the module docs for the set's sources and the new-name-not-
     /// parameter decision).
     pub const URI_QUERY_CREDS_EXTENDED: Self = Self(32);
@@ -651,7 +666,11 @@ impl RuleSet {
     /// Mask a PEM BEGIN header whose matching END never arrives (opt-in:
     /// through end of text, the fail-closed direction).
     pub const PEM_KEY_TRUNCATED: Self = Self(1024);
-    /// `rules=None` / `LOG_RULES_DEFAULT`: the ten high-precision rules.
+    /// Mask HTTP `Cookie` and `Set-Cookie` header values whole (raw,
+    /// JSON/repr quoted, escaped, or wrapper-quoted), guarded on a leading
+    /// RFC 6265 `<cookie-name>=` token.
+    pub const COOKIE_HEADERS: Self = Self(2048);
+    /// `rules=None` / `LOG_RULES_DEFAULT`: the eleven high-precision rules.
     pub const DEFAULT: Self = Self(
         Self::PG_DETAIL_LINES.0
             | Self::URI_USERINFO.0
@@ -660,6 +679,7 @@ impl RuleSet {
             | Self::SECRET_TOKENS.0
             | Self::URI_QUERY_CREDS_EXTENDED.0
             | Self::AUTH_HEADERS.0
+            | Self::COOKIE_HEADERS.0
             | Self::OAUTH_TOKENS.0
             | Self::JWT_TOKENS.0
             | Self::PRESIGNED_URL_SIGS.0,
@@ -695,6 +715,10 @@ impl RuleSet {
         self.0 & Self::AUTH_HEADERS.0 != 0
     }
 
+    fn cookie_headers(self) -> bool {
+        self.0 & Self::COOKIE_HEADERS.0 != 0
+    }
+
     fn oauth_tokens(self) -> bool {
         self.0 & Self::OAUTH_TOKENS.0 != 0
     }
@@ -712,15 +736,16 @@ impl RuleSet {
     }
 }
 
-/// The `LOG_RULES_DEFAULT` tuple: the ten high-precision rules, in
+/// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
 /// canonical pass order (the extended query key set rides in the single
 /// conninfo pass after the protocol rules). The `rules=` error message
 /// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
 /// lane, so the accepted set a caller sees is the same order the docs use.
-pub const LOG_RULES_DEFAULT_NAMES: [&str; 10] = [
+pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
+    "cookie_headers",
     "oauth_tokens",
     "jwt_tokens",
     "presigned_url_sigs",
@@ -732,10 +757,11 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 10] = [
 
 /// The `LOG_RULES_ALL` tuple: the default plus the opt-in truncated-PEM
 /// lane.
-pub const LOG_RULES_ALL_NAMES: [&str; 11] = [
+pub const LOG_RULES_ALL_NAMES: [&str; 12] = [
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
+    "cookie_headers",
     "oauth_tokens",
     "jwt_tokens",
     "presigned_url_sigs",
@@ -1188,12 +1214,13 @@ fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
 
 // --- the protocol rules ---------------------------------------------------
 //
-// Four grammars cover the credential shapes that ride structured protocol
-// text rather than a `name=value` pair: HTTP `Authorization` headers, OAuth
-// token parameters, bare JWS tokens, and presigned-URL signatures. Each is
-// one left-to-right scan, and each preserves the non-secret frame (header
-// name, scheme, key, delimiter) verbatim while replacing only the value with
-// `***`, so a masked log line still says which credential to rotate.
+// Five grammars cover the credential shapes that ride structured protocol
+// text rather than a `name=value` pair: HTTP `Authorization` headers, HTTP
+// `Cookie`/`Set-Cookie` headers, OAuth token parameters, bare JWS tokens, and
+// presigned-URL signatures. Each is one left-to-right scan, and each preserves
+// the non-secret frame (header name, scheme, key, delimiter) verbatim while
+// replacing only the value with `***`, so a masked log line still says which
+// credential to rotate.
 
 /// The `[A-Za-z0-9_]` left-anchor class the protocol rules spell: a
 /// candidate may not start in the middle of an identifier.
@@ -1348,6 +1375,182 @@ fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
 
 fn mask_auth_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_auth_headers_edits(text), "***")
+}
+
+/// The HTTP cookie header names, longest first (matched ASCII
+/// case-insensitively).
+const COOKIE_HEADER_NAMES: [&str; 2] = ["set-cookie", "cookie"];
+
+/// RFC 6265 leading `<cookie-name>` token alphabet (`[A-Za-z0-9_.\-$~+]`).
+/// Stops immediately on the first non-token byte so prose misses never scan
+/// to end of line and `Cookie: ***` stays a strict 1-round fixed point.
+fn is_cookie_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'$' | b'~' | b'+')
+}
+
+/// Whether `pos` is preceded by an odd run of `\` bytes.
+///
+/// Called only on `:`-anchored header candidates whose non-`\` header-name
+/// bytes strictly separate distinct `pos` values, so the backward `\` runs
+/// are pairwise disjoint and total backward steps stay <= `bytes.len()`.
+fn has_odd_preceding_backslashes(bytes: &[u8], pos: usize) -> bool {
+    let mut count = 0usize;
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count % 2 == 1
+}
+
+/// Left boundary for `Set-Cookie` and `Cookie`: rejects ASCII word bytes and
+/// `-` (blocking `my-cookie:`, `X-Cookie:`, `accept_cookie:`, and preventing a
+/// failed `Set-Cookie:` from re-matching `Cookie:`), while recognizing
+/// repr/JSON-escaped line breaks and tabs (`\n`, `\r`, `\t` with odd backslash
+/// parity) as header boundaries in flattened HTTP dumps.
+fn cookie_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
+    if name_start == 0 {
+        return true;
+    }
+    let prev = bytes[name_start - 1];
+    if !(is_ascii_word_byte(prev) || prev == b'-') {
+        return true;
+    }
+    matches!(prev, b'n' | b'r' | b't') && has_odd_preceding_backslashes(bytes, name_start - 1)
+}
+
+#[derive(Clone, Copy)]
+enum CookieValueFrame {
+    /// Value opened by a literal `"` or `'` after `:`.
+    Quoted(u8),
+    /// Value opened by an escaped `\"` or `\'` after `:`.
+    EscapedQuoted(u8),
+    /// Whole header wrapped in `'` or `"` (e.g. `curl -H 'Cookie: ...'` or
+    /// `Error('Cookie: ...')`).
+    WrapperQuoted(u8),
+    /// Bare HTTP header value running to EOL, an escaped newline, or an
+    /// enclosing JSON/Python-repr closing quote followed (with optional
+    /// horizontal spaces/tabs) by `,`, `}`, `]`, or a real newline.
+    Bare,
+}
+
+/// Scan the remainder of a cookie header value starting right after the
+/// leading `<cookie-name>=` token. One unified pass parameterized by `frame`:
+/// never crosses real `\r`/`\n`, preserves subsequent headers after escaped
+/// newlines (`\n`, `\r`, `\r\n`) in non-quoted frames, preserves enclosing
+/// JSON/Python-repr records in bare frames (stopping before an unescaped
+/// quote followed, with optional spaces/tabs, by `,`, `}`, `]`, or a real
+/// newline, while consuming backslash escapes as value content so `\"` inside
+/// JSON strings does not terminate early), and fails closed to EOL/EOF when
+/// unclosed or without a structural closer.
+fn cookie_value_end(text: &str, start: usize, frame: CookieValueFrame) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        match frame {
+            CookieValueFrame::Quoted(quote) | CookieValueFrame::WrapperQuoted(quote)
+                if b == quote =>
+            {
+                break;
+            }
+            CookieValueFrame::Bare if matches!(b, b'"' | b'\'') => {
+                let k = skip_hspace(bytes, i + 1);
+                if matches!(bytes.get(k), Some(b',' | b'}' | b']' | b'\r' | b'\n')) {
+                    break;
+                }
+                i = k;
+                continue;
+            }
+            _ => {}
+        }
+        if b == b'\\' {
+            match bytes.get(i + 1) {
+                Some(&next) if matches!(frame, CookieValueFrame::EscapedQuoted(q) if next == q) => {
+                    break;
+                }
+                Some(b'n' | b'r') if !matches!(frame, CookieValueFrame::Quoted(_)) => {
+                    break;
+                }
+                Some(&next) if next != b'\r' && next != b'\n' => {
+                    let ch_len = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + ch_len;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Mask HTTP `Cookie` and `Set-Cookie` header values whole while preserving
+/// the header frame verbatim. Strictly O(N) linear via `memchr_iter(b':')`
+/// with monotonic `cursor`: failed candidates stop at the first non-token byte
+/// (never crossing `:`), accepted matches advance `cursor` past the entire
+/// value, and non-overlapping backslash runs keep total backward steps in
+/// `has_odd_preceding_backslashes` bounded by `text.len()`.
+fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for colon in memchr_iter(b':', bytes) {
+        if colon < cursor {
+            continue;
+        }
+        let before_colon = skip_hspace_back(bytes, colon, cursor);
+        let name_end = skip_quote_frame_back(bytes, before_colon, cursor);
+        let key_had_closing_quote = name_end != before_colon;
+        let Some(name_start) = match_name(&COOKIE_HEADER_NAMES, bytes, name_end, cursor) else {
+            continue;
+        };
+        if !cookie_left_boundary_ok(bytes, name_start) {
+            continue;
+        }
+        let after_colon = skip_hspace(bytes, colon + 1);
+        let (frame, value_start) = match bytes.get(after_colon) {
+            Some(&quote @ (b'"' | b'\'')) => (CookieValueFrame::Quoted(quote), after_colon + 1),
+            Some(b'\\') if matches!(bytes.get(after_colon + 1), Some(b'"' | b'\'')) => (
+                CookieValueFrame::EscapedQuoted(bytes[after_colon + 1]),
+                after_colon + 2,
+            ),
+            _ => {
+                let frame = if !key_had_closing_quote
+                    && name_start >= 1
+                    && matches!(bytes[name_start - 1], b'"' | b'\'')
+                    && (name_start == 1 || !is_ascii_word_byte(bytes[name_start - 2]))
+                {
+                    CookieValueFrame::WrapperQuoted(bytes[name_start - 1])
+                } else {
+                    CookieValueFrame::Bare
+                };
+                (frame, after_colon)
+            }
+        };
+        // RFC 6265 leading `<cookie-name>=` false-positive guard.
+        let mut eq = value_start;
+        while eq < bytes.len() && is_cookie_name_byte(bytes[eq]) {
+            eq += 1;
+        }
+        if eq == value_start || bytes.get(eq) != Some(&b'=') {
+            continue;
+        }
+        let value_end = cookie_value_end(text, eq + 1, frame);
+        edits.push((value_start, value_end));
+        cursor = value_end;
+    }
+    edits
+}
+
+fn mask_cookie_headers(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_cookie_headers_edits(text), "***")
 }
 
 /// The OAuth/OIDC credential-parameter names, longest first: RFC 6749's
@@ -1664,7 +1867,7 @@ fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_presigned_url_sigs_edits(text), "***")
 }
 
-/// The password-family parameter names, lowercased. Matching is
+/// The shared credential parameter names, lowercased. Matching is
 /// CASE-INSENSITIVE (libpq parameter names are case-insensitive, and
 /// psql, ORMs and operator-typed DSNs echo back whatever casing was
 /// written, so exact lowercase matching would miss mixed-case keys). Suffix
@@ -1683,10 +1886,17 @@ fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
 /// `K` U+212A → `k`); the scanner folds ASCII only (`eq_ignore_ascii_case`)
 /// — the same accepted-seam class as `WORD_DEMOTE_RANGES`, policed by the
 /// hypothesis lanes.
-const PARAM_NAMES: [&str; 5] = ["sslpassword", "passphrase", "password", "passwd", "pwd"];
+const PARAM_NAMES: [&str; 6] = [
+    "aws_secret_access_key",
+    "sslpassword",
+    "passphrase",
+    "password",
+    "passwd",
+    "pwd",
+];
 
 /// The EXTENDED credential-key set for the `uri_query_creds_extended`
-/// rule: the five shared names plus the ops-standard query-parameter
+/// rule: the six shared names plus the ops-standard query-parameter
 /// names (the module docs carry the sources and the judicious cuts).
 /// Longest first, the same discipline `PARAM_NAMES` keeps — the set's
 /// suffix overlaps (`key` inside `api_key`/`access_key`/`private_key`/
@@ -1750,7 +1960,7 @@ fn is_conninfo_word_byte(c: char) -> bool {
 }
 
 /// Which name list the URI-query anchor matches against: `None` (the
-/// rule not selected), `Shared` (`uri_query_creds`, the five libpq
+/// rule not selected), `Shared` (`uri_query_creds`, the six shared
 /// credential names), or `Extended` (`uri_query_creds_extended`, the
 /// ops-standard superset).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1776,10 +1986,10 @@ fn match_name(names: &[&str], bytes: &[u8], name_end: usize, cursor: usize) -> O
     None
 }
 
-/// Mask the values of the password-family connection parameters: one pass
-/// over the live chain's combined, case-insensitive anchor grammar — `query` selects
+/// Mask the values of the shared and extended credential connection parameters:
+/// one pass over the live chain's combined, case-insensitive anchor grammar — `query` selects
 /// the URI query `[?&]` anchor
-/// (the `uri_query_creds` rule, the SHARED five names; the
+/// (the `uri_query_creds` rule, the SHARED six names; the
 /// `uri_query_creds_extended` rule, the EXTENDED key set), `lookbehind`
 /// the libpq keyword anchor (the `libpq_conninfo_creds` rule); the
 /// default chain selects everything, which is the combined leftmost-first
@@ -1849,8 +2059,8 @@ fn mask_conninfo_creds_edits(
         // `eq >= name.len()` guard: the text can open with `pwd=` before
         // any longer name could fit), per anchor: the query anchor's
         // list (the extended set when the extended rule selected it, a
-        // superset of the shared five), then the lookbehind's (always
-        // the shared five — libpq has no ops-param extension). `[ \t]*`
+        // superset of the shared six), then the lookbehind's (always
+        // the shared six — libpq has no ops-param extension). `[ \t]*`
         // before the `=` is skipped first (libpq's `password = 'x'`).
         let name_end = skip_hspace_back(bytes, eq, cursor);
         let mut name_start = None;
@@ -2083,6 +2293,9 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     if rules.auth_headers() {
         run_pass(&mut owned, text, mask_auth_headers);
     }
+    if rules.cookie_headers() {
+        run_pass(&mut owned, text, mask_cookie_headers);
+    }
     if rules.oauth_tokens() {
         run_pass(&mut owned, text, mask_oauth_tokens);
     }
@@ -2134,6 +2347,7 @@ pub enum LogRule {
     UriUserinfo,
     PgDetailLines,
     AuthHeaders,
+    CookieHeaders,
     OauthTokens,
     JwtTokens,
     PresignedUrlSigs,
@@ -2148,10 +2362,11 @@ impl LogRule {
     /// Every rule, in canonical pass order: the index-aligned twin of
     /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
     /// published tuple.
-    pub const ALL: [LogRule; 11] = [
+    pub const ALL: [LogRule; 12] = [
         LogRule::UriUserinfo,
         LogRule::PgDetailLines,
         LogRule::AuthHeaders,
+        LogRule::CookieHeaders,
         LogRule::OauthTokens,
         LogRule::JwtTokens,
         LogRule::PresignedUrlSigs,
@@ -2201,6 +2416,7 @@ impl LogRule {
             }
             Self::UriUserinfo => mask_uri_userinfo_edits(text),
             Self::AuthHeaders => mask_auth_headers_edits(text),
+            Self::CookieHeaders => mask_cookie_headers_edits(text),
             Self::OauthTokens => mask_oauth_tokens_edits(text),
             Self::JwtTokens => mask_jwt_tokens_edits(text),
             Self::PresignedUrlSigs => mask_presigned_url_sigs_edits(text),
@@ -2279,7 +2495,9 @@ mod tests {
         assert_eq!(LogRule::from_name("not_a_rule"), None);
         // One text every rule fires somewhere in.
         let text = "postgres://u:pw@h/db\nDETAIL: row\n\
-                    Authorization: Bearer abcdef123456 access_token=abc\n\
+                    Authorization: Bearer abcdef123456\n\
+                    Cookie: sid=abc; theme=dark\n\
+                    access_token=abc\n\
                     eyJabcdefghij.eyJabcdefghij.abcdefghij\n\
                     ?X-Amz-Signature=abcdef&password=p1\n\
                     host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
@@ -2288,6 +2506,7 @@ mod tests {
             RuleSet::URI_USERINFO,
             RuleSet::PG_DETAIL_LINES,
             RuleSet::AUTH_HEADERS,
+            RuleSet::COOKIE_HEADERS,
             RuleSet::OAUTH_TOKENS,
             RuleSet::JWT_TOKENS,
             RuleSet::PRESIGNED_URL_SIGS,
@@ -2646,7 +2865,7 @@ mod tests {
             scrub("postgresql://h/db?sslpassword=p", RuleSet::ALL),
             "postgresql://h/db?sslpassword=***"
         );
-        // `key=` is NOT one of the five shared names: the base rule (and
+        // `key=` is NOT one of the six shared names: the base rule (and
         // the libpq anchor) leave it alone. The FULL chain runs the
         // extended key set (`uri_query_creds_extended`, the deliberate
         // widening — see the module docs), where it masks.
@@ -2792,7 +3011,7 @@ mod tests {
     #[test]
     fn extended_rule_covers_the_ops_standard_names() {
         // Per-name vectors, one per key the adoption verdict flagged and
-        // its set carries (the shared five ride along as a superset).
+        // its set carries (the shared six ride along as a superset).
         for name in [
             "sig",
             "api_key",
@@ -2958,7 +3177,7 @@ mod tests {
             scrub("?key='a b'&x=1", RuleSet::URI_QUERY_CREDS_EXTENDED),
             "?key=***&x=1"
         );
-        // The extended set is a SUPERSET lane: the base five keep their
+        // The extended set is a SUPERSET lane: the shared six keep their
         // exact vectors under the extended rule too, and the lookbehind
         // grammar still answers to `libpq_conninfo_creds` only.
         assert_eq!(
@@ -2972,7 +3191,7 @@ mod tests {
             scrub("host=h api_key=k password=p", RuleSet::LIBPQ_CONNINFO_CREDS),
             "host=h api_key=k password=***"
         );
-        // The lookbehind grammar's name set stays the SHARED five: the
+        // The lookbehind grammar's name set stays the SHARED six: the
         // ops-standard names are URI-query keys (`key=k` at text start is
         // a libpq keyword shape no source names), so only the query
         // anchor extends.
@@ -2986,7 +3205,7 @@ mod tests {
     }
 
     #[test]
-    fn the_five_shared_names_keep_their_vectors_under_every_lane() {
+    fn the_six_shared_names_keep_their_vectors_under_every_lane() {
         // The byte-identity discipline, spelled: the base rule's and the
         // libpq rule's pinned vectors do not move when the extended rule
         // exists alongside them.
@@ -2996,6 +3215,7 @@ mod tests {
             "?password=a@b@c&x=1",
             "host=db PASSWORD='hun ter2'",
             "postgresql://h/db?sslpassword=p",
+            "?aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&x=1",
         ] {
             let base = scrub(
                 text,
@@ -3182,6 +3402,7 @@ mod tests {
         for rules in [
             RuleSet::PG_DETAIL_LINES,
             RuleSet::URI_USERINFO,
+            RuleSet::COOKIE_HEADERS,
             RuleSet::URI_QUERY_CREDS,
             RuleSet::URI_QUERY_CREDS_EXTENDED,
             RuleSet::LIBPQ_CONNINFO_CREDS,
@@ -3282,6 +3503,7 @@ mod tests {
             RuleSet::PG_DETAIL_LINES,
             RuleSet::URI_USERINFO,
             RuleSet::AUTH_HEADERS,
+            RuleSet::COOKIE_HEADERS,
             RuleSet::OAUTH_TOKENS,
             RuleSet::JWT_TOKENS,
             RuleSet::PRESIGNED_URL_SIGS,
@@ -3329,11 +3551,12 @@ mod tests {
 
     #[test]
     fn the_rule_presets_select_the_documented_sets() {
-        // The default is exactly the ten high-precision bits; ALL adds the
+        // The default is exactly the eleven high-precision bits; ALL adds the
         // opt-in truncated-PEM lane and nothing else.
         let default_bits = RuleSet::URI_USERINFO.0
             | RuleSet::PG_DETAIL_LINES.0
             | RuleSet::AUTH_HEADERS.0
+            | RuleSet::COOKIE_HEADERS.0
             | RuleSet::OAUTH_TOKENS.0
             | RuleSet::JWT_TOKENS.0
             | RuleSet::PRESIGNED_URL_SIGS.0
@@ -3343,13 +3566,206 @@ mod tests {
             | RuleSet::SECRET_TOKENS.0;
         assert_eq!(RuleSet::DEFAULT.0, default_bits);
         assert_eq!(RuleSet::ALL.0, default_bits | RuleSet::PEM_KEY_TRUNCATED.0);
-        assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 10);
-        assert_eq!(LOG_RULES_ALL_NAMES.len(), 11);
-        assert_eq!(LOG_RULES_ALL_NAMES[..10], LOG_RULES_DEFAULT_NAMES);
+        assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 11);
+        assert_eq!(LOG_RULES_ALL_NAMES.len(), 12);
+        assert_eq!(LOG_RULES_ALL_NAMES[..11], LOG_RULES_DEFAULT_NAMES);
         assert_eq!(
-            LOG_RULES_ALL_NAMES[10], "pem_key_truncated",
+            LOG_RULES_ALL_NAMES[11], "pem_key_truncated",
             "the opt-in lane is appended last"
         );
+    }
+
+    #[test]
+    fn cookie_headers_mask_entire_values_and_ignore_prose() {
+        for (text, want) in [
+            ("Cookie: sid=abc; theme=dark", "Cookie: ***"),
+            (
+                "Set-Cookie: sid=\"abc\"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly",
+                "Set-Cookie: ***",
+            ),
+            ("cookie: __Host-sid=xyz; a=1", "cookie: ***"),
+            ("SET-COOKIE: empty=; sid=secret", "SET-COOKIE: ***"),
+            ("\"Cookie\": \"sid=abc; b=2\"", "\"Cookie\": \"***\""),
+            ("\"set-cookie\": \"sid=abc\"", "\"set-cookie\": \"***\""),
+            ("'Cookie': 'sid=abc; b=2'", "'Cookie': '***'"),
+            (r#"\"Cookie\": \"sid=abc; b=2\""#, r#"\"Cookie\": \"***\""#),
+            (
+                r#"\'Set-Cookie\': \'sid=abc; Path=/\'"#,
+                r#"\'Set-Cookie\': \'***\'"#,
+            ),
+            (
+                "curl -H 'Cookie: sid=\"abc\"; b=2' https://example.com",
+                "curl -H 'Cookie: ***' https://example.com",
+            ),
+            ("Error('Cookie: sid=abc')", "Error('Cookie: ***')"),
+            (
+                "Cookie: a=1; b=2\r\nNext-Header: ok",
+                "Cookie: ***\r\nNext-Header: ok",
+            ),
+            (
+                r"'Host: a\r\nCookie: sid=abc\r\nUA: b'",
+                r"'Host: a\r\nCookie: ***\r\nUA: b'",
+            ),
+            // JSON and Python-repr structured records preserve the enclosing
+            // closing quote and sibling fields (including optional spaces/tabs
+            // before `,`/`}`/`]` or pretty-printed newlines), while escaped
+            // quotes inside JSON strings stay consumed as part of the cookie value.
+            (
+                r#"{"msg":"request had cookie: sid=abc","level":"INFO","request_id":"r1"}"#,
+                r#"{"msg":"request had cookie: ***","level":"INFO","request_id":"r1"}"#,
+            ),
+            (
+                r#"{"ts":"2026-06-01T00:00:00Z","msg":"inbound headers: Cookie: sid=abc; theme=dark","level":"INFO","request_id":"r1"}"#,
+                r#"{"ts":"2026-06-01T00:00:00Z","msg":"inbound headers: Cookie: ***","level":"INFO","request_id":"r1"}"#,
+            ),
+            (
+                r#"{"msg":"Cookie: sid=\"abc\"; theme=dark","level":"INFO"}"#,
+                r#"{"msg":"Cookie: ***","level":"INFO"}"#,
+            ),
+            (
+                r#"{"msg":"hdr Cookie: sid=\"abc\"; theme=dark","level":"INFO"}"#,
+                r#"{"msg":"hdr Cookie: ***","level":"INFO"}"#,
+            ),
+            (
+                r#"{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}"#,
+                r#"{"msg":"hdr Cookie: ***","level":"INFO"}"#,
+            ),
+            (r#"{"msg":"Cookie: sid=abc"}"#, r#"{"msg":"Cookie: ***"}"#),
+            (
+                r#"{"msg":"req Cookie: sid=abc"}"#,
+                r#"{"msg":"req Cookie: ***"}"#,
+            ),
+            (
+                r#"{"msg": "hdr Cookie: sid=abc" }"#,
+                r#"{"msg": "hdr Cookie: ***" }"#,
+            ),
+            (
+                r#"{"msg": "hdr Cookie: sid=abc"  ,"level":"INFO"}"#,
+                r#"{"msg": "hdr Cookie: ***"  ,"level":"INFO"}"#,
+            ),
+            (
+                "{\n  \"msg\": \"hdr Cookie: sid=abc\"\n}",
+                "{\n  \"msg\": \"hdr Cookie: ***\"\n}",
+            ),
+            (
+                "{\r\n  \"msg\": \"hdr Cookie: sid=abc\"  \r\n}",
+                "{\r\n  \"msg\": \"hdr Cookie: ***\"  \r\n}",
+            ),
+            (
+                r#"["Cookie: sid=abc", "other"]"#,
+                r#"["Cookie: ***", "other"]"#,
+            ),
+            (
+                r#"["req Cookie: sid=abc", "other"]"#,
+                r#"["req Cookie: ***", "other"]"#,
+            ),
+            (r#"["req Cookie: sid=abc"]"#, r#"["req Cookie: ***"]"#),
+            (
+                "{'msg': 'Cookie: sid=abc', 'level': 'INFO'}",
+                "{'msg': 'Cookie: ***', 'level': 'INFO'}",
+            ),
+            (
+                "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
+                "{'msg': 'req Cookie: ***', 'level': 'INFO'}",
+            ),
+            // Raw HTTP headers, double-escaped embedded strings, mid-field
+            // space-separated logfmt, and genuinely unterminated bare headers
+            // fail closed to EOL/EOF.
+            ("Cookie: sid=\"abc\"; theme=dark", "Cookie: ***"),
+            ("Cookie: sid=abc; raw=\"unterminated", "Cookie: ***"),
+            (r"Cookie: sid=abc\rNext: ok", r"Cookie: ***\rNext: ok"),
+            (
+                r#"{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}"#,
+                r#"{\"msg\":\"Cookie: ***"#,
+            ),
+            (
+                r#"level=info msg="hdr Cookie: sid=abc" request_id=r1"#,
+                r#"level=info msg="hdr Cookie: ***"#,
+            ),
+        ] {
+            let masked = scrub(text, RuleSet::COOKIE_HEADERS);
+            assert_eq!(masked, want, "{text:?}");
+            // Strict 1-round fixed point and identity borrow on masked output.
+            assert!(
+                matches!(
+                    scrub_log_text(&masked, RuleSet::COOKIE_HEADERS),
+                    Cow::Borrowed(_)
+                ),
+                "expected identity borrow after masking {text:?} -> {masked:?}"
+            );
+        }
+        // Benign prose, non-cookie header names, and already-masked headers stay untouched.
+        for text in [
+            "cookie: chocolate chip",
+            "No cookie: retrying",
+            "baked a cookie: delicious",
+            "{\"cookie\": \"enabled\"}",
+            "accept_cookie: sid=abc",
+            "my-cookie: sid=abc",
+            "X-Cookie: sid=abc",
+            "X-Set-Cookie: sid=abc",
+            "Cookie2: sid=abc",
+            "Cookie: ***",
+            "Set-Cookie: ***",
+            "Cookie:\nsid=abc",
+        ] {
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::COOKIE_HEADERS),
+                    Cow::Borrowed(_)
+                ),
+                "expected identity borrow for {text:?}"
+            );
+            assert!(
+                LogRule::CookieHeaders.spans(text).is_empty(),
+                "expected no spans for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aws_secret_access_key_masks_in_shared_query_and_conninfo_lanes() {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        for (text, rules, want) in [
+            (
+                format!("AWS_SECRET_ACCESS_KEY={secret}"),
+                RuleSet::LIBPQ_CONNINFO_CREDS,
+                "AWS_SECRET_ACCESS_KEY=***",
+            ),
+            (
+                format!("export AWS_SECRET_ACCESS_KEY={secret}+a="),
+                RuleSet::DEFAULT,
+                "export AWS_SECRET_ACCESS_KEY=***",
+            ),
+            (
+                format!("aws_secret_access_key = \"{secret}\""),
+                RuleSet::LIBPQ_CONNINFO_CREDS,
+                "aws_secret_access_key = ***",
+            ),
+            (
+                format!("?aws_secret_access_key={secret}&ok=1"),
+                RuleSet::URI_QUERY_CREDS,
+                "?aws_secret_access_key=***&ok=1",
+            ),
+        ] {
+            assert_eq!(scrub(&text, rules), want, "{text:?}");
+        }
+        for untouched in [
+            "xaws_secret_access_key=secret",
+            r#"{"aws_secret_access_key": "secret123"}"#,
+            "aws_secret_access_key: secret123",
+        ] {
+            for rules in [
+                RuleSet::URI_QUERY_CREDS,
+                RuleSet::LIBPQ_CONNINFO_CREDS,
+                RuleSet::DEFAULT,
+            ] {
+                assert!(
+                    matches!(scrub_log_text(untouched, rules), Cow::Borrowed(_)),
+                    "expected identity borrow for {untouched:?} under {rules:?}"
+                );
+            }
+        }
     }
 
     #[test]

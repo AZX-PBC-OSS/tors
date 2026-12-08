@@ -399,6 +399,11 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "Authorization: Bearer abc",
             "Authorization: Bearer ***",
         ),
+        (
+            "cookie_headers",
+            "Cookie: sid=abc; theme=dark",
+            "Cookie: ***",
+        ),
         ("oauth_tokens", "?access_token=x", "?access_token=***"),
         ("jwt_tokens", jwt, "***"),
         (
@@ -420,6 +425,26 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "{name} selects its canonical rule"
         );
     }
+    assert_eq!(
+        core::scrub_log_text(
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            Some(r#"["libpq_conninfo_creds"]"#),
+        )
+        .expect("libpq_conninfo_creds accepts aws_secret_access_key"),
+        "AWS_SECRET_ACCESS_KEY=***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Set-Cookie: sid=\"abc\"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly",
+            None,
+        )
+        .expect("default rules include cookie_headers"),
+        "Set-Cookie: ***"
+    );
+    assert_eq!(
+        core::scrub_log_text("cookie: chocolate chip", None).expect("prose stays untouched"),
+        "cookie: chocolate chip"
+    );
 }
 
 #[test]

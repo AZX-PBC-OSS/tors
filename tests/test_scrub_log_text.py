@@ -1,8 +1,9 @@
 """Contract gate for ``tors.scrub_log_text``: named-rule, GIL-free log and
 exception-text scrubbing, pinned to the grammar definition it ships with
-(``tests/reference.py``; the compiled regexes there are the definition and
-are differentially
-enforced by ``tests/test_scrub_log_text_parity.py``).
+(``tests/reference.py``; the regex-backed rules' compiled patterns and the
+hand-written Python reference scanners for ``cookie_headers`` and
+``secret_tokens`` there are the definition and are differentially enforced
+by ``tests/test_scrub_log_text_parity.py``).
 
 What this gate pins, oracle-derived literal by literal:
 
@@ -24,19 +25,22 @@ What this gate pins, oracle-derived literal by literal:
   RFC 3986 §3.2.1 — ``\\b`` word boundary before the scheme — including the
   Unicode cases where CPython's ``\\w`` and a naive Rust alphanumeric check
   disagree).
-- auth_headers / oauth_tokens / jwt_tokens / presigned_url_sigs: the
-  protocol credential shapes. Each preserves the non-secret frame (header
-  name, scheme, key, delimiter) and masks only the value; ``auth_headers``
-  runs before ``jwt_tokens`` so ``Authorization: Bearer eyJ...`` keeps its
-  frame.
+- auth_headers / cookie_headers / oauth_tokens / jwt_tokens /
+  presigned_url_sigs: the five protocol credential shapes. Each preserves the
+  non-secret frame (header name, scheme, key, delimiter) and masks only the
+  value; ``auth_headers`` runs before ``cookie_headers`` and ``jwt_tokens`` so
+  ``Authorization: Bearer eyJ...`` keeps its frame, and ``cookie_headers``
+  masks cookie values whole before ``oauth_tokens``, ``jwt_tokens``, conninfo,
+  and ``secret_tokens``.
 - uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds: the
-  password-family connection
+  shared and extended credential connection
   parameters, ONE pass under three names (the anchor grammars and key sets
   of the live
   chain's single combined regex): ``[?&]name=value`` and the libpq keyword
   form ``name[ \\t]*=[ \\t]*value`` (a non-``[A-Za-z0-9_]`` char — or text
-  start — before the name). Names are the five credential parameters
-  (``password``/``passphrase``/``passwd``/``pwd``/``sslpassword``) matched
+  start — before the name). Names are the six shared credential parameters
+  (``aws_secret_access_key``/``password``/``passphrase``/``passwd``/``pwd``/
+  ``sslpassword``) matched
   CASE-INSENSITIVELY (0.7.0 matched exact lowercase and shipped every other
   casing's value verbatim); the value is a libpq single-quoted string
   (spaces, ``\\'``/``\\\\`` escapes, SQL's ``''`` doubling), a
@@ -49,13 +53,14 @@ What this gate pins, oracle-derived literal by literal:
   (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
 - canonical order: the rules apply uri_userinfo -> pg_detail_lines ->
-  auth_headers -> oauth_tokens -> jwt_tokens -> presigned_url_sigs -> the
+  auth_headers -> cookie_headers -> oauth_tokens -> jwt_tokens ->
+  presigned_url_sigs -> the
   conninfo pass -> the unified secret pass, each rule a whole pass before
   the next; the order is a
   contract (``uri_userinfo`` runs before ``pg_detail_lines`` with a
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
-  ``rules=None`` is ``LOG_RULES_DEFAULT`` (ten rules); ``LOG_RULES_ALL``
+  ``rules=None`` is ``LOG_RULES_DEFAULT`` (eleven rules); ``LOG_RULES_ALL``
   adds ``pem_key_truncated``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires in any round — including the ``***`` fixed points, where a rule
@@ -108,7 +113,6 @@ EXTENDED_RULE_NAMES = (
     "passkey",
     "auth",
     "pw",
-    "aws_secret_access_key",
     "aws_session_token",
     "secret_access_key",
     "client_assertion",
@@ -129,6 +133,7 @@ URI_USER = ["uri_userinfo"]
 URI_QUERY = ["uri_query_creds"]
 LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
+COOKIE = ["cookie_headers"]
 OAUTH = ["oauth_tokens"]
 JWT = ["jwt_tokens"]
 PRESIGNED = ["presigned_url_sigs"]
@@ -515,6 +520,52 @@ class TestLibpqConninfoCreds:
             "host=h password=p ?password=***"
         )
 
+    def test_aws_secret_access_key_masks_in_env_ini_logfmt_and_query_forms(self) -> None:
+        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        for text, rules, expected in [
+            (
+                f"AWS_SECRET_ACCESS_KEY={secret}",
+                LIBPQ,
+                "AWS_SECRET_ACCESS_KEY=***",
+            ),
+            (
+                f"export AWS_SECRET_ACCESS_KEY={secret}+a=",
+                None,
+                "export AWS_SECRET_ACCESS_KEY=***",
+            ),
+            (
+                f'aws_secret_access_key = "{secret}"',
+                LIBPQ,
+                "aws_secret_access_key = ***",
+            ),
+            (
+                f"aws_secret_access_key='{secret}'",
+                LIBPQ,
+                "aws_secret_access_key=***",
+            ),
+            (
+                f"?aws_secret_access_key={secret}&ok=1",
+                URI_QUERY,
+                "?aws_secret_access_key=***&ok=1",
+            ),
+            (
+                f"env AWS_SECRET_ACCESS_KEY={secret}+x/y= region=us-east-1",
+                None,
+                "env AWS_SECRET_ACCESS_KEY=*** region=us-east-1",
+            ),
+        ]:
+            assert scrub_log_text(text, rules) == expected, text
+            assert reference_scrub_log_text(text, rules) == expected, text
+        for untouched in (
+            f"xaws_secret_access_key={secret}",
+            f"_aws_secret_access_key={secret}",
+            '{"aws_secret_access_key": "secret123"}',
+            "aws_secret_access_key: secret123",
+        ):
+            for rules in (URI_QUERY, LIBPQ, None):
+                assert scrub_log_text(untouched, rules) is untouched, (rules, untouched)
+                assert reference_scrub_log_text(untouched, rules) == untouched, (rules, untouched)
+
     def test_the_two_names_run_one_combined_pass(self) -> None:
         text = "host=h password=p ?password=q"
         both = scrub_log_text(text, ["uri_query_creds", "libpq_conninfo_creds"])
@@ -523,7 +574,7 @@ class TestLibpqConninfoCreds:
 
 class TestUriQueryCredsExtended:
     """The fifth named rule: the SAME ``[?&]`` URI-query anchor over the
-    EXTENDED credential-key set — the shared five plus the ops-standard
+    EXTENDED credential-key set — the shared six plus the ops-standard
     query-parameter names the adoption verdict flagged (``sig=``,
     ``api_key=``, ``sas_token=``). The set's sources are the published
     scanner lists, transcribed and closed (ESLint
@@ -537,7 +588,7 @@ class TestUriQueryCredsExtended:
     rules with their own pinned contracts, never as parameters — a
     pinned contract a caller can widen is not pinned).
 
-    Byte-identity discipline: the shared five's vectors are unchanged
+    Byte-identity discipline: the shared six's vectors are unchanged
     under every lane, including the default chain (the superset lane
     only ADDS names)."""
 
@@ -549,8 +600,15 @@ class TestUriQueryCredsExtended:
                 f"?{name}=***&x=1"
             ), name
 
-    def test_the_shared_five_ride_along_superset_lane(self) -> None:
-        for name in ("password", "passphrase", "passwd", "pwd", "sslpassword"):
+    def test_the_shared_six_ride_along_superset_lane(self) -> None:
+        for name in (
+            "aws_secret_access_key",
+            "password",
+            "passphrase",
+            "passwd",
+            "pwd",
+            "sslpassword",
+        ):
             assert scrub_log_text(f"?{name}=v", ["uri_query_creds_extended"]) == (
                 f"?{name}=***"
             ), name
@@ -558,6 +616,7 @@ class TestUriQueryCredsExtended:
     def test_names_are_case_insensitive(self) -> None:
         for name in (
             *self.EXTENDED_NAMES,
+            "aws_secret_access_key",
             "password",
             "passphrase",
             "passwd",
@@ -576,7 +635,7 @@ class TestUriQueryCredsExtended:
     def test_the_default_chain_includes_the_extension(self) -> None:
         # The full chain runs the widest key set: the adoption verdict's
         # whole point (a scrubber that leaves ?sig= verbatim without an
-        # opt-in is the under-redaction direction). The shared five's
+        # opt-in is the under-redaction direction). The shared six's
         # default-chain vectors do not move (the parity corpus pins them
         # lane by lane).
         assert scrub_log_text("?sig=abc&api_key=x") == "?sig=***&api_key=***"
@@ -594,10 +653,10 @@ class TestUriQueryCredsExtended:
             "?refresh_token=***&oauth_token=***"
         )
 
-    def test_the_base_rule_still_answers_only_the_shared_five(self) -> None:
+    def test_the_base_rule_still_answers_only_the_shared_six(self) -> None:
         # uri_query_creds's own contract does not widen: sig/api_key/
         # sas_token/key are invisible to it (an explicit-rules caller
-        # keeps the exact five-name behavior).
+        # keeps the exact six-name behavior).
         for name in self.EXTENDED_NAMES:
             assert scrub_log_text(f"?{name}=v", ["uri_query_creds"]) == f"?{name}=v", name
 
@@ -668,9 +727,9 @@ class TestUriQueryCredsExtended:
         assert scrub_log_text("?sig=", ["uri_query_creds_extended"]) == "?sig="
         assert scrub_log_text("?sig", ["uri_query_creds_extended"]) == "?sig"
 
-    def test_the_lookbehind_anchor_stays_the_shared_five(self) -> None:
+    def test_the_lookbehind_anchor_stays_the_shared_six(self) -> None:
         # The extension is URI-query-shaped: the libpq keyword grammar
-        # keeps the shared five (`key=k` at text start is a libpq
+        # keeps the shared six (`key=k` at text start is a libpq
         # keyword shape no source names).
         assert scrub_log_text("key=k password=p", ["libpq_conninfo_creds"]) == "key=k password=***"
         assert scrub_log_text(
@@ -834,6 +893,258 @@ class TestAuthHeaders:
 
         assert scrub_log_text(text, AUTH) == expected
         assert reference_scrub_log_text(text, AUTH) == expected
+
+
+class TestCookieHeaders:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Cookie: sid=abc; theme=dark", "Cookie: ***"),
+            (
+                'Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly',
+                "Set-Cookie: ***",
+            ),
+            ("cookie: __Host-sid=xyz; a=1", "cookie: ***"),
+            ("SET-COOKIE: __Secure-token=123; Path=/", "SET-COOKIE: ***"),
+            ("Cookie: empty=; sid=secret", "Cookie: ***"),
+            ("Cookie: $Version=1; a~b+c=val", "Cookie: ***"),
+            ('{"Cookie": "sid=abc; b=2", "other": "ok"}', '{"Cookie": "***", "other": "ok"}'),
+            ('{"set-cookie": "sid=abc"}', '{"set-cookie": "***"}'),
+            ('{"Cookie": "sid=\\"abc\\"; Path=/"}', '{"Cookie": "***"}'),
+            ("{'Cookie': 'sid=abc; b=2', 'ok': 1}", "{'Cookie': '***', 'ok': 1}"),
+            (
+                r'\"Cookie\": \"sid=abc; b=2\"',
+                r'\"Cookie\": \"***\"',
+            ),
+            (
+                r"\'Set-Cookie\': \'sid=abc; Path=/\'",
+                r"\'Set-Cookie\': \'***\'",
+            ),
+            (
+                "curl -H 'Cookie: sid=\"abc\"; b=2' https://example.com",
+                "curl -H 'Cookie: ***' https://example.com",
+            ),
+            ("Error('Cookie: sid=abc')", "Error('Cookie: ***')"),
+            (
+                "Cookie: a=1; b=2\r\nNext-Header: ok",
+                "Cookie: ***\r\nNext-Header: ok",
+            ),
+            (
+                "Set-Cookie: a=1\nCookie: b=2\nHost: example.com",
+                "Set-Cookie: ***\nCookie: ***\nHost: example.com",
+            ),
+            (
+                r"'Host: a\r\nCookie: sid=abc\r\nUA: b'",
+                r"'Host: a\r\nCookie: ***\r\nUA: b'",
+            ),
+            (
+                r"Cookie: sid=abc\nNext-Header: ok",
+                r"Cookie: ***\nNext-Header: ok",
+            ),
+            # Unclosed quote fails closed to EOL without crossing a real newline.
+            (
+                '"Cookie": "sid=unterminated\nNext: ok',
+                '"Cookie": "***\nNext: ok',
+            ),
+        ],
+    )
+    def test_cookie_headers_mask_entire_value_across_framings(
+        self, text: str, expected: str
+    ) -> None:
+        masked = scrub_log_text(text, COOKIE)
+        assert masked == expected, text
+        assert reference_scrub_log_text(text, COOKIE) == expected, text
+        # Strict 1-round fixed point: re-scrubbing returns the original object.
+        assert scrub_log_text(masked, COOKIE) is masked, masked
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "cookie: chocolate chip",
+            "No cookie: retrying",
+            "baked a cookie: delicious",
+            '{"cookie": "enabled"}',
+            "accept_cookie: true",
+            "accept_cookie: sid=abc",
+            "my-cookie: sid=abc",
+            "X-Cookie: sid=abc",
+            "X-Set-Cookie: sid=abc",
+            "Cookie2: sid=abc",
+            "Cookie: ***",
+            "Set-Cookie: ***",
+            '{"Cookie": "***"}',
+            "Cookie:\nsid=abc",
+            "Cookie\n: sid=abc",
+            "Cookie: =emptyname",
+        ],
+    )
+    def test_prose_non_cookie_headers_and_masked_values_stay_identity(self, text: str) -> None:
+        assert scrub_log_text(text, COOKIE) is text, text
+        assert reference_scrub_log_text(text, COOKIE) == text, text
+
+    def test_cookie_headers_run_before_oauth_jwt_conninfo_and_secrets_in_default_chain(
+        self,
+    ) -> None:
+        text = (
+            f"Authorization: Bearer short\r\n"
+            f"Cookie: sid={JWT_TOKEN}; access_token=tok123; "
+            f"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\r\n"
+            f"Host: api.example.com"
+        )
+        expected = (
+            "Authorization: Bearer ***\r\n"
+            "Cookie: ***\r\n"
+            "Host: api.example.com"
+        )
+        assert scrub_log_text(text) == expected
+        assert reference_scrub_log_text(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected", "parsed_expected"),
+        [
+            (
+                '{"msg":"request had cookie: sid=abc","level":"INFO","request_id":"r1"}',
+                '{"msg":"request had cookie: ***","level":"INFO","request_id":"r1"}',
+                {"msg": "request had cookie: ***", "level": "INFO", "request_id": "r1"},
+            ),
+            (
+                '{"ts":"2026-06-01T00:00:00Z",'
+                '"msg":"inbound headers: Cookie: sid=abc; theme=dark",'
+                '"level":"INFO","request_id":"r1"}',
+                '{"ts":"2026-06-01T00:00:00Z",'
+                '"msg":"inbound headers: Cookie: ***",'
+                '"level":"INFO","request_id":"r1"}',
+                {
+                    "ts": "2026-06-01T00:00:00Z",
+                    "msg": "inbound headers: Cookie: ***",
+                    "level": "INFO",
+                    "request_id": "r1",
+                },
+            ),
+            (
+                r'{"msg":"Cookie: sid=\"abc\"; theme=dark","level":"INFO"}',
+                '{"msg":"Cookie: ***","level":"INFO"}',
+                {"msg": "Cookie: ***", "level": "INFO"},
+            ),
+            (
+                r'{"msg":"hdr Cookie: sid=\"abc\"; theme=dark","level":"INFO"}',
+                '{"msg":"hdr Cookie: ***","level":"INFO"}',
+                {"msg": "hdr Cookie: ***", "level": "INFO"},
+            ),
+            (
+                r'{"msg":"hdr Cookie: sid=abc\\","level":"INFO"}',
+                '{"msg":"hdr Cookie: ***","level":"INFO"}',
+                {"msg": "hdr Cookie: ***", "level": "INFO"},
+            ),
+            (
+                '{"msg":"Cookie: sid=abc"}',
+                '{"msg":"Cookie: ***"}',
+                {"msg": "Cookie: ***"},
+            ),
+            (
+                '{"msg":"req Cookie: sid=abc"}',
+                '{"msg":"req Cookie: ***"}',
+                {"msg": "req Cookie: ***"},
+            ),
+            (
+                '["Cookie: sid=abc", "other"]',
+                '["Cookie: ***", "other"]',
+                ["Cookie: ***", "other"],
+            ),
+            (
+                '["req Cookie: sid=abc", "other"]',
+                '["req Cookie: ***", "other"]',
+                ["req Cookie: ***", "other"],
+            ),
+            (
+                '["req Cookie: sid=abc"]',
+                '["req Cookie: ***"]',
+                ["req Cookie: ***"],
+            ),
+            (
+                '{"msg": "hdr Cookie: sid=abc" }',
+                '{"msg": "hdr Cookie: ***" }',
+                {"msg": "hdr Cookie: ***"},
+            ),
+            (
+                '{"msg": "hdr Cookie: sid=abc"  ,"level":"INFO"}',
+                '{"msg": "hdr Cookie: ***"  ,"level":"INFO"}',
+                {"msg": "hdr Cookie: ***", "level": "INFO"},
+            ),
+            (
+                '{\n  "msg": "hdr Cookie: sid=abc"\n}',
+                '{\n  "msg": "hdr Cookie: ***"\n}',
+                {"msg": "hdr Cookie: ***"},
+            ),
+            (
+                '{\r\n  "msg": "hdr Cookie: sid=abc"  \r\n}',
+                '{\r\n  "msg": "hdr Cookie: ***"  \r\n}',
+                {"msg": "hdr Cookie: ***"},
+            ),
+            (
+                r'{"msg":"req Cookie: sid=abc\nNext: ok","level":"INFO"}',
+                r'{"msg":"req Cookie: ***\nNext: ok","level":"INFO"}',
+                {"msg": "req Cookie: ***\nNext: ok", "level": "INFO"},
+            ),
+        ],
+    )
+    def test_cookie_headers_preserve_json_records(
+        self, text: str, expected: str, parsed_expected: object
+    ) -> None:
+        for rules in (COOKIE, None):
+            masked = scrub_log_text(text, rules)
+            assert masked == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert json.loads(masked) == parsed_expected, masked
+            assert scrub_log_text(masked, COOKIE) is masked, masked
+
+    def test_cookie_headers_preserve_jsonl_python_repr_and_raw_bare_fail_closed(self) -> None:
+        jsonl = (
+            '{"msg":"request had cookie: sid=abc","level":"INFO","request_id":"r1"}\n'
+            '{"ts":"2026-06-01T00:00:00Z",'
+            '"msg":"inbound headers: Cookie: sid=abc; theme=dark",'
+            '"level":"INFO","request_id":"r2"}'
+        )
+        scrubbed_jsonl = scrub_log_text(jsonl)
+        assert scrubbed_jsonl == reference_scrub_log_text(jsonl)
+        parsed_lines = [json.loads(line) for line in scrubbed_jsonl.splitlines()]
+        assert parsed_lines == [
+            {"msg": "request had cookie: ***", "level": "INFO", "request_id": "r1"},
+            {
+                "ts": "2026-06-01T00:00:00Z",
+                "msg": "inbound headers: Cookie: ***",
+                "level": "INFO",
+                "request_id": "r2",
+            },
+        ]
+
+        for text, expected in [
+            (
+                "{'msg': 'Cookie: sid=abc', 'level': 'INFO'}",
+                "{'msg': 'Cookie: ***', 'level': 'INFO'}",
+            ),
+            (
+                "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
+                "{'msg': 'req Cookie: ***', 'level': 'INFO'}",
+            ),
+            ('Cookie: sid="abc"; theme=dark', "Cookie: ***"),
+            ('Cookie: sid=abc; raw="unterminated', "Cookie: ***"),
+            (r"Cookie: sid=abc\rNext: ok", r"Cookie: ***\rNext: ok"),
+            # Documented fail-closed boundaries: bare headers inside
+            # double-escaped strings or mid-field space-separated logfmt
+            # consume through EOL/EOF rather than guessing a delimiter.
+            (
+                r'{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}',
+                r'{\"msg\":\"Cookie: ***',
+            ),
+            (
+                'level=info msg="hdr Cookie: sid=abc" request_id=r1',
+                'level=info msg="hdr Cookie: ***',
+            ),
+        ]:
+            assert scrub_log_text(text, COOKIE) == expected, text
+            assert scrub_log_text(text) == expected, text
+            assert reference_scrub_log_text(text, COOKIE) == expected, text
 
 
 class TestOauthTokens:
@@ -1159,11 +1470,12 @@ class TestDefaultRuleSet:
         text = "Authorization: Bearer abc ?access_token=t1&sig=s1"
         assert scrub_log_text(text) == scrub_log_text(text, LOG_RULES_DEFAULT)
 
-    def test_the_default_tuple_is_the_ten_high_precision_rules(self) -> None:
+    def test_the_default_tuple_is_the_eleven_high_precision_rules(self) -> None:
         assert LOG_RULES_DEFAULT == (
             "uri_userinfo",
             "pg_detail_lines",
             "auth_headers",
+            "cookie_headers",
             "oauth_tokens",
             "jwt_tokens",
             "presigned_url_sigs",
@@ -1176,19 +1488,23 @@ class TestDefaultRuleSet:
 
     def test_the_default_chain_runs_every_default_rule(self) -> None:
         text = (
-            "Authorization: Bearer abc "
+            "Authorization: Bearer abc\n"
+            "Cookie: sid=abc; theme=dark\n"
             "?access_token=t1 "
             f"{JWT_TOKEN} "
             "?X-Amz-Signature=s1 "
             "postgres://u:pw@h/db?password=p "
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY "
             "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         )
         assert scrub_log_text(text) == (
-            "Authorization: Bearer *** "
+            "Authorization: Bearer ***\n"
+            "Cookie: ***\n"
             "?access_token=*** "
             "*** "
             "?X-Amz-Signature=*** "
             "postgres://u:***@h/db?password=*** "
+            "AWS_SECRET_ACCESS_KEY=*** "
             "***"
         )
 
@@ -1249,6 +1565,159 @@ class TestProtocolComposition:
         assert scrub_log_text(once, LOG_RULES_ALL) == once
 
 
+@st.composite
+def _cookie_framing_texts(draw: st.DrawFn) -> str:
+    """Structured `frames x value-pieces x tails` generator so most examples
+    trigger `cookie_headers` masking and exercise every framing, escape, and
+    termination branch alongside prose/prefix rejections."""
+    frame_kind = draw(
+        st.sampled_from(
+            [
+                "bare",
+                "bare_json",
+                "bare_repr",
+                "quoted",
+                "escaped",
+                "wrapper",
+                "prose_or_near_miss",
+            ]
+        )
+    )
+    header = draw(
+        st.sampled_from(["Cookie", "Set-Cookie", "cookie", "set-cookie", "SET-COOKIE"])
+    )
+    sp_before = draw(st.sampled_from(["", " ", "\t"]))
+    sp_after = draw(st.sampled_from(["", " ", "\t"]))
+    cookie_head = draw(
+        st.sampled_from(["sid=", "__Host-a.b=", "empty=", "$Version=", "a~b+c=", "token="])
+    )
+    body_pieces = draw(
+        st.lists(
+            st.sampled_from(
+                [
+                    "abc",
+                    "; ",
+                    ", ",
+                    "=",
+                    '"abc"',
+                    "'abc'",
+                    r'\"abc\"',
+                    r"\'abc\'",
+                    "\\",
+                    "\\\\",
+                    r"\n",
+                    r"\r",
+                    r"\r\n",
+                    "\n",
+                    "\r\n",
+                    r'\"',
+                    r"\'",
+                    '"',
+                    "'",
+                    "é",
+                    r"\é",
+                    "a=1; b=2",
+                    "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/",
+                ]
+            ),
+            min_size=0,
+            max_size=5,
+        )
+    )
+    val = cookie_head + "".join(body_pieces)
+
+    if frame_kind == "bare":
+        prefix = draw(
+            st.sampled_from(["", "Host: a\r\n", "req ", r"\n", r"\r\n", r"\t", r"\\n"])
+        )
+        tail = draw(
+            st.sampled_from(
+                [
+                    "",
+                    "\nNext: ok",
+                    "\r\nNext: ok",
+                    r"\nNext: ok",
+                    r"\r\nNext: ok",
+                    r"\rNext: ok",
+                ]
+            )
+        )
+        return f"{prefix}{header}{sp_before}:{sp_after}{val}{tail}"
+
+    if frame_kind == "bare_json":
+        lead = draw(st.sampled_from(["request had ", "inbound headers: ", "hdr "]))
+        close = draw(
+            st.sampled_from(
+                [
+                    '","level":"INFO"}',
+                    '"}',
+                    '", "other"]',
+                    '"]',
+                    '" }',
+                    '"  ,"level":"INFO"}',
+                    '"\n}',
+                ]
+            )
+        )
+        opener = '["' if close.endswith("]") else '{"msg":"'
+        return f"{opener}{lead}{header}{sp_before}:{sp_after}{val}{close}"
+
+    if frame_kind == "bare_repr":
+        lead = draw(st.sampled_from(["req ", "headers: "]))
+        close = draw(st.sampled_from(["', 'level': 'INFO'}", "'}", "', 'other']", "']"]))
+        opener = "['" if close.endswith("]") else "{'msg': '"
+        return f"{opener}{lead}{header}{sp_before}:{sp_after}{val}{close}"
+
+    if frame_kind == "quoted":
+        q = draw(st.sampled_from(['"', "'"]))
+        close_tail = draw(
+            st.sampled_from([f'{q}, "ok": 1}}', f"{q}}}", f"{q}", "\nNext: ok", ""])
+        )
+        return f"{{{q}{header}{q}{sp_before}:{sp_after}{q}{val}{close_tail}"
+
+    if frame_kind == "escaped":
+        q = draw(st.sampled_from(['"', "'"]))
+        eq = f"\\{q}"
+        close_tail = draw(
+            st.sampled_from(
+                [eq, f'{eq}, "level":"INFO"}}', f"{eq}\nNext: ok", r"\nNext: ok", ""]
+            )
+        )
+        return f"{eq}{header}{eq}{sp_before}:{sp_after}{eq}{val}{close_tail}"
+
+    if frame_kind == "wrapper":
+        q = draw(st.sampled_from(['"', "'"]))
+        prefix = draw(st.sampled_from(["", "curl -H ", "Error(", '{"msg":', "["]))
+        close_tail = draw(
+            st.sampled_from(
+                [
+                    f"{q} https://example.com",
+                    f"{q})",
+                    f'{q},"level":"INFO"}}',
+                    f"{q}]",
+                    f"{q}",
+                    "",
+                ]
+            )
+        )
+        return f"{prefix}{q}{header}{sp_before}:{sp_after}{val}{close_tail}"
+
+    return draw(
+        st.sampled_from(
+            [
+                f"X-{header}:{sp_after}{val}",
+                f"my-{header}:{sp_after}{val}",
+                f"accept_{header}:{sp_after}{val}",
+                f"{header}2:{sp_after}{val}",
+                f"{header}:{sp_after}chocolate chip",
+                f"{header}:{sp_after}***",
+                f"{header}:{sp_after}=bad",
+                f'{{"{header}": "enabled"}}',
+            ]
+        )
+    )
+
+
 class TestProtocolAdversarialDifferential:
     """Structured attacks on the protocol scanners' exact span semantics.
 
@@ -1281,6 +1750,14 @@ class TestProtocolAdversarialDifferential:
         ):
             text = f"{key}:{after_colon}{value_quote}{scheme}{separator}{value}{tail}"
             assert scrub_log_text(text, AUTH) == reference_scrub_log_text(text, AUTH), text
+
+    @given(_cookie_framing_texts())
+    @settings(max_examples=1_500, deadline=None, derandomize=True)
+    def test_cookie_header_quote_frames_and_value_boundaries(self, text: str) -> None:
+        actual = scrub_log_text(text, COOKIE)
+        expected = reference_scrub_log_text(text, COOKIE)
+        assert actual == expected, text
+        assert scrub_log_text(actual, COOKIE) == actual, actual
 
     def test_oauth_quote_frames_and_delimiter_boundaries(self) -> None:
         for key, key_quote, before, delim, after, value_quote, value, tail in itertools.product(
@@ -1463,7 +1940,7 @@ class TestConninfoPassEdgeCases:
         # masking opportunity when no whitespace/`&` intervenes, and the
         # value grammar can split a libpq quoted leg at its internal
         # space, leaving the tail verbatim. PRE-EXISTING on the shared
-        # five (main: `?password=AKIA...host=PASSWORD='hun ter2'` ->
+        # six (main: `?password=AKIA...host=PASSWORD='hun ter2'` ->
         # `?password=*** ter2'`); the extended set only reaches the seam
         # from more anchors. Pinned as-is: do not reorder to "fix".
         assert scrub_log_text("?password=AKIAIOSFODNN7EXAMPLEhost=PASSWORD='hun ter2'") == (
@@ -1498,7 +1975,7 @@ class TestConninfoPassEdgeCases:
         assert scrub_log_text(once, ["uri_query_creds_extended"]) == once
 
     def test_extended_names_at_text_start_and_after_punctuation(self) -> None:
-        # The lookbehind grammar keeps the shared five, but the QUERY
+        # The lookbehind grammar keeps the shared six, but the QUERY
         # anchor only needs the IMMEDIATELY preceding char to be ?/&:
         # punctuation and multi-char prefixes never fire, single ?/& runs do.
         for pre in ("?", "&&", "??", "?&", "&?"):
@@ -1729,7 +2206,7 @@ class TestRulesParameter:
             scrub_log_text("x", ["pg_detail_lines", "uri_creds"])
         assert str(excinfo.value) == (
             "rules must be one of ('uri_userinfo', 'pg_detail_lines', "
-            "'auth_headers', 'oauth_tokens', 'jwt_tokens', "
+            "'auth_headers', 'cookie_headers', 'oauth_tokens', 'jwt_tokens', "
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
             "'secret_tokens', 'pem_key_truncated'), not \"uri_creds\""
@@ -1889,6 +2366,7 @@ class TestIdentityReturn:
             ["uri_query_creds_extended"],
             LIBPQ,
             AUTH,
+            COOKIE,
             OAUTH,
             JWT,
             PRESIGNED,

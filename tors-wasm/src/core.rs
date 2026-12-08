@@ -102,6 +102,7 @@ fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
             "libpq_conninfo_creds" => RuleSet::LIBPQ_CONNINFO_CREDS,
             "secret_tokens" => RuleSet::SECRET_TOKENS,
             "auth_headers" => RuleSet::AUTH_HEADERS,
+            "cookie_headers" => RuleSet::COOKIE_HEADERS,
             "oauth_tokens" => RuleSet::OAUTH_TOKENS,
             "jwt_tokens" => RuleSet::JWT_TOKENS,
             "presigned_url_sigs" => RuleSet::PRESIGNED_URL_SIGS,

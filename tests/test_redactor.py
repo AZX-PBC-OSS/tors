@@ -926,6 +926,32 @@ def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None
         assert redactor.scrub(text) is text, text
 
 
+def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
+    )
+
+    assert redactor.scrub("Cookie: sid=abc; theme=dark") == "Cookie: ***"
+    assert (
+        redactor.scrub(
+            'Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly'
+        )
+        == "Set-Cookie: ***"
+    )
+    assert redactor.scrub('{"Cookie": "sid=abc; b=2"}') == '{"Cookie": "***"}'
+    assert (
+        redactor.scrub("curl -H 'Cookie: sid=\"abc\"; b=2' https://example.com")
+        == "curl -H 'Cookie: ***' https://example.com"
+    )
+    for text in [
+        "cookie: chocolate chip",
+        "No cookie: retrying",
+        '{"cookie": "enabled"}',
+        "Cookie: ***",
+    ]:
+        assert redactor.scrub(text) is text, text
+
+
 # --- the builders ----------------------------------------------------------
 
 

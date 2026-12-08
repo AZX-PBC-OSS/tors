@@ -740,16 +740,18 @@ def reference_first_invalid_offender(
 # --- the scrub_log_text oracle (the log-scrub grammar) --------------------
 #
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
-# to the bounded fixed point of the compiled regex chain below (the grammar's
-# per-round definition, quoted in this file), and the canonical rule order
-# (uri_userinfo first, then pg_detail_lines' two segmenters, the four protocol
-# rules, the conninfo credential pass, and the unified secret pass) is the
-# documented application order of one round; ``reference_scrub_log_text``
-# repeats that round to the same bounded fixed point. The differential
-# harness (tests/test_scrub_log_text_parity.py) runs tors against this
-# reference — a change to any pattern, to the order, or to the round budget
-# is a deliberate grammar change
-# landed in both files together, never a silent tors behavior change.
+# to the bounded fixed point of the reference chain below (compiled regexes
+# plus the ``_cookie_headers_mask`` and ``_secret_tokens_mask`` reference
+# scanners and ``_auth_headers_mask``'s bare-scheme guards), and the canonical
+# rule order (uri_userinfo first, then pg_detail_lines' two segmenters, the
+# five protocol rules — auth_headers, cookie_headers, oauth_tokens, jwt_tokens,
+# presigned_url_sigs — the conninfo credential pass, and the unified secret
+# pass) is the documented application order of one round;
+# ``reference_scrub_log_text`` repeats that round to the same bounded fixed
+# point. The differential harness (tests/test_scrub_log_text_parity.py) runs
+# tors against this reference — a change to any pattern, scanner, order, or
+# round budget is a deliberate grammar change landed in both files together,
+# never a silent tors behavior change.
 # Both the real-newline and repr-escaped `DETAIL:` gutters share the flat
 # character class `[ \t|+]*` (the exact same byte language as
 # `(?:[ \t]*[|+][ \t]*)*[ \t]*` and `src/scrub_impl.rs::escaped_detail_prefix_end`),
@@ -764,11 +766,17 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
 _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
 _URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
 
-#: The password-family parameter names, from the live module's
-#: ``_CRED_PARAM_NAMES`` (``sslpassword`` is the client-TLS key's
-#: passphrase). Spelled once here too and interpolated into the three
-#: compiled patterns below, the same derivation the live module does.
-_CRED_PARAM_NAMES = ("password", "passphrase", "passwd", "pwd", "sslpassword")
+#: The shared credential parameter names (``aws_secret_access_key`` plus the
+#: password-family names; ``sslpassword`` is the client-TLS key's passphrase).
+#: Spelled once here too and interpolated into the compiled patterns below.
+_CRED_PARAM_NAMES = (
+    "aws_secret_access_key",
+    "password",
+    "passphrase",
+    "passwd",
+    "pwd",
+    "sslpassword",
+)
 
 #: The credential value grammar, shared by every anchor of the conninfo
 #: pass: a single-quoted string (``\'``/``\\`` escapes and SQL's ``''``
@@ -872,7 +880,7 @@ _PRESIGNED_SIG_RE = re.compile(
 )
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
-#: masks: the shared five plus the ops-standard query-parameter names and
+#: masks: the shared six plus the ops-standard query-parameter names and
 #: the evidenced cloud, webhook, OAuth, and signing credential names (the
 #: published scanner lists, transcribed and closed — see
 #: src/scrub_impl.rs for the sources and the judicious cuts). A SUPERSET
@@ -960,7 +968,7 @@ _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
 )
 
 #: The extended rule's own anchor split: the SAME ``[?&]`` URI-query
-#: anchor over the extended key set (the shared five included).
+#: anchor over the extended key set (the shared six included).
 _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
     r"([?&](?:"
     + "|".join(_CRED_PARAM_NAMES_EXTENDED)
@@ -976,7 +984,7 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
 #: scan when the anchor/key-set selections MIX (the extended query rule
 #: with the libpq lookbehind, or the shared query rule with either): the
 #: query anchor matches the WIDEST selected key set (extended ⊇ shared),
-#: the lookbehind always the shared five.
+#: the lookbehind always the shared six.
 _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     r"((?:[?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
     r"|(?<![A-Za-z0-9_])(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
@@ -993,6 +1001,7 @@ SCRUB_RULES: tuple[str, ...] = (
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
+    "cookie_headers",
     "oauth_tokens",
     "jwt_tokens",
     "presigned_url_sigs",
@@ -1096,6 +1105,150 @@ def _auth_headers_mask(text: str) -> str:
     return "".join(out)
 
 
+_COOKIE_HEADER_NAMES: tuple[str, ...] = ("set-cookie", "cookie")
+_COOKIE_NAME_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-$~+"
+)
+_ASCII_WORD_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+
+
+def _cookie_headers_mask(text: str) -> str:
+    """The `cookie_headers` pass: strictly linear, colon-driven scan matching
+    `Set-Cookie` and `Cookie` headers (ASCII case-insensitive), preserving
+    the frame verbatim and masking the entire RFC 6265 cookie value to `***`."""
+    n = len(text)
+    out: list[str] = []
+    out_pos = 0
+    cursor = 0
+    search_pos = 0
+    while True:
+        colon = text.find(":", search_pos)
+        if colon == -1:
+            break
+        search_pos = colon + 1
+        if colon < cursor:
+            continue
+
+        before_colon = colon
+        while before_colon > cursor and text[before_colon - 1] in (" ", "\t"):
+            before_colon -= 1
+
+        name_end = before_colon
+        if name_end > cursor and text[name_end - 1] in ('"', "'"):
+            name_end -= 1
+            if name_end > cursor and text[name_end - 1] == "\\":
+                name_end -= 1
+        key_had_closing_quote = name_end != before_colon
+
+        name_start: int | None = None
+        for name in _COOKIE_HEADER_NAMES:
+            if name_end >= len(name):
+                cand = name_end - len(name)
+                if (
+                    cand >= cursor
+                    and text[cand:name_end].isascii()
+                    and text[cand:name_end].lower() == name
+                ):
+                    name_start = cand
+                    break
+        if name_start is None:
+            continue
+
+        if name_start > 0:
+            prev = text[name_start - 1]
+            if prev in _ASCII_WORD_CHARS or prev == "-":
+                if prev not in ("n", "r", "t"):
+                    continue
+                bs = 0
+                j = name_start - 1
+                while j > 0 and text[j - 1] == "\\":
+                    bs += 1
+                    j -= 1
+                if bs % 2 == 0:
+                    continue
+
+        after_colon = colon + 1
+        while after_colon < n and text[after_colon] in (" ", "\t"):
+            after_colon += 1
+
+        frame_quote = ""
+        if after_colon < n and text[after_colon] in ('"', "'"):
+            frame_kind = "quoted"
+            frame_quote = text[after_colon]
+            value_start = after_colon + 1
+        elif (
+            after_colon + 1 < n
+            and text[after_colon] == "\\"
+            and text[after_colon + 1] in ('"', "'")
+        ):
+            frame_kind = "escaped"
+            frame_quote = text[after_colon + 1]
+            value_start = after_colon + 2
+        else:
+            value_start = after_colon
+            if (
+                not key_had_closing_quote
+                and name_start >= 1
+                and text[name_start - 1] in ('"', "'")
+                and (name_start == 1 or text[name_start - 2] not in _ASCII_WORD_CHARS)
+            ):
+                frame_kind = "wrapper"
+                frame_quote = text[name_start - 1]
+            else:
+                frame_kind = "bare"
+
+        # RFC 6265 leading `<cookie-name>=` false-positive guard.
+        eq = value_start
+        while eq < n and text[eq] in _COOKIE_NAME_CHARS:
+            eq += 1
+        if eq == value_start or eq >= n or text[eq] != "=":
+            continue
+
+        # Unified single-pass value scan parameterized by frame_kind/frame_quote.
+        i = eq + 1
+        while i < n:
+            ch = text[i]
+            if ch in ("\r", "\n"):
+                break
+            if frame_kind in ("quoted", "wrapper") and ch == frame_quote:
+                break
+            if frame_kind == "bare" and ch in ('"', "'"):
+                k = i + 1
+                while k < n and text[k] in (" ", "\t"):
+                    k += 1
+                if k < n and text[k] in (",", "}", "]", "\r", "\n"):
+                    break
+                i = k
+                continue
+            if ch == "\\":
+                if i + 1 < n:
+                    nxt = text[i + 1]
+                    if frame_kind == "escaped" and nxt == frame_quote:
+                        break
+                    if frame_kind != "quoted" and nxt in ("n", "r"):
+                        break
+                    if nxt not in ("\r", "\n"):
+                        i += 2
+                        continue
+                i += 1
+                continue
+            i += 1
+
+        value_end = i
+        out.append(text[out_pos:value_start])
+        out.append("***")
+        out_pos = value_end
+        cursor = value_end
+        search_pos = value_end
+
+    if not out:
+        return text
+    out.append(text[out_pos:])
+    return "".join(out)
+
+
 #: The public call's round budget: the number of whole-chain rounds
 #: ``reference_scrub_log_text`` may run (``src/scrub_impl.rs``'s
 #: ``MAX_SCRUB_ROUNDS``).
@@ -1140,13 +1293,13 @@ def reference_scrub_log_text_once(
     even when several of its names are selected: the pattern each ``=``
     position answers to is the combined alternation of the SELECTED
     anchor/key-set pairs — the query anchor matches the widest selected key
-    set (the extended set is a superset of the shared five), the lookbehind
-    always the shared five — the live chain's combined leftmost-first scan,
+    set (the extended set is a superset of the shared six), the lookbehind
+    always the shared six — the live chain's combined leftmost-first scan,
     never sequential per-anchor substitutions. The secret pass is ONE scan
     over the union of `secret_tokens` (the high-precision grammar set) and
     `pem_key_truncated`. The auth-header pass pairs its pinned pattern with
-    the bare arm's value guards, so it is one cursor scan too (see
-    `_auth_headers_mask`).
+    the bare arm's value guards (`_auth_headers_mask`), and `cookie_headers`
+    runs its linear colon-driven reference scanner (`_cookie_headers_mask`).
 
     This is one round, not the public contract: the live
     ``reference_scrub_log_text`` repeats it to the bounded fixed point.
@@ -1184,6 +1337,9 @@ def reference_scrub_log_text_once(
             continue
         if name == "auth_headers":
             text = _auth_headers_mask(text)
+            continue
+        if name == "cookie_headers":
+            text = _cookie_headers_mask(text)
             continue
         if name in ("secret_tokens", "pem_key_truncated"):
             if ran_secrets:

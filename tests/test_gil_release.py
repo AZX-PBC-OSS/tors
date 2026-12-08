@@ -3035,7 +3035,7 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
 ) -> None:
     """The scrub claim, the replace_many dense cell's shape over the
     surface it exists for: the whole canonical rule chain (DETAIL's two
-    segmenters, userinfo, the four protocol rules, the combined conninfo
+    segmenters, userinfo, the five protocol rules, the combined conninfo
     pass answering to its three names with the EXTENDED key set, the
     unified secret pass, and the splice) run to its bounded fixed point
     (two whole chains here: the value-changing round plus the confirming

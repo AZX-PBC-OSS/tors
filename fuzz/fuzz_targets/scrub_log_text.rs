@@ -39,6 +39,7 @@ fuzz_target!(|s: &str| {
         RuleSet::LIBPQ_CONNINFO_CREDS,
         RuleSet::SECRET_TOKENS,
         RuleSet::AUTH_HEADERS,
+        RuleSet::COOKIE_HEADERS,
         RuleSet::OAUTH_TOKENS,
         RuleSet::JWT_TOKENS,
         RuleSet::PRESIGNED_URL_SIGS,
@@ -138,6 +139,16 @@ fuzz_target!(|s: &str| {
         // alnum-only secret whole, so a survivor is unambiguously a miss.
         format!("Authorization: Bearer {secret}"),
         format!("Authorization: Basic {secret}"),
+        format!("Cookie: sid={secret}; theme=dark"),
+        format!(
+            "Set-Cookie: sid={secret}; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly"
+        ),
+        format!(r#"{{"Cookie": "sid={secret}; b=2"}}"#),
+        format!(r#"{{"msg":"request had cookie: sid={secret}; theme=dark","level":"INFO"}}"#),
+        format!("'Set-Cookie': 'sid={secret}'"),
+        format!(r#"\"Cookie\": \"sid={secret}\""#),
+        format!("curl -H 'Cookie: sid={secret}; b=2' https://example.com"),
+        format!("AWS_SECRET_ACCESS_KEY={secret}/a+b="),
         format!("access_token={secret}&x=1"),
         format!("refreshToken: {secret}"),
         // Backslash escapes are credential content in every OAuth frame,
@@ -325,5 +336,38 @@ fuzz_target!(|s: &str| {
     assert_eq!(
         scrub_log_text("HTTP://U:PW@H", RuleSet::ALL).as_ref(),
         "HTTP://U:***@H"
+    );
+    // Cookie headers and promoted AWS_SECRET_ACCESS_KEY= pinned cases.
+    assert_eq!(
+        scrub_log_text("Cookie: sid=abc; theme=dark", RuleSet::ALL).as_ref(),
+        "Cookie: ***"
+    );
+    assert_eq!(
+        scrub_log_text(
+            "Set-Cookie: sid=\"abc\"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly",
+            RuleSet::ALL
+        )
+        .as_ref(),
+        "Set-Cookie: ***"
+    );
+    assert_eq!(
+        scrub_log_text("cookie: chocolate chip", RuleSet::ALL).as_ref(),
+        "cookie: chocolate chip"
+    );
+    assert_eq!(
+        scrub_log_text(
+            r#"{"msg":"request had cookie: sid=abc","level":"INFO","request_id":"r1"}"#,
+            RuleSet::ALL
+        )
+        .as_ref(),
+        r#"{"msg":"request had cookie: ***","level":"INFO","request_id":"r1"}"#
+    );
+    assert_eq!(
+        scrub_log_text(
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            RuleSet::ALL
+        )
+        .as_ref(),
+        "AWS_SECRET_ACCESS_KEY=***"
     );
 });

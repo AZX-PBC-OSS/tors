@@ -10,9 +10,10 @@ use crate::scrub_impl::{self, RuleSet};
 /// closed-set-of-strings convention as `errors=`/`boundary=` (the
 /// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
 /// accepted set; the names dedupe and apply in canonical order
-/// (`uri_userinfo` → `pg_detail_lines` → `auth_headers` → `oauth_tokens` →
-/// `jwt_tokens` → `presigned_url_sigs` → the combined conninfo pass → the
-/// unified secret pass), so caller order is irrelevant by construction.
+/// (`uri_userinfo` → `pg_detail_lines` → `auth_headers` → `cookie_headers` →
+/// `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the combined
+/// conninfo pass → the unified secret pass), so caller order is irrelevant by
+/// construction.
 fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
     let Some(names) = rules else {
         return Ok(RuleSet::DEFAULT);
@@ -27,6 +28,7 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
             "libpq_conninfo_creds" => set |= RuleSet::LIBPQ_CONNINFO_CREDS,
             "secret_tokens" => set |= RuleSet::SECRET_TOKENS,
             "auth_headers" => set |= RuleSet::AUTH_HEADERS,
+            "cookie_headers" => set |= RuleSet::COOKIE_HEADERS,
             "oauth_tokens" => set |= RuleSet::OAUTH_TOKENS,
             "jwt_tokens" => set |= RuleSet::JWT_TOKENS,
             "presigned_url_sigs" => set |= RuleSet::PRESIGNED_URL_SIGS,
@@ -51,22 +53,22 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords, mask `Authorization` credentials and guarded
-/// standalone `Bearer`/`Token`/`Basic` credentials, OAuth
-/// token parameters, bare JWTs and presigned-URL signatures, mask
-/// credential parameters in both spellings (URI query string and libpq
-/// keyword/value conninfo, case-insensitively, `[ \t]*` allowed around
-/// the `=`, quoted and unquoted values), and mask secret-token material
-/// (the `secret_impl` high-precision grammars) — byte-identical to the
-/// bounded fixed point of the consumer's compiled regexes (pinned by
-/// `tests/test_scrub_log_text_parity.py`). The conninfo pass answers to
-/// three names: `uri_query_creds` selects the `[?&]` anchor over the five
-/// shared credential names, `uri_query_creds_extended` the SAME anchor
-/// over the extended ops-standard key set (`sig`, `api_key`, `sas_token`,
-/// ...; the shared five included — a superset lane),
-/// `libpq_conninfo_creds` the libpq keyword lookbehind over the shared
-/// five; any combination runs the pass ONCE.
+/// standalone `Bearer`/`Token`/`Basic` credentials, `Cookie`/`Set-Cookie`
+/// header values, OAuth token parameters, bare JWTs and presigned-URL
+/// signatures, mask credential parameters in both spellings (URI query
+/// string and libpq/env `=`-delimited keyword/value conninfo,
+/// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
+/// values), and mask secret-token material (the `secret_impl` high-precision
+/// grammars) — byte-identical to the bounded fixed point of the reference
+/// grammar (pinned by `tests/test_scrub_log_text_parity.py`). The conninfo
+/// pass answers to three names: `uri_query_creds` selects the `[?&]` anchor
+/// over the six shared credential names, `uri_query_creds_extended` the SAME
+/// anchor over the extended ops-standard key set (`sig`, `api_key`,
+/// `sas_token`, ...; the shared six included — a superset lane),
+/// `libpq_conninfo_creds` the libpq keyword lookbehind over the shared six;
+/// any combination runs the pass ONCE.
 ///
-/// `rules=None` (the default) runs `LOG_RULES_DEFAULT`, the ten
+/// `rules=None` (the default) runs `LOG_RULES_DEFAULT`, the eleven
 /// high-precision rules in canonical order; `LOG_RULES_ALL` adds the
 /// opt-in `pem_key_truncated` lane; `rules=[]` is the identity;
 /// duplicates dedupe and caller order is irrelevant (rule interaction is

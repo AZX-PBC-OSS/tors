@@ -1,0 +1,8 @@
+cookie: chocolate chip
+No cookie: retrying
+{"cookie": "enabled"}
+accept_cookie: sid=abc
+my-cookie: sid=abc
+X-Cookie: sid=abc
+Cookie2: sid=abc
+Cookie: ***

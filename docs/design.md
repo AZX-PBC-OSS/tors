@@ -88,7 +88,7 @@ The cuts below are decisions, not oversights:
   functions around the single engine — and the bundled-lemma-data cut below
   is about per-language datasets, not about naming a 16-codepoint hex
   alphabet. The same cut is why `scrub_log_text`'s rules
-  are the closed set of eleven *names* in the API reference, not patterns:
+  are the closed set of twelve *names* in the API reference, not patterns:
   each rule is a
   call-site regex the
   scrub exists to implement, hand-rolled in Rust and pinned byte-identical
@@ -114,7 +114,7 @@ The cuts below are decisions, not oversights:
   of the default `mode="c0"` contract. The doctrine holds at the key-set scale too: the ops-standard
   credential query parameters (`sig=`, `api_key=`, `sas_token=`, ...)
   arrived as the NEW named rule `uri_query_creds_extended` (the same
-  `[?&]` anchor over a wider closed key set, the shared five included,
+  `[?&]` anchor over a wider closed key set, the shared six included,
   sources cited in the module docs), not as an `extra_keys=` parameter —
   a pinned contract a caller can widen is not pinned, and there is no
   measured re-materialization cost for a compiled handle to amortize.
