@@ -3326,7 +3326,8 @@ pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 /// (64 MiB — twice the default 32 MiB input ceiling). All file-controlled
 /// variable-length text in the payload — workbook defined names, chartsheet,
 /// unreadable-sheet, and unreadable-part names, worksheet names, declared
-/// dimensions, merged cell ranges, hyperlink refs/hrefs/anchors/tooltips,
+/// dimensions, worksheet damage notices (`XlsxSheet::damage`), merged cell
+/// ranges, hyperlink refs/hrefs/anchors/tooltips,
 /// comment refs/authors/text, cell string/error/temporal values, cell
 /// formulas, and per-cell `number_format` strings — charges its emitted
 /// UTF-8 byte length against this budget (metadata first in Phase 1, then
@@ -3358,7 +3359,8 @@ pub struct StructureOptions {
     /// The per-field cap on emitted XLSX text, in Unicode scalar values;
     /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Applies to all
     /// file-controlled variable-length text fields: worksheet names,
-    /// declared dimensions, merged-cell range strings, chartsheet,
+    /// declared dimensions, worksheet damage notices (`XlsxSheet::damage`),
+    /// merged-cell range strings, chartsheet,
     /// unreadable-sheet, and unreadable-part names, defined
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
@@ -4793,7 +4795,7 @@ fn number_format_name(format: &office_oxide::docx::NumberFormat) -> String {
 
 /// The XLSX structure builder: sheets from the raw layer's OWN worksheet
 /// list filtered by kind (chartsheets/dialogs are kind-tagged entries
-/// INSIDE `worksheets` in 0.1.15 — `Worksheet::without_cells` — so the
+/// INSIDE `worksheets` in the pinned office_oxide — `Worksheet::without_cells` — so the
 /// filter is on `Worksheet.kind`, never a zip against `workbook.sheets`),
 /// the used range computed from the parsed cells, and the cells' values
 /// as the file states them.
@@ -4947,6 +4949,15 @@ struct XlsxTextWalk<'a> {
     text_truncated: bool,
 }
 
+/// Result of attempting to admit one XLSX structure entry against the unified
+/// entry cap and cumulative text budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionOutcome {
+    Admitted,
+    EntryCapReached,
+    TextBudgetReached,
+}
+
 impl<'a> XlsxTextWalk<'a> {
     fn new(raw: &'a office_oxide::xlsx::XlsxDocument, max_cell_chars: usize) -> Self {
         Self {
@@ -5006,26 +5017,33 @@ impl<'a> XlsxTextWalk<'a> {
         }
     }
 
-    /// Admit one metadata entry (or worksheet header) against the unified
-    /// entry cap and cumulative text budget, propagating truncation flags
-    /// centrally. Entry-cap refusal sets only `entries_truncated`;
-    /// text-budget refusal sets both `entries_truncated` and `text_truncated`.
-    fn admit_metadata_entry(&mut self, bytes: usize, item_truncated: bool) -> bool {
+    /// Admit one XLSX entry against the unified entry cap and cumulative text
+    /// budget, propagating shared truncation flags centrally. Entry-cap refusal
+    /// sets only `entries_truncated`; text-budget refusal sets both
+    /// `entries_truncated` and `text_truncated`.
+    fn admit_entry(&mut self, bytes: usize, item_truncated: bool) -> AdmissionOutcome {
         if self.remaining_entries == 0 {
             self.entries_truncated = true;
-            return false;
+            return AdmissionOutcome::EntryCapReached;
         }
         if bytes > self.remaining_text_bytes {
             self.entries_truncated = true;
             self.text_truncated = true;
-            return false;
+            return AdmissionOutcome::TextBudgetReached;
         }
         self.remaining_entries -= 1;
         self.remaining_text_bytes -= bytes;
-        if item_truncated {
-            self.text_truncated = true;
-        }
-        true
+        self.text_truncated |= item_truncated;
+        AdmissionOutcome::Admitted
+    }
+
+    /// Admit one metadata entry (or worksheet header) against the unified
+    /// entry cap and cumulative text budget.
+    fn admit_metadata_entry(&mut self, bytes: usize, item_truncated: bool) -> bool {
+        matches!(
+            self.admit_entry(bytes, item_truncated),
+            AdmissionOutcome::Admitted
+        )
     }
 
     /// Check whether another cell may be considered before inspecting it:
@@ -5040,26 +5058,17 @@ impl<'a> XlsxTextWalk<'a> {
     }
 
     /// Admit one cell against the unified entry cap and cumulative text
-    /// budget. Entry-cap refusal sets only `entries_truncated`; text-budget
-    /// refusal sets `entries_truncated`, `text_truncated`, and
-    /// `budget_exhausted`.
+    /// budget, latching `budget_exhausted` on text-budget exhaustion so later
+    /// cells short-circuit before formatting.
     fn admit_cell_entry(&mut self, bytes: usize, item_truncated: bool) -> bool {
-        if self.remaining_entries == 0 {
-            self.entries_truncated = true;
-            return false;
+        match self.admit_entry(bytes, item_truncated) {
+            AdmissionOutcome::Admitted => true,
+            AdmissionOutcome::EntryCapReached => false,
+            AdmissionOutcome::TextBudgetReached => {
+                self.budget_exhausted = true;
+                false
+            }
         }
-        if bytes > self.remaining_text_bytes {
-            self.entries_truncated = true;
-            self.text_truncated = true;
-            self.budget_exhausted = true;
-            return false;
-        }
-        self.remaining_entries -= 1;
-        self.remaining_text_bytes -= bytes;
-        if item_truncated {
-            self.text_truncated = true;
-        }
-        true
     }
 }
 

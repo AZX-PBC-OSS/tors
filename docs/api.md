@@ -11311,12 +11311,13 @@ int | None` and `number_format: str | None` (the effective cell-level
 number format's id and code — row- and column-carried styles on
 `<row s="...">` / `<col style="...">` are not inherited; the id is `None`
 when unstyled or on unoverridden General, and the code is `None` on
-General, when omitted for size, or when a built-in id's canonical text is
-not carried — for reserved CJK locale ids 27–36 and 50–58, the four-locale
-intersection classifies 27–31, 36, 50–51, 54, 57–58 as dates and 32–33 as
-times, while locale-ambiguous 34, 35, 52, 53, 55, 56 stay ordinary numeric
-cells with `number_format_id` preserved unless overridden by an explicit
-`<numFmt>`), `value_truncated: bool` (this cell's value text was cut at
+General, when omitted for size, or when no canonical text is carried (reserved
+CJK locale ids 27–36 and 50–58, or an undeclared custom id) — for reserved CJK
+locale ids 27–36 and 50–58, the four-locale intersection classifies 27–31, 36,
+50–51, 54, 57–58 as dates and 32–33 as times, while locale-ambiguous 34, 35,
+52, 53, 55, 56 and undeclared custom ids stay ordinary numeric cells with
+`number_format_id` preserved unless overridden by an explicit `<numFmt>`),
+`value_truncated: bool` (this cell's value text was cut at
 `max_cell_chars`; numeric, boolean, temporal and empty cells are never
 truncated), and `formula_truncated: bool` (this cell's formula text was cut
 at `max_cell_chars`).

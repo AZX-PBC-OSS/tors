@@ -342,18 +342,19 @@ pub fn count_matches(patterns: &[&str], text: &str) -> Result<usize, BuildError>
 /// and has no leftmost-longest meaning; the wrapper refuses it. Keys and
 /// values are Python `str` objects borrowed to `&str` (UTF-8 by the borrow,
 /// so the splices below cannot panic on slicing). The map may be empty: no
-/// key exists, nothing matches, and the input comes back borrowed. The build
-/// itself can still fail on engine limits (a key longer than the
-/// automaton's u32 span budget, or more keys than its ID space), hence the
-/// `Result`, mapped by the wrapper to a `ValueError` carrying the engine's
-/// message; unreachable for any input a real caller can build.
+/// key exists, nothing matches, and the input comes back borrowed. For
+/// multi-key maps, the automaton build itself can still fail on engine limits
+/// (a key longer than the automaton's u32 span budget, or more keys than its
+/// ID space), hence the `Result`, mapped by the wrapper to a `ValueError`
+/// carrying the engine's message; unreachable for any input a real caller can
+/// build.
 ///
 /// # Complexity
 ///
-/// Single distinct key: O(text) scan with `str::match_indices` + O(output)
-/// splice (no automaton build). Multiple distinct keys: one automaton build
-/// O(total key bytes) + one sizing scan O(text) + one splice pass O(text +
-/// output): linear in everything it touches.
+/// Single distinct key: two O(text) `str::match_indices` passes (sizing count,
+/// then splice) + O(output) splice (no automaton build). Multiple distinct
+/// keys: one automaton build O(total key bytes) + one sizing scan O(text) +
+/// one splice pass O(text + output): linear in everything it touches.
 pub fn replace_many<'a>(
     text: &'a str,
     replacements: &[(&str, &str)],

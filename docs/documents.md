@@ -719,7 +719,9 @@ The surface-wide laws:
   `DEFAULT_XLSX_CELL_CHARS`, 32,768 — one above Excel's documented
   32,767-character in-cell limit; a positive `int` overrides it; decoded
   ISO-8601 temporal values are bounded by construction and are never cut,
-  and `number_format` codes keep their own 255-scalar-value cap). Covered
+  and `number_format` codes keep their own 255-scalar-value cap). Conversion
+  returns full cell text, whereas structure caps each cell field at
+  `max_cell_chars` (default 32,768) with `value_truncated=True`. Covered
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
   (`XlsxSheet.declared_dimension`), worksheet damage notices
   (`XlsxSheet.damage`), merged-cell range strings
