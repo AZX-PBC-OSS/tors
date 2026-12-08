@@ -1366,7 +1366,8 @@ impl PageGeometry {
 /// `to_markdown` spelling: the provenance marker that tells you why the
 /// layout lists may be empty, the office row vs a blank/scanned PDF
 /// page), `geometry` (the `page_geometry` entry for that unit — `None`
-/// where the unit's box cannot be read or declares no positive extent,
+/// on a PDF page whose resolved extent is non-positive/non-finite such as
+/// `/MediaBox [0 0 0 0]`, or on a no-geometry/undeclared office unit,
 /// in which case the layout lists are empty too: no frame, no boxes),
 /// `spans` (runs: text, bbox, font_size, font_name, is_bold, is_italic,
 /// rotation_degrees, is_artifact — the typed-BDC-only /Artifact flag, see
@@ -1468,16 +1469,41 @@ impl PageGeometry {
 /// bytes that resolve to no format, an unknown `format=` name, a bad
 /// backend name, a `pages=` selection on a non-PDF (PDF-only, above), a
 /// password on a non-PDF, an over-budget input, a
-/// malformed/encrypted document, an office container that will not
-/// parse, or a `pages=` selection that names no page or an out-of-range
-/// index — the pinned §6 order: the format resolves first, then the
-/// capability refusal (under the GIL, before the detach), then the
-/// password-kind refusal, then the max_bytes refusals, then the
-/// engine's own encrypted doors, then the `pages=` range errors against
-/// the real page count (the range check needs `page_count`, which needs
-/// the open — `pages=[999]` on a locked PDF answers the door error).
-/// Every malformed `pages=`/`max_bytes` refusal
-/// reports AFTER the capability refusal, never before it.
+/// malformed/encrypted document, any frame, text, or image-handle error
+/// that `pdf_oxide` surfaces on any selected PDF page (for example,
+/// truncated/null page objects, `/Count > /Kids`, missing or dangling
+/// `/MediaBox` targets, unreadable indirect `/XObject` dictionary targets,
+/// or surfaced single-stream `/Contents` errors such as broken
+/// `/FlateDecode` or non-stream targets — propagating with 0-based
+/// page-index and read-stage context as `ValueError`, or `OSError` on I/O
+/// errors, instead of discarding them into blank entries; stage labels such
+/// as `(media box)` or `(images)` name the failing read call, so a broken
+/// `/Contents` stream may surface under `images`; failure is all-or-nothing
+/// across the selection while unselected pages outside `pages=` are not
+/// inspected, so bulk callers needing healthy pages from a partially damaged
+/// PDF can retry per page with `pages=[i]`), an office
+/// container that will not parse, or a `pages=` selection that names no
+/// page or an out-of-range index — the pinned §6 order: the format
+/// resolves first, then the capability refusal (under the GIL, before the
+/// detach), then the password-kind refusal, then the max_bytes refusals,
+/// then the engine's own encrypted doors, then the `pages=` range errors
+/// against the real page count (the range check needs `page_count`, which
+/// needs the open — `pages=[999]` on a locked PDF answers the door error).
+/// Every malformed `pages=`/`max_bytes` refusal reports AFTER the
+/// capability refusal, never before it. Valid degenerate extents
+/// (`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty lists
+/// before content reads run, so content corruption on a degenerate-extent
+/// page is not reported. `page_layout` can only fail closed on errors
+/// `pdf_oxide` returns: failures that `pdf_oxide` silently tolerates
+/// internally (for example, individual broken `/Contents` array members,
+/// element-level `/MediaBox` coercion, unreadable `/CropBox` fallback to
+/// `/MediaBox`, dangling or non-dictionary `/Resources`/`/Font` entries
+/// falling back to defaults or empty spans, or individual `Operator::Do`
+/// XObject misses) are not surfaced by the engine and still return partial
+/// or default results. Valid blank pages, scanned pages, undefined
+/// `/Contents` indirect refs (resolved to `null` by `pdf_oxide` per
+/// ISO 32000-1 §7.3.9), and decoded content streams carrying unparseable
+/// tokens succeed with geometry intact and empty lists.
 ///
 /// Deliberate deviation from the `PdfClassification` wrapper precedent,
 /// the same one `page_geometry` states: these five classes are exposed
@@ -1825,10 +1851,10 @@ impl ImageBox {
 /// Excel kind's container-aware `xls`/`xlsx` case included), and it —
 /// not the entry's shape — tells you why `spans`/`lines`/`images` may
 /// be empty: an office row carries declared geometry with no text
-/// surfaces (no office engine exposes text/image boxes), while a blank,
-/// scanned, or content-unparseable PDF page looks identical in shape on
-/// the pdf lane. Every entry of one call carries the same name (the
-/// format resolves once, before any entry exists).
+/// surfaces (no office engine exposes text/image boxes), while a blank or
+/// scanned PDF page looks identical in shape on the pdf lane. Every entry
+/// of one call carries the same name (the format resolves once, before any
+/// entry exists).
 ///
 /// Exposed DIRECTLY (no Python wrapper view) — the same deliberate
 /// deviation from the `PdfClassification` wrapper precedent `PageGeometry`
@@ -1859,9 +1885,11 @@ impl PageLayout {
     }
 
     /// The unit's declared render box (the `page_geometry` entry):
-    /// `None` where the unit's box cannot be read or declares no
-    /// positive extent — then the layout lists are empty too (no frame,
-    /// no boxes).
+    /// `None` on a PDF page whose resolved extent is non-positive/non-finite
+    /// (such as `/MediaBox [0 0 0 0]`) or on a no-geometry/undeclared
+    /// office unit — then the layout lists are empty too (no frame,
+    /// no boxes). PDF page-frame errors surfaced by `pdf_oxide` fail closed
+    /// with `ValueError`.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
         self.inner.geometry.map(|box_| PageGeometry {
@@ -1971,8 +1999,8 @@ impl PageLayout {
 /// cap (a page with more table primitives than the markdown lane's own
 /// 1500-edge bail-out; detection skipped). FALSE for no-tables pages,
 /// for content-stream failures (unknowable — `tables: []` stays
-/// indistinguishable from a no-tables page, like `page_layout`'s empty
-/// lists), and on office rows (there `tables: []` is the per-format
+/// indistinguishable from a no-tables page by design), and on office
+/// rows (there `tables: []` is the per-format
 /// capability statement — tables are PDF-only in v1 — and the entry's
 /// `format` field is the marker, `tables_refused` false: not a per-page
 /// content judgment).
@@ -2702,9 +2730,9 @@ fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult
 /// `to_chars` prefix-sums left-to-right, so the unmapped derivation is
 /// the only one that lands the boxes where the render draws the ink.
 ///
-/// Failure semantics: a page whose box read fails is `geometry: None` +
-/// `chars: []` (no frame to map into — `page_layout`'s law); a content
-/// parse failure is `chars: []`, geometry intact; office rows carry
+/// Failure semantics: a page whose box read fails or declares a degenerate
+/// extent is `geometry: None` + `chars: []` (no frame to map into); a
+/// content parse failure is `chars: []`, geometry intact; office rows carry
 /// `chars: []` with `format` provenance; the
 /// `pages=`/`backend=`/`password=`/`max_bytes=` contracts and refusal
 /// order match `page_layout`.

@@ -2929,11 +2929,11 @@ def generate_pdf_layout_wmode1() -> bytes:
 
 
 def generate_pdf_layout_broken_flate() -> bytes:
-    """T8's decode-failure fixture: a page whose /Contents declares
-    /FlateDecode but carries bytes that are not zlib (the header byte
-    alone refuses to inflate). The engine's unwrap_or_default law: the
-    page's geometry stays intact and every content list comes back EMPTY,
-    never an error."""
+    """Decode-failure fixture: a page whose /Contents declares
+    /FlateDecode over non-zlib bytes (the header byte alone refuses to
+    inflate). Fails closed on ``page_layout``; ``page_tables``,
+    ``page_images``, and ``page_text_chars`` keep their empty-list
+    handling."""
     junk = b"this is not zlib data, not even close"
     return _pdf_from_objects(
         [
@@ -2947,15 +2947,196 @@ def generate_pdf_layout_broken_flate() -> bytes:
     )
 
 
+def _corrupt_xref_entry(raw: bytearray, obj_num: int) -> None:
+    """Point object ``obj_num``'s xref offset past EOF after verifying that the
+    selected 10-byte slot matches ``obj_num``'s actual byte offset in ``raw``."""
+    corrupt_offset = 999_999
+    assert corrupt_offset > len(raw), (
+        f"corrupt xref offset {corrupt_offset} must exceed fixture length {len(raw)}"
+    )
+    obj_offset = raw.index(f"\n{obj_num} 0 obj\n".encode("ascii")) + 1
+    xref_pos = raw.index(b"0000000000 65535 f \n")
+    entry = xref_pos + obj_num * 20
+    expected = f"{obj_offset:010d}".encode("ascii")
+    assert raw[entry : entry + 10] == expected, (
+        f"xref slot for object {obj_num} holds {raw[entry : entry + 10]!r}, expected {expected!r}"
+    )
+    raw[entry : entry + 10] = f"{corrupt_offset:010d}".encode("ascii")
+
+
 def generate_pdf_layout_dangling_contents() -> bytes:
-    """T8's dangling-ref fixture: a page dict whose /Contents names an
-    object the file does not carry (99 0 R). Same law as the broken-Flate
-    shape: geometry intact, empty content lists, never an error."""
+    """Undefined-indirect-ref fixture: a page dict whose /Contents names an
+    object absent from the file (99 0 R). Per ISO 32000-1 §7.3.9,
+    ``pdf_oxide`` resolves undefined indirect references to ``null``
+    (optional ``/Contents`` -> blank page), matching ``pdf_extract``."""
     return _pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 99 0 R >>",
+        ]
+    )
+
+
+def generate_pdf_layout_non_stream_contents() -> bytes:
+    """Corrupt ``/Contents`` target: points to an integer object instead of
+    a stream or stream array."""
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            b"123",
+        ]
+    )
+
+
+def generate_pdf_layout_corrupt_xobject() -> bytes:
+    """Valid text page whose ``/Resources /XObject`` indirect dictionary target
+    has an xref offset past EOF so text extraction succeeds while image-handle
+    enumeration fails closed."""
+    stream = b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET"
+    raw = bytearray(
+        _pdf_from_objects(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources << /Font << /F1 4 0 R >> /XObject 6 0 R >> /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream",
+                b"<< >>",
+            ]
+        )
+    )
+    _corrupt_xref_entry(raw, 6)
+    return bytes(raw)
+
+
+def generate_pdf_layout_drawn_image_xobject(*, corrupt_target: bool = False) -> bytes:
+    """Valid text + drawn image page (``/Im1 6 0 R``); with ``corrupt_target=True``,
+    object 6's xref offset is pointed past EOF to pin ``pdf_oxide 0.3.78``'s
+    per-``Operator::Do`` tolerance."""
+    raw = bytearray(
+        generate_pdf_layout(
+            b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET\nq 100 0 0 100 50 500 cm /Im1 Do Q",
+            images=[LAYOUT_RED_1X1],
+        )
+    )
+    if corrupt_target:
+        _corrupt_xref_entry(raw, 6)
+    return bytes(raw)
+
+
+def generate_pdf_layout_null_second_page() -> bytes:
+    """Two-page PDF where page 0 is valid text and page 1 resolves to ``null``."""
+    stream = b"BT /F1 12 Tf 50 700 Td (Page zero succeeds) Tj ET"
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+            b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream",
+            b"null",
+        ]
+    )
+
+
+def generate_pdf_layout_count_exceeds_kids() -> bytes:
+    """Page tree declaring ``/Count 2`` while ``/Kids`` carries only page 0."""
+    stream = b"BT /F1 12 Tf 50 700 Td (Page zero succeeds) Tj ET"
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+            b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream",
+        ]
+    )
+
+
+def generate_pdf_layout_missing_mediabox() -> bytes:
+    """One-page PDF whose page dictionary omits ``/MediaBox``."""
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R >>",
+        ]
+    )
+
+
+def generate_pdf_layout_dangling_mediabox() -> bytes:
+    """One-page PDF whose ``/MediaBox`` points to an undefined object ``9 0 R``."""
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox 9 0 R >>",
+        ]
+    )
+
+
+def generate_pdf_layout_partial_contents_array() -> bytes:
+    """``/Contents [4 0 R 5 0 R]`` where object 4 is healthy text and object 5
+    is a broken ``/FlateDecode`` stream: pins ``pdf_oxide 0.3.78``'s
+    array-member skip tolerance in ``cached_page_content``."""
+    first = b"BT /F1 12 Tf 50 700 Td (First part) Tj ET"
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 6 0 R >> >> /Contents [4 0 R 5 0 R] >>",
+            f"<< /Length {len(first)} >>\nstream\n".encode("ascii") + first + b"\nendstream",
+            b"<< /Length 8 /Filter /FlateDecode >>\nstream\nGARBAGE!\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+    )
+
+
+def generate_pdf_layout_mediabox_dangling_element() -> bytes:
+    """``/MediaBox [0 0 612 8 0 R]`` with object 8 absent on a text-bearing
+    page: pins ``pdf_oxide 0.3.78``'s element-level coercion to ``0.0``, which
+    collapses the extent to degenerate ``geometry=None``."""
+    text = b"BT /F1 12 Tf 50 700 Td (Present content) Tj ET"
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 8 0 R] "
+            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            f"<< /Length {len(text)} >>\nstream\n".encode("ascii") + text + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+    )
+
+
+def generate_pdf_layout_dangling_cropbox() -> bytes:
+    """Text-bearing page with ``/CropBox 9 0 R`` pointing to an undefined
+    object: pins ``pdf_oxide 0.3.78``'s fallback to ``/MediaBox`` with
+    ``crop=None``."""
+    return generate_pdf_layout(
+        b"BT /F1 12 Tf 50 700 Td (Cropped text) Tj ET",
+        cropbox="9 0 R",
+    )
+
+
+def generate_pdf_layout_dangling_resources() -> bytes:
+    """Text-bearing page with ``/Resources 99 0 R`` pointing to an undefined
+    object: pins ``pdf_oxide 0.3.78``'s fallback to default font metrics."""
+    text = b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET"
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources 99 0 R /Contents 4 0 R >>",
+            f"<< /Length {len(text)} >>\nstream\n".encode("ascii") + text + b"\nendstream",
         ]
     )
 

@@ -561,8 +561,8 @@ differ; no `concat(spans) == extract_text` invariant exists or is implied.
 
 The office-row caveat, resolved at the entry level: an office unit's
 entry is its declared geometry with EMPTY `spans`/`lines`/`images` — the
-same shape a blank, scanned, or content-unparseable PDF page reports —
-and every entry now carries its provenance: `PageLayout.format` is the
+same shape a blank or scanned PDF page reports —
+and every entry carries its provenance: `PageLayout.format` is the
 resolved format's vocabulary name (the `to_markdown` spelling — the
 resolved format, not the file extension: the sniff outranks the
 extension, and the alias containers resolve onto their base, so `xlsm`
@@ -570,6 +570,35 @@ bytes report `"xlsx"`). The format — not the entry's shape — tells you
 why the lists are empty: a consumer holding only an entry reads
 `entry.format` and knows the office case (no text surfaces) from the
 blank/scanned PDF case (no text on the page).
+
+Failure semantics differ intentionally between `page_geometry` and
+`page_layout` on PDF pages: `page_geometry` keeps its best-effort per-entry
+`None` on an unreadable page box, whereas `page_layout` propagates every
+error `pdf_oxide` surfaces across its selected-page frame, text, and
+image-handle reads — raising `ValueError` (or `OSError` on I/O errors)
+carrying 0-based page-index and read-stage context instead of discarding them
+into blank entries (for example, truncated or `null` page objects,
+`/Count > /Kids`, missing or dangling `/MediaBox` targets, unreadable indirect
+`/XObject` dictionary targets, or surfaced single-stream `/Contents` errors
+such as broken `/FlateDecode` or non-stream targets). Stage labels (e.g.
+`(media box)`, `(images)`) identify the failing read call rather than the
+damaged object, so a broken `/Contents` stream may surface under `images`.
+Failure is all-or-nothing across the selection while unselected `pages=` are
+never inspected, so bulk callers needing healthy pages from a partially
+damaged PDF can retry per page with `pages=[i]`. Valid degenerate extents
+(`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty
+`spans`/`lines`/`images` before content reads run, so content corruption on a
+degenerate-extent page is not reported. `page_layout` can only fail closed on
+errors `pdf_oxide` returns: failures that `pdf_oxide` silently tolerates
+internally (for example, individual broken `/Contents` array members,
+element-level `/MediaBox` coercion, unreadable `/CropBox` fallback to
+`/MediaBox`, dangling or non-dictionary `/Resources`/`/Font` entries falling
+back to defaults or empty spans, or individual `Operator::Do` XObject misses)
+are not surfaced by the engine and still return partial or default results.
+Valid blank pages, scanned/image-only pages, undefined `/Contents` indirect
+references (which `pdf_oxide` resolves to `null` per ISO 32000-1 §7.3.9), and
+decoded content streams carrying unparseable tokens still succeed with
+geometry intact and empty `spans`/`lines` (and `images` as present).
 
 ### Per-cell table boxes
 

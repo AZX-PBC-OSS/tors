@@ -3052,17 +3052,41 @@ fn docx_section_geometry(
 /// Layout content is PDF-only ("the capability table applies to
 /// page_layout identically; PDF-only for layout"): no office engine
 /// exposes text/image boxes, so the office rows serve their geometry with
-/// EMPTY spans/lines/images — the honest empty (the empty-lists-not-errors
-/// law's shape: no engine surface, never a fabricated one), the no-geometry
-/// row its single `geometry: None` entry. Every entry carries the resolved
+/// EMPTY spans/lines/images — the honest empty (no engine surface, never a
+/// fabricated one), the no-geometry row its single `geometry: None` entry.
+/// Every entry carries the resolved
 /// format's vocabulary name (`resolved_name` spelling) as its `format`
 /// field: the format — not the entry's shape — tells a consumer holding
 /// only an entry why the layout lists are empty (an office row: no text
-/// surfaces; a blank, scanned, or content-unparseable PDF page: the same
-/// shape on the pdf lane). PDF failure semantics: per
-/// `pdf_impl::page_layout` (§7): a page whose box read fails is
-/// `geometry: None` + empty lists, siblings intact; an unparseable content
-/// stream is empty lists, geometry intact; encrypted doors fail closed.
+/// surfaces; a blank or scanned PDF page: the same shape on the pdf lane).
+/// PDF failure semantics: per `pdf_impl::page_layout`, every error
+/// `pdf_oxide` surfaces across its selected-page frame, text, and
+/// image-handle reads propagates with `DocumentError::Convert` (or
+/// `DocumentError::Io` on I/O errors) carrying 0-based page-index and
+/// read-stage context instead of discarding errors into blank entries (for
+/// example, truncated or `null` page objects, `/Count > /Kids`, missing or
+/// dangling `/MediaBox` targets, unreadable indirect `/XObject` dictionary
+/// targets, or surfaced single-stream `/Contents` errors such as broken
+/// `/FlateDecode` or non-stream targets). Stage labels (e.g. `(media box)`,
+/// `(images)`) identify the failing read call rather than the damaged
+/// object (a broken `/Contents` stream may surface under `images`). Failure
+/// is all-or-nothing across the selection while unselected pages outside
+/// `pages=` are never inspected, so bulk callers needing healthy pages from
+/// a partially damaged PDF can retry per page with `pages=[i]`. Valid
+/// degenerate extents (`/MediaBox [0 0 0 0]`) short-circuit to
+/// `geometry: None` + empty lists before content reads run, so content
+/// corruption on a degenerate-extent page is not reported. `page_layout`
+/// can only fail closed on errors `pdf_oxide` returns: failures that
+/// `pdf_oxide` silently tolerates internally (for example, individual broken
+/// `/Contents` array members, element-level `/MediaBox` coercion, unreadable
+/// `/CropBox` fallback to `/MediaBox`, dangling or non-dictionary
+/// `/Resources`/`/Font` entries falling back to defaults or empty spans, or
+/// individual `Operator::Do` XObject misses) are not surfaced by the engine
+/// and still return partial or default results. Valid blank pages, scanned
+/// pages, undefined `/Contents` indirect references (`pdf_oxide` resolves
+/// missing indirect refs to `null` per ISO 32000-1 §7.3.9), and decoded
+/// content streams containing unparseable tokens succeed with geometry
+/// intact and empty lists; encrypted doors fail closed.
 /// Image boxes are never visibility-filtered (the engine's 2 pt drop law
 /// is the TEXT walk's): a wholly-outside-the-crop image is returned with
 /// out-of-range coordinates — the consumer clips to the page box.

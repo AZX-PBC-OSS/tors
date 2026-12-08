@@ -670,16 +670,44 @@ def page_layout(
     ``page_index`` — and every malformed ``pages=``/``max_bytes`` refusal
     reports after the capability refusal. Office rows serve their
     declared geometry with empty layout lists (no office engine exposes
-    text/image boxes — PDF-only for layout; geometry-Some + empty lists
-    is indistinguishable from a blank/scanned page, so a consumer that
-    needs the provenance carries the resolved format itself); the
-    no-geometry formats answer one ``geometry=None`` entry. ``backend=``
-    is ``"auto"``/``"oxide"`` (identical on this surface; ``"anydoc"`` is
-    refused where geometry is obtainable); ``password=`` for an encrypted
-    PDF; an explicit ``max_bytes=`` binds before the read, ``None`` keeps
-    the 32 MiB default ceiling on the office leg and msg under ``format=None``
-    (explicit ``format="msg"`` skips the read) while the pdf lane reads
-    under the finite 512 MiB backstop.
+    text/image boxes — PDF-only for layout; the entry's ``format`` field
+    names the resolved format so a consumer can tell an office unit from
+    a blank or scanned PDF page); the no-geometry formats answer one
+    ``geometry=None`` entry. On PDF pages, ``page_layout`` propagates
+    every error ``pdf_oxide`` surfaces across its selected-page frame,
+    text, and image-handle reads — raising ``ValueError`` (or ``OSError``
+    on I/O errors) carrying 0-based page-index and read-stage context
+    instead of discarding them into blank entries (for example,
+    truncated/null page objects, ``/Count > /Kids``, missing or dangling
+    ``/MediaBox`` targets, unreadable indirect ``/XObject`` dictionary
+    targets, or surfaced single-stream ``/Contents`` errors such as
+    broken ``/FlateDecode`` or non-stream targets). Stage labels (e.g.
+    ``(media box)``, ``(images)``) identify the failing read call rather
+    than the damaged object (a broken ``/Contents`` stream may surface
+    under ``images``). Failure is all-or-nothing across the selection
+    while unselected pages outside ``pages=`` are not inspected, so bulk
+    callers needing healthy pages from a partially damaged PDF can retry
+    per page with ``pages=[i]``. Valid degenerate extents
+    (``/MediaBox [0 0 0 0]``) short-circuit to ``geometry=None`` with
+    empty lists before content reads run, so content corruption on a
+    degenerate-extent page is not reported. ``page_layout`` can only fail
+    closed on errors ``pdf_oxide`` returns: failures that ``pdf_oxide``
+    silently tolerates internally (for example, individual broken
+    ``/Contents`` array members, element-level ``/MediaBox`` coercion,
+    unreadable ``/CropBox`` fallback to ``/MediaBox``, dangling or
+    non-dictionary ``/Resources``/``/Font`` entries falling back to
+    defaults or empty spans, or individual ``Operator::Do`` XObject
+    misses) are not surfaced by the engine and still return partial or
+    default results. Blank pages, scanned pages, undefined ``/Contents``
+    indirect refs (resolved to ``null`` by ``pdf_oxide`` per ISO 32000-1
+    §7.3.9), and decoded streams with unparseable content-stream tokens
+    succeed with geometry intact and empty lists.
+    ``backend=`` is ``"auto"``/``"oxide"`` (identical on this surface;
+    ``"anydoc"`` is refused where geometry is obtainable); ``password=``
+    for an encrypted PDF; an explicit ``max_bytes=`` binds before the
+    read, ``None`` keeps the 32 MiB default ceiling on the office leg
+    and msg under ``format=None`` (explicit ``format="msg"`` skips the
+    read) while the pdf lane reads under the finite 512 MiB backstop.
     The whole read+resolve+layout pass runs GIL-free. ⚠ A malformed PDF
     can crash the process (uncatchable native stack exhaustion in the
     pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
