@@ -4479,3 +4479,43 @@ def test_folded_redaction_covers_dropped_boundary_scalars(text: str, mode: str) 
 
     assert redactor.scrub_folded(text, mode=mode) == "".join(expected_parts)
     assert redactor.contains_folded(text, mode=mode) is bool(original_spans)
+
+
+def test_builtin_secret_and_pii_rules_enforce_hyphen_left_boundary_spans() -> None:
+    """Builtin secret and PII api_keys rules share the hyphen left boundary
+    policy and report spans starting at the prefix head, never the hyphen."""
+    aws = "AKIA" "B2C4E6G8H1J3K5M9"
+    hf = "hf_" + "a" * 20
+    sk_proj = "sk-proj-" + "a" * 20
+
+    secret_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("aws", "secret:aws_access_key"),
+            tors.Rule.builtin("hf", "secret:huggingface_token"),
+            tors.Rule.builtin("openai", "secret:openai_key"),
+            tors.Rule.builtin("jwt", "secret:jwt_token"),
+            tors.Rule.builtin("legacy", "secret:github_legacy_token"),
+        ]
+    )
+    pii_redactor = tors.CompiledRedactor([tors.Rule.builtin("keys", "pii:api_keys")])
+
+    for lead, token in [("-", aws), ("build-", hf), ("-", sk_proj)]:
+        text = f"{lead}{token}"
+        for redactor in (secret_redactor, pii_redactor):
+            spans = redactor.find_spans(text)
+            assert len(spans) == 1, (text, spans)
+            assert (spans[0]["start"], spans[0]["end"]) == (len(lead), len(text))
+            assert text[spans[0]["start"] : spans[0]["end"]] == token
+            assert redactor.scrub(text) == f"{lead}***"
+
+    for untouched in [
+        f"my_{aws}",
+        f"env_{hf}",
+        "deploy-cn-north-1-production-service-v2",
+        "project-xai-explainability-pipeline",
+        "locale-sk-slovakia-translations-bundle",
+        "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        "-0123456789abcdef0123456789abcdef01234567",
+    ]:
+        assert secret_redactor.find_spans(untouched) == []
+        assert pii_redactor.find_spans(untouched) == []

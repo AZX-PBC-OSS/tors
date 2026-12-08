@@ -1376,55 +1376,55 @@ def reference_scrub_log_text_once(
 # `gh?_` base62 lanes, the opt-in bare 40-hex class, and the fused PEM
 # span).
 
-_SECRET_VENDOR_ROWS: tuple[tuple[str, tuple[object, ...]], ...] = (
-    ("github_pat_", ("run", "key", 22)),
-    ("glagent-", ("run", "key", 20)),
-    ("glsoat-", ("run", "key", 20)),
-    ("glffct-", ("run", "key", 20)),
-    ("glpat-", ("run", "key", 20)),
-    ("glrtr-", ("run", "key", 20)),
-    ("glcbt-", ("run", "key", 20)),
-    ("glptt-", ("run", "key", 20)),
-    ("glimt-", ("run", "key", 20)),
-    ("gloas-", ("run", "key", 20)),
-    ("glft-", ("run", "key", 20)),
-    ("gldt-", ("run", "key", 20)),
-    ("glrt-", ("run", "key", 20)),
-    ("glwt-", ("run", "key", 20)),
-    ("gsk_", ("run", "alnum", 20)),
-    ("sk-svcacct-", ("run", "key", 20)),
-    ("sk-proj-", ("run", "key", 20)),
-    ("sk_live_", ("run", "alnum", 24)),
-    ("sk_test_", ("run", "alnum", 24)),
-    ("sk-ant-", ("run", "key", 20)),
-    ("sk-", ("run", "key", 20)),
-    ("pypi-AgE", ("run", "key", 50)),
-    ("pk_live_", ("run", "alnum", 24)),
-    ("pk_test_", ("run", "alnum", 24)),
-    ("pat", ("split", 14, ".", 64, "alnum", "hex")),
-    ("AccountKey=", ("run", "whsk", 40)),
-    ("AIza", ("run", "key", 35)),
-    ("AKIA", ("run", "aws", 16)),
-    ("ASIA", ("run", "aws", 16)),
-    ("azxdev_", ("run", "key", 20)),
-    ("ak-", ("run", "key", 20)),
-    ("fw-", ("run", "key", 20)),
-    ("fw_", ("run", "key", 20)),
-    ("whsec_", ("run", "whsec", 24)),
-    ("whsk_", ("run", "whsk", 24)),
-    ("wk-", ("run", "key", 20)),
-    ("wd-", ("run", "key", 43)),
-    ("w-", ("run", "key", 43)),
-    ("cn-", ("split", 12, ".", 43, "key", "key")),
-    ("cn-", ("run", "key", 20)),
-    ("xai-", ("run", "key", 20)),
-    ("ya29.", ("run", "key", 20)),
-    ("npm_", ("run", "alnum", 36)),
-    ("hf_", ("run", "alnum", 20)),
-    ("SG.", ("split", 22, ".", 43, "key", "key")),
-    ("rk_live_", ("run", "alnum", 24)),
-    ("rk_test_", ("run", "alnum", 24)),
-    ("_gitlab_session=", ("run", "whsk", 40)),
+_SECRET_VENDOR_ROWS: tuple[tuple[str, tuple[object, ...], bool], ...] = (
+    ("github_pat_", ("run", "key", 22), True),
+    ("glagent-", ("run", "key", 20), True),
+    ("glsoat-", ("run", "key", 20), True),
+    ("glffct-", ("run", "key", 20), True),
+    ("glpat-", ("run", "key", 20), True),
+    ("glrtr-", ("run", "key", 20), True),
+    ("glcbt-", ("run", "key", 20), True),
+    ("glptt-", ("run", "key", 20), True),
+    ("glimt-", ("run", "key", 20), True),
+    ("gloas-", ("run", "key", 20), True),
+    ("glft-", ("run", "key", 20), True),
+    ("gldt-", ("run", "key", 20), True),
+    ("glrt-", ("run", "key", 20), True),
+    ("glwt-", ("run", "key", 20), True),
+    ("gsk_", ("run", "alnum", 20), True),
+    ("sk-svcacct-", ("run", "key", 20), True),
+    ("sk-proj-", ("run", "key", 20), True),
+    ("sk_live_", ("run", "alnum", 24), True),
+    ("sk_test_", ("run", "alnum", 24), True),
+    ("sk-ant-", ("run", "key", 20), True),
+    ("sk-", ("run", "key", 20), False),
+    ("pypi-AgE", ("run", "key", 50), True),
+    ("pk_live_", ("run", "alnum", 24), True),
+    ("pk_test_", ("run", "alnum", 24), True),
+    ("pat", ("split", 14, ".", 64, "alnum", "hex"), True),
+    ("AccountKey=", ("run", "whsk", 40), True),
+    ("AIza", ("run", "key", 35), True),
+    ("AKIA", ("run", "aws", 16), True),
+    ("ASIA", ("run", "aws", 16), True),
+    ("azxdev_", ("run", "key", 20), True),
+    ("ak-", ("run", "key", 20), False),
+    ("fw-", ("run", "key", 20), False),
+    ("fw_", ("run", "key", 20), True),
+    ("whsec_", ("run", "whsec", 24), True),
+    ("whsk_", ("run", "whsk", 24), True),
+    ("wk-", ("run", "key", 20), False),
+    ("wd-", ("run", "key", 43), False),
+    ("w-", ("run", "key", 43), False),
+    ("cn-", ("split", 12, ".", 43, "key", "key"), False),
+    ("cn-", ("run", "key", 20), False),
+    ("xai-", ("run", "key", 20), False),
+    ("ya29.", ("run", "key", 20), True),
+    ("npm_", ("run", "alnum", 36), True),
+    ("hf_", ("run", "alnum", 20), True),
+    ("SG.", ("split", 22, ".", 43, "key", "key"), True),
+    ("rk_live_", ("run", "alnum", 24), True),
+    ("rk_test_", ("run", "alnum", 24), True),
+    ("_gitlab_session=", ("run", "whsk", 40), True),
 )
 
 def _secret_class(name: str) -> frozenset[str]:
@@ -1440,7 +1440,7 @@ def _secret_class(name: str) -> frozenset[str]:
         case "key":
             return _SECRET_KEY_TAIL
         case "whsec":
-            return _SECRET_B62 | set("+/=_")
+            return _SECRET_B62 | set("+/=_-")
         case "whsk":
             return _SECRET_B62 | set("+/=")
         case other:
@@ -1475,17 +1475,25 @@ def _secret_row_match_end(s: str, at: int, spec: tuple[object, ...]) -> int | No
 
 
 def _secret_match_end_at(
-    s: str, i: int, *, defaults: bool, legacy: bool, truncated: bool
+    s: str,
+    i: int,
+    *,
+    boundary: str,
+    defaults: bool,
+    legacy: bool,
+    truncated: bool,
 ) -> int | None:
-    """The enabled grammars at one boundary-clean position, the scanner's
+    """The enabled grammars at one non-blocked boundary position, the scanner's
     own order (first holding grammar wins): the shared vendor table, then
-    the `gh?_` base62 lanes, Slack, the opt-in bare 40-hex class, and the
-    fused PEM span. The match END, or None. ``defaults`` is the
-    `secret_tokens` selection (the high-precision grammar set); the two
-    opt-in lanes are the separate `github_legacy_token` and
-    `pem_key_truncated` bits."""
+    the `gh?_` base62 lanes, JWT (`clean` only), Slack, the opt-in bare
+    40-hex class (`clean` only), and the fused PEM span (`clean` only).
+    The match END, or None. ``defaults`` is the `secret_tokens` selection
+    (the high-precision grammar set); the two opt-in lanes are the separate
+    `github_legacy_token` and `pem_key_truncated` bits."""
     if defaults:
-        for head, spec in _SECRET_VENDOR_ROWS:
+        for head, spec, allows_hyphen_left in _SECRET_VENDOR_ROWS:
+            if boundary == "hyphen" and not allows_hyphen_left:
+                continue
             if s.startswith(head, i):
                 end = _secret_row_match_end(s, i + len(head), spec)
                 if end is not None:
@@ -1499,8 +1507,8 @@ def _secret_match_end_at(
                 if tail - (i + 4) >= 36:
                     return tail
         # jwt_token: case-insensitive `Bearer` + ASCII whitespace + `eyJ`
-        # followed by three dot-separated key-tail segments.
-        if s[i : i + 6].lower() == "bearer":
+        # followed by three dot-separated key-tail segments (`clean` only).
+        if boundary == "clean" and s[i : i + 6].lower() == "bearer":
             j = i + 6
             while j < len(s) and s[j] in " \t\r\n":
                 j += 1
@@ -1522,6 +1530,7 @@ def _secret_match_end_at(
                     return k
     if defaults:
         # slack_token: case-insensitive xox[abprso]- (digit-run + -)+ alnum+.
+        # Allowed on both `clean` and `hyphen` boundaries.
         # The dash at +4 opens the arm; a non-xox head there (PEM's own dash
         # head included) falls through to the other grammars. Once the head
         # ENGAGES, its decision is final (no later grammar shares the xox
@@ -1556,36 +1565,41 @@ def _secret_match_end_at(
                         return j
                 return None
     # github_legacy_token (opt-in): a maximal hex run of EXACTLY 40 whose
-    # before AND after chars are not word chars (the word-boundary form
-    # the prefixless class needs; the before check is the class's OWN, on
-    # top of the shared gate's — an escape-carved hex-digit predecessor is
-    # still mid-word material).
-    if legacy and s[i] in _SECRET_HEX and (i == 0 or s[i - 1] not in _SECRET_LEGACY_GLUE):
+    # before AND after chars are not word chars and whose left boundary is
+    # `clean` (no hyphen-left match).
+    if (
+        boundary == "clean"
+        and legacy
+        and s[i] in _SECRET_HEX
+        and (i == 0 or s[i - 1] not in _SECRET_LEGACY_GLUE)
+    ):
         tail = _secret_run_end(s, i, _SECRET_HEX)
         if tail - i == 40 and (tail >= len(s) or s[tail] not in _SECRET_LEGACY_GLUE):
             return tail
     # pem_key / pem_key_truncated: the whole BEGIN..END block span, or (in
     # the opt-in lane) through end of text when the END never arrives.
-    if defaults or truncated:
+    if boundary == "clean" and (defaults or truncated):
         pem = _secret_pem_match_at(s, i, truncated=truncated)
         if pem is not None:
             return pem
     return None
 
 
-def _secret_boundary_clean(s: str, i: int) -> bool:
-    """The shared boundary gate: a candidate glued to a preceding
-    key-charset char is mid-token and never fires, unless that char ends
-    a complete escape sequence or an ANSI CSI sequence (formatting
-    material) or the position opens a PEM BEGIN head (armor and glued
-    key material are not a word)."""
+def _secret_left_boundary(s: str, i: int) -> str:
+    """Mirror of `pii_impl::key_left_boundary`:
+    - `'clean'`: start of input, non-tail char, complete escape, ANSI CSI,
+      or PEM BEGIN head.
+    - `'hyphen'`: literal `'-'` (without escape/CSI/PEM carve-out).
+    - `'blocked'`: word char `[A-Za-z0-9_]` without carve-out."""
     if i == 0 or s[i - 1] not in _SECRET_KEY_TAIL:
-        return True
-    return (
+        return "clean"
+    if (
         _secret_escape_ends_before(s, i)
         or _secret_ansi_csi_ends_before(s, i)
         or _secret_pem_begin_head_at(s, i)
-    )
+    ):
+        return "clean"
+    return "hyphen" if s[i - 1] == "-" else "blocked"
 
 
 def _secret_tokens_mask(
@@ -1600,11 +1614,12 @@ def _secret_tokens_mask(
     pos = 0
     i = 0
     while i < len(text):
-        if not _secret_boundary_clean(text, i):
+        boundary = _secret_left_boundary(text, i)
+        if boundary == "blocked":
             i += 1
             continue
         end = _secret_match_end_at(
-            text, i, defaults=defaults, legacy=legacy, truncated=truncated
+            text, i, boundary=boundary, defaults=defaults, legacy=legacy, truncated=truncated
         )
         if end is None:
             i += 1

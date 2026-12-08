@@ -208,88 +208,280 @@ enum VTail {
     Split(usize, char, usize, VClass, VClass),
 }
 
-/// One canonical grammar row: the literal head and the tail shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftBoundary {
+    Clean,
+    Hyphen,
+    Blocked,
+}
+
+fn left_boundary_at(chars: &[char], i: usize) -> LeftBoundary {
+    if i == 0
+        || !is_key_tail(chars[i - 1])
+        || escape_ends_before_at(chars, i)
+        || ansi_csi_ends_before_at(chars, i)
+        || pem_begin_head_at(chars, i)
+    {
+        LeftBoundary::Clean
+    } else if chars[i - 1] == '-' {
+        LeftBoundary::Hyphen
+    } else {
+        LeftBoundary::Blocked
+    }
+}
+
+/// One canonical grammar row: the literal head, the tail shape, and whether
+/// a literal ASCII `'-'` immediately before the head is accepted.
 #[derive(Clone, Copy)]
 struct VRow {
     head: &'static str,
     tail: VTail,
+    allows_hyphen_left: bool,
 }
 
 /// The secret surface's canonical rows (`pii_impl::KEY_GRAMMARS`
-/// filtered to the grammars this scanner carries). The keys-rule-only
-/// rows (`sk-`, `glpat-`, `AIza`, the AWS resource-ID siblings, the JWT
-/// marker) are not here: the first HOLDING grammar wins in both
-/// scanners, and no secret row shares a head with a keys-only row that
-/// could shadow it (the `sk-` chain's heads do not prefix the Stripe
-/// heads; the Slack/JWT/PEM markers are disjoint).
+/// filtered to the grammars this scanner carries, in deterministic
+/// longest-prefix-first order within each head-byte group).
 const VENDOR_ROWS: &[VRow] = &[
     VRow {
         head: "github_pat_",
         tail: VTail::Run(22, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glagent-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glsoat-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glffct-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glpat-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glrtr-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glcbt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glptt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glimt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "gloas-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glft-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "gldt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glrt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "glwt-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "gsk_",
         tail: VTail::Run(20, VClass::Alnum),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "sk-svcacct-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "sk-proj-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "sk_live_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "sk_test_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "sk-ant-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "sk-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
     },
     VRow {
         head: "pypi-AgE",
         tail: VTail::Run(50, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "pk_live_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "pk_test_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "pat",
         tail: VTail::Split(14, '.', 64, VClass::Alnum, VClass::Hex),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "AccountKey=",
+        tail: VTail::Run(40, VClass::Whsk),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "AIza",
+        tail: VTail::Run(35, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "AKIA",
         tail: VTail::Run(16, VClass::Aws),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "ASIA",
         tail: VTail::Run(16, VClass::Aws),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "azxdev_",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "ak-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "fw-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "fw_",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "whsec_",
         tail: VTail::Run(24, VClass::Whsec),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "whsk_",
         tail: VTail::Run(24, VClass::Whsk),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "wk-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "wd-",
+        tail: VTail::Run(43, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "w-",
+        tail: VTail::Run(43, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "cn-",
+        tail: VTail::Split(12, '.', 43, VClass::Key, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "cn-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "xai-",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "ya29.",
+        tail: VTail::Run(20, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "npm_",
         tail: VTail::Run(36, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "hf_",
         tail: VTail::Run(20, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "SG.",
         tail: VTail::Split(22, '.', 43, VClass::Key, VClass::Key),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "rk_live_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
     },
     VRow {
         head: "rk_test_",
         tail: VTail::Run(24, VClass::Alnum),
+        allows_hyphen_left: true,
+    },
+    VRow {
+        head: "_gitlab_session=",
+        tail: VTail::Run(40, VClass::Whsk),
+        allows_hyphen_left: true,
     },
 ];
 
@@ -344,9 +536,59 @@ fn secret_kind_for(head: &str, rules: SecretRules) -> Option<SecretKind> {
         "pypi-AgE" => (SecretKind::PypiToken, rules.pypi_token()),
         "sk_live_" | "rk_live_" | "pk_live_" => (SecretKind::StripeLive, rules.stripe_key()),
         "sk_test_" | "rk_test_" | "pk_test_" => (SecretKind::StripeTest, rules.stripe_key()),
+        "sk-" | "sk-proj-" | "sk-svcacct-" => (SecretKind::OpenAiKey, rules.openai_key()),
+        "sk-ant-" => (SecretKind::AnthropicKey, rules.anthropic_key()),
+        "AIza" => (SecretKind::GoogleApiKey, rules.google_api_key()),
+        "xai-" => (SecretKind::XaiKey, rules.xai_key()),
+        "ya29." => (SecretKind::GcpOauthToken, rules.gcp_oauth_token()),
+        "AccountKey=" => (SecretKind::AzureAccountKey, rules.azure_account_key()),
+        "glagent-" | "glsoat-" | "glffct-" | "glpat-" | "glrtr-" | "glcbt-" | "glptt-"
+        | "glimt-" | "gloas-" | "glft-" | "gldt-" | "glrt-" | "glwt-" | "_gitlab_session=" => {
+            (SecretKind::GitLabToken, rules.gitlab_token())
+        }
+        "ak-" | "wk-" => (SecretKind::ModalToken, rules.modal_token()),
+        "fw-" | "fw_" => (SecretKind::FireworksKey, rules.fireworks_key()),
+        "azxdev_" | "wd-" | "w-" | "cn-" => (SecretKind::MintedToken, rules.minted_token()),
         _ => return None,
     };
     selected.then_some(kind)
+}
+
+fn jwt_match_at(chars: &[char], start: usize) -> Option<usize> {
+    const SCHEME: &str = "bearer";
+    const HEADER: &str = "eyJ";
+    if start + SCHEME.len() > chars.len() {
+        return None;
+    }
+    if !SCHEME
+        .chars()
+        .enumerate()
+        .all(|(k, sc)| chars[start + k].to_ascii_lowercase() == sc)
+    {
+        return None;
+    }
+    let mut i = start + SCHEME.len();
+    while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\n') {
+        i += 1;
+    }
+    if i == start + SCHEME.len() || !starts_with_at(chars, i, HEADER) {
+        return None;
+    }
+    i += HEADER.len();
+    for seg in 0..3 {
+        let run_start = i;
+        i = run_end(chars, i, VClass::Key);
+        if i == run_start {
+            return None;
+        }
+        if seg < 2 {
+            if i >= chars.len() || chars[i] != '.' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    Some(i)
 }
 
 /// The Slack grammar at `pos`, transcribed from the CITED
@@ -517,21 +759,18 @@ fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
     let pem_enabled = rules.pem_key() || truncate;
     while i < chars.len() {
         let c = chars[i];
-        let clean = if i == 0 || !is_key_tail(chars[i - 1]) {
-            true
-        } else {
-            escape_ends_before_at(&chars, i)
-                || ansi_csi_ends_before_at(&chars, i)
-                || pem_begin_head_at(&chars, i)
-        };
+        let boundary = left_boundary_at(&chars, i);
         // The first HOLDING ENABLED grammar wins the position. Disabled
         // rows are skipped before their tail walk, matching production:
         // a discarded walk could otherwise rescan the suffix at every
         // later clean anchor. The later marker/legacy arms run only
         // after the enabled table rows.
         let mut hit: Option<(usize, SecretKind, &'static str)> = None;
-        if clean {
+        if boundary != LeftBoundary::Blocked {
             for row in VENDOR_ROWS {
+                if boundary == LeftBoundary::Hyphen && !row.allows_hyphen_left {
+                    continue;
+                }
                 if !starts_with_at(&chars, i, row.head) {
                     continue;
                 }
@@ -549,12 +788,20 @@ fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
                 hit =
                     github_modern_match_at(&chars, i).map(|end| (end, SecretKind::GitHubToken, ""));
             }
+            if hit.is_none()
+                && boundary == LeftBoundary::Clean
+                && matches!(c, 'B' | 'b')
+                && rules.jwt_token()
+            {
+                hit = jwt_match_at(&chars, i).map(|end| (end, SecretKind::JwtToken, ""));
+            }
             if hit.is_none() && rules.slack_token() && matches!(c, 'x' | 'X') {
                 hit = slack_match_at(&chars, i).map(|end| (end, SecretKind::SlackToken, ""));
             }
             // The bare 40-hex class is tried ONLY when no prefixed or
-            // marker grammar matched at this position.
+            // marker grammar matched at this position and boundary is Clean.
             if hit.is_none()
+                && boundary == LeftBoundary::Clean
                 && rules.github_legacy_token()
                 && is_hex(c)
                 && (i == 0 || !is_legacy_glue(chars[i - 1]))
@@ -562,7 +809,7 @@ fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
                 hit = github_legacy_match_at(&chars, i)
                     .map(|end| (end, SecretKind::GitHubLegacyToken, "github"));
             }
-            if hit.is_none() && pem_enabled && c == '-' {
+            if hit.is_none() && boundary == LeftBoundary::Clean && pem_enabled && c == '-' {
                 hit = pem_match_at(&chars, i, truncate)
                     .map(|end| (end, SecretKind::PemPrivateKey, "PEM"));
             }
@@ -575,6 +822,7 @@ fn scan_of(s: &str, rules: SecretRules) -> Vec<Hit> {
                     match kind {
                         SecretKind::GitHubToken => chars[i..i + 4].iter().collect(),
                         SecretKind::SlackToken => chars[i..i + 4].iter().collect(),
+                        SecretKind::JwtToken => chars[i..i + 6].iter().collect(),
                         _ => String::new(),
                     }
                 } else if matches!(

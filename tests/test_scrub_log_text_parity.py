@@ -759,6 +759,14 @@ _CORPUS: list[str] = [
     # tests/test_secret_grammars.py for the per-grammar citations).
     _AWS_ID,  # exact 16-tail AWS shape
     f"key={_AWS_ID} ok",  # punctuation boundary fires
+    f"-{_AWS_ID}",  # hyphen left boundary fires for unambiguous prefixes
+    f"build-hf_{'a' * 20}",  # hyphen left boundary fires for Hugging Face
+    f"my_{_AWS_ID}",  # underscore stays blocked
+    f"env_hf_{'a' * 20}",  # underscore stays blocked
+    "deploy-cn-north-1-production-service-v2",  # kebab-case short head stays untouched
+    "locale-sk-slovakia-translations-bundle",  # kebab-case bare sk- stays untouched
+    "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",  # hyphen-preceded Bearer stays untouched
+    "-0123456789abcdef0123456789abcdef01234567",  # hyphen-preceded 40-hex stays untouched
     _AWS_ID + "X",  # tail extended: one maximal match
     "X" + _AWS_ID,  # glued head: mid-token, no match
     _ASIA_ID,  # the temporary-credential prefix
@@ -1150,8 +1158,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_542
-_RULE_LANE_COUNT = 20  # 12,542 x 20 = 250,840 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_550
+_RULE_LANE_COUNT = 20  # 12,550 x 20 = 251,000 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524

@@ -448,32 +448,43 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
   Three discipline rules. (1) The prefixes are tried LONGEST-FIRST with
   fall-through: `sk-ant-` outranks bare `sk-` when its own grammar
   holds, and a too-short `sk-ant-` tail falls through to the `sk-`
-  family, whose tail swallows the `ant-` spelling — still scrubbed,
-  with the generic prefix. (2) A prefix glued to a preceding
-  key-charset char is MID-TOKEN and never fires: `xak-…` survives
-  whole, the same reasoning as the phone rule's clean-boundary cut (in
-  real text a key glued to a word is that word's fragment), and it is
-  what keeps a second key glued to a token's digest hex from firing,
-  UNLESS that char ends a complete escape sequence (`%XX`, `\uXXXX`,
-  `\UHHHHHHHH`, `\xHH`, `\NNN` octal, `\X`, or an ANSI CSI sequence
-  `ESC [ params final`): logs carry keys inside JSON strings
-  (`\n`), .NET spellings (`\u0027`), URL encodings (`%3D`), C byte
-  reprs (`\x1f`), octal spellings (git's quoted-path `\346…`
-  output), Python's `ascii()`/`backslashreplace` non-BMP spelling
-  (`\U0001F600`), and ANSI-colored terminal output (`\x1b[31m…`),
-  and the escape's tail letter/digit is formatting material,
-  not the word a key head would be glued to. The sequence must be
-  COMPLETE and DIRECTLY before the head: a doubled backslash escapes
-  itself (the neighbor stays a literal, the head stays mid-token —
-  `\xHH` and `\NNN` recount their backslash run; `\uXXXX`/`\UHHHHHHHH`
-  do not,
-  the one released over-trigger), a percent sign without two hex
-  digits is prose, a one-digit `\x4` is prose, octal munch is
-  maximal (`\1234` is escape `\123` + a literal `4`), a `[` without
-  the ESC byte is prose (`[31msk-…` stays mid-token), and the
-  control-char spelling `\cX` (shell/Perl) stays a documented
-  non-match — the escape grammar is closed on evidence like the
-  family set. A `-----BEGIN `
+  family on a non-hyphen boundary, whose tail swallows the `ant-`
+  spelling — still scrubbed, with the generic prefix. (2) A prefix glued
+  to a preceding word character (`[A-Za-z0-9_]`) is MID-TOKEN and never
+  fires: `xak-…` and `my_AKIA…` survive whole, the same reasoning as the
+  phone rule's clean-boundary cut (in real text a key glued to a word is
+  that word's fragment), and it is what keeps a second key glued to a
+  token's digest hex from firing, UNLESS that char ends a complete
+  escape sequence (`%XX`, `\uXXXX`, `\UHHHHHHHH`, `\xHH`, `\NNN` octal,
+  `\X`, or an ANSI CSI sequence `ESC [ params final`): logs carry keys
+  inside JSON strings (`\n`), .NET spellings (`\u0027`), URL encodings
+  (`%3D`), C byte reprs (`\x1f`), octal spellings (git's quoted-path
+  `\346…` output), Python's `ascii()`/`backslashreplace` non-BMP
+  spelling (`\U0001F600`), and ANSI-colored terminal output
+  (`\x1b[31m…`), and the escape's tail letter/digit is formatting
+  material, not the word a key head would be glued to. A literal ASCII
+  `-` directly before the head (not ending an escape/CSI or opening PEM)
+  is accepted by unambiguous vendor prefixes (`AKIA`/`ASIA`/AWS
+  siblings, `hf_`, `gsk_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+  `github_pat_`, Stripe `sk_live_`/`sk_test_`/`pk_live_`/`pk_test_`/
+  `rk_live_`/`rk_test_`, `npm_`, `whsec_`/`whsk_`, `pypi-AgE`, `AIza`,
+  `SG.`, Airtable `pat`, `ya29.`, `AccountKey=`, GitLab prefixes and
+  `_gitlab_session=`, `sk-proj-`, `sk-svcacct-`, `sk-ant-`, `fw_`,
+  `azxdev_`, and Slack `xox[abprso]-`) so hyphen-joined labels and flags
+  (`-AKIA…`, `build-hf_…`) scrub cleanly with the span starting after
+  the hyphen; short 1–3 lowercase hyphenated heads (`sk-`, `xai-`,
+  `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`) and `Bearer` JWTs still
+  require a non-hyphen clean boundary so ordinary kebab-case identifiers
+  never false-positive. The escape sequence must be COMPLETE and
+  DIRECTLY before the head: a doubled backslash escapes itself (the
+  neighbor stays a literal, the head stays mid-token — `\xHH` and `\NNN`
+  recount their backslash run; `\uXXXX`/`\UHHHHHHHH` do not, the one
+  released over-trigger), a percent sign without two hex digits is
+  prose, a one-digit `\x4` is prose, octal munch is maximal (`\1234` is
+  escape `\123` + a literal `4`), a `[` without the ESC byte is prose
+  (`[31msk-…` stays mid-token), and the control-char spelling `\cX`
+  (shell/Perl) stays a documented non-match — the escape grammar is
+  closed on evidence like the family set. A `-----BEGIN `
   head is likewise a clean boundary whatever precedes it: the carve
   does not consult the preceding byte's class at all, because a
   preceding block's `-----END …-----` close is armor, not a word — a
@@ -1339,14 +1350,25 @@ tors.scrub_secrets(f"bot token {token} in the log")
 The core grammars below plus the major-service grammars whose canonical
 spelling the keys rule shares (one source: `scrub_secrets` and
 `scrub_pii` can never drift apart). Every grammar is a hand-rolled
-single-pass scanner with anchored
-boundaries, the same architecture as `scrub_pii`: a prefix (or hex-run
-head) glued to a preceding key-charset char `[A-Za-z0-9_-]` is
-mid-token and never fires (`XAKIA…`), unless that char ends a complete
-escape sequence (`%XX`, `\uXXXX`, …) or an ANSI CSI sequence
-(formatting material, not a word), or the position opens a PEM BEGIN
-head (a head is never a word's fragment). The prefixed grammars consume
-their tails
+single-pass scanner with anchored boundaries, the same architecture as
+`scrub_pii`: a prefix (or hex-run head) glued to a preceding word char
+`[A-Za-z0-9_]` is mid-token and never fires (`XAKIA…`, `my_AKIA…`),
+unless that char ends a complete escape sequence (`%XX`, `\uXXXX`, …) or
+an ANSI CSI sequence (formatting material, not a word), or the position
+opens a PEM BEGIN head (a head is never a word's fragment). A literal
+ASCII `-` directly before the head is accepted by unambiguous vendor
+prefixes (AWS `AKIA`/`ASIA`, `hf_`, `gsk_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/
+`ghr_`, `github_pat_`, Stripe `sk_live_`/`sk_test_`/`pk_live_`/
+`pk_test_`/`rk_live_`/`rk_test_`, `npm_`, `whsec_`/`whsk_`, `pypi-AgE`,
+`AIza`, `SG.`, Airtable `pat`, `ya29.`, `AccountKey=`, GitLab prefixes
+and `_gitlab_session=`, `sk-proj-`, `sk-svcacct-`, `sk-ant-`, `fw_`,
+`azxdev_`, and Slack `xox[abprso]-`), so hyphen-joined credentials
+(`-AKIA…`, `build-hf_…`) redact cleanly with the span starting after the
+hyphen. Short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`,
+`wk-`, `fw-`, `cn-`, `wd-`, `w-`), `Bearer` JWTs, and bare 40-hex
+legacy tokens still require a non-hyphen clean boundary so kebab-case
+identifiers and `-<commit-sha>` runs stay untouched. The prefixed
+grammars consume their tails
 MAXIMALLY at the pinned minimum width: a SHORTER run is the near-miss
 refusal (a longer word's fragment, never a match), and a LONGER run is
 ONE LONG key — the keys rule's own doctrine, over-redaction in the safe

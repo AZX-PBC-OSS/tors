@@ -152,19 +152,27 @@
 //!   the prefixes are tried LONGEST-FIRST with fall-through (a
 //!   too-short `sk-ant-` tail falls through to the bare `sk-` family,
 //!   whose own tail swallows the `ant-` spelling — still scrubbed, with
-//!   the generic prefix); a prefix glued to a preceding key-charset char
-//!   is MID-TOKEN and never fires (`xak-…` — the same reasoning as the
-//!   phone rule's clean-boundary cut, and what keeps a second key glued
-//!   to a token's digest hex from firing) UNLESS that byte ends a
-//!   complete escape sequence: `%XX`, `\uXXXX`, `\UHHHHHHHH`, `\xHH`,
-//!   `\NNN` octal, `\X` (odd-backslash counted), or an ANSI CSI
-//!   sequence (`ESC [ params final`): logs carry keys inside JSON
-//!   strings, .NET spellings, URL encodings, C byte-repr and octal
-//!   spellings, Python's `backslashreplace` output, and ANSI-colored
-//!   terminal output, and the escape's tail letter or digit is
-//!   formatting material, not the word a key head would be glued to;
-//!   and the tail run is MAXIMAL, so a key glued to further charset
-//!   material is one long key, over-redaction in the safe direction.
+//!   the generic prefix); a prefix glued to a preceding word char
+//!   (`[A-Za-z0-9_]`) is MID-TOKEN and never fires (`xak-…`, `my_AKIA…` —
+//!   the same reasoning as the phone rule's clean-boundary cut, and what
+//!   keeps a second key glued to a token's digest hex from firing) UNLESS
+//!   that byte ends a complete escape sequence: `%XX`, `\uXXXX`,
+//!   `\UHHHHHHHH`, `\xHH`, `\NNN` octal, `\X` (odd-backslash counted), or
+//!   an ANSI CSI sequence (`ESC [ params final`), or the position opens a
+//!   `-----BEGIN ` PEM head: logs carry keys inside JSON strings, .NET
+//!   spellings, URL encodings, C byte-repr and octal spellings, Python's
+//!   `backslashreplace` output, and ANSI-colored terminal output, and the
+//!   escape's tail letter or digit is formatting material, not the word a
+//!   key head would be glued to. A literal ASCII `'-'` immediately before
+//!   the head (not ending an escape/CSI or opening PEM) is accepted for
+//!   unambiguous vendor prefixes (`allows_hyphen_left: true`) and Slack,
+//!   so hyphen-joined labels and flags (`-AKIA…`, `build-hf_…`) scrub
+//!   cleanly, while short 1–3 lowercase hyphenated heads (`sk-`, `xai-`,
+//!   `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`) and `Bearer` JWTs require a
+//!   non-hyphen clean boundary so ordinary kebab-case identifiers never
+//!   false-positive; and the tail run is MAXIMAL, so a key glued to
+//!   further charset material is one long key, over-redaction in the safe
+//!   direction.
 //! * **Pass order** — the keys substitution over the whole string FIRST,
 //!   then the email substitution over its result, then the ONE opt-in
 //!   structured pass (`iban` → `credit_card` → `us_ssn` → `ipv4`, skip when
@@ -1843,19 +1851,28 @@ pub(crate) enum KeyTail {
 /// cut exists to close: a body emitted verbatim.
 const PEM_BEGIN_HEAD: &[u8] = b"-----BEGIN ";
 
-/// The maximal run of `class` bytes starting at `at`, cut at a PEM BEGIN
-/// head ([`PEM_BEGIN_HEAD`]) so no non-PEM tail can consume one.
+/// The maximal run of `class` bytes starting at `at`, capped at `max_len`
+/// bytes and cut at a PEM BEGIN head ([`PEM_BEGIN_HEAD`]) so no non-PEM
+/// tail can consume one.
 #[inline]
-fn tail_run(bytes: &[u8], at: usize, class: KeyTailClass) -> usize {
+fn tail_run_bounded(bytes: &[u8], at: usize, class: KeyTailClass, max_len: usize) -> usize {
     let class_ok = tail_predicate(class);
+    let limit = bytes.len().min(at.saturating_add(max_len));
     let mut end = at;
-    while end < bytes.len() && class_ok(bytes[end]) {
+    while end < limit && class_ok(bytes[end]) {
         if bytes[end] == b'-' && bytes[end..].starts_with(PEM_BEGIN_HEAD) {
             break;
         }
         end += 1;
     }
     end
+}
+
+/// The maximal run of `class` bytes starting at `at`, cut at a PEM BEGIN
+/// head ([`PEM_BEGIN_HEAD`]) so no non-PEM tail can consume one.
+#[inline]
+fn tail_run(bytes: &[u8], at: usize, class: KeyTailClass) -> usize {
+    tail_run_bounded(bytes, at, class, usize::MAX)
 }
 
 /// The end offset of the tail this grammar pins at `at`, or `None` when
@@ -1874,7 +1891,10 @@ fn tail_end(bytes: &[u8], at: usize, tail: KeyTail) -> Option<usize> {
             second,
             second_min,
         } => {
-            let first_end = tail_run(bytes, at, first);
+            // Bound the exact-width first segment to `first_width + 1` bytes
+            // (preserving the PEM BEGIN cut) so a failed first-segment width
+            // check is unconditionally O(1) even when `first` admits hyphens.
+            let first_end = tail_run_bounded(bytes, at, first, first_width.saturating_add(1));
             if first_end - at != first_width || bytes.get(first_end) != Some(&delim) {
                 return None;
             }
@@ -1953,6 +1973,11 @@ pub(crate) struct KeyGrammar {
     pub head: &'static [u8],
     pub family: KeyFamily,
     pub tail: KeyTail,
+    /// Whether this grammar may fire when preceded by a literal ASCII `'-'`
+    /// ([`KeyLeftBoundary::Hyphen`]). True for unambiguous vendor prefixes;
+    /// false for short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`,
+    /// `wk-`, `fw-`, `cn-`, `wd-`, `w-`) that collide with kebab-case prose.
+    pub allows_hyphen_left: bool,
 }
 
 /// The grammar table: literal head, family, tail shape. Ordered
@@ -2005,6 +2030,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 22,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glagent-",
@@ -2013,6 +2039,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glsoat-",
@@ -2021,6 +2048,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glffct-",
@@ -2029,6 +2057,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glpat-",
@@ -2037,6 +2066,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glrtr-",
@@ -2045,6 +2075,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glcbt-",
@@ -2053,6 +2084,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glptt-",
@@ -2061,6 +2093,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glimt-",
@@ -2069,6 +2102,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"gloas-",
@@ -2077,6 +2111,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glft-",
@@ -2085,6 +2120,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"gldt-",
@@ -2093,6 +2129,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glrt-",
@@ -2101,6 +2138,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"glwt-",
@@ -2109,6 +2147,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ghp_",
@@ -2117,6 +2156,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"gho_",
@@ -2125,6 +2165,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ghu_",
@@ -2133,6 +2174,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ghs_",
@@ -2141,6 +2183,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ghr_",
@@ -2149,6 +2192,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"gsk_",
@@ -2157,6 +2201,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     // `s`: the sk- chain, longest first, bare sk- last (its tail swallows
     // a too-short longer head's spelling); the Stripe heads sit between
@@ -2169,6 +2214,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"sk-proj-",
@@ -2177,6 +2223,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"sk_live_",
@@ -2185,6 +2232,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"sk_test_",
@@ -2193,6 +2241,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"sk-ant-",
@@ -2201,6 +2250,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"sk-",
@@ -2209,6 +2259,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     // `p`: the PyPI, Stripe and Airtable families.
     KeyGrammar {
@@ -2218,6 +2269,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 50,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"pk_live_",
@@ -2226,6 +2278,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"pk_test_",
@@ -2234,6 +2287,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"pat",
@@ -2245,6 +2299,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             second: KeyTailClass::Hex,
             second_min: 64,
         },
+        allows_hyphen_left: true,
     },
     // `A`: the uppercase heads, longest first.
     KeyGrammar {
@@ -2254,6 +2309,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Azure,
             min: 40,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AIza",
@@ -2262,6 +2318,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 35,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AKIA",
@@ -2270,6 +2327,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ASIA",
@@ -2278,6 +2336,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AGPA",
@@ -2286,6 +2345,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AIDA",
@@ -2294,6 +2354,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AIPA",
@@ -2302,6 +2363,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ANPA",
@@ -2310,6 +2372,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ANVA",
@@ -2318,6 +2381,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"AROA",
@@ -2326,6 +2390,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 16,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"A3T",
@@ -2334,6 +2399,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Aws,
             min: 17,
         },
+        allows_hyphen_left: true,
     },
     // `a`, `f`, `w`, `c`, `x`, `y`, `n`, `h`, `S`, `r`, `_`: the single-
     // and few-entry groups.
@@ -2344,6 +2410,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"ak-",
@@ -2352,6 +2419,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"fw-",
@@ -2360,6 +2428,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"fw_",
@@ -2368,6 +2437,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"whsec_",
@@ -2376,6 +2446,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::WebhookWhsec,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"whsk_",
@@ -2384,6 +2455,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Azure,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"wk-",
@@ -2392,6 +2464,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"wd-",
@@ -2400,6 +2473,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 43,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"w-",
@@ -2408,6 +2482,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 43,
         },
+        allows_hyphen_left: false,
     },
     // `cn-`: the Cennan PAT's segmented grammar FIRST (the more specific
     // row), the legacy 20+ run second (a too-short or unsegmented
@@ -2422,6 +2497,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             second: KeyTailClass::Shared,
             second_min: 43,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"cn-",
@@ -2430,6 +2506,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"xai-",
@@ -2438,6 +2515,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: false,
     },
     KeyGrammar {
         head: b"ya29.",
@@ -2446,6 +2524,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Shared,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"npm_",
@@ -2454,6 +2533,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 36,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"hf_",
@@ -2462,6 +2542,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 20,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"SG.",
@@ -2473,6 +2554,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             second: KeyTailClass::Shared,
             second_min: 43,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"rk_live_",
@@ -2481,6 +2563,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     KeyGrammar {
         head: b"rk_test_",
@@ -2489,6 +2572,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Alnum,
             min: 24,
         },
+        allows_hyphen_left: true,
     },
     // `_`: the single-entry evidence-pass group (the GitLab
     // session-cookie marker on the Azure alphabet).
@@ -2499,6 +2583,7 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
             class: KeyTailClass::Azure,
             min: 40,
         },
+        allows_hyphen_left: true,
     },
 ];
 
@@ -3063,6 +3148,46 @@ pub(crate) fn pem_begin_head_at(bytes: &[u8], pos: usize) -> bool {
     bytes[pos..].starts_with(PEM_BEGIN_HEAD)
 }
 
+/// Classification of the left boundary immediately before `pos` for the
+/// key and secret scanners.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KeyLeftBoundary {
+    /// Start of input, non-tail byte, complete escape, ANSI CSI, or PEM BEGIN head.
+    Clean,
+    /// Literal ASCII `'-'` (not ending an escape/CSI or opening PEM): allowed only
+    /// for grammars with `allows_hyphen_left == true` (and Slack).
+    Hyphen,
+    /// Word byte (`[A-Za-z0-9_]`) without escape/CSI/PEM carve-out: blocked for all.
+    Blocked,
+}
+
+/// Classify the left boundary at `pos` for both `pii_impl::keys_pass_impl`
+/// and `secret_impl::scan_secrets`.
+///
+/// Keeping `b'-'` inside [`TAIL_CLASS`] preserves maximal tails and JWT
+/// base64url segments while allowing unambiguous vendor prefixes (and Slack)
+/// to match immediately after a literal hyphen. Short 1–3 lowercase hyphenated
+/// heads (`sk-`, `xai-`, `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`), `Bearer`
+/// JWTs, and bare 40-hex legacy tokens still require [`KeyLeftBoundary::Clean`].
+#[inline]
+pub(crate) fn key_left_boundary(bytes: &[u8], pos: usize) -> KeyLeftBoundary {
+    if pos == 0 {
+        return KeyLeftBoundary::Clean;
+    }
+    let prev = bytes[pos - 1];
+    if !is_key_tail_byte(prev)
+        || escape_ends_before(bytes, pos)
+        || ansi_csi_ends_before(bytes, pos)
+        || pem_begin_head_at(bytes, pos)
+    {
+        KeyLeftBoundary::Clean
+    } else if prev == b'-' {
+        KeyLeftBoundary::Hyphen
+    } else {
+        KeyLeftBoundary::Blocked
+    }
+}
+
 /// The keys pass: every leftmost match of a family grammar becomes
 /// `<family prefix>~<digest>` — the prefix VERBATIM (the non-secret half
 /// that tells the operator WHICH credential to rotate: `sk-` vs
@@ -3160,32 +3285,21 @@ fn keys_pass_impl<'a>(
             pos += 1;
             continue;
         }
-        // The boundary rule, ahead of the grammar tries: a prefix glued
-        // to a preceding key-charset char is MID-TOKEN and never fires
-        // (`xak-…`: in real text a key glued to a word is that word's
-        // fragment, the same reasoning as the phone rule's
-        // clean-boundary cut, and it is what keeps a second key glued
-        // to a token's digest hex from firing), UNLESS that char ends
-        // a complete escape sequence (`%XX`, `\uXXXX`, `\xHH`, `\NNN`,
-        // `\X`; see `escape_ends_before`), whose tail byte is formatting
-        // material and the head after it a fresh start, OR the position
-        // opens a PEM BEGIN head (see
-        // `pem_begin_head_at`: armor and glued key material are not a
-        // word). Checked here,
-        // ahead of the family walk, because the walk is the expensive
-        // arm (a handful of prefix compares) and the boundary check is
-        // one table load plus, on a non-hex tail, one more: prose and
-        // dash runs are anchor-dense and candidate-poor, so gating the
-        // walk on the cheap check is the shape that keeps them linear.
-        if pos > 0
-            && is_key_tail_byte(bytes[pos - 1])
-            && !escape_ends_before(bytes, pos)
-            && !ansi_csi_ends_before(bytes, pos)
-            && !pem_begin_head_at(bytes, pos)
-        {
-            pos += 1; // a mid-token prefix: the boundary rule (an escape
-            // sequence's tail byte is formatting, not a word; a PEM head
-            // is armor, not one either)
+        // The shared boundary gate, ahead of the grammar tries:
+        // - `Clean` (start of input, non-tail byte, complete escape, ANSI CSI,
+        //   or PEM BEGIN head): every grammar may fire.
+        // - `Hyphen` (literal `'-'` without escape/CSI/PEM carve-out): only
+        //   unambiguous vendor prefixes (`allows_hyphen_left`) and Slack may
+        //   fire; short lowercase hyphenated heads and `Bearer` JWTs stay out.
+        // - `Blocked` (`[A-Za-z0-9_]` without carve-out): mid-token for all.
+        // Linearity holds even with `Hyphen`: failed `KeyTail::Run` walks are
+        // strictly shorter than `min` (O(1)), `KeyTail::Split` bounds its
+        // first segment to `first_width + 1` bytes (O(1)), `slack_match_at`
+        // only skips digit-dash runs disjoint from any later `xox?` head, and
+        // `jwt_match_at` stays `Clean`-only.
+        let boundary = key_left_boundary(bytes, pos);
+        if boundary == KeyLeftBoundary::Blocked {
+            pos += 1;
             continue;
         }
         // (family, verbatim prefix length in the token, match end). The
@@ -3194,20 +3308,23 @@ fn keys_pass_impl<'a>(
         // 0 for PEM (the token's `PEM` is a constant).
         let mut hit: Option<(KeyFamily, usize, usize)> = None;
         for grammar in grammars_for_anchor(b) {
+            if boundary == KeyLeftBoundary::Hyphen && !grammar.allows_hyphen_left {
+                continue;
+            }
             if let Some(end) = grammar_match_at(bytes, pos, grammar) {
                 hit = Some((grammar.family, grammar.head.len(), end));
                 break;
             }
             // A too-short tail falls through to the shorter heads.
         }
-        if hit.is_none() && matches!(b, b'B' | b'b') {
+        if hit.is_none() && boundary == KeyLeftBoundary::Clean && matches!(b, b'B' | b'b') {
             hit = jwt_match_at(bytes, pos).map(|end| (KeyFamily::Jwt, b"Bearer".len(), end));
         }
         if hit.is_none() && matches!(b, b'x' | b'X') {
             hit =
                 slack_match_at(text, pos).map(|(head_len, end)| (KeyFamily::Slack, head_len, end));
         }
-        if hit.is_none() && b == b'-' {
+        if hit.is_none() && boundary == KeyLeftBoundary::Clean && b == b'-' {
             hit =
                 pem_match_at(bytes, pos, &mut pem_ends, false).map(|end| (KeyFamily::Pem, 0, end));
         }
@@ -5495,6 +5612,47 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         assert_eq!(
             scrub(&format!("{first} {second}"), keys_only(), ""),
             format!("{first} ghp_~{}", digest("", &second))
+        );
+    }
+
+    #[test]
+    fn key_left_boundary_classifies_clean_hyphen_and_blocked() {
+        assert_eq!(key_left_boundary(b"AKIA", 0), KeyLeftBoundary::Clean);
+        assert_eq!(key_left_boundary(b"=AKIA", 1), KeyLeftBoundary::Clean);
+        assert_eq!(key_left_boundary(b"-AKIA", 1), KeyLeftBoundary::Hyphen);
+        assert_eq!(key_left_boundary(b"\\-sk-", 2), KeyLeftBoundary::Clean);
+        assert_eq!(key_left_boundary(b"_AKIA", 1), KeyLeftBoundary::Blocked);
+        assert_eq!(key_left_boundary(b"xAKIA", 1), KeyLeftBoundary::Blocked);
+        assert_eq!(
+            key_left_boundary(b"-x-----BEGIN RSA PRIVATE KEY-----", 2),
+            KeyLeftBoundary::Clean
+        );
+
+        // Short `sk-ant-` tail falls through to bare `sk-` on a clean boundary,
+        // but does NOT fall through after a literal hyphen because bare `sk-`
+        // rejects `KeyLeftBoundary::Hyphen`.
+        let short_ant = format!("sk-ant-{}", key_tail(19));
+        assert_eq!(
+            scrub(&short_ant, keys_only(), ""),
+            format!("sk-~{}", digest("", &short_ant))
+        );
+        let hyphen_short_ant = format!("-{short_ant}");
+        assert!(matches!(
+            scrub_pii(&hyphen_short_ant, keys_only(), ""),
+            Cow::Borrowed(_)
+        ));
+        let full_ant = format!("sk-ant-{}", key_tail(20));
+        assert_eq!(
+            scrub(&format!("-{full_ant}"), keys_only(), ""),
+            format!("-sk-ant-~{}", digest("", &full_ant))
+        );
+
+        // Bounded first-segment walk on `KeyTail::Split` preserves the PEM BEGIN cut.
+        let pem = pem_block("RSA");
+        let sg_pem = format!("SG.{}{pem}", key_tail(22));
+        assert_eq!(
+            scrub(&sg_pem, keys_only(), ""),
+            format!("SG.{}PEM~{}", key_tail(22), digest("", &pem))
         );
     }
 

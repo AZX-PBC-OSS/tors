@@ -296,6 +296,31 @@ test("scrubSecretsReport counts the rule that fired and slices exactly the secre
   );
 });
 
+test("scrubSecretsReport handles hyphen-preceded prefixes and blocks underscore glue", () => {
+  const hfToken = ["hf_", "a".repeat(20)].join("");
+  for (const [lead, token, type] of [
+    ["-", AWS_KEY, "aws_access_key"],
+    ["build-", hfToken, "huggingface_token"],
+  ]) {
+    const text = `${lead}${token}`;
+    const scrubbed = scrubSecrets(text);
+    const report = scrubSecretsReport(text);
+    assert.equal(report.text, scrubbed);
+    assert.equal(scrubbed, `${lead}${scrubSecrets(token)}`);
+    assert.equal(report.spans.length, 1);
+    const [span] = report.spans;
+    assert.equal(span.type, type);
+    assert.equal(span.start, lead.length);
+    assert.equal(text.slice(span.start, span.end), token);
+  }
+
+  const blocked = `my_${AWS_KEY}`;
+  assert.equal(scrubSecrets(blocked), blocked);
+  const blockedReport = scrubSecretsReport(blocked);
+  assert.equal(blockedReport.text, blocked);
+  assert.deepEqual(blockedReport.spans, []);
+});
+
 test("scrubPii redacts contacts and keys by default, and structured identifiers only when selected", () => {
   const contact = scrubPii("george@example.com");
   assert.match(contact, /^@example\.com~[0-9a-f]{12}$/);

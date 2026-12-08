@@ -230,6 +230,45 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+    @pytest.mark.timing
+    @pytest.mark.parametrize("surface", ["secrets", "pii"])
+    @pytest.mark.parametrize(
+        ("kind", "builder"),
+        [
+            (
+                "bearer-hyphen-hf-flood",
+                lambda n: "Bearer eyJ" + ("-Bearer eyJ" + "-hf_" + "a" * 19) * n,
+            ),
+            (
+                "hyphen-sg-split-flood",
+                lambda n: ("-SG." + "a" * 19) * n,
+            ),
+        ],
+        ids=["bearer-hyphen-hf", "hyphen-sg-split"],
+    )
+    def test_hyphen_left_boundary_near_miss_floods_stay_linear(
+        self, surface: str, kind: str, builder
+    ) -> None:
+        """Hyphen-preceded near-miss floods stay strictly linear.
+
+        `jwt_match_at` stays `Clean`-only so `-Bearer eyJ` never re-opens a
+        segment walk inside a failed run, `hf_` fails in <= 19 bytes (O(1)),
+        and `KeyTail::Split` (`SG.`) bounds its first-segment walk to
+        `first_width + 1` bytes (O(1)).
+        """
+        _ = kind
+
+        def scrub(text: str) -> str:
+            if surface == "secrets":
+                return tors.scrub_secrets(text, "all")
+            return tors.scrub_pii(text, ["api_keys"])
+
+        small, large = (
+            _min_wall_ms(lambda: scrub(builder(2_000))),
+            _min_wall_ms(lambda: scrub(builder(8_000))),
+        )
+        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
 
 # --- scrub_log_text: traceback-shaped corpora --------------------------------------
 #
