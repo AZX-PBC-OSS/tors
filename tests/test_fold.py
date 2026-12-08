@@ -12,8 +12,8 @@ What this gate pins:
   space kept), ``ascii_printable`` keeps only ``0x20..=0x7E``,
   ``nfkc_invisible`` drops ``minimal`` then applies per-scalar NFKC with the
   ideographic full stop optionally folded to ``.``, and ``nfkc_renderless``
-  drops ``renderless``'s whole set before the same per-scalar NFKC, folding
-  the Turkish dotted/dotless I to ``i`` as well.
+  drops ``renderless``'s whole set plus literal ``U+FFFD`` before the same
+  per-scalar NFKC, folding the Turkish dotted/dotless I to ``i`` as well.
 - ``renderless``'s printable half differentially against CPython's
   ``str.isprintable()`` across the BMP and astral samples: the crate's table
   is pinned at Unicode 16.0.0, so on an interpreter at that UCD the agreement
@@ -1008,6 +1008,7 @@ _ALPHABET = [
     "\u017f",
     "\u212a",
     "\ufb01",
+    "\ufffd",
 ]
 _TEXT = st.text(alphabet=st.sampled_from(_ALPHABET), max_size=40)
 
@@ -1073,18 +1074,18 @@ class TestFoldConsistency:
     def test_nfkc_renderless_offsets_match_an_independent_per_scalar_fold(
         self, text: str
     ) -> None:
-        """The combined mode is ``renderless``'s drop set composed with
-        ``nfkc_invisible``'s per-scalar NFKC, plus the Turkish I outliers.
-        ``renderless`` is the crate's separately pinned classification of
-        "renders nothing", so it is the oracle that keeps the two rules from
-        drifting apart."""
+        """The combined mode drops ``renderless``'s whole set plus literal
+        ``U+FFFD``, then applies ``nfkc_invisible``'s per-scalar NFKC and folds
+        the Turkish I outliers. ``renderless`` is the crate's separately pinned
+        classification of "renders nothing", so composing it with the explicit
+        ``U+FFFD`` drop keeps the two rules from drifting apart."""
         expected_text_parts: list[str] = []
         expected_origins: list[int] = []
         for index, ch in enumerate(text):
-            if tors.strip_invisible(ch, mode="renderless") == "":
+            if ch == "\ufffd" or tors.strip_invisible(ch, mode="renderless") == "":
                 continue
             for expanded in unicodedata.normalize("NFKC", ch):
-                if tors.strip_invisible(expanded, mode="renderless") == "":
+                if expanded == "\ufffd" or tors.strip_invisible(expanded, mode="renderless") == "":
                     continue
                 if expanded in ("\u0130", "\u0131"):
                     expanded = "i"

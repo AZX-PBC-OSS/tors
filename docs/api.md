@@ -68,7 +68,8 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
-  `U+FFFD` stays printable under `renderless` / `nfkc_invisible` (and
+  `U+FFFD` stays printable under `minimal` / `default_ignorable` / `renderless` /
+  `nfkc_invisible` (and
   `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
   character so replacement characters cannot split secrets or identifiers).
 

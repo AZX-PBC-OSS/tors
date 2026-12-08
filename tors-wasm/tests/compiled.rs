@@ -667,7 +667,8 @@ fn masked_fold_reveals_a_secret_split_by_a_neutralized_lone_surrogate() {
     // The boundary handed the core `U+FFFD` where a lone surrogate stood and the
     // surrogate's scalar index in the mask: `renderless` and `nfkc_renderless` then
     // drop the replacement like any other non-printable, so the split key is whole.
-    // Without the mask the printable `U+FFFD` blocks the ASCII tail and nothing fires.
+    // Without the mask, table-only `renderless` keeps printable `U+FFFD` as a
+    // breaker while `nfkc_renderless` drops literal `U+FFFD` as part of its fold.
     let redactor = compiled(json!({"rules": [{
         "kind": "prefix",
         "name": "sk",

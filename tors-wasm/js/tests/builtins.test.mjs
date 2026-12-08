@@ -771,7 +771,7 @@ test("NFKC expansions before a lone surrogate preserve its mask and source offse
   }
 });
 
-test("a literal U+FFFD in the caller's text stays printable", () => {
+test("a literal U+FFFD stays printable under table modes and drops under nfkc_renderless", () => {
   const literal = `a${REPLACEMENT}b`;
   assert.equal(hasVisibleInk(REPLACEMENT), true);
   assert.equal(stripInvisible(literal), literal);
@@ -779,6 +779,11 @@ test("a literal U+FFFD in the caller's text stays printable", () => {
   assert.equal(foldWithOffsets(literal, "renderless").text, literal);
   assert.equal(foldWithOffsets(literal, "renderless").origins, null);
   assert.equal(scrubLogText(literal), literal);
+
+  const folded = foldWithOffsets(literal, "nfkc_renderless");
+  assert.equal(folded.text, "ab");
+  assert.deepEqual(folded.origins, [0, 2]);
+  assert.deepEqual(unfoldSpans(folded, [[0, 2]]), [[0, 3]]);
 });
 
 test("report spans index the caller's string when lone surrogates precede the match", () => {

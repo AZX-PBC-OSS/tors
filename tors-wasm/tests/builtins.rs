@@ -1153,9 +1153,10 @@ fn a_mask_index_counts_scalars_not_utf16_code_units() {
 }
 
 #[test]
-fn an_empty_mask_leaves_a_literal_replacement_printable() {
+fn an_empty_mask_leaves_a_literal_replacement_printable_under_table_modes() {
     // The mask is positional, so the same scalar is ink without it: a literal
-    // `U+FFFD` in the caller's own text is printable, exactly as Python's is.
+    // `U+FFFD` in the caller's own text is printable under `has_visible_ink`,
+    // `strip_invisible`, `strip_controls`, and table-only `renderless`.
     let literal = "a\u{FFFD}b";
     assert!(core::has_visible_ink("\u{FFFD}", &[]));
     assert_eq!(
@@ -1171,7 +1172,10 @@ fn an_empty_mask_leaves_a_literal_replacement_printable() {
             .expect("a valid fold"),
     );
     assert_eq!(folded["text"], literal);
+}
 
+#[test]
+fn nfkc_renderless_drops_a_literal_replacement_with_exact_utf16_offsets() {
     // `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
     // character while preserving exact UTF-16 origin coordinates.
     let raw = core::fold_with_offsets_json(

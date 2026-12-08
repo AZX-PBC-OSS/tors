@@ -7065,8 +7065,9 @@ mod tests {
                 .contains_folded(text, RENDERLESS, false, None)
                 .expect("runs")
         );
-        // A literal U+FFFD in the same position is printable and stays a
-        // breaker: the mask, not the replacement scalar, is the signal.
+        // Under table-only `RENDERLESS`, a literal U+FFFD in the same position
+        // is printable and stays a breaker: the mask, not the replacement
+        // scalar, is the signal (`nfkc_renderless` drops literal U+FFFD too).
         assert_eq!(
             redactor
                 .scrub_folded_masked(text, RENDERLESS, false, None, &[])

@@ -149,7 +149,7 @@ mode name is `invalid_mode`, never silently ignored.
 | `"default_ignorable"` | Deletes exactly the Default Ignorable Code Points. |
 | `"minimal"` | Deletes the eight invisible characters attackers use most (zero-width space/joiners, bidi marks, word joiner, BOM, soft hyphen). |
 | `"nfkc_invisible"` | `"minimal"`, then NFKC per scalar: fullwidth ASCII, ligatures (`ﬁ`), Kelvin `K`, long-s `ſ` and other compatibility forms fold to their NFKC spellings. |
-| `"nfkc_renderless"` | `"renderless"`, then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
+| `"nfkc_renderless"` | `"renderless"` plus literal `U+FFFD` (so replacement characters cannot split tokens), then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
 
 The two NFKC modes are what defeat lookalike evasions the table modes cannot
 see:
