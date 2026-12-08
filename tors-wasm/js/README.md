@@ -78,9 +78,12 @@ identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChar
 foldFullstop?)` bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the
 "is this line worth shipping" question.
 
-The six modes are `"ascii_printable"` (the default), `"renderless"`,
-`"default_ignorable"`, `"minimal"`, and the two NFKC modes that defeat lookalike
-evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin `K`, long-s `ſ`) and
+The seven modes are `"ascii_printable"` (the default), `"renderless"`,
+`"default_ignorable"`, `"minimal"`, and the three NFKC modes that defeat
+lookalike evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin
+`K`, long-s `ſ`), `"nfkc_default_ignorable"` (the same plus all Unicode
+`Default_Ignorable_Code_Point` ranges such as `U+2063`, `U+034F`, `U+3164`,
+`U+FFA0`, and Unicode Tags while preserving ASCII whitespace and controls), and
 `"nfkc_renderless"` (the same plus Turkish dotted/dotless I, every renderless
 scalar, and literal `U+FFFD` so replacement characters cannot split tokens).
 A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
@@ -141,7 +144,7 @@ the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, a
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
 the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any
-rule fires. Both take the same six fold modes and `foldFullstop` as
+rule fires. Both take the same seven fold modes and `foldFullstop` as
 `foldWithOffsets`.
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector

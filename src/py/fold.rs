@@ -172,10 +172,10 @@ pub fn strip_invisible(
 /// the mode and (by default) report every output character's source index.
 ///
 /// `fold_fullstop=None` resolves to the mode's own default — `True` for the
-/// NFKC modes (`'nfkc_invisible'`, `'nfkc_renderless'`), which exist to fold
-/// the ideographic full stop to `.`, and `False` for every other mode;
-/// passing `True` explicitly with a non-NFKC mode is a `ValueError` rather
-/// than an ignored argument.
+/// NFKC modes (`'nfkc_invisible'`, `'nfkc_default_ignorable'`,
+/// `'nfkc_renderless'`), which exist to fold the ideographic full stop to `.`,
+/// and `False` for every other mode; passing `True` explicitly with a non-NFKC
+/// mode is a `ValueError` rather than an ignored argument.
 ///
 /// `max_chars` bounds the folded output's character count: exceeding it
 /// raises `ValueError` at the cap (checked before the pure-ASCII fast path
@@ -186,9 +186,9 @@ pub fn strip_invisible(
 /// text allocation: `.text` is the argument object and `.origins` is `None`.
 /// A lone surrogate is neutralized to one `U+FFFD` (its index preserved) and
 /// folds as non-printable under `renderless`/`nfkc_renderless` and is dropped
-/// by `ascii_printable`; `nfkc_invisible` and `minimal`/`default_ignorable`
-/// keep it as that `U+FFFD`. `.text` is then always valid UTF-8 and never the
-/// surrogate-bearing argument.
+/// by `ascii_printable`; `nfkc_invisible`, `nfkc_default_ignorable`, and
+/// `minimal`/`default_ignorable` keep it as that `U+FFFD`. `.text` is then
+/// always valid UTF-8 and never the surrogate-bearing argument.
 ///
 /// GIL model: the argument borrow, the mode parse, and the `fold_fullstop`
 /// resolution under the GIL, the whole fold under one `py.detach`, then one

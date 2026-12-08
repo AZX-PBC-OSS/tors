@@ -6621,6 +6621,7 @@ mod tests {
         #[cfg(feature = "fold")]
         const NFKC: &[fold_impl::Mode] = &[
             fold_impl::Mode::NfkcInvisible,
+            fold_impl::Mode::NfkcDefaultIgnorable,
             fold_impl::Mode::NfkcRenderless,
         ];
         #[cfg(not(feature = "fold"))]

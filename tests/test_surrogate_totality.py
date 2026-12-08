@@ -246,12 +246,31 @@ class TestFoldedRedaction:
         assert redactor.scrub_folded(text, mode=mode) == "x\ufffd***"
 
     def test_a_literal_replacement_stays_printable_under_renderless(self) -> None:
-        # Table-only `renderless` treats a literal U+FFFD as the UCD-printable
-        # scalar it is; only the neutralized surrogate position is masked.
+        # Table-only `renderless` and `nfkc_default_ignorable` treat a literal
+        # U+FFFD as the UCD-printable scalar it is; only the neutralized
+        # surrogate position is masked (and `nfkc_default_ignorable` does not
+        # drop non-DI neutralized surrogates either).
         redactor = _redactor()
         text = "AKIA\ufffdIOSFODNN7EXAMPLE"
         assert redactor.contains_folded(text, mode="renderless") is False
         assert redactor.scrub_folded(text, mode="renderless") is text
+        assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is False
+        assert redactor.scrub_folded(text, mode="nfkc_default_ignorable") is text
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_nfkc_default_ignorable_is_total_and_preserves_neutralized_surrogates(
+        self, surrogate: str
+    ) -> None:
+        redactor = _redactor()
+        split = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
+        # A lone surrogate is not a Default_Ignorable_Code_Point, so
+        # `nfkc_default_ignorable` keeps its 1:1 U+FFFD replacement rather
+        # than gluing tokens across it, and still returns valid UTF-8.
+        assert redactor.contains_folded(split, mode="nfkc_default_ignorable") is False
+        scrubbed = redactor.scrub_folded(split, mode="nfkc_default_ignorable")
+        assert scrubbed == _neutralize(split)
+        assert scrubbed is not split
+        assert scrubbed.encode("utf-8").decode("utf-8") == scrubbed
 
     def test_nfkc_renderless_drops_literal_replacement_to_catch_split_secrets(self) -> None:
         # `nfkc_renderless` intentionally drops literal U+FFFD as part of its

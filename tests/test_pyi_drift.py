@@ -239,6 +239,15 @@ def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
     assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
     assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
     assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
+    assert set(get_args(tors.FoldMode)) == {
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+        "nfkc_renderless",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    }
 
 
 def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:

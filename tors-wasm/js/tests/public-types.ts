@@ -11,6 +11,7 @@ import {
   unfoldSpans,
   type CompiledSpan,
   type ControlMode,
+  type FoldMode,
   type FoldedText,
   type RedactorReport,
   type SpanInput,
@@ -29,7 +30,10 @@ declare const compiled: CompiledSpan;
 // The NFKC modes and the ideographic-full-stop flag are part of the public fold surface,
 // and the end map is optional on a hand-built BMP result.
 const nfkcFolded: FoldedText = foldWithOffsets("ｓｋ－", "nfkc_renderless", 64, true);
+const diMode: FoldMode = "nfkc_default_ignorable";
+const diFolded: FoldedText = foldWithOffsets("4111\u20631111\n", diMode, 64, true);
 const noFullstop: FoldedText = foldWithOffsets("end。", "nfkc_invisible", undefined, false);
+void diFolded;
 
 // The control-scrub surface: the mode names are a closed pair, the mode argument is
 // optional, and anything else is refused at compile time.
@@ -98,7 +102,11 @@ export function scrubWithHandles(): readonly string[] {
   const matched: string | undefined = matcher.matchingKey("x.token");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
   const foundFolded: boolean = redactor.containsFolded("text", "nfkc_renderless", 64, true);
+  const foundDiFolded: boolean = redactor.containsFolded("text", diMode, 64, false);
   const foldedText: string = redactor.scrubFolded("text", "nfkc_invisible", 64, false);
+  const diFoldedText: string = redactor.scrubFolded("text", diMode, 64, true);
+  void foundDiFolded;
+  void diFoldedText;
   const count: number = prefix.min_tail ?? 0;
   return [
     ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),

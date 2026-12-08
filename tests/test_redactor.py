@@ -1976,6 +1976,31 @@ def test_scrub_folded_detects_through_invisibles_and_splices_the_original() -> N
         redactor.scrub_folded("x", mode="ascii_printable", fold_fullstop=True)
 
 
+def test_scrub_folded_and_contains_folded_nfkc_default_ignorable_preserves_whitespace() -> None:
+    card = tors.CompiledRedactor([tors.Rule.builtin("card", "pii:credit_card")])
+    # U+2063 (INVISIBLE SEPARATOR) is a Default_Ignorable_Code_Point outside
+    # `minimal`: `nfkc_default_ignorable` strips it and catches the card.
+    split = "4111\u20631111\u20631111\u20631111"
+    assert card.contains(split) is False
+    assert card.contains_folded(split, mode="nfkc_invisible") is False
+    assert card.contains_folded(split, mode="nfkc_default_ignorable") is True
+    assert card.scrub_folded(split, mode="nfkc_default_ignorable") == "***"
+
+    # Unlike `nfkc_renderless`, `nfkc_default_ignorable` preserves spaces and
+    # newlines so separate numbers on adjacent lines are not glued together.
+    multiline_spaces = "4111 1111 1111\n1111"
+    assert card.contains_folded(multiline_spaces, mode="nfkc_default_ignorable") is False
+    assert card.scrub_folded(multiline_spaces, mode="nfkc_default_ignorable") is multiline_spaces
+    assert card.contains_folded(multiline_spaces, mode="nfkc_renderless") is True
+
+    multiline_newlines = "4111\n1111\n1111\n1111"
+    assert card.contains_folded(multiline_newlines, mode="nfkc_default_ignorable") is False
+    assert (
+        card.scrub_folded(multiline_newlines, mode="nfkc_default_ignorable") is multiline_newlines
+    )
+    assert card.contains_folded(multiline_newlines, mode="nfkc_renderless") is True
+
+
 def test_scrub_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}]
@@ -2107,6 +2132,7 @@ _FOLD_MODES = (
     "renderless",
     "ascii_printable",
     "nfkc_invisible",
+    "nfkc_default_ignorable",
     "nfkc_renderless",
 )
 
@@ -2122,6 +2148,7 @@ _FOLDED_AGREEMENT = [
             "renderless": True,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
             "nfkc_renderless": True,
         },
         id="lone-surrogate",
@@ -2134,6 +2161,7 @@ _FOLDED_AGREEMENT = [
             "renderless": True,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
             "nfkc_renderless": True,
         },
         id="adjacent-surrogate-pair",
@@ -2146,6 +2174,7 @@ _FOLDED_AGREEMENT = [
             "renderless": True,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": True,
             "nfkc_renderless": True,
         },
         id="hangul-filler",
@@ -2158,6 +2187,7 @@ _FOLDED_AGREEMENT = [
             "renderless": True,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
             "nfkc_renderless": True,
         },
         id="blank-filler",
@@ -2170,6 +2200,7 @@ _FOLDED_AGREEMENT = [
             "renderless": False,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
             "nfkc_renderless": True,
         },
         id="turkish-dotted-i",
@@ -2182,6 +2213,7 @@ _FOLDED_AGREEMENT = [
             "renderless": False,
             "ascii_printable": True,
             "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
             "nfkc_renderless": True,
         },
         id="turkish-dotless-i",
@@ -2365,6 +2397,7 @@ def test_contains_folded_validates_the_unfolded_original() -> None:
         "minimal",
         "default_ignorable",
         "nfkc_invisible",
+        "nfkc_default_ignorable",
         "nfkc_renderless",
     ],
 )
@@ -2373,6 +2406,7 @@ def test_contains_folded_validates_the_unfolded_original() -> None:
     [
         "sk-abc12345",
         "sk-\u200babc12345",
+        "sk-\u2063abc12345",
         "sk-\u3164abc12345",
         "sk-ab\u0130cdef",
         "sk-ab\u0131cdef",
@@ -4419,7 +4453,7 @@ def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
 
 @given(
     text=st.lists(
-        st.sampled_from(["sk-", "ｓｋ－", "x", " ", "\u200b", "\u00ad", "\u3002", "é"]),
+        st.sampled_from(["sk-", "ｓｋ－", "x", " ", "\u200b", "\u2063", "\u00ad", "\u3002", "é"]),
         max_size=30,
     ).map("".join),
     mode=st.sampled_from(
@@ -4429,6 +4463,7 @@ def test_staged_literal_pipeline_matches_an_independent_provenance_oracle(
             "renderless",
             "ascii_printable",
             "nfkc_invisible",
+            "nfkc_default_ignorable",
             "nfkc_renderless",
         ]
     ),

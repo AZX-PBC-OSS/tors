@@ -318,6 +318,83 @@ class TestNfkcInvisibleMode:
             ), hex(cp)
 
 
+class TestNfkcDefaultIgnorableMode:
+    def test_drops_all_default_ignorables_and_folds_nfkc_with_origins(self) -> None:
+        for start, end in DEFAULT_IGNORABLE_RANGES:
+            for cp in range(start, end + 1):
+                assert tors.fold_with_offsets(chr(cp), mode="nfkc_default_ignorable").text == "", (
+                    hex(cp)
+                )
+        card = tors.fold_with_offsets(
+            "4111\u20631111\u20631111\u20631111", mode="nfkc_default_ignorable"
+        )
+        assert card.text == "4111111111111111"
+        assert card.origins == [0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18]
+        assert (
+            tors.fold_with_offsets(
+                "a\u034fb\U000e0041c\u3164d\uffa0\uff25", mode="nfkc_default_ignorable"
+            ).text
+            == "abcdE"
+        )
+        diaeresis = tors.fold_with_offsets("a\u00a8b", mode="nfkc_default_ignorable")
+        assert diaeresis.text == "a \u0308b"
+        assert diaeresis.origins == [0, 1, 1, 2]
+        assert len(tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable").text) == 18
+
+    def test_preserves_whitespace_controls_replacement_non_di_fillers_and_turkish_i(self) -> None:
+        multiline = "line one \t\r\nline two\x00\x07\x1b\x7f"
+        fast = tors.fold_with_offsets(multiline, mode="nfkc_default_ignorable")
+        assert fast.text is multiline
+        assert fast.origins is None
+
+        mixed = tors.fold_with_offsets("a\n\x00\uff21", mode="nfkc_default_ignorable")
+        assert mixed.text == "a\n\x00A"
+        assert mixed.origins == [0, 1, 2, 3]
+
+        for kept in ("a\x85b", "a\ufffdb", "a\u2800b", "adm\u0130n", "adm\u0131n"):
+            folded = tors.fold_with_offsets(kept, mode="nfkc_default_ignorable")
+            assert folded.text is kept, repr(kept)
+            assert folded.origins is None, repr(kept)
+
+        assert tors.fold_with_offsets("pass\u00a0word", mode="nfkc_default_ignorable").text == (
+            "pass word"
+        )
+
+    def test_fullstop_variants_fold_after_nfkc_and_opt_out_keeps_u3002(self) -> None:
+        for ch in ("\u3002", "\ufe12", "\uff61"):
+            folded = tors.fold_with_offsets(ch, mode="nfkc_default_ignorable")
+            assert folded.text == ".", hex(ord(ch))
+            assert folded.origins == [0]
+            kept = tors.fold_with_offsets(ch, mode="nfkc_default_ignorable", fold_fullstop=False)
+            assert kept.text == "\u3002", hex(ord(ch))
+            if ch == "\u3002":
+                assert kept.text is ch
+                assert kept.origins is None
+            else:
+                assert kept.origins == [0]
+
+    def test_max_chars_with_offsets_false_and_unfold_spans(self) -> None:
+        with pytest.raises(ValueError, match=r"max_chars \(17\)"):
+            tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable", max_chars=17)
+        assert (
+            len(
+                tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable", max_chars=18).text
+            )
+            == 18
+        )
+        no_offsets = tors.fold_with_offsets(
+            "a\u2063\uff22", mode="nfkc_default_ignorable", with_offsets=False
+        )
+        assert no_offsets.text == "aB"
+        assert no_offsets.origins is None
+
+        folded = tors.fold_with_offsets(
+            "4111\u20631111\n\uff21", mode="nfkc_default_ignorable"
+        )
+        assert folded.text == "41111111\nA"
+        assert tors.unfold_spans(folded, [(0, 8), (9, 10)]) == [(0, 9), (10, 11)]
+
+
 class TestNfkcRenderlessMode:
     def test_drops_every_renderless_class_including_controls(self) -> None:
         for ch in [
@@ -685,25 +762,37 @@ class TestExpansionBombDefence:
 
 class TestArgumentContracts:
     def test_strip_invisible_rejects_unknown_and_fold_only_modes(self) -> None:
-        for mode in ["ascii_printable", "nfkc_invisible", "nfkc_renderless", "", "RENDERLESS"]:
+        for mode in [
+            "ascii_printable",
+            "nfkc_invisible",
+            "nfkc_default_ignorable",
+            "nfkc_renderless",
+            "",
+            "RENDERLESS",
+        ]:
             with pytest.raises(ValueError, match="mode must be one of"):
                 tors.strip_invisible("a", mode=mode)  # type: ignore[arg-type]
 
     def test_fold_with_offsets_rejects_unknown_modes(self) -> None:
         with pytest.raises(ValueError, match="mode must be one of"):
             tors.fold_with_offsets("a", mode="nfkc")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="nfkc_invisible"):
-            tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="nfkc_renderless"):
-            tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
+        for expected in ("nfkc_invisible", "nfkc_default_ignorable", "nfkc_renderless"):
+            with pytest.raises(ValueError, match=expected):
+                tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
 
     def test_fold_fullstop_true_is_refused_on_the_non_nfkc_modes(self) -> None:
         for mode in ["renderless", "default_ignorable", "minimal", "ascii_printable"]:
-            with pytest.raises(ValueError, match="nfkc_invisible"):
+            with pytest.raises(
+                ValueError,
+                match=(
+                    "fold_fullstop=True requires mode='nfkc_invisible', "
+                    "mode='nfkc_default_ignorable', or mode='nfkc_renderless'"
+                ),
+            ):
                 tors.fold_with_offsets("a", mode=mode, fold_fullstop=True)
 
-    def test_fold_fullstop_true_is_accepted_on_both_nfkc_modes(self) -> None:
-        for mode in ("nfkc_invisible", "nfkc_renderless"):
+    def test_fold_fullstop_true_is_accepted_on_all_three_nfkc_modes(self) -> None:
+        for mode in ("nfkc_invisible", "nfkc_default_ignorable", "nfkc_renderless"):
             assert tors.fold_with_offsets("\u3002", mode=mode, fold_fullstop=True).text == "."
 
     def test_negative_and_oversized_max_chars_raise_value_error(self) -> None:
@@ -818,7 +907,7 @@ class TestLoneSurrogates:
             assert folded.text == "ab", mode
             assert folded.origins == [0, 2], mode
             assert tors.unfold_spans(folded, [(0, 1), (1, 2)]) == [(0, 1), (2, 3)]
-        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible", "nfkc_default_ignorable"):
             folded = tors.fold_with_offsets(text, mode=mode)
             assert folded.original == text
             assert folded.text == "a\ufffdb", mode
@@ -847,7 +936,7 @@ class TestLoneSurrogates:
         # low surrogate. Table-only `renderless` drops only the two surrogate
         # positions; `nfkc_renderless` also drops literal `U+FFFD`.
         text = f"é😀{_HIGH_SURROGATE}\ufffd{_LOW_SURROGATE}z"
-        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible", "nfkc_default_ignorable"):
             folded = tors.fold_with_offsets(text, mode=mode)
             assert folded.text == "é😀\ufffd\ufffd\ufffdz", mode
             assert folded.origins == [0, 1, 2, 3, 4, 5], mode
@@ -896,9 +985,11 @@ class TestLoneSurrogates:
         assert source[0:14] == "pass\ufffdword_hash"
         assert source[0:9] == "pass\ufffdword"
         assert source[5:14] == "word_hash"
-        # Table-only `renderless` and `nfkc_invisible` keep literal U+FFFD.
+        # Table-only `renderless`, `nfkc_invisible`, and `nfkc_default_ignorable`
+        # keep literal U+FFFD.
         assert tors.fold_with_offsets(source, mode="renderless").text is source
         assert tors.fold_with_offsets(source, mode="nfkc_invisible").text is source
+        assert tors.fold_with_offsets(source, mode="nfkc_default_ignorable").text is source
 
     def test_max_chars_applies_after_one_to_one_neutralization(self) -> None:
         text = f"a{_HIGH_SURROGATE}b"
@@ -956,7 +1047,7 @@ class TestLoneSurrogates:
     def test_fold_offsets_apply_the_one_to_one_neutralization(self, text: str) -> None:
         neutral = _neutralized(text)
         has_surrogate = any(_is_surrogate(ch) for ch in text)
-        for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
+        for mode in ("minimal", "default_ignorable", "nfkc_invisible", "nfkc_default_ignorable"):
             folded = tors.fold_with_offsets(text, mode=mode)
             assert folded.text == neutral, mode
             # A neutralized input is never the true identity, so it always
@@ -990,18 +1081,24 @@ _ALPHABET = [
     "\u200b",
     "\u200c",
     "\u2060",
+    "\u2063",
     "\ufeff",
     "\u034f",
     "\u0301",
     "\u2800",
     "\u3164",
+    "\uffa0",
     "\u2d7f",
     "\u3000",
     "\u3002",
+    "\ufe12",
+    "\uff61",
     "\uff21",
+    "\u00a8",
     "\u00e9",
     "\u65e5",
     "\U0001f600",
+    "\U000e0041",
     "\u00a0",
     "\u0130",
     "\u0131",
@@ -1062,6 +1159,36 @@ class TestFoldConsistency:
 
         assert folded.text == expected_text
         if expected_text == text and expected_origins == list(range(len(text))):
+            assert folded.origins is None
+        else:
+            assert folded.origins == expected_origins
+        if folded.text:
+            (whole,) = tors.unfold_spans(folded, [(0, len(folded.text))])
+            assert whole == (expected_origins[0], expected_origins[-1] + 1)
+
+    @given(text=_TEXT)
+    @settings(max_examples=300)
+    def test_nfkc_default_ignorable_offsets_match_an_independent_per_scalar_fold(
+        self, text: str
+    ) -> None:
+        expected_text_parts: list[str] = []
+        expected_origins: list[int] = []
+        for index, ch in enumerate(text):
+            if tors.strip_invisible(ch, mode="default_ignorable") == "":
+                continue
+            for expanded in unicodedata.normalize("NFKC", ch):
+                if tors.strip_invisible(expanded, mode="default_ignorable") == "":
+                    continue
+                if expanded == "\u3002":
+                    expanded = "."
+                expected_text_parts.append(expanded)
+                expected_origins.append(index)
+        expected_text = "".join(expected_text_parts)
+
+        folded = tors.fold_with_offsets(text, mode="nfkc_default_ignorable")
+
+        assert folded.text == expected_text
+        if expected_text == text:
             assert folded.origins is None
         else:
             assert folded.origins == expected_origins

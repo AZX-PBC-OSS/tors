@@ -594,6 +594,10 @@ class TestFoldExamples:
             == "width"
         )
         assert (
+            tors.fold_with_offsets("4111\u20631111\n\uff21", mode="nfkc_default_ignorable").text
+            == "41111111\nA"
+        )
+        assert (
             tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
             == "admin."
         )
@@ -601,7 +605,10 @@ class TestFoldExamples:
             tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
         with pytest.raises(
             ValueError,
-            match="fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'",
+            match=(
+                "fold_fullstop=True requires mode='nfkc_invisible', "
+                "mode='nfkc_default_ignorable', or mode='nfkc_renderless'"
+            ),
         ):
             tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 

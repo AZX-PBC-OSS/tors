@@ -41,21 +41,31 @@ use tors::fold_impl::{
     FoldError, Folded, Mode, StripMode, fold_with_offsets, has_visible_ink, strip_invisible,
 };
 
-/// The scalars the decorated lane splices in: the three invisible classes and
-/// the two expansion classes (a fullwidth letter, the 18x ligature).
+/// The scalars the decorated lane splices in: the invisible classes, controls,
+/// replacement char, and expansion classes (fullwidth, fullstop variants,
+/// Turkish I, the 18x ligature).
 const DECORATION: &[char] = &[
     '\u{200b}',  // zero-width space
     '\u{00ad}',  // soft hyphen
     '\u{034f}',  // combining grapheme joiner
+    '\u{2063}',  // invisible separator
     '\u{3164}',  // hangul filler
+    '\u{ffa0}',  // halfwidth hangul filler
     '\u{2800}',  // braille pattern blank
     '\u{feff}',  // zero-width no-break space
     '\u{ff21}',  // fullwidth A
     '\u{3002}',  // ideographic full stop
+    '\u{fe12}',  // vertical ideographic full stop (NFKC -> U+3002)
     '\u{0130}',  // Turkish dotted capital I
     '\u{0131}',  // Turkish dotless small i
     '\u{fdfa}',  // 18x NFKC expansion
     '\u{e0041}', // tag character
+    '\x00',      // C0 NUL
+    '\t',        // C0 TAB
+    '\n',        // C0 LF
+    '\x7f',      // DEL
+    '\u{0085}',  // C1 NEL
+    '\u{fffd}',  // replacement character
 ];
 
 fn decorate(text: &str, bytes: &[u8]) -> String {
@@ -71,8 +81,8 @@ fn decorate(text: &str, bytes: &[u8]) -> String {
 }
 
 /// Every mode this build carries. The fuzz crate enables `full` on its tors
-/// dependency (fuzz/Cargo.toml), so both NFKC modes are always present; the
-/// `redaction,utf16` lean graph — which this target is not built in — would
+/// dependency (fuzz/Cargo.toml), so all three NFKC modes are always present;
+/// the `redaction,utf16` lean graph — which this target is not built in — would
 /// be the only configuration without them.
 fn all_modes() -> Vec<Mode> {
     vec![
@@ -81,6 +91,7 @@ fn all_modes() -> Vec<Mode> {
         Mode::Strip(StripMode::Minimal),
         Mode::AsciiPrintable,
         Mode::NfkcInvisible,
+        Mode::NfkcDefaultIgnorable,
         Mode::NfkcRenderless,
     ]
 }
