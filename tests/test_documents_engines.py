@@ -7030,7 +7030,8 @@ class TestDocumentStructure:
         from test_gil_release import _assert_loop_stays_responsive
 
         path = tmp_path / "structure_cells.xlsx"
-        path.write_bytes(generate_xlsx_cells(200_000))
+        # 1 sheet header + 199,999 cells == MAX_STRUCTURE_ENTRIES (200,000).
+        path.write_bytes(generate_xlsx_cells(199_999))
 
         def op() -> None:
             report = document_structure(str(path))

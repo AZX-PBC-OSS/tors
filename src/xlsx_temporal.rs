@@ -16,6 +16,26 @@
 //!
 //! Everything here runs once per DISTINCT style index (memoized), never per
 //! cell; the per-cell work is an O(1) section pick plus the serial math.
+//!
+//! # Evaluated upstream helpers
+//!
+//! `office_oxide::xlsx::date` exposes `is_date_format_string`,
+//! `is_date_format_id`, `is_date_cell`, and `DateTimeValue::from_serial`,
+//! which were evaluated and cannot satisfy this contract directly:
+//! - `is_date_format_string` accepts literal-suffix false positives such as
+//!   `0 days` and does not separate date/datetime/time/duration kinds or
+//!   `positive;negative;zero` sections.
+//! - `is_date_format_id` returns a single boolean rather than 4-kind and
+//!   per-sign-section classification.
+//! - `DateTimeValue::from_serial` rounds `total_seconds` and `millisecond`
+//!   independently from the fractional day, so sub-second rounding can
+//!   disagree with the true timestamp by up to 400 ms (or a full second near
+//!   `.5` boundaries).
+//! - `is_date_cell` composes those coarse decisions.
+//!
+//! This module therefore reuses `office_oxide::xlsx::date::MAX_DATE_SERIAL`
+//! and `office_oxide::xlsx::numfmt::builtin_format_code` alongside `jiff`
+//! for exact calendar arithmetic.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -789,15 +809,17 @@ fn civil_time(millis: i64) -> Option<jiff::civil::Time> {
 pub(crate) fn normalise_iso(
     value: &office_oxide::xlsx::DateTimeValue,
 ) -> Option<(TemporalKind, String)> {
-    let date =
-        jiff::civil::Date::new(value.year as i16, value.month as i8, value.day as i8).ok()?;
-    let time = jiff::civil::Time::new(
-        value.hour as i8,
-        value.minute as i8,
-        value.second as i8,
-        value.millisecond as i32 * 1_000_000,
-    )
-    .ok()?;
+    let year = i16::try_from(value.year).ok()?;
+    let month = i8::try_from(value.month).ok()?;
+    let day = i8::try_from(value.day).ok()?;
+    let hour = i8::try_from(value.hour).ok()?;
+    let minute = i8::try_from(value.minute).ok()?;
+    let second = i8::try_from(value.second).ok()?;
+    let subsec_nanos = i32::try_from(value.millisecond)
+        .ok()?
+        .checked_mul(1_000_000)?;
+    let date = jiff::civil::Date::new(year, month, day).ok()?;
+    let time = jiff::civil::Time::new(hour, minute, second, subsec_nanos).ok()?;
     if value.hour == 0 && value.minute == 0 && value.second == 0 && value.millisecond == 0 {
         return Some((TemporalKind::Date, date.to_string()));
     }
@@ -1049,6 +1071,25 @@ mod tests {
         assert_eq!(style.sections.positive, None);
         assert_eq!(style.sections.negative, None);
         assert_eq!(style.sections.zero, None);
+    }
+
+    /// `office_oxide 0.1.17` exposes `applyNumberFormat` as a plain `bool`,
+    /// collapsing absent and explicit `applyNumberFormat="0"`. Because common
+    /// writers such as `openpyxl` omit `applyNumberFormat` on direct non-zero
+    /// `numFmtId` entries, a non-zero `numFmtId` with `apply_number_format:
+    /// false` still applies its direct format id rather than falling back to
+    /// `cellStyleXfs` (disclosed in `docs/documents.md` until upstream exposes
+    /// tri-state `applyNumberFormat`).
+    #[test]
+    fn non_zero_num_fmt_id_with_false_apply_number_format_applies_direct_id() {
+        let mut direct_date = cell_xf(14);
+        direct_date.apply_number_format = false;
+        let general_style = cell_xf(0);
+        let sheet = stylesheet(vec![direct_date], vec![general_style], &[]);
+        let style = compiled(&sheet, 0);
+        assert_eq!(style.number_format_id, Some(14));
+        assert_eq!(style.number_format.as_deref(), Some("m/d/yyyy"));
+        assert_eq!(style.sections.positive, Some(TemporalKind::Date));
     }
 
     /// A hostile multi-megabyte code is omitted after the cap check, not

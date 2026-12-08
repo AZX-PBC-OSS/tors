@@ -811,8 +811,13 @@ Per-format disclosures a consumer should read before relying on the fields:
   56 stay ordinary numeric cells unless overridden by an explicit
   `<numFmt>`; a cell that applies no number format of its own —
   `numFmtId="0"` with `applyNumberFormat` false or absent — inherits its
-  named `cellStyleXfs` style one level deep, never chained further), the
-  value is strict ISO-8601
+  named `cellStyleXfs` style one level deep, never chained further; note
+  that `office_oxide 0.1.17` exposes `apply_number_format` as a plain
+  `bool`, collapsing absent and explicit `applyNumberFormat="0"`, so an
+  explicit `applyNumberFormat="0"` paired with a non-zero `numFmtId` still
+  applies that direct format id — preserving common `openpyxl` files that
+  omit `applyNumberFormat` on direct non-zero ids — until upstream exposes
+  tri-state `applyNumberFormat`), the value is strict ISO-8601
   (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
   duration like `PT36H30M` / `-PT12H`; fractional seconds are
   ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides
