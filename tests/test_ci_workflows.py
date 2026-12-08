@@ -222,3 +222,68 @@ def test_npm_publish_step_is_idempotent_and_uses_provenance_flags(tmp_path: Path
         f"view {spec} version",
         "publish . --ignore-scripts --provenance --access public",
     ]
+
+
+def _all_job_blocks(workflow_path: Path) -> list[tuple[str, str]]:
+    """Return every top-level ``(job_name, block)`` from a GitHub Actions workflow."""
+
+    workflow = workflow_path.read_text(encoding="utf-8")
+    if "\njobs:\n" not in workflow:
+        return []
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    blocks = re.split(r"(?m)^  (?=[a-z][a-z0-9-]*:)", jobs)
+    out: list[tuple[str, str]] = []
+    for block in blocks:
+        header = block.splitlines()[0].strip() if block.strip() else ""
+        if header.endswith(":"):
+            out.append((header[:-1], block))
+    return out
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
+    """With a repo-root ``.python-version`` committed, ``uv`` gives that file
+    precedence over ``PATH``. Every workflow job that passes ``python-version:``
+    to ``astral-sh/setup-uv`` must also set job-level ``UV_PYTHON`` to the same
+    version/expression so matrix legs and pinned jobs are never silently
+    overridden to the local developer pin."""
+
+    assert (_REPO / ".python-version").is_file()
+    checked: list[tuple[str, str]] = []
+    for workflow in sorted((_REPO / ".github/workflows").glob("*.yml")):
+        for job_name, block in _all_job_blocks(workflow):
+            active = _uncommented(block)
+            setup_uv = re.search(
+                r"uses:\s*astral-sh/setup-uv@\S+[\s\S]*?(?=\n      - |\Z)",
+                active,
+            )
+            if setup_uv is None:
+                continue
+            py_match = re.search(r"(?m)^\s+python-version:\s*(.+?)\s*$", setup_uv.group(0))
+            if py_match is None:
+                continue
+            expected = _unquote_yaml_scalar(py_match.group(1))
+            job_header = active.split("\n    steps:\n", 1)[0]
+            env_match = re.search(r"(?m)^      UV_PYTHON:\s*(.+?)\s*$", job_header)
+            assert env_match is not None, (
+                f"{workflow.name}:{job_name} sets setup-uv python-version={expected!r} "
+                "without job-level UV_PYTHON (repo-root .python-version would override uv)"
+            )
+            actual = _unquote_yaml_scalar(env_match.group(1))
+            assert actual == expected, (
+                f"{workflow.name}:{job_name} UV_PYTHON={actual!r} != "
+                f"setup-uv python-version={expected!r}"
+            )
+            checked.append((workflow.name, job_name))
+
+    assert set(checked) >= {
+        ("ci.yml", "test"),
+        ("ci.yml", "test-heavy"),
+        ("wasm.yml", "pyodide"),
+    }
