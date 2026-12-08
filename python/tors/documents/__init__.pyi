@@ -1500,7 +1500,8 @@ class DocxImage:
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
     layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets. ``==`` is structural (all six fields)."""
+    unreadable sheets, and the unreadable package parts. ``==`` is
+    structural (all nine fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -1510,7 +1511,7 @@ class XlsxStructure:
     @property
     def chartsheets(self) -> list[str]:
         """The workbook's chart/dialog sheet names (kind-tagged entries
-        with no cells in the raw layer's list)."""
+        with no cells in the raw layer's list), capped at ``max_cell_chars``."""
     @property
     def defined_names(self) -> list[XlsxDefinedName]:
         """The workbook-level defined names."""
@@ -1520,17 +1521,37 @@ class XlsxStructure:
     @property
     def unreadable_sheets(self) -> list[str]:
         """Names of sheets whose part could not be parsed (the intact
-        sheets are served; the loss is on record)."""
+        sheets are served; the loss is on record), capped at ``max_cell_chars``."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Names of non-sheet package parts that could not be read or parsed
+        (such as a malformed ``xl/styles.xml`` or a damaged relationship
+        part), capped at ``max_cell_chars``. When ``xl/styles.xml`` fails to
+        parse, numeric date serials stay ordinary ``"number"`` cells and the
+        failed part is recorded here."""
     @property
     def entries_truncated(self) -> bool:
-        """True when the cells stopped at ``MAX_STRUCTURE_ENTRIES`` (the
-        sheet/range/merge/name metadata stays complete)."""
+        """True when emission stopped at ``MAX_STRUCTURE_ENTRIES`` (shared
+        across metadata entries and cells), when upstream omitted unreadable
+        sheets or parts past its own report cap, or when the cumulative
+        64 MiB emitted-text budget omitted sheets, cells, or metadata
+        entries."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when any file-controlled variable-length text field was
+        capped at ``max_cell_chars``, or when the cumulative text budget
+        omitted an entry."""
+    @property
+    def number_format_omitted(self) -> bool:
+        """True when a number format's code exceeded 255 scalar values
+        and was omitted: the cells that named it stay non-temporal with
+        ``number_format=None``."""
 
 class XlsxSheet:
-    """One xlsx worksheet; ``==`` is structural (all ten fields)."""
+    """One xlsx worksheet; ``==`` is structural (all thirteen fields)."""
     @property
     def name(self) -> str:
-        """The sheet's display name."""
+        """The sheet's display name, capped at ``max_cell_chars``."""
     @property
     def state(self) -> str:
         """``"visible" | "hidden" | "veryHidden"``."""
@@ -1543,8 +1564,8 @@ class XlsxSheet:
         cells."""
     @property
     def declared_dimension(self) -> str | None:
-        """The declared ``<dimension>`` string, verbatim (provenance,
-        never the used range's source)."""
+        """The declared ``<dimension>`` string, capped at ``max_cell_chars``
+        (provenance, never the used range's source)."""
     @property
     def max_row(self) -> int | None:
         """The used range's max row index, 0-based; ``None`` for an
@@ -1557,17 +1578,36 @@ class XlsxSheet:
         """The present cells, row-major, sparse."""
     @property
     def merged_cells(self) -> list[str]:
-        """The merged ranges as ref strings ("B2:C3"), verbatim."""
+        """The merged ranges as ref strings ("B2:C3"), capped at
+        ``max_cell_chars``."""
     @property
     def hyperlinks(self) -> list[XlsxHyperlink]:
         """The sheet's hyperlinks, part order."""
     @property
     def comments(self) -> list[XlsxComment]:
         """The sheet's cell comments, document order."""
+    @property
+    def formulas_dropped(self) -> int:
+        """Number of formulas dropped upstream by the parser (e.g. an
+        oversized shared-formula master or followers past the parser's text
+        budget). Never incremented for local ``max_cell_chars`` capping."""
+    @property
+    def comments_truncated(self) -> bool:
+        """True when comments were omitted from this sheet — either upstream
+        by the parser or locally because ``MAX_STRUCTURE_ENTRIES`` or the
+        cumulative 64 MiB text budget stopped emitting this sheet's comment
+        list."""
+    @property
+    def damage(self) -> str | None:
+        """Set when the worksheet's XML is malformed or truncated and only
+        rows before the damage were salvaged: describes what was kept and
+        where parsing stopped. Capped at ``max_cell_chars`` and charged
+        against the cumulative 64 MiB text budget; ``None`` for intact
+        worksheets."""
 
 class XlsxCell:
     """One xlsx cell: the value AS THE FILE STATES IT, discriminated by
-    ``type``, never coerced; ``==`` is structural (all seven fields)."""
+    ``type``, never coerced; ``==`` is structural (all twelve fields)."""
     @property
     def ref(self) -> str:
         """The cell reference ("B3")."""
@@ -1580,34 +1620,73 @@ class XlsxCell:
     @property
     def type(self) -> str:
         """``"number" | "string" | "boolean" | "error" | "date" |
-        "empty"`` — ``date`` is ONLY the ``t="d"`` ISO-8601 branch (a
-        serial number with a date number-format stays ``"number"``: the
-        seam cannot decode the number-format stylesheet)."""
+        "datetime" | "time" | "duration" | "empty"``. A numeric cell
+        whose cell-level number format (``<c s="...">``) is a date,
+        datetime, time or elapsed-duration format is decoded to a strict
+        ISO-8601 value (row- and column-carried styles on ``<row s="...">``
+        and ``<col style="...">`` are not inherited); an out-of-range,
+        phantom 1900-02-29, negative calendar/time, or non-finite serial
+        keeps its declared kind with ``value=None`` and ``raw_serial``
+        set."""
     @property
     def value(self) -> bool | float | str | None:
         """The value by ``type``: number -> float, boolean -> bool,
-        string/error -> str, date -> the ISO string, empty -> None.
-        Shared strings are DEREFERENCED to their FULL text (no
-        markdown-lane 32,768-char truncation — a disclosed divergence
-        from ``to_markdown``'s DoS guard)."""
+        string/error -> str, a decoded temporal cell -> the ISO-8601
+        string, empty -> None. Text is bounded at the per-field cap
+        (``max_cell_chars=``; 32,768 Unicode scalar values when unset):
+        UTF-8 codepoint-boundary safe, no ellipsis, and
+        ``value_truncated`` says whether this cell's text was cut.
+        ISO-8601 temporal values are bounded by construction and are
+        never cut."""
     @property
     def formula(self) -> str | None:
-        """The ``<f>`` formula text, verbatim."""
+        """The resolved ``<f>`` formula text (including shared-formula
+        follower expansion), capped at ``max_cell_chars``."""
     @property
     def has_cached_value(self) -> bool:
         """Formula cells: whether a cached value rode the file (a
         formula whose cached ``<v>`` is absent reports False; a
         ``t="e"`` cell with no ``<v>`` parses to the empty error string
-        and reports True)."""
+        and reports True). Note: when upstream drops a shared formula,
+        ``formula`` is ``None`` and ``has_cached_value`` is ``False``."""
+    @property
+    def raw_serial(self) -> float | None:
+        """The numeric value exactly as the file stores it, on a numeric
+        cell whose number format decoded as temporal (a refused or
+        non-finite serial included, so ``<v>NaN</v>`` surfaces as NaN);
+        ``None`` everywhere else."""
+    @property
+    def number_format_id(self) -> int | None:
+        """The effective number-format id from the cell's stylesheet entry
+        (``<c s="...">``, one-level ``cellStyleXfs`` fallback included;
+        row- and column-carried styles on ``<row s="...">`` and
+        ``<col style="...">`` are not inherited); ``None`` when unstyled
+        or the unoverridden General format."""
+    @property
+    def number_format(self) -> str | None:
+        """The effective number-format code (canonical built-in or
+        workbook-declared, at most 255 scalar values); ``None`` when
+        unstyled, General, omitted for size (see
+        ``XlsxStructure.number_format_omitted``), or a built-in id whose
+        canonical code text is not carried (the locale 27–36 and 50–58
+        formats, where ``number_format_id`` is still reported)."""
+    @property
+    def value_truncated(self) -> bool:
+        """True when this cell's value text was capped at ``max_cell_chars``
+        (numeric, boolean, temporal and empty cells are never truncated)."""
+    @property
+    def formula_truncated(self) -> bool:
+        """True when this cell's formula text was capped at
+        ``max_cell_chars``."""
 
 class XlsxDefinedName:
-    """One defined name; ``==`` is structural (all five fields)."""
+    """One defined name; ``==`` is structural (all six fields)."""
     @property
     def name(self) -> str:
-        """The name."""
+        """The name, capped at ``max_cell_chars``."""
     @property
     def value(self) -> str:
-        """The formula/reference value, verbatim."""
+        """The formula/reference value, capped at ``max_cell_chars``."""
     @property
     def local_sheet_id(self) -> int | None:
         """The sheet the name is scoped to, 0-based into the WORKBOOK's
@@ -1616,38 +1695,54 @@ class XlsxDefinedName:
     @property
     def local_sheet_name(self) -> str | None:
         """That sheet's display name, resolved from the workbook's sheet
-        list when in range."""
+        list when in range, capped at ``max_cell_chars``."""
     @property
     def hidden(self) -> bool:
         """The name's hidden flag."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when ``name``, ``value``, or ``local_sheet_name`` was
+        capped at ``max_cell_chars``."""
 
 class XlsxHyperlink:
-    """One xlsx sheet hyperlink; ``==`` is structural (all four
+    """One xlsx sheet hyperlink; ``==`` is structural (all five
     fields)."""
     @property
     def cell_ref(self) -> str:
-        """The cell the link sits on."""
+        """The cell the link sits on, capped at ``max_cell_chars``."""
     @property
     def href(self) -> str | None:
-        """The external URL; ``None`` for an internal location."""
+        """The external URL, capped at ``max_cell_chars``; ``None`` for an
+        internal location."""
     @property
     def anchor(self) -> str | None:
-        """The internal location (sheet/cell); ``None`` for a URL."""
+        """The internal location (sheet/cell), capped at ``max_cell_chars``;
+        ``None`` for a URL."""
     @property
     def tooltip(self) -> str | None:
-        """The tooltip, when declared."""
+        """The tooltip, capped at ``max_cell_chars``, when declared."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when ``cell_ref``, ``href``, ``anchor``, or ``tooltip`` was
+        capped at ``max_cell_chars``."""
 
 class XlsxComment:
-    """One xlsx cell comment; ``==`` is structural (all three fields)."""
+    """One xlsx cell comment; ``==`` is structural (all four fields)."""
     @property
     def cell_ref(self) -> str:
-        """The cell the comment is attached to."""
+        """The cell the comment is attached to, capped at
+        ``max_cell_chars``."""
     @property
     def author(self) -> str | None:
-        """The comment's author, when the part names one."""
+        """The comment's author, capped at ``max_cell_chars``, when the
+        part names one."""
     @property
     def text(self) -> str:
-        """The comment's text."""
+        """The comment's text, capped at ``max_cell_chars``."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when ``cell_ref``, ``author``, or ``text`` was capped at
+        ``max_cell_chars``."""
 
 class HtmlStructure:
     """The html payload: the conversion lane's own parse run once with
@@ -1787,6 +1882,7 @@ def document_structure(
     format: Format | str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    max_cell_chars: int | None = ...,
 ) -> DocumentStructure:
     """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
@@ -1798,11 +1894,13 @@ def document_structure(
     note counts, unreadable_parts); xlsx: the worksheets (hidden/macro
     served, chart/dialog tabs named), the used range COMPUTED from the
     parsed cells, values as the file states them (``type``-discriminated,
-    shared strings dereferenced to full text, ``t="d"`` the only date
-    shape), formulas text+cache both labeled, merges, hyperlinks,
-    comments, defined names; html: the conversion lane's own parse with
-    the structure collector on (the nine reachable node kinds, heading id
-    attributes, link annotations with byte ranges, table grids with
+    shared strings dereferenced and bounded at the per-field text cap,
+    numeric date/datetime/time/duration number formats decoded to strict
+    ISO-8601 with ``raw_serial`` and format provenance), formulas
+    text+cache both labeled, merges, hyperlinks, comments, defined names,
+    unreadable_sheets, unreadable_parts; html: the conversion lane's own
+    parse with the structure collector on (the nine reachable node kinds,
+    heading id attributes, link annotations with byte ranges, table grids with
     spans/header flags) — the conversion output discarded. Entries carry
     container anchors, never boxes. Every refused format (pdf,
     doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
@@ -1816,6 +1914,19 @@ def document_structure(
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. The whole read+resolve+structure pass runs
+    cap (shared across metadata entries and cells on xlsx, just as across
+    blocks/cells on docx and nodes/grid-cells on html) truncates with
+    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
+    emitted file-controlled variable-length xlsx text field (worksheet names,
+    declared dimensions, worksheet damage notices, merged-cell ranges,
+    chartsheet, unreadable-sheet, and unreadable-part names, defined names,
+    hyperlinks, comments, cell values, and formulas) in Unicode scalar values
+    (``None`` applies the 32,768 default), and all
+    file-controlled variable-length text across the payload (including
+    per-cell ``number_format`` strings) also stays inside a 64 MiB
+    cumulative emitted-text budget; capped items report their truncation
+    flag and either bound sets ``text_truncated`` on the payload. A
+    non-``None`` cap on docx/html is a ``ValueError``. A number-format code
+    past 255 scalar values is omitted, reported on
+    ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

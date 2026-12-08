@@ -111,7 +111,7 @@ fn build(data: &[u8], cursor: &mut usize, depth: usize) -> Canon {
                 // Bias toward the digit-limit boundary: some inputs grow a
                 // >4300-digit tail, the shape the walk's
                 // `sys.set_int_max_str_digits` parity governs.
-                if next(data, cursor) % 4 == 0 {
+                if next(data, cursor).is_multiple_of(4) {
                     let tail = 4300 + (next(data, cursor) as usize) * 7;
                     digits.reserve(tail);
                     for _ in 0..tail {
@@ -119,7 +119,11 @@ fn build(data: &[u8], cursor: &mut usize, depth: usize) -> Canon {
                     }
                 }
             }
-            let signed = if next(data, cursor) % 2 == 0 { "-" } else { "" };
+            let signed = if next(data, cursor).is_multiple_of(2) {
+                "-"
+            } else {
+                ""
+            };
             Canon::BigInt(format!("{signed}{digits}"))
         }
         6 => {

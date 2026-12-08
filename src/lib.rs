@@ -171,7 +171,8 @@
 //! `diff_opcodes_lines`) adds no new residue class. `replace_many` is the
 //! `find_patterns` argument shape over a dict: one GIL-held walk borrowing
 //! each key and value (the standard str-in borrow class, O(entries) handles),
-//! then automaton build + scan + splice under one `py.detach`, then either
+//! then automaton build (for multi-key maps; single-distinct-key maps skip
+//! the automaton) + scan + splice under one `py.detach`, then either
 //! the identity return (no key matched, or the net effect is the identity:
 //! the original object, zero marshalling) or the O(output) string
 //! marshalling. `sentence_bounds` is the `word_bounds` pair exactly: the
@@ -632,6 +633,8 @@ pub mod pipeline_impl;
 pub mod random_impl;
 #[cfg(feature = "full")]
 pub mod rank_fusion_impl;
+#[cfg(feature = "documents")]
+mod xlsx_temporal;
 // The declarative redaction engine (`tors.CompiledRedactor`,
 // `tors.CompiledKeyMatcher`): built on the redaction family's already-
 // direct `aho-corasick`/`memchr` deps and its validators, so it rides on

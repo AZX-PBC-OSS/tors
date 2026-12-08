@@ -6,13 +6,17 @@ pair, zlib for the PDF's FlateDecode stream, plain text for RTF/md). No new
 dependencies: the point is to prove tors's surface over real document bytes
 and really-extracted text, not to ship a document parser.
 
-Determinism contract (pinned by tests/test_documents.py): every generator is
-byte-stable: fixed zip metadata (``ZipInfo`` with ``date_time`` pinned to
+Determinism contract (pinned by tests/test_documents.py): every
+corpus generator and every hand-built ``_zip_bytes`` package is byte-stable:
+fixed zip metadata (``ZipInfo`` with ``date_time`` pinned to
 1980-01-01, ``create_system``/``external_attr`` set explicitly so the bytes
 do not depend on the building platform), the PDF's xref offsets computed
 programmatically from its own fixed objects, so regenerating the corpus is
 byte-identical, and the committed files under ``tests/corpus/`` are exactly
-``corpus`` (a test re-derives and byte-compares them).
+``corpus`` (a test re-derives and byte-compares them). The few
+``openpyxl``-authored temporal fixtures exist to exercise the engine against
+a real writer's output; they are not part of the corpus and are never
+byte-compared.
 
 dry spine: each document's TEXT is defined once as module constants (pure
 ASCII source; every non-ASCII character built from ``chr()`` (the repo
@@ -1139,7 +1143,7 @@ def generate_html_rich() -> bytes:
 # part an image rid points at, the chartsheet relationship, and the
 # declared <dimension> that lies. Byte-deterministic through `_zip_bytes`
 # like every generator here; consumed by the structure suite
-# (tests/test_documents_engines.py's TestDocumentStructure) via `data=`,
+# (tests/test_documents_structure.py's TestDocumentStructure) via `data=`,
 # never by the pinned engines corpus (whose committed copies these would
 # otherwise have to re-derive).
 
@@ -1534,7 +1538,8 @@ def generate_xlsx_damaged() -> bytes:
 
 def generate_xlsx_cells(count: int) -> bytes:
     """One worksheet with `count` numeric cells in column A: the entry
-    cap's boundary fixture (199_999 / 200_000 / 200_001)."""
+    cap's boundary fixture (199_998 / 199_999 / 200_000 cells alongside the
+    single sheet entry)."""
     main = _MAIN_NS
     r = _DOC_NS
     rows = "".join(
@@ -1563,6 +1568,319 @@ def generate_xlsx_cells(count: int) -> bytes:
             ("xl/worksheets/sheet1.xml", sheet.encode("utf-8")),
         ]
     )
+
+
+def generate_xlsx_shared_text(text: str, cells: int = 1) -> bytes:
+    """One worksheet whose `cells` cells all reference one shared string:
+    the shared-string fan-out fixture (one string, many referencing
+    cells), plus defined-name, merge, hyperlink, and comment metadata for
+    bound-preservation checks."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    rows = "".join(
+        f'<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>'
+        for row in range(1, cells + 1)
+    )
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}" xmlns:r="{r}"><sheetData>{rows}</sheetData>'
+        '<mergeCells count="1"><mergeCell ref="A1:A2"/></mergeCells>'
+        '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="fanout guide"/>'
+        "</hyperlinks></worksheet>"
+    )
+    sheet_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{r}/hyperlink" '
+        'Target="https://example.com/fanout-guide" TargetMode="External"/>'
+        f'<Relationship Id="rId2" Type="{r}/comments" Target="../comments1.xml"/>'
+        "</Relationships>"
+    )
+    comments = _XML_DECL + (
+        f'<comments xmlns="{main}"><authors><author>QA</author></authors>'
+        '<commentList><comment ref="A1" authorId="0"><text><t>fanout note</t></text>'
+        "</comment></commentList></comments>"
+    )
+    shared = _XML_DECL + (
+        f'<sst xmlns="{main}" count="1" uniqueCount="1">'
+        f"<si><t>{_xml_escape(text)}</t></si></sst>"
+    )
+    return _xlsx_package(
+        sheet,
+        sheet_name="Fanout",
+        defined_names_xml=(
+            '<definedNames><definedName name="Fan">Fanout!$A$1</definedName></definedNames>'
+        ),
+        sheet_rels_xml=sheet_rels,
+        comments_xml=comments,
+        shared_strings_xml=shared,
+    )
+
+
+def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
+    """One worksheet carrying all three cell-text shapes: a shared string
+    (A1), an inline string (A2), and an error (A3)."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+        f'<row r="2"><c r="A2" t="inlineStr"><is><t>{_xml_escape(inline)}</t></is></c></row>'
+        f'<row r="3"><c r="A3" t="e"><v>{_xml_escape(error)}</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    shared_xml = _XML_DECL + (
+        f'<sst xmlns="{main}" count="1" uniqueCount="1">'
+        f"<si><t>{_xml_escape(shared)}</t></si></sst>"
+    )
+    return _xlsx_package(sheet, sheet_name="Fanout", shared_strings_xml=shared_xml)
+
+
+def generate_xlsx_temporal() -> bytes:
+    """An openpyxl-authored workbook carrying real Excel temporal serials and
+    the number formats Excel itself writes: a date, a datetime with
+    milliseconds, a time, an elapsed duration, a date formatted `m/d/yyyy`,
+    a plain formatted number, an unstyled number, and a text cell wearing a
+    date format."""
+    from datetime import date, datetime, time, timedelta
+
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet["A1"] = date(2026, 1, 2)
+    sheet["A2"] = datetime(2026, 1, 2, 3, 4, 5, 120000)
+    sheet["A3"] = time(12, 30, 15)
+    sheet["A4"] = timedelta(hours=36, minutes=30)
+    sheet["A5"] = 46037
+    sheet["A5"].number_format = "m/d/yyyy"
+    sheet["A6"] = 46037.5
+    sheet["A6"].number_format = "0.00"
+    sheet["A7"] = 3.5
+    sheet["A8"] = "2026-01-02"
+    sheet["A8"].number_format = "yyyy-mm-dd"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def generate_xlsx_temporal_1904() -> bytes:
+    """The 1904 date-system workbook openpyxl writes when its epoch is set
+    to the Mac calendar: serial 44562 is 2026-01-02, not 2026-01-03."""
+    from datetime import date
+
+    from openpyxl import Workbook
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+
+    workbook = Workbook()
+    workbook.epoch = CALENDAR_MAC_1904
+    sheet = workbook.active
+    sheet["A1"] = date(2026, 1, 2)
+    sheet["A2"] = 0  # 1904-01-01, the epoch's own day
+    sheet["A2"].number_format = "yyyy-mm-dd"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def _xml_attr(text: str) -> str:
+    return _xml_escape(text).replace('"', "&quot;")
+
+
+def _xlsx_package(
+    sheet_xml: str,
+    *,
+    sheet_name: str = "Data",
+    styles_xml: str | None = None,
+    shared_strings_xml: str | None = None,
+    defined_names_xml: str = "",
+    sheet_rels_xml: str | None = None,
+    comments_xml: str | None = None,
+    date1904: bool = False,
+    extra_sheets: list[tuple[str, str]] | None = None,
+    chartsheets: list[str] | None = None,
+    unreadable_sheets: list[str] | None = None,
+) -> bytes:
+    """A deterministic OOXML workbook package over caller-supplied XML parts,
+    using ``_zip_bytes`` (pinned 1980-01-01 timestamps) and XML-escaping sheet
+    names."""
+    main = _MAIN_NS
+    r = _DOC_NS
+    workbook_properties = '<workbookPr date1904="1"/>' if date1904 else ""
+
+    sheet_entries: list[str] = []
+    rel_entries: list[str] = []
+    parts: list[tuple[str, bytes]] = []
+    ct_overrides: list[str] = []
+    next_id = 1
+
+    all_worksheets = [(sheet_name, sheet_xml), *(extra_sheets or [])]
+    for idx, (name, xml) in enumerate(all_worksheets, start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/worksheet" '
+            f'Target="worksheets/sheet{idx}.xml"/>'
+        )
+        parts.append((f"xl/worksheets/sheet{idx}.xml", xml.encode("utf-8")))
+        next_id += 1
+
+    for idx, name in enumerate(chartsheets or [], start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/chartsheet" '
+            f'Target="chartsheets/chart{idx}.xml"/>'
+        )
+        parts.append(
+            (
+                f"xl/chartsheets/chart{idx}.xml",
+                (_XML_DECL + f'<chartsheet xmlns="{main}"/>').encode("utf-8"),
+            )
+        )
+        next_id += 1
+
+    for idx, name in enumerate(unreadable_sheets or [], start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/worksheet" '
+            f'Target="worksheets/damaged{idx}.xml"/>'
+        )
+        parts.append((f"xl/worksheets/damaged{idx}.xml", b"<worksheet"))
+        next_id += 1
+
+    if styles_xml is not None:
+        rid = f"rId{next_id}"
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/styles" Target="styles.xml"/>'
+        )
+        parts.append(("xl/styles.xml", styles_xml.encode("utf-8")))
+        next_id += 1
+
+    if shared_strings_xml is not None:
+        rid = f"rId{next_id}"
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/sharedStrings" Target="sharedStrings.xml"/>'
+        )
+        parts.append(("xl/sharedStrings.xml", shared_strings_xml.encode("utf-8")))
+        ct_overrides.append(
+            '<Override PartName="/xl/sharedStrings.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.sharedStrings+xml"/>'
+        )
+        next_id += 1
+
+    if sheet_rels_xml is not None:
+        parts.append(
+            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels_xml.encode("utf-8"))
+        )
+    if comments_xml is not None:
+        parts.append(("xl/comments1.xml", comments_xml.encode("utf-8")))
+
+    workbook = _XML_DECL + (
+        f'<workbook xmlns="{main}" xmlns:r="{r}">{workbook_properties}'
+        f"<sheets>{''.join(sheet_entries)}</sheets>{defined_names_xml}</workbook>"
+    )
+    workbook_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">{"".join(rel_entries)}</Relationships>'
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + _CT_XLSX_MAIN
+        + "".join(ct_overrides)
+        + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
+            ("xl/workbook.xml", workbook.encode("utf-8")),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
+            *parts,
+        ]
+    )
+
+
+def _xlsx_temporal_package(
+    sheet: str, styles: str, date1904: bool = False
+) -> bytes:
+    """A one-sheet workbook over a caller-built worksheet and stylesheet
+    part, with the 1904 flag when asked for."""
+    return _xlsx_package(
+        sheet, sheet_name="Temporal", styles_xml=styles, date1904=date1904
+    )
+
+
+def generate_xlsx_temporal_formats() -> bytes:
+    """The style paths a writer cannot express directly: a built-in id
+    override, one-level cellStyleXfs inheritance, an explicit
+    ``applyNumberFormat="1"`` General override over a date cellStyleXf, a
+    cached formula date, an uncached formula, a ``t="d"`` datetime with
+    milliseconds, and a mixed ``positive;negative`` format."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        # A1 has no number format of its own and inherits cellStyleXfs' date.
+        '<row r="1"><c r="A1" s="3"><v>46037</v></c></row>'
+        # A2 names the built-in 22 id, which this workbook redefines as 0.00.
+        '<row r="2"><c r="A2" s="1"><v>46037</v></c></row>'
+        # A3/A4: a cached and an uncached formula.
+        '<row r="3"><c r="A3" s="2"><f>DATE(2026,1,15)</f><v>46037</v></c></row>'
+        '<row r="4"><c r="A4" s="2"><f>TODAY()</f></c></row>'
+        # A5/A6: t="d" with milliseconds, and a bare date.
+        '<row r="5"><c r="A5" t="d"><v>2026-01-02T03:04:05.120</v></c></row>'
+        '<row r="6"><c r="A6" t="d"><v>2026-01-02</v></c></row>'
+        # A7/A8: one format, two sections, picked by sign.
+        '<row r="7"><c r="A7" s="4"><v>3.5</v></c></row>'
+        '<row r="8"><c r="A8" s="4"><v>-3.5</v></c></row>'
+        # A9 explicitly applies General (numFmtId=0, applyNumberFormat=1) over
+        # the date cellStyleXf (xfId=0), suppressing inheritance.
+        '<row r="9"><c r="A9" s="5"><v>46037</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    styles = _XML_DECL + (
+        f'<styleSheet xmlns="{main}">'
+        '<numFmts count="3">'
+        '<numFmt numFmtId="22" formatCode="0.00"/>'
+        '<numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/>'
+        '<numFmt numFmtId="166" formatCode="0.00;[Red]yyyy-mm-dd"/>'
+        "</numFmts>"
+        '<cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>'
+        '<cellXfs count="6">'
+        '<xf numFmtId="0"/>'
+        '<xf numFmtId="22"/>'
+        '<xf numFmtId="165"/>'
+        '<xf numFmtId="0" xfId="0"/>'
+        '<xf numFmtId="166"/>'
+        '<xf numFmtId="0" xfId="0" applyNumberFormat="1"/>'
+        "</cellXfs></styleSheet>"
+    )
+    return _xlsx_temporal_package(sheet, styles)
+
+
+def generate_xlsx_oversized_format() -> bytes:
+    """A hostile workbook whose one number format carries a 5 MiB
+    `formatCode`: the format must be omitted, never copied into the payload
+    or classified whole."""
+    main = _MAIN_NS
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>'
+        '<row r="1"><c r="A1" s="0"><v>46037</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    huge = "y" * (5 * 1024 * 1024)
+    styles = _XML_DECL + (
+        f'<styleSheet xmlns="{main}"><numFmts count="1">'
+        f'<numFmt numFmtId="164" formatCode="{huge}"/>'
+        '</numFmts><cellXfs count="1"><xf numFmtId="164"/></cellXfs></styleSheet>'
+    )
+    return _xlsx_temporal_package(sheet, styles)
 
 
 def generate_docx_blocks(count: int) -> bytes:

@@ -159,11 +159,9 @@ dev:
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
 # `redaction,utf16` the lean WASM-safe graph), plus the lean graph's crate
-# and clock invariants, a compile check over the fuzz crate's binaries (the
-# two pdf_oxide-excluded harnesses are deliberately absent from every run
-# list, so this is the only gate that keeps them building against tors-core;
-# `cargo check` rather than `clippy -D warnings` because fuzz/ carries
-# pre-existing stylistic diagnostics),
+# and clock invariants, clippy over the fuzz crate's targets (the two
+# pdf_oxide-excluded harnesses are deliberately absent from every run list,
+# so this keeps them building and lint-clean against tors-core),
 # and ruff over the Python side (tests/, tools/, python/; config in
 # pyproject.toml, the dev-group ruff runs it).
 lint: check-version
@@ -185,7 +183,7 @@ lint: check-version
 	# the file list is exactly what the lean graph compiles, so it moves with
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
-	cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
 	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
 	# needs its own call: the crate is deliberately not a workspace member
@@ -385,7 +383,15 @@ gen-html-table:
 # the compiled spec's span/report/identity contract plus checked max_spans
 # over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
 # with no documents surface behind them.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf
+#
+# xlsx_temporal joined with the XLSX temporal decoder: a pure target over the
+# ECMA-376 §18.8.31 number-format classifier, built-in/declared format
+# resolution, and the 1900/1904 serial math, with no ZIP container in the
+# loop (curated seeds under fuzz/seeds/xlsx_temporal/ reach the format tokens
+# and boundary serials immediately). documents_nonpdf carries the same
+# temporal and text-bound invariants through the real document_structure
+# path.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

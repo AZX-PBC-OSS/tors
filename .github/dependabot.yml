@@ -71,11 +71,11 @@ updates:
   # so neither cargo entry above sees its bumps; libfuzzer-sys and arbitrary
   # ride this lane. The tors-core line is a path dependency (".."), not a
   # registry dep, so it is never bumpable here either (the same reason the
-  # /tors-documents entry never sees its own tors-core line). The five
-  # ORACLE pins (sha2, const-hex, unicode-segmentation, memchr, twox-hash) are
+  # /tors-documents entry never sees its own tors-core line). The six ORACLE
+  # pins (sha2, const-hex, unicode-segmentation, memchr, twox-hash, jiff) are
   # deliberately hand-synced to the root Cargo.toml's own versions
   # (fuzz/Cargo.toml's oracle comments): dependabot bumps toward latest, not
-  # toward "match the root crate", so an automated bump of any of the five
+  # toward "match the root crate", so an automated bump of any of the six
   # would silently break that sync; they are ignored here and ride the root's
   # bumps, which need the matching fuzz edit by hand anyway.
   - package-ecosystem: cargo
@@ -90,7 +90,7 @@ updates:
       rust-minor-patch:
         update-types: ["minor", "patch"]
     ignore:
-      # The five ORACLE pins: hand-synced to the root Cargo.toml's own
+      # The six ORACLE pins: hand-synced to the root Cargo.toml's own
       # versions (fuzz/Cargo.toml's oracle comments); dependabot bumps
       # toward latest, not toward "match the root crate".
       - dependency-name: "sha2"
@@ -98,6 +98,7 @@ updates:
       - dependency-name: "unicode-segmentation"
       - dependency-name: "memchr"
       - dependency-name: "twox-hash"
+      - dependency-name: "jiff"
       # HELD at 0.1.25 --precise in this lock too (root Cargo.toml's seal
       # comment): 0.1.26 = UCD 17.0 breaks tests/test_parity.py's
       # residual budget until _TORS_UCD_MAJOR moves with it.

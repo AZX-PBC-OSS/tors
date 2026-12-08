@@ -853,6 +853,7 @@ def document_structure(
     format: Format | str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    max_cell_chars: int | None = None,
 ) -> DocumentStructure:
     """Extract structured document content (the full contract is in the
     native function's docstring): one report whose ``format``
@@ -865,9 +866,12 @@ def document_structure(
     the section partition, note counts, ``unreadable_parts``); xlsx: the
     worksheets (hidden/macro served, chart/dialog tabs named), the used
     range COMPUTED from the parsed cells, values as the file states them
-    (``type``-discriminated, shared strings dereferenced to full text,
-    ``t="d"`` the only date shape), formulas text+cache both labeled,
-    merges, hyperlinks, comments, defined names; html: the conversion
+    (``type``-discriminated, shared strings dereferenced and bounded at
+    the per-field text cap, numeric date/datetime/time/duration number
+    formats decoded to strict ISO-8601 with ``raw_serial`` and format
+    provenance), formulas text+cache both labeled, merges, hyperlinks,
+    comments, defined names, ``unreadable_sheets``, ``unreadable_parts``;
+    html: the conversion
     lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
     ranges and url/title, table grids with spans and header flags) — the
@@ -884,14 +888,29 @@ def document_structure(
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. The whole read+resolve+structure pass runs GIL-free."""
+    cap (shared across metadata entries and cells on xlsx, just as across
+    blocks/cells on docx and nodes/grid-cells on html) truncates with
+    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
+    emitted file-controlled variable-length xlsx text field (worksheet names,
+    declared dimensions, worksheet damage notices, merged-cell ranges,
+    chartsheet, unreadable-sheet, and unreadable-part names, defined names,
+    hyperlinks, comments, cell values, and formulas) in Unicode scalar values
+    (``None`` applies the 32,768 default), and all
+    file-controlled variable-length text across the payload (including
+    per-cell ``number_format`` strings) also stays inside a 64 MiB
+    cumulative emitted-text budget; capped items report their truncation
+    flag and either bound sets ``text_truncated`` on the payload. A
+    non-``None`` cap on docx/html is a ``ValueError``. A number-format code
+    past 255 scalar values is omitted, reported on
+    ``number_format_omitted``. The whole read+resolve+structure pass runs
+    GIL-free."""
     return _native_document_structure(
         _coerce_path(path),
         data,
         format,
         backend,
         max_bytes,
+        max_cell_chars,
     )
 
 

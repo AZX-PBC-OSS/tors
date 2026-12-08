@@ -61,8 +61,11 @@
 //!
 //! # The compiled spelling
 //!
-//! The free functions below build their automaton (and the duplicate-id
-//! remap, or the first-value map) from the pattern list on every call:
+//! The free functions below generally build their automaton (and the
+//! duplicate-id remap, and value tables) from the pattern list on every call
+//! — the single-distinct-key `replace_many` fast path skips the automaton
+//! build and runs `str::match_indices` directly, while multi-key calls and
+//! `replace_many_masked` build the automaton per call:
 //! the right shape for a one-off call, the wrong shape for a pipeline
 //! that runs the same fixed vocabulary (a redaction list, a terminology
 //! rewrite table) over many texts or many times, where the per-call build
@@ -87,15 +90,15 @@
 //! The pattern list may be empty (answers empty, and building a zero-pattern
 //! automaton is legal), but every entry must be non-empty: an empty pattern
 //! would match at every position and has no leftmost-longest meaning. The
-//! precondition is enforced twice over: `build_leftmost` asserts it (the
-//! one choke point every entry path here shares, `scan_impl::
-//! find_unescaped`'s pattern), and the pyo3 wrapper refuses it with
-//! `ValueError("empty pattern")` — the Python spelling of the same refusal.
-//! The build itself
-//! can still fail on engine limits (a pattern longer than the automaton's
-//! u32 span budget, or more patterns than its ID space), hence the
-//! `Result`, mapped by the wrapper to a `ValueError` carrying the engine's
-//! message; both are unreachable for any input a real caller can build.
+//! precondition is enforced in Rust (`build_leftmost` asserts it for every
+//! automaton-backed entry path, and `replace_many` asserts it before entering
+//! the single-key `str::match_indices` fast path), and the pyo3 wrapper refuses
+//! it with `ValueError("empty pattern")` — the Python spelling of the same
+//! refusal. The build itself can still fail on engine limits (a pattern longer
+//! than the automaton's u32 span budget, or more patterns than its ID space),
+//! hence the `Result`, mapped by the wrapper to a `ValueError` carrying the
+//! engine's message; both are unreachable for any input a real caller can
+//! build.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -153,16 +156,20 @@ fn first_id_remap(patterns: &[&str]) -> Vec<usize> {
     first_id
 }
 
-/// The first-value map of the replace side: key string to the first pair's
-/// value (a dict cannot produce duplicate keys, but the slice spelling
-/// can, and the first pair wins for the value the same way the find
-/// side's remap makes the first index win). Every value lookup the
-/// replace scans perform routes through this map, so the matched span is
-/// the lookup key.
-fn first_values<'a>(replacements: &'a [(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
-    let mut values: HashMap<&str, &str> = HashMap::with_capacity(replacements.len());
-    for (key, value) in replacements {
-        values.entry(*key).or_insert(*value);
+/// The replace side's values in the pattern list's first-index space.
+/// Slot `i` carries the first pair's value for the key first occurring at
+/// list index `i`; [`first_id_remap`] routes every automaton id to that
+/// slot, so duplicate keys keep first-pair-wins without hashing per match.
+fn first_values_by_id<'a>(
+    replacements: &'a [(&'a str, &'a str)],
+    first_id: &[usize],
+) -> Vec<&'a str> {
+    let mut values = vec![""; first_id.len()];
+    for (idx, (_key, value)) in replacements.iter().enumerate() {
+        // A duplicate's own index differs from its remapped first index.
+        if first_id[idx] == idx {
+            values[idx] = *value;
+        }
     }
     values
 }
@@ -313,15 +320,18 @@ pub fn count_matches(patterns: &[&str], text: &str) -> Result<usize, BuildError>
 ///
 /// A dict cannot produce duplicate keys, but the slice spelling can. The
 /// first occurrence of a duplicated key wins, for the automaton id and the
-/// value alike: a `HashMap<&str, usize>` of key to first index (the
-/// replace-side mirror of `find_patterns`'s canonical-id remap), with every
-/// value lookup routed through it, pins that deterministically regardless of
-/// which duplicate id the automaton's internals hand back.
+/// value alike: `first_id_remap` maps each automaton id to its first list
+/// index in a dense `Vec<usize>`, and `first_values_by_id` places the winning
+/// value in a dense `Vec<&str>` indexed by that first index, so per-match
+/// lookup is two slice indexes with no hashing during the scan. When all
+/// entries share a single distinct key, `replace_many` skips the automaton
+/// altogether and scans directly with `str::match_indices` on that key and
+/// its first value.
 ///
 /// # No offset mapping
 ///
-/// Unlike [`find_patterns`] there is no byte→char pass here: the automaton's
-/// byte offsets only ever slice `text` at match boundaries, which the module
+/// Unlike [`find_patterns`] there is no byte→char pass here: match byte
+/// offsets only ever slice `text` at match boundaries, which the module
 /// docs' construction already guarantees are character boundaries. They are
 /// never reported to a caller, so there is nothing to convert. The output is
 /// spliced strings, not reported offsets.
@@ -332,24 +342,35 @@ pub fn count_matches(patterns: &[&str], text: &str) -> Result<usize, BuildError>
 /// and has no leftmost-longest meaning; the wrapper refuses it. Keys and
 /// values are Python `str` objects borrowed to `&str` (UTF-8 by the borrow,
 /// so the splices below cannot panic on slicing). The map may be empty: no
-/// key exists, nothing matches, and the input comes back borrowed. The build
-/// itself can still fail on engine limits (a key longer than the
-/// automaton's u32 span budget, or more keys than its ID space), hence the
-/// `Result`, mapped by the wrapper to a `ValueError` carrying the engine's
-/// message; unreachable for any input a real caller can build.
+/// key exists, nothing matches, and the input comes back borrowed. For
+/// multi-key maps, the automaton build itself can still fail on engine limits
+/// (a key longer than the automaton's u32 span budget, or more keys than its
+/// ID space), hence the `Result`, mapped by the wrapper to a `ValueError`
+/// carrying the engine's message; unreachable for any input a real caller can
+/// build.
 ///
 /// # Complexity
 ///
-/// One automaton build O(total key bytes) + one scan O(text) + one output
-/// build O(output): linear in everything it touches.
+/// Single distinct key: two O(text) `str::match_indices` passes (sizing count,
+/// then splice) + O(output) splice (no automaton build). Multiple distinct
+/// keys: one automaton build O(total key bytes) + one sizing scan O(text) +
+/// one splice pass O(text + output): linear in everything it touches.
 pub fn replace_many<'a>(
     text: &'a str,
     replacements: &[(&str, &str)],
 ) -> Result<Cow<'a, str>, ReplaceError> {
+    let Some(&(first_key, first_value)) = replacements.first() else {
+        return Ok(Cow::Borrowed(text));
+    };
+    if replacements.iter().all(|(key, _)| *key == first_key) {
+        assert!(!first_key.is_empty(), "empty pattern");
+        return scan_replace_single(text, first_key, first_value);
+    }
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
     let ac = build_leftmost(&keys)?;
-    let values = first_values(replacements);
-    scan_replace(&ac, &values, text)
+    let first_id = first_id_remap(&keys);
+    let values = first_values_by_id(replacements, &first_id);
+    scan_replace(&ac, &first_id, &values, text)
 }
 
 /// The replace family's failure set, mapped by the pyo3 wrappers to a
@@ -365,7 +386,10 @@ pub fn replace_many<'a>(
 /// * [`ReplaceError::ReservationRefused`]: the allocator refused a
 ///   SUB-ceiling reservation (`try_reserve`, not `with_capacity`, so the
 ///   refusal is this catchable error, never an abort).
+/// * [`ReplaceError::MissingValue`]: a caller invoked a compiled replace
+///   method with a `values` map missing an entry for a compiled pattern key.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ReplaceError {
     /// The automaton build failed on an engine limit.
     Build(BuildError),
@@ -373,6 +397,8 @@ pub enum ReplaceError {
     OutputOverCeiling { requested: usize },
     /// The allocator refused the output reservation (under the ceiling).
     ReservationRefused { requested: usize },
+    /// A compiled pattern key had no entry in the call-time replacement map.
+    MissingValue { pattern: String },
 }
 
 impl std::fmt::Display for ReplaceError {
@@ -391,6 +417,12 @@ impl std::fmt::Display for ReplaceError {
                 "replace_many could not reserve {requested} bytes for the output \
                  (the allocator refused a reservation under the ceiling)"
             ),
+            ReplaceError::MissingValue { pattern } => {
+                write!(
+                    f,
+                    "missing replacement value for compiled pattern {pattern:?}"
+                )
+            }
         }
     }
 }
@@ -399,9 +431,9 @@ impl std::error::Error for ReplaceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ReplaceError::Build(err) => Some(err),
-            ReplaceError::OutputOverCeiling { .. } | ReplaceError::ReservationRefused { .. } => {
-                None
-            }
+            ReplaceError::OutputOverCeiling { .. }
+            | ReplaceError::ReservationRefused { .. }
+            | ReplaceError::MissingValue { .. } => None,
         }
     }
 }
@@ -412,22 +444,22 @@ impl From<BuildError> for ReplaceError {
     }
 }
 
-/// The replace output's byte ceiling: `scan_replace` computes the
-/// spliced output's size first and refuses over this with a catchable
-/// `ValueError` ([`ReplaceError::OutputOverCeiling`]), bounding
-/// short-key-huge-value amplification (`"a"*1000` with a 40 MB value
-/// would otherwise request ~40 GB in one allocation). The value is the
-/// documents layer's own byte contract (`DEFAULT_ANYDOC_INPUT_LIMIT`,
-/// 32 MiB, src/documents_impl.rs): the largest input this crate
-/// documentarily handles, adopted here for the largest output it will
-/// build — one convention for "how many bytes is one tors object", not a
-/// new number to reason about. The unit is UTF-8 BYTES (the scan and the
-/// splice run on the text's UTF-8 buffer; the documented ceiling in
-/// docs/api.md is the same unit). Deliberately a hard, documented
-/// constant rather than configurable: the honest contract a caller can
-/// plan around (the issue's own framing — a hard ceiling rejects a
-/// legitimately huge-but-wanted replace, so it is named, documented, and
-/// surfaced with the refused size in the error).
+/// The replace output's byte ceiling: both the single-key fast path
+/// (`scan_replace_single`) and the multi-key automaton path (`scan_replace`)
+/// compute the spliced output's byte size first and route through
+/// `splice_bounded`, refusing over this ceiling with a catchable `ValueError`
+/// ([`ReplaceError::OutputOverCeiling`]) and bounding short-key-huge-value
+/// amplification (`"a"*1000` with a 40 MB value would otherwise request
+/// ~40 GB in one allocation). The value is the documents layer's own byte
+/// contract (`DEFAULT_ANYDOC_INPUT_LIMIT`, 32 MiB, src/documents_impl.rs):
+/// the largest input this crate documentarily handles, adopted here for the
+/// largest output it will build — one convention for "how many bytes is one
+/// tors object", not a new number to reason about. The unit is UTF-8 BYTES
+/// (the scan and the splice run on the text's UTF-8 buffer; the documented
+/// ceiling in docs/api.md is the same unit). Deliberately a hard, documented
+/// constant rather than configurable: the honest contract a caller can plan
+/// around (a hard ceiling rejects a legitimately huge-but-wanted replace, so
+/// it is named, documented, and surfaced with the refused size in the error).
 ///
 /// The masked spelling needs NO ceiling and has none: it is
 /// length-preserving in CHARACTERS (`replace_many_masked`'s length proof —
@@ -441,77 +473,107 @@ impl From<BuildError> for ReplaceError {
 /// consumes.
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
-/// The shared splice of the replace side: [`replace_many`]'s scan over a
-/// built automaton and a validated `values` map (key string to the first
-/// pair's value; the matched span is the key's bytes, so the span itself
-/// is the lookup key, and the hit is guaranteed by construction: the
-/// automaton only matches keys the map carries). Driven identically by
-/// the free spelling and the compiled one, with the identity-return
-/// contract (the `Cow` convention) intact on both lanes.
-///
-/// Bounded output: the output's byte size is computed FIRST — one
-/// pass over the matches with saturating adds, gap bytes plus value
-/// bytes plus the tail — and refused past [`MAX_OUTPUT_BYTES`] with
-/// [`ReplaceError::OutputOverCeiling`] BEFORE anything is allocated; the
-/// allocation itself is `try_reserve` (exact size, no doubling
-/// overshoot), and an allocator refusal under the ceiling surfaces as
-/// [`ReplaceError::ReservationRefused`], a catchable error, never an
-/// abort. A no-match call returns the input borrowed before any of that
-/// arithmetic (an empty map or a quiet text cannot overflow anything).
-/// The net-identity lane is unchanged for outputs under the ceiling (the
-/// `out == text` comparison); an output OVER the ceiling raises where
-/// the pre-fix code would have built it and returned the input — the
-/// documented price of the ceiling (docs/api.md), and the honest one: an
-/// identity replace over the ceiling is the amplification shape wearing a
-/// disguise.
-fn scan_replace<'a>(
-    ac: &aho_corasick::AhoCorasick,
-    values: &HashMap<&str, &str>,
+/// Enforce [`MAX_OUTPUT_BYTES`], reserve an exact output buffer via
+/// `try_reserve`, splice `(start, end, replacement)` spans over `text`, and
+/// preserve the `Cow::Borrowed` identity-return contract.
+fn splice_bounded<'a, 'v>(
     text: &'a str,
+    out_len: usize,
+    spans: impl Iterator<Item = (usize, usize, &'v str)>,
 ) -> Result<Cow<'a, str>, ReplaceError> {
-    // Pass 1: the output size, saturating — a match count times a value
-    // length cannot be allowed to wrap (the wrap is the bug this fixes).
-    let mut out_len: usize = 0;
-    let mut last = 0usize;
-    let mut matched = false;
-    for m in ac.find_iter(text) {
-        matched = true;
-        out_len = out_len.saturating_add(m.start() - last);
-        out_len = out_len.saturating_add(values[&text[m.start()..m.end()]].len());
-        last = m.end();
-    }
-    if !matched {
-        return Ok(Cow::Borrowed(text));
-    }
-    out_len = out_len.saturating_add(text.len() - last);
     if out_len > MAX_OUTPUT_BYTES {
         return Err(ReplaceError::OutputOverCeiling { requested: out_len });
     }
-    // Pass 2: the splice into an exactly-reserved buffer. try_reserve, not
-    // with_capacity: an allocator refusal under the ceiling is a catchable
-    // error, never an abort (the issue's own framing).
     let mut out = String::new();
     out.try_reserve(out_len)
         .map_err(|_| ReplaceError::ReservationRefused { requested: out_len })?;
     let mut last = 0usize;
-    for m in ac.find_iter(text) {
-        out.push_str(&text[last..m.start()]);
-        out.push_str(values[&text[m.start()..m.end()]]);
-        last = m.end();
+    for (start, end, value) in spans {
+        out.push_str(&text[last..start]);
+        out.push_str(value);
+        last = end;
     }
     out.push_str(&text[last..]);
-    // The identity contract's second lane: a replacement whose net effect is
-    // the identity (value == key, or mutually-cancelling splices) hands back
-    // the input itself rather than a byte-identical copy of it.
+    debug_assert_eq!(out.len(), out_len);
     if out == text {
         return Ok(Cow::Borrowed(text));
     }
     Ok(Cow::Owned(out))
 }
 
+/// Replace one distinct key through the standard library's single-pattern
+/// matcher (`str::match_indices`), using O(1) closed-form length arithmetic
+/// and delegating ceiling enforcement, `try_reserve`, splicing, and identity
+/// return to [`splice_bounded`].
+fn scan_replace_single<'a>(
+    text: &'a str,
+    key: &str,
+    value: &str,
+) -> Result<Cow<'a, str>, ReplaceError> {
+    let matches = text.match_indices(key).count();
+    if matches == 0 {
+        return Ok(Cow::Borrowed(text));
+    }
+    let out_len = if value.len() >= key.len() {
+        text.len()
+            .saturating_add(matches.saturating_mul(value.len() - key.len()))
+    } else {
+        text.len()
+            .saturating_sub(matches.saturating_mul(key.len() - value.len()))
+    };
+    splice_bounded(
+        text,
+        out_len,
+        text.match_indices(key)
+            .map(|(start, _)| (start, start + key.len(), value)),
+    )
+}
+
+/// The shared multi-pattern splice: [`replace_many`]'s scan over a built
+/// automaton, its canonical first-index remap, and the dense `Vec` value
+/// table indexed through that remap. Driven identically by the free spelling
+/// and the compiled one, with first-pair-wins duplicates and the
+/// identity-return contract (the `Cow` convention) intact on both lanes.
+///
+/// Bounded output: Pass 1 computes the output's byte size with saturating
+/// arithmetic (gap bytes plus value bytes plus the tail), returning borrowed
+/// early when nothing matches; Pass 2 delegates ceiling enforcement
+/// ([`MAX_OUTPUT_BYTES`]), `try_reserve` allocation, splicing, and the
+/// `out == text` identity check to [`splice_bounded`]. An output OVER the
+/// ceiling raises even when its net effect would be the identity — the
+/// documented price of the ceiling (docs/api.md).
+fn scan_replace<'a>(
+    ac: &aho_corasick::AhoCorasick,
+    first_id: &[usize],
+    values: &[&str],
+    text: &'a str,
+) -> Result<Cow<'a, str>, ReplaceError> {
+    // Pass 1: the output size, saturating — a match count times a value
+    // length cannot be allowed to wrap.
+    let mut out_len: usize = 0;
+    let mut last = 0usize;
+    let mut matched = false;
+    for m in ac.find_iter(text) {
+        matched = true;
+        out_len = out_len.saturating_add(m.start() - last);
+        out_len = out_len.saturating_add(values[first_id[m.pattern().as_usize()]].len());
+        last = m.end();
+    }
+    if !matched {
+        return Ok(Cow::Borrowed(text));
+    }
+    out_len = out_len.saturating_add(text.len() - last);
+    splice_bounded(
+        text,
+        out_len,
+        ac.find_iter(text)
+            .map(|m| (m.start(), m.end(), values[first_id[m.pattern().as_usize()]])),
+    )
+}
+
 /// The length-preserving redaction spelling of [`replace_many`]: the same
 /// one-automaton leftmost-longest, non-overlapping, never-rescanned scan
-/// (the shared `replace_automaton` build, the same `find_iter(text)` walk,
+/// (the shared `build_leftmost` automaton, the same `find_iter(text)` walk,
 /// resume at each match's end, first-duplicate-wins value lookup), but each
 /// matched span is replaced by a masked value of exactly the span's
 /// character count, and every non-matching span passes through untouched in
@@ -629,7 +691,7 @@ pub fn replace_many_masked<'a>(
 /// automaton's ids into): slot `i` carries the first pair whose key
 /// first occurs at list index `i`, as the value AND its character
 /// count, everything the splice reads per match in one slot. First
-/// pair wins, the same rule [`first_values`] applies for the unmasked
+/// pair wins, the same rule [`first_values_by_id`] applies for the unmasked
 /// splice; the count is computed here, once per distinct value per
 /// call, never per match (a short key paired with a huge value costs
 /// the value once, not once per match: a one-char key over an all-key
@@ -641,17 +703,10 @@ fn masked_values_by_id<'a>(
     replacements: &'a [(&'a str, &'a str)],
     first_id: &[usize],
 ) -> Vec<(&'a str, usize)> {
-    let mut values = vec![("", 0usize); first_id.len()];
-    for (idx, (_key, value)) in replacements.iter().enumerate() {
-        // `first_id[idx] == idx` is exactly "idx is this key's first
-        // occurrence": the remap maps every id to the first index of
-        // its pattern string, so a duplicate's own index never equals
-        // its remapped first.
-        if first_id[idx] == idx {
-            values[idx] = (*value, value.chars().count());
-        }
-    }
-    values
+    first_values_by_id(replacements, first_id)
+        .into_iter()
+        .map(|value| (value, value.chars().count()))
+        .collect()
 }
 
 /// The shared masked splice: [`replace_many_masked`]'s scan over a built
@@ -816,7 +871,7 @@ impl CompiledPatterns {
     /// honored), and every compiled pattern must carry a value (a matched
     /// pattern with no value could never be spliced; the free spelling
     /// would simply not have that key in its automaton). Duplicate keys
-    /// in the slice spelling route first-pair-wins, `first_values`'s
+    /// in the slice spelling route first-pair-wins, `first_values_by_id`'s
     /// own rule.
     pub fn replace_values<'a>(
         &self,
@@ -850,44 +905,83 @@ impl CompiledPatterns {
         Ok(values)
     }
 
-    /// The replace spelling: [`replace_many`]'s scan over the held
-    /// automaton and the validated call-time values. Fallible for the
-    /// splice bounds only (the build already happened): the computed
-    /// output over [`MAX_OUTPUT_BYTES`], or the allocator refusing the
-    /// reservation — [`ReplaceError`], the free spelling's error type, so
-    /// both wrappers map one set of messages to `ValueError`.
+    /// The replace spelling: routes a single distinct compiled pattern
+    /// through the `str::match_indices` fast path (`scan_replace_single`) and
+    /// multi-key sets through `scan_replace` over the held automaton and a
+    /// dense per-call `Vec<&str>` value table indexed by `first_id`. Returns
+    /// [`ReplaceError::MissingValue`] if `values` omits any compiled pattern
+    /// key (callers normally obtain `values` from
+    /// [`CompiledPatterns::replace_values`]), [`ReplaceError::OutputOverCeiling`]
+    /// if the computed output exceeds [`MAX_OUTPUT_BYTES`], or
+    /// [`ReplaceError::ReservationRefused`] if the allocator refuses the
+    /// reservation.
     pub fn replace_many<'a>(
         &self,
         text: &'a str,
         values: &HashMap<&str, &str>,
     ) -> Result<Cow<'a, str>, ReplaceError> {
-        scan_replace(&self.ac, values, text)
+        if self.first_index.len() == 1 {
+            let key = self.patterns[0].as_str();
+            let Some(&value) = values.get(key) else {
+                return Err(ReplaceError::MissingValue {
+                    pattern: key.to_owned(),
+                });
+            };
+            return scan_replace_single(text, key, value);
+        }
+        let values = self.values_by_id(values)?;
+        scan_replace(&self.ac, &self.first_id, &values, text)
     }
 
     /// The masked replace spelling: [`replace_many_masked`]'s scan over
     /// the held automaton and the validated call-time values, routed
     /// into the first-index value table the splice reads
-    /// (`masked_values_by_id`' shape over the validated pairs; the
+    /// (`masked_values_by_id`'s shape over the validated pairs; the
     /// table is per-call like the values themselves, and the routing is
     /// the same first-index arithmetic the free spelling pays at its
-    /// own seam).
+    /// own seam). Returns [`ReplaceError::MissingValue`] if `values` omits
+    /// any compiled pattern key (callers normally obtain `values` from
+    /// [`CompiledPatterns::replace_values`]).
     pub fn replace_many_masked<'a>(
         &self,
         text: &'a str,
         values: &HashMap<&str, &str>,
         mask: char,
-    ) -> Cow<'a, str> {
-        let mut by_id: Vec<(&str, usize)> = vec![("", 0); self.first_id.len()];
-        for (key, value) in values {
-            // Every dict key is a compiled pattern (replace_values
-            // enforced that before this runs), so the probe always
-            // lands; the entry's first index is the slot the splice
-            // reaches for any of that pattern's automaton ids.
-            if let Some(&idx) = self.first_index.get(*key) {
-                by_id[idx] = (value, value.chars().count());
+    ) -> Result<Cow<'a, str>, ReplaceError> {
+        let by_id: Vec<(&str, usize)> = self
+            .values_by_id(values)?
+            .into_iter()
+            .map(|value| (value, value.chars().count()))
+            .collect();
+        Ok(scan_replace_masked(
+            &self.ac,
+            &self.first_id,
+            &by_id,
+            text,
+            mask,
+        ))
+    }
+
+    /// Route validated call-time values into the first-index space the
+    /// replace scans read. Iterates `self.patterns` in compiled order so
+    /// missing-key reporting is deterministic.
+    fn values_by_id<'v>(
+        &self,
+        values: &HashMap<&str, &'v str>,
+    ) -> Result<Vec<&'v str>, ReplaceError> {
+        let mut by_id = vec![""; self.first_id.len()];
+        for (idx, pattern) in self.patterns.iter().enumerate() {
+            if self.first_id[idx] != idx {
+                continue;
             }
+            let Some(&value) = values.get(pattern.as_str()) else {
+                return Err(ReplaceError::MissingValue {
+                    pattern: pattern.clone(),
+                });
+            };
+            by_id[idx] = value;
         }
-        scan_replace_masked(&self.ac, &self.first_id, &by_id, text, mask)
+        Ok(by_id)
     }
 }
 
@@ -912,6 +1006,13 @@ mod tests {
             ReplaceError::ReservationRefused { requested: 1 }
                 .source()
                 .is_none()
+        );
+        assert!(
+            ReplaceError::MissingValue {
+                pattern: "cat".to_string()
+            }
+            .source()
+            .is_none()
         );
     }
 
@@ -1689,7 +1790,7 @@ mod tests {
     #[test]
     fn duplicate_keys_report_the_first_pairs_value_masked() {
         // Mirror of replace_many's duplicate pin: the first pair wins for
-        // the value (the shared replace_automaton remap routes the lookup),
+        // the value (the shared first_id_remap routes the lookup),
         // whatever id the automaton hands back for the duplicated key.
         assert_eq!(
             &*replace_masked(&[("cat", "dog"), ("cat", "XXXXX")], "the cat sat", '*'),
@@ -1935,7 +2036,9 @@ mod tests {
                     matches!(&want, Cow::Borrowed(_)),
                     "Cow contract: pairs {set:?} over {text:?}"
                 );
-                let masked = cp.replace_many_masked(text, &values_map, '#');
+                let masked = cp
+                    .replace_many_masked(text, &values_map, '#')
+                    .unwrap_or_else(|err| panic!("masked splice refused on {text:?}: {err}"));
                 let want_masked = replace_masked(set, text, '#');
                 assert_eq!(
                     &*masked, &*want_masked,
@@ -2175,7 +2278,7 @@ mod tests {
         // Length-preserving in CHARACTERS; on this all-ASCII shape the
         // byte size is the input's too, so a short key cannot amplify and
         // the masked splice runs uncapped (the ceiling lives in
-        // scan_replace only). 33 MiB in, 33 MiB out. The multibyte side —
+        // splice_bounded for both unmasked lanes). 33 MiB in, 33 MiB out. The multibyte side —
         // bytes may grow, bounded by 4 × chars — is pinned by
         // masked_byte_length_is_bounded_by_four_times_the_chars.
         let text = "a".repeat(MAX_OUTPUT_BYTES + 1);
@@ -2220,5 +2323,159 @@ mod tests {
         );
         let free_err = replace_many(&text, &[("a", &value)]).unwrap_err();
         assert_eq!(err.to_string(), free_err.to_string());
+    }
+
+    #[test]
+    fn compiled_replace_single_key_returns_missing_value_error() {
+        let cp = compiled(&["cat"]);
+        let empty = HashMap::new();
+        let err = cp.replace_many("cat", &empty).unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "cat"),
+            "expected MissingValue naming 'cat', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"cat\""
+        );
+    }
+
+    #[test]
+    fn compiled_replace_multi_key_returns_missing_value_error() {
+        let cp = compiled(&["cat", "dog", "bird"]);
+        let partial = HashMap::from([("cat", "X")]);
+        let err = cp.replace_many("cat and dog", &partial).unwrap_err();
+        // Deterministic compiled-order reporting: "dog" precedes "bird".
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "dog"),
+            "expected MissingValue naming first missing pattern 'dog', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"dog\""
+        );
+    }
+
+    #[test]
+    fn compiled_replace_masked_returns_missing_value_error() {
+        let cp = compiled(&["cat", "dog"]);
+        let partial = HashMap::from([("cat", "X")]);
+        let err = cp
+            .replace_many_masked("cat and dog", &partial, '*')
+            .unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::MissingValue { ref pattern } if pattern == "dog"),
+            "expected MissingValue naming 'dog', got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "missing replacement value for compiled pattern \"dog\""
+        );
+    }
+
+    #[test]
+    fn single_key_multibyte_shrink_matches_multi_key_and_preserves_identity() {
+        // Multibyte key shrinking to a shorter ASCII value (and to empty),
+        // exercising the `value.len() < key.len()` closed-form byte arithmetic
+        // in `scan_replace_single`, exact output byte length, multi-key parity,
+        // and the `Cow::Borrowed` identity contract.
+        let text = "pre-🦀🦀-mid-🦀-post";
+        let single = replace_many(text, &[("🦀", "x")]).expect("single-key shrink");
+        let multi =
+            replace_many(text, &[("🦀", "x"), ("NEVER_MATCHES", "y")]).expect("multi-key shrink");
+        assert_eq!(&*single, "pre-xx-mid-x-post");
+        assert_eq!(single.len(), text.len() - 3 * ("🦀".len() - "x".len()));
+        assert_eq!(&*single, &*multi);
+        assert!(matches!(single, Cow::Owned(_)));
+
+        // Shrinking to empty deletes every multibyte match cleanly.
+        let deleted = replace_many(text, &[("🦀", "")]).expect("single-key delete");
+        assert_eq!(&*deleted, "pre--mid--post");
+        assert_eq!(deleted.len(), text.len() - 3 * "🦀".len());
+
+        // Identity cases come back borrowed without allocating a new buffer.
+        let same = replace_many(text, &[("🦀", "🦀")]).expect("single-key identity");
+        assert!(matches!(same, Cow::Borrowed(s) if s == text));
+        let absent = replace_many(text, &[("東京", "x")]).expect("single-key no-match");
+        assert!(matches!(absent, Cow::Borrowed(s) if s == text));
+    }
+
+    #[test]
+    #[should_panic(expected = "empty pattern")]
+    fn replace_many_single_empty_key_panics() {
+        let _ = replace_many("abc", &[("", "x")]);
+    }
+
+    #[test]
+    fn multi_key_replace_enforces_the_output_ceiling() {
+        // Two distinct keys force the general Aho-Corasick splice lane
+        // (`scan_replace`), exercising its size pass, ceiling refusal,
+        // and `try_reserve` splice on both free and compiled entry points.
+        let text = "ab".repeat(500);
+        let big = "x".repeat(40_000);
+        let pairs = [("a", big.as_str()), ("b", big.as_str())];
+        let expected_requested = 1_000 * big.len();
+        assert!(expected_requested > MAX_OUTPUT_BYTES);
+
+        let err = replace_many(&text, &pairs).unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::OutputOverCeiling { requested } if requested == expected_requested),
+            "unexpected error: {err}"
+        );
+
+        let cp = compiled(&["a", "b"]);
+        let values = cp.replace_values(&pairs).expect("valid multi-key map");
+        let compiled_err = cp.replace_many(&text, &values).unwrap_err();
+        assert!(
+            matches!(compiled_err, ReplaceError::OutputOverCeiling { requested } if requested == expected_requested),
+            "unexpected compiled error: {compiled_err}"
+        );
+        assert_eq!(err.to_string(), compiled_err.to_string());
+
+        // Sub-ceiling multi-key splice exercises `try_reserve` and output assembly.
+        let small = "z".repeat(64);
+        let ok = replace_many(&text, &[("a", small.as_str()), ("b", small.as_str())])
+            .expect("sub-ceiling multi-key splice must succeed");
+        assert_eq!(ok.len(), 1_000 * small.len());
+    }
+
+    #[test]
+    fn multi_key_replace_is_exact_at_the_output_ceiling_boundary() {
+        // Two distinct active keys force `scan_replace` (the Aho-Corasick lane)
+        // at both exact boundary points: `== MAX_OUTPUT_BYTES` succeeds and
+        // `== MAX_OUTPUT_BYTES + 1` is refused on both free and compiled entry
+        // points.
+        let mib = 1024 * 1024;
+        let val_a = "x".repeat(mib);
+        let val_b = "y".repeat(mib);
+        let pairs = [("a", val_a.as_str()), ("b", val_b.as_str())];
+        let cp = compiled(&["a", "b"]);
+        let values = cp.replace_values(&pairs).expect("valid multi-key map");
+
+        let exact_text = "ab".repeat(16); // 32 matches * 1 MiB == 32 MiB
+        let free_ok = replace_many(&exact_text, &pairs)
+            .expect("multi-key splice at exact ceiling must succeed");
+        assert_eq!(free_ok.len(), MAX_OUTPUT_BYTES);
+        assert!(free_ok.starts_with(&val_a));
+        assert!(free_ok.ends_with(&val_b));
+
+        let compiled_ok = cp
+            .replace_many(&exact_text, &values)
+            .expect("compiled multi-key splice at exact ceiling must succeed");
+        assert_eq!(compiled_ok.len(), MAX_OUTPUT_BYTES);
+        assert_eq!(compiled_ok, free_ok);
+
+        let over_text = format!("{exact_text}z"); // 32 MiB + 1 byte tail
+        let free_err = replace_many(&over_text, &pairs).unwrap_err();
+        assert!(
+            matches!(free_err, ReplaceError::OutputOverCeiling { requested } if requested == MAX_OUTPUT_BYTES + 1),
+            "free multi-key ceiling+1 must name exact refused size: {free_err}"
+        );
+        let compiled_err = cp.replace_many(&over_text, &values).unwrap_err();
+        assert!(
+            matches!(compiled_err, ReplaceError::OutputOverCeiling { requested } if requested == MAX_OUTPUT_BYTES + 1),
+            "compiled multi-key ceiling+1 must name exact refused size: {compiled_err}"
+        );
+        assert_eq!(free_err.to_string(), compiled_err.to_string());
     }
 }

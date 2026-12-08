@@ -107,15 +107,15 @@ page_images(path=None, data=None, format=None, password=None, backend="auto",
 page_text_chars(path=None, data=None, format=None, password=None,
                 backend="auto", pages=None, max_bytes=None) -> list[PageCharsData]
 document_structure(path=None, data=None, format=None, backend="auto",
-                   max_bytes=None) -> DocumentStructure
+                   max_bytes=None, max_cell_chars=None) -> DocumentStructure
 ```
 
 The full per-function contract (signatures, the `pages=` and
 format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
 [API reference](api.md#torsdocuments). The native docstrings live in
-`tors-documents/src/lib.rs`, held by `tests/test_documents_engines.py` and
-`tests/test_pdf.py`.
+`tors-documents/src/lib.rs`, held by `tests/test_documents_engines.py`,
+`tests/test_documents_structure.py`, and `tests/test_pdf.py`.
 
 The rules in brief:
 
@@ -218,8 +218,9 @@ The rules in brief:
   inflate past 512 MiB in total (declared sizes summed, then the parts
   themselves re-inflated under a hard per-part bound, so a lying header
   cannot get past it) is refused with `ValueError` naming the ceiling, and
-  office_oxide's own 512 MiB per-part cap stands underneath it. No lane
-  has an output-size cap beyond those.
+  office_oxide's own 512 MiB per-part cap stands underneath it. Conversion
+  has no further output-size cap; `document_structure` separately bounds entry
+  counts and XLSX emitted cell text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -682,24 +683,90 @@ The surface-wide laws:
   anywhere: a docx section index, a cell reference ("B3"), a node id —
   those are the anchors. A caller wanting office or PDF coordinates is on
   `page_geometry`/`page_tables`/`page_layout`.
-- **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`
-  and `XlsxStructure.unreadable_sheets` carry the raw layers' own
-  cannot-parse records verbatim; the intact parts are served.
+- **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`,
+  `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`, and
+  `XlsxSheet.damage` carry the raw layers' own cannot-parse and salvage
+  records (capped at `max_cell_chars` on XLSX); the intact parts are served.
+  In particular, when a workbook's `xl/styles.xml` is malformed and fails to
+  parse, numeric date serials cannot be decoded and stay ordinary `"number"`
+  cells, and `"xl/styles.xml"` is recorded in
+  `XlsxStructure.unreadable_parts`. When a worksheet's XML is malformed or
+  truncated part-way through, the rows before the damage are salvaged and
+  `XlsxSheet.damage` records what was kept and where parsing stopped.
 - **One entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
   (200,000) bounds the payload's entry lists in document order as ONE
   running budget that counts every materialized entry OBJECT: docx
-  blocks AND the table cells inside a table block, xlsx cells, html
-  nodes AND the grid cells inside a table node — a cell is an entry
-  object (bounding large tables inside a single docx block or html node).
-  The walk stops building
-  at zero remaining: the kept prefix stays in document order
-  (parents-before-children holds on html; a stopped table keeps its
-  grid metadata, its kept cells row-major; cells inside a stopped table
-  drop with the table), `entries_truncated: true` marks the affected
-  payload, and all sheet/range/merge/name metadata stays complete. It
-  bounds PAYLOAD MARSHALLING, not the parse — the engine has already
-  materialized everything by the time the cap applies — and it never
-  refuses.
+  blocks AND the table cells inside a table block, xlsx metadata entries
+  (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
+  names, merged cells, hyperlinks, comments) AND cells, html nodes AND
+  the grid cells inside a table node — every emitted entry spends 1 from
+  the same 200,000-entry cap. The walk stops building at zero remaining:
+  the kept prefix stays in document order (parents-before-children holds
+  on html; a stopped table keeps its grid metadata, its kept cells
+  row-major; cells inside a stopped table drop with the table; on xlsx,
+  metadata is marshalled in Phase 1 before cells in Phase 2 so
+  normal-sized metadata survives cell-count truncation while hostile
+  metadata counts stay bounded), and `entries_truncated: true` marks the
+  affected payload (and `XlsxSheet.comments_truncated: true` marks a
+  sheet whose comment list stopped early). Entry-cap truncation alone
+  does not set `XlsxStructure.text_truncated`. It bounds PAYLOAD
+  MARSHALLING, not the parse — the engine has already materialized
+  everything by the time the cap applies — and it never refuses.
+- **One text budget, truncate-with-marker.** XLSX text is additionally
+  bounded on the payload side. `max_cell_chars` caps every file-controlled
+  variable-length XLSX text field in Unicode scalar values on UTF-8
+  codepoint boundaries with no ellipsis (`None` applies
+  `DEFAULT_XLSX_CELL_CHARS`, 32,768 — one above Excel's documented
+  32,767-character in-cell limit; a positive `int` overrides it; decoded
+  ISO-8601 temporal values are bounded by construction and are never cut,
+  and `number_format` codes keep their own 255-scalar-value cap). Conversion
+  returns full cell text, whereas structure caps each cell field at
+  `max_cell_chars` (default 32,768) with `value_truncated=True`. Covered
+  fields are worksheet names (`XlsxSheet.name`), declared dimensions
+  (`XlsxSheet.declared_dimension`), worksheet damage notices
+  (`XlsxSheet.damage`), merged-cell range strings
+  (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
+  unreadable-sheet names (`XlsxStructure.unreadable_sheets`),
+  unreadable-part names (`XlsxStructure.unreadable_parts`), defined
+  name/value/local-sheet-name fields (`XlsxDefinedName.text_truncated`),
+  hyperlink cell_ref/href/anchor/tooltip fields
+  (`XlsxHyperlink.text_truncated`), comment cell_ref/author/text fields
+  (`XlsxComment.text_truncated`), cell string/error values
+  (`XlsxCell.value_truncated`), and cell formulas
+  (`XlsxCell.formula_truncated`). All file-controlled variable-length text
+  across the payload (including per-cell `number_format` strings)
+  additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB —
+  twice the default 32 MiB input ceiling) of cumulatively emitted UTF-8
+  text in two phases: bounded metadata first (defined names, chartsheet
+  names, unreadable-sheet names, unreadable-part names, then worksheet
+  headers, merged ranges, hyperlinks, and comments), followed by cells in
+  document order (charging value + formula + `number_format` bytes
+  atomically per cell). Generated
+  or static fields whose width is bounded by construction (`XlsxCell.ref`,
+  computed `XlsxSheet.used_range`, `XlsxCell.type`, `XlsxSheet.state`) do
+  not charge the budget. This is a logical emitted-text budget rather than
+  an exact process-RSS ceiling: interned shared strings and memoized
+  `number_format` strings are charged per referencing cell because Python
+  getters materialize a fresh `str` on each access. Any capped field or
+  budget stop sets `text_truncated: true` on the payload;
+  `entries_truncated: true` is set only when entries (or an entire sheet
+  whose header does not fit) are omitted (and omitting comments also sets
+  `XlsxSheet.comments_truncated`), never merely because a field was
+  shortened. Two-phase ordering ensures small workbook/sheet metadata
+  survives cell-text fan-out while hostile metadata stays bounded. Shared
+  strings are interned once per SST index, so a string repeated across
+  thousands of cells costs one allocation, and the cap is applied to that
+  one copy. Upstream parser loss is propagated verbatim per sheet:
+  `XlsxSheet.formulas_dropped` reports formulas the parser dropped (such as
+  a shared-formula master longer than Excel's 8,192-character limit and its
+  followers, never incremented for local `max_cell_chars` formula capping),
+  and `XlsxSheet.comments_truncated` reports upstream or local comment-list
+  omission.
+  A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
+  the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
+  is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
+  marshalling runs under the GIL, while zero is refused core-side after the
+  capability check. Every option refusal precedes engine work.
 - **`format=` is trusted, never re-sniffed** (the conversion lane's own
   precedence): `format="html"` on docx bytes is the html lane's own
   binary-input refusal; `format="docx"` on pdf bytes is the office leg's
@@ -730,15 +797,80 @@ Per-format disclosures a consumer should read before relying on the fields:
   information; `kind` alone discriminates). Table `vMerge` continue cells
   are emitted as their own cells (inside the Restart span they continue);
   a table block's own `text` is `""` (the cells carry it).
-- **xlsx values.** The value is the file's own, discriminated by `type`,
-  never coerced: `number`/`string`/`boolean`/`error`/`empty` plus `date` —
-  and `date` is ONLY the `t="d"` ISO-8601 branch: an ordinary Excel date
-  (a serial number with a date number-format) reports `number`, because
-  decoding it needs the stylesheet the raw layer only exposes behind
-  `&mut self`. Shared strings are dereferenced to their FULL text (no
-  markdown-lane 32,768-char truncation — a disclosed divergence from
-  `to_markdown`'s DoS guard). Formulas report text and cached value both,
-  labeled (`formula` + `has_cached_value`). The used range is COMPUTED
+- **xlsx values.** The value is discriminated by `type`, never
+  coerced: `number`/`string`/`boolean`/`error`/`empty` plus the temporal
+  values `date`/`datetime`/`time`/`duration`. A numeric cell whose
+  number format is a date, datetime, time, or elapsed-duration format is
+  decoded in place: the date system (`date1904`) and the stylesheet's
+  cell-level number formats are honoured (the cell's `<c s="...">` entry
+  into `cellXfs` names its format — formats carried only on `<row s="...">`
+  or `<col style="...">` without a cell `s` attribute are not inherited,
+  leaving such cells ordinary `"number"` cells with
+  `number_format_id=None`; an explicit `<numFmt>` code overrides the
+  built-in id table's temporal ids 14–22, 45–47, and the unambiguous CJK
+  locale intersection from 27–36 / 50–58 — dates 27–31, 36, 50–51, 54,
+  57–58 and times 32–33 — while locale-ambiguous ids 34, 35, 52, 53, 55,
+  56 stay ordinary numeric cells unless overridden by an explicit
+  `<numFmt>`; a cell that applies no number format of its own —
+  `numFmtId="0"` with `applyNumberFormat` false or absent — inherits its
+  named `cellStyleXfs` style one level deep, never chained further; note
+  that `office_oxide 0.1.17` exposes `apply_number_format` as a plain
+  `bool`, collapsing absent and explicit `applyNumberFormat="0"`, so an
+  explicit `applyNumberFormat="0"` paired with a non-zero `numFmtId` still
+  applies that direct format id — preserving common `openpyxl` files that
+  omit `applyNumberFormat` on direct non-zero ids — until upstream exposes
+  tri-state `applyNumberFormat`), the value is strict ISO-8601
+  (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff]`, `HH:MM:SS[.fff]`, or a
+  duration like `PT36H30M` / `-PT12H`; fractional seconds are
+  ISO-trimmed, so 120 ms renders `.12`), and the file's own serial rides
+  `raw_serial`. Calendar formats normalize by value: a date format on a
+  fractional serial emits `datetime`, while a datetime format at exact
+  midnight emits `date`. Time-only formats decode the fractional time of
+  day even on full datetime serials (wrapping a fraction that rounds up
+  to 24:00 cleanly to `00:00:00`) while preserving the full `raw_serial`.
+  Provenance rides every styled cell: `number_format_id`
+  and `number_format` (the effective `<numFmt>` code, canonical built-in
+  or workbook-declared; a locale built-in whose canonical text is not
+  carried — 27–36/50–58 — reports its `number_format_id` with
+  `number_format=None`, and size omission is reported separately on
+  `number_format_omitted`). A serial that is out of range for the format
+  — the phantom 1900-02-29, a negative date or time, a date past
+  9999-12-31, a serial past the calendar/duration magnitude guard, or a
+  non-finite `<v>` — keeps its declared `type` with `value: None`
+  and `raw_serial` set (non-finite values surface as the file states
+  them). `t="d"` cells are re-normalized to the same strict
+  ISO spelling (the raw layer's own display uses a space and drops
+  milliseconds; any trailing timezone offset is stripped as wall-clock
+  Excel semantics). Number-format classification is conservative: currency,
+  percentage, scientific, text-placeholder, and literal-suffix codes are
+  never temporal, each `positive;negative;zero` section is classified
+  separately (so `0.00;[Red]yyyy-mm-dd` decodes only the negative sign),
+  and comparison-conditioned formats, unmodelled era tokens (such as
+  `g`/`gg`/`ggg`), and fractional seconds wider than three digits
+  (`.0000`+) fall back conservatively to ordinary numeric cells rather
+  than guessing. A `formatCode` past 255 scalar values is omitted
+  (`number_format: None`, `XlsxStructure.number_format_omitted: true`) and
+  its cells stay non-temporal. When a
+  workbook's `xl/styles.xml` is malformed and fails to parse, numeric date
+  serials cannot be decoded and stay ordinary `"number"` cells with
+  `raw_serial=None` and `number_format_id=None`, and `"xl/styles.xml"` is
+  recorded in `XlsxStructure.unreadable_parts`. All file-controlled
+  variable-length text (sheet names, declared dimensions, worksheet damage
+  notices, merged-cell ranges, chartsheet, unreadable-sheet, and
+  unreadable-part names, defined names, hyperlinks, comments, cell
+  string/error values, and formulas) is bounded at the per-field cap
+  (32,768 scalar values by default — one above Excel's documented 32,767-
+  character in-cell limit; see `max_cell_chars`), with per-item truncation
+  flags (`value_truncated`, `formula_truncated`, `text_truncated`) and
+  `XlsxStructure.text_truncated`; decoded ISO-8601 temporal values
+  (serial-decoded and `t="d"`) are bounded by construction and are never
+  cut. Formulas report resolved text (including shared-formula follower
+  expansion) and cached value both, labeled (`formula` +
+  `has_cached_value`), and a cached numeric result decodes through the
+  same number-format path; if the parser dropped a shared formula
+  (`XlsxSheet.formulas_dropped`), `formula` is `None` and
+  `has_cached_value` is `False` while the cached value itself remains on
+  the cell. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
   `<dimension>` rides beside it for provenance, never as the source.
 - **html.** The node kinds are the NINE the live collector emits
@@ -866,10 +998,11 @@ pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat gap
 23.6 ms on a 9-page document, growing with document size), so this payload
 calls the crate's Rust API directly under `py.detach` instead.
 
-The bands are pinned by the heartbeat-granularity and 8-thread
-byte-identical concurrency gates in `tests/test_documents_engines.py` and
-`tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the
-lane, one 3.12 leg runs it).
+The bands are pinned by the heartbeat-granularity gates in
+`tests/test_documents_engines.py`, `tests/test_documents_structure.py`, and
+`tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the lane,
+one 3.12 leg runs it), alongside the 8-thread byte-identical concurrency gates
+in `tests/test_documents_engines.py` and `tests/test_pdf.py`.
 
 `asyncio.to_thread` is uncancellable mid-pass (the aio docstrings carry this
 too): a `wait_for` timeout returns control while the thread runs the

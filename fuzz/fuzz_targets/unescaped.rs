@@ -40,7 +40,7 @@ struct Input {
 // random bytes almost never spell escape-shaped content, so every byte is
 // folded onto {backslash, u, 0, a} (~25% backslashes) — long runs,
 // needle-shaped sequences, and adjacency all occur at real density.
-const ALPHABET: [u8; 4] = [b'\\', b'u', b'0', b'a'];
+const ALPHABET: [u8; 4] = *b"\\u0a";
 
 fn fold_dense(bytes: Vec<u8>) -> Vec<u8> {
     bytes

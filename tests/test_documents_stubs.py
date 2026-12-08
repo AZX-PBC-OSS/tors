@@ -619,7 +619,10 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "defined_names",
             "date1904",
             "unreadable_sheets",
+            "unreadable_parts",
             "entries_truncated",
+            "text_truncated",
+            "number_format_omitted",
         ],
         "XlsxSheet": [
             "name",
@@ -632,17 +635,34 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "merged_cells",
             "hyperlinks",
             "comments",
+            "formulas_dropped",
+            "comments_truncated",
+            "damage",
         ],
-        "XlsxCell": ["ref", "row", "col", "type", "value", "formula", "has_cached_value"],
+        "XlsxCell": [
+            "ref",
+            "row",
+            "col",
+            "type",
+            "value",
+            "formula",
+            "has_cached_value",
+            "raw_serial",
+            "number_format_id",
+            "number_format",
+            "value_truncated",
+            "formula_truncated",
+        ],
         "XlsxDefinedName": [
             "name",
             "value",
             "local_sheet_id",
             "local_sheet_name",
             "hidden",
+            "text_truncated",
         ],
-        "XlsxHyperlink": ["cell_ref", "href", "anchor", "tooltip"],
-        "XlsxComment": ["cell_ref", "author", "text"],
+        "XlsxHyperlink": ["cell_ref", "href", "anchor", "tooltip", "text_truncated"],
+        "XlsxComment": ["cell_ref", "author", "text", "text_truncated"],
         "HtmlStructure": ["nodes", "entries_truncated"],
         "HtmlNode": [
             "id",
@@ -697,11 +717,13 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     from documents import (
         generate_docx_structure,
         generate_html_structure,
+        generate_xlsx_shared_text,
         generate_xlsx_structure,
     )
 
     docx = document_structure(data=generate_docx_structure()).payload
     xlsx = document_structure(data=generate_xlsx_structure()).payload
+    xlsx_with_comment = document_structure(data=generate_xlsx_shared_text("hi", 1)).payload
     html = document_structure(data=generate_html_structure()).payload
     live_classes = {
         "DocumentStructure": DocumentStructure,
@@ -710,6 +732,10 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "HtmlStructure": HtmlStructure,
         "DocxBlock": type(docx.blocks[0]),
         "XlsxSheet": type(xlsx.sheets[0]),
+        "XlsxCell": type(xlsx.sheets[0].cells[0]),
+        "XlsxDefinedName": type(xlsx.defined_names[0]),
+        "XlsxHyperlink": type(xlsx.sheets[0].hyperlinks[0]),
+        "XlsxComment": type(xlsx_with_comment.sheets[0].comments[0]),
         "HtmlNode": type(html.nodes[0]),
     }
     for name, fields in field_lists.items():

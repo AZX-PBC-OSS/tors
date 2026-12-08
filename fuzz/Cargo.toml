@@ -42,6 +42,12 @@ memchr = "2.8.3"
 # target re-derives the frame itself so the oracle stays an independent
 # spelling, not a call into the code under test.
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash64", "std"] }
+# The XLSX temporal targets' ISO-8601 oracle: the same crate (and version)
+# production renders its decoded values through, so the fuzz checks parse the
+# emitted text with the calendar authority that produced it instead of
+# re-implementing ISO-8601. Same hand-synced-to-root pin discipline as
+# sha2/const-hex above.
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 
 [dependencies.tors]
 # The crates.io package is `tors-core` (the plain `tors` name is an unrelated,
@@ -447,6 +453,13 @@ bench = false
 [[bin]]
 name = "documents_nonpdf"
 path = "fuzz_targets/documents_nonpdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xlsx_temporal"
+path = "fuzz_targets/xlsx_temporal.rs"
 test = false
 doc = false
 bench = false

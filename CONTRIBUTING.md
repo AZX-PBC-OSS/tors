@@ -62,14 +62,13 @@ stale doc is treated as a defect, the same severity as a stale test.
 ## Fuzzing
 
 `fuzz/` holds `cargo-fuzz` (libFuzzer) targets for the parsing/decoding/scoring
-cores most exposed to raw adversarial input: `decode_utf8`, `decode_utf16`,
-`b64_decode`, `canon`, `html_unescape`, `fence`, `chunk_hierarchical`, `normalize`,
-`search`, `segmentation`, `diff`, `grounded`, `phonetic`, `bm25`, `tfidf`,
-`truncate_ellipsis`, `controls`, `scrub_log_text`, `json_repair`, `gfm_strip`,
-`unescaped`, `hash`, `minhash`, `random`, and `pii` (the current
-list is `fuzz/Cargo.toml`'s `[[bin]]` entries; treat that file, not this one,
-as the source of truth if the two ever disagree). These call the `*_impl.rs`
-cores directly (no pyo3 boundary, no Python interpreter needed) and check
+cores most exposed to raw adversarial input — encoding and canonicalisation,
+chunking, grounding, JSON repair, redaction, PII/secret scanning, and the
+document inspection/structure surfaces. `fuzz/Cargo.toml`'s `[[bin]]` entries are
+the source of truth for the list and the CI run lists are kept in lockstep with
+it; this paragraph deliberately does not enumerate them (a hand-copied list
+drifts). These call the `*_impl.rs` cores directly (no pyo3 boundary, no Python
+interpreter needed) and check
 crash-freedom plus a few cross-function invariants (`utf8_is_valid` must never
 disagree with `decode_utf8`'s own success/failure; a zero-cost identity return
 must never be a false positive). This is a different bug class than the
@@ -89,9 +88,21 @@ runs them without a time limit (stop with Ctrl-C). Both pass the target's
 gitignored `fuzz/corpus/<target>/` directory first (libFuzzer writes newly
 discovered units only there) and, when the target has one, the tracked
 `fuzz/seeds/<target>/` directory as a read-only corpus second: a curated seed
-is what makes a short pass reach an exact 36-byte UUID, ISO date, or IPv4 shape
-an unseeded run cannot synthesize, so add the input as a small UTF-8 file there
-rather than only relying on the campaign to find it. The `fuzz/` crate is
+is what makes a short pass reach an exact 36-byte UUID, ISO date, IPv4, or
+OOXML shape an unseeded run cannot synthesize. For raw byte-slice targets, add
+the input as a small UTF-8 file there; for typed `Arbitrary` targets such as
+`documents_nonpdf`, seeds are binary-framed for `Input<'a>` as
+`<u32 selector><u16 LE ceiling><remaining payload>` (a raw ZIP starting with
+`PK\x03\x04` dropped into `fuzz/seeds/documents_nonpdf/` has selector bytes
+`0x04034b50`, which `arbitrary` maps to variant 0 — `NonPdfFormat::Html` —
+silently testing HTML instead of XLSX). To regenerate the XLSX seed, build a
+deterministic workbook ZIP with `_xlsx_package` in `tests/documents.py`,
+prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))` (selecting
+`NonPdfFormat::Xlsx` with `ceiling == len(zip_bytes)`), write it to
+`fuzz/seeds/documents_nonpdf/xlsx_temporal_structure`, and confirm startup
+validation passes with `cargo +nightly fuzz run documents_nonpdf
+fuzz/seeds/documents_nonpdf -- -runs=0` (which runs `verify_xlsx_seed` in the
+target's `init` hook and replays the seed read-only). The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly
