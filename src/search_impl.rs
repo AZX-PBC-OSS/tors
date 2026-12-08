@@ -62,7 +62,7 @@
 //! # The compiled spelling
 //!
 //! The free functions below build their automaton (and the duplicate-id
-//! remap, or the first-value map) from the pattern list on every call:
+//! remap, and value tables) from the pattern list on every call:
 //! the right shape for a one-off call, the wrong shape for a pipeline
 //! that runs the same fixed vocabulary (a redaction list, a terminology
 //! rewrite table) over many texts or many times, where the per-call build
@@ -350,12 +350,16 @@ pub fn replace_many<'a>(
     text: &'a str,
     replacements: &[(&str, &str)],
 ) -> Result<Cow<'a, str>, ReplaceError> {
+    let Some(&(first_key, first_value)) = replacements.first() else {
+        return Ok(Cow::Borrowed(text));
+    };
+    if replacements.iter().all(|(key, _)| *key == first_key) {
+        assert!(!first_key.is_empty(), "empty pattern");
+        return scan_replace_single(text, first_key, first_value);
+    }
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
     let ac = build_leftmost(&keys)?;
     let first_id = first_id_remap(&keys);
-    if !keys.is_empty() && first_id.iter().all(|&id| id == 0) {
-        return scan_replace_single(text, keys[0], replacements[0].1);
-    }
     let values = first_values_by_id(replacements, &first_id);
     scan_replace(&ac, &first_id, &values, text)
 }
@@ -556,7 +560,7 @@ fn scan_replace<'a>(
 
 /// The length-preserving redaction spelling of [`replace_many`]: the same
 /// one-automaton leftmost-longest, non-overlapping, never-rescanned scan
-/// (the shared `replace_automaton` build, the same `find_iter(text)` walk,
+/// (the shared `build_leftmost` automaton, the same `find_iter(text)` walk,
 /// resume at each match's end, first-duplicate-wins value lookup), but each
 /// matched span is replaced by a masked value of exactly the span's
 /// character count, and every non-matching span passes through untouched in
@@ -854,7 +858,7 @@ impl CompiledPatterns {
     /// honored), and every compiled pattern must carry a value (a matched
     /// pattern with no value could never be spliced; the free spelling
     /// would simply not have that key in its automaton). Duplicate keys
-    /// in the slice spelling route first-pair-wins, `first_values`'s
+    /// in the slice spelling route first-pair-wins, `first_values_by_id`'s
     /// own rule.
     pub fn replace_values<'a>(
         &self,
@@ -894,6 +898,12 @@ impl CompiledPatterns {
     /// output over [`MAX_OUTPUT_BYTES`], or the allocator refusing the
     /// reservation — [`ReplaceError`], the free spelling's error type, so
     /// both wrappers map one set of messages to `ValueError`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` is missing an entry for any compiled pattern key
+    /// (on both the single-key and multi-key lanes). Callers should obtain
+    /// `values` from [`CompiledPatterns::replace_values`].
     pub fn replace_many<'a>(
         &self,
         text: &'a str,
@@ -901,7 +911,11 @@ impl CompiledPatterns {
     ) -> Result<Cow<'a, str>, ReplaceError> {
         if self.first_index.len() == 1 {
             let key = self.patterns[0].as_str();
-            return scan_replace_single(text, key, values[key]);
+            let value = values
+                .get(key)
+                .copied()
+                .expect("every compiled pattern key must be present in values");
+            return scan_replace_single(text, key, value);
         }
         let values = self.values_by_id(values);
         scan_replace(&self.ac, &self.first_id, &values, text)
@@ -910,10 +924,15 @@ impl CompiledPatterns {
     /// The masked replace spelling: [`replace_many_masked`]'s scan over
     /// the held automaton and the validated call-time values, routed
     /// into the first-index value table the splice reads
-    /// (`masked_values_by_id`' shape over the validated pairs; the
+    /// (`masked_values_by_id`'s shape over the validated pairs; the
     /// table is per-call like the values themselves, and the routing is
     /// the same first-index arithmetic the free spelling pays at its
     /// own seam).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` is missing an entry for any compiled pattern key.
+    /// Callers should obtain `values` from [`CompiledPatterns::replace_values`].
     pub fn replace_many_masked<'a>(
         &self,
         text: &'a str,
@@ -929,14 +948,16 @@ impl CompiledPatterns {
     }
 
     /// Route validated call-time values into the first-index space the
-    /// replace scans read. `replace_values` has already established that
-    /// every key belongs to this compiled pattern set.
-    fn values_by_id<'a>(&self, values: &HashMap<&'a str, &'a str>) -> Vec<&'a str> {
+    /// replace scans read. Panics if any compiled pattern key is absent
+    /// from `values` rather than silently substituting an empty string.
+    fn values_by_id<'v>(&self, values: &HashMap<&str, &'v str>) -> Vec<&'v str> {
         let mut by_id = vec![""; self.first_id.len()];
-        for (key, value) in values {
-            if let Some(&idx) = self.first_index.get(*key) {
-                by_id[idx] = *value;
-            }
+        for (pattern, &idx) in &self.first_index {
+            let value = values
+                .get(pattern.as_str())
+                .copied()
+                .expect("every compiled pattern key must be present in values");
+            by_id[idx] = value;
         }
         by_id
     }
@@ -1740,7 +1761,7 @@ mod tests {
     #[test]
     fn duplicate_keys_report_the_first_pairs_value_masked() {
         // Mirror of replace_many's duplicate pin: the first pair wins for
-        // the value (the shared replace_automaton remap routes the lookup),
+        // the value (the shared first_id_remap routes the lookup),
         // whatever id the automaton hands back for the duplicated key.
         assert_eq!(
             &*replace_masked(&[("cat", "dog"), ("cat", "XXXXX")], "the cat sat", '*'),
@@ -2271,5 +2292,68 @@ mod tests {
         );
         let free_err = replace_many(&text, &[("a", &value)]).unwrap_err();
         assert_eq!(err.to_string(), free_err.to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "every compiled pattern key must be present in values")]
+    fn compiled_replace_single_key_panics_on_missing_value() {
+        let cp = compiled(&["cat"]);
+        let empty = HashMap::new();
+        let _ = cp.replace_many("cat", &empty);
+    }
+
+    #[test]
+    #[should_panic(expected = "every compiled pattern key must be present in values")]
+    fn compiled_replace_multi_key_panics_on_missing_value() {
+        let cp = compiled(&["cat", "dog"]);
+        let partial = HashMap::from([("cat", "X")]);
+        let _ = cp.replace_many("cat and dog", &partial);
+    }
+
+    #[test]
+    #[should_panic(expected = "every compiled pattern key must be present in values")]
+    fn compiled_replace_masked_panics_on_missing_value() {
+        let cp = compiled(&["cat", "dog"]);
+        let partial = HashMap::from([("cat", "X")]);
+        let _ = cp.replace_many_masked("cat and dog", &partial, '*');
+    }
+
+    #[test]
+    #[should_panic(expected = "empty pattern")]
+    fn replace_many_single_empty_key_panics() {
+        let _ = replace_many("abc", &[("", "x")]);
+    }
+
+    #[test]
+    fn multi_key_replace_enforces_the_output_ceiling() {
+        // Two distinct keys force the general Aho-Corasick splice lane
+        // (`scan_replace`), exercising its size pass, ceiling refusal,
+        // and `try_reserve` splice on both free and compiled entry points.
+        let text = "ab".repeat(500);
+        let big = "x".repeat(40_000);
+        let pairs = [("a", big.as_str()), ("b", big.as_str())];
+        let expected_requested = 1_000 * big.len();
+        assert!(expected_requested > MAX_OUTPUT_BYTES);
+
+        let err = replace_many(&text, &pairs).unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::OutputOverCeiling { requested } if requested == expected_requested),
+            "unexpected error: {err}"
+        );
+
+        let cp = compiled(&["a", "b"]);
+        let values = cp.replace_values(&pairs).expect("valid multi-key map");
+        let compiled_err = cp.replace_many(&text, &values).unwrap_err();
+        assert!(
+            matches!(compiled_err, ReplaceError::OutputOverCeiling { requested } if requested == expected_requested),
+            "unexpected compiled error: {compiled_err}"
+        );
+        assert_eq!(err.to_string(), compiled_err.to_string());
+
+        // Sub-ceiling multi-key splice exercises `try_reserve` and output assembly.
+        let small = "z".repeat(64);
+        let ok = replace_many(&text, &[("a", small.as_str()), ("b", small.as_str())])
+            .expect("sub-ceiling multi-key splice must succeed");
+        assert_eq!(ok.len(), 1_000 * small.len());
     }
 }
