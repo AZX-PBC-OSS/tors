@@ -79,18 +79,29 @@ from documents import (
     generate_pdf_layout_broken_flate,
     generate_pdf_layout_broken_image,
     generate_pdf_layout_ccitt,
+    generate_pdf_layout_corrupt_xobject,
+    generate_pdf_layout_count_exceeds_kids,
     generate_pdf_layout_crop,
     generate_pdf_layout_crop_partial_span,
     generate_pdf_layout_dangling_contents,
+    generate_pdf_layout_dangling_cropbox,
+    generate_pdf_layout_dangling_mediabox,
+    generate_pdf_layout_dangling_resources,
     generate_pdf_layout_dct,
+    generate_pdf_layout_drawn_image_xobject,
     generate_pdf_layout_gradient,
     generate_pdf_layout_gradient_source,
     generate_pdf_layout_huge_image,
     generate_pdf_layout_image,
     generate_pdf_layout_indexed,
     generate_pdf_layout_jpx,
+    generate_pdf_layout_mediabox_dangling_element,
     generate_pdf_layout_missing_colorspace,
+    generate_pdf_layout_missing_mediabox,
+    generate_pdf_layout_non_stream_contents,
+    generate_pdf_layout_null_second_page,
     generate_pdf_layout_pages,
+    generate_pdf_layout_partial_contents_array,
     generate_pdf_layout_rotated,
     generate_pdf_layout_rotated_run,
     generate_pdf_layout_two_images,
@@ -3581,24 +3592,118 @@ class TestPageLayout:
         assert page.geometry is not None
         assert page.spans == [] and page.lines == [] and page.images == []
 
-    def test_t8_broken_flate_and_dangling_contents_are_empty_not_errors(self) -> None:
-        """T8's two remaining shapes, pinned (the unwrap_or_default() law
-        made permanent): a page whose /Contents declares /FlateDecode over
-        non-zlib bytes (a DECODE failure) and one whose /Contents points
-        at an object the file does not carry (a dangling ref) both answer
-        the empty shape — geometry intact, EMPTY spans/lines/images, never
-        an error — and both content surfaces (the span parse AND the line
-        walk) agree with the image walk's emptiness."""
+    def test_corrupt_content_and_resources_fail_closed(self) -> None:
+        """Single-stream broken `/FlateDecode`, non-stream `/Contents` targets,
+        and unreadable indirect `/XObject` dictionary targets fail closed with
+        ``ValueError`` carrying 0-based page-index and read-stage context
+        instead of returning empty entries. An undefined indirect
+        `/Contents 99 0 R` resolves to ``null`` inside ``pdf_oxide`` per
+        ISO 32000-1 §7.3.9, matching ``pdf_extract``."""
         for fixture in (
             generate_pdf_layout_broken_flate(),
-            generate_pdf_layout_dangling_contents(),
+            generate_pdf_layout_non_stream_contents(),
         ):
-            (page,) = page_layout(data=fixture)
-            assert page.geometry is not None, "the page box is intact"
-            assert page.geometry.width_pt == 612.0 and page.geometry.height_pt == 792.0
-            assert page.spans == [] and page.lines == [] and page.images == [], (
-                "the empty shape, never an error"
-            )
+            with pytest.raises(ValueError, match="page 0"):
+                page_layout(data=fixture)
+
+        with pytest.raises(ValueError, match=r"page 0 \(images\)"):
+            page_layout(data=generate_pdf_layout_corrupt_xobject())
+
+        dangling = generate_pdf_layout_dangling_contents()
+        assert pdf_extract(data=dangling) == ([""], "")
+        (page,) = page_layout(data=dangling)
+        assert page.geometry is not None
+        assert page.geometry.width_pt == 612.0 and page.geometry.height_pt == 792.0
+        assert page.spans == [] and page.lines == [] and page.images == []
+
+    def test_corrupt_drawn_image_xobject_pins_upstream_tolerance(self) -> None:
+        """Pins ``pdf_oxide 0.3.78``'s surviving tolerance in ``Operator::Do``
+        (``collect_handles_from_do``): intact ``/Im1 6 0 R`` yields 1 image,
+        while corrupting object 6's xref entry currently succeeds with
+        ``images == []`` so an engine upgrade that tightens it is visible."""
+        (intact,) = page_layout(data=generate_pdf_layout_drawn_image_xobject(corrupt_target=False))
+        assert len(intact.images) == 1
+        assert [span.text for span in intact.spans] == ["Valid text"]
+
+        (corrupt,) = page_layout(data=generate_pdf_layout_drawn_image_xobject(corrupt_target=True))
+        assert corrupt.images == []
+        assert [span.text for span in corrupt.spans] == ["Valid text"]
+
+    def test_upstream_engine_tolerances_pinned(self) -> None:
+        """Pins ``pdf_oxide 0.3.78``'s internal tolerances that are not
+        surfaced as errors to ``page_layout`` so an upstream upgrade that
+        hardens them makes the contract change visible:
+
+        - broken member in a ``/Contents`` array returns partial text;
+        - dangling element in ``/MediaBox [0 0 612 8 0 R]`` coerces to a
+          degenerate ``geometry=None`` entry;
+        - dangling ``/CropBox 9 0 R`` falls back to ``/MediaBox`` with
+          ``crop=None``;
+        - dangling ``/Resources 99 0 R`` falls back to default font metrics.
+        """
+        (partial,) = page_layout(data=generate_pdf_layout_partial_contents_array())
+        assert partial.geometry is not None
+        assert [span.text for span in partial.spans] == ["First part"]
+
+        (dangling_mb_elem,) = page_layout(data=generate_pdf_layout_mediabox_dangling_element())
+        assert dangling_mb_elem.geometry is None
+        assert (
+            dangling_mb_elem.spans == []
+            and dangling_mb_elem.lines == []
+            and dangling_mb_elem.images == []
+        )
+
+        (dangling_crop,) = page_layout(data=generate_pdf_layout_dangling_cropbox())
+        assert dangling_crop.geometry is not None
+        assert dangling_crop.geometry.width_pt == 612.0
+        assert dangling_crop.geometry.height_pt == 792.0
+        assert dangling_crop.geometry.crop is None
+        assert [span.text for span in dangling_crop.spans] == ["Cropped text"]
+
+        (intact_font,) = page_layout(
+            data=generate_pdf_layout(b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET")
+        )
+        (dangling_res,) = page_layout(data=generate_pdf_layout_dangling_resources())
+        assert dangling_res.geometry is not None
+        assert [span.text for span in dangling_res.spans] == ["Valid text"]
+        assert dangling_res.spans[0].font_name == "F1"
+        assert dangling_res.spans[0].bbox[2] != intact_font.spans[0].bbox[2]
+
+    def test_truncated_and_null_page_objects_fail_closed_without_poisoning_valid_selection(
+        self,
+    ) -> None:
+        """A null page object or ``/Count > /Kids`` fails closed on
+        whole-document layout (matching ``pdf_extract``), selecting only the
+        valid page via ``pages=[0]`` succeeds without inspecting the broken
+        sibling, and selecting ``pages=[1]`` reports absolute ``page 1``
+        (not selection-relative ``page 0``)."""
+        for fixture in (
+            generate_pdf_layout_null_second_page(),
+            generate_pdf_layout_count_exceeds_kids(),
+        ):
+            with pytest.raises(ValueError):
+                pdf_extract(data=fixture)
+            with pytest.raises(ValueError, match="page 1"):
+                page_layout(data=fixture)
+            with pytest.raises(ValueError, match="page 1"):
+                page_layout(data=fixture, pages=[1])
+
+            (only_zero,) = page_layout(data=fixture, pages=[0])
+            assert only_zero.page_index == 0
+            assert only_zero.geometry is not None
+            assert [span.text for span in only_zero.spans] == ["Page zero succeeds"]
+
+    def test_missing_and_dangling_mediabox_fail_closed(self) -> None:
+        """Missing ``/MediaBox`` and dangling indirect ``/MediaBox`` references
+        fail closed with ``ValueError`` carrying page-index and media-box stage
+        context (distinct from a valid degenerate ``/MediaBox [0 0 0 0]``,
+        covered via ``generate_pdf_layout_zero_mediabox``)."""
+        for fixture in (
+            generate_pdf_layout_missing_mediabox(),
+            generate_pdf_layout_dangling_mediabox(),
+        ):
+            with pytest.raises(ValueError, match=r"page 0 \(media box\)"):
+                page_layout(data=fixture)
 
     def test_t9_vertical_writing_is_measured_and_the_flag_does_not_cover_it(self) -> None:
         """T9, VERIFIED (was "known-unverified"): a WMode-1 tategaki run

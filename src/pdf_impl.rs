@@ -1968,8 +1968,9 @@ pub struct LayoutImage {
 }
 
 /// One `page_layout` entry: the page's geometry (a [`PageBox`], the same
-/// unit `page_geometry` returns — `None` where that page's box cannot be
-/// read or declares no positive extent), plus its text spans, lines, and
+/// unit `page_geometry` returns — `None` on a PDF page whose resolved extent
+/// is non-positive/non-finite, such as `/MediaBox [0 0 0 0]`, or on a
+/// no-geometry/undeclared office unit), plus its text spans, lines, and
 /// image boxes in the same render space. Output is parallel to the
 /// normalized `pages=` selection, and every entry carries `page_index`
 /// (normalization reorders; the caller maps back by it).
@@ -2103,19 +2104,43 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
 /// with `markdown_pages`' exact rule and error strings
 /// ([`normalize_selection`] / [`validate_selection_range`]), and the
 /// output is parallel to the NORMALIZED selection, every entry carrying
-/// its `page_index`. One open, three per-page engine reads
-/// (`extract_spans`/`extract_text_lines` share the cached span parse).
+/// its `page_index`. One open, six per-page engine reads
+/// (`get_page_media_box`, `get_page_visible_box`, `get_page_rotation`,
+/// `extract_spans`, `extract_text_lines`, `page_image_handles`;
+/// `extract_spans`/`extract_text_lines` share the cached span parse).
 ///
-/// Failure semantics: a page whose own box read fails — or
-/// whose declared extent is non-positive/non-finite — is an entry with
-/// `geometry: None` and EMPTY spans/lines/images (no frame to transform
-/// into: the render space is defined by the box), its siblings intact; a
-/// page whose CONTENT stream fails to parse is an entry with the
-/// geometry intact and empty lists — the engine's own drop-the-page
-/// behavior (documented at document.rs:23773 for the image walk and
-/// extract_spans_impl's content-decode arm), never an error (the
-/// empty-lists-not-errors engine law; a scanned page is the same
-/// shape). Encrypted documents fail closed at the [`open`] door check.
+/// Failure semantics: `page_layout` propagates every error `pdf_oxide`
+/// surfaces across its selected-page frame (`get_page_media_box`,
+/// `get_page_visible_box`, `get_page_rotation`), text (`extract_spans`,
+/// `extract_text_lines`), and image-handle (`page_image_handles`) reads —
+/// returning `Err(PagesError::Pdf(_))` with 0-based page-index and
+/// read-stage context instead of discarding errors into blank entries (for
+/// example, truncated or `null` page objects, `/Count > /Kids`, missing or
+/// dangling `/MediaBox` targets, unreadable indirect `/XObject` dictionary
+/// targets, or surfaced single-stream `/Contents` errors such as broken
+/// `/FlateDecode` or non-stream targets). Stage labels (e.g. `(media box)`,
+/// `(images)`) identify the failing read call rather than pinpointing the
+/// damaged object (a broken `/Contents` stream may surface under `images`).
+/// Failure is all-or-nothing across the requested selection, while unselected
+/// pages outside `pages=` are never inspected — bulk callers needing healthy
+/// pages from a partially damaged PDF can retry per page with `pages=[i]`.
+/// Valid degenerate extents (`/MediaBox [0 0 0 0]`, non-positive or
+/// non-finite) short-circuit to `Ok` with `geometry: None` and empty
+/// `spans`/`lines`/`images` before content reads run (no frame to transform
+/// into), so content corruption on a degenerate-extent page is not reported.
+/// `page_layout` can only fail closed on errors `pdf_oxide` returns:
+/// failures that `pdf_oxide` silently tolerates internally (for example,
+/// individual broken `/Contents` array members, element-level `/MediaBox`
+/// coercion, unreadable `/CropBox` fallback to `/MediaBox`, dangling or
+/// non-dictionary `/Resources`/`/Font` entries falling back to defaults or
+/// empty spans, or individual `Operator::Do` XObject misses) are not
+/// surfaced by the engine and still return partial or default results.
+/// Honest empty outputs remain `Ok`: valid blank pages, scanned/image-only
+/// pages, undefined `/Contents` indirect references (which `pdf_oxide`
+/// resolves to `null` per ISO 32000-1 §7.3.9, matching [`extract`]), and
+/// content streams whose bytes decode cleanly but carry unparseable tokens
+/// return the page's geometry with empty `spans`/`lines` (and `images` as
+/// present). Encrypted documents fail closed at the [`open`] door check.
 ///
 /// Vertical-writing limitation (against pdf_oxide 0.3.78; `rotation_degrees`
 /// does NOT cover vertical writing): a WMode-1 run — a Type0 font whose
@@ -2185,16 +2210,17 @@ fn page_layout_pass(
             selected
         }
     };
-    Ok(selected
+    selected
         .iter()
         .map(|&page| page_layout_one(&doc, page, format))
-        .collect())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(PagesError::Pdf)
 }
 
-/// Per-entry `None` shape, shared by `page_layout_one`'s four early-outs:
+/// Per-entry `None` shape for a valid page whose declared extent is
+/// degenerate (non-positive or non-finite, e.g. `/MediaBox [0 0 0 0]`):
 /// geometry `None` (no frame — the render space is defined by the box) with
-/// empty spans/lines/images, the entry's `page_index` still carried. Each
-/// caller's comment names its own trigger.
+/// empty spans/lines/images, the entry's `page_index` still carried.
 fn empty_entry(page: usize, format: &str) -> PageLayoutData {
     PageLayoutData {
         page_index: page,
@@ -2206,40 +2232,59 @@ fn empty_entry(page: usize, format: &str) -> PageLayoutData {
     }
 }
 
+/// Attach 0-based page-index and stage context to a per-page `page_layout`
+/// error while preserving `Io`, `EncryptedPdf`, and `Decode`/`InvalidPdf`
+/// without duplicating variant display prefixes.
+fn page_layout_error(page: usize, stage: &str, err: PdfError) -> PdfError {
+    match err {
+        PdfError::Io(io) => PdfError::Io(io),
+        PdfError::EncryptedPdf => PdfError::EncryptedPdf,
+        PdfError::InvalidPdf(msg) => PdfError::InvalidPdf(format!("page {page} ({stage}): {msg}")),
+        PdfError::Decode(msg) => PdfError::Decode(format!("page {page} ({stage}): {msg}")),
+        other => PdfError::InvalidPdf(format!("page {page} ({stage}): {other}")),
+    }
+}
+
 /// One page's layout ([`page_layout_pass`]'s per-page step): the box
 /// reads feed both the `PageBox` build and the transform (fetched ONCE —
-/// `PageBox` deliberately does not carry the visible-box origin); the
-/// content reads are empty-on-error (the engine law).
-fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutData {
-    // The frame: any error here (the page's own get_page walk included)
-    // yields the per-entry None rule — geometry None, no frame, so the
-    // content has no render space to be mapped into and stays empty.
-    let Ok(media) = doc.get_page_media_box(page) else {
-        return empty_entry(page, format);
-    };
-    let Ok(visible) = doc.get_page_visible_box(page) else {
-        return empty_entry(page, format);
-    };
-    let Ok(rotation) = doc.get_page_rotation(page) else {
-        return empty_entry(page, format);
-    };
+/// `PageBox` deliberately does not carry the visible-box origin). Frame
+/// and content-read errors surfaced by `pdf_oxide` fail closed with
+/// page-index and stage context; a valid page declaring a degenerate
+/// extent short-circuits to [`empty_entry`] before content reads run.
+fn page_layout_one(
+    doc: &PdfDocument,
+    page: usize,
+    format: &str,
+) -> Result<PageLayoutData, PdfError> {
+    // The frame: structural read failures (missing/null page dict, missing
+    // or dangling /MediaBox) fail closed with page context. A valid
+    // declared box with non-positive/non-finite extent short-circuits to
+    // `empty_entry` before any content reads run.
+    let media = doc
+        .get_page_media_box(page)
+        .map_err(|err| page_layout_error(page, "media box", err))?;
+    let visible = doc
+        .get_page_visible_box(page)
+        .map_err(|err| page_layout_error(page, "visible box", err))?;
+    let rotation = doc
+        .get_page_rotation(page)
+        .map_err(|err| page_layout_error(page, "rotation", err))?;
     let geometry = PageBox::from_visible_box(visible, rotation, media);
     if geometry.is_none() {
-        // A non-positive/non-finite extent: undeclarable — and the
-        // transform's frame with it.
-        return empty_entry(page, format);
+        // A valid page declaring a non-positive/non-finite extent:
+        // undeclarable — and the transform's frame with it.
+        return Ok(empty_entry(page, format));
     }
 
     // Spans. Engine-premapped ones (page_rotation_applied == the page's
     // rotation, non-zero) inverse-map through the engine's MediaBox-
     // relative transform back to raw first; everything then rides the
-    // one forward rule. A content parse failure follows the engine law:
-    // empty lists, never an error (the engine's span path returns empty on
-    // a content-stream decode failure; a stream that decodes but parses to
-    // junk yields no spans the same way).
+    // one forward rule. Errors returned by `extract_spans` propagate;
+    // `pdf_oxide 0.3.78` still tolerates certain decode errors and
+    // unparseable content-stream tokens by returning empty spans.
     let spans = doc
         .extract_spans(page)
-        .unwrap_or_default()
+        .map_err(|err| page_layout_error(page, "spans", err))?
         .iter()
         .map(|s| {
             let raw_box = (s.bbox.x, s.bbox.y, s.bbox.width, s.bbox.height);
@@ -2269,7 +2314,7 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
     // text never does) — the join law survives by construction.
     let lines = doc
         .extract_text_lines(page)
-        .unwrap_or_default()
+        .map_err(|err| page_layout_error(page, "lines", err))?
         .iter()
         .map(|l| {
             let line_mapped = rotation != 0
@@ -2301,10 +2346,13 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
 
     // Images: handles ONLY (never extract_images), ALWAYS raw user
     // space (the engine never /Rotate-maps them), so the forward rule
-    // applies directly.
+    // applies directly. Errors returned by `page_image_handles` (including
+    // unreadable indirect `/XObject` dictionary targets and surfaced
+    // content-stream reads) propagate; `pdf_oxide` still tolerates
+    // individual `Operator::Do` target misses and unparseable tokens.
     let images = doc
         .page_image_handles(page)
-        .unwrap_or_default()
+        .map_err(|err| page_layout_error(page, "images", err))?
         .iter()
         .map(|h| LayoutImage {
             bbox: map_box_forward(
@@ -2323,14 +2371,14 @@ fn page_layout_one(doc: &PdfDocument, page: usize, format: &str) -> PageLayoutDa
         })
         .collect();
 
-    PageLayoutData {
+    Ok(PageLayoutData {
         page_index: page,
         format: format.to_string(),
         geometry,
         spans,
         lines,
         images,
-    }
+    })
 }
 
 // --- page_tables (frame-coherence gate, cell-box regimes, refused marker) ---
@@ -2434,8 +2482,8 @@ pub struct PageTablesData {
     /// not "no tables" — and `tables_refused` stays false (not a per-page
     /// content judgment). On the pdf lane `tables: []` with
     /// `tables_refused: false` means "no tables / content unreadable"
-    /// (deliberately indistinguishable, like `page_layout`'s empty
-    /// lists), and `tables_refused: true` means THIS SURFACE declined a
+    /// (deliberately indistinguishable by design on this surface), and
+    /// `tables_refused: true` means THIS SURFACE declined a
     /// page whose inputs indicate possible table content.
     pub format: String,
     /// The page's declared render box (the `page_geometry` entry): `None`
@@ -3054,9 +3102,10 @@ pub struct PageImagesData {
     /// The resolved format's vocabulary name (page_layout's provenance
     /// law).
     pub format: String,
-    /// The page's declared render box (page_layout's `geometry`, same
-    /// None law: no frame → no mapped boxes — but the images are still
-    /// enumerated, their `bbox` None where no frame exists).
+    /// The page's declared render box (`None` when the box cannot be read
+    /// or declares no positive finite extent: no frame → no mapped boxes —
+    /// but the images are still enumerated, their `bbox` `None` where no
+    /// frame exists).
     pub geometry: Option<PageBox>,
     /// The page's images, paint order — the same order `page_layout`'s
     /// `images` lists (same enumeration, same transform).
@@ -3716,8 +3765,9 @@ pub struct PageCharsData {
     /// The resolved format's vocabulary name (provenance; PDF-only
     /// content — office rows carry `chars: []`).
     pub format: String,
-    /// The page's declared render box (page_layout's None law: no frame
-    /// → no mapped boxes → `chars: []`).
+    /// The page's declared render box (`None` when the box cannot be read
+    /// or declares no positive finite extent: no frame → no mapped boxes →
+    /// `chars: []`).
     pub geometry: Option<PageBox>,
     /// The page's chars, reading order (span order × in-span order).
     pub chars: Vec<TextCharBox>,
@@ -3780,11 +3830,12 @@ fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
 /// `x_measured: false` (`char_x_offsets` empty, `char_widths == [-24, -24]`)
 /// — never silently absent.
 ///
-/// Failure semantics: a page whose box read fails is `geometry: None` +
-/// `chars: []` (no frame to map into — `page_layout`'s law); a content
-/// parse failure is `chars: []`, geometry intact (the engine's
-/// empty-on-error law); `pages=` is `page_layout`'s exact rule and error
-/// strings; encrypted documents fail closed at the [`open`] door check.
+/// Failure semantics: a page whose box read fails or declares a degenerate
+/// extent is `geometry: None` + `chars: []` (no frame to map into); a
+/// content parse failure is `chars: []`, geometry intact (best-effort
+/// empty-on-error on this surface); `pages=` is `page_layout`'s exact rule
+/// and error strings; encrypted documents fail closed at the [`open`] door
+/// check.
 /// Cost is ≈ `page_layout`'s span leg (the span postprocess already runs
 /// the char extractor under the stamp).
 ///
@@ -3840,11 +3891,12 @@ fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
     }
 }
 
-/// One page's chars ([`page_text_chars_pass`]'s per-page step): the same
-/// frame reads as [`page_layout_one`] (the render space is defined by the
-/// box), the same span parse (`extract_spans`), and per span the
-/// `to_chars()` decomposition — on the raw-space clone for an
-/// engine-premapped span, each char box mapped forward through the one rule.
+/// One page's chars ([`page_text_chars_pass`]'s per-page step): reads the
+/// same page frame inputs as [`page_layout_one`] (tolerant here — returning
+/// [`empty_chars_entry`] on frame-read errors rather than failing closed),
+/// the same span parse (`extract_spans`), and per span the `to_chars()`
+/// decomposition — on the raw-space clone for an engine-premapped span,
+/// each char box mapped forward through the one rule.
 fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageCharsData {
     // The frame: any error here (the page's own get_page walk included)
     // is the per-entry None rule — no frame, so the chars have no render
@@ -5632,20 +5684,70 @@ mod tests {
         );
     }
 
-    /// Broken-Flate and dangling-`/Contents` shapes: a page whose `/Contents`
-    /// stream declares `/FlateDecode` but carries garbage (a DECODE failure),
-    /// and one whose `/Contents` points at an object that does not exist (a
-    /// dangling ref). Both follow the `unwrap_or_default()` law: geometry
-    /// intact, EMPTY spans/lines/images, never an error — and both content
-    /// surfaces (the span parse AND the line walk) consistent with the image
-    /// walk's emptiness, so no surface can resurrect a failure as data.
+    /// Overwrite object `obj_num`'s 10-byte xref offset with an out-of-bounds
+    /// offset after verifying that the slot currently holds `obj_num`'s actual
+    /// byte offset in `pdf`, so object-numbering shifts cannot silently patch
+    /// the wrong entry.
+    fn corrupt_xref_entry(pdf: &mut [u8], obj_num: usize) {
+        const CORRUPT_OFFSET: usize = 999_999;
+        assert!(
+            CORRUPT_OFFSET > pdf.len(),
+            "corrupt xref offset {CORRUPT_OFFSET} must exceed fixture length {}",
+            pdf.len()
+        );
+        let marker = format!("\n{obj_num} 0 obj\n");
+        let obj_offset = pdf
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .expect("object header must exist in fixture")
+            + 1;
+        let xref_pos = pdf
+            .windows(b"0000000000 65535 f \n".len())
+            .position(|w| w == b"0000000000 65535 f \n")
+            .expect("free xref entry 0 must exist in fixture");
+        let entry = xref_pos + obj_num * 20;
+        let expected = format!("{obj_offset:010}");
+        assert_eq!(
+            &pdf[entry..entry + 10],
+            expected.as_bytes(),
+            "xref slot for object {obj_num} must match its actual byte offset before patching"
+        );
+        let corrupt = format!("{CORRUPT_OFFSET:010}");
+        pdf[entry..entry + 10].copy_from_slice(corrupt.as_bytes());
+    }
+
+    /// Single-page fixture with Helvetica as object 4, `content` as object 5,
+    /// `xobject_entry` as the `/Resources /XObject` value, and `obj6` as
+    /// object 6 (shared by indirect `/XObject` failure and per-`Do` image
+    /// tolerance tests).
+    fn layout_xobject_page(xobject_entry: &str, content: &[u8], obj6: &[u8]) -> Vec<u8> {
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 4 0 R >> /XObject {xobject_entry} >> /Contents 5 0 R >>"
+        );
+        let stream = stream_object(b"", content);
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            page.as_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+            obj6,
+        ])
+    }
+
+    /// Broken-Flate `/Contents`, non-stream `/Contents`, and corrupt `/XObject`
+    /// dictionary references fail closed with `PagesError::Pdf` carrying
+    /// page-index context instead of masquerading as blank pages. A dangling
+    /// `/Contents` indirect ref (`99 0 R`) resolves to `Object::Null` inside
+    /// `pdf_oxide` per ISO 32000-1 §7.3.9, so `page_layout` matches `extract`
+    /// in treating it as a contentless page rather than fabricating an error.
     #[test]
-    fn t8_broken_flate_and_dangling_contents_yield_empty_lists_not_errors() {
-        // the broken-Flate stream: /Filter /FlateDecode over bytes that
-        // are not zlib (the header byte alone refuses to inflate).
+    fn layout_corrupt_content_and_resources_fail_closed() {
+        // Broken-Flate stream: /Filter /FlateDecode over non-zlib bytes.
         let junk = b"this is not zlib data, not even close";
         let broken = format!(
-            "<< /Length {} /Filter /FlateDecode >>\nstream\n{}",
+            "<< /Length {} /Filter /FlateDecode >>\nstream\n{}\nendstream",
             junk.len(),
             std::str::from_utf8(junk).unwrap()
         );
@@ -5655,26 +5757,202 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
             broken.as_bytes(),
         ]);
-        let page = &page_layout(broken_flate, None, None, "pdf").unwrap()[0];
-        assert!(page.geometry.is_some(), "the page box is intact");
+        let err = page_layout(broken_flate, None, None, "pdf").unwrap_err();
         assert!(
-            page.spans.is_empty() && page.lines.is_empty() && page.images.is_empty(),
-            "a broken-Flate /Contents is the empty shape, not an error"
+            matches!(err, PagesError::Pdf(_)),
+            "expected PagesError::Pdf on broken FlateDecode, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("page 0"),
+            "expected page-index context in error: {err}"
         );
 
-        // the dangling /Contents ref: the page dict names an object the
-        // file does not carry.
+        // Non-stream /Contents target: valid object number, wrong object type.
+        let non_stream_contents = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            b"123",
+        ]);
+        let err = page_layout(non_stream_contents, None, None, "pdf").unwrap_err();
+        assert!(
+            matches!(err, PagesError::Pdf(_)),
+            "expected PagesError::Pdf on non-stream /Contents, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("page 0"),
+            "expected page-index context in error: {err}"
+        );
+
+        // Corrupt /XObject dictionary indirect ref (xref offset past EOF): spans
+        // and lines succeed on the valid text stream, and `page_image_handles`
+        // fails closed when resolving `/XObject`.
+        let mut corrupt_xobj =
+            layout_xobject_page("6 0 R", &content_stream("Valid text"), b"<< >>");
+        corrupt_xref_entry(&mut corrupt_xobj, 6);
+        let err = page_layout(corrupt_xobj, None, None, "pdf").unwrap_err();
+        assert!(
+            matches!(err, PagesError::Pdf(_)),
+            "expected PagesError::Pdf on corrupt /XObject, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("page 0 (images)"),
+            "expected page-index and images-stage context in error: {err}"
+        );
+
+        // Undefined indirect `/Contents 99 0 R`: per ISO 32000-1 §7.3.9,
+        // `pdf_oxide` resolves missing indirect references to `null` (optional
+        // `/Contents` -> blank page), matching `extract`.
         let dangling = objects_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 99 0 R >>",
         ]);
+        let extracted = extract(dangling.clone(), None).unwrap();
+        assert_eq!(extracted.pages, vec![String::new()]);
         let page = &page_layout(dangling, None, None, "pdf").unwrap()[0];
         assert!(page.geometry.is_some(), "the page box is intact");
-        assert!(
-            page.spans.is_empty() && page.lines.is_empty() && page.images.is_empty(),
-            "a dangling /Contents ref is the empty shape, not an error"
+        assert!(page.spans.is_empty() && page.lines.is_empty() && page.images.is_empty());
+    }
+
+    /// Pins the surviving upstream `pdf_oxide 0.3.78` tolerance in
+    /// `Operator::Do` / `collect_handles_from_do`: while a corrupt indirect
+    /// `/XObject` dictionary reference fails closed above, corrupting the xref
+    /// entry of an individual drawn image XObject (`/Im1 6 0 R`) currently
+    /// returns `Ok` with `images.is_empty()`. Keeping this pinned ensures an
+    /// engine upgrade that tightens `collect_handles_from_do` makes the
+    /// contract improvement visible.
+    #[test]
+    fn layout_pins_upstream_per_do_xobject_tolerance() {
+        let intact = layout_xobject_page(
+            "<< /Im1 6 0 R >>",
+            b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET\nq 100 0 0 100 50 500 cm /Im1 Do Q",
+            &red_1x1_image(),
         );
+
+        let intact_page = &page_layout(intact.clone(), None, None, "pdf").unwrap()[0];
+        assert_eq!(
+            intact_page.images.len(),
+            1,
+            "intact /Im1 must yield 1 image"
+        );
+        assert_eq!(intact_page.spans.len(), 1);
+        assert_eq!(intact_page.spans[0].text, "Valid text");
+
+        let mut corrupt_drawn = intact;
+        corrupt_xref_entry(&mut corrupt_drawn, 6);
+        let page = &page_layout(corrupt_drawn, None, None, "pdf").unwrap()[0];
+        assert!(
+            page.images.is_empty(),
+            "pdf_oxide 0.3.78 currently tolerates per-Do XObject load failures and drops the image"
+        );
+        assert_eq!(page.spans.len(), 1);
+        assert_eq!(page.spans[0].text, "Valid text");
+    }
+
+    /// Truncated/null page objects and `/Count > /Kids` fail closed on
+    /// whole-document layout (matching `extract`), while selecting only the
+    /// valid page via `pages=` still succeeds without inspecting the broken
+    /// sibling, and selecting the broken page (`pages=[1]`) names absolute
+    /// `page 1` (never selection-relative `page 0`).
+    #[test]
+    fn layout_fails_closed_on_truncated_page_tree_and_preserves_valid_selection() {
+        let c0 = stream_object(b"", &content_stream("Page zero succeeds"));
+
+        // Page 0 is valid; page 1's target object is `null`.
+        let null_page = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+            b"null",
+        ]);
+        let err = page_layout(null_page.clone(), None, None, "pdf").unwrap_err();
+        assert!(matches!(err, PagesError::Pdf(_)), "{err:?}");
+        assert!(err.to_string().contains("page 1"), "{err}");
+
+        let err_selected = page_layout(null_page.clone(), Some(&[1]), None, "pdf").unwrap_err();
+        assert!(
+            matches!(err_selected, PagesError::Pdf(_)),
+            "{err_selected:?}"
+        );
+        assert!(
+            err_selected.to_string().contains("page 1"),
+            "{err_selected}"
+        );
+
+        let only_zero = page_layout(null_page, Some(&[0]), None, "pdf").unwrap();
+        assert_eq!(only_zero.len(), 1);
+        assert_eq!(only_zero[0].page_index, 0);
+        assert!(only_zero[0].geometry.is_some());
+        assert_eq!(only_zero[0].spans.len(), 1);
+        assert_eq!(only_zero[0].spans[0].text, "Page zero succeeds");
+
+        // `/Count 2` with only one entry in `/Kids`.
+        let count_exceeds_kids = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+        ]);
+        let err = page_layout(count_exceeds_kids.clone(), None, None, "pdf").unwrap_err();
+        assert!(matches!(err, PagesError::Pdf(_)), "{err:?}");
+        assert!(err.to_string().contains("page 1"), "{err}");
+
+        let err_selected =
+            page_layout(count_exceeds_kids.clone(), Some(&[1]), None, "pdf").unwrap_err();
+        assert!(
+            matches!(err_selected, PagesError::Pdf(_)),
+            "{err_selected:?}"
+        );
+        assert!(
+            err_selected.to_string().contains("page 1"),
+            "{err_selected}"
+        );
+
+        let only_zero = page_layout(count_exceeds_kids, Some(&[0]), None, "pdf").unwrap();
+        assert_eq!(only_zero.len(), 1);
+        assert_eq!(only_zero[0].page_index, 0);
+        assert_eq!(only_zero[0].spans[0].text, "Page zero succeeds");
+    }
+
+    /// Missing `/MediaBox` and dangling indirect `/MediaBox` references fail
+    /// closed, whereas a valid page declaring a degenerate `/MediaBox [0 0 0 0]`
+    /// still returns `geometry: None` with empty content lists.
+    #[test]
+    fn layout_fails_closed_on_missing_or_dangling_mediabox_but_keeps_degenerate_box_none() {
+        let missing_mediabox = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R >>",
+        ]);
+        let err = page_layout(missing_mediabox, None, None, "pdf").unwrap_err();
+        assert!(matches!(err, PagesError::Pdf(_)), "{err:?}");
+        assert!(err.to_string().contains("page 0 (media box)"), "{err}");
+
+        let dangling_mediabox = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox 9 0 R >>",
+        ]);
+        let err = page_layout(dangling_mediabox, None, None, "pdf").unwrap_err();
+        assert!(matches!(err, PagesError::Pdf(_)), "{err:?}");
+        assert!(err.to_string().contains("page 0 (media box)"), "{err}");
+
+        let degenerate_mediabox = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] >>",
+        ]);
+        let entries = page_layout(degenerate_mediabox, None, None, "pdf").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].page_index, 0);
+        assert!(entries[0].geometry.is_none());
+        assert!(entries[0].spans.is_empty());
+        assert!(entries[0].lines.is_empty());
+        assert!(entries[0].images.is_empty());
     }
 
     /// Artifact marking pin: a span inside a declared `/Artifact`
@@ -6374,7 +6652,7 @@ mod tests {
     /// the doc twice — render + layout — over the SAME open).
     fn page_layout_bytes(doc: PdfDocument) -> Vec<PageLayoutData> {
         (0..doc.page_count().unwrap())
-            .map(|page| page_layout_one(&doc, page, "pdf"))
+            .map(|page| page_layout_one(&doc, page, "pdf").unwrap())
             .collect()
     }
 
@@ -10415,7 +10693,7 @@ mod tests {
 
     /// Empty and selection laws: a content-parse-failure page is
     /// `chars: []` with the geometry intact; a geometry-failure page is
-    /// `chars: []` with geometry None (page_layout's law); the crop
+    /// `chars: []` with geometry None (no frame to map into); the crop
     /// never ADDS content beyond the span parse (the chars are the SAME
     /// parse the span surface serves); and the `pages=` selection laws
     /// hold byte-pinned, the encrypted door first.

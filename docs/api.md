@@ -10715,6 +10715,35 @@ byte-pinned ones `to_markdown` raises). `backend=`/`password=`/`max_bytes=`
 behave exactly as on `page_geometry`, refusal order included (a malformed
 `pages=`/`max_bytes` reports after the capability refusal).
 
+Failure semantics on PDF pages are fail-closed for every error `pdf_oxide`
+surfaces across its selected-page frame, text, and image-handle reads: errors
+returned by `pdf_oxide` (for example, truncated or `null` page objects,
+`/Count > /Kids`, missing or dangling `/MediaBox` targets, unreadable indirect
+`/XObject` dictionary targets, or surfaced single-stream `/Contents` errors
+such as broken `/FlateDecode` or non-stream targets) raise `ValueError` (or
+`OSError` on I/O errors) carrying 0-based page-index and read-stage context
+instead of discarding them into blank entries. Stage labels (e.g.
+`(media box)`, `(images)`) identify the failing read call rather than the
+damaged object, so a broken `/Contents` stream may surface under `images`.
+Failure is all-or-nothing across the requested selection while unselected
+pages outside `pages=` are never inspected, so bulk callers needing healthy
+pages from a partially damaged PDF can retry per page with `pages=[i]`.
+Valid degenerate extents (`/MediaBox [0 0 0 0]`) short-circuit to
+`geometry=None` with empty `spans`/`lines`/`images` before content reads run
+(no frame to map into), so content corruption on a degenerate-extent page is
+not reported. `page_layout` can only fail closed on errors `pdf_oxide` returns:
+failures that `pdf_oxide` silently tolerates internally (for example,
+individual broken `/Contents` array members, element-level `/MediaBox`
+coercion, unreadable `/CropBox` fallback to `/MediaBox`, dangling or
+non-dictionary `/Resources`/`/Font` entries falling back to defaults or empty
+spans, or individual `Operator::Do` XObject misses) are not surfaced by the
+engine and still return partial or default results. Honest empty outputs still
+succeed: valid blank pages, scanned/image-only pages, undefined `/Contents`
+indirect references (resolved to `null` by `pdf_oxide` per ISO 32000-1
+§7.3.9), and decoded streams containing unparseable content-stream tokens
+return the page's geometry with empty `spans`/`lines` (and `images` as
+present).
+
 ```python
 import tors.documents
 
@@ -10770,8 +10799,8 @@ more table primitives than the markdown lane's own 1500-edge bail-out;
 detection skipped) or **the unreadable path walk** (fail-closed: a failed
 `extract_paths` refuses the page rather than deciding "no rulings" from an
 input it couldn't read). FALSE for no-tables pages, for content-stream failures
-(unknowable — `tables: []` stays indistinguishable from a no-tables page, like
-`page_layout`'s empty lists), and on office rows (there `tables: []` is the
+(unknowable — `tables: []` stays indistinguishable from a no-tables page by
+design), and on office rows (there `tables: []` is the
 per-format capability statement and the entry's `format` field is the marker).
 
 The three honesty laws a table consumer must read first (full statements in
@@ -10928,7 +10957,7 @@ The char-boxes probe: per PDF page, the
 page's per-character boxes from the **cached span parse** (`extract_spans` →
 `TextSpan::to_chars()` per span — never `extract_chars`, which is raw-only and
 includes content the span path drops at the crop), a flat list in reading order.
-The join law: `"".join(c.char for c in chars if c.span_index == s)` ==
+The join law (when both surfaces serve the page): `"".join(c.char for c in chars if c.span_index == s)` ==
 `page_layout(p).spans[s].text` **exactly** (both sides iterate the same parse).
 
 The char box is the **advance box from the baseline**: `y` is the baseline (the
@@ -11608,16 +11637,20 @@ layout classes); `==` is structural (the six fields). Attributes:
 normalization reorders), `format: str` (the resolved format's vocabulary
 name — the `to_markdown` spelling, the container-aware `xls`/`xlsx` case
 included; every entry of one call carries the same name), `geometry:
-PageGeometry | None` (`None` where the unit's box cannot be read or
-declares no positive extent — then the layout lists are empty too),
+PageGeometry | None` (`None` on a PDF page whose resolved extent is
+non-positive/non-finite such as `/MediaBox [0 0 0 0]` or on a
+no-geometry/undeclared office unit — then the layout lists are empty too;
+PDF page-frame errors surfaced by `pdf_oxide` fail closed with `ValueError`),
 `spans: list[TextSpan]`, `lines: list[TextLine]` (words nested),
 `images: list[ImageBox]`.
 
 Provenance rides on the entry: `format` — not the entry's shape — tells
 you why `spans`/`lines`/`images` may be empty. An office row carries
 declared geometry with no text surfaces (no office engine exposes
-text/image boxes); a blank, scanned, or content-unparseable PDF page
-reports the same shape on the pdf lane. A consumer holding only an entry
+text/image boxes); a blank or scanned PDF page reports the same shape on the
+pdf lane (while frame, text, and image-handle errors surfaced by `pdf_oxide`
+on PDF pages fail closed with `ValueError`; see
+[`page_layout`](#torsdocumentspage_layout)). A consumer holding only an entry
 reads `entry.format` and knows which case it is.
 
 ## `tors.documents.TextSpan`

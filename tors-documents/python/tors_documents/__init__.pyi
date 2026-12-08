@@ -184,9 +184,11 @@ class PageLayout:
     @property
     def geometry(self) -> PageGeometry | None:
         """The unit's declared render box (the ``page_geometry`` entry):
-        ``None`` where the unit's box cannot be read or declares no
-        positive extent — then the layout lists are empty too (no frame,
-        no boxes)."""
+        ``None`` on a PDF page whose resolved extent is
+        non-positive/non-finite (such as ``/MediaBox [0 0 0 0]``) or on
+        a no-geometry/undeclared office unit — then the layout lists are
+        empty too (no frame, no boxes). PDF page-frame errors surfaced by
+        ``pdf_oxide`` fail closed with ``ValueError``."""
     @property
     def spans(self) -> list[TextSpan]:
         """The unit's text spans, reading order (PDF pages only; office
@@ -1130,8 +1132,37 @@ def page_layout(
     byte-pinned empty-selection and out-of-range errors) and the output
     is parallel to the NORMALIZED selection, every entry carrying
     ``page_index`` — and every malformed ``pages=``/``max_bytes``
-    refusal reports after the capability refusal. ``backend=`` is
-    ``"auto"``/``"oxide"`` — identical on
+    refusal reports after the capability refusal. On PDF pages,
+    ``page_layout`` propagates every error ``pdf_oxide`` surfaces across
+    its selected-page frame, text, and image-handle reads — raising
+    ``ValueError`` (or ``OSError`` on I/O errors) carrying 0-based
+    page-index and read-stage context instead of discarding them into
+    blank entries (for example, truncated/null page objects,
+    ``/Count > /Kids``, missing or dangling ``/MediaBox`` targets,
+    unreadable indirect ``/XObject`` dictionary targets, or surfaced
+    single-stream ``/Contents`` errors such as broken ``/FlateDecode``
+    or non-stream targets). Stage labels (e.g. ``(media box)``,
+    ``(images)``) identify the failing read call rather than the damaged
+    object (a broken ``/Contents`` stream may surface under ``images``).
+    Failure is all-or-nothing across the selection while unselected pages
+    outside ``pages=`` are not inspected, so bulk callers needing healthy
+    pages from a partially damaged PDF can retry per page with
+    ``pages=[i]``. Valid degenerate extents (``/MediaBox [0 0 0 0]``)
+    short-circuit to ``geometry=None`` with empty lists before content
+    reads run, so content corruption on a degenerate-extent page is not
+    reported. ``page_layout`` can only fail closed on errors
+    ``pdf_oxide`` returns: failures that ``pdf_oxide`` silently tolerates
+    internally (for example, individual broken ``/Contents`` array
+    members, element-level ``/MediaBox`` coercion, unreadable
+    ``/CropBox`` fallback to ``/MediaBox``, dangling or non-dictionary
+    ``/Resources``/``/Font`` entries falling back to defaults or empty
+    spans, or individual ``Operator::Do`` XObject misses) are not
+    surfaced by the engine and still return partial or default results.
+    Blank pages, scanned pages, undefined ``/Contents`` indirect refs
+    (resolved to ``null`` by ``pdf_oxide`` per ISO 32000-1 §7.3.9), and
+    decoded streams with unparseable content-stream tokens succeed with
+    geometry intact and empty lists.
+    ``backend=`` is ``"auto"``/``"oxide"`` — identical on
     this surface — while ``"anydoc"`` is refused where geometry is
     obtainable (pdf and the office families); ``password=`` unlocks an
     encrypted PDF (any other format: a clean error; an encrypted OOXML
