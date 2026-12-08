@@ -3688,22 +3688,27 @@ impl TextChar {
 /// affected payload and all sheet/range/merge/name
 /// metadata complete — a marshalling bound, never a refusal.
 ///
-/// `max_cell_chars` bounds each emitted xlsx text field (cell string/error
-/// values, cell formulas, comment text/authors, defined name/value/sheet
-/// names, and hyperlink href/anchor/tooltips), in Unicode scalar values:
-/// `None` applies the 32,768 default (Excel's own in-cell limit), a positive
-/// `int` overrides it. The cap is applied on UTF-8 codepoint boundaries with
-/// no ellipsis, reported per item in `XlsxCell.value_truncated` /
+/// `max_cell_chars` bounds each emitted file-controlled variable-length
+/// xlsx text field (worksheet names, declared dimensions, merged-cell
+/// ranges, chartsheet and unreadable-sheet names, defined name/value/sheet
+/// names, hyperlink cell_ref/href/anchor/tooltips, comment
+/// cell_ref/authors/text, cell string/error values, and cell formulas), in
+/// Unicode scalar values: `None` applies the 32,768 default (one above
+/// Excel's documented 32,767-character in-cell limit), a positive `int`
+/// overrides it. The cap is applied on UTF-8 codepoint boundaries with no
+/// ellipsis, reported per item in `XlsxCell.value_truncated` /
 /// `XlsxCell.formula_truncated` / `XlsxComment.text_truncated` /
-/// `XlsxDefinedName.text_truncated` / `XlsxHyperlink.text_truncated`; the
-/// whole payload additionally stays inside a 64 MiB cumulative emitted-text
-/// budget (metadata first, then cells; a repeated shared string is interned
-/// once and capped once), and either bound sets
-/// `XlsxStructure.text_truncated`. A `bool`/non-`int` is a
-/// `TypeError`, a non-positive value a `ValueError`, and a non-`None`
-/// value on a docx or html row a `ValueError` (the knob serves xlsx; it
-/// is never silently ignored). Both option refusals are sequenced after
-/// the capability refusal, like `max_bytes`; zero is refused core-side.
+/// `XlsxDefinedName.text_truncated` / `XlsxHyperlink.text_truncated`; all
+/// file-controlled variable-length text across the payload (including
+/// per-cell `number_format` codes) additionally stays inside a 64 MiB
+/// cumulative emitted-text budget (metadata first, then cells; a repeated
+/// shared string is interned once and capped once, and charged per
+/// referencing cell), and either bound sets `XlsxStructure.text_truncated`.
+/// A `bool`/non-`int` is a `TypeError`, a non-positive value a
+/// `ValueError`, and a non-`None` value on a docx or html row a
+/// `ValueError` (the knob serves xlsx; it is never silently ignored). Both
+/// option refusals are sequenced after the capability refusal, like
+/// `max_bytes`; zero is refused core-side.
 ///
 /// Errors: `OSError` for a missing/unreadable file — but NEVER for a
 /// call the name already refused: an explicit `format=` naming a
@@ -3905,6 +3910,9 @@ impl DocumentStructure {
                 },
             )?
             .into_any()),
+            _ => Err(PyValueError::new_err(
+                "unsupported document structure payload variant",
+            )),
         }
     }
 
@@ -3932,6 +3940,7 @@ fn structure_payload_repr(payload: &documents_impl::StructurePayload) -> String 
         documents_impl::StructurePayload::Docx(inner) => docx_structure_repr(inner),
         documents_impl::StructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
         documents_impl::StructurePayload::Html(inner) => html_structure_repr(inner),
+        _ => "UnknownStructure(...)".to_string(),
     }
 }
 
@@ -4091,13 +4100,14 @@ fn xlsx_scalar_repr(value: Option<&documents_impl::XlsxScalar>) -> String {
         // A cell's text can be thousands of characters: the repr is a
         // shape preview, so bounded exactly like the other text fields.
         Some(documents_impl::XlsxScalar::Text(text)) => text_preview_repr(text),
+        Some(_) => "<unsupported XlsxScalar>".to_string(),
     }
 }
 
 fn xlsx_hyperlink_repr(link: &documents_impl::XlsxHyperlink) -> String {
     format!(
-        "XlsxHyperlink(cell_ref={:?}, href={}, anchor={}, tooltip={}, text_truncated={})",
-        link.cell_ref,
+        "XlsxHyperlink(cell_ref={}, href={}, anchor={}, tooltip={}, text_truncated={})",
+        text_preview_repr(&link.cell_ref),
         option_text_preview_repr(link.href.as_deref()),
         option_text_preview_repr(link.anchor.as_deref()),
         option_text_preview_repr(link.tooltip.as_deref()),
@@ -4107,8 +4117,8 @@ fn xlsx_hyperlink_repr(link: &documents_impl::XlsxHyperlink) -> String {
 
 fn xlsx_comment_repr(comment: &documents_impl::XlsxComment) -> String {
     format!(
-        "XlsxComment(cell_ref={:?}, author={}, text={}, text_truncated={})",
-        comment.cell_ref,
+        "XlsxComment(cell_ref={}, author={}, text={}, text_truncated={})",
+        text_preview_repr(&comment.cell_ref),
         option_text_preview_repr(comment.author.as_deref()),
         text_preview_repr(&comment.text),
         comment.text_truncated,
@@ -4129,15 +4139,15 @@ fn xlsx_defined_name_repr(name: &documents_impl::XlsxDefinedName) -> String {
 
 fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
     format!(
-        "XlsxSheet(name={:?}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={:?}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={})",
-        sheet.name,
+        "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={})",
+        text_preview_repr(&sheet.name),
         sheet.state,
         option_str_repr(sheet.used_range.as_deref()),
-        option_str_repr(sheet.declared_dimension.as_deref()),
+        option_text_preview_repr(sheet.declared_dimension.as_deref()),
         option_match_repr(sheet.max_row),
         option_match_repr(sheet.max_col),
         structure_list_repr(&sheet.cells, xlsx_cell_repr),
-        sheet.merged_cells,
+        structure_list_repr(&sheet.merged_cells, |s| text_preview_repr(s)),
         structure_list_repr(&sheet.hyperlinks, xlsx_hyperlink_repr),
         structure_list_repr(&sheet.comments, xlsx_comment_repr),
         sheet.formulas_dropped,
@@ -4147,12 +4157,12 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
 
 fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
+        "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
-        xlsx.chartsheets,
+        structure_list_repr(&xlsx.chartsheets, |s| text_preview_repr(s)),
         structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
         xlsx.date1904,
-        xlsx.unreadable_sheets,
+        structure_list_repr(&xlsx.unreadable_sheets, |s| text_preview_repr(s)),
         xlsx.entries_truncated,
         xlsx.text_truncated,
         xlsx.number_format_omitted,
@@ -4653,7 +4663,7 @@ impl XlsxStructure {
             .collect()
     }
 
-    /// The workbook's chart/dialog sheet names.
+    /// The workbook's chart/dialog sheet names, capped at `max_cell_chars`.
     #[getter]
     fn chartsheets(&self) -> Vec<String> {
         self.inner.chartsheets.clone()
@@ -4678,22 +4688,23 @@ impl XlsxStructure {
     }
 
     /// Names of sheets whose part could not be parsed (the intact sheets
-    /// are served; the loss is on record).
+    /// are served; the loss is on record), capped at `max_cell_chars`.
     #[getter]
     fn unreadable_sheets(&self) -> Vec<String> {
         self.inner.unreadable_sheets.clone()
     }
 
     /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` or when the
-    /// cumulative 64 MiB emitted-text budget omitted cells or metadata
-    /// entries.
+    /// cumulative 64 MiB emitted-text budget omitted sheets, cells, or
+    /// metadata entries.
     #[getter]
     fn entries_truncated(&self) -> bool {
         self.inner.entries_truncated
     }
 
-    /// True when any covered text field was capped at `max_cell_chars`, or
-    /// when the cumulative text budget omitted an entry.
+    /// True when any file-controlled variable-length text field was capped
+    /// at `max_cell_chars`, or when the cumulative text budget omitted an
+    /// entry.
     #[getter]
     fn text_truncated(&self) -> bool {
         self.inner.text_truncated
@@ -4725,7 +4736,7 @@ pub struct XlsxSheet {
 
 #[pymethods]
 impl XlsxSheet {
-    /// The sheet's display name.
+    /// The sheet's display name, capped at `max_cell_chars`.
     #[getter]
     fn name(&self) -> &str {
         &self.inner.name
@@ -4744,8 +4755,8 @@ impl XlsxSheet {
         self.inner.used_range.clone()
     }
 
-    /// The declared `<dimension>` string, verbatim (provenance, never
-    /// the used range's source).
+    /// The declared `<dimension>` string, capped at `max_cell_chars`
+    /// (provenance, never the used range's source).
     #[getter]
     fn declared_dimension(&self) -> Option<String> {
         self.inner.declared_dimension.clone()
@@ -4777,7 +4788,7 @@ impl XlsxSheet {
             .collect()
     }
 
-    /// The merged ranges as ref strings.
+    /// The merged ranges as ref strings, capped at `max_cell_chars`.
     #[getter]
     fn merged_cells(&self) -> Vec<String> {
         self.inner.merged_cells.clone()
@@ -4862,9 +4873,11 @@ impl XlsxCell {
 
     /// `"number" | "string" | "boolean" | "error" | "date" |
     /// "datetime" | "time" | "duration" | "empty"`. A numeric cell whose
-    /// number format is a date, datetime, time or elapsed-duration format
-    /// is decoded to its ISO-8601 value; a serial Excel cannot represent
-    /// keeps its declared kind with `value=None` and `raw_serial` set.
+    /// cell-level number format (`<c s="...">`) is a date, datetime, time
+    /// or elapsed-duration format is decoded to its ISO-8601 value (row-
+    /// and column-carried styles on `<row s="...">` / `<col style="...">`
+    /// are not inherited); a serial Excel cannot represent keeps its
+    /// declared kind with `value=None` and `raw_serial` set.
     #[getter]
     #[pyo3(name = "type")]
     fn cell_type(&self) -> &str {
@@ -4876,25 +4889,29 @@ impl XlsxCell {
     /// cap (`value_truncated` says whether it was cut); temporal values are
     /// bounded by construction.
     #[getter]
-    fn value(&self, py: Python<'_>) -> Py<PyAny> {
+    fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.inner.value {
-            None => py.None().into_any(),
+            None => Ok(py.None().into_any()),
             Some(documents_impl::XlsxScalar::Bool(value)) => {
                 let Ok(obj) = value.into_pyobject(py);
-                obj.to_owned().into_any().unbind()
+                Ok(obj.to_owned().into_any().unbind())
             }
             Some(documents_impl::XlsxScalar::Number(value)) => {
                 let Ok(obj) = value.into_pyobject(py);
-                obj.into_any().unbind()
+                Ok(obj.into_any().unbind())
             }
             Some(documents_impl::XlsxScalar::Text(value)) => {
                 let Ok(obj) = value.as_ref().into_pyobject(py);
-                obj.into_any().unbind()
+                Ok(obj.into_any().unbind())
             }
+            Some(_) => Err(PyValueError::new_err(
+                "unsupported XLSX cell scalar variant",
+            )),
         }
     }
 
-    /// The `<f>` formula text, verbatim.
+    /// The resolved `<f>` formula text (including shared-formula follower
+    /// expansion), capped at `max_cell_chars`.
     #[getter]
     fn formula(&self) -> Option<String> {
         self.inner.formula.clone()
@@ -4914,8 +4931,11 @@ impl XlsxCell {
         self.inner.raw_serial
     }
 
-    /// The effective number-format id from the stylesheet; `None` when
-    /// unstyled or the unoverridden General format.
+    /// The effective number-format id from the cell's stylesheet entry
+    /// (`<c s="...">`, one-level `cellStyleXfs` fallback included; row- and
+    /// column-carried styles on `<row s="...">` / `<col style="...">` are
+    /// not inherited); `None` when unstyled or the unoverridden General
+    /// format.
     #[getter]
     fn number_format_id(&self) -> Option<u32> {
         self.inner.number_format_id
@@ -4961,13 +4981,13 @@ pub struct XlsxDefinedName {
 
 #[pymethods]
 impl XlsxDefinedName {
-    /// The name.
+    /// The name, capped at `max_cell_chars`.
     #[getter]
     fn name(&self) -> &str {
         &self.inner.name
     }
 
-    /// The formula/reference value, verbatim.
+    /// The formula/reference value, capped at `max_cell_chars`.
     #[getter]
     fn value(&self) -> &str {
         &self.inner.value
@@ -4982,7 +5002,7 @@ impl XlsxDefinedName {
     }
 
     /// That sheet's display name, resolved from the workbook's sheet
-    /// list when in range.
+    /// list when in range, capped at `max_cell_chars`.
     #[getter]
     fn local_sheet_name(&self) -> Option<String> {
         self.inner.local_sheet_name.clone()
@@ -5019,31 +5039,32 @@ pub struct XlsxHyperlink {
 
 #[pymethods]
 impl XlsxHyperlink {
-    /// The cell the link sits on.
+    /// The cell the link sits on, capped at `max_cell_chars`.
     #[getter]
     fn cell_ref(&self) -> &str {
         &self.inner.cell_ref
     }
 
-    /// The external URL; `None` for an internal location.
+    /// The external URL, capped at `max_cell_chars`; `None` for an internal
+    /// location.
     #[getter]
     fn href(&self) -> Option<String> {
         self.inner.href.clone()
     }
 
-    /// The internal location; `None` for a URL.
+    /// The internal location, capped at `max_cell_chars`; `None` for a URL.
     #[getter]
     fn anchor(&self) -> Option<String> {
         self.inner.anchor.clone()
     }
 
-    /// The tooltip, when declared.
+    /// The tooltip, capped at `max_cell_chars`, when declared.
     #[getter]
     fn tooltip(&self) -> Option<String> {
         self.inner.tooltip.clone()
     }
 
-    /// True when `href`, `anchor`, or `tooltip` was capped at
+    /// True when `cell_ref`, `href`, `anchor`, or `tooltip` was capped at
     /// `max_cell_chars`.
     #[getter]
     fn text_truncated(&self) -> bool {
@@ -5068,25 +5089,27 @@ pub struct XlsxComment {
 
 #[pymethods]
 impl XlsxComment {
-    /// The cell the comment is attached to.
+    /// The cell the comment is attached to, capped at `max_cell_chars`.
     #[getter]
     fn cell_ref(&self) -> &str {
         &self.inner.cell_ref
     }
 
-    /// The comment's author, when the part names one.
+    /// The comment's author, capped at `max_cell_chars`, when the part
+    /// names one.
     #[getter]
     fn author(&self) -> Option<String> {
         self.inner.author.clone()
     }
 
-    /// The comment's text.
+    /// The comment's text, capped at `max_cell_chars`.
     #[getter]
     fn text(&self) -> &str {
         &self.inner.text
     }
 
-    /// True when `author` or `text` was capped at `max_cell_chars`.
+    /// True when `cell_ref`, `author`, or `text` was capped at
+    /// `max_cell_chars`.
     #[getter]
     fn text_truncated(&self) -> bool {
         self.inner.text_truncated

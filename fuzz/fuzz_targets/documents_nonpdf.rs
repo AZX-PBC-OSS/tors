@@ -327,10 +327,12 @@ fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
 }
 
 /// The XLSX structure payload's contract on whatever workbook the bytes happen
-/// to make: a closed cell-kind vocabulary, every covered text field capped at
-/// `DEFAULT_XLSX_CELL_CHARS`, cumulative emitted text (defined names,
-/// hyperlinks, comments, cell values, and formulas) inside
-/// `MAX_XLSX_STRUCTURE_TEXT_BYTES`, number formats inside their cap, a raw
+/// to make: a closed cell-kind vocabulary, every file-controlled
+/// variable-length text field capped at `DEFAULT_XLSX_CELL_CHARS` (and
+/// `number_format` at `MAX_XLSX_NUMBER_FORMAT_CHARS`), cumulative emitted text
+/// across defined names, chartsheet/unreadable-sheet names, sheet headers,
+/// merged ranges, hyperlinks, comments, cell values, cell formulas, and
+/// per-cell number formats inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`, a raw
 /// serial only on a numeric temporal cell, and every temporal value strict
 /// ISO-8601.
 fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
@@ -346,8 +348,23 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
         any_item_truncated |= dn.text_truncated;
     }
 
+    for chartsheet in &xlsx.chartsheets {
+        charge_bounded_field(chartsheet, "xlsx.chartsheets", &mut text_bytes);
+    }
+    for unreadable in &xlsx.unreadable_sheets {
+        charge_bounded_field(unreadable, "xlsx.unreadable_sheets", &mut text_bytes);
+    }
+
     for sheet in &xlsx.sheets {
+        charge_bounded_field(&sheet.name, "sheet.name", &mut text_bytes);
+        if let Some(dim) = &sheet.declared_dimension {
+            charge_bounded_field(dim, "sheet.declared_dimension", &mut text_bytes);
+        }
+        for merged in &sheet.merged_cells {
+            charge_bounded_field(merged, "sheet.merged_cells", &mut text_bytes);
+        }
         for link in &sheet.hyperlinks {
+            charge_bounded_field(&link.cell_ref, "hyperlink.cell_ref", &mut text_bytes);
             if let Some(href) = &link.href {
                 charge_bounded_field(href, "hyperlink.href", &mut text_bytes);
             }
@@ -360,6 +377,7 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
             any_item_truncated |= link.text_truncated;
         }
         for comment in &sheet.comments {
+            charge_bounded_field(&comment.cell_ref, "comment.cell_ref", &mut text_bytes);
             if let Some(author) = &comment.author {
                 charge_bounded_field(author, "comment.author", &mut text_bytes);
             }
@@ -388,6 +406,7 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
                     format.chars().count() <= MAX_XLSX_NUMBER_FORMAT_CHARS,
                     "number format over the cap reached the payload"
                 );
+                text_bytes = text_bytes.saturating_add(format.len());
             }
             if let Some(XlsxScalar::Text(text)) = &cell.value {
                 charge_bounded_field(text, "cell.value", &mut text_bytes);

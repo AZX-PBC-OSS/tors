@@ -1510,7 +1510,7 @@ class XlsxStructure:
     @property
     def chartsheets(self) -> list[str]:
         """The workbook's chart/dialog sheet names (kind-tagged entries
-        with no cells in the raw layer's list)."""
+        with no cells in the raw layer's list), capped at ``max_cell_chars``."""
     @property
     def defined_names(self) -> list[XlsxDefinedName]:
         """The workbook-level defined names."""
@@ -1520,16 +1520,17 @@ class XlsxStructure:
     @property
     def unreadable_sheets(self) -> list[str]:
         """Names of sheets whose part could not be parsed (the intact
-        sheets are served; the loss is on record)."""
+        sheets are served; the loss is on record), capped at ``max_cell_chars``."""
     @property
     def entries_truncated(self) -> bool:
         """True when emission stopped at ``MAX_STRUCTURE_ENTRIES`` or when
-        the cumulative 64 MiB emitted-text budget omitted cells or metadata
-        entries."""
+        the cumulative 64 MiB emitted-text budget omitted sheets, cells, or
+        metadata entries."""
     @property
     def text_truncated(self) -> bool:
-        """True when any covered text field was capped at ``max_cell_chars``,
-        or when the cumulative text budget omitted an entry."""
+        """True when any file-controlled variable-length text field was
+        capped at ``max_cell_chars``, or when the cumulative text budget
+        omitted an entry."""
     @property
     def number_format_omitted(self) -> bool:
         """True when a number format's code exceeded 255 scalar values
@@ -1540,7 +1541,7 @@ class XlsxSheet:
     """One xlsx worksheet; ``==`` is structural (all twelve fields)."""
     @property
     def name(self) -> str:
-        """The sheet's display name."""
+        """The sheet's display name, capped at ``max_cell_chars``."""
     @property
     def state(self) -> str:
         """``"visible" | "hidden" | "veryHidden"``."""
@@ -1553,8 +1554,8 @@ class XlsxSheet:
         cells."""
     @property
     def declared_dimension(self) -> str | None:
-        """The declared ``<dimension>`` string, verbatim (provenance,
-        never the used range's source)."""
+        """The declared ``<dimension>`` string, capped at ``max_cell_chars``
+        (provenance, never the used range's source)."""
     @property
     def max_row(self) -> int | None:
         """The used range's max row index, 0-based; ``None`` for an
@@ -1567,7 +1568,8 @@ class XlsxSheet:
         """The present cells, row-major, sparse."""
     @property
     def merged_cells(self) -> list[str]:
-        """The merged ranges as ref strings ("B2:C3"), verbatim."""
+        """The merged ranges as ref strings ("B2:C3"), capped at
+        ``max_cell_chars``."""
     @property
     def hyperlinks(self) -> list[XlsxHyperlink]:
         """The sheet's hyperlinks, part order."""
@@ -1601,8 +1603,10 @@ class XlsxCell:
     def type(self) -> str:
         """``"number" | "string" | "boolean" | "error" | "date" |
         "datetime" | "time" | "duration" | "empty"``. A numeric cell
-        whose number format is a date, datetime, time or elapsed-duration
-        format is decoded to a strict ISO-8601 value; an out-of-range,
+        whose cell-level number format (``<c s="...">``) is a date,
+        datetime, time or elapsed-duration format is decoded to a strict
+        ISO-8601 value (row- and column-carried styles on ``<row s="...">``
+        and ``<col style="...">`` are not inherited); an out-of-range,
         phantom 1900-02-29, negative calendar/time, or non-finite serial
         keeps its declared kind with ``value=None`` and ``raw_serial``
         set."""
@@ -1635,9 +1639,11 @@ class XlsxCell:
         ``None`` everywhere else."""
     @property
     def number_format_id(self) -> int | None:
-        """The effective number-format id from the stylesheet (one-level
-        ``cellStyleXfs`` fallback included); ``None`` when unstyled or the
-        unoverridden General format."""
+        """The effective number-format id from the cell's stylesheet entry
+        (``<c s="...">``, one-level ``cellStyleXfs`` fallback included;
+        row- and column-carried styles on ``<row s="...">`` and
+        ``<col style="...">`` are not inherited); ``None`` when unstyled
+        or the unoverridden General format."""
     @property
     def number_format(self) -> str | None:
         """The effective number-format code (canonical built-in or
@@ -1685,7 +1691,7 @@ class XlsxHyperlink:
     fields)."""
     @property
     def cell_ref(self) -> str:
-        """The cell the link sits on."""
+        """The cell the link sits on, capped at ``max_cell_chars``."""
     @property
     def href(self) -> str | None:
         """The external URL, capped at ``max_cell_chars``; ``None`` for an
@@ -1699,14 +1705,15 @@ class XlsxHyperlink:
         """The tooltip, capped at ``max_cell_chars``, when declared."""
     @property
     def text_truncated(self) -> bool:
-        """True when ``href``, ``anchor``, or ``tooltip`` was capped at
-        ``max_cell_chars``."""
+        """True when ``cell_ref``, ``href``, ``anchor``, or ``tooltip`` was
+        capped at ``max_cell_chars``."""
 
 class XlsxComment:
     """One xlsx cell comment; ``==`` is structural (all four fields)."""
     @property
     def cell_ref(self) -> str:
-        """The cell the comment is attached to."""
+        """The cell the comment is attached to, capped at
+        ``max_cell_chars``."""
     @property
     def author(self) -> str | None:
         """The comment's author, capped at ``max_cell_chars``, when the
@@ -1716,7 +1723,7 @@ class XlsxComment:
         """The comment's text, capped at ``max_cell_chars``."""
     @property
     def text_truncated(self) -> bool:
-        """True when ``author`` or ``text`` was capped at
+        """True when ``cell_ref``, ``author``, or ``text`` was capped at
         ``max_cell_chars``."""
 
 class HtmlStructure:
@@ -1890,12 +1897,16 @@ def document_structure(
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
     cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. ``max_cell_chars=`` bounds each emitted xlsx text
-    field (cell values, formulas, comments, defined names, and hyperlinks)
-    in Unicode scalar values (``None`` applies the 32,768 default), and
-    the whole payload also stays inside a 64 MiB cumulative emitted-text
-    budget; capped items report their truncation flag and either bound
-    sets ``text_truncated`` on the payload. A non-``None``
-    cap on docx/html is a ``ValueError``. A number-format code past 255
-    scalar values is omitted, reported on ``number_format_omitted``. The
-    whole read+resolve+structure pass runs GIL-free."""
+    never refusing. ``max_cell_chars=`` bounds each emitted file-controlled
+    variable-length xlsx text field (worksheet names, declared dimensions,
+    merged-cell ranges, chartsheet and unreadable-sheet names, defined
+    names, hyperlinks, comments, cell values, and formulas) in Unicode
+    scalar values (``None`` applies the 32,768 default), and all
+    file-controlled variable-length text across the payload (including
+    per-cell ``number_format`` strings) also stays inside a 64 MiB
+    cumulative emitted-text budget; capped items report their truncation
+    flag and either bound sets ``text_truncated`` on the payload. A
+    non-``None`` cap on docx/html is a ``ValueError``. A number-format code
+    past 255 scalar values is omitted, reported on
+    ``number_format_omitted``. The whole read+resolve+structure pass runs
+    GIL-free."""
