@@ -31,6 +31,7 @@ import asyncio
 import random
 import threading
 import zipfile
+from enum import StrEnum
 from pathlib import Path
 
 import pytest
@@ -1610,6 +1611,30 @@ class TestPayloadAdversarialSurface:
         assert resolved == "pdf"
         assert payload.sniff(ENGINES_CORPUS["pdf"]) is payload.Format.PDF
         assert payload.sniff(b"plain text, no markers") is None
+
+    @pytest.mark.parametrize("enum_name", ["Backend", "Format", "PageKind"])
+    def test_documents_enums_are_strenums_whose_str_is_member_value(
+        self,
+        enum_name: str,
+    ) -> None:
+        """Backend, Format, and PageKind inherit StrEnum so str() and f-string
+        formatting return the member's string value instead of 'EnumName.MEMBER'."""
+        import tors_documents as payload
+
+        import tors.documents as shim
+
+        cls = getattr(payload, enum_name)
+        assert getattr(shim, enum_name) is cls
+        assert issubclass(cls, StrEnum)
+        assert issubclass(cls, str)
+        members = list(cls)
+        assert members
+        for member in members:
+            assert isinstance(member, str)
+            assert str(member) == member.value
+            assert f"{member}" == member.value
+            assert member == member.value
+            assert cls(member.value) is member
 
     def test_aio_returns_the_typed_surface_and_sniff_stays_sync_only(self, tmp_path: Path) -> None:
         """aio parity: the async spellings wrap the typed wrappers, so

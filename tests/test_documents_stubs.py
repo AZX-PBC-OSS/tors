@@ -50,6 +50,16 @@ import pytest
 
 try:
     import tors_documents
+except ModuleNotFoundError as exc:  # pragma: no cover - the source-checkout alternative
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "documents payload not built: the stub guard compares its stubs to its "
+            "live surface (uv sync --reinstall-package tors-documents, or maturin "
+            "develop in tors-documents/) — there is nothing to validate",
+            allow_module_level=True,
+        )
+    raise
+else:
     from tors_documents import (
         Cell,
         DocumentStructure,
@@ -69,13 +79,6 @@ try:
         page_geometry,
     )
     from tors_documents import aio as payload_aio
-except ImportError:  # pragma: no cover - the source-checkout alternative
-    pytest.skip(
-        "documents payload not built: the stub guard compares its stubs to its "
-        "live surface (uv sync --reinstall-package tors-documents, or maturin "
-        "develop in tors-documents/) — there is nothing to validate",
-        allow_module_level=True,
-    )
 
 _ROOT = Path(__file__).resolve().parent.parent
 _PAYLOAD_STUB = _ROOT / "tors-documents" / "python" / "tors_documents" / "__init__.pyi"

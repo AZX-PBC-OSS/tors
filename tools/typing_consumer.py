@@ -10,6 +10,7 @@ default-value drift is caught — a type checker cannot see a default's value)."
 from __future__ import annotations
 
 import asyncio
+from enum import StrEnum
 from pathlib import Path
 
 import tors
@@ -80,6 +81,18 @@ assert sniffed == "pdf"
 
 backend: tors.documents.Backend = tors.documents.Backend.OXIDE
 assert backend == "oxide"
+
+# Backend, Format, and PageKind are StrEnums assignable to both StrEnum and str,
+# with str() and f-string formatting yielding the member value.
+enum_backend: StrEnum = tors.documents.Backend.OXIDE
+enum_format: StrEnum = tors.documents.Format.DOCX
+enum_page_kind: StrEnum = tors.documents.PageKind.TEXT
+str_backend: str = tors.documents.Backend.OXIDE
+str_format: str = tors.documents.Format.DOCX
+str_page_kind: str = tors.documents.PageKind.TEXT
+assert (str(enum_backend), f"{enum_backend}", str_backend) == ("oxide", "oxide", "oxide")
+assert (str(enum_format), f"{enum_format}", str_format) == ("docx", "docx", "docx")
+assert (str(enum_page_kind), f"{enum_page_kind}", str_page_kind) == ("text", "text", "text")
 
 # The HTML ingestion surface (sync and async): the same integrator spellings
 # the docs show, typed through the shim's stubs. The outputs asserted here

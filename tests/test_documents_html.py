@@ -67,16 +67,19 @@ import pytest
 
 try:  # the payload wheel (tors[documents])
     import tors_documents
+except ModuleNotFoundError as exc:  # pragma: no cover - the source-checkout alternative
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "the documents payload is not installed (pip install tors[documents])",
+            allow_module_level=True,
+        )
+    raise
+else:
     from tors_documents import aio as payload_aio
     from tors_documents import html_extract, html_title, to_markdown, to_text
 
     import tors.documents as documents
     from tors.documents import aio as shim_aio
-except ImportError:  # pragma: no cover - the source-checkout alternative
-    pytest.skip(
-        "the documents payload is not installed (pip install tors[documents])",
-        allow_module_level=True,
-    )
 
 from documents import ENGINES_CORPUS
 

@@ -875,9 +875,10 @@ class TestMsgFixtureContainerShape:
 
 
 def _heartbeat_message() -> bytes:
-    """A ~1.5 MiB HTML body: the conversion's wall is tens of heartbeat
-    ticks, so a GIL-held pass would show up in the loop's gap."""
-    return MsgBuilder().string(0x0037, "Heartbeat").binary(0x1013, HTML_PARAGRAPH * 24_000).build()
+    """A ~10 MiB HTML body (below the 16 MiB body cap): the conversion's wall
+    is well above the 33 ms ping-ratio floor on fast runners, so a 10 ms
+    heartbeat clears the 30% ratio budget while a GIL-held pass still fails."""
+    return MsgBuilder().string(0x0037, "Heartbeat").binary(0x1013, HTML_PARAGRAPH * 160_000).build()
 
 
 def _dense_structure_message() -> bytes:
