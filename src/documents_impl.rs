@@ -7,7 +7,7 @@
 //!
 //! # Engine routing, and why exactly this split
 //!
-//! Four engines, chosen per family by head-to-head measurement (over
+//! Five engines, chosen per family by head-to-head measurement (over
 //! hand-built deterministic fixtures: two-column and link-annotation PDFs,
 //! style-bearing docx with numbering/hyperlink/table, pptx with speaker
 //! notes, odt, csv, a polluted-head HTML page, plus the `tests/documents.py`
@@ -41,6 +41,12 @@
 //!   `&`-escaping) against the heading/list losses above: a documented
 //!   alternative, never the default. `backend="oxide"` on any other format
 //!   is an error, never a silent fallback.
+//! - **Outlook `.msg` → this crate's own `msg_impl`.** No third-party
+//!   engine in the tree reads MS-OXMSG, and a `.msg` shares the OLE magic
+//!   with the legacy office containers, so the lane is the bounded CFB/MAPI
+//!   engine: guarded container open, codepage/UTF-16LE property decoding,
+//!   and the bounded LZFu/MELA RTF decompressor. Forced `backend="oxide"`/
+//!   `"anydoc"` is a capability refusal there, never a silent fallback.
 //!
 //! The backend is caller-selectable where engines overlap:
 //! `Backend::Auto` routes by the table above; `Backend::Oxide` and
@@ -52,7 +58,8 @@
 //! An explicit format name (extension spelling, no dot, case-insensitive:
 //! anydoc's `Format::from_extension` vocabulary plus `html`/`htm`/`xhtml`
 //! and `tsv`, HTML's and the delimiter-separated family's name-only
-//! spellings) beats everything. Without one, the format is sniffed from
+//! spellings, plus `msg`, the engine this crate ships itself) beats
+//! everything. Without one, the format is sniffed from
 //! the bytes' content markers (PDF header, RTF open group, OLE stream
 //! names, ZIP mimetype, HTML document marker) with the input name's
 //! extension as the last resort for signature-less formats (CSV): the
@@ -74,7 +81,10 @@
 //! keeps the markdown converter's reading-order blocks). The entity policy
 //! is per-engine: anydoc HTML-escapes `&` in its markdown, so its output is
 //! un-escaped; pdf_oxide, office_oxide, and html-to-markdown-rs emit text
-//! literally, so theirs is passed through untouched.
+//! literally, so theirs is passed through untouched. A message's header
+//! keeps a separate literal-text form so Markdown punctuation in untrusted
+//! header values is not interpreted by the strip pass. A plain `.msg` body
+//! is likewise already literal text and bypasses Markdown stripping.
 //!
 //! # Page subsets
 //!
@@ -116,6 +126,7 @@ use memchr::memchr;
 
 use crate::documents_impl::DocumentError::{Convert, Io};
 use crate::gfm_strip_impl;
+use crate::msg_impl;
 use crate::pdf_impl;
 use crate::xlsx_temporal;
 
@@ -160,6 +171,7 @@ fn engine_name(engine: Engine) -> &'static str {
         Engine::OfficeOxide => "office_oxide",
         Engine::Anydoc => "anydoc",
         Engine::Html2Md => "html-to-markdown-rs",
+        Engine::Msg => "msg",
     }
 }
 
@@ -176,11 +188,12 @@ fn render_size(size: usize) -> String {
 }
 
 /// The working-format vocabulary: anydoc's `Format` (which also names the
-/// OOXML container variants: `docm`/`xlsm`/`xlsb`/`ppsx` map onto these)
-/// plus HTML: XHTML included, it being HTML's XML serialization on the
-/// same engine, which no anydoc parser reads and the lane's own engine
-/// serves. The names are the `format=`/`Format::from_extension` vocabulary
-/// and the spelling the resolved format is reported back as.
+/// OOXML container variants: `docm`/`xlsm`/`xlsb`/`ppsx` map onto these),
+/// plus HTML (XHTML included: it is HTML's XML serialization on the same
+/// engine, which no anydoc parser reads and the lane's own engine serves)
+/// and Outlook `.msg` (the crate's own MS-OXMSG engine). The names are the
+/// `format=`/`Format::from_extension` vocabulary and the spelling the
+/// resolved format is reported back as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Pdf,
@@ -196,6 +209,7 @@ pub enum Kind {
     Odp,
     Epub,
     Csv,
+    Msg,
 }
 
 impl Kind {
@@ -214,6 +228,7 @@ impl Kind {
             Kind::Odp => "odp",
             Kind::Epub => "epub",
             Kind::Csv => "csv",
+            Kind::Msg => "msg",
         }
     }
 
@@ -237,6 +252,11 @@ impl Kind {
         }
         if spelled.eq_ignore_ascii_case("tsv") {
             return Some(Kind::Csv);
+        }
+        // anydoc has no .msg reader, so the vocabulary names it here; the
+        // engine is this crate's own (see `msg_impl`).
+        if spelled.eq_ignore_ascii_case("msg") {
+            return Some(Kind::Msg);
         }
         Format::from_extension(spelled).map(Kind::from_anydoc)
     }
@@ -275,6 +295,9 @@ impl Kind {
             // unreachable by construction: engine_for only routes Html to
             // the HTML engine, which never touches anydoc.
             Kind::Html => Format::Csv,
+            // unreachable by construction: message_markdown calls anydoc
+            // directly for RTF bodies rather than routing Kind::Msg here.
+            Kind::Msg => Format::Csv,
         }
     }
 }
@@ -310,7 +333,7 @@ pub enum DocumentError {
     UnknownFormat(String),
     /// The forced backend cannot read this format (`Backend::Oxide` on
     /// anything but PDF and the OOXML/legacy office family;
-    /// `Backend::Anydoc` on HTML).
+    /// `Backend::Anydoc` on HTML and MSG).
     UnsupportedBackend {
         format: &'static str,
         backend: &'static str,
@@ -389,12 +412,23 @@ enum Engine {
     OfficeOxide,
     Anydoc,
     Html2Md,
+    Msg,
 }
 
 fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
     match (kind, backend) {
         (Kind::Pdf, Backend::Auto) | (Kind::Pdf, Backend::Oxide) => Ok(Engine::PdfOxide),
         (Kind::Pdf, Backend::Anydoc) => Ok(Engine::Anydoc),
+        (Kind::Msg, Backend::Auto) => Ok(Engine::Msg),
+        // The .msg lane is this crate's own: neither third-party engine
+        // reads MS-OXMSG, so a forced backend is a capability refusal, never
+        // a silent fall-back to the msg engine.
+        (Kind::Msg, Backend::Oxide) | (Kind::Msg, Backend::Anydoc) => {
+            Err(DocumentError::UnsupportedBackend {
+                format: "msg",
+                backend: backend_name(backend),
+            })
+        }
         (Kind::Html, Backend::Auto) => Ok(Engine::Html2Md),
         (Kind::Html, Backend::Oxide) | (Kind::Html, Backend::Anydoc) => {
             Err(DocumentError::UnsupportedBackend {
@@ -523,7 +557,7 @@ impl PageGeometry {
 /// - `anydoc` is refused exactly where geometry is obtainable on a lane
 ///   the caller excluded — the pdf row and the office row — with the
 ///   format-aware capability refusal ([`anydoc_capability_refusal`]).
-/// - The no-geometry row (html/csv/rtf/epub/odt/ods/odp) runs NO engine
+/// - The no-geometry row (html/csv/rtf/epub/odt/ods/odp/msg) runs NO engine
 ///   and refuses NO backend: the answer is the backend-independent
 ///   single `[None]` entry (unit = whole document, single-flow). This is
 ///   a deliberate divergence from conversion routing's `UnsupportedBackend`
@@ -562,7 +596,14 @@ fn geometry_engine(
             Ok(Some(Engine::OfficeOxide))
         }
         (
-            Kind::Html | Kind::Rtf | Kind::Odt | Kind::Ods | Kind::Odp | Kind::Epub | Kind::Csv,
+            Kind::Html
+            | Kind::Rtf
+            | Kind::Odt
+            | Kind::Ods
+            | Kind::Odp
+            | Kind::Epub
+            | Kind::Csv
+            | Kind::Msg,
             _,
         ) => Ok(None),
     }
@@ -579,8 +620,8 @@ const PDF_GEOMETRY_CAPABILITY: &str = "the declared page-box geometry (no per-pa
 const OFFICE_GEOMETRY_CAPABILITY: &str = "page geometry";
 
 /// The document-engine lanes' default input ceiling: 32 MiB, applied to
-/// the two lanes that amplify their input into resident memory: anydoc
-/// and office_oxide. anydoc amplifies at a measured ~146× worst case on
+/// the metered lanes that hold or amplify their input in resident memory.
+/// anydoc amplifies at a measured ~146× worst case on
 /// adversarial delimiter formats (this box: a 24 MiB csv of
 /// 1,258,291 rows × 10 one-char cells peaked at 3.42 GiB RSS through
 /// to_text in 6.4 s, and a 12 MiB one at 1.73 GiB in 3.1 s: the
@@ -611,7 +652,11 @@ const OFFICE_GEOMETRY_CAPABILITY: &str = "page geometry";
 /// metered like the others: its converter holds the whole input and output
 /// in memory at once, measured at ~23x input peak RSS (a 48 MiB doctype
 /// HTML peaked at 1118 MiB), so it gets the same input-side bound as the
-/// lanes that amplify by delimiter or container.
+/// lanes that amplify by delimiter or container. The `.msg` lane is
+/// metered too: its container/MAPI parse holds the document, the property
+/// table, and the selected body in memory, each already bounded by the
+/// engine's own stream caps, so the same 32 MiB input-side default applies
+/// (and the binding's `max_bytes=` binds it pre-read).
 pub const DEFAULT_ANYDOC_INPUT_LIMIT: usize = 32 * 1024 * 1024;
 
 /// The oxide lane's total-decompression ceiling: 512 MiB, the most one
@@ -705,8 +750,10 @@ pub struct ConvertOptions<'a> {
     /// (~146× RSS worst case on adversarial delimiter formats: a 24 MiB
     /// csv → 3.42 GiB peak, a 12 MiB one → 1.73 GiB),
     /// office_oxide (a 399 KiB zip-bombed docx with a 400 MiB part →
-    /// 1.58 GiB peak on that lane, same date), and HTML (~23× input:
-    /// a 48 MiB doctype HTML → 1118 MiB peak, measured 2026-09-14).
+    /// 1.58 GiB peak on that lane, same date), HTML (~23× input:
+    /// a 48 MiB doctype HTML → 1118 MiB peak, measured 2026-09-14), and
+    /// `.msg` (the container/MAPI parse holds the document and the
+    /// selected body; each stream is itself capped by the msg engine).
     /// `None` is the default:
     /// the 32 MiB [`DEFAULT_ANYDOC_INPUT_LIMIT`]; `Some(n)` raises or
     /// lowers it for callers with a bigger (or tighter) memory budget:
@@ -714,11 +761,12 @@ pub struct ConvertOptions<'a> {
     /// ~4.6 GiB, so tighter is often right. The honest limits of what it
     /// bounds: the bytes handed in, never the bytes they inflate to. The
     /// inflated side is bounded one lane deep: anydoc caps decompression
-    /// engine-side (its package limits), and the oxide lane caps what a
+    /// engine-side (its package limits), the oxide lane caps what a
     /// container's parts inflate to in total at the seam
     /// ([`OXIDE_MAX_TOTAL_DECOMPRESSED`], 512 MiB across all parts, on
-    /// top of office_oxide's 512 MiB per-part cap). No lane has an
-    /// output-size cap beyond those. The pdf_oxide lane is unmetered by
+    /// top of office_oxide's 512 MiB per-part cap), and msg caps
+    /// decompressed RTF at [`msg_impl::MAX_RTF_DECOMPRESSED_BYTES`]. Other
+    /// lanes have no general output-size cap. The pdf_oxide lane is unmetered by
     /// this knob: its own limits govern.
     pub max_bytes: Option<usize>,
     /// HTML elements to drop from the conversion, with all of their
@@ -770,10 +818,10 @@ pub fn to_markdown_with<'a>(
     pages: Option<Vec<usize>>,
     options: ConvertOptions<'a>,
 ) -> Result<Converted, DocumentError> {
-    let (format, _engine, markdown) = convert(bytes, name_hint, format, backend, pages, &options)?;
+    let (format, rendered) = convert(bytes, name_hint, format, backend, pages, &options)?;
     Ok(Converted {
         format,
-        output: markdown,
+        output: rendered.into_markdown(),
     })
 }
 
@@ -808,29 +856,150 @@ pub fn to_text_with<'a>(
     pages: Option<Vec<usize>>,
     options: ConvertOptions<'a>,
 ) -> Result<Converted, DocumentError> {
-    let (format, engine, markdown) = convert(bytes, name_hint, format, backend, pages, &options)?;
-    // anydoc HTML-escapes `&` (and friends) in its markdown; the other three
-    // engines emit text literally: un-escaping theirs would corrupt text
-    // that contains `&amp;`.
-    let unescape = engine == Engine::Anydoc;
-    let text = gfm_strip_impl::strip(&markdown, unescape);
+    let (format, rendered) = convert(bytes, name_hint, format, backend, pages, &options)?;
     Ok(Converted {
         format,
-        output: text,
+        output: rendered.into_text(),
     })
 }
 
-/// The standalone content sniffer: what the conversion would resolve these
-/// bytes to from content alone: no path, no extension. The PDF header, the
-/// RTF open group, OLE stream names, the ZIP package mimetype, and the HTML
-/// document marker. `None` = the content names no format (a signature-less
-/// text format such as CSV, or not a document at all). The reported name is
-/// the conversion's own [`resolved_name`]: Excel's one container-aware
-/// case included: an OLE workbook sniffs as `xls`, a ZIP one as `xlsx`:
-/// so `sniff` and `to_markdown` can never disagree about what the bytes
-/// are.
+/// The standalone content sniffer: what a content-sniffed conversion
+/// (without an explicit `format=` override) would resolve these bytes to
+/// from content alone — no path, no extension. Checks the PDF header, the
+/// RTF open group, OLE stream names (including the `.msg` MAPI property
+/// table, after a pre-open OLE directory and FAT walk capped at 50,000
+/// entries), the ZIP package mimetype, and the HTML document marker. `None`
+/// means the content names no format (a signature-less text format such as
+/// CSV, not a document at all, or an OLE container rejected by the pre-open
+/// directory guard, which conversion refuses on the same guard). The
+/// reported name is the conversion's own [`resolved_name`] — Excel's
+/// container-aware case included (an OLE workbook sniffs as `xls`, a ZIP
+/// one as `xlsx`) — so content-sniffed conversion and `sniff` agree on the
+/// container-true name, while an explicit `format=` overrides sniffing.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     sniff_kind(bytes).map(|kind| resolved_name(kind, bytes))
+}
+
+/// A message body is either already plain text or Markdown produced by a
+/// body engine. Keeping those states distinct prevents plain message text
+/// from being mistaken for formatting during the `to_text` pass.
+enum MessageBody {
+    Plain(String),
+    Markdown {
+        markdown: String,
+        unescape_entities: bool,
+    },
+}
+
+impl MessageBody {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Markdown { markdown, .. } => markdown,
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Plain(text) => text,
+            Self::Markdown {
+                markdown,
+                unescape_entities,
+            } => gfm_strip_impl::strip(&markdown, unescape_entities),
+        }
+    }
+}
+
+/// One engine's conversion result, in the shape `to_text` needs. Most
+/// lanes produce one markdown document with one entity policy; the `.msg`
+/// lane keeps the header's literal text separate from a body that may
+/// come from anydoc's escaping serializer and need Markdown stripping.
+enum Rendered {
+    Whole {
+        markdown: String,
+        unescape_entities: bool,
+    },
+    Split {
+        header: msg_impl::Header,
+        body: MessageBody,
+    },
+}
+
+impl Rendered {
+    fn into_markdown(self) -> String {
+        match self {
+            Rendered::Whole { markdown, .. } => markdown,
+            Rendered::Split { header, body } => {
+                let body = body.as_str();
+                let mut out = header.to_markdown(!body.trim().is_empty());
+                out.push_str(body);
+                out
+            }
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Rendered::Whole {
+                markdown,
+                unescape_entities,
+            } => gfm_strip_impl::strip(&markdown, unescape_entities),
+            Rendered::Split { header, body } => {
+                join_message_text(header.to_text(), body.into_text())
+            }
+        }
+    }
+}
+
+/// Join the two `.msg` text halves: the header keeps its own paragraph,
+/// and an empty half contributes nothing.
+fn join_message_text(header: String, body: String) -> String {
+    match (header.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => body,
+        (false, true) => header,
+        (false, false) => format!("{}\n\n{}", header.trim_end(), body),
+    }
+}
+
+/// The engine-lane input ceiling refusal: one message shape for the
+/// conversion spine's metered lanes.
+fn input_ceiling_refusal(engine: Engine, size: usize, limit: usize) -> DocumentError {
+    let why = match engine {
+        Engine::Msg => "the msg engine reads the whole container into resident memory",
+        _ => {
+            "that lane amplifies input into resident memory at a measured multiple \
+             — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
+             ~4100x on a zip-bombed office_oxide container"
+        }
+    };
+    DocumentError::Convert(format!(
+        "the document is {} and the {} engine lane's input ceiling is {} ({}): \
+         split the file, or pass a larger max_bytes",
+        render_size(size),
+        engine_name(engine),
+        render_size(limit),
+        why,
+    ))
+}
+
+/// Content-resolved messages pay a CFB sniff even though geometry runs no
+/// engine. Bind that sniff on the data lane as well as the binding's path
+/// read; an explicit format name is the zero-read exception.
+fn enforce_msg_sniffing_ceiling(
+    bytes: &[u8],
+    kind: Kind,
+    format: Option<&str>,
+    options: &ConvertOptions<'_>,
+) -> Result<(), DocumentError> {
+    if kind != Kind::Msg || format.is_some() {
+        return Ok(());
+    }
+    let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+    if bytes.len() > limit {
+        return Err(input_ceiling_refusal(Engine::Msg, bytes.len(), limit));
+    }
+    Ok(())
 }
 
 /// The shared spine of both public functions: resolve, route, convert. The
@@ -843,7 +1012,7 @@ fn convert(
     backend: Backend,
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
-) -> Result<(&'static str, Engine, String), DocumentError> {
+) -> Result<(&'static str, Rendered), DocumentError> {
     let (kind, engine, resolved) = route(
         &bytes,
         name_hint,
@@ -852,8 +1021,8 @@ fn convert(
         pages.as_deref(),
         options,
     )?;
-    let markdown = render(engine, bytes, kind, pages, options)?;
-    Ok((resolved, engine, markdown))
+    let rendered = render(engine, bytes, kind, pages, options)?;
+    Ok((resolved, rendered))
 }
 
 /// The routing preflight [`convert`] and [`html_extract`] share: resolve
@@ -931,25 +1100,19 @@ fn route(
     // total-across-parts audit below: [audit_oxide_container]; the 399 KiB
     // zip-bomb docx with a 400 MiB part that peaked at 1.58 GiB RSS was
     // measured through that per-part cap before the total audit existed),
-    // and HTML (~23x input: the converter holds the whole input and output
-    // at once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), so the
-    // last gets the same input-side bound as the first two.
-    // What no ceiling here does is bound OUTPUT: the inflated bytes are
-    // capped on the office lanes (engine-side, or at the seam on the oxide
-    // lane) and nowhere else.
-    if engine == Engine::Anydoc || engine == Engine::OfficeOxide || engine == Engine::Html2Md {
+    // HTML (~23x input: the converter holds the whole input and output at
+    // once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), and msg
+    // (whole container plus bounded property/body streams).
+    // What no ceiling here does is bound OUTPUT generally: inflated bytes
+    // are capped on the office lanes (engine-side, or at the seam on oxide),
+    // and msg's RTF decompressor has its own 16 MiB output cap.
+    if matches!(
+        engine,
+        Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg
+    ) {
         let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
         if bytes.len() > limit {
-            return Err(DocumentError::Convert(format!(
-                "the document is {} and the {} engine lane's input ceiling is {} \
-                 (that lane amplifies input into resident memory at a measured multiple \
-                 — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                 ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                 max_bytes",
-                render_size(bytes.len()),
-                engine_name(engine),
-                render_size(limit),
-            )));
+            return Err(input_ceiling_refusal(engine, bytes.len(), limit));
         }
     }
     Ok((kind, engine, resolved_name(kind, bytes)))
@@ -963,25 +1126,80 @@ fn render(
     kind: Kind,
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
-) -> Result<String, DocumentError> {
+) -> Result<Rendered, DocumentError> {
     match engine {
-        Engine::PdfOxide => {
-            pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password).map_err(pages_error)
-        }
-        Engine::OfficeOxide => office_markdown(bytes, kind),
-        Engine::Anydoc => match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
-            Ok(markdown) => Ok(markdown),
-            Err(AnydocError::Malformed { ref detail, .. })
-                if kind == Kind::Pptx
-                    && detail == "presentation has no slide list"
-                    && is_valid_empty_pptx(&bytes) =>
-            {
-                Ok(String::new())
+        Engine::PdfOxide => pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password)
+            .map(|markdown| Rendered::Whole {
+                markdown,
+                unescape_entities: false,
+            })
+            .map_err(pages_error),
+        Engine::OfficeOxide => office_markdown(bytes, kind).map(|markdown| Rendered::Whole {
+            markdown,
+            unescape_entities: false,
+        }),
+        Engine::Anydoc => {
+            if is_ole_container(&bytes) {
+                msg_impl::check_ole_directory(&bytes)
+                    .map_err(|err| Convert(msg_impl::format_ole_guard_error(&err)))?;
             }
-            Err(err) => Err(anydoc_error(err)),
-        },
-        Engine::Html2Md => html_markdown(&bytes, options.exclude_tags.unwrap_or_default()),
+            match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
+                Ok(markdown) => Ok(Rendered::Whole {
+                    markdown,
+                    // anydoc HTML-escapes `&` (and friends) in its markdown;
+                    // the other engines emit text literally, so un-escaping
+                    // theirs would corrupt text that contains `&amp;`.
+                    unescape_entities: true,
+                }),
+                Err(AnydocError::Malformed { ref detail, .. })
+                    if kind == Kind::Pptx
+                        && detail == "presentation has no slide list"
+                        && is_valid_empty_pptx(&bytes) =>
+                {
+                    Ok(Rendered::Whole {
+                        markdown: String::new(),
+                        unescape_entities: true,
+                    })
+                }
+                Err(err) => Err(anydoc_error(err)),
+            }
+        }
+        Engine::Html2Md => {
+            html_markdown(&bytes, options.exclude_tags.unwrap_or_default()).map(|markdown| {
+                Rendered::Whole {
+                    markdown,
+                    unescape_entities: false,
+                }
+            })
+        }
+        Engine::Msg => message_markdown(&bytes),
     }
+}
+
+/// The `.msg` lane's render: parse the message and convert the selected
+/// body on its own engine. A body from anydoc's RTF reader carries anydoc's
+/// entity escaping, so only that body takes the unescape pass. The header
+/// also carries a literal plain-text form: it is message data, not
+/// engine-authored Markdown, so the Markdown escape pass would corrupt
+/// values such as `\\*`.
+fn message_markdown(bytes: &[u8]) -> Result<Rendered, DocumentError> {
+    let message = msg_impl::parse(bytes).map_err(|err| Convert(format!("msg: {err}")))?;
+    let body = match message.body {
+        msg_impl::Body::Html(html) => MessageBody::Markdown {
+            markdown: html_markdown(&html, &[])?,
+            unescape_entities: false,
+        },
+        msg_impl::Body::Rtf(rtf) => MessageBody::Markdown {
+            markdown: anydoc::to_markdown_bytes(&rtf, Some(Format::Rtf)).map_err(anydoc_error)?,
+            unescape_entities: true,
+        },
+        msg_impl::Body::Plain(text) => MessageBody::Plain(text),
+        msg_impl::Body::None => MessageBody::Plain(String::new()),
+    };
+    Ok(Rendered::Split {
+        header: message.header,
+        body,
+    })
 }
 
 /// Confirm that a PPTX container rejected by anydoc for having no slide list
@@ -1068,7 +1286,7 @@ pub fn read_bounded_into<R: std::io::Read>(
 /// The most bytes worth reading before the authoritative `resolve()` runs,
 /// judged from a prefix. Content markers decide, exactly as `resolve()` does,
 /// so a `.pdf`-named CSV is treated as the metered lane it really is. A
-/// metered lane (anydoc/office_oxide/html) returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
+/// metered lane (anydoc/office_oxide/html/msg) returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
 /// only a prefix that POSITIVELY resolves to the unmetered pdf lane
 /// returns `fallback`. A prefix whose lane cannot be told at all (a truncated
 /// ZIP central directory, a content-blind leader) also returns the metered
@@ -1089,7 +1307,7 @@ pub fn provisional_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
-    // Some(true) = a metered lane (anydoc/office_oxide/html); Some(false) =
+    // Some(true) = a metered lane (anydoc/office_oxide/html/msg); Some(false) =
     // positively unmetered (pdf_oxide); None = the prefix does not
     // resolve at all. None is deliberately NOT the fallback: see below.
     let lane = |bytes: &[u8]| {
@@ -1151,15 +1369,13 @@ pub fn probe_geometry_capability(
 /// The geometry surface's provisional read ceiling —
 /// [`provisional_read_ceiling`] keyed on the GEOMETRY capability table
 /// ([`geometry_engine`]), not the conversion routing table, because the
-/// two meter different lanes: the only amplifying lane on this surface
-/// is the office leg (its parse materializes the container into resident
-/// memory — the same amplification class the conversion lane meters), so
-/// the 32 MiB default applies to the office row ALONE. The pdf row
-/// (pdf_oxide's own limits govern) and the no-geometry row (no engine
-/// runs at all — spec §6 says so) carry NO default ceiling: an
-/// unbounded-prefix 40 MiB HTML is answered `[None]`, not refused, on
-/// this surface, `path=` and `data=` alike (the parity the conversion
-/// table's ceiling broke). An explicit `max_bytes` still binds
+/// two meter different lanes: the office leg amplifies its container into
+/// resident memory, and the msg row must bound OLE sniffing even though no
+/// geometry engine runs, so those rows use the 32 MiB default. The pdf row
+/// (pdf_oxide's own limits govern) and the other no-geometry rows carry NO
+/// default ceiling: an unbounded-prefix 40 MiB HTML is answered `[None]`,
+/// not refused, on this surface, `path=` and `data=` alike (the parity the
+/// conversion table's ceiling broke). An explicit `max_bytes` still binds
 /// everywhere, pre-read — this function is only consulted under `None`.
 /// An unresolvable prefix meters — the safe direction (the office leg's
 /// post-read default still binds if the full bytes resolve there), the
@@ -1171,16 +1387,21 @@ pub fn provisional_geometry_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
-    // Some(Some(office)) = the amplifying row; Some(Some(pdf)) /
-    // Some(None) = rows with no default ceiling; None = the prefix does
-    // not resolve at all (meters, the safe direction).
-    let lane = |bytes: &[u8]| {
-        resolve(bytes, name_hint, format)
-            .ok()
-            .and_then(|kind| geometry_engine(kind, backend, bytes).ok())
-    };
-    let no_default_ceiling = |resolved: Option<Option<Engine>>| {
-        matches!(resolved, Some(Some(Engine::PdfOxide)) | Some(None))
+    // Some(true) = a row with no default ceiling (pdf row / no-geometry
+    // row); Some(false) = a metered row; None = the prefix does not
+    // resolve at all (meters, the safe direction). `.msg` is the
+    // no-geometry row's exception: it shares the OLE header with the
+    // office containers, so a content-resolved `.msg` (or an OLE file the
+    // msg sniffer confirms) meters at the 32 MiB default exactly as the
+    // conversion lane does; only an explicit `format="msg"` takes the
+    // binding's zero-read door, never this ceiling.
+    let lane = |bytes: &[u8]| -> Option<bool> {
+        let kind = resolve(bytes, name_hint, format).ok()?;
+        if kind == Kind::Msg {
+            return Some(false);
+        }
+        let engine = geometry_engine(kind, backend, bytes).ok()?;
+        Some(matches!(engine, Some(Engine::PdfOxide) | None))
     };
     // Drop a trailing partial line so the CSV witness sees only whole
     // lines — the conversion twin's trim (the untrimmed view below closes
@@ -1190,7 +1411,7 @@ pub fn provisional_geometry_read_ceiling(
         None => prefix.len(),
     };
     let head = &prefix[..end];
-    let unmetered = no_default_ceiling(lane(head)) || no_default_ceiling(lane(prefix));
+    let unmetered = lane(head) == Some(true) || lane(prefix) == Some(true);
     if unmetered {
         fallback
     } else {
@@ -1257,8 +1478,22 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
     if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) {
         return sniff_zip_bounded(bytes);
     }
+    // anydoc's Office detector opens OLE directories with plain
+    // `CompoundFile::open`, which materializes every entry. Apply the msg
+    // engine's pre-open cap before that call as well as before its own open.
+    if is_ole_container(bytes) && msg_impl::check_ole_directory(bytes).is_err() {
+        return None;
+    }
     if let Some(format) = Format::from_bytes(bytes) {
         return Some(Kind::from_anydoc(format));
+    }
+    // An OLE container anydoc could not name: the .msg shape is the one
+    // OLE document with a MAPI property table. The check opens the
+    // container behind the directory guard, so a `.doc`/`.xls`/`.ppt`/
+    // `EncryptedPackage` file (which anydoc already named, or which has no
+    // property table) never reaches this row.
+    if is_ole_container(bytes) && msg_impl::is_msg_ole(bytes) {
+        return Some(Kind::Msg);
     }
     if looks_like_html(bytes) {
         return Some(Kind::Html);
@@ -2633,7 +2868,10 @@ pub fn page_geometry(
     match lane {
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry, `None` (never `[]`), for every backend.
-        None => Ok(vec![None]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![None])
+        }
         Some(Engine::PdfOxide) => {
             let entries = pdf_impl::page_geometry(bytes, options.password).map_err(pdf_error)?;
             Ok(entries
@@ -2647,16 +2885,11 @@ pub fn page_geometry(
             // same input ceiling, explicit budget over the 32 MiB default.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             office_geometry(bytes, kind)
         }
@@ -2892,14 +3125,17 @@ pub fn page_layout(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no layout content, for
         // every backend.
-        None => Ok(vec![pdf_impl::PageLayoutData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            spans: Vec::new(),
-            lines: Vec::new(),
-            images: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageLayoutData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                spans: Vec::new(),
+                lines: Vec::new(),
+                images: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_layout(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)
@@ -2910,16 +3146,11 @@ pub fn page_layout(
             // same input ceiling, explicit budget over the 32 MiB default.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             Ok(office_geometry(bytes, kind)?
                 .into_iter()
@@ -3021,13 +3252,16 @@ pub fn page_tables(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no tables, for every
         // backend.
-        None => Ok(vec![pdf_impl::PageTablesData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            tables: Vec::new(),
-            tables_refused: false,
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageTablesData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                tables: Vec::new(),
+                tables_refused: false,
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_tables(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)
@@ -3038,16 +3272,11 @@ pub fn page_tables(
             // same input ceiling, explicit budget over the 32 MiB default.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             Ok(office_geometry(bytes, kind)?
                 .into_iter()
@@ -3137,12 +3366,15 @@ pub fn page_images(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no images, for every
         // backend.
-        None => Ok(vec![pdf_impl::PageImagesData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            images: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageImagesData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                images: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => pdf_impl::page_images(
             bytes,
             pages.as_deref(),
@@ -3158,16 +3390,11 @@ pub fn page_images(
             // same input ceiling, explicit budget over the 32 MiB default.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             Ok(office_geometry(bytes, kind)?
                 .into_iter()
@@ -3233,12 +3460,15 @@ pub fn page_text_chars(
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
     match lane {
-        None => Ok(vec![pdf_impl::PageCharsData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            chars: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageCharsData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                chars: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_text_chars(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)
@@ -3246,16 +3476,11 @@ pub fn page_text_chars(
         Some(Engine::OfficeOxide) => {
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             Ok(office_geometry(bytes, kind)?
                 .into_iter()
@@ -3365,7 +3590,7 @@ pub struct StructureOptions {
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
     /// fields, cell string/error values, and cell formulas. Serves the
-    /// xlsx row only: a `Some` value on the docx or html rows is a
+    /// xlsx row only: a `Some` value on the docx, html, or msg rows is a
     /// `Convert` refusal, never a silently-ignored knob. Decoded ISO-8601
     /// temporal values are bounded by construction and are never cut (they
     /// still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes
@@ -3418,6 +3643,7 @@ enum StructureLane {
     Docx,
     Xlsx,
     Html,
+    Msg,
 }
 
 /// The structure surface's format-level refusal template: "document_structure
@@ -3434,10 +3660,10 @@ fn structure_refusal(format: &str, why: &str) -> DocumentError {
 
 /// The pdf row's doctrine text: PDF's structure answer is already two
 /// surfaces (page_layout's spans/lines/images, page_tables' per-cell
-/// boxes), and this one serves the office/html families' containers.
+/// boxes), and this one serves the office/html/msg families' containers.
 const PDF_STRUCTURE_WHY: &str = "pdf has no structure surface here — page_layout and \
      page_tables serve PDF pages (spans, lines, images, per-cell table boxes); \
-     document_structure serves the office/html families' containers";
+     document_structure serves the office/html/msg families' containers";
 
 /// The legacy trio's row: office_oxide parses doc/xls/ppt into its
 /// converter-internal IR only (no `as_doc()`/`as_xls()`/`as_ppt()` raw
@@ -3514,6 +3740,7 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
 /// - html: html-to-markdown-rs's structure collector (a runtime option on
 ///   the conversion lane's own parse — no second parser, no second
 ///   opinion).
+/// - msg: the crate's own MS-OXMSG reader ([`msg_impl::structure`]).
 ///
 /// Every other kind is a format-level refusal ([`structure_refusal`]),
 /// fired for EVERY backend (anydoc included, before the backend check —
@@ -3560,6 +3787,14 @@ fn structure_engine(
         (Kind::Html, Backend::Auto) => Ok(StructureLane::Html),
         (Kind::Html, _) => Err(DocumentError::UnsupportedBackend {
             format: "html",
+            backend: backend_name(backend),
+        }),
+        // The .msg lane is this crate's own, exactly as conversion routes
+        // it: no third-party engine reads MS-OXMSG, so a forced backend is
+        // the same capability refusal conversion raises.
+        (Kind::Msg, Backend::Auto) => Ok(StructureLane::Msg),
+        (Kind::Msg, _) => Err(DocumentError::UnsupportedBackend {
+            format: "msg",
             backend: backend_name(backend),
         }),
         (Kind::Docx | Kind::Excel, Backend::Anydoc) => Err(structure_anydoc_refusal(format_name)),
@@ -3616,7 +3851,7 @@ pub struct StructureReport {
     pub payload: StructurePayload,
 }
 
-/// The one-of payload: a core enum, compile-time total — three
+/// The one-of payload: a core enum, compile-time total — separate
 /// optional getters would make the invariant untypable and `format`
 /// un-narrowable for every static checker. The core owns plain
 /// `#[derive(Clone, Debug, PartialEq)]` structs (office_oxide's own types
@@ -3631,6 +3866,11 @@ pub enum StructurePayload {
     Docx(DocxStructure),
     Xlsx(XlsxStructure),
     Html(HtmlStructure),
+    /// Shared: the msg payload carries seventeen fields (eight optional
+    /// strings) and is the enum's largest variant by far. The indirection
+    /// keeps every `StructurePayload` small and lets the Python payload
+    /// getter share the immutable value instead of copying its body strings.
+    Msg(Arc<msg_impl::MsgStructure>),
 }
 
 /// The DOCX structure payload: the body's blocks in document
@@ -4238,11 +4478,13 @@ pub struct HtmlAnnotation {
 }
 
 /// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
-/// `payload` is exactly one of the three per-format structures — the
+/// `payload` is exactly one of the four per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
-/// the xlsx sheets/cells/types surface from the same, and the html
+/// the xlsx sheets/cells/types surface from the same, the html
 /// heading/link/image/table surface from the conversion lane's own
-/// structure collector (one parse, no second opinion).
+/// structure collector (one parse, no second opinion), and the msg
+/// MAPI metadata surface (sender, recipients, attachments, raw body parts)
+/// from the crate's own MS-OXMSG reader.
 ///
 /// The spine mirrors [`page_geometry`]'s exactly (resolve → capability
 /// table → option validation → engine doors), with the surface's own
@@ -4261,7 +4503,7 @@ pub struct HtmlAnnotation {
 ///    capability refusal.
 /// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
 /// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
-///    `Some` cell cap on the docx or html rows → a refusal naming the
+///    `Some` cell cap on the docx, html, or msg rows → a refusal naming the
 ///    xlsx-only knob (never silently ignored).
 /// 5. the engine doors — the office legs' audit + input ceiling (the
 ///    same 32 MiB default, the same message shape, as
@@ -4274,13 +4516,13 @@ pub struct HtmlAnnotation {
 /// accepts one, so the Rust seam cannot be handed one at all.
 ///
 /// Per-format payload laws live on the payload structs
-/// ([`DocxStructure`]/[`XlsxStructure`]/[`HtmlStructure`]) and their
-/// entries; the surface-wide laws: entries carry container anchors,
+/// ([`DocxStructure`]/[`XlsxStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
+/// and their entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and
 /// the marshalling caps ([`MAX_STRUCTURE_ENTRIES`],
-/// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]) truncate with a marker rather than
-/// refusing.
+/// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`], and msg's per-list caps) truncate
+/// with a marker rather than refusing.
 pub fn document_structure(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -4307,16 +4549,11 @@ pub fn document_structure(
             // leg.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::OfficeOxide),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(
+                    Engine::OfficeOxide,
+                    bytes.len(),
+                    limit,
+                ));
             }
             audit_oxide_container(&bytes)?;
             let format = match kind {
@@ -4364,18 +4601,21 @@ pub fn document_structure(
             // 32 MiB default stands, labeled as the lower bound it is.
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
-                return Err(DocumentError::Convert(format!(
-                    "the document is {} and the {} engine lane's input ceiling is {} \
-                     (that lane amplifies input into resident memory at a measured multiple \
-                     — 2026-09-09: ~146x worst case on anydoc's delimiter formats, \
-                     ~4100x on a zip-bombed office_oxide container): split the file, or pass a larger \
-                     max_bytes",
-                    render_size(bytes.len()),
-                    engine_name(Engine::Html2Md),
-                    render_size(limit),
-                )));
+                return Err(input_ceiling_refusal(Engine::Html2Md, bytes.len(), limit));
             }
             StructurePayload::Html(structure_html(&bytes)?)
+        }
+        StructureLane::Msg => {
+            // The msg leg holds the container plus its bounded
+            // property/body streams: the conversion lane's own 32 MiB
+            // default and message shape.
+            let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+            if bytes.len() > limit {
+                return Err(input_ceiling_refusal(Engine::Msg, bytes.len(), limit));
+            }
+            StructurePayload::Msg(Arc::new(
+                msg_impl::structure(&bytes).map_err(|err| Convert(format!("msg: {err}")))?,
+            ))
         }
     };
     Ok(StructureReport {
@@ -5972,7 +6212,7 @@ pub fn html_extract(
     let (kind, engine, _resolved) =
         route(&bytes, None, Some("html"), Backend::Auto, None, &options)?;
     let title = html_title(&bytes, max_title_chars);
-    let markdown = render(engine, bytes, kind, None, &options)?;
+    let markdown = render(engine, bytes, kind, None, &options)?.into_markdown();
     Ok(HtmlExtracted { title, markdown })
 }
 
@@ -7026,9 +7266,10 @@ mod tests {
 
     /// A stored (method 0, no compression) zip of the given parts: the
     /// container identity without any deflate dependency. CRC-32 is
-    /// computed bitwise (no crc crate in the tree); correctness matters
-    /// only so the archive reads as well-formed to anydoc's package
-    /// reader, which keys on part names, never on file content.
+    /// computed bitwise for implementation independence from the crate's
+    /// production checksum dependency; correctness matters only so the
+    /// archive reads as well-formed to anydoc's package reader, which keys
+    /// on part names, never on file content.
     fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -8458,6 +8699,8 @@ mod tests {
             ("csv", Kind::Csv),
             ("tsv", Kind::Csv),
             ("TSV", Kind::Csv),
+            ("msg", Kind::Msg),
+            ("MSG", Kind::Msg),
         ] {
             assert_eq!(Kind::from_name(name), Some(kind), "name {name:?}");
         }
@@ -8493,6 +8736,13 @@ mod tests {
             engine_for(Kind::Html, Backend::Anydoc),
             Err(DocumentError::UnsupportedBackend { format: "html", .. })
         ));
+        assert_eq!(engine_for(Kind::Msg, Backend::Auto).ok(), Some(Engine::Msg));
+        for backend in [Backend::Oxide, Backend::Anydoc] {
+            assert!(matches!(
+                engine_for(Kind::Msg, backend),
+                Err(DocumentError::UnsupportedBackend { format: "msg", .. })
+            ));
+        }
         for kind in [Kind::Docx, Kind::Excel, Kind::Ppt, Kind::Pptx, Kind::Doc] {
             assert_eq!(
                 engine_for(kind, Backend::Oxide).ok(),
@@ -9021,6 +9271,7 @@ mod tests {
                 Kind::Odp,
                 Kind::Epub,
                 Kind::Csv,
+                Kind::Msg,
             ] {
                 assert_eq!(
                     geometry_engine(kind, backend, b"").ok(),
@@ -9372,6 +9623,7 @@ mod tests {
             ("a.html", POLLUTED_HTML.as_bytes().to_vec()),
             ("b.csv", b"unit,status\nT-101,healthy\n".to_vec()),
             ("c.rtf", b"{\\rtf1\\ansi\\pard x\\par\n}\n".to_vec()),
+            ("d.msg", message_with_plain_body("body")),
         ] {
             for backend in [Backend::Auto, Backend::Oxide, Backend::Anydoc] {
                 let entries = page_geometry(
@@ -9870,6 +10122,481 @@ mod tests {
         assert!(matches!(err, DocumentError::Convert(_)), "got {err:?}");
     }
 
+    // --- the .msg lane: sniffing, conversion, geometry, refusals ---------
+
+    use crate::msg_impl::fixtures::{
+        MS_OXRTFCP_EXAMPLE_1, MsgBuilder, mela_stream, sever_stream_chain,
+    };
+
+    fn message_with_plain_body(text: &str) -> Vec<u8> {
+        MsgBuilder::new()
+            .string(0x0037, "Quarterly & <numbers>")
+            .string(0x0C1A, "Alice & Bob")
+            .string(0x5D01, "alice@example.com")
+            .string(0x0E04, "Bob <bob@example.com>")
+            .string(0x0E03, "Carol")
+            .time(0x0039, 134_411_343_950_000_000)
+            .string(0x1000, text)
+            .build()
+    }
+
+    #[test]
+    fn a_message_sniffs_and_converts_end_to_end() {
+        let bytes = message_with_plain_body("Hello, world.");
+        assert_eq!(sniff(&bytes), Some("msg"));
+        assert_eq!(Kind::from_name("msg"), Some(Kind::Msg));
+        assert_eq!(Kind::from_name("MSG"), Some(Kind::Msg));
+
+        let markdown = to_markdown(bytes.clone(), None, None, Backend::Auto, None).unwrap();
+        assert_eq!(markdown.format, "msg");
+        assert!(
+            markdown.output.contains("# Quarterly & <numbers>"),
+            "{}",
+            markdown.output
+        );
+        assert!(
+            markdown
+                .output
+                .contains("**From:** Alice & Bob <alice@example.com>"),
+            "{}",
+            markdown.output
+        );
+        assert!(markdown.output.contains("**To:** Bob <bob@example.com>"));
+        assert!(markdown.output.contains("**Cc:** Carol"));
+        assert!(markdown.output.contains("**Date:** 2026-12-07T16:26:35Z"));
+        assert!(markdown.output.contains("\n---\n"), "{}", markdown.output);
+        assert!(markdown.output.contains("Hello, world."));
+
+        let text = to_text(bytes, Some("message.msg"), None, Backend::Auto, None).unwrap();
+        assert_eq!(text.format, "msg");
+        assert!(text.output.contains("Quarterly & <numbers>"));
+        assert!(text.output.contains("Alice & Bob"));
+        assert!(text.output.contains("alice@example.com"));
+        assert!(text.output.contains("bob@example.com"));
+        assert!(text.output.contains("Hello, world."));
+    }
+
+    #[test]
+    fn the_message_header_keeps_literals_while_only_the_body_takes_anydoc_unescaping() {
+        // The header's `&amp;` and `\` are the message's own text and must
+        // survive `to_text`; an anydoc body is entity-escaped and must be
+        // unescaped there. One call proves both header/body text policies.
+        let rtf = b"{\\rtf1\\ansi Tom & Jerry\\par Line one\\line Line two}";
+        let bytes = MsgBuilder::new()
+            .string(0x0037, r"Q&amp;A \ path \*literal\*")
+            .binary(0x1009, &mela_stream(rtf))
+            .build();
+        let markdown = to_markdown(bytes.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(
+            markdown.output.contains(r"Q&amp;A \ path \*literal\*"),
+            "{}",
+            markdown.output
+        );
+        let text = to_text(bytes, None, None, Backend::Auto, None).unwrap();
+        assert!(
+            text.output.contains(r"Q&amp;A \ path \*literal\*"),
+            "{}",
+            text.output
+        );
+        assert!(text.output.contains("Tom & Jerry"), "{}", text.output);
+        assert!(
+            text.output.contains("Line one\nLine two"),
+            "{}",
+            text.output
+        );
+    }
+
+    #[test]
+    fn message_bodies_convert_on_all_three_paths() {
+        // HTML
+        let html = MsgBuilder::new()
+            .binary(0x1013, b"<h1>HTML heading</h1><p>from html</p>")
+            .build();
+        let markdown = to_markdown(html.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(markdown.output.contains("HTML heading"));
+        assert!(markdown.output.contains("from html"));
+        let text = to_text(html, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("HTML heading"));
+
+        // Compressed RTF, through the published LZFu vector.
+        let rtf = MsgBuilder::new()
+            .binary(0x1009, MS_OXRTFCP_EXAMPLE_1)
+            .build();
+        let markdown = to_markdown(rtf.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(
+            markdown.output.contains("hello world"),
+            "{}",
+            markdown.output
+        );
+        let text = to_text(rtf, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("hello world"), "{}", text.output);
+
+        // Plain text.
+        let plain = MsgBuilder::new().string(0x1000, "from plain").build();
+        let markdown = to_markdown(plain.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(markdown.output.contains("from plain"));
+        let text = to_text(plain, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("from plain"));
+    }
+
+    #[test]
+    fn cp1252_and_shift_jis_bodies_convert_end_to_end() {
+        let cp1252 = MsgBuilder::new()
+            .integer(0x3FFD, 1252)
+            .string8(0x1000, b"caf\xe9")
+            .build();
+        let markdown = to_markdown(cp1252.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(markdown.output.contains("café"), "{}", markdown.output);
+        let text = to_text(cp1252, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("café"));
+
+        let shift_jis = MsgBuilder::new()
+            .integer(0x3FFD, 932)
+            .string8(0x1000, b"\x93\xfa\x96\x7b")
+            .build();
+        let markdown = to_markdown(shift_jis.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(markdown.output.contains("日本"), "{}", markdown.output);
+        let text = to_text(shift_jis, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("日本"));
+    }
+
+    #[test]
+    fn a_message_never_misclassifies_an_office_ole_container() {
+        for name in [
+            "WordDocument",
+            "Workbook",
+            "PowerPoint Document",
+            "EncryptedPackage",
+        ] {
+            let ole = ole_with_stream(name);
+            assert_ne!(sniff(&ole), Some("msg"), "{name}");
+            assert!(!crate::msg_impl::is_msg_ole(&ole), "{name}");
+        }
+    }
+
+    #[test]
+    fn ole_directory_guard_refuses_amplified_fat_on_sniff_and_anydoc_conversion() {
+        let assert_neutral_ole_guard = |result: Result<Converted, DocumentError>, label: &str| {
+            let Err(DocumentError::Convert(msg)) = result else {
+                panic!("{label}: expected DocumentError::Convert, got {result:?}");
+            };
+            assert!(
+                msg.starts_with("OLE pre-open guard: "),
+                "{label}: expected neutral OLE pre-open guard prefix, got {msg:?}"
+            );
+            assert!(
+                !msg.contains("anydoc:") && !msg.contains("Outlook .msg") && !msg.contains("MAPI"),
+                "{label}: guard message must not blame anydoc or .msg/MAPI, got {msg:?}"
+            );
+        };
+
+        let mut crafted = include_bytes!("../tests/legacy_corpus/t.doc").to_vec();
+        // Patch num_fat_sectors (CFB header bytes 44..48) past the file's
+        // sector count so the pre-open OLE directory guard rejects it.
+        crafted[44..48].copy_from_slice(&10_000u32.to_le_bytes());
+
+        assert_eq!(sniff(&crafted), None);
+        assert_neutral_ole_guard(
+            to_markdown(crafted.clone(), None, Some("doc"), Backend::Auto, None),
+            "amplified FAT explicit format=doc",
+        );
+        assert_neutral_ole_guard(
+            to_markdown(
+                crafted.clone(),
+                Some("crafted.doc"),
+                None,
+                Backend::Auto,
+                None,
+            ),
+            "amplified FAT extension fallback",
+        );
+        assert_neutral_ole_guard(
+            to_text(crafted, Some("crafted.doc"), None, Backend::Auto, None),
+            "amplified FAT to_text extension fallback",
+        );
+
+        let valid_doc = include_bytes!("../tests/legacy_corpus/t.doc");
+        for prefix_len in [600usize, 900usize] {
+            let truncated = valid_doc[..prefix_len].to_vec();
+            assert_eq!(sniff(&truncated), None);
+            assert_neutral_ole_guard(
+                to_markdown(truncated.clone(), None, Some("doc"), Backend::Auto, None),
+                &format!("truncated {prefix_len}-byte .doc explicit format=doc"),
+            );
+            assert_neutral_ole_guard(
+                to_markdown(
+                    truncated.clone(),
+                    Some("truncated.doc"),
+                    None,
+                    Backend::Auto,
+                    None,
+                ),
+                &format!("truncated {prefix_len}-byte .doc extension fallback"),
+            );
+            assert_neutral_ole_guard(
+                to_text(truncated, Some("truncated.doc"), None, Backend::Auto, None),
+                &format!("truncated {prefix_len}-byte .doc to_text extension fallback"),
+            );
+        }
+
+        let mut bad_version = valid_doc.to_vec();
+        // Patch CFB major version (header bytes 26..28) to unsupported version 5.
+        bad_version[26..28].copy_from_slice(&5u16.to_le_bytes());
+        assert_eq!(sniff(&bad_version), None);
+        assert_neutral_ole_guard(
+            to_markdown(bad_version.clone(), None, Some("doc"), Backend::Auto, None),
+            "unsupported CFB major version explicit format=doc",
+        );
+        assert_neutral_ole_guard(
+            to_markdown(
+                bad_version,
+                Some("bad-version.doc"),
+                None,
+                Backend::Auto,
+                None,
+            ),
+            "unsupported CFB major version extension fallback",
+        );
+    }
+
+    #[test]
+    fn a_message_geometry_is_single_flow_none_and_content_sniffs_meter() {
+        let bytes = message_with_plain_body("body");
+        let options = ConvertOptions::default();
+        assert_eq!(
+            page_geometry(bytes.clone(), None, None, Backend::Auto, &options).unwrap(),
+            vec![None]
+        );
+        // The explicit name is the binding's zero-read door: it resolves
+        // without the bytes at all.
+        assert!(is_no_geometry_format("msg"));
+        assert_eq!(
+            page_geometry(Vec::new(), None, Some("msg"), Backend::Auto, &options).unwrap(),
+            vec![None]
+        );
+        // The other single-flow surfaces answer their one entry too.
+        let layout = page_layout(bytes.clone(), None, None, Backend::Auto, None, &options).unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(layout[0].geometry.is_none());
+        assert!(
+            layout[0].spans.is_empty() && layout[0].lines.is_empty() && layout[0].images.is_empty()
+        );
+        let tables = page_tables(bytes.clone(), None, None, Backend::Auto, None, &options).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert!(tables[0].tables.is_empty());
+        let images = page_images(
+            bytes.clone(),
+            None,
+            None,
+            Backend::Auto,
+            None,
+            &options,
+            pdf_impl::ImageDecode::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(images[0].images.is_empty());
+        let chars =
+            page_text_chars(bytes.clone(), None, None, Backend::Auto, None, &options).unwrap();
+        assert_eq!(chars.len(), 1);
+        assert!(chars[0].chars.is_empty());
+
+        // A content-resolved .msg (no explicit format=) is metered at the
+        // 32 MiB default on the geometry surface: it shares the OLE header
+        // with the office containers, so the "no engine runs" row is not a
+        // licence to read it at the 512 MiB backstop.
+        const BACKSTOP: usize = 512 * 1024 * 1024;
+        assert_eq!(
+            provisional_geometry_read_ceiling(&bytes, None, None, Backend::Auto, BACKSTOP),
+            DEFAULT_ANYDOC_INPUT_LIMIT
+        );
+        assert_eq!(
+            provisional_read_ceiling(&bytes, None, None, Backend::Auto, BACKSTOP),
+            DEFAULT_ANYDOC_INPUT_LIMIT
+        );
+    }
+
+    #[test]
+    fn a_message_refuses_forced_backends_and_pdf_lane_parameters() {
+        let bytes = b"anything".to_vec();
+        for backend in [Backend::Oxide, Backend::Anydoc] {
+            let err = to_markdown(bytes.clone(), None, Some("msg"), backend, None).unwrap_err();
+            assert!(
+                matches!(err, DocumentError::UnsupportedBackend { format: "msg", .. }),
+                "{backend:?}: {err:?}"
+            );
+        }
+        assert!(matches!(
+            to_markdown(
+                bytes.clone(),
+                None,
+                Some("msg"),
+                Backend::Auto,
+                Some(vec![0])
+            ),
+            Err(DocumentError::Pages(_))
+        ));
+        let password = ConvertOptions {
+            password: Some("secret"),
+            ..Default::default()
+        };
+        let err = to_markdown_with(
+            bytes.clone(),
+            None,
+            Some("msg"),
+            Backend::Auto,
+            None,
+            password,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("password= applies to PDF"),
+            "{err}"
+        );
+        let tags = vec!["nav".to_string()];
+        let excluded = ConvertOptions {
+            exclude_tags: Some(&tags),
+            ..Default::default()
+        };
+        let err =
+            to_markdown_with(bytes, None, Some("msg"), Backend::Auto, None, excluded).unwrap_err();
+        assert!(
+            err.to_string().contains("exclude_tags= applies to HTML"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_over_ceiling_message_is_refused_before_parsing() {
+        let oversized = vec![0u8; DEFAULT_ANYDOC_INPUT_LIMIT + 1];
+        let err = to_markdown(oversized, None, Some("msg"), Backend::Auto, None).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("msg engine lane's input ceiling"), "{text}");
+        assert!(text.contains("32.0 MiB"), "{text}");
+    }
+
+    #[test]
+    fn a_message_structure_reports_its_metadata_through_every_entry_point() {
+        let bytes = message_with_plain_body("body");
+        assert_eq!(
+            probe_structure_capability(&bytes, None, Some("msg"), Backend::Auto).unwrap(),
+            Some(Kind::Msg)
+        );
+        assert_eq!(
+            probe_structure_capability(&bytes, None, None, Backend::Auto).unwrap(),
+            Some(Kind::Msg),
+            "the content marker resolves the \".msg\" row"
+        );
+        let report = document_structure(
+            bytes.clone(),
+            None,
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, "msg");
+        let StructurePayload::Msg(message) = report.payload else {
+            panic!("the msg row serves MsgStructure");
+        };
+        assert_eq!(message.subject.as_deref(), Some("Quarterly & <numbers>"));
+        assert_eq!(message.body_format, "plain");
+        assert_eq!(message.body_text.as_deref(), Some("body"));
+        // The explicit name and the path-hint spelling reach the same row.
+        for (format, hint) in [(Some("msg"), None), (None, Some("message.msg"))] {
+            let report = document_structure(
+                bytes.clone(),
+                hint,
+                format,
+                Backend::Auto,
+                &StructureOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(report.payload, StructurePayload::Msg(_)));
+        }
+        assert!(matches!(
+            structure_engine(Kind::Msg, Backend::Auto, b""),
+            Ok(StructureLane::Msg)
+        ));
+    }
+
+    #[test]
+    fn a_message_structure_refuses_a_forced_backend_like_conversion() {
+        for backend in [Backend::Oxide, Backend::Anydoc] {
+            let mine = structure_engine(Kind::Msg, backend, b"").unwrap_err();
+            assert_eq!(
+                mine.to_string(),
+                engine_for(Kind::Msg, backend).unwrap_err().to_string()
+            );
+            let err = document_structure(
+                message_with_plain_body("body"),
+                None,
+                Some("msg"),
+                backend,
+                &StructureOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DocumentError::UnsupportedBackend { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_message_structure_lane_meters_and_refuses_xlsx_only_cell_cap() {
+        let bytes = message_with_plain_body("body");
+        let limit = bytes.len() - 1;
+        let err = document_structure(
+            bytes.clone(),
+            None,
+            Some("msg"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_bytes(limit),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("input ceiling"), "{text}");
+        assert!(
+            text.contains(&format!("msg engine lane's input ceiling is {limit} bytes")),
+            "{text}"
+        );
+
+        // `max_cell_chars` serves xlsx only; on msg it refuses before engine work.
+        let err = document_structure(
+            bytes,
+            None,
+            Some("msg"),
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(10),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "max_cell_chars serves xlsx only: the resolved format is msg"
+        );
+    }
+
+    #[test]
+    fn a_message_conversion_never_reads_an_attachment_payload() {
+        let marker = b"ATTACHMENT-PAYLOAD-MARKER";
+        let mut payload = marker.to_vec();
+        payload.resize(8192, 0xAB);
+        let mut attachment = MsgBuilder::object();
+        attachment.binary(0x3701, &payload);
+        let mut bytes = MsgBuilder::new()
+            .string(0x1000, "body text")
+            .attachment(0, attachment)
+            .build();
+        assert!(sever_stream_chain(&mut bytes, marker));
+        let markdown = to_markdown(bytes.clone(), None, None, Backend::Auto, None).unwrap();
+        assert!(markdown.output.contains("body text"));
+        let text = to_text(bytes, None, None, Backend::Auto, None).unwrap();
+        assert!(text.output.contains("body text"));
+        assert!(!text.output.contains("ATTACHMENT-PAYLOAD-MARKER"));
+    }
+
     #[test]
     fn read_bounded_exactly_at_ceiling_is_accepted() {
         use std::io::Cursor;
@@ -9970,7 +10697,7 @@ mod tests {
     // --- never runs; the §6 law keys the geometry table) ----------------
 
     #[test]
-    fn the_geometry_ceiling_meters_the_office_row_only() {
+    fn the_geometry_ceiling_meters_the_office_and_message_rows() {
         // office row: the amplifying lane — the 32 MiB default. Both
         // resolution paths: an explicit format= (the bytes never
         // consulted) and the name-hint fallback (the bytes carry no
@@ -10008,7 +10735,10 @@ mod tests {
         );
         // the no-geometry row: no engine runs, no default ceiling — the
         // parity case the conversion table's ceiling broke (a 40 MiB html
-        // answered [None] on data= and refused on path=)
+        // answered [None] on data= and refused on path=). `.msg` is that
+        // row's exception: it shares the OLE header with the office
+        // containers, so a content-resolved or name-hinted message meters
+        // exactly as the conversion lane does.
         for (bytes, hint) in [
             (&b"<!doctype html><html><body>\n<h1>t</h1>\n"[..], "x.html"),
             (b"unit,status\na,ok\n", "x.csv"),
@@ -10026,6 +10756,16 @@ mod tests {
                 "{hint}"
             );
         }
+        assert_eq!(
+            provisional_geometry_read_ceiling(
+                b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
+                Some("a.msg"),
+                None,
+                Backend::Auto,
+                PROVISIONAL_FALLBACK,
+            ),
+            DEFAULT_ANYDOC_INPUT_LIMIT
+        );
         // unresolvable: meters — the safe direction (the office leg's
         // post-read default still binds if the full bytes resolve there)
         assert_eq!(
@@ -10100,7 +10840,9 @@ mod tests {
 
     #[test]
     fn the_no_geometry_door_predicate_is_the_tables_row_not_a_second_spelling() {
-        for name in ["html", "csv", "tsv", "rtf", "epub", "odt", "ods", "odp"] {
+        for name in [
+            "html", "csv", "tsv", "rtf", "epub", "odt", "ods", "odp", "msg",
+        ] {
             assert!(is_no_geometry_format(name), "{name}");
         }
         for name in ["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt"] {
@@ -10640,6 +11382,16 @@ mod tests {
                 }
                 other => panic!("pptx x {backend:?}: {other:?}"),
             }
+            match structure_engine(Kind::Msg, backend, b"") {
+                Ok(StructureLane::Msg) => assert_eq!(backend, Backend::Auto),
+                Err(DocumentError::UnsupportedBackend {
+                    format,
+                    backend: refused,
+                }) => {
+                    assert_eq!((format, refused), ("msg", backend_name(backend)));
+                }
+                other => panic!("msg x {backend:?}: {other:?}"),
+            }
             for kind in [
                 Kind::Rtf,
                 Kind::Odt,
@@ -10670,7 +11422,7 @@ mod tests {
                         "document_structure cannot serve pdf: pdf has no structure surface \
                          here — page_layout and page_tables serve PDF pages (spans, lines, \
                          images, per-cell table boxes); document_structure serves the \
-                         office/html families' containers"
+                         office/html/msg families' containers"
                     );
                 }
                 other => panic!("pdf x {backend:?}: {other:?}"),

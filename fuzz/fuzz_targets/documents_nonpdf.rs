@@ -48,6 +48,7 @@ enum NonPdfFormat {
     Epub,
     Csv,
     Tsv,
+    Msg,
 }
 
 impl NonPdfFormat {
@@ -68,6 +69,7 @@ impl NonPdfFormat {
             Self::Epub => "epub",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
+            Self::Msg => "msg",
         }
     }
 
@@ -85,6 +87,7 @@ impl NonPdfFormat {
             Self::Odp => Kind::Odp,
             Self::Epub => Kind::Epub,
             Self::Csv | Self::Tsv => Kind::Csv,
+            Self::Msg => Kind::Msg,
         }
     }
 }
@@ -93,7 +96,7 @@ impl NonPdfFormat {
 /// forces an explicit structure-capability decision here.
 const fn kind_supports_structure(kind: Kind) -> bool {
     match kind {
-        Kind::Html | Kind::Docx | Kind::Excel => true,
+        Kind::Html | Kind::Docx | Kind::Excel | Kind::Msg => true,
         Kind::Pdf
         | Kind::Doc
         | Kind::Ppt

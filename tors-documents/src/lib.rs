@@ -46,10 +46,10 @@
 //!   gate's refused marker (`tables_refused`) on every entry
 //! - [`document_structure`]: the multi-format structure probe — one
 //!   report whose resolved `format` discriminates and whose payload is
-//!   exactly one of the three per-format structures (the docx
+//!   exactly one of the four per-format structures (the docx
 //!   heading/list/table/link surface, the xlsx sheets/cells/types
-//!   surface, the html node surface; the refused rows answer the
-//!   format-level table's own ValueError)
+//!   surface, the html node surface, the msg MAPI metadata surface; the
+//!   refused rows answer the format-level table's own ValueError)
 //!
 //! GIL model (the crate-wide discipline, applied per function): the
 //! argument borrow of the path string plus argument validation happen
@@ -62,6 +62,7 @@
 //! `to_markdown`/`to_text`'s two-string tuple.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1087,7 +1088,7 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// layer's kind filter, the structure surface's sheet list's own rule:
 /// the surfaces agree on the same workbook, pre-fix they counted apart);
 /// legacy doc/xls/ppt → all `None` at the converter's
-/// section count; html/csv/rtf/epub/odt/ods/odp → exactly one entry,
+/// section count; html/csv/rtf/epub/odt/ods/odp/msg → exactly one entry,
 /// `None` (unit = whole document, single-flow — never `[]`). `[]` is
 /// reachable exactly when the resolved unit count is zero (a zero-page
 /// PDF, a zero-slide deck). A per-unit box read that fails on an index
@@ -1120,17 +1121,16 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// `max_bytes` is the caller's input budget in bytes (a positive `int`):
 /// an explicit budget binds pre-read (the `path=`'s stat, the `data=`
 /// length) exactly as on every other entry point, and `None` keeps the
-/// 32 MiB default ceiling as the OFFICE leg's post-read check (the
-/// office parse amplifies its container into resident memory) — the pdf
-/// row and the no-geometry row carry no default ceiling on this surface
-/// (the pdf lane's own limits govern; no engine runs on the no-geometry
-/// row), the read bounded only by the finite 512 MiB backstop. Zero is
+/// 32 MiB default ceiling on the OFFICE leg (whose parse amplifies its
+/// container) and content-resolved MSG (whose OLE sniff must be bounded).
+/// The pdf row and other no-geometry rows carry no default ceiling here,
+/// reading under the finite 512 MiB backstop. Zero is
 /// refused as the nonsense it is — but CORE-side, sequenced (§6) after
 /// the capability and password-kind refusals, never pre-empting them the
 /// way the other surfaces' binding-side parse does.
 ///
 /// With an explicit `format=` naming a no-geometry format
-/// (html/csv/rtf/epub/odt/ods/odp), the answer is format-determined —
+/// (html/csv/rtf/epub/odt/ods/odp/msg), the answer is format-determined —
 /// `[None]` — and the file is never read: the regular-file gates still
 /// run (a missing path is the same `OSError`, a FIFO the same refusal),
 /// but the bytes are consulted by nobody.
@@ -1423,7 +1423,7 @@ impl PageGeometry {
 /// legacy doc/xls/ppt → one per converter section — every office row
 /// carrying its declared geometry with EMPTY spans/lines/images (no
 /// office engine exposes text/image boxes: PDF-only for layout), and
-/// html/csv/rtf/epub/odt/ods/odp → exactly one entry, geometry None
+/// html/csv/rtf/epub/odt/ods/odp/msg → exactly one entry, geometry None
 /// (unit = whole document, single-flow). `pages=` is PDF-ONLY (a page
 /// index cannot name a section): a non-None selection on any non-PDF row
 /// is the conversion lane's own typed refusal, never a silent
@@ -3604,7 +3604,7 @@ impl TextChar {
 /// `tors.documents.document_structure(path, data=None, format=None,
 /// backend=None, max_bytes=None, max_cell_chars=None) -> DocumentStructure`: or
 /// `document_structure(data=...)`: one report whose resolved `format`
-/// discriminates and whose `payload` is exactly one of the three
+/// discriminates and whose `payload` is exactly one of the four
 /// per-format structures:
 ///
 /// - **docx** (`DocxStructure`): the body's blocks in document order from
@@ -3637,6 +3637,24 @@ impl TextChar {
 ///   ranges and url/title, table grids with row/col/spans/header cells —
 ///   the conversion output is discarded; the surface returns structure
 ///   only.
+/// - **msg** (`MsgStructure`): the crate's own MS-OXMSG reader — the
+///   sender and the To/Cc/Bcc recipients (an SMTP address preferred over
+///   an X.500 DN, the directory named by `address_type`), subject,
+///   message class, internet message id, in-reply-to, `sent_at` and
+///   `received_at` kept apart, and every body part raw (`body_format`
+///   names the part the property table selects; `body_html` is untrusted
+///   raw email HTML and is `None` for an MS-OXRTFEX `\fromhtml1` message,
+///   which V1 does not de-encapsulate).
+///   Attachments are metadata only — name, MIME type, content id, the
+///   declared payload size, method, inline flag — and a by-value payload
+///   is never opened. Independent metadata losses (an unassigned
+///   codepage, an unrepresentable timestamp, a missing value or payload
+///   stream, a recipient without a usable type, a non-storage root entry
+///   carrying a collection prefix, or a declared collection count above
+///   the storages found) are reported in `unreadable_parts` (capped at
+///   32), while `entries_truncated` records
+///   a recipient, attachment, or loss-list truncation; a resource-safety
+///   refusal fails the call instead of truncating.
 ///
 /// Entries carry container anchors, never boxes — no coordinates anywhere
 /// (a docx section index, a cell reference, a node id: those are the
@@ -3655,8 +3673,8 @@ impl TextChar {
 /// rtf/odt/ods/odp/epub/csv (no parse tree anywhere — the format converts
 /// fine; "no structure surface", never "unreadable"). The served office
 /// rows refuse `backend="anydoc"` as a capability (`ValueError`); html's
-/// forced backends are conversion's own `UnsupportedBackend` pair
-/// byte-identical.
+/// and msg's forced backends are conversion's own `UnsupportedBackend`
+/// pair, byte-identical.
 ///
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive; the container aliases `docm`/`xlsm` resolve onto
@@ -3669,9 +3687,10 @@ impl TextChar {
 /// full legacy parse) and refuses with the union message naming both.
 ///
 /// There is NO `password=` parameter: no served format accepts one (the
-/// engines are office_oxide's raw readers and the html collector; an
-/// encrypted OOXML package is a typed engine `ValueError`, and a PDF refuses
-/// first). The core's `StructureOptions` has no password field either.
+/// engines are office_oxide's raw readers, the html collector, and the msg
+/// reader; an encrypted OOXML package is a typed engine `ValueError`, and a
+/// PDF refuses first). The core's `StructureOptions` has no password field
+/// either.
 ///
 /// `max_bytes` is the caller's input budget in bytes (a positive `int`):
 /// an explicit budget binds pre-read exactly as on every other entry
@@ -3679,9 +3698,9 @@ impl TextChar {
 /// (the office legs' audit-and-ceiling pairing and the html lane's
 /// — the conversion lane's ~23× measured amplification is a LOWER bound
 /// for the structure lane, which also holds the node array). Zero is
-/// refused core-side, sequenced after the capability refusal. The entry
-/// cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`] — 200,000 —
-/// bounds the PAYLOAD's entry lists in document order as ONE RUNNING
+/// refused core-side, sequenced after the capability refusal. The
+/// office/html entry cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`]
+/// — 200,000 — bounds their entry lists in document order as ONE RUNNING
 /// BUDGET that counts every materialized entry object: docx blocks AND
 /// their table cells, xlsx metadata entries (worksheets, chartsheets,
 /// unreadable sheets, unreadable parts, defined names, merged cells,
@@ -3689,7 +3708,8 @@ impl TextChar {
 /// `entries_truncated` on the affected payload (XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives
 /// cell-count truncation while hostile metadata counts stay bounded) — a
-/// marshalling bound, never a refusal.
+/// marshalling bound, never a refusal. The msg row's own caps are 2,048
+/// recipients, 2,048 attachments, and 32 unreadable parts.
 ///
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
 /// xlsx text field (worksheet names, declared dimensions, worksheet damage
@@ -3709,7 +3729,7 @@ impl TextChar {
 /// shared string is interned once and capped once, and charged per
 /// referencing cell), and either bound sets `XlsxStructure.text_truncated`.
 /// A `bool`/non-`int` is a `TypeError`, a non-positive value a
-/// `ValueError`, and a non-`None` value on a docx or html row a
+/// `ValueError`, and a non-`None` value on a docx, html, or msg row a
 /// `ValueError` (the knob serves xlsx; it is never silently ignored). Both
 /// option refusals are sequenced after the capability refusal, like
 /// `max_bytes`; zero is refused core-side.
@@ -3887,9 +3907,10 @@ impl DocumentStructure {
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
-    /// `XlsxStructure`, or `HtmlStructure` — narrow with `isinstance`.
-    /// A fresh native object per access (the `PageLayout.geometry`
-    /// precedent), structurally equal to its siblings.
+    /// `XlsxStructure`, `HtmlStructure`, or `MsgStructure` — narrow with
+    /// `isinstance`. A fresh native object per access (the
+    /// `PageLayout.geometry` precedent), structurally equal to its
+    /// siblings.
     #[getter]
     fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.inner.payload {
@@ -3911,6 +3932,13 @@ impl DocumentStructure {
                 py,
                 HtmlStructure {
                     inner: inner.clone(),
+                },
+            )?
+            .into_any()),
+            documents_impl::StructurePayload::Msg(inner) => Ok(Py::new(
+                py,
+                MsgStructure {
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
@@ -3944,6 +3972,7 @@ fn structure_payload_repr(payload: &documents_impl::StructurePayload) -> String 
         documents_impl::StructurePayload::Docx(inner) => docx_structure_repr(inner),
         documents_impl::StructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
         documents_impl::StructurePayload::Html(inner) => html_structure_repr(inner),
+        documents_impl::StructurePayload::Msg(inner) => msg_structure_repr(inner),
         _ => "UnknownStructure(...)".to_string(),
     }
 }
@@ -4236,6 +4265,57 @@ fn html_structure_repr(html: &documents_impl::HtmlStructure) -> String {
         "HtmlStructure(nodes={}, entries_truncated={})",
         structure_list_repr(&html.nodes, html_node_repr),
         html.entries_truncated,
+    )
+}
+
+fn msg_person_repr(person: &tors::msg_impl::MsgPerson) -> String {
+    format!(
+        "MsgPerson(name={}, address={}, address_type={})",
+        option_str_repr(person.name.as_deref()),
+        option_str_repr(person.address.as_deref()),
+        option_str_repr(person.address_type.as_deref()),
+    )
+}
+
+fn msg_attachment_repr(attachment: &tors::msg_impl::MsgAttachment) -> String {
+    format!(
+        "MsgAttachment(index={}, filename={}, mime_type={}, content_id={}, size_bytes={}, method={:?}, is_inline={})",
+        attachment.index,
+        option_str_repr(attachment.filename.as_deref()),
+        option_str_repr(attachment.mime_type.as_deref()),
+        option_str_repr(attachment.content_id.as_deref()),
+        option_match_repr(attachment.size_bytes),
+        attachment.method,
+        attachment.is_inline,
+    )
+}
+
+/// The msg payload's repr. `body_text`/`body_html` stay out of it: each can
+/// be a 16 MiB body, and a repr that materializes one is a debugging hazard
+/// rather than a help (the getters carry them).
+fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
+    let sender = message
+        .sender
+        .as_ref()
+        .map(msg_person_repr)
+        .unwrap_or_else(|| "None".to_string());
+    format!(
+        "MsgStructure(sender={}, to={}, cc={}, bcc={}, subject={}, message_class={}, sent_at={}, received_at={}, message_id={}, in_reply_to={}, body_format={:?}, has_rtf={}, attachments={}, unreadable_parts={}, entries_truncated={})",
+        sender,
+        structure_list_repr(&message.to, msg_person_repr),
+        structure_list_repr(&message.cc, msg_person_repr),
+        structure_list_repr(&message.bcc, msg_person_repr),
+        option_str_repr(message.subject.as_deref()),
+        option_str_repr(message.message_class.as_deref()),
+        option_str_repr(message.sent_at.as_deref()),
+        option_str_repr(message.received_at.as_deref()),
+        option_str_repr(message.message_id.as_deref()),
+        option_str_repr(message.in_reply_to.as_deref()),
+        message.body_format,
+        message.has_rtf,
+        structure_list_repr(&message.attachments, msg_attachment_repr),
+        structure_list_repr(&message.unreadable_parts, |part| format!("{part:?}")),
+        message.entries_truncated,
     )
 }
 
@@ -5447,6 +5527,258 @@ impl HtmlAnnotation {
     }
 }
 
+/// The msg payload (the `document_structure` report's `payload` for a
+/// `.msg` message): thin getters over the core's plain struct; `==` is
+/// structural. Every body part is reported raw — no engine ran on it —
+/// and the attachments are metadata only (payload bytes never cross this
+/// surface).
+#[pyclass(module = "_tors_documents")]
+pub struct MsgStructure {
+    inner: Arc<tors::msg_impl::MsgStructure>,
+}
+
+#[pymethods]
+impl MsgStructure {
+    /// The sender (the `From:` parts), when the message names one.
+    #[getter]
+    fn sender(&self) -> Option<MsgPerson> {
+        self.inner.sender.clone().map(|inner| MsgPerson { inner })
+    }
+
+    /// The To recipients, in the message's recipient order.
+    #[getter]
+    fn to(&self) -> Vec<MsgPerson> {
+        people(&self.inner.to)
+    }
+
+    /// The Cc recipients.
+    #[getter]
+    fn cc(&self) -> Vec<MsgPerson> {
+        people(&self.inner.cc)
+    }
+
+    /// The Bcc recipients.
+    #[getter]
+    fn bcc(&self) -> Vec<MsgPerson> {
+        people(&self.inner.bcc)
+    }
+
+    /// `PidTagSubject`, verbatim (trailing NULs stripped).
+    #[getter]
+    fn subject(&self) -> Option<String> {
+        self.inner.subject.clone()
+    }
+
+    /// `PidTagMessageClass` ("IPM.Note", …).
+    #[getter]
+    fn message_class(&self) -> Option<String> {
+        self.inner.message_class.clone()
+    }
+
+    /// `PidTagClientSubmitTime`, RFC 3339 UTC; never conflated with
+    /// `received_at`.
+    #[getter]
+    fn sent_at(&self) -> Option<String> {
+        self.inner.sent_at.clone()
+    }
+
+    /// `PidTagMessageDeliveryTime`, RFC 3339 UTC.
+    #[getter]
+    fn received_at(&self) -> Option<String> {
+        self.inner.received_at.clone()
+    }
+
+    /// `PidTagInternetMessageId`.
+    #[getter]
+    fn message_id(&self) -> Option<String> {
+        self.inner.message_id.clone()
+    }
+
+    /// `PidTagInReplyToId`.
+    #[getter]
+    fn in_reply_to(&self) -> Option<String> {
+        self.inner.in_reply_to.clone()
+    }
+
+    /// Which body part the property table selects: `"html"`,
+    /// `"rtf"`, `"plain"`, or `"none"`.
+    #[getter]
+    fn body_format(&self) -> &str {
+        self.inner.body_format
+    }
+
+    /// The raw `PR_BODY` text, decoded through the message codepage.
+    #[getter]
+    fn body_text(&self) -> Option<String> {
+        self.inner.body_text.clone()
+    }
+
+    /// The raw decoded `PR_HTML` — UNTRUSTED raw email HTML, so sanitize
+    /// it before rendering in a browser or webview. `None` for an
+    /// MS-OXRTFEX `\fromhtml1` message: V1 does not de-encapsulate the
+    /// HTML, and the payload says so rather than handing back markup it
+    /// did not extract.
+    #[getter]
+    fn body_html(&self) -> Option<String> {
+        self.inner.body_html.clone()
+    }
+
+    /// Whether an RTF body property is present.
+    #[getter]
+    fn has_rtf(&self) -> bool {
+        self.inner.has_rtf
+    }
+
+    /// The attachments, metadata only, in the message's own order.
+    #[getter]
+    fn attachments(&self) -> Vec<MsgAttachment> {
+        self.inner
+            .attachments
+            .iter()
+            .map(|attachment| MsgAttachment {
+                inner: attachment.clone(),
+            })
+            .collect()
+    }
+
+    /// Independent metadata losses the parse worked around (an unassigned
+    /// codepage, an unrepresentable timestamp, a missing value or payload
+    /// stream, a recipient without a usable type, a non-storage root entry
+    /// carrying a collection prefix, or a declared collection count above
+    /// the storages found), capped at 32.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<String> {
+        self.inner.unreadable_parts.clone()
+    }
+
+    /// True when a list cap stopped the build (the recipient/attachment
+    /// caps or the `unreadable_parts` cap); never set for a resource-safety
+    /// refusal, which fails the call.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// Structural equality (all seventeen fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_structure_repr(&self.inner)
+    }
+}
+
+fn people(entries: &[tors::msg_impl::MsgPerson]) -> Vec<MsgPerson> {
+    entries
+        .iter()
+        .map(|person| MsgPerson {
+            inner: person.clone(),
+        })
+        .collect()
+}
+
+/// One message address (a sender or a recipient).
+#[pyclass(module = "_tors_documents")]
+pub struct MsgPerson {
+    inner: tors::msg_impl::MsgPerson,
+}
+
+#[pymethods]
+impl MsgPerson {
+    /// The display name.
+    #[getter]
+    fn name(&self) -> Option<String> {
+        self.inner.name.clone()
+    }
+
+    /// The address: an SMTP spelling wins over an X.500 DN.
+    #[getter]
+    fn address(&self) -> Option<String> {
+        self.inner.address.clone()
+    }
+
+    /// `"SMTP"` when the address came from an SMTP property; otherwise the
+    /// message's own address type (`"EX"` for an X.500 DN).
+    #[getter]
+    fn address_type(&self) -> Option<String> {
+        self.inner.address_type.clone()
+    }
+
+    /// Structural equality (all three fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_person_repr(&self.inner)
+    }
+}
+
+/// One attachment's metadata. The payload bytes never cross this surface.
+#[pyclass(module = "_tors_documents")]
+pub struct MsgAttachment {
+    inner: tors::msg_impl::MsgAttachment,
+}
+
+#[pymethods]
+impl MsgAttachment {
+    /// The message's own attachment number (`__attach_version1.0_#<hex>`).
+    #[getter]
+    fn index(&self) -> u32 {
+        self.inner.index
+    }
+
+    /// The filename (long over short over display name), NUL-stripped and
+    /// UNTRUSTED: the message chooses it, so never use it as a path
+    /// without the caller's own containment check.
+    #[getter]
+    fn filename(&self) -> Option<String> {
+        self.inner.filename.clone()
+    }
+
+    /// `PidTagAttachMimeTag`.
+    #[getter]
+    fn mime_type(&self) -> Option<String> {
+        self.inner.mime_type.clone()
+    }
+
+    /// `PidTagAttachContentId`, the inline-part identifier.
+    #[getter]
+    fn content_id(&self) -> Option<String> {
+        self.inner.content_id.clone()
+    }
+
+    /// A by-value payload stream's declared length, read from the
+    /// container's directory entry; the bytes are never read. `None` for
+    /// every other method, which keeps its payload elsewhere.
+    #[getter]
+    fn size_bytes(&self) -> Option<u64> {
+        self.inner.size_bytes
+    }
+
+    /// `"by_value" | "embedded_msg" | "reference" | "ole" | "other"`.
+    #[getter]
+    fn method(&self) -> &str {
+        self.inner.method
+    }
+
+    /// Whether the attachment is an inline part (`content_id` present).
+    #[getter]
+    fn is_inline(&self) -> bool {
+        self.inner.is_inline
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        msg_attachment_repr(&self.inner)
+    }
+}
+
 /// `tors.documents.pdf_link_uris(path, data=None, password=None,
 /// backend="auto", max_bytes=None) -> list[list[str]]`: or
 /// `pdf_link_uris(data=...)`: the
@@ -5549,7 +5881,7 @@ pub fn pdf_link_uris(
 /// exclude_tags=None)
 /// -> (format, markdown)` (or `to_markdown(data=...)`): convert
 /// any working-format document: pdf, doc/docx, xls/xlsx, ppt/pptx, rtf,
-/// odt/ods/odp, epub, csv, html, to GitHub-Flavored Markdown, on the
+/// odt/ods/odp, epub, csv, html, msg, to GitHub-Flavored Markdown, on the
 /// measured-best engine for its format. Exactly one of `path` (a file, the
 /// only positional) or `data` (the document's bytes: the in-memory
 /// caller's entry, no temp-file roundtrip; a `data=` call has no name to
@@ -5560,7 +5892,7 @@ pub fn pdf_link_uris(
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive: `"pdf"`, `"html"`, `"docx"`, `"xlsx"`, `"pptx"`,
 /// `"doc"`, `"xls"`, `"ppt"`, `"rtf"`, `"odt"`, `"ods"`, `"odp"`,
-/// `"epub"`, `"csv"`, plus container variants like `"docm"`/`"xlsm"`).
+/// `"epub"`, `"csv"`, `"msg"`, plus container variants like `"docm"`/`"xlsm"`).
 /// `None` (the default) sniffs it from the file's content markers: the
 /// PDF header, the RTF open group, OLE stream names, the ZIP package
 /// mimetype, the HTML document marker: with the path's extension as the
@@ -5597,9 +5929,10 @@ pub fn pdf_link_uris(
 /// and actual, XML depth 256 on a 16 MiB parse stack) but still has no
 /// total-across-parts cap and no output cap (a 399 KiB zip carrying a
 /// 400 MiB part converts at ~1.6 GiB peak; a 600 MiB part is refused
-/// pre-decompression), and HTML (~23x input: the converter holds the
+/// pre-decompression), HTML (~23x input: the converter holds the
 /// whole input and output at once; a 48 MiB doctype HTML peaked at
-/// 1118 MiB, measured). The pdf lane runs no lane-specific 32 MiB
+/// 1118 MiB, measured), and msg (the whole container plus bounded MAPI
+/// streams, with a 16 MiB decompressed-RTF cap). The pdf lane runs no lane-specific 32 MiB
 /// policy under the default (pdf_oxide's own resource limits govern
 /// there), but it no longer reads unbounded either: it reads under
 /// [`MAX_INPUT_READ`], the finite 512 MiB backstop, a memory-safety
@@ -5608,9 +5941,10 @@ pub fn pdf_link_uris(
 /// `backend` picks the engine where they overlap: `"auto"` (the default;
 /// the native layer takes `None` as the same choice) routes by the
 /// measured table in `tors-core`'s `documents_impl`: PDF to pdf_oxide (two-column reading order, link annotations, line structure),
-/// HTML to html-to-markdown-rs (script/style dropped by construction), the
-/// office and text formats to anydoc (style-based docx headings, list
-/// markers, rtf/odt/epub/csv coverage); `"oxide"` forces the oxide family
+/// HTML to html-to-markdown-rs (script/style dropped by construction),
+/// Outlook msg to the bounded native MAPI engine, and the office/text
+/// formats to anydoc (style-based docx headings, list markers,
+/// rtf/odt/epub/csv coverage); `"oxide"` forces the oxide family
 /// (pdf_oxide for PDF, office_oxide for docx/xlsx/pptx and legacy
 /// doc/xls/ppt) and `"anydoc"` forces anydoc: both raise `ValueError` on
 /// a format the forced engine cannot read, never a silent fallback.
@@ -5726,7 +6060,8 @@ pub fn to_markdown(
 /// fences, links become `label (url)`), instead of each engine's own
 /// plain-text surface (pdf_oxide's, measured, merges two-column layouts
 /// line-by-line; the normalization keeps the markdown converter's
-/// reading-order blocks).
+/// reading-order blocks). A plain `.msg` body is already literal text and
+/// bypasses Markdown stripping.
 ///
 /// Same arguments, same errors, same GIL model as `to_markdown` (the strip
 /// runs inside the same detached pass).
@@ -6097,19 +6432,22 @@ pub fn html_extract(
 /// mislabeled-download answer: the bytes' verdict overrides any label the
 /// download carried.
 ///
-/// `None` is not an error: the content names no format (a signature-less
-/// text format such as CSV (name it via `format=`) or not a document at
-/// all).
+/// `None` is not an error: it covers unrecognized content (a signature-less
+/// text format needing an extension or `format=`, a declined shape such as
+/// JSON-lines, or not a document at all), ZIP packages whose metadata
+/// exceeds the sniff caps, and OLE containers rejected by the pre-open
+/// directory guard.
 ///
-/// Cost: `sniff` is not a bounded marker scan. anydoc's detect
-/// opens the ZIP/OLE package and parses its metadata (rels and
-/// content-types, with a fallback into the main part when the markers
-/// need it), so a classification-only pipeline pays a container-level
-/// parse of the package, measured: a 120 KiB zip peaked at
-/// 267 MiB RSS to answer "docx". Budget a `sniff` call like a small
-/// open, not like a header peek. (A `max_bytes` knob for `sniff` alone
-/// is deliberately out of scope: the convert lane's ceiling is the
-/// convert lane's.)
+/// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
+/// (reading the central directory and capped package metadata streams
+/// without inflating full document payloads) and walks OLE container
+/// directory/FAT chains behind a pre-open 50,000-entry directory guard
+/// before opening the container (for an OLE container anydoc cannot name,
+/// the `.msg` check then inspects the root `__properties_version1.0`
+/// directory entry under that same guard). It is a single short, bounded
+/// native pass rather than a full document parse. (A `max_bytes` knob for
+/// `sniff` alone is deliberately out of scope: the convert lane's ceiling is
+/// the convert lane's.)
 ///
 /// `data=` is strict `bytes`: anything else is a `TypeError` naming the
 /// argument, the house convention (the raw pyo3 cast error the manual
@@ -6119,7 +6457,7 @@ pub fn html_extract(
 /// lane's `data=`.
 ///
 /// GIL model: the bytes-in zero-copy borrow under the GIL, the
-/// detection pass (the package parse the cost paragraph above names)
+/// bounded detection pass described above
 /// under `py.detach`, and the `str | None` return (the name is `&'static`
 /// (the vocabulary's own spelling) so no owned String is built just to
 /// be copied into the Python str): the bytes-in family's
@@ -6234,7 +6572,7 @@ impl Source<'_> {
     /// `max_bytes=` the seven functions now take had nowhere to land
     /// before). `None` runs no lane-specific policy on the pdf lane, the
     /// unchanged doctrine: the 32 MiB default is the core's post-read
-    /// check on the amplified lanes (anydoc/office_oxide/html): lanes
+    /// check on the amplified lanes (anydoc/office_oxide/html/msg): lanes
     /// these PDF-only calls never run; the pdf lane instead reads under
     /// [`MAX_INPUT_READ`], the finite 512 MiB backstop.
     fn into_bytes(self, max_bytes: Option<usize>) -> Result<Vec<u8>, InputError> {
@@ -6257,8 +6595,8 @@ impl Source<'_> {
     /// on `/dev/zero` would read forever before a post-read check ran,
     /// and a caller budgeting on a PDF would still get a full read).
     /// `None` keeps the core's post-read 32 MiB check on the
-    /// amplified lanes (anydoc, office_oxide, and now HTML, which
-    /// measures ~23x input) exactly as before; the pdf lane runs no
+    /// amplified lanes (anydoc, office_oxide, HTML, and msg) exactly as
+    /// before; the pdf lane runs no
     /// lane-specific policy, but reads under
     /// [`MAX_INPUT_READ`], the finite 512 MiB backstop this function
     /// enforces via the two-phase read below, rather than unbounded.
@@ -6278,8 +6616,8 @@ impl Source<'_> {
     ///
     /// - the provisional read ceiling (the `None` budget's two-phase
     ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling`]
-    ///   — only the office row meters at the 32 MiB default; the pdf row
-    ///   and the no-geometry row read under [`MAX_INPUT_READ`], so a
+    ///   — the office and content-resolved msg rows meter at 32 MiB; the
+    ///   pdf row and other no-geometry rows read under [`MAX_INPUT_READ`], so a
     ///   40 MiB HTML answers `[None]` on `path=` exactly as on `data=`
     ///   (the parity the conversion table's ceiling broke), and a 34 MiB
     ///   PDF is read (its own limits govern) instead of refused by a
@@ -6470,10 +6808,10 @@ impl Source<'_> {
 /// Which routing table keys the two-phase read's provisional ceiling (and
 /// whether the no-read door exists): the conversion spine's own
 /// ([`documents_impl::provisional_read_ceiling`] — the anydoc,
-/// office_oxide, and HTML lanes meter at the 32 MiB default) or the
+/// office_oxide, HTML, and msg lanes meter at the 32 MiB default) or the
 /// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling`]
-/// — the office row alone meters; the pdf row and the no-geometry row
-/// carry no default ceiling). The structure spine
+/// — the office and content-resolved msg rows meter; the pdf row and other
+/// no-geometry rows carry no default ceiling). The structure spine
 /// ([`Source::into_structure_input`]) is the third: no no-read door, and
 /// every served row meters at the 32 MiB default.
 #[derive(Clone, Copy, PartialEq)]
@@ -6524,7 +6862,7 @@ fn refuse_non_regular(
 /// sizes. Where the core's message names the engine lane (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
-/// core's post-read check on the anydoc/oxide/HTML lanes. `None` never
+/// core's post-read check on the anydoc/oxide/HTML/msg lanes. `None` never
 /// refuses here. Directories flow past untouched, the same deliberate
 /// pass `refuse_non_regular` gives them: a directory is a kind refusal
 /// (the read's own EISDIR `OSError`, the pinned doctrine), never a size
@@ -6563,7 +6901,7 @@ fn refuse_over_ceiling(
         "the document is {} and the input ceiling is {} (an explicit max_bytes is binding \
          on every engine lane — pdf and HTML included — and is checked before any work \
          runs; under the default max_bytes=None the read is bounded in two phases: the \
-         metered anydoc, office_oxide, and HTML lanes refuse during the read at the 32 MiB \
+         metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB \
          ceiling, while the pdf lane reads under the 512 MiB backstop): split \
          the file, or pass a larger max_bytes",
         render_size(size as usize),
@@ -6789,7 +7127,7 @@ fn parse_password(password: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String
 /// Marshal the `max_bytes=` argument under the GIL: `None` (the default:
 /// the measured 32 MiB engine-lane ceiling, see the core's
 /// `DEFAULT_ANYDOC_INPUT_LIMIT`: the name is historical, the ceiling
-/// covers the anydoc, office_oxide, and HTML lanes) or a positive `int` the
+/// covers the anydoc, office_oxide, HTML, and msg lanes) or a positive `int` the
 /// caller budgets instead. An explicit budget is binding on every lane
 /// and is enforced pre-read by the binding itself (see
 /// [`Source::into_input`]); `None` keeps the core's post-read default
@@ -7360,6 +7698,9 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HtmlGrid>()?;
     m.add_class::<HtmlGridCell>()?;
     m.add_class::<HtmlAnnotation>()?;
+    m.add_class::<MsgStructure>()?;
+    m.add_class::<MsgPerson>()?;
+    m.add_class::<MsgAttachment>()?;
     m.add_class::<HtmlExtractResult>()?;
     m.add_function(wrap_pyfunction!(page_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(page_layout, m)?)?;

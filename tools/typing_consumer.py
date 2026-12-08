@@ -10,6 +10,7 @@ default-value drift is caught — a type checker cannot see a default's value)."
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import tors
 import tors.aio
@@ -236,6 +237,40 @@ async def _consume_aio() -> None:
 
 
 asyncio.run(_consume_aio())
+
+# The .msg structure payload: `Format.MSG` resolves and `isinstance` narrows the
+# one-of payload to the msg surface, whose addresses and attachments are typed
+# classes of their own.
+msg_format: tors.documents.Format = tors.documents.Format.MSG
+assert msg_format == "msg"
+msg_bytes: bytes = (
+    Path(__file__).resolve().parent.parent / "fuzz/seeds/documents_msg/structure-message.msg"
+).read_bytes()
+msg_report: tors.documents.DocumentStructure = tors.documents.document_structure(
+    data=msg_bytes, format=msg_format
+)
+msg_payload: (
+    tors.documents.DocxStructure
+    | tors.documents.XlsxStructure
+    | tors.documents.HtmlStructure
+    | tors.documents.MsgStructure
+) = msg_report.payload
+assert isinstance(msg_payload, tors.documents.MsgStructure)
+sender: tors.documents.MsgPerson | None = msg_payload.sender
+recipient_lists: list[list[tors.documents.MsgPerson]] = [
+    msg_payload.to,
+    msg_payload.cc,
+    msg_payload.bcc,
+]
+attachment: tors.documents.MsgAttachment
+for attachment in msg_payload.attachments:
+    attachment_size: int | None = attachment.size_bytes
+    assert attachment_size is None or attachment_size >= 0
+    assert attachment.method in {"by_value", "embedded_msg", "reference", "ole", "other"}
+assert msg_payload.body_format in {"html", "rtf", "plain", "none"}
+assert sender is None or sender.address_type is None or isinstance(sender.address_type, str)
+for group in recipient_lists:
+    assert all(isinstance(person, tors.documents.MsgPerson) for person in group)
 
 # The compiled-redaction surface: the direct mapping schema, the typed
 # builders that produce it, and every scan method's typed answer. The

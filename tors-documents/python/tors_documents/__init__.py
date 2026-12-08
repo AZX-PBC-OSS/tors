@@ -10,8 +10,9 @@ name, not the surface callers should target.
 The engines, chosen per family by head-to-head measurement (see
 ``tors-core``'s ``documents_impl`` docs): pdf_oxide for PDF (two-column
 reading order, ``[text](uri)`` link annotations, heading detection), anydoc
-for the office/rtf/odt/epub/csv families, and the HTML lane's own engine.
-Every function releases the GIL for its whole native pass.
+for the office/rtf/odt/epub/csv families, the HTML lane's own engine, and
+this crate's MS-OXMSG reader for Outlook MSG. Every function releases the
+GIL for its whole native pass.
 
 The typed surface: ``Backend``/``Format``/``PageKind`` are ``str`` enums:
 each member is its accepted string, so every plain-string call keeps
@@ -47,6 +48,9 @@ from tors_documents._tors_documents import (
     HtmlStructure,
     ImageBox,
     ImageBytes,
+    MsgAttachment,
+    MsgPerson,
+    MsgStructure,
     NeedsOcrError,
     PageCharsData,
     PageGeometry,
@@ -125,6 +129,9 @@ __all__ = [
     "HtmlStructure",
     "ImageBox",
     "ImageBytes",
+    "MsgAttachment",
+    "MsgPerson",
+    "MsgStructure",
     "NeedsOcrError",
     "PageCharsData",
     "PageGeometry",
@@ -172,7 +179,8 @@ __all__ = [
 
 class Backend(str, Enum):
     """The engine selector. ``AUTO`` routes by the measured table (PDF to
-    pdf_oxide, HTML to its own engine, the office/text families to anydoc);
+    pdf_oxide, HTML to its own engine, the office/text families to anydoc, and
+    Outlook MSG to this crate's reader);
     ``OXIDE`` forces the oxide family (pdf_oxide for PDF, office_oxide for
     the OOXML/legacy office formats); ``ANYDOC`` forces anydoc. A forced
     backend raises on a format it cannot read, never a silent fallback.
@@ -181,7 +189,7 @@ class Backend(str, Enum):
     (``page_geometry``/``page_layout``) ``AUTO`` and ``OXIDE`` are
     additionally identical for every format (the geometry lane is a
     property of the format, not a choice), and the no-geometry formats
-    (html/csv/rtf/epub/odt/ods/odp) answer the same single entry on every
+    (html/csv/rtf/epub/odt/ods/odp/msg) answer the same single entry on every
     backend — ``ANYDOC`` included: no engine runs there, so nothing is
     refused and nothing is fallen back (documented divergences from this
     enum's conversion contract)."""
@@ -196,7 +204,9 @@ class Format(str, Enum):
     values, and ``sniff``'s answers. Members are their strings, so
     ``format="docx"`` and ``format=Format.DOCX`` are the same call, and
     plain strings the Rust validator accepts (container variants like
-    ``docm``/``xlsm``/``ppsx``) keep working without enum churn. The set is
+    ``docm``/``xlsm``/``ppsx``) keep working without enum churn. ``msg`` is
+    the Outlook message engine this wheel ships itself: both an accepted
+    ``format=`` name and a resolved/sniffed one. The set is
     maintained in lockstep with the engine's vocabulary; a resolved name
     outside it is a bug, surfaced as ``ValueError``."""
 
@@ -215,6 +225,7 @@ class Format(str, Enum):
     EPUB = "epub"
     CSV = "csv"
     TSV = "tsv"
+    MSG = "msg"
 
 
 class PageKind(str, Enum):
@@ -289,7 +300,7 @@ def to_markdown(
     encrypted PDF (the PDF kinds only; a password on any other format is
     a clean error); an explicit ``max_bytes=`` is binding on every engine
     lane, checked before a byte is read or copied, while ``None`` bounds
-    the read in two phases: the metered anydoc/oxide/HTML lanes refuse during
+    the read in two phases: the metered anydoc/oxide/HTML/MSG lanes refuse during
     the read at the 32 MiB default ceiling (HTML amplifies ~23x input,
     measured), and the pdf lane reads
     under the finite 512 MiB backstop. ``exclude_tags=`` drops HTML
@@ -326,7 +337,8 @@ def to_text(
     ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
     with the markdown
     normalized to plain text: one text shape for every format and
-    engine. Returns ``(Format, text)``."""
+    engine. A plain ``.msg`` body is already literal text and bypasses
+    Markdown stripping. Returns ``(Format, text)``."""
     resolved, text = _native_to_text(
         _coerce_path(path),
         data,
@@ -412,12 +424,15 @@ def html_title(
 
 
 def sniff(data: bytes) -> Format | None:
-    """The content-marker format detector over bytes alone: what
-    ``to_markdown`` would resolve ``data`` to with no path and no
-    extension. ``None`` = the content names no format. Not a bounded
-    marker scan: anydoc's detect parses the package containers; a
-    120 KiB zip measured 267 MiB peak RSS to answer docx (the full cost
-    is the native docstring's)."""
+    """The content-marker format detector over bytes alone: what a
+    content-sniffed ``to_markdown`` call (without an explicit ``format=``
+    override) would resolve ``data`` to with no path and no extension.
+    Inspects ZIP packages via a bounded metadata-only preflight and walks
+    OLE container directory/FAT chains behind a pre-open 50,000-entry
+    directory guard before opening. ``None`` covers unrecognized content
+    (including declined shapes such as JSON-lines), ZIP packages whose
+    metadata exceeds the sniff caps, and OLE containers rejected by the
+    pre-open directory guard."""
     name = _native_sniff(data)
     return None if name is None else Format(name)
 
@@ -589,7 +604,7 @@ def page_geometry(
     function's docstring): one entry per unit of the resolved format —
     PDF pages, docx sections, pptx slides, xlsx worksheets, legacy
     sections — ``None`` where that unit declares no geometry, exactly one
-    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub and
+    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub/msg and
     the ODF family, unit = whole document), ``[]`` only for zero units.
     Entries are the native :class:`PageGeometry` (exposed directly, with
     structural ``==`` — the deliberate deviation from the
@@ -601,8 +616,9 @@ def page_geometry(
     answers ``[None]`` on every backend); ``password=`` for an encrypted
     PDF (a password on any other format is a clean error); an explicit
     ``max_bytes=`` binds before the read, ``None`` keeps the 32 MiB
-    default ceiling on the office leg (a post-read check there) while the
-    pdf lane reads under the finite 512 MiB backstop. The whole
+    default ceiling on the office leg and msg under ``format=None`` (explicit
+    ``format="msg"`` skips the read) while the pdf lane reads under the
+    finite 512 MiB backstop. The whole
     read+resolve+geometry pass runs GIL-free. ⚠ A malformed PDF can crash
     the process (uncatchable native stack exhaustion in the pdf_oxide
     engine): sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
@@ -661,8 +677,9 @@ def page_layout(
     is ``"auto"``/``"oxide"`` (identical on this surface; ``"anydoc"`` is
     refused where geometry is obtainable); ``password=`` for an encrypted
     PDF; an explicit ``max_bytes=`` binds before the read, ``None`` keeps
-    the 32 MiB default ceiling on the office leg (a post-read check
-    there) while the pdf lane reads under the finite 512 MiB backstop.
+    the 32 MiB default ceiling on the office leg and msg under ``format=None``
+    (explicit ``format="msg"`` skips the read) while the pdf lane reads
+    under the finite 512 MiB backstop.
     The whole read+resolve+layout pass runs GIL-free. ⚠ A malformed PDF
     can crash the process (uncatchable native stack exhaustion in the
     pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
@@ -858,8 +875,9 @@ def document_structure(
     """Extract structured document content (the full contract is in the
     native function's docstring): one report whose ``format``
     discriminates and whose ``payload`` is exactly one of
-    :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure`
-    — narrow with ``isinstance(report.payload, ...)``. docx: the body's
+    :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure` /
+    :class:`MsgStructure` — narrow with ``isinstance(report.payload, ...)``.
+    docx: the body's
     blocks (headings with ``level`` clamped 1..=6 plus the raw
     ``outline_level``, effective-property list state, block text, tables
     with gridSpan/vMerge spans and ``tblCaption``, links, real pictures,
@@ -875,33 +893,35 @@ def document_structure(
     lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
     ranges and url/title, table grids with spans and header flags) — the
-    conversion output discarded. Entries carry container anchors, never
-    boxes. ``backend=`` is ``"auto"``/``"oxide"`` (identical on the served
-    office rows); every refused format (pdf, doc/xls/ppt, pptx,
-    rtf/odt/ods/odp/epub/csv) refuses on every backend with a
-    format-level ``ValueError`` fired before any read (``pdf``'s answer is
+    conversion output discarded; msg: the crate's own MS-OXMSG reader (sender,
+    To/Cc/Bcc recipients, envelope fields, raw body parts, and metadata-only
+    attachments). Entries carry container anchors, never boxes. ``backend=``
+    is ``"auto"``/``"oxide"`` (identical on the served office rows); every
+    refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses
+    on every backend with a format-level ``ValueError`` fired before any read (``pdf``'s answer is
     already ``page_layout``/``page_tables``), the served office rows refuse
-    ``"anydoc"`` as a capability, html's forced backends are conversion's
-    own ``UnsupportedBackend`` pair, and an OLE container under the Excel
+    ``"anydoc"`` as a capability, html's and msg's forced backends are
+    conversion's own ``UnsupportedBackend`` pair, and an OLE container under the Excel
     kind refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
-    32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap (shared across metadata entries and cells on xlsx, just as across
+    32 MiB default ceiling on every served row; the office/html 200,000-entry
+    payload cap (shared across metadata entries and cells on xlsx, just as across
     blocks/cells on docx and nodes/grid-cells on html) truncates with
-    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
-    emitted file-controlled variable-length xlsx text field (worksheet names,
-    declared dimensions, worksheet damage notices, merged-cell ranges,
-    chartsheet, unreadable-sheet, and unreadable-part names, defined names,
-    hyperlinks, comments, cell values, and formulas) in Unicode scalar values
-    (``None`` applies the 32,768 default), and all
+    ``entries_truncated``, never refusing; msg separately caps recipients and
+    attachments at 2,048 each and ``unreadable_parts`` at 32. ``max_cell_chars=``
+    bounds each emitted file-controlled variable-length xlsx text field
+    (worksheet names, declared dimensions, worksheet damage notices,
+    merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part
+    names, defined names, hyperlinks, comments, cell values, and formulas) in
+    Unicode scalar values (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across the payload (including
     per-cell ``number_format`` strings) also stays inside a 64 MiB
     cumulative emitted-text budget; capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/html is a ``ValueError``. A number-format code
-    past 255 scalar values is omitted, reported on
+    non-``None`` cap on docx/html/msg is a ``ValueError``. A number-format
+    code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""
     return _native_document_structure(

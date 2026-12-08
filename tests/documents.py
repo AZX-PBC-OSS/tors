@@ -33,6 +33,12 @@ parsers for those formats. One intentional content split: CJK and emoji live
 in every format except the PDF: WinAnsi-encoded Helvetica cannot
 represent them (the constraint of the minimal-PDF subset), so the
 PDF carries ASCII + latin-1 text only.
+
+A later section builds the shared `.msg` (MS-OXMSG / CFB v3) fixtures for
+the document-structure suite, with a stdlib-only container writer: pinned
+timestamps, balanced directory trees, a mini stream, and a DIFAT chain once
+the FAT outgrows the header window, so a multi-megabyte attachment fixture
+is spec-shaped too.
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import base64
 import hashlib
 import io
 import re
+import struct
 import zipfile
 import zlib
 from pathlib import Path
@@ -3415,6 +3422,526 @@ EXPECTED_TEXT.update(
         ),
     }
 )
+
+# --- the .msg (MS-OXMSG / CFB v3) fixture builder ------------------------------------
+#
+# The corpus's one `.msg` builder: a stdlib-only, byte-deterministic CFB v3
+# writer (no third-party container library, no clock: every timestamp in the
+# header, the directory entries, and the property values is pinned), plus the
+# MS-OXMSG property-table and sub-storage shapes on top of it. Shared by the
+# stub-parity tests here and the Python integration/resource suites.
+#
+# Why hand-rolled rather than a container library: the alternatives a reader
+# would reach for are Python `olefile` / `compoundfiles` (new third-party dev
+# dependencies for tests that must stay installable offline, and neither pins
+# timestamps or lets the test choose DIFAT placement) and the `cfb` crate the
+# Rust side already uses (not reachable from this process). The writer is
+# ~300 lines, lives only here, and is proven against the reader in both
+# directions: the fixtures round-trip through the Rust parser, and
+# `test_the_msg_fixture_builds_byte_identical_containers` pins the bytes.
+
+_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_CFB_SECTOR = 512
+_CFB_MINI_SECTOR = 64
+_CFB_MINI_CUTOFF = 4096
+_CFB_END_OF_CHAIN = 0xFFFFFFFE
+_CFB_FREE_SECTOR = 0xFFFFFFFF
+_CFB_FAT_SECTOR = 0xFFFFFFFD
+_CFB_DIFAT_SECTOR = 0xFFFFFFFC
+_CFB_NO_STREAM = 0xFFFFFFFF
+_CFB_HEADER_LEN = 512
+_CFB_ENTRY_LEN = 128
+_CFB_NAME_UNITS = 31
+_CFB_DIFAT_SLOTS = 109
+_CFB_DIFAT_LINKS = _CFB_SECTOR // 4 - 1
+
+_CFB_ROOT_ENTRY = 5
+_CFB_STORAGE_ENTRY = 1
+_CFB_STREAM_ENTRY = 2
+
+_MSG_READABLE_WRITABLE = 0x2 | 0x4
+_MSG_PT_I4 = 0x0003
+_MSG_PT_STRING8 = 0x001E
+_MSG_PT_STRING = 0x001F
+_MSG_PT_TIME = 0x0040
+_MSG_PT_BINARY = 0x0102
+_MSG_PT_OBJECT = 0x000D
+_MSG_ROOT_HEADER_LEN = 32
+_MSG_OBJECT_HEADER_LEN = 8
+
+
+class _ShortChainStream:
+    """Stream bytes whose directory entry declares the full length while the
+    FAT chain allocates only the first sector: a reader that opens the stream
+    fails or comes up short, but every metadata-only reader still reports
+    ``len(data)`` as the declared size. Used to prove a payload is never
+    read."""
+
+    __slots__ = ("allocated", "data")
+
+    def __init__(self, data: bytes) -> None:
+        if len(data) < _CFB_MINI_CUTOFF:
+            raise ValueError("a short chain needs a regular (non-mini) stream")
+        self.data = data
+        self.allocated = _CFB_SECTOR
+
+
+def _cfb_name_order(name: str) -> tuple[int, bytes]:
+    """MS-CFB's shortlex name order: UTF-16 code-unit length first, then the
+    upper-cased units. Fixture names are ASCII, so ``str.upper`` is the
+    directory's own case folding for them."""
+    return (len(name.encode("utf-16-le")) // 2, name.upper().encode("utf-16-le"))
+
+
+def _cfb_directory_entry(
+    name: str,
+    entry_type: int,
+    *,
+    left: int = _CFB_NO_STREAM,
+    right: int = _CFB_NO_STREAM,
+    child: int = _CFB_NO_STREAM,
+    start: int = _CFB_END_OF_CHAIN,
+    size: int = 0,
+) -> bytes:
+    """One 128-byte [MS-CFB] 2.6.1 directory entry, timestamps pinned to zero."""
+    encoded = name.encode("utf-16-le")
+    if len(encoded) > _CFB_NAME_UNITS * 2:
+        raise ValueError(f"CFB object name too long: {name!r}")
+    entry = bytearray(_CFB_ENTRY_LEN)
+    entry[: len(encoded)] = encoded
+    struct.pack_into("<H", entry, 64, len(encoded) + 2)
+    entry[66] = entry_type
+    entry[67] = 1  # black, the tree colour a reader ignores but a writer sets
+    struct.pack_into("<III", entry, 68, left, right, child)
+    struct.pack_into("<I", entry, 116, start)
+    struct.pack_into("<Q", entry, 120, size)
+    return bytes(entry)
+
+
+def _cfb_container(tree: dict[str, object]) -> bytes:
+    """Assemble a CFB v3 container. ``tree`` maps a root-level name to stream
+    bytes or to a nested dict (a storage); streams under the mini-stream
+    cutoff live in the mini stream, as the spec requires."""
+    nodes: list[dict[str, object]] = [
+        {
+            "name": "Root Entry",
+            "type": _CFB_ROOT_ENTRY,
+            "children": [],
+            "data": None,
+        }
+    ]
+
+    def add(name: str, value: object, parent: int) -> None:
+        node_id = len(nodes)
+        if isinstance(value, dict):
+            nodes.append(
+                {"name": name, "type": _CFB_STORAGE_ENTRY, "children": [], "data": None}
+            )
+            nodes[parent]["children"].append(node_id)
+            for child_name, child_value in value.items():
+                add(child_name, child_value, node_id)
+        elif isinstance(value, _ShortChainStream):
+            nodes.append(
+                {
+                    "name": name,
+                    "type": _CFB_STREAM_ENTRY,
+                    "children": [],
+                    "data": value.data,
+                    "allocated": value.allocated,
+                }
+            )
+            nodes[parent]["children"].append(node_id)
+        else:
+            data = bytes(value)
+            nodes.append(
+                {
+                    "name": name,
+                    "type": _CFB_STREAM_ENTRY,
+                    "children": [],
+                    "data": data,
+                    "allocated": len(data),
+                }
+            )
+            nodes[parent]["children"].append(node_id)
+
+    for root_name, root_value in tree.items():
+        add(root_name, root_value, 0)
+
+    # Each storage's children form a binary search tree over the MS-CFB name
+    # order; a balanced tree keeps every lookup short.
+    def link(ids: list[int]) -> int:
+        if not ids:
+            return _CFB_NO_STREAM
+        middle = len(ids) // 2
+        left = link(ids[:middle])
+        right = link(ids[middle + 1 :])
+        nodes[ids[middle]]["left"] = left
+        nodes[ids[middle]]["right"] = right
+        return ids[middle]
+
+    for node in nodes:
+        node["left"] = _CFB_NO_STREAM
+        node["right"] = _CFB_NO_STREAM
+        node["child"] = _CFB_NO_STREAM
+        node["start"] = _CFB_END_OF_CHAIN
+        node["size"] = 0
+    for node in nodes:
+        children = sorted(
+            node["children"], key=lambda node_id: _cfb_name_order(nodes[node_id]["name"])
+        )
+        node["child"] = link(children)
+
+    # Allocate the mini stream first: every stream under the cutoff becomes a
+    # chain of 64-byte mini sectors inside the root entry's stream.
+    mini_stream = bytearray()
+    minifat: list[int] = []
+    regular: list[tuple[int, int]] = []  # (node id, page count)
+    for node_id, node in enumerate(nodes):
+        data = node["data"]
+        if data is None:
+            continue
+        node["size"] = len(data)
+        if len(data) >= _CFB_MINI_CUTOFF:
+            regular.append((node_id, (node["allocated"] + _CFB_SECTOR - 1) // _CFB_SECTOR))
+            continue
+        count = (len(data) + _CFB_MINI_SECTOR - 1) // _CFB_MINI_SECTOR
+        start = len(minifat)
+        minifat.extend(
+            start + index + 1 if index + 1 < count else _CFB_END_OF_CHAIN
+            for index in range(count)
+        )
+        node["start"] = start if count else _CFB_END_OF_CHAIN
+        mini_stream += data + b"\0" * (count * _CFB_MINI_SECTOR - len(data))
+
+    entries_per_page = _CFB_SECTOR // _CFB_ENTRY_LEN
+    directory_pages = (len(nodes) + entries_per_page - 1) // entries_per_page
+    minifat_bytes = 4 * len(minifat)
+    minifat_pages = (minifat_bytes + _CFB_SECTOR - 1) // _CFB_SECTOR
+    mini_pages = (len(mini_stream) + _CFB_SECTOR - 1) // _CFB_SECTOR
+    regular_pages = sum(page_count for _, page_count in regular)
+
+    # The FAT's own size feeds back into the sector count, and a FAT larger
+    # than the header's 109-entry DIFAT window needs DIFAT sectors of its
+    # own (127 more FAT sector ids each): iterate to the fixed point.
+    fat_pages = 1
+    difat_pages = 0
+    while True:
+        total = (
+            fat_pages + difat_pages + directory_pages + minifat_pages + mini_pages + regular_pages
+        )
+        needed_fat = (total + _CFB_SECTOR // 4 - 1) // (_CFB_SECTOR // 4)
+        excess = max(0, needed_fat - _CFB_DIFAT_SLOTS)
+        needed_difat = (excess + _CFB_DIFAT_LINKS - 1) // _CFB_DIFAT_LINKS
+        if (needed_fat, needed_difat) == (fat_pages, difat_pages):
+            break
+        fat_pages, difat_pages = needed_fat, needed_difat
+    total_pages = (
+        fat_pages + difat_pages + directory_pages + minifat_pages + mini_pages + regular_pages
+    )
+
+    fat = [_CFB_FREE_SECTOR] * (fat_pages * (_CFB_SECTOR // 4))
+
+    def allocate(start: int, count: int) -> None:
+        for index in range(count):
+            fat[start + index] = _CFB_END_OF_CHAIN if index + 1 == count else start + index + 1
+
+    for sector in range(fat_pages):
+        fat[sector] = _CFB_FAT_SECTOR
+    next_sector = fat_pages
+    difat_start = next_sector
+    for sector in range(difat_start, difat_start + difat_pages):
+        fat[sector] = _CFB_DIFAT_SECTOR
+    next_sector += difat_pages
+    directory_start = next_sector
+    allocate(directory_start, directory_pages)
+    next_sector += directory_pages
+    minifat_start = next_sector
+    allocate(minifat_start, minifat_pages)
+    next_sector += minifat_pages
+    mini_start = next_sector
+    allocate(mini_start, mini_pages)
+    next_sector += mini_pages
+    for node_id, page_count in regular:
+        nodes[node_id]["start"] = next_sector
+        allocate(next_sector, page_count)
+        next_sector += page_count
+    assert next_sector == total_pages
+
+    root = nodes[0]
+    root["start"] = mini_start if mini_pages else _CFB_END_OF_CHAIN
+    root["size"] = len(mini_stream)
+
+    # The DIFAT chain names every FAT sector beyond the header's 109-entry
+    # window, 127 per sector with the next pointer in the last slot.
+    difat_ids = list(range(_CFB_DIFAT_SLOTS, fat_pages))
+    difat_sectors = bytearray(difat_pages * _CFB_SECTOR)
+    for page in range(difat_pages):
+        chunk = difat_ids[page * _CFB_DIFAT_LINKS : (page + 1) * _CFB_DIFAT_LINKS]
+        chunk += [_CFB_FREE_SECTOR] * (_CFB_DIFAT_LINKS - len(chunk))
+        offset = page * _CFB_SECTOR
+        struct.pack_into(f"<{_CFB_DIFAT_LINKS}I", difat_sectors, offset, *chunk)
+        following = difat_start + page + 1 if page + 1 < difat_pages else _CFB_END_OF_CHAIN
+        struct.pack_into("<I", difat_sectors, offset + _CFB_DIFAT_LINKS * 4, following)
+
+    header = bytearray(_CFB_HEADER_LEN)
+    header[:8] = _CFB_MAGIC
+    struct.pack_into("<HHHHH", header, 24, 0x003E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<I", header, 40, 0)  # v3 directories are chained, not counted
+    struct.pack_into("<I", header, 44, fat_pages)
+    struct.pack_into("<I", header, 48, directory_start)
+    struct.pack_into("<I", header, 56, _CFB_MINI_CUTOFF)
+    struct.pack_into("<I", header, 60, minifat_start if minifat_pages else _CFB_END_OF_CHAIN)
+    struct.pack_into("<I", header, 64, minifat_pages)
+    struct.pack_into("<I", header, 68, difat_start if difat_pages else _CFB_END_OF_CHAIN)
+    struct.pack_into("<I", header, 72, difat_pages)
+    struct.pack_into(
+        f"<{_CFB_DIFAT_SLOTS}I",
+        header,
+        76,
+        *(
+            sector if sector < min(fat_pages, _CFB_DIFAT_SLOTS) else _CFB_FREE_SECTOR
+            for sector in range(_CFB_DIFAT_SLOTS)
+        ),
+    )
+
+    directory = bytearray(directory_pages * _CFB_SECTOR)
+    for node_id, node in enumerate(nodes):
+        entry = _cfb_directory_entry(
+            node["name"],
+            node["type"],
+            left=node["left"],
+            right=node["right"],
+            child=node["child"],
+            start=node["start"],
+            size=node["size"],
+        )
+        directory[node_id * _CFB_ENTRY_LEN : (node_id + 1) * _CFB_ENTRY_LEN] = entry
+
+    def pad_to_pages(data: bytes, count: int) -> bytes:
+        return data + b"\0" * (count * _CFB_SECTOR - len(data))
+
+    out = bytearray(header)
+    out += b"".join(struct.pack("<I", value) for value in fat)
+    out += difat_sectors
+    out += directory
+    out += pad_to_pages(b"".join(struct.pack("<I", value) for value in minifat), minifat_pages)
+    out += pad_to_pages(bytes(mini_stream), mini_pages)
+    for node_id, count in regular:
+        out += pad_to_pages(nodes[node_id]["data"][: nodes[node_id]["allocated"]], count)
+    assert len(out) == (total_pages + 1) * _CFB_SECTOR
+    return bytes(out)
+
+
+def _msg_property_tag(prop_id: int, prop_type: int) -> int:
+    return (prop_type << 16) | prop_id
+
+
+def _msg_substg_name(prop_id: int, prop_type: int) -> str:
+    """The value stream's name ([MS-OXMSG] 2.2.2.1): property id, then type."""
+    return f"__substg1.0_{prop_id:04X}{prop_type:04X}"
+
+
+class MsgBuilder:
+    """A deterministic `.msg` container: one MS-OXMSG property table (the
+    32-byte root header, or the 8-byte object header via :meth:`object`),
+    its ``__substg1.0_<PPPP><TTTT>`` value streams, and any recipient,
+    attachment, or raw sub-storage. Chaining is fluent; :meth:`build`
+    returns the CFB v3 bytes with every timestamp pinned to zero."""
+
+    def __init__(self, *, header_len: int = _MSG_ROOT_HEADER_LEN) -> None:
+        self._header = bytearray(header_len)
+        self._entries: list[tuple[int, int, bytes]] = []
+        self._streams: dict[str, bytes | _ShortChainStream] = {}
+        self._objects: list[tuple[str, MsgBuilder]] = []
+        self._write_property_stream = True
+
+    @classmethod
+    def object(cls) -> MsgBuilder:
+        """A recipient/attachment sub-storage's property table."""
+        return cls(header_len=_MSG_OBJECT_HEADER_LEN)
+
+    def declared_counts(self, recipients: int, attachments: int) -> MsgBuilder:
+        struct.pack_into("<II", self._header, 16, recipients, attachments)
+        return self
+
+    def string(self, prop_id: int, text: str) -> MsgBuilder:
+        return self._variable(prop_id, _MSG_PT_STRING, (text + "\0").encode("utf-16-le"))
+
+    def string8(self, prop_id: int, data: bytes) -> MsgBuilder:
+        return self._variable(prop_id, _MSG_PT_STRING8, data + b"\0")
+
+    def binary(self, prop_id: int, data: bytes) -> MsgBuilder:
+        return self._variable(prop_id, _MSG_PT_BINARY, data)
+
+    def binary_with_short_chain(self, prop_id: int, data: bytes) -> MsgBuilder:
+        """A binary property whose value stream DECLARES ``len(data)`` bytes
+        while its FAT chain allocates only the first sector: the directory
+        metadata and the global FAT stay valid, but a reader that opens the
+        stream fails or comes up short. A call that still reports the
+        declared size proves the stream was never read."""
+        return self._variable(prop_id, _MSG_PT_BINARY, _ShortChainStream(data))
+
+    def integer(self, prop_id: int, value: int) -> MsgBuilder:
+        self._entries.append(
+            (
+                _msg_property_tag(prop_id, _MSG_PT_I4),
+                _MSG_READABLE_WRITABLE,
+                struct.pack("<I", value) + b"\0" * 4,
+            )
+        )
+        return self
+
+    def time(self, prop_id: int, ticks: int) -> MsgBuilder:
+        self._entries.append(
+            (
+                _msg_property_tag(prop_id, _MSG_PT_TIME),
+                _MSG_READABLE_WRITABLE,
+                struct.pack("<Q", ticks),
+            )
+        )
+        return self
+
+    def raw_entry(
+        self,
+        prop_id: int,
+        prop_type: int,
+        value: bytes = b"",
+        *,
+        flags: int = _MSG_READABLE_WRITABLE,
+    ) -> MsgBuilder:
+        inline = value + b"\0" * (8 - len(value))
+        self._entries.append((_msg_property_tag(prop_id, prop_type), flags, inline))
+        return self
+
+    def raw_stream(self, name: str, data: bytes) -> MsgBuilder:
+        self._streams[name] = data
+        return self
+
+    def storage(self, name: str, table: MsgBuilder) -> MsgBuilder:
+        """Embed a named sub-storage with its own table — a recipient, an
+        attachment, or an embedded message's ``__substg1.0_3701000D``
+        storage (which holds a whole nested message container)."""
+        self._objects.append((name, table))
+        return self
+
+    def recipient(self, index: int, table: MsgBuilder) -> MsgBuilder:
+        return self.storage(f"__recip_version1.0_#{index:08X}", table)
+
+    def attachment(self, index: int, table: MsgBuilder) -> MsgBuilder:
+        return self.storage(f"__attach_version1.0_#{index:08X}", table)
+
+    def without_property_stream(self) -> MsgBuilder:
+        """Omit the property stream: a sub-storage whose metadata is gone."""
+        self._write_property_stream = False
+        return self
+
+    def _variable(
+        self, prop_id: int, prop_type: int, data: bytes | _ShortChainStream
+    ) -> MsgBuilder:
+        tag = _msg_property_tag(prop_id, prop_type)
+        self._entries.append((tag, _MSG_READABLE_WRITABLE, b"\0" * 8))
+        self._streams[_msg_substg_name(prop_id, prop_type)] = data
+        return self
+
+    def _property_stream(self) -> bytes:
+        table = bytearray(self._header)
+        for tag, flags, value in self._entries:
+            table += struct.pack("<II", tag, flags) + value
+        return bytes(table)
+
+    def _tree(self) -> dict[str, object]:
+        tree: dict[str, object] = {}
+        if self._write_property_stream:
+            tree["__properties_version1.0"] = self._property_stream()
+        tree.update(self._streams)
+        for name, table in self._objects:
+            tree[name] = table._tree()
+        return tree
+
+    def build(self) -> bytes:
+        return _cfb_container(self._tree())
+
+
+def generate_msg_structure() -> bytes:
+    """The `.msg` structure fixture: a sender and To/Cc/Bcc recipients
+    spanning the SMTP and X.500 spellings, both raw body parts, the
+    submission and delivery times kept apart, and one by-value plus one
+    depth-0 embedded attachment."""
+    to = MsgBuilder.object()
+    to.integer(0x0C15, 1).string(0x3001, "Bob").string(0x39FE, "bob@example.com")
+    cc = MsgBuilder.object()
+    cc.integer(0x0C15, 2)
+    cc.string(0x3001, "Carol").string(0x3003, "/o=Contoso/cn=Carol").string(0x3002, "EX")
+    bcc = MsgBuilder.object()
+    bcc.integer(0x0C15, 3).string(0x39FE, "dave@example.com")
+    attached = MsgBuilder.object()
+    attached.integer(0x3705, 1)
+    attached.string(0x3707, "quarterly.txt").string(0x370E, "text/plain")
+    attached.string(0x3712, "part-1").binary(0x3701, b"attached payload")
+    forwarded = MsgBuilder()
+    forwarded.string(0x0037, "Forwarded subject").string(0x1000, "Forwarded body text.")
+    embedded = MsgBuilder.object()
+    embedded.integer(0x3705, 5).string(0x3707, "forwarded.msg")
+    embedded.raw_entry(0x3701, _MSG_PT_OBJECT).storage("__substg1.0_3701000D", forwarded)
+    return (
+        MsgBuilder()
+        .declared_counts(3, 2)
+        .string(0x0037, f"Quarterly & <numbers> {_E_ACUTE}")
+        .string(0x001A, "IPM.Note")
+        .string(0x1035, "<quarterly@example.com>")
+        .string(0x1042, "<earlier@example.com>")
+        .time(0x0039, 134_411_343_950_000_000)
+        .time(0x0E06, 134_411_344_000_000_000)
+        .string(0x0042, "Alice & Bob")
+        .string(0x5D02, "alice@example.com")
+        .string(0x1000, "Plain body text.")
+        .binary(0x1013, b"<p>HTML body</p>")
+        .recipient(0, to)
+        .recipient(1, cc)
+        .recipient(2, bcc)
+        .attachment(0, attached)
+        .attachment(1, embedded)
+        .build()
+    )
+
+
+def generate_msg_with_attachment(payload: bytes, *, short_chain: bool = False) -> bytes:
+    """A `.msg` carrying one by-value attachment and no body: the shape the
+    memory-ceiling and non-disclosure gates carry a large payload through.
+
+    ``short_chain=True`` allocates only the payload's first sector while the
+    directory entry keeps declaring ``len(payload)`` (metadata intact, global
+    FAT valid): any reader that opens the payload fails, so a conversion or
+    structure call that succeeds and reports the declared size proves the
+    bytes were never read."""
+    attached = MsgBuilder.object()
+    attached.integer(0x3705, 1).string(0x3707, "payload.bin")
+    attached.string(0x370E, "application/octet-stream")
+    if short_chain:
+        attached.binary_with_short_chain(0x3701, payload)
+    else:
+        attached.binary(0x3701, payload)
+    return (
+        MsgBuilder()
+        .declared_counts(0, 1)
+        .string(0x0037, "Attachment message")
+        .attachment(0, attached)
+        .build()
+    )
+
+
+def generate_encrypted_office_package() -> bytes:
+    """A password-protected Office package's outer CFB container: the
+    ``EncryptionInfo`` and ``EncryptedPackage`` streams an encrypted
+    docx/xlsx carries. It shares the OLE magic with `.msg` but holds no MAPI
+    property table, so nothing may resolve it as a message."""
+    return _cfb_container(
+        {
+            "EncryptionInfo": b"\x04\x00\x04\x00" + b"\0" * 60,
+            "EncryptedPackage": b"\0" * (_CFB_MINI_CUTOFF + 1),
+        }
+    )
+
 
 ENGINES_CORPUS: dict[str, bytes] = {
     "rtf": CORPUS["rtf"],

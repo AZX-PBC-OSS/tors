@@ -5,9 +5,9 @@ resolved format, the ``PdfClassification`` view for ``pdf_classify``,
 and the ``path``/``data=`` pair flows through unchanged (``data=`` being
 the in-memory caller's whole point: no thread hop should reintroduce a
 temp file). ``sniff`` is deliberately absent:
-it stays sync-only, a single short native pass (a container parse, not
-a marker scan; see the sync docstring's measured cost), where the
-thread hop would price the awaitable spelling above its value.
+it stays sync-only, a single short, bounded native pass (metadata-only
+ZIP preflight and pre-open OLE directory guard), where the thread hop
+would price the awaitable spelling above its value.
 
 Cancellation semantics: ``asyncio.to_thread`` is uncancellable
 mid-pass: cancelling the awaiting task (or a ``wait_for`` timeout)

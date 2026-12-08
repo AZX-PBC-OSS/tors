@@ -2,9 +2,10 @@
 
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
-odt/ods/odp, epub, csv/tsv), and HTML. The whole read + sniff + convert pass
-runs inside one `py.detach`, so the GIL stays free for the rest of your program
-while a large document converts. It ships as a second wheel:
+odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. The whole
+read + sniff + convert pass runs inside one `py.detach`, so the GIL stays free
+for the rest of your program while a large document converts. It ships as a
+second wheel:
 
 ```sh
 pip install tors[documents]
@@ -132,15 +133,21 @@ The rules in brief:
   the format from content markers (the PDF header, the RTF open group, OLE
   stream names, the ZIP package mimetype, the HTML document marker, with a
   delimiter-agreement heuristic for signature-less CSV), with the path's
-  extension as the fallback, so a mislabeled file still converts. The returned
+  extension as the fallback, so a mislabeled file still converts. OLE stream
+  names are corroborated by the message's MAPI property table, so a legacy
+  `doc`/`xls`/`ppt` container is never taken for an Outlook message. The returned
   `Format` is what the conversion actually used, and the Excel family reports
   its container honestly: `"xls"` for OLE bytes, `"xlsx"` for a ZIP package,
   regardless of what the explicit name said.
 - `sniff(data)` answers the same content question standalone, over bytes alone
-  with no path: the mislabeled-download answer. It opens and parses the
-  container (anydoc's detection reads the ZIP/OLE package metadata; a 120 KiB
-  zip measured 267 MiB peak RSS to answer docx), so budget it like a parse,
-  not a marker scan. `None` is not an error: the content names no format.
+  with no path: the mislabeled-download answer. It inspects ZIP packages via
+  a bounded metadata-only preflight (central directory plus capped package
+  metadata streams, never inflating full document payloads) and walks OLE
+  container directory/FAT chains behind the pre-open 50,000-entry directory
+  guard before opening the container. `None` is not an error: it covers
+  unrecognized content (including signature-less text such as non-CSV prose or
+  JSON-lines), ZIP packages whose metadata exceeds the sniff caps, and OLE
+  containers rejected by the pre-open directory guard.
 - `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
@@ -267,9 +274,12 @@ see SECURITY.md for the coordination status.
 
 ## The engine matrix
 
-Four engines, routed per format family by head-to-head measurement (the full
-comparison lives in the `documents_impl` crate docs; the suite pinning it is
-`tests/test_documents_engines.py`). `backend="auto"` is the measured-best
+Five engines — the four third-party engines plus the crate's own `.msg`
+reader — routed per format family: head-to-head measurement for the
+third-party families, and the crate's own reader for `.msg`, which no
+third-party engine in the tree reads. The full comparison lives in the
+`documents_impl` crate docs; the suite pinning it is
+`tests/test_documents_engines.py`. `backend="auto"` is the measured-best
 lane; a forced backend raises on a format its engine cannot read, never a
 silent fallback:
 
@@ -285,6 +295,7 @@ silent fallback:
 | odt / ods / odp | anydoc | `ValueError` | anydoc |
 | epub | anydoc | `ValueError` | anydoc |
 | csv / tsv | anydoc | `ValueError` | anydoc |
+| msg | the crate's own MS-OXMSG reader | `ValueError` | `ValueError` |
 
 `xlsb` is absent on purpose: the name routes the Excel kind, but genuine xlsb
 content (BIFF12 `.bin` sheets, not worksheet XML) is refused by both engines.
@@ -320,6 +331,17 @@ inflate past 512 MiB in total (declared sizes summed first, then the parts
 re-inflated under a hard per-part bound: a lying header cannot get past
 it), the multi-part shape every per-part cap alone slips under.
 
+No engine already in the dependency tree reads MS-OXMSG. Standalone
+third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
+LZFu), but `tors` ships its own bounded CFB/MAPI reader and LZFu/MELA
+decompressor so the engine directly owns its pre-open directory, per-stream,
+cumulative-read, and decompression limits and the typed `MsgStructure` /
+`unreadable_parts` surface without adding extra crate trees, keeping the
+dependency graph minimal (`docs/dependencies.md`). Forced
+third-party lanes (`backend="oxide"` / `"anydoc"`) are capability refusals,
+never silent fallbacks. See [Outlook messages](#outlook-messages-msg) below
+for the lane's scope and bounds.
+
 Every probe-able cell above was verified against the committed fixtures in
 `tests/engines_corpus/`, the OOXML alias containers included (`docm`/`xlsm`/
 `ppsx` fixtures are [Content_Types].xml rewrites of the base generators,
@@ -327,7 +349,103 @@ converted byte-identically to their bases and pinned as such). The legacy
 `doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
 in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
 the crate-side tests (`src/documents_impl.rs`) and the Python suite
-(`tests/test_documents_engines.py`).
+(`tests/test_documents_engines.py`). The `.msg` row's conversions and refusals
+run against the suite's deterministic CFB v3 message builder in
+`tests/documents.py`, since no Outlook-authored sample is committed.
+
+## Outlook messages (.msg)
+
+A `.msg` is an Outlook message: an OLE2/[MS-CFB] compound file whose MAPI
+property table carries the envelope, the body, and the recipient and
+attachment metadata. It shares the OLE magic with the legacy `doc`/`xls`/`ppt`
+containers and with encrypted OOXML packages, so the format is named by the
+message's own `__properties_version1.0` stream (at least its 32-byte header),
+never by the signature alone: `sniff` answers `Format.MSG` only for that shape,
+and a legacy workbook or an `EncryptedPackage` never resolves as a message
+(they keep their own answer, or `None`).
+
+`backend="auto"` routes a message to the crate's own reader; a forced
+`backend="oxide"` or `"anydoc"` is the conversion lane's `UnsupportedBackend`
+refusal, and `pages=`, `password=`, and `exclude_tags=` are refused by name — a
+message has no pages, no encryption door, and no HTML boilerplate filter.
+
+`to_markdown` renders a concise GFM header block from the message's own fields,
+then the body: `# <Subject>`, one bold line each for the sender, To, Cc, and
+Date, a `---` rule, and only the fields the message actually has (no YAML
+frontmatter, no attachments prose block). The body is the highest-priority part
+present: `PR_HTML` through the HTML engine; else compressed RTF through the
+bounded MS-OXRTFCP decompressor and anydoc's RTF reader; else the plain
+`PR_BODY` literally (a plain body is already text, so Markdown punctuation in
+it is not stripped). A message with no body part renders the header block alone.
+`to_text` renders the same header as plain text and keeps its values literal,
+so `&amp;` and backslashes in an untrusted subject or display name survive
+untouched.
+
+V1 scope, disclosed rather than hidden:
+
+- **`\fromhtml1` is not de-encapsulated.** MS-OXRTFEX stores an HTML body
+  inside compressed RTF; V1 decompresses the RTF and hands it to the RTF
+  reader, which preserves prose, lists, tables, and `HYPERLINK` fields. The
+  structure surface reports what actually happened there:
+  `body_format="rtf"` with `body_html=None`, never HTML it does not have.
+- **Attachments are metadata only.** Conversion never opens an attachment
+  sub-storage; `document_structure` reports each attachment's filename, MIME
+  type, content id, declared payload size, and method, never its bytes. The
+  declared size is a by-value attachment's: every other method keeps its
+  payload elsewhere (an embedded message or OLE storage, or outside the
+  container), so `size_bytes` is `None` for it. A depth-0 embedded `.msg`
+  reports `method="embedded_msg"` and is not walked; recursive
+  embedded-message extraction and opt-in payload bytes are deferred.
+- **Named properties and calendar schemas are deferred.** The envelope, body
+  parts, recipients, and attachment metadata above are the V1 surface.
+
+**`MsgAttachment.filename` is untrusted email metadata.** The sender chooses
+it, and it arrives with whatever path separators, `..` segments, control
+characters, or reserved names the message carries. Never join it to a
+filesystem path to save or open an attachment without sanitizing it first
+(strip directory components, reject absolute and traversal forms, and confine
+the result under a directory you own); it is safe as a display label, not as a
+path. **`MsgStructure.body_html` is likewise untrusted raw email HTML**:
+sanitize it before rendering in a browser or webview.
+
+Resource bounds are the lane's own, enforced before and during the parse: the
+32 MiB input ceiling (the metered lanes' default, overridable with
+`max_bytes=`); a 50,000-entry CFB directory cap checked from the FAT before
+the container is materialized; `cfb`'s `Allocator::validate` and
+`MiniAllocator::validate`, which reject duplicate-pointee FAT and MiniFAT
+sector aliases when opening the container, alongside chain walking
+(`Chain::new`) and open-time duplicate DIFAT/directory-sector checks that
+reject cycles; per-stream ceilings (256 KiB for a metadata string, 2 MiB for a
+property table, 16 MiB for a body or RTF stream) and one cumulative
+stream-read budget of `min(max(4 × input, 8 MiB), 64 MiB)` across the whole
+parse capping total bytes read across streams as defence in depth; and a
+16 MiB cap on LZFu/MELA decompression, with LZFu's exact CRC-32 verified
+before its RTF is trusted (MELA is uncompressed, and the protocol's zero CRC
+there is not checked). Those bounds, and the untrusted filename and HTML
+guidance, are summarized in SECURITY.md. Conversion fails closed on a corrupt
+selected body, an unreadable header or timestamp property, or a bound
+violation with `ValueError`, never a partial document; the structure lane
+reports independent metadata losses in `unreadable_parts` instead (see
+[Document structure](#document-structure)).
+On the geometry surfaces a message is a single flow with no declared geometry:
+`page_geometry` answers `[None]` and the four sibling probes answer one empty
+unit (see the geometry table below). `format=None` bounds the OLE sniff at the
+same 32 MiB default, while explicit `format="msg"` takes the zero-read door.
+The conversion pair, `document_structure`, and the geometry probes all have
+their `tors.documents.aio` twins, the same `asyncio.to_thread` discipline as
+every other document call.
+
+```python
+import sys
+sys.path.insert(0, "tests")
+import tors.documents
+
+from documents import generate_msg_structure
+
+fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+# (Format.MSG, "# Quarterly & <numbers> é\n\n**From:** Alice & Bob
+#  <alice@example.com>\n\n...")
+```
 
 ## Page geometry and layout
 
@@ -359,7 +477,7 @@ geometry at all", and the two deliberately disagree:
 | pptx | slide | slide count | office_oxide (raw layer) | `ValueError` |
 | xlsx | worksheet | worksheet count | office_oxide (count only) | `ValueError` |
 | doc / xls / ppt | section | section count | office_oxide (IR count) | `ValueError` |
-| html / csv / tsv / rtf / epub / odt / ods / odp | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` — nothing to refuse |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` — nothing to refuse |
 
 The worksheet count is the raw layer's kind-filtered WORKSHEETS
 (`SheetKind::Worksheet | Macro`): a chartsheet or dialog tab is not a
@@ -378,7 +496,10 @@ kind and office_oxide's content-type check refuses the slideshow package
 (the same `ValueError` the conversion lane raises). The no-geometry row runs
 no engine and answers the same `[None]` on every backend, `anydoc` included
 — nothing is silently fallen back, so nothing is refused; office units
-always report `rotation = 0` and no crop.
+always report `rotation = 0` and no crop. `msg` under `format=None` is the
+row's metering exception: its OLE sniff is bounded at 32 MiB by default on
+both input lanes, while explicit `format="msg"` needs no bytes and takes the
+zero-read door.
 
 Verified edge, disclosed beside the flag (verified against pdf_oxide
 0.3.78): the `rotation_degrees`
@@ -468,7 +589,7 @@ is the worst answer — so there the entry's `format` field marks
 |---|---|
 | pdf | the spatial detector's tables, per-cell boxes in render space |
 | office families | `[]` with `tables_refused: false` (capability statement; the `format` field is the marker) |
-| html / csv / tsv / rtf / epub / odt / ods / odp | `[]` at the one `geometry=None` entry |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg | `[]` at the one `geometry=None` entry |
 
 Three honesty laws ride on the boxes, and one flag:
 
@@ -639,8 +760,8 @@ chars; the whole-span box is the span's own, never the union.
 
 `document_structure` is the third capability table's surface: one report
 whose resolved `format` discriminates and whose `payload` is exactly one of
-`DocxStructure` / `XlsxStructure` / `HtmlStructure` (narrow with
-`isinstance(report.payload, ...)`). It answers a different question from
+`DocxStructure` / `XlsxStructure` / `HtmlStructure` / `MsgStructure` (narrow
+with `isinstance(report.payload, ...)`). It answers a different question from
 everything above — not "how do I render this document" and not "where is
 its content on a page", but **who can parse structure at all**: which
 formats hand over a parse tree (headings, list state, table grids, cell
@@ -651,6 +772,7 @@ values, sheet bounds) as their own engines see it.
 | docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
 | xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
 | html / htm / xhtml | `HtmlStructure` — the node array (the nine kinds), link annotations, table grids | html-to-markdown-rs (the conversion lane's own parse + structure collector) | the conversion output is discarded; the surface returns structure only |
+| msg | `MsgStructure` — sender, To/Cc/Bcc, envelope fields, raw body parts, metadata-only attachments | the crate's own MS-OXMSG reader | SMTP preferred over X.500; `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message (v1 does not de-encapsulate it) |
 | pdf | refused | — | PDF's structure answer is already two surfaces: `page_layout` + `page_tables` |
 | doc / xls / ppt | refused | — | office_oxide's converter-internal IR is not a raw layer (the converter's structure is a rendering choice) |
 | pptx (incl. `ppsx`) | refused (v1) | raw layer reachable | "reachable, not built yet" — the message never claims impossibility |
@@ -670,8 +792,9 @@ only the bounded 64 KiB prefix, never the whole buffer (keeping the GIL
 hold bounded on large buffers; the authoritative resolve on the full bytes
 stays post-detach). The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
-whole-document markdown; the raw layers are office_oxide's). html's forced
-backends are conversion's own `UnsupportedBackend` pair, byte-identical. An
+whole-document markdown; the raw layers are office_oxide's). html's and
+msg's forced backends are conversion's own `UnsupportedBackend` pair,
+byte-identical. An
 OLE container under the Excel kind refuses with the union message — it is a
 legacy xls workbook OR an encrypted xlsx package, both CFB, and the seam
 cannot disambiguate without a full legacy parse, so it never diagnoses one.
@@ -693,9 +816,17 @@ The surface-wide laws:
   `XlsxStructure.unreadable_parts`. When a worksheet's XML is malformed or
   truncated part-way through, the rows before the damage are salvaged and
   `XlsxSheet.damage` records what was kept and where parsing stopped.
-- **One entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
-  (200,000) bounds the payload's entry lists in document order as ONE
-  running budget that counts every materialized entry OBJECT: docx
+  `MsgStructure.unreadable_parts` does the same for a message's
+  independent metadata losses (an unassigned codepage, an unrepresentable
+  FILETIME, a missing value or payload stream, a recipient without a
+  usable type, a non-storage root entry carrying a collection prefix, or a
+  declared recipient/attachment count exceeding the storages found), capped
+  at 32; a resource-safety refusal fails the msg
+  call instead of truncating, and its own list caps (2,048 recipients,
+  2,048 attachments) raise `entries_truncated`.
+- **The office/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
+  (200,000) bounds the office/html payload's entry lists in document order as
+  ONE running budget that counts every materialized entry OBJECT: docx
   blocks AND the table cells inside a table block, xlsx metadata entries
   (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
   names, merged cells, hyperlinks, comments) AND cells, html nodes AND
@@ -711,7 +842,9 @@ The surface-wide laws:
   sheet whose comment list stopped early). Entry-cap truncation alone
   does not set `XlsxStructure.text_truncated`. It bounds PAYLOAD
   MARSHALLING, not the parse — the engine has already materialized
-  everything by the time the cap applies — and it never refuses.
+  everything by the time the cap applies — and it never refuses. The msg
+  row's caps are its own (2,048 recipients, 2,048 attachments, 32
+  `unreadable_parts`; see the loss law above).
 - **One text budget, truncate-with-marker.** XLSX text is additionally
   bounded on the payload side. `max_cell_chars` caps every file-controlled
   variable-length XLSX text field in Unicode scalar values on UTF-8
@@ -762,7 +895,7 @@ The surface-wide laws:
   followers, never incremented for local `max_cell_chars` formula capping),
   and `XlsxSheet.comments_truncated` reports upstream or local comment-list
   omission.
-  A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
+  A non-`None` `max_cell_chars` on a docx, html, or msg row is a `ValueError`;
   the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
   marshalling runs under the GIL, while zero is refused core-side after the

@@ -11,9 +11,9 @@ format, the ``PdfClassification`` view for ``pdf_classify``, never the
 raw native strings), and the ``path``/``data=`` pair flows through
 unchanged (``data=`` being the in-memory caller's whole point: no thread
 hop should reintroduce a temp file). ``sniff`` is deliberately absent:
-it stays sync-only, a single short native pass (a container parse, not
-a marker scan; see the sync docstring's measured cost), where the
-thread hop would price the awaitable spelling above its value.
+it stays sync-only, a single short, bounded native pass (metadata-only
+ZIP preflight and pre-open OLE directory guard), where the thread hop
+would price the awaitable spelling above its value.
 
 Unconditionally ``asyncio.to_thread``, no size-based branching, the same
 contract as ``tors.aio``: the choice between the sync spelling and this

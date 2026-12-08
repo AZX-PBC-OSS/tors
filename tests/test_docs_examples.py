@@ -1758,6 +1758,82 @@ class TestDocumentStructureExamples:
         ) == (100, True, True)
 
 
+class TestDocumentsMsgExamples:
+    """docs/documents.md's Outlook messages section and docs/api.md's msg
+    literals (the Format.MSG enum member, the conversion pair's header block,
+    the sniff answer, and the document_structure worked example), re-derived
+    against the built extension."""
+
+    def test_conversion_examples(self) -> None:
+        import sys
+
+        import tors.documents
+
+        sys.path.insert(0, "tests")
+        from documents import generate_msg_structure
+
+        assert tors.documents.Format.MSG == "msg"
+        assert tors.documents.sniff(generate_msg_structure()) is tors.documents.Format.MSG
+
+        fmt, markdown = tors.documents.to_markdown(data=generate_msg_structure())
+        assert fmt is tors.documents.Format.MSG
+        assert markdown == (
+            "# Quarterly & <numbers> \u00e9\n\n"
+            "**From:** Alice & Bob <alice@example.com>\n\n"
+            "**Date:** 2026-12-07T16:26:35Z\n\n"
+            "---\n\n"
+            "HTML body\n"
+        )
+        fmt, text = tors.documents.to_text(data=generate_msg_structure())
+        assert fmt is tors.documents.Format.MSG
+        assert text == (
+            "Quarterly & <numbers> \u00e9\n\n"
+            "From: Alice & Bob <alice@example.com>\n\n"
+            "Date: 2026-12-07T16:26:35Z\n\n"
+            "HTML body\n"
+        )
+        assert tors.documents.page_geometry(data=generate_msg_structure()) == [None]
+
+    def test_document_structure_example(self) -> None:
+        import sys
+
+        import tors.documents
+
+        sys.path.insert(0, "tests")
+        from documents import generate_msg_structure
+
+        report = tors.documents.document_structure(data=generate_msg_structure())
+        assert report.format == "msg"
+        message = report.payload
+        assert isinstance(message, tors.documents.MsgStructure)
+        assert (
+            message.sender.name,
+            message.sender.address,
+            message.sender.address_type,
+        ) == ("Alice & Bob", "alice@example.com", "SMTP")
+        assert [(person.name, person.address, person.address_type) for person in message.cc] == [
+            ("Carol", "/o=Contoso/cn=Carol", "EX")
+        ]
+        assert (message.sent_at, message.received_at) == (
+            "2026-12-07T16:26:35Z",
+            "2026-12-07T16:26:40Z",
+        )
+        assert (
+            message.body_format,
+            message.body_html,
+            message.body_text,
+            message.has_rtf,
+        ) == ("html", "<p>HTML body</p>", "Plain body text.", False)
+        attachment = message.attachments[0]
+        assert (
+            attachment.index,
+            attachment.filename,
+            attachment.size_bytes,
+            attachment.method,
+        ) == (0, "quarterly.txt", 16, "by_value")
+        assert message.attachments[1].method == "embedded_msg"
+
+
 class TestPageContentExamples:
     """docs/api.md's page_images / page_text_chars section examples,
     re-derived against the built extension."""

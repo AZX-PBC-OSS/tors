@@ -626,6 +626,8 @@ pub mod documents_impl;
 #[cfg(feature = "documents")]
 pub mod gfm_strip_impl;
 #[cfg(feature = "documents")]
+pub mod msg_impl;
+#[cfg(feature = "documents")]
 pub mod pdf_impl;
 #[cfg(feature = "full")]
 pub mod pipeline_impl;
