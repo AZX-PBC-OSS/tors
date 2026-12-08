@@ -7,17 +7,41 @@ from typing import Any, Literal, NoReturn, Protocol, SupportsIndex, TypedDict
 # hash as their JSON spelling ("1", "1.0", "true", "null"), so dicts
 # that compare equal under Python's key aliasing ({True: x} == {1: x} ==
 # {1.0: x}) hash differently; canonicalize numeric-key dicts before
-# using content_hash as a cache or dedup key. Recursive aliases need
-# forward references on every level below the top.
+# using content_hash as a cache or dedup key.
+#
+# Container positions are covariant: `Sequence` covers `list[T]` and
+# `tuple[T, ...]`, and `_JSONMapping` covers `dict[K, V]` / `Mapping[K, V]`
+# covariantly in both key and value (unlike `Mapping[K, V]`, which is
+# invariant in `K` and would reject `dict[str, str]` or `dict[str | int, ...]`
+# under strict type checking). Recursive aliases need forward references on
+# every level below the top.
+class _JSONMapping(Protocol):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[str | int | float | bool | None]: ...
+    def items(self) -> Iterable[tuple[str | int | float | bool | None, JSONValue]]: ...
+
 JSONValue = (
     str
     | int
     | float
     | bool
     | None
-    | list["JSONValue"]
-    | tuple["JSONValue", ...]
-    | dict[str | int | float | bool | None, "JSONValue"]
+    | Sequence["JSONValue"]
+    | _JSONMapping
+)
+
+# Concrete decoded JSON output shape (used by `RepairAction["from"]` /
+# `RepairAction["to"]`): strictly a subtype of covariant `JSONValue` so
+# `content_hash(action["from"])` works directly, while preserving concrete
+# `isinstance(v, dict)` / `isinstance(v, list)` narrowing without `Unknown`.
+_DecodedJSON = (
+    str
+    | int
+    | float
+    | bool
+    | None
+    | list["_DecodedJSON"]
+    | dict[str, "_DecodedJSON"]
 )
 
 # The scrub report's one redaction span, ordered by start, codepoint
@@ -185,8 +209,8 @@ RepairAction = TypedDict(
         "action": str,
         "path": str,
         "detail": str,
-        "from": "JSONValue | None",
-        "to": "JSONValue | None",
+        "from": "_DecodedJSON | None",
+        "to": "_DecodedJSON | None",
         "suggestion": str | None,
     },
 )
@@ -2629,9 +2653,9 @@ def bm25_rank(
 # interpreter work: the content_hash arg-walk class) plus the weights walk
 # and validation when supplied, the score accumulation + sort under one
 # py.detach, then the O(distinct-ids) tuple marshalling.
-def rank_fuse(
-    ranked_lists: list[list[Hashable]], *, k: int = 60, weights: Sequence[float] | None = None
-) -> list[tuple[Hashable, float]]: ...
+def rank_fuse[T: Hashable](
+    ranked_lists: list[list[T]], *, k: int = 60, weights: Sequence[float] | None = None
+) -> list[tuple[T, float]]: ...
 
 # Normalized discounted cumulative gain at k (Järvelin & Kekäläinen, ACM
 # TOIS 20(4), 2002), in [0.0, 1.0]. ranked is a list of ids (best first);
@@ -2664,12 +2688,12 @@ def rank_fuse(
 # GIL note: the per-position gain walk (one __contains__/dict lookup per
 # ranked id -- interpreter hashing) under the GIL, the DCG/IDCG arithmetic
 # under one py.detach, a single float out.
-def ndcg_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def ndcg_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
-    gains: dict[Hashable, float] | None = None,
+    gains: dict[T, float] | dict[T, int] | None = None,
 ) -> float: ...
 
 # Reciprocal rank of the first relevant result (1/rank, ranks 1-based),
@@ -2682,9 +2706,9 @@ def ndcg_at_k(
 #
 # GIL note: the per-position membership walk under the GIL, the arithmetic
 # under one py.detach, a single float out.
-def mrr(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def mrr[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
 ) -> float: ...
 
 # recall@k: |relevant ∩ ranked[:k]| / |relevant| (the formula assumes
@@ -2696,9 +2720,9 @@ def mrr(
 # zeros: an empty ranked and an empty relevant both answer 0.0. k < 1
 # raises ValueError; a non-set relevant raises TypeError; an unhashable id
 # raises TypeError (Python's own hash error). Same GIL model as mrr.
-def recall_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def recall_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
 
@@ -2712,9 +2736,9 @@ def recall_at_k(
 # 0.0. k < 1 raises ValueError; a non-set relevant raises TypeError; an
 # unhashable id raises TypeError (Python's own hash error). Same GIL model
 # as mrr.
-def precision_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def precision_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     k: int,
 ) -> float: ...
 
@@ -2764,13 +2788,13 @@ def precision_at_k(
 # supplied, the per-list min-max + normalization + weighted accumulation
 # + MNZ counts + sort under one py.detach, then the O(distinct-ids)
 # tuple marshalling.
-def score_fuse(
-    scored_lists: list[list[tuple[Hashable, float]]],
+def score_fuse[T: Hashable](
+    scored_lists: list[list[tuple[T, float]]],
     *,
     method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
-) -> list[tuple[Hashable, float]]: ...
+) -> list[tuple[T, float]]: ...
 
 # A stateless, general-purpose batch text preprocessor: every requested
 # step fused into one GIL-released pass over the whole texts list. Pure

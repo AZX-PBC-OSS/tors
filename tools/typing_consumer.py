@@ -332,3 +332,76 @@ async def _consume_close_matches_aio() -> list[str]:
 
 
 assert asyncio.run(_consume_close_matches_aio()) == ["apple", "ape"]
+
+# content_hash / JSONValue covariance: typed dicts (including mixed key unions),
+# nested lists, and tuples pass Pyright strict without `cast(...)`, and
+# RepairAction["from"]/["to"] remain concrete for narrowing AND pass straight
+# into content_hash.
+ch_d1: dict[str, str] = {"a": "b"}
+ch_h1: str = tors.content_hash(ch_d1)
+ch_d2: dict[str, list[int]] = {"a": [1, 2]}
+ch_h2: str = tors.content_hash(ch_d2)
+ch_d3: dict[int, tuple[str, bool]] = {1: ("x", True)}
+ch_h3: str = tors.content_hash(ch_d3)
+ch_xs: list[str] = ["a", "b"]
+ch_h4: str = tors.content_hash(ch_xs)
+ch_mixed: dict[str | int, float | None] = {"a": 1.0}
+ch_h5: str = tors.content_hash(ch_mixed)
+ch_num_mixed: dict[int | float, float | None] = {1: 1.0, 2.5: None}
+ch_h6: str = tors.content_hash(ch_num_mixed)
+ch_from_action: str = tors.content_hash(actions[0]["from"])
+ch_as_alias: tors.JSONValue = ch_d1
+assert all(len(h) == 64 for h in (ch_h1, ch_h2, ch_h3, ch_h4, ch_h5, ch_h6, ch_from_action))
+assert ch_as_alias == ch_d1
+
+action_from = actions[0]["from"]
+if isinstance(action_from, dict):
+    for action_k, action_v in action_from.items():
+        _narrowed_pair: tuple[str, tors.JSONValue] = (action_k, action_v)
+        assert _narrowed_pair[0] == action_k
+
+# Generic rank_fuse, score_fuse, and IR metrics preserve caller ID types and
+# accept typed list/set/frozenset/dict arguments under strict checking.
+int_rankings: list[list[int]] = [[1, 2], [2, 3]]
+fused_ints: list[tuple[int, float]] = tors.rank_fuse(int_rankings)
+str_rankings: list[list[str]] = [["a", "b"], ["b", "c"]]
+fused_strs: list[tuple[str, float]] = tors.rank_fuse(str_rankings)
+assert fused_ints[0][0] == 2
+assert fused_strs[0][0] == "b"
+
+int_scored: list[list[tuple[int, float]]] = [[(1, 0.9), (2, 0.4)], [(2, 0.8), (3, 0.2)]]
+score_fused_ints: list[tuple[int, float]] = tors.score_fuse(int_scored)
+str_scored: list[list[tuple[str, float]]] = [[("a", 0.9), ("b", 0.4)], [("b", 0.8), ("c", 0.2)]]
+score_fused_strs: list[tuple[str, float]] = tors.score_fuse(str_scored)
+assert score_fused_ints[0][0] in {1, 2}
+assert score_fused_strs[0][0] in {"a", "b"}
+
+ranked_ids: list[int] = [1, 2, 3]
+relevant_ids: set[int] = {1, 3}
+relevant_frozen: frozenset[int] = frozenset({1, 3})
+gains_float: dict[int, float] = {1: 3.0, 3: 1.0}
+gains_int: dict[int, int] = {1: 3, 3: 1}
+ndcg_f: float = tors.ndcg_at_k(ranked_ids, relevant_ids, gains=gains_float)
+ndcg_i: float = tors.ndcg_at_k(ranked_ids, relevant_frozen, k=2, gains=gains_int)
+recall_v: float = tors.recall_at_k(ranked_ids, relevant_ids, 2)
+precision_v: float = tors.precision_at_k(ranked_ids, relevant_frozen, 2)
+mrr_v: float = tors.mrr(ranked_ids, relevant_ids)
+assert 0.0 < ndcg_f <= 1.0
+assert 0.0 < ndcg_i <= 1.0
+assert recall_v == 0.5
+assert precision_v == 0.5
+assert mrr_v == 1.0
+
+
+async def _consume_fusion_aio() -> tuple[list[tuple[int, float]], list[tuple[str, float]], float]:
+    aio_ints: list[tuple[int, float]] = await tors.aio.rank_fuse(int_rankings)
+    aio_strs: list[tuple[str, float]] = await tors.aio.score_fuse(str_scored)
+    aio_ndcg: float = await tors.aio.ndcg_at_k(ranked_ids, relevant_ids, gains=gains_float)
+    aio_recall: float = await tors.aio.recall_at_k(ranked_ids, relevant_ids, 2)
+    aio_precision: float = await tors.aio.precision_at_k(ranked_ids, relevant_frozen, 2)
+    aio_mrr: float = await tors.aio.mrr(ranked_ids, relevant_ids)
+    assert aio_recall == recall_v and aio_precision == precision_v and aio_mrr == mrr_v
+    return aio_ints, aio_strs, aio_ndcg
+
+
+assert asyncio.run(_consume_fusion_aio()) == (fused_ints, score_fused_strs, ndcg_f)

@@ -8,8 +8,15 @@ as well as during static type checking, without adding type-only symbols to
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Literal, TypedDict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Any, Literal, Protocol, TypedDict
+
+
+class _JSONMapping(Protocol):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[str | int | float | bool | None]: ...
+    def items(self) -> Iterable[tuple[str | int | float | bool | None, JSONValue]]: ...
+
 
 JSONValue = (
     str
@@ -17,9 +24,18 @@ JSONValue = (
     | float
     | bool
     | None
-    | list["JSONValue"]
-    | tuple["JSONValue", ...]
-    | dict[str | int | float | bool | None, "JSONValue"]
+    | Sequence["JSONValue"]
+    | _JSONMapping
+)
+
+_DecodedJSON = (
+    str
+    | int
+    | float
+    | bool
+    | None
+    | list["_DecodedJSON"]
+    | dict[str, "_DecodedJSON"]
 )
 
 
@@ -149,8 +165,8 @@ RepairAction = TypedDict(
         "action": str,
         "path": str,
         "detail": str,
-        "from": JSONValue | None,
-        "to": JSONValue | None,
+        "from": _DecodedJSON | None,
+        "to": _DecodedJSON | None,
         "suggestion": str | None,
     },
 )

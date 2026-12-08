@@ -103,6 +103,7 @@ def _spells_name(node: ast.FunctionDef, name: str) -> bool:
         *(arg.annotation for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]),
         args.vararg.annotation if args.vararg else None,
         args.kwarg.annotation if args.kwarg else None,
+        *(tp.bound for tp in node.type_params if isinstance(tp, ast.TypeVar)),
         node.returns,
     ]
     for annotation in annotations:
@@ -139,7 +140,9 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
         if not isinstance(node, ast.FunctionDef) or node.name not in wrapped:
             continue
         chunk = "\n".join(lines[node.lineno - 1 : node.end_lineno]).rstrip()
-        chunk = chunk.replace(f"def {node.name}(", f"async def {node.name}(", 1)
+        chunk = re.sub(
+            rf"^def {re.escape(node.name)}\b", f"async def {node.name}", chunk, count=1
+        )
         body.append(chunk)
         body.append("")
         body.append("")

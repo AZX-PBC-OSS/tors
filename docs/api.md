@@ -8211,17 +8211,17 @@ tors.bm25_rank("cafe", ["café société", "totally unrelated text"], strip_acce
 ## `tors.rank_fuse` / `tors.ndcg_at_k` / `tors.mrr` / `tors.recall_at_k` / `tors.precision_at_k`
 
 ```python
-def rank_fuse(ranked_lists: list[list[Hashable]], *, k: int = 60, weights: Sequence[float] | None = None) -> list[tuple[Hashable, float]]: ...
-def ndcg_at_k(
-    ranked: list[Hashable],
-    relevant: set[Hashable] | frozenset[Hashable],
+def rank_fuse[T: Hashable](ranked_lists: list[list[T]], *, k: int = 60, weights: Sequence[float] | None = None) -> list[tuple[T, float]]: ...
+def ndcg_at_k[T: Hashable](
+    ranked: list[T],
+    relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
-    gains: dict[Hashable, float] | None = None,
+    gains: dict[T, float] | dict[T, int] | None = None,
 ) -> float: ...
-def mrr(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable]) -> float: ...
-def recall_at_k(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable], k: int) -> float: ...
-def precision_at_k(ranked: list[Hashable], relevant: set[Hashable] | frozenset[Hashable], k: int) -> float: ...
+def mrr[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T]) -> float: ...
+def recall_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
+def precision_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
 ```
 
 **Async**: each of the five has an awaitable twin under `asyncio.to_thread` (see [Async use](async.md)): `await tors.aio.rank_fuse(...)`, `await tors.aio.ndcg_at_k(...)`, `await tors.aio.mrr(...)`, `await tors.aio.recall_at_k(...)`, and `await tors.aio.precision_at_k(...)`. Honest caveat, measured: the fusion dedup walk and the metrics' membership walks are interpreter-side hashing and stay GIL-held inside the worker thread (ratios 0.56-0.62 at 200k entries against the bespoke 0.80 budget for `rank_fuse`, ceiling-only 0.85-0.91 at 100k ids for `ndcg_at_k`), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back.
@@ -8413,13 +8413,13 @@ tors.ndcg_at_k(ranked, relevant, gains={"cat-a": 3.0, "bird-c": 1.0})
 ## `tors.score_fuse`
 
 ```python
-def score_fuse(
-    scored_lists: list[list[tuple[Hashable, float]]],
+def score_fuse[T: Hashable](
+    scored_lists: list[list[tuple[T, float]]],
     *,
     method: Literal["combmnz", "borda", "linear"] = "combmnz",
     weights: Sequence[float] | None = None,
     k: int | None = None,
-) -> list[tuple[Hashable, float]]: ...
+) -> list[tuple[T, float]]: ...
 ```
 
 **Async**: `await tors.aio.score_fuse(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). Honest caveat, measured, the same one `rank_fuse`'s line carries: the pair walk (one dict op plus one score extraction per entry, interpreter hashing) and the O(distinct-ids) tuple marshalling are GIL-held inside the worker thread (ratios 0.52-0.74 at 100k entries across the three methods), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back. Evidence: `src/py/score_fusion.rs` holds the walk under the GIL and detaches the normalization/accumulation/sort; `tests/test_gil_release.py::test_score_fuse_in_a_thread_...` carries the band.
