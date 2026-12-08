@@ -1094,17 +1094,22 @@ one line:
 over-redacts to `***` —
 `scrub("https://example.com:8080\\nDETAIL:connection refused')")` returns
 `"https://example.com:***')"`. Authority terminators (`/`, `?`, `#`, and
-whitespace) end the authority scan before any later escaped `DETAIL:` marker:
-URIs with a path/query/fragment or a genuine `@` before the terminator still
-mask userinfo and preserve host and port —
+whitespace) end the authority scan before any later escaped `DETAIL:` marker,
+so masking before a terminator still requires a genuine `@` before that
+terminator (preserving host and port):
 `scrub("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")` returns
 `"pg://u:***@db:5432/app')"`,
+`scrub("pg://u:pw@db?x=1\\nDETAIL:x@h')")` returns `"pg://u:***@db?x=1')"`,
+`scrub("pg://u:pw@db#f\\nDETAIL:x@h')")` returns `"pg://u:***@db#f')"`, and
+`scrub("pg://u:pw@h \\nDETAIL:x@h')")` returns `"pg://u:***@h ')"`. Without
+an `@` before `/`, `?`, `#`, or whitespace, the authority ends at that
+terminator and is not masked by the authority-inline boundary:
 `scrub("https://example.com:8080/api\\nDETAIL:connection refused')")` returns
-`"https://example.com:8080/api')"`, and
-`scrub("pg://u:pw@h \\nDETAIL:x@h')")` returns `"pg://u:***@h ')"` — while
-authority-shaped text with no `@` separated from the escaped `DETAIL:` marker
-by whitespace ends at that whitespace and is not masked by the authority-inline
-boundary (`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`).
+`"https://example.com:8080/api')"`,
+`scrub("pg://u:pw/app\\nDETAIL:x@h')")` returns `"pg://u:pw/app')"`,
+`scrub("pg://u:pw?x=1\\nDETAIL:x@h')")` returns `"pg://u:pw?x=1')"`,
+`scrub("pg://u:pw#f\\nDETAIL:x@h')")` returns `"pg://u:pw#f')"`, and
+`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`.
 And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass

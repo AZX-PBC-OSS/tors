@@ -137,8 +137,28 @@ class TestApiReferenceExamples:
             == "https://example.com:8080/api')"
         )
         assert (
+            tors.scrub_log_text("pg://u:pw@db?x=1\\nDETAIL:x@h')")
+            == "pg://u:***@db?x=1')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@db#f\\nDETAIL:x@h')")
+            == "pg://u:***@db#f')"
+        )
+        assert (
             tors.scrub_log_text("pg://u:pw@h \\nDETAIL:x@h')")
             == "pg://u:***@h ')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw/app\\nDETAIL:x@h')")
+            == "pg://u:pw/app')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw?x=1\\nDETAIL:x@h')")
+            == "pg://u:pw?x=1')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw#f\\nDETAIL:x@h')")
+            == "pg://u:pw#f')"
         )
         assert (
             tors.scrub_log_text("pg://u:s3cret \\nDETAIL:x@h')")

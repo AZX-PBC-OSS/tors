@@ -1623,15 +1623,39 @@ class TestCanonicalOrder:
                 "https://example.com:8080/api')",
                 "https://example.com:8080/api\\nDETAIL:connection refused')",
             ),
-            # Whitespace terminates the authority scan before any escaped
-            # `DETAIL:` marker: genuine `@` before the space still masks
-            # userinfo and preserves host; credential-shaped text without `@`
-            # ends at the space and is not covered by the authority-inline
-            # marker boundary; `host:port` preserves host and port.
+            # Authority terminators (`/`, `?`, `#`, whitespace) end the
+            # authority scan before any escaped `DETAIL:` marker: genuine `@`
+            # before the terminator masks userinfo and preserves host/port;
+            # without `@`, the authority ends cleanly at the terminator.
+            (
+                "pg://u:pw@db?x=1\\nDETAIL:x@h')",
+                "pg://u:***@db?x=1')",
+                "pg://u:***@db?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@db#f\\nDETAIL:x@h')",
+                "pg://u:***@db#f')",
+                "pg://u:***@db#f\\nDETAIL:x@h')",
+            ),
             (
                 "pg://u:pw@h \\nDETAIL:x@h')",
                 "pg://u:***@h ')",
                 "pg://u:***@h \\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw/app\\nDETAIL:x@h')",
+                "pg://u:pw/app')",
+                "pg://u:pw/app\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+                "pg://u:pw?x=1')",
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw#f\\nDETAIL:x@h')",
+                "pg://u:pw#f')",
+                "pg://u:pw#f\\nDETAIL:x@h')",
             ),
             (
                 "pg://u:s3cret \\nDETAIL:x@h')",

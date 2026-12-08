@@ -29,10 +29,10 @@
 //!   segment intact for `pg_detail_lines` to drop.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
-//!   name — real-newline lines (`^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$`
+//!   name — real-newline lines (`^[ \t|+]*DETAIL:.*$`
 //!   under MULTILINE: line content deleted, the newline kept, so a blank
 //!   line is left behind, a CRLF line's `\r` is consumed with the content,
-//!   and the `(?:[ \t]*[|+][ \t]*)*` gutter group absorbs the `| `/`+ `
+//!   and the `[ \t|+]*` gutter class absorbs the `| `/`+ `
 //!   indentation `traceback.format_exception` renders for every line of an
 //!   `ExceptionGroup`/`except*` sub-exception, one layer per nesting
 //!   level), and the `repr()`-flattened runs a traceback's final line
@@ -204,12 +204,17 @@
 //! the DETAIL payload in full (`pg://u:p\nDETAIL:x@h')`,
 //! `pg://u:hunter2\n    +   | DETAIL:x@h')`,
 //! `pg://u:hunter2\nDETAIL:no-at')`, and
-//! `pg://u:pw@h\nDETAIL:  Key (email)=(a@b)')` all scrub to `pg://u:***')`,
-//! while a URI with a path/query/fragment or whitespace before `\nDETAIL:`
-//! preserves host and port: `pg://u:pw@db:5432/app\nDETAIL:  Key (email)=(a@b)')`
-//! scrubs to `pg://u:***@db:5432/app')` and
-//! `https://example.com:8080/api\nDETAIL:connection refused')` scrubs to
-//! `https://example.com:8080/api')`). Likewise `auth_headers` runs before `jwt_tokens` so
+//! `pg://u:pw@h\nDETAIL:  Key (email)=(a@b)')` all scrub to `pg://u:***')`.
+//! Authority terminators (`/`, `?`, `#`, and whitespace) end the authority
+//! scan before any later escaped `DETAIL:` marker, so masking before a
+//! terminator still requires a genuine `@` before it (preserving host and
+//! port: `pg://u:pw@db:5432/app\nDETAIL:  Key (email)=(a@b)')` scrubs to
+//! `pg://u:***@db:5432/app')`, `pg://u:pw@h \nDETAIL:x@h')` scrubs to
+//! `pg://u:***@h ')`), while authority-shaped text with no `@` before `/`,
+//! `?`, `#`, or whitespace is left unmasked (`https://example.com:8080/api\nDETAIL:connection refused')`
+//! scrubs to `https://example.com:8080/api')`, `pg://u:pw?x=1\nDETAIL:x@h')`
+//! scrubs to `pg://u:pw?x=1')`, and `pg://u:s3cret \nDETAIL:x@h')` scrubs to
+//! `pg://u:s3cret ')`). Likewise `auth_headers` runs before `jwt_tokens` so
 //! `Authorization: Bearer <jwt>` keeps its frame, and the userinfo password
 //! class claims text a param value
 //! would otherwise mask separately — rule interaction is why order is
@@ -3096,6 +3101,45 @@ mod tests {
                 "https://example.com:8080/api\\nDETAIL:connection refused')",
                 "https://example.com:8080/api')",
                 "https://example.com:8080/api\\nDETAIL:connection refused')",
+            ),
+            // Authority terminators (`/`, `?`, `#`, whitespace) end the
+            // authority scan before `\nDETAIL:`: masking still requires a
+            // genuine `@` before the terminator, while text without `@` ends
+            // cleanly at the terminator.
+            (
+                "pg://u:pw@db?x=1\\nDETAIL:x@h')",
+                "pg://u:***@db?x=1')",
+                "pg://u:***@db?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@db#f\\nDETAIL:x@h')",
+                "pg://u:***@db#f')",
+                "pg://u:***@db#f\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h \\nDETAIL:x@h')",
+                "pg://u:***@h ')",
+                "pg://u:***@h \\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw/app\\nDETAIL:x@h')",
+                "pg://u:pw/app')",
+                "pg://u:pw/app\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+                "pg://u:pw?x=1')",
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw#f\\nDETAIL:x@h')",
+                "pg://u:pw#f')",
+                "pg://u:pw#f\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:s3cret \\nDETAIL:x@h')",
+                "pg://u:s3cret ')",
+                "pg://u:s3cret \\nDETAIL:x@h')",
             ),
         ] {
             let full = scrub(text, RuleSet::ALL);

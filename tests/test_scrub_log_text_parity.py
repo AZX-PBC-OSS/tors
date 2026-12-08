@@ -7,7 +7,7 @@ extension is pinned against them exactly (
 
 .. code-block:: python
 
-    _PG_DETAIL_RE = re.compile(r"^(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*$", re.MULTILINE)
+    _PG_DETAIL_RE = re.compile(r"^[ \\t|+]*DETAIL:.*$", re.MULTILINE)
     _PG_DETAIL_ESCAPED_RE = re.compile(
         r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:.*?"
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
@@ -171,7 +171,7 @@ _QUOTED_CRED_EQ = r"[ \t]*=[ \t]*"
 _QUOTED_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
 
 QUOTED_PATTERNS: dict[str, str] = {
-    "_PG_DETAIL_RE": r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$",
+    "_PG_DETAIL_RE": r"^[ \t|+]*DETAIL:.*$",
     "_PG_DETAIL_ESCAPED_RE": (
         r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
@@ -419,7 +419,7 @@ class TestQuotedPin:
 
 # --- classification pins: the two CPython-re-vs-Rust-std seams ----------------------
 #
-# Lane split (M2): the per-PR differential corpus above runs by default
+# Lane split: the per-PR differential corpus above runs by default
 # (`-m "not timing and not sweep"`); the 67,200-cell exhaustive sweep lane
 # (`-m sweep`, 3.12 leg only) and the timing lane (`-m timing`, 3.12 leg
 # only) are nightly/once-per-push, not per-PR. Headline cell counts must
@@ -1088,14 +1088,11 @@ def _needle_chain_cases() -> list[str]:
 
 # --- the userinfo fail-chain lane: K anchors sharing one tail -----------------------
 #
-# C1: mask_uri_userinfo's cursor advances only on match, so K failed anchors
-# each re-walk the same tail (the password class [^\s@]+ permits :/?=, so
-# "a://u:"*K + "p"*M has K anchors whose password scans all run to the end:
-# O(K*M), ~486ms pre-fix at K=2000/M=200k where a linear scan is <1ms).
-# The chain's own re is quadratic here too (~4s); availability wins over
-# matching its complexity class. Small-K shapes below join the per-PR
-# differential corpus (parity); the full-K wall + scaling cells are
-# timing-lane (nightly/3.12 leg), not per-PR.
+# `mask_uri_userinfo`'s cursor advances only on match, so without fail-skip K
+# failed anchors each re-walk the same tail (O(K*M), ~486ms at K=2000/M=200k
+# where a linear scan is <1ms). Small-K shapes below join the per-PR
+# differential corpus (parity); the full-K wall cell is timing-lane
+# (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -1517,17 +1514,31 @@ def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
 
 @pytest.mark.timing
 def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
-    """Linearity contract for the widened `[ \\t|+]*` escaped-DETAIL gutter
-    scan: a 40KB gutter flood after an authority-inline `\\n` with no `DETAIL:`
-    terminator must complete in one linear pass (measuring <1ms on release)
-    inside the 60ms ceiling, and match the pure-Python oracle."""
-    text = "a://u:\\n" + "    +   | " * 4_000
-    assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
-        text, ["uri_userinfo"]
+    """Linearity contract for both the flattened `[ \\t|+]*` oracle regexes
+    and the native Rust gutter scanner: a gutter flood with no `DETAIL:`
+    terminator must complete in one linear pass (measuring <1ms) inside the
+    60ms ceiling for both escaped and real-newline shapes."""
+    # Bounded oracle timing regression first: with nested `(?:[ \t]*[|+][ \t]*)*`
+    # backtracking, k=8 explodes past tens of seconds; flat `[ \t|+]*` runs
+    # in <0.1ms for both escaped and real-newline twins.
+    oracle_escaped = "a://u:\\n" + "    +   | " * 8
+    oracle_real = "\n" + "    +   | " * 8
+    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_escaped)) < 60.0
+    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_real)) < 60.0
+    assert tors.scrub_log_text(oracle_escaped) == reference_scrub_log_text(oracle_escaped)
+    assert tors.scrub_log_text(oracle_real) == reference_scrub_log_text(oracle_real)
+
+    # Full 40KB native linearity ceiling for both escaped and real-newline floods.
+    escaped_flood = "a://u:\\n" + "    +   | " * 4_000
+    real_flood = "\n" + "    +   | " * 4_000
+    assert tors.scrub_log_text(escaped_flood, ["uri_userinfo"]) == reference_scrub_log_text(
+        escaped_flood, ["uri_userinfo"]
     )
-    assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text)) < 60.0
+    assert tors.scrub_log_text(escaped_flood) == reference_scrub_log_text(escaped_flood)
+    assert tors.scrub_log_text(real_flood) == reference_scrub_log_text(real_flood)
+    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood, ["uri_userinfo"])) < 60.0
+    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood)) < 60.0
+    assert _min_wall_ms(lambda: tors.scrub_log_text(real_flood)) < 60.0
 
 
 @pytest.mark.timing

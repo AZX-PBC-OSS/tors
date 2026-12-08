@@ -750,13 +750,13 @@ def reference_first_invalid_offender(
 # reference — a change to any pattern, to the order, or to the round budget
 # is a deliberate grammar change
 # landed in both files together, never a silent tors behavior change.
-_PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
-# The escaped twin's gutter run matches the exact same language as
-# `(?:[ \t]*[|+][ \t]*)*[ \t]*` and `escaped_detail_prefix_end` in
-# `src/scrub_impl.rs`, written as a flat character class so Python's
-# backtracking engine stays linear on long gutter misses. Shared by both
-# `pg_detail_lines` and `uri_userinfo`'s fail-closed boundary.
-_PG_DETAIL_ESCAPED_PREFIX = r"(?:\\r)?\\n[ \t|+]*DETAIL:"
+# Both the real-newline and repr-escaped `DETAIL:` gutters share the flat
+# character class `[ \t|+]*` (the exact same byte language as
+# `(?:[ \t]*[|+][ \t]*)*[ \t]*` and `src/scrub_impl.rs::escaped_detail_prefix_end`),
+# keeping Python's backtracking engine linear on long gutter misses.
+_PG_DETAIL_GUTTER = r"[ \t|+]*"
+_PG_DETAIL_RE = re.compile(rf"^{_PG_DETAIL_GUTTER}DETAIL:.*$", re.MULTILINE)
+_PG_DETAIL_ESCAPED_PREFIX = rf"(?:\\r)?\\n{_PG_DETAIL_GUTTER}DETAIL:"
 _PG_DETAIL_ESCAPED_RE = re.compile(
     _PG_DETAIL_ESCAPED_PREFIX + r".*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
