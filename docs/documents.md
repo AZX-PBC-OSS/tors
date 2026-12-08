@@ -683,24 +683,32 @@ The surface-wide laws:
   anywhere: a docx section index, a cell reference ("B3"), a node id —
   those are the anchors. A caller wanting office or PDF coordinates is on
   `page_geometry`/`page_tables`/`page_layout`.
-- **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`
-  and `XlsxStructure.unreadable_sheets` carry the raw layers' own
-  cannot-parse records verbatim; the intact parts are served.
+- **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`,
+  `XlsxStructure.unreadable_sheets`, and `XlsxStructure.unreadable_parts`
+  carry the raw layers' own cannot-parse records (capped at `max_cell_chars`
+  on XLSX); the intact parts are served. In particular, when a workbook's
+  `xl/styles.xml` is malformed and fails to parse, numeric date serials
+  cannot be decoded and stay ordinary `"number"` cells, and
+  `"xl/styles.xml"` is recorded in `XlsxStructure.unreadable_parts`.
 - **One entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
   (200,000) bounds the payload's entry lists in document order as ONE
   running budget that counts every materialized entry OBJECT: docx
-  blocks AND the table cells inside a table block, xlsx cells, html
-  nodes AND the grid cells inside a table node — a cell is an entry
-  object (bounding large tables inside a single docx block or html node).
-  The walk stops building
-  at zero remaining: the kept prefix stays in document order
-  (parents-before-children holds on html; a stopped table keeps its
-  grid metadata, its kept cells row-major; cells inside a stopped table
-  drop with the table), `entries_truncated: true` marks the affected
-  payload, and all sheet/range/merge/name metadata stays complete. It
-  bounds PAYLOAD MARSHALLING, not the parse — the engine has already
-  materialized everything by the time the cap applies — and it never
-  refuses.
+  blocks AND the table cells inside a table block, xlsx metadata entries
+  (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
+  names, merged cells, hyperlinks, comments) AND cells, html nodes AND
+  the grid cells inside a table node — every emitted entry spends 1 from
+  the same 200,000-entry cap. The walk stops building at zero remaining:
+  the kept prefix stays in document order (parents-before-children holds
+  on html; a stopped table keeps its grid metadata, its kept cells
+  row-major; cells inside a stopped table drop with the table; on xlsx,
+  metadata is marshalled in Phase 1 before cells in Phase 2 so
+  normal-sized metadata survives cell-count truncation while hostile
+  metadata counts stay bounded), and `entries_truncated: true` marks the
+  affected payload (and `XlsxSheet.comments_truncated: true` marks a
+  sheet whose comment list stopped early). Entry-cap truncation alone
+  does not set `XlsxStructure.text_truncated`. It bounds PAYLOAD
+  MARSHALLING, not the parse — the engine has already materialized
+  everything by the time the cap applies — and it never refuses.
 - **One text budget, truncate-with-marker.** XLSX text is additionally
   bounded on the payload side. `max_cell_chars` caps every file-controlled
   variable-length XLSX text field in Unicode scalar values on UTF-8
@@ -712,7 +720,8 @@ The surface-wide laws:
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
   (`XlsxSheet.declared_dimension`), merged-cell range strings
   (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
-  unreadable-sheet names (`XlsxStructure.unreadable_sheets`), defined
+  unreadable-sheet names (`XlsxStructure.unreadable_sheets`),
+  unreadable-part names (`XlsxStructure.unreadable_parts`), defined
   name/value/local-sheet-name fields (`XlsxDefinedName.text_truncated`),
   hyperlink cell_ref/href/anchor/tooltip fields
   (`XlsxHyperlink.text_truncated`), comment cell_ref/author/text fields
@@ -723,9 +732,10 @@ The surface-wide laws:
   additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB —
   twice the default 32 MiB input ceiling) of cumulatively emitted UTF-8
   text in two phases: bounded metadata first (defined names, chartsheet
-  names, unreadable-sheet names, then worksheet headers, merged ranges,
-  hyperlinks, and comments), followed by cells in document order (charging
-  value + formula + `number_format` bytes atomically per cell). Generated
+  names, unreadable-sheet names, unreadable-part names, then worksheet
+  headers, merged ranges, hyperlinks, and comments), followed by cells in
+  document order (charging value + formula + `number_format` bytes
+  atomically per cell). Generated
   or static fields whose width is bounded by construction (`XlsxCell.ref`,
   computed `XlsxSheet.used_range`, `XlsxCell.type`, `XlsxSheet.state`) do
   not charge the budget. This is a logical emitted-text budget rather than
@@ -829,10 +839,15 @@ Per-format disclosures a consumer should read before relying on the fields:
   (`.0000`+) fall back conservatively to ordinary numeric cells rather
   than guessing. A `formatCode` past 255 scalar values is omitted
   (`number_format: None`, `XlsxStructure.number_format_omitted: true`) and
-  its cells stay non-temporal. All file-controlled variable-length text
-  (sheet names, declared dimensions, merged-cell ranges, chartsheet and
-  unreadable-sheet names, defined names, hyperlinks, comments, cell
-  string/error values, and formulas) is bounded at the per-field cap
+  its cells stay non-temporal. When a
+  workbook's `xl/styles.xml` is malformed and fails to parse, numeric date
+  serials cannot be decoded and stay ordinary `"number"` cells with
+  `raw_serial=None` and `number_format_id=None`, and `"xl/styles.xml"` is
+  recorded in `XlsxStructure.unreadable_parts`. All file-controlled
+  variable-length text (sheet names, declared dimensions, merged-cell
+  ranges, chartsheet, unreadable-sheet, and unreadable-part names, defined
+  names, hyperlinks, comments, cell string/error values, and formulas) is
+  bounded at the per-field cap
   (32,768 scalar values by default — one above Excel's documented 32,767-
   character in-cell limit; see `max_cell_chars`), with per-item truncation
   flags (`value_truncated`, `formula_truncated`, `text_truncated`) and

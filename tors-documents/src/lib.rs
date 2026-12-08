@@ -3625,10 +3625,11 @@ impl TextChar {
 ///   cells (styled-empty cells included; the declared `<dimension>` rides
 ///   beside it for provenance), the cells with values AS THE FILE STATES
 ///   THEM (`type`-discriminated bool | float | str | None, shared strings
-///   dereferenced and bounded at the per-cell text cap), numeric temporal
+///   dereferenced and bounded at the per-field text cap), numeric temporal
 ///   number formats decoded to strict ISO-8601 with `raw_serial` and format
 ///   provenance, formula text + cached value both labeled, merged ranges, sheet
-///   hyperlinks (href/anchor split), comments, and defined names.
+///   hyperlinks (href/anchor split), comments, defined names,
+///   `unreadable_sheets`, and `unreadable_parts`.
 /// - **html** (`HtmlStructure`): the conversion lane's own parse run once
 ///   with the structure collector on (no second parser, no second
 ///   opinion): the flat node array (parents precede children), the NINE
@@ -3682,16 +3683,18 @@ impl TextChar {
 /// cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`] — 200,000 —
 /// bounds the PAYLOAD's entry lists in document order as ONE RUNNING
 /// BUDGET that counts every materialized entry object: docx blocks AND
-/// their table cells, xlsx cells, html nodes AND their grid cells (a
-/// cell is an entry object — pre-fix the cap let 1M docx cells and 300k
-/// html cells ride inside one entry), with `entries_truncated` on the
-/// affected payload and all sheet/range/merge/name
-/// metadata complete — a marshalling bound, never a refusal.
+/// their table cells, xlsx metadata entries (worksheets, chartsheets,
+/// unreadable sheets, unreadable parts, defined names, merged cells,
+/// hyperlinks, comments) AND cells, html nodes AND their grid cells, with
+/// `entries_truncated` on the affected payload (XLSX marshals metadata in
+/// Phase 1 before cells in Phase 2, so normal-sized metadata survives
+/// cell-count truncation while hostile metadata counts stay bounded) — a
+/// marshalling bound, never a refusal.
 ///
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
 /// xlsx text field (worksheet names, declared dimensions, merged-cell
-/// ranges, chartsheet and unreadable-sheet names, defined name/value/sheet
-/// names, hyperlink cell_ref/href/anchor/tooltips, comment
+/// ranges, chartsheet, unreadable-sheet, and unreadable-part names, defined
+/// name/value/sheet names, hyperlink cell_ref/href/anchor/tooltips, comment
 /// cell_ref/authors/text, cell string/error values, and cell formulas), in
 /// Unicode scalar values: `None` applies the 32,768 default (one above
 /// Excel's documented 32,767-character in-cell limit), a positive `int`
@@ -4157,12 +4160,13 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
 
 fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
+        "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
         structure_list_repr(&xlsx.chartsheets, |s| text_preview_repr(s)),
         structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
         xlsx.date1904,
         structure_list_repr(&xlsx.unreadable_sheets, |s| text_preview_repr(s)),
+        structure_list_repr(&xlsx.unreadable_parts, |s| text_preview_repr(s)),
         xlsx.entries_truncated,
         xlsx.text_truncated,
         xlsx.number_format_omitted,
@@ -4694,9 +4698,20 @@ impl XlsxStructure {
         self.inner.unreadable_sheets.clone()
     }
 
-    /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` or when the
-    /// cumulative 64 MiB emitted-text budget omitted sheets, cells, or
-    /// metadata entries.
+    /// Names of non-sheet package parts that could not be read or parsed
+    /// (such as a malformed `xl/styles.xml` or a damaged relationship part),
+    /// capped at `max_cell_chars`. When `xl/styles.xml` fails to parse,
+    /// numeric date serials stay ordinary `"number"` cells and the failed
+    /// part is recorded here.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<String> {
+        self.inner.unreadable_parts.clone()
+    }
+
+    /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` (shared across
+    /// metadata entries and cells), when upstream omitted unreadable sheets
+    /// or parts past its own report cap, or when the cumulative 64 MiB
+    /// emitted-text budget omitted sheets, cells, or metadata entries.
     #[getter]
     fn entries_truncated(&self) -> bool {
         self.inner.entries_truncated
@@ -4718,7 +4733,7 @@ impl XlsxStructure {
         self.inner.number_format_omitted
     }
 
-    /// Structural equality (all eight fields).
+    /// Structural equality (all nine fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -4826,8 +4841,8 @@ impl XlsxSheet {
     }
 
     /// True when comments were omitted from this sheet (either upstream by
-    /// the parser or locally because the cumulative 64 MiB text budget
-    /// stopped emitting this sheet's comments).
+    /// the parser or locally because `MAX_STRUCTURE_ENTRIES` or the
+    /// cumulative 64 MiB text budget stopped emitting this sheet's comments).
     #[getter]
     fn comments_truncated(&self) -> bool {
         self.inner.comments_truncated
@@ -6881,7 +6896,7 @@ fn parse_max_cell_chars(max_cell_chars: Option<&Bound<'_, PyAny>>) -> PyResult<O
     parse_positive_count(
         max_cell_chars,
         "max_cell_chars",
-        "the per-cell character cap on emitted xlsx cell text",
+        "the per-field character cap on emitted xlsx text",
         ZeroRefusal::CoreSide,
     )
 }

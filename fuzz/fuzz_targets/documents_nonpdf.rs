@@ -13,10 +13,10 @@ use std::io::Cursor;
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_XLSX_NUMBER_FORMAT_CHARS,
-    MAX_XLSX_STRUCTURE_TEXT_BYTES, StructureOptions, StructurePayload, XlsxScalar, XlsxStructure,
-    document_structure, html_extract, html_title, probe_structure_capability, read_bounded_into,
-    sniff, to_markdown_with, to_text_with,
+    Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_STRUCTURE_ENTRIES,
+    MAX_XLSX_NUMBER_FORMAT_CHARS, MAX_XLSX_STRUCTURE_TEXT_BYTES, StructureOptions,
+    StructurePayload, XlsxScalar, XlsxStructure, document_structure, html_extract, html_title,
+    probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
 };
 
 #[path = "temporal_iso.rs"]
@@ -327,17 +327,25 @@ fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
 }
 
 /// The XLSX structure payload's contract on whatever workbook the bytes happen
-/// to make: a closed cell-kind vocabulary, every file-controlled
+/// to make: a closed cell-kind vocabulary, total admitted entries across
+/// metadata and cells inside `MAX_STRUCTURE_ENTRIES`, every file-controlled
 /// variable-length text field capped at `DEFAULT_XLSX_CELL_CHARS` (and
 /// `number_format` at `MAX_XLSX_NUMBER_FORMAT_CHARS`), cumulative emitted text
-/// across defined names, chartsheet/unreadable-sheet names, sheet headers,
-/// merged ranges, hyperlinks, comments, cell values, cell formulas, and
-/// per-cell number formats inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`, a raw
-/// serial only on a numeric temporal cell, and every temporal value strict
+/// across defined names, chartsheet/unreadable-sheet/unreadable-part names,
+/// sheet headers, merged ranges, hyperlinks, comments, cell values, cell
+/// formulas, and per-cell number formats inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`,
+/// a raw serial only on a numeric temporal cell, and every temporal value strict
 /// ISO-8601.
 fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
     let mut text_bytes = 0usize;
     let mut any_item_truncated = false;
+    let mut total_entries = xlsx
+        .sheets
+        .len()
+        .saturating_add(xlsx.chartsheets.len())
+        .saturating_add(xlsx.unreadable_sheets.len())
+        .saturating_add(xlsx.unreadable_parts.len())
+        .saturating_add(xlsx.defined_names.len());
 
     for dn in &xlsx.defined_names {
         charge_bounded_field(&dn.name, "defined_name.name", &mut text_bytes);
@@ -354,8 +362,16 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
     for unreadable in &xlsx.unreadable_sheets {
         charge_bounded_field(unreadable, "xlsx.unreadable_sheets", &mut text_bytes);
     }
+    for part in &xlsx.unreadable_parts {
+        charge_bounded_field(part, "xlsx.unreadable_parts", &mut text_bytes);
+    }
 
     for sheet in &xlsx.sheets {
+        total_entries = total_entries
+            .saturating_add(sheet.merged_cells.len())
+            .saturating_add(sheet.hyperlinks.len())
+            .saturating_add(sheet.comments.len())
+            .saturating_add(sheet.cells.len());
         charge_bounded_field(&sheet.name, "sheet.name", &mut text_bytes);
         if let Some(dim) = &sheet.declared_dimension {
             charge_bounded_field(dim, "sheet.declared_dimension", &mut text_bytes);
@@ -458,6 +474,10 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
             "per-item truncation flag set without XlsxStructure.text_truncated"
         );
     }
+    assert!(
+        total_entries <= MAX_STRUCTURE_ENTRIES,
+        "emitted entries exceeded MAX_STRUCTURE_ENTRIES ({MAX_STRUCTURE_ENTRIES}): {total_entries}"
+    );
     assert!(
         text_bytes <= MAX_XLSX_STRUCTURE_TEXT_BYTES,
         "emitted text exceeded the cumulative byte budget: {text_bytes}"

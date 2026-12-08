@@ -619,6 +619,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "defined_names",
             "date1904",
             "unreadable_sheets",
+            "unreadable_parts",
             "entries_truncated",
             "text_truncated",
             "number_format_omitted",

@@ -165,6 +165,8 @@ structure: tors.documents.DocumentStructure = tors.documents.document_structure(
 )
 assert isinstance(structure.payload, tors.documents.HtmlStructure)
 if isinstance(structure.payload, tors.documents.XlsxStructure):
+    unreadable_parts: list[str] = structure.payload.unreadable_parts
+    assert unreadable_parts == []
     assert structure.payload.text_truncated
     assert not structure.payload.number_format_omitted
     for defined_name in structure.payload.defined_names:

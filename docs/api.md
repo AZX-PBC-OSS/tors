@@ -11066,14 +11066,19 @@ with the legacy-xls-or-encrypted-xlsx union message. There is NO
 `max_bytes=` binds pre-read; `None` keeps the 32 MiB default ceiling on
 every served row; the 200,000-entry payload cap is one running budget
 over every materialized entry OBJECT (docx blocks and their table cells,
-xlsx cells, html nodes and their grid cells — a cell is an entry object)
-that truncates with `entries_truncated` (metadata stays complete; the
-kept prefix keeps the reading-order invariants), never refusing.
+xlsx metadata entries — worksheets, chartsheets, unreadable sheets,
+unreadable parts, defined names, merged cells, hyperlinks, comments —
+and cells, html nodes and their grid cells) that truncates with
+`entries_truncated` (the kept prefix keeps the reading-order invariants;
+on xlsx, metadata is marshalled in Phase 1 before cells in Phase 2 so
+normal-sized metadata survives cell-count truncation while hostile
+metadata counts stay bounded), never refusing.
 `max_cell_chars=` bounds each emitted file-controlled variable-length xlsx
 text field (worksheet names, declared dimensions, merged-cell ranges,
-chartsheet and unreadable-sheet names, defined name/value/sheet-name
-fields, hyperlink cell_ref/href/anchor/tooltip fields, comment
-cell_ref/author/text fields, cell string/error values, and cell formulas)
+chartsheet, unreadable-sheet, and unreadable-part names, defined
+name/value/sheet-name fields, hyperlink cell_ref/href/anchor/tooltip
+fields, comment cell_ref/author/text fields, cell string/error values,
+and cell formulas)
 in Unicode scalar values (`None` applies the 32,768 default — one above
 Excel's documented 32,767-character in-cell limit; decoded ISO-8601
 temporal values are bounded by construction and never cut) and all
@@ -11223,13 +11228,18 @@ when not positive — an undeclared extent is 0), `inline: bool`,
 
 ## `tors.documents.XlsxStructure`
 
-The xlsx payload; `==` is structural (all eight fields). Attributes:
+The xlsx payload; `==` is structural (all nine fields). Attributes:
 `sheets: list[XlsxSheet]` (kind-filtered from the raw layer's own
 worksheet list — hidden and macro sheets served, never zip'd against
 `workbook.sheets`), `chartsheets: list[str]` (the chart/dialog tab names,
 capped at `max_cell_chars`), `defined_names: list[XlsxDefinedName]`,
 `date1904: bool`, `unreadable_sheets: list[str]` (capped at
-`max_cell_chars`), `entries_truncated: bool` (the entry cap or the
+`max_cell_chars`), `unreadable_parts: list[str]` (non-sheet package parts
+that could not be read or parsed — such as a malformed `xl/styles.xml`,
+which leaves numeric date serials undecoded as ordinary `"number"` cells,
+or a damaged relationship part — capped at `max_cell_chars`),
+`entries_truncated: bool` (the unified 200,000-entry cap across metadata
+entries and cells, upstream unreadable-sheet/part report omission, or the
 cumulative text budget omitted sheets, cells, or metadata entries — never
 set merely because a field was shortened), `text_truncated: bool` (any
 file-controlled variable-length text field was capped at `max_cell_chars`,
@@ -11254,8 +11264,9 @@ int` (count of formulas dropped upstream by the parser, such as an
 oversized shared-formula master > 8,192 chars and its followers or
 followers past the parser's text budget; never incremented for local
 `max_cell_chars` capping), and `comments_truncated: bool` (True when
-comments were omitted upstream by the parser or locally by the 64 MiB
-cumulative text budget; not set merely for per-comment text capping).
+comments were omitted upstream by the parser or locally by the 200,000-
+entry cap or the 64 MiB cumulative text budget; not set merely for
+per-comment text capping).
 
 ## `tors.documents.XlsxCell`
 

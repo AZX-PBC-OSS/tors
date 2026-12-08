@@ -783,28 +783,28 @@ fn civil_time(millis: i64) -> Option<jiff::civil::Time> {
 /// Re-normalize a `t="d"` cell through jiff: strict ISO-8601 (`T`
 /// separator) with fractional seconds kept, `date` at midnight and
 /// `datetime` otherwise. The raw layer's own `Display` uses a space and
-/// drops milliseconds, so its spelling is not the contract.
-pub(crate) fn normalise_iso(value: &office_oxide::xlsx::DateTimeValue) -> (TemporalKind, String) {
-    let date = jiff::civil::Date::new(value.year as i16, value.month as i8, value.day as i8);
+/// drops milliseconds, so its spelling is not the contract. Returns `None`
+/// (failing closed rather than emitting an unvalidated spelling) if jiff
+/// rejects the date or time components.
+pub(crate) fn normalise_iso(
+    value: &office_oxide::xlsx::DateTimeValue,
+) -> Option<(TemporalKind, String)> {
+    let date =
+        jiff::civil::Date::new(value.year as i16, value.month as i8, value.day as i8).ok()?;
     let time = jiff::civil::Time::new(
         value.hour as i8,
         value.minute as i8,
         value.second as i8,
         value.millisecond as i32 * 1_000_000,
-    );
-    if let (Ok(date), Ok(time)) = (date, time) {
-        if value.hour == 0 && value.minute == 0 && value.second == 0 && value.millisecond == 0 {
-            return (TemporalKind::Date, date.to_string());
-        }
-        return (
-            TemporalKind::DateTime,
-            jiff::civil::DateTime::from_parts(date, time).to_string(),
-        );
+    )
+    .ok()?;
+    if value.hour == 0 && value.minute == 0 && value.second == 0 && value.millisecond == 0 {
+        return Some((TemporalKind::Date, date.to_string()));
     }
-    // The raw layer validates the fields before constructing the value,
-    // so this is unreachable for parsed cells; keep the file's own
-    // spelling rather than discarding the value if it ever is not.
-    (TemporalKind::Date, value.to_iso_string())
+    Some((
+        TemporalKind::DateTime,
+        jiff::civil::DateTime::from_parts(date, time).to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -1236,7 +1236,7 @@ mod tests {
         };
         assert_eq!(
             normalise_iso(&midnight),
-            (TemporalKind::Date, "2026-01-02".into())
+            Some((TemporalKind::Date, "2026-01-02".into()))
         );
         let with_millis = office_oxide::xlsx::DateTimeValue {
             year: 2026,
@@ -1249,14 +1249,24 @@ mod tests {
         };
         assert_eq!(
             normalise_iso(&with_millis),
-            (TemporalKind::DateTime, "2026-01-02T03:04:05.12".into())
+            Some((TemporalKind::DateTime, "2026-01-02T03:04:05.12".into()))
         );
+        let invalid = office_oxide::xlsx::DateTimeValue {
+            year: 2026,
+            month: 13,
+            day: 2,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+        };
+        assert_eq!(normalise_iso(&invalid), None);
     }
 
-    /// The container-free sample the standalone fuzz target drives agrees
-    /// with the workbook style compiler: one resolution, one
-    /// classification, one decoded value — so a fuzz finding is a finding
-    /// about the real structure walk.
+    /// The container-free sample the standalone fuzz target drives starts
+    /// after `StyleCompiler::compile`'s `apply_number_format` / `cellStyleXfs`
+    /// fallback: given the resolved format id and code, both paths share one
+    /// format-code resolution, one classification, and one decoded value.
     #[test]
     fn the_sample_seam_matches_the_workbook_style_compiler() {
         let sheet = stylesheet(

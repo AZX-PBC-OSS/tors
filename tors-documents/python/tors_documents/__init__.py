@@ -867,12 +867,12 @@ def document_structure(
     worksheets (hidden/macro served, chart/dialog tabs named), the used
     range COMPUTED from the parsed cells, values as the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at
-    the per-cell text cap, numeric date/datetime/time/duration number
+    the per-field text cap, numeric date/datetime/time/duration number
     formats decoded to strict ISO-8601 with ``raw_serial`` and format
     provenance), formulas
     text+cache both labeled, merges, hyperlinks, comments, defined
-    names; html: the conversion lane's own parse with the structure
-    collector on (the nine reachable
+    names, ``unreadable_sheets``, ``unreadable_parts``; html: the conversion
+    lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
     ranges and url/title, table grids with spans and header flags) — the
     conversion output discarded. Entries carry container anchors, never
@@ -888,11 +888,13 @@ def document_structure(
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. ``max_cell_chars=`` bounds each emitted file-controlled
-    variable-length xlsx text field (worksheet names, declared dimensions,
-    merged-cell ranges, chartsheet and unreadable-sheet names, defined
-    names, hyperlinks, comments, cell values, and formulas) in Unicode
+    cap (shared across metadata entries and cells on xlsx, just as across
+    blocks/cells on docx and nodes/grid-cells on html) truncates with
+    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
+    emitted file-controlled variable-length xlsx text field (worksheet
+    names, declared dimensions, merged-cell ranges, chartsheet,
+    unreadable-sheet, and unreadable-part names, defined names, hyperlinks,
+    comments, cell values, and formulas) in Unicode
     scalar values (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across the payload (including
     per-cell ``number_format`` strings) also stays inside a 64 MiB

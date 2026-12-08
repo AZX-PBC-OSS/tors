@@ -1500,7 +1500,8 @@ class DocxImage:
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
     layer's own list), the chart/dialog sheet names, defined names, the
-    unreadable sheets. ``==`` is structural (all eight fields)."""
+    unreadable sheets, and the unreadable package parts. ``==`` is
+    structural (all nine fields)."""
     @property
     def sheets(self) -> list[XlsxSheet]:
         """The worksheets, sheet order, hidden and macro sheets served —
@@ -1522,10 +1523,19 @@ class XlsxStructure:
         """Names of sheets whose part could not be parsed (the intact
         sheets are served; the loss is on record), capped at ``max_cell_chars``."""
     @property
+    def unreadable_parts(self) -> list[str]:
+        """Names of non-sheet package parts that could not be read or parsed
+        (such as a malformed ``xl/styles.xml`` or a damaged relationship
+        part), capped at ``max_cell_chars``. When ``xl/styles.xml`` fails to
+        parse, numeric date serials stay ordinary ``"number"`` cells and the
+        failed part is recorded here."""
+    @property
     def entries_truncated(self) -> bool:
-        """True when emission stopped at ``MAX_STRUCTURE_ENTRIES`` or when
-        the cumulative 64 MiB emitted-text budget omitted sheets, cells, or
-        metadata entries."""
+        """True when emission stopped at ``MAX_STRUCTURE_ENTRIES`` (shared
+        across metadata entries and cells), when upstream omitted unreadable
+        sheets or parts past its own report cap, or when the cumulative
+        64 MiB emitted-text budget omitted sheets, cells, or metadata
+        entries."""
     @property
     def text_truncated(self) -> bool:
         """True when any file-controlled variable-length text field was
@@ -1584,8 +1594,9 @@ class XlsxSheet:
     @property
     def comments_truncated(self) -> bool:
         """True when comments were omitted from this sheet — either upstream
-        by the parser or locally because the cumulative 64 MiB text budget
-        stopped emitting this sheet's comment list."""
+        by the parser or locally because ``MAX_STRUCTURE_ENTRIES`` or the
+        cumulative 64 MiB text budget stopped emitting this sheet's comment
+        list."""
 
 class XlsxCell:
     """One xlsx cell: the value AS THE FILE STATES IT, discriminated by
@@ -1876,10 +1887,11 @@ def document_structure(
     note counts, unreadable_parts); xlsx: the worksheets (hidden/macro
     served, chart/dialog tabs named), the used range COMPUTED from the
     parsed cells, values as the file states them (``type``-discriminated,
-    shared strings dereferenced and bounded at the per-cell text cap,
+    shared strings dereferenced and bounded at the per-field text cap,
     numeric date/datetime/time/duration number formats decoded to strict
     ISO-8601 with ``raw_serial`` and format provenance), formulas
-    text+cache both labeled, merges, hyperlinks, comments, defined names;
+    text+cache both labeled, merges, hyperlinks, comments, defined names,
+    unreadable_sheets, unreadable_parts;
     html: the conversion lane's own parse with
     the structure collector on (the nine reachable node kinds, heading id
     attributes, link annotations with byte ranges, table grids with
@@ -1896,11 +1908,13 @@ def document_structure(
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
-    cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. ``max_cell_chars=`` bounds each emitted file-controlled
-    variable-length xlsx text field (worksheet names, declared dimensions,
-    merged-cell ranges, chartsheet and unreadable-sheet names, defined
-    names, hyperlinks, comments, cell values, and formulas) in Unicode
+    cap (shared across metadata entries and cells on xlsx, just as across
+    blocks/cells on docx and nodes/grid-cells on html) truncates with
+    ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
+    emitted file-controlled variable-length xlsx text field (worksheet
+    names, declared dimensions, merged-cell ranges, chartsheet,
+    unreadable-sheet, and unreadable-part names, defined names, hyperlinks,
+    comments, cell values, and formulas) in Unicode
     scalar values (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across the payload (including
     per-cell ``number_format`` strings) also stays inside a 64 MiB
