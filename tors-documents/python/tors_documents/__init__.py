@@ -14,22 +14,22 @@ for the office/rtf/odt/epub/csv families, the HTML lane's own engine, and
 this crate's MS-OXMSG reader for Outlook MSG. Every function releases the
 GIL for its whole native pass.
 
-The typed surface: ``Backend``/``Format``/``PageKind`` are ``str`` enums:
-each member is its accepted string, so every plain-string call keeps
-working and the enums cost nothing at the boundary (the Rust validator
-remains the authority; plain strings stay accepted so the vocabulary can
-grow without enum churn in caller code). ``to_markdown``/``to_text`` return
-the resolved format as a ``Format`` member, ``sniff`` returns
-``Format | None``, and ``pdf_classify`` returns a typed view whose
-derivation rules (``has_text``/``image_only``) live in the native getter,
-exactly once.
+The typed surface: ``Backend``/``Format``/``PageKind`` are ``StrEnum``
+subclasses: each member is its accepted string (``str(Format.DOCX) == "docx"``,
+``f"{Format.DOCX}" == "docx"``), so every plain-string call keeps working and
+the enums cost nothing at the boundary (the Rust validator remains the
+authority; plain strings stay accepted so the vocabulary can grow without enum
+churn in caller code). ``to_markdown``/``to_text`` return the resolved format
+as a ``Format`` member, ``sniff`` returns ``Format | None``, and
+``pdf_classify`` returns a typed view whose derivation rules
+(``has_text``/``image_only``) live in the native getter, exactly once.
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from enum import Enum
+from enum import StrEnum
 
 from tors_documents._tors_documents import (
     Cell,
@@ -177,7 +177,7 @@ __all__ = [
 ]
 
 
-class Backend(str, Enum):
+class Backend(StrEnum):
     """The engine selector. ``AUTO`` routes by the measured table (PDF to
     pdf_oxide, HTML to its own engine, the office/text families to anydoc, and
     Outlook MSG to this crate's reader);
@@ -199,7 +199,7 @@ class Backend(str, Enum):
     ANYDOC = "anydoc"
 
 
-class Format(str, Enum):
+class Format(StrEnum):
     """The format vocabulary: the ``format=`` names, the resolved-format
     values, and ``sniff``'s answers. Members are their strings, so
     ``format="docx"`` and ``format=Format.DOCX`` are the same call, and
@@ -228,7 +228,7 @@ class Format(str, Enum):
     MSG = "msg"
 
 
-class PageKind(str, Enum):
+class PageKind(StrEnum):
     """One page's ``pdf_classify`` verdict. ``EMPTY`` is distinct from
     ``SCANNED``: a blank page is neither extractable nor an image to
     recover, and ``pages_needing_ocr`` deliberately excludes it."""

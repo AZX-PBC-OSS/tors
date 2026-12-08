@@ -169,17 +169,6 @@ line-length = 100
 # meaningful.
 select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
 
-[tool.ruff.lint.per-file-ignores]
-# UP042 (StrEnum) is declined for the documents enums: they are a published
-# typing surface documented as `class X(str, Enum)` (docs/api.md and the
-# matching .pyi), and `StrEnum` changes their `str()`/`__format__` from
-# "X.MEMBER" to the member value — a user-visible behaviour change that does
-# not belong in a supported-interpreter bump. Scoped to the enum definitions
-# so the rule still guards everything else.
-"python/tors/documents/__init__.pyi" = ["UP042"]
-"tors-documents/python/tors_documents/__init__.py" = ["UP042"]
-"tors-documents/python/tors_documents/__init__.pyi" = ["UP042"]
-
 [tool.ruff.lint.isort]
 # tors (the package under test) and the shared test-support modules in tests/
 # are first-party, so their imports keep their own section after the

@@ -9627,8 +9627,9 @@ say) still converts, because content, not the name, picks the extractor:
    name vocabulary `format=` uses);
 4. else `ValueError`: nothing names a format.
 
-**The typed surface**: `Backend`/`Format`/`PageKind` are `str` enums: each member is
-its accepted string, so `format="docx"` and `format=Format.DOCX` are the same call, and
+**The typed surface**: `Backend`/`Format`/`PageKind` are `StrEnum` subclasses: each member is
+its accepted string (`str(Format.DOCX) == "docx"`, `f"{Format.DOCX}" == "docx"`), so
+`format="docx"` and `format=Format.DOCX` are the same call, and
 plain strings the Rust validator accepts (container variants like `"docm"`/`"xlsm"`)
 keep working without enum churn. `to_markdown`/`to_text` return the resolved format as
 a `Format` member; `sniff` returns `Format | None`. The rules live native; the typed
@@ -11086,7 +11087,7 @@ exception is the anydoc lane's answer.
 ## `tors.documents.PageKind`
 
 ```python
-class PageKind(str, Enum):
+class PageKind(StrEnum):
     TEXT = "text"
     SCANNED = "scanned"
     IMAGE_TEXT = "image_text"
@@ -11094,8 +11095,8 @@ class PageKind(str, Enum):
     EMPTY = "empty"
 ```
 
-One page's `pdf_classify` verdict, a `str` enum whose members are their
-accepted strings. `"empty"` is deliberately distinct from `"scanned"` (see
+One page's `pdf_classify` verdict, a `StrEnum` whose members are their
+accepted strings (`str(PageKind.TEXT) == "text"`, `f"{PageKind.TEXT}" == "text"`). `"empty"` is deliberately distinct from `"scanned"` (see
 [`pdf_classify`](#torsdocumentspdf_classify) above): a blank page is
 neither extractable nor an image to recover, and `pages_needing_ocr`
 excludes it.
@@ -11752,13 +11753,13 @@ One cell in a `Row` (`Row.cells[]`): the cell's text, box, and merge spans;
 ## `tors.documents.Backend` / `tors.documents.Format`
 
 ```python
-class Backend(str, Enum):
+class Backend(StrEnum):
     AUTO = "auto"  # route by the measured table (the default)
     OXIDE = "oxide"  # force pdf_oxide / office_oxide
     ANYDOC = "anydoc"  # force anydoc
 
 
-class Format(str, Enum):
+class Format(StrEnum):
     PDF = "pdf"
     HTML = "html"
     DOC = "doc"
@@ -11777,7 +11778,8 @@ class Format(str, Enum):
     MSG = "msg"  # Outlook message: both an accepted format= name and a resolved/sniffed answer
 ```
 
-`str` enums: each member is its accepted string (`Backend.AUTO == "auto"` is `True`),
+`StrEnum` subclasses: each member is its accepted string (`Backend.AUTO == "auto"` is `True`,
+`str(Format.DOCX) == "docx"`, and `f"{Format.DOCX}" == "docx"`),
 so every plain-string call keeps working and the enums cost nothing at the boundary;
 the Rust validator remains the authority, and vocabulary the enums don't enumerate
 yet (container variants like `"docm"`/`"xlsm"`) stays accepted as plain strings. A

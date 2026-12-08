@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from enum import Enum
+from enum import StrEnum
 
 __version__: str
 """The payload wheel's version, re-exported from ``tors_documents``: the
@@ -34,7 +34,7 @@ chrome a web page wraps around its own content (navigation, sidebars,
 footers) plus the inert/scripting blocks. Excluding an element drops it with
 every descendant, so one call turns a fetched page into its article text."""
 
-class Backend(str, Enum):
+class Backend(StrEnum):
     """The engine selector: ``AUTO`` routes by the measured table,
     ``OXIDE``/``ANYDOC`` force one engine and raise on a format it cannot
     read, never a silent fallback. Members are their accepted strings, so
@@ -51,7 +51,7 @@ class Backend(str, Enum):
     OXIDE = "oxide"
     ANYDOC = "anydoc"
 
-class Format(str, Enum):
+class Format(StrEnum):
     """The format vocabulary: the ``format=`` names, the resolved-format
     values, and ``sniff``'s answers. Members ARE their strings, so plain
     strings the Rust validator accepts (container variants like
@@ -78,7 +78,7 @@ class Format(str, Enum):
     TSV = "tsv"
     MSG = "msg"
 
-class PageKind(str, Enum):
+class PageKind(StrEnum):
     """One page's ``pdf_classify`` verdict. ``EMPTY`` is distinct from
     ``SCANNED``: a blank page is neither extractable nor an image to
     recover, and ``pages_needing_ocr`` deliberately excludes it."""
