@@ -1148,4 +1148,24 @@ fn an_empty_mask_leaves_a_literal_replacement_printable() {
             .expect("a valid fold"),
     );
     assert_eq!(folded["text"], literal);
+
+    // `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
+    // character while preserving exact UTF-16 origin coordinates.
+    let raw = core::fold_with_offsets_json(
+        "pass\u{FFFD}word_hash",
+        Some("nfkc_renderless"),
+        None,
+        None,
+        &[],
+    )
+    .expect("a valid fold");
+    let evasion = json(&raw);
+    assert_eq!(evasion["text"], "password_hash");
+    assert_eq!(
+        evasion["origins"],
+        json!([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    );
+    let mapped =
+        json(&core::unfold_spans_json(&raw, "[[0, 13], [0, 8], [4, 13]]").expect("unfold"));
+    assert_eq!(mapped, json!([[0, 14], [0, 9], [5, 14]]));
 }

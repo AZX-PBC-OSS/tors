@@ -68,7 +68,9 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
-  `U+FFFD` in the text stays printable under the modes that keep it.
+  `U+FFFD` stays printable under `renderless` / `nfkc_invisible` (and
+  `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
+  character so replacement characters cannot split secrets or identifiers).
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
 `mode=`, a compiled rule spec, or `replace_many*`'s keys, values, patterns, or
@@ -1591,15 +1593,19 @@ Six modes, each a fixed table or transformation, no configuration:
   per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
   ideographic full stop `U+3002` to `.`. This is the mode that folds
   widths and compatibility forms onto their canonical spellings.
-- `nfkc_renderless` — the combined mode: drop everything that renders
-  nothing (`renderless`'s set), then apply per-scalar NFKC and drop any
+- `nfkc_renderless` — the combined evasion fold: drop everything that renders
+  nothing (`renderless`'s set) **and literal `U+FFFD`** (so replacement
+  characters injected by attackers or lossy upstream decoders cannot split
+  identifiers or secrets; `renderless`, `nfkc_invisible`, `has_visible_ink`,
+  `strip_invisible`, and `strip_controls` keep literal `U+FFFD` strictly
+  UCD-printable), then apply per-scalar NFKC and drop any
   renderless scalar an expansion produces, fold the Turkish dotted and
   dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (with `fold_fullstop`)
   map `U+3002` to `.`. Printable NFKC expansions survive (`ﬁ` folds to
   `fi`); a non-printable separator such as `U+00A0` is dropped exactly as
   `renderless` drops it. This is the one mode that folds every
-  renderless evasion together with the compatibility and case-outlier
-  lookalikes in a single pass.
+  renderless evasion together with literal `U+FFFD`, compatibility, and
+  case-outlier lookalikes in a single pass.
 - `renderless`, `default_ignorable`, `minimal` — the three
   `strip_invisible` modes, with the offset map.
 - `ascii_printable` — keep only ASCII `0x20..=0x7E`, dropping every

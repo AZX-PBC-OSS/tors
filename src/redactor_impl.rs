@@ -7033,12 +7033,8 @@ mod tests {
 
     // --- neutralized lone surrogates (the FFI's printability mask) ----------
 
-    /// The renderless mode this build compiles: the rule the FFI's
-    /// `mode="renderless"` and `mode="nfkc_renderless"` both reach, and the
-    /// one that consults the mask.
-    #[cfg(feature = "fold")]
-    const RENDERLESS: fold_impl::Mode = fold_impl::Mode::NfkcRenderless;
-    #[cfg(not(feature = "fold"))]
+    /// The table-only renderless mode: strictly UCD-printable, so a masked
+    /// lone surrogate drops while an unmasked literal `U+FFFD` stays a breaker.
     const RENDERLESS: fold_impl::Mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
 
     #[test]
@@ -7160,6 +7156,38 @@ mod tests {
                 .contains_folded(text, mode, false, None)
                 .expect("runs")
         );
+    }
+
+    #[cfg(feature = "fold")]
+    #[test]
+    fn nfkc_renderless_drops_literal_replacement_char_without_touching_unrelated_text() {
+        let redactor = compile(vec![prefix("aws", &["AKIA"], 12)]);
+        let split = "AKIA\u{fffd}IOSFODNN7EXAMPLE";
+        assert!(
+            redactor
+                .contains_folded(split, fold_impl::Mode::NfkcRenderless, true, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(split, fold_impl::Mode::NfkcRenderless, true, None)
+                .expect("runs"),
+            "***"
+        );
+        let mixed = "caf\u{fffd} AKIA\u{fffd}IOSFODNN7EXAMPLE";
+        assert_eq!(
+            redactor
+                .scrub_folded(mixed, fold_impl::Mode::NfkcRenderless, true, None)
+                .expect("runs"),
+            "caf\u{fffd} ***"
+        );
+        // Unrelated text containing U+FFFD is untouched (borrowed identity).
+        let harmless = "caf\u{fffd}";
+        let out = redactor
+            .scrub_folded(harmless, fold_impl::Mode::NfkcRenderless, true, None)
+            .expect("runs");
+        assert_eq!(out, harmless);
+        assert!(matches!(out, Cow::Borrowed(_)));
     }
 
     /// Naive unmemoized reference for `Seg::Delimited::match_end`, used to

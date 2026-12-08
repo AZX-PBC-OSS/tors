@@ -51,9 +51,9 @@ export type SecretRules = "default" | "all" | readonly SecretRuleName[];
  * A mode `foldWithOffsets` folds under.
  *
  * `nfkc_invisible` and `nfkc_renderless` normalize each scalar to NFKC (the latter also
- * drops everything that renders nothing and folds the Turkish dotted/dotless I to `i`),
- * which is what defeats fullwidth, ligature, Kelvin, long-s and Turkish-I evasions. The
- * four table modes only delete scalars.
+ * drops everything that renders nothing plus literal `U+FFFD` and folds the Turkish
+ * dotted/dotless I to `i`), which is what defeats fullwidth, ligature, Kelvin, long-s,
+ * Turkish-I, and replacement-character evasions. The four table modes only delete scalars.
  */
 export type FoldMode =
   | "nfkc_invisible"

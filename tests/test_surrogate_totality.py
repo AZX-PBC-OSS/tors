@@ -245,16 +245,28 @@ class TestFoldedRedaction:
         assert redactor.contains_folded(text, mode=mode) is True
         assert redactor.scrub_folded(text, mode=mode) == "x\ufffd***"
 
-    @pytest.mark.parametrize("mode", ["renderless", "nfkc_renderless"])
-    def test_a_literal_replacement_stays_printable(self, mode: str) -> None:
-        # The modes that keep a kept scalar treat a literal U+FFFD as the
-        # printable scalar it is; only the neutralized original is masked.
-        # (`ascii_printable` drops every non-ASCII scalar, literal included —
-        # fold_with_offsets' own contract, not a masking decision.)
+    def test_a_literal_replacement_stays_printable_under_renderless(self) -> None:
+        # Table-only `renderless` treats a literal U+FFFD as the UCD-printable
+        # scalar it is; only the neutralized surrogate position is masked.
         redactor = _redactor()
         text = "AKIA\ufffdIOSFODNN7EXAMPLE"
-        assert redactor.contains_folded(text, mode=mode) is False
-        assert redactor.scrub_folded(text, mode=mode) is text
+        assert redactor.contains_folded(text, mode="renderless") is False
+        assert redactor.scrub_folded(text, mode="renderless") is text
+
+    def test_nfkc_renderless_drops_literal_replacement_to_catch_split_secrets(self) -> None:
+        # `nfkc_renderless` intentionally drops literal U+FFFD as part of its
+        # evasion fold so replacement characters cannot split secrets, while
+        # unrelated text carrying U+FFFD stays untouched.
+        redactor = _redactor()
+        split = "AKIA\ufffdIOSFODNN7EXAMPLE"
+        assert redactor.contains_folded(split, mode="nfkc_renderless") is True
+        assert redactor.scrub_folded(split, mode="nfkc_renderless") == "***"
+        assert (
+            redactor.scrub_folded(f"caf\ufffd {split}", mode="nfkc_renderless") == "caf\ufffd ***"
+        )
+        harmless = "caf\ufffd"
+        assert redactor.contains_folded(harmless, mode="nfkc_renderless") is False
+        assert redactor.scrub_folded(harmless, mode="nfkc_renderless") is harmless
 
     @pytest.mark.parametrize("stage", [1, 3])
     def test_a_surrogate_stays_masked_when_no_earlier_stage_fires(self, stage: int) -> None:

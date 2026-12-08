@@ -361,10 +361,11 @@ LOG_RULES_ALL: tuple[LogRuleName, ...]
 #   "ascii_printable"   keeps only 0x20..=0x7E.
 #   "nfkc_invisible"    drops "minimal", then per-scalar NFKC (and folds
 #                       U+3002 to "." unless fold_fullstop=False).
-#   "nfkc_renderless"   drops everything that renders nothing, then
-#                       per-scalar NFKC (dropping renderless expansions),
-#                       folds the Turkish dotted/dotless I (U+0130/U+0131)
-#                       to "i", and folds U+3002 like "nfkc_invisible".
+#   "nfkc_renderless"   drops everything that renders nothing plus literal
+#                       U+FFFD (evasion fold), then per-scalar NFKC (dropping
+#                       renderless expansions), folds the Turkish
+#                       dotted/dotless I (U+0130/U+0131) to "i", and folds
+#                       U+3002 like "nfkc_invisible".
 class FoldedText:
     """A folded text plus its offset map back to the source string.
 
