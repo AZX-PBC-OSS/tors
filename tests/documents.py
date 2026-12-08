@@ -1538,7 +1538,8 @@ def generate_xlsx_damaged() -> bytes:
 
 def generate_xlsx_cells(count: int) -> bytes:
     """One worksheet with `count` numeric cells in column A: the entry
-    cap's boundary fixture (199_999 / 200_000 / 200_001)."""
+    cap's boundary fixture (199_998 / 199_999 / 200_000 cells alongside the
+    single sheet entry)."""
     main = _MAIN_NS
     r = _DOC_NS
     rows = "".join(
@@ -1569,23 +1570,22 @@ def generate_xlsx_cells(count: int) -> bytes:
     )
 
 
-def _xlsx_text_package(sheet: str, shared: str) -> bytes:
-    """One-sheet workbook over a caller-built sheet part and
-    shared-string table (one SST entry, referenced as index 0), plus
-    hyperlink and comment metadata for bound-preservation checks."""
+def generate_xlsx_shared_text(text: str, cells: int = 1) -> bytes:
+    """One worksheet whose `cells` cells all reference one shared string:
+    the shared-string fan-out fixture (one string, many referencing
+    cells), plus defined-name, merge, hyperlink, and comment metadata for
+    bound-preservation checks."""
     main = _MAIN_NS
     r = _DOC_NS
-    workbook = _XML_DECL + (
-        f'<workbook xmlns="{main}" xmlns:r="{r}"><sheets>'
-        '<sheet name="Fanout" sheetId="1" r:id="rId1"/></sheets>'
-        '<definedNames><definedName name="Fan">Fanout!$A$1</definedName></definedNames>'
-        "</workbook>"
+    rows = "".join(
+        f'<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>'
+        for row in range(1, cells + 1)
     )
-    workbook_rels = _XML_DECL + (
-        f'<Relationships xmlns="{_REL_NS}">'
-        f'<Relationship Id="rId1" Type="{r}/worksheet" Target="worksheets/sheet1.xml"/>'
-        f'<Relationship Id="rId2" Type="{r}/sharedStrings" Target="sharedStrings.xml"/>'
-        "</Relationships>"
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}" xmlns:r="{r}"><sheetData>{rows}</sheetData>'
+        '<mergeCells count="1"><mergeCell ref="A1:A2"/></mergeCells>'
+        '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="fanout guide"/>'
+        "</hyperlinks></worksheet>"
     )
     sheet_rels = _XML_DECL + (
         f'<Relationships xmlns="{_REL_NS}">'
@@ -1599,43 +1599,20 @@ def _xlsx_text_package(sheet: str, shared: str) -> bytes:
         '<commentList><comment ref="A1" authorId="0"><text><t>fanout note</t></text>'
         "</comment></commentList></comments>"
     )
-    content_types = _XML_DECL + (
-        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_XLSX_MAIN + "</Types>"
-    )
-    return _zip_bytes(
-        [
-            ("[Content_Types].xml", content_types.encode("utf-8")),
-            ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
-            ("xl/workbook.xml", workbook.encode("utf-8")),
-            ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
-            ("xl/worksheets/sheet1.xml", sheet.encode("utf-8")),
-            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.encode("utf-8")),
-            ("xl/comments1.xml", comments.encode("utf-8")),
-            ("xl/sharedStrings.xml", shared.encode("utf-8")),
-        ]
-    )
-
-
-def generate_xlsx_shared_text(text: str, cells: int = 1) -> bytes:
-    """One worksheet whose `cells` cells all reference one shared string:
-    the shared-string fan-out fixture (one string, many referencing
-    cells)."""
-    main = _MAIN_NS
-    rows = "".join(
-        f'<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>'
-        for row in range(1, cells + 1)
-    )
-    sheet = _XML_DECL + (
-        f'<worksheet xmlns="{main}" xmlns:r="{_DOC_NS}"><sheetData>{rows}</sheetData>'
-        '<mergeCells count="1"><mergeCell ref="A1:A2"/></mergeCells>'
-        '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="fanout guide"/>'
-        "</hyperlinks></worksheet>"
-    )
     shared = _XML_DECL + (
         f'<sst xmlns="{main}" count="1" uniqueCount="1">'
         f"<si><t>{_xml_escape(text)}</t></si></sst>"
     )
-    return _xlsx_text_package(sheet, shared)
+    return _xlsx_package(
+        sheet,
+        sheet_name="Fanout",
+        defined_names_xml=(
+            '<definedNames><definedName name="Fan">Fanout!$A$1</definedName></definedNames>'
+        ),
+        sheet_rels_xml=sheet_rels,
+        comments_xml=comments,
+        shared_strings_xml=shared,
+    )
 
 
 def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
@@ -1653,7 +1630,7 @@ def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
         f'<sst xmlns="{main}" count="1" uniqueCount="1">'
         f"<si><t>{_xml_escape(shared)}</t></si></sst>"
     )
-    return _xlsx_text_package(sheet, shared_xml)
+    return _xlsx_package(sheet, sheet_name="Fanout", shared_strings_xml=shared_xml)
 
 
 def generate_xlsx_temporal() -> bytes:
@@ -1712,6 +1689,7 @@ def _xlsx_package(
     *,
     sheet_name: str = "Data",
     styles_xml: str | None = None,
+    shared_strings_xml: str | None = None,
     defined_names_xml: str = "",
     sheet_rels_xml: str | None = None,
     comments_xml: str | None = None,
@@ -1730,6 +1708,7 @@ def _xlsx_package(
     sheet_entries: list[str] = []
     rel_entries: list[str] = []
     parts: list[tuple[str, bytes]] = []
+    ct_overrides: list[str] = []
     next_id = 1
 
     all_worksheets = [(sheet_name, sheet_xml), *(extra_sheets or [])]
@@ -1782,6 +1761,19 @@ def _xlsx_package(
         parts.append(("xl/styles.xml", styles_xml.encode("utf-8")))
         next_id += 1
 
+    if shared_strings_xml is not None:
+        rid = f"rId{next_id}"
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/sharedStrings" Target="sharedStrings.xml"/>'
+        )
+        parts.append(("xl/sharedStrings.xml", shared_strings_xml.encode("utf-8")))
+        ct_overrides.append(
+            '<Override PartName="/xl/sharedStrings.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.sharedStrings+xml"/>'
+        )
+        next_id += 1
+
     if sheet_rels_xml is not None:
         parts.append(
             ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels_xml.encode("utf-8"))
@@ -1797,7 +1789,12 @@ def _xlsx_package(
         f'<Relationships xmlns="{_REL_NS}">{"".join(rel_entries)}</Relationships>'
     )
     content_types = _XML_DECL + (
-        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_XLSX_MAIN + "</Types>"
+        f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + _CT_XLSX_MAIN
+        + "".join(ct_overrides)
+        + "</Types>"
     )
     return _zip_bytes(
         [

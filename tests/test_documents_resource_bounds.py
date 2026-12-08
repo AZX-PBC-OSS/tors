@@ -9,6 +9,13 @@
   a catchable ``ValueError`` naming the ceiling/``max_bytes`` or complete
   with bounded RSS (under 400 MiB), never crashing or OOM-killing the
   process.
+- Bounded XLSX shared-string fan-out: repeating a 40 KiB shared string across
+  20,000 cells must stay within the per-field character cap and 64 MiB
+  cumulative emitted-text budget with bounded RSS rather than cloning 800 MiB
+  of cell text.
+- Bounded XLSX number-format code omission: a 5 MiB ``formatCode`` must be
+  omitted without copying or classifying the full string, leaving affected
+  cells non-temporal with ``number_format_omitted=True`` and bounded RSS.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than

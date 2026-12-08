@@ -6582,15 +6582,17 @@ class TestDocumentStructure:
         assert len(xlsx.sheets[0].cells) == 5  # the corpus's 3x2 shared-string grid
 
     def test_the_entry_cap_truncates_with_a_marker(self) -> None:
-        """The cap boundary, measured through the real reader:
-        199_999 cells fit, exactly 200_000 fit, 200_001 truncates to
-        200_000 with the marker and the metadata complete — a marshalling
-        bound, never a refusal (F6/R10). The docx blocks' cell pins the
-        same cap on that payload (one w:p is one block)."""
+        """The unified 200,000-entry boundary across metadata and cells,
+        measured through the real reader: 1 sheet + 199_998 cells and
+        1 sheet + 199_999 cells (= 200_000) fit; 1 sheet + 200_000 cells
+        truncates to 199_999 cells with ``entries_truncated=True`` and
+        ``text_truncated=False`` while Phase 1 sheet metadata stays complete
+        — a marshalling bound, never a refusal. The docx blocks' cell pins
+        the same cap on that payload (one w:p is one block)."""
         for count, expected, truncated in (
+            (199_998, 199_998, False),
             (199_999, 199_999, False),
-            (200_000, 200_000, False),
-            (200_001, 200_000, True),
+            (200_000, 199_999, True),
         ):
             report = document_structure(data=generate_xlsx_cells(count))
             xlsx = report.payload
@@ -6599,8 +6601,8 @@ class TestDocumentStructure:
             assert xlsx.entries_truncated is truncated, count
             # the entry cap is not a text bound: numeric cells carry no text
             assert xlsx.text_truncated is False, count
-            # the metadata stays complete past the cap: the FULL computed
-            # range, the sheet name, the bounds
+            # Phase 1 sheet metadata stays complete past the cap: the FULL
+            # computed range, the sheet name, the bounds
             assert xlsx.sheets[0].used_range == f"A1:A{count}", count
             assert xlsx.sheets[0].name == "Big"
         # the docx blocks' cell: 200_001 w:p blocks truncate to the kept
@@ -6612,6 +6614,62 @@ class TestDocumentStructure:
         assert docx.entries_truncated is True
         assert docx.blocks[-1].index == 199_999
         assert docx.sections == 1
+
+    def test_xlsx_metadata_entry_cap_bounds_comments_and_cells(self) -> None:
+        """XLSX metadata entries spend from the same 200,000-entry cap as
+        cells: a workbook with 200,050 tiny comments stops at 199,999 comments
+        (1 sheet + 199,999 comments = 200,000), sets ``entries_truncated=True``
+        and ``sheet.comments_truncated=True`` without setting
+        ``text_truncated``, and leaves 0 remaining entries for Phase 2 cells."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        doc_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+        comment_count = 200_050
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}"><sheetData>'
+            '<row r="1"><c r="A1"><v>1</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        sheet_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{doc_ns}/comments" Target="../comments1.xml"/>'
+            "</Relationships>"
+        )
+        comments_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<comments xmlns="{main}"><commentList>'
+            + '<comment ref="A1"><text><t>c</t></text></comment>' * comment_count
+            + "</commentList></comments>"
+        )
+        data = _xlsx_package(
+            sheet_xml,
+            sheet_name="Big",
+            sheet_rels_xml=sheet_rels,
+            comments_xml=comments_xml,
+        )
+        xlsx = document_structure(data=data).payload
+        assert len(xlsx.sheets) == 1
+        sheet = xlsx.sheets[0]
+        assert len(sheet.comments) == 199_999
+        assert sheet.cells == []
+        total_entries = (
+            len(xlsx.sheets)
+            + len(xlsx.chartsheets)
+            + len(xlsx.unreadable_sheets)
+            + len(xlsx.unreadable_parts)
+            + len(xlsx.defined_names)
+            + len(sheet.merged_cells)
+            + len(sheet.hyperlinks)
+            + len(sheet.comments)
+            + len(sheet.cells)
+        )
+        assert total_entries == 200_000
+        assert xlsx.entries_truncated is True
+        assert xlsx.text_truncated is False
+        assert sheet.comments_truncated is True
 
     def test_the_entry_cap_counts_the_nested_cells(self) -> None:
         """The cap counts every materialized entry object, not just
@@ -7036,6 +7094,41 @@ class TestDocumentStructureSpinePins:
         assert [sheet.name for sheet in xlsx.sheets] == ["Intact"]
         assert xlsx.unreadable_sheets == ["Damaged"]
         assert xlsx.sheets[0].cells[0].value == "intact label"
+
+    def test_xlsx_malformed_styles_degrades_safely_and_reports_unreadable_parts(
+        self,
+    ) -> None:
+        """When ``xl/styles.xml`` fails to parse, numeric date serials degrade
+        safely to ordinary ``"number"`` cells (no decoded date, no
+        ``raw_serial``, no ``number_format_id``), ``xlsx.unreadable_parts``
+        records ``"xl/styles.xml"``, ``repr()`` surfaces it cleanly, and
+        ``max_cell_chars`` bounds long part names with ``text_truncated=True``."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}"><sheetData>'
+            '<row r="1"><c r="A1" s="1"><v>46037</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        data = _xlsx_package(sheet_xml, styles_xml="<styleSheet><broken")
+
+        xlsx = document_structure(data=data).payload
+        cell = xlsx.sheets[0].cells[0]
+        assert cell.type == "number"
+        assert cell.value == 46_037.0
+        assert cell.raw_serial is None
+        assert cell.number_format_id is None
+        assert cell.number_format is None
+        assert xlsx.unreadable_parts == ["xl/styles.xml"]
+        assert xlsx.entries_truncated is False
+        assert xlsx.text_truncated is False
+        assert 'unreadable_parts=["xl/styles.xml"]' in repr(xlsx)
+
+        # Capping unreadable_parts at max_cell_chars truncates cleanly and sets text_truncated.
+        capped = document_structure(data=data, max_cell_chars=8).payload
+        assert capped.unreadable_parts == ["xl/style"]
+        assert capped.text_truncated is True
+        assert capped.entries_truncated is False
 
     def test_a_heading_inside_a_table_cell_is_table_content(self) -> None:
         """The disclosed shape (F29(j)): a heading inside a table cell

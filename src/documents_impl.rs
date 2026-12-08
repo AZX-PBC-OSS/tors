@@ -12356,46 +12356,29 @@ mod tests {
 
     #[test]
     fn the_entry_cap_truncates_with_a_marker() {
-        // The cap boundary, measured through the real reader: 199,999
-        // cells fit; exactly 200,000 fit; 200,001 truncates to 200,000
-        // with the marker, the sheets/ranges/metadata intact. A
-        // marshalling bound, never a refusal.
+        // The unified 200,000-entry boundary across metadata and cells,
+        // measured through the real reader: 1 sheet + 199,998 cells and
+        // 1 sheet + 199,999 cells (= 200,000) fit; 1 sheet + 200,000 cells
+        // truncates to 199,999 cells with `entries_truncated == true` and
+        // `text_truncated == false`, while Phase 1 sheet metadata stays intact.
         let cells = |count: usize| {
-            let rows: Vec<String> = (1..=count)
-                .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c></row>"))
-                .collect();
+            let mut rows = String::with_capacity(count * 44);
+            for row in 1..=count {
+                use std::fmt::Write;
+                let _ = write!(
+                    rows,
+                    "<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c></row>"
+                );
+            }
             let sheet = format!(
-                "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{}</sheetData></worksheet>",
-                rows.concat()
+                "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData></worksheet>"
             );
-            const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-            const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-            let workbook = format!(
-                "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>\
-                 <sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
-            );
-            let workbook_rels = format!(
-                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-                 <Relationship Id=\"rId1\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
-                 <Relationship Id=\"rId2\" Type=\"{R}/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
-            );
-            let content_types = "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>".to_string();
-            let root_rels = format!(
-                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-                 <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
-            );
-            zip_of(&[
-                ("[Content_Types].xml", content_types.as_bytes()),
-                ("_rels/.rels", root_rels.as_bytes()),
-                ("xl/workbook.xml", workbook.as_bytes()),
-                ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
-                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-            ])
+            structure_xlsx_with_extras(&sheet, None, None, "", "Big")
         };
         for (count, expected, truncated) in [
+            (199_998, 199_998, false),
             (199_999, 199_999, false),
-            (200_000, 200_000, false),
-            (200_001, 200_000, true),
+            (200_000, 199_999, true),
         ] {
             let report = structure_of("big.xlsx", &cells(count));
             let StructurePayload::Xlsx(xlsx) = report.payload else {
@@ -12406,8 +12389,8 @@ mod tests {
             assert_eq!(xlsx.entries_truncated, truncated, "{count}");
             // the entry cap is not a text bound: numeric cells carry no text
             assert!(!xlsx.text_truncated, "{count}");
-            // the metadata stays complete past the cap: the used range is
-            // the FULL computed range even when cells were dropped
+            // Phase 1 sheet metadata stays complete past the cap: the FULL
+            // computed range even when cells were dropped in Phase 2
             let sheet = &xlsx.sheets[0];
             assert_eq!(
                 sheet.used_range.as_deref(),
@@ -12421,6 +12404,95 @@ mod tests {
             );
             assert_eq!(sheet.name, "Big");
         }
+    }
+
+    #[test]
+    fn xlsx_metadata_entry_cap_bounds_comments_and_phase2_cells() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let comment_count = MAX_STRUCTURE_ENTRIES + 50;
+        let single_comment = "<comment ref=\"A1\"><text><t>c</t></text></comment>";
+        let mut comments = String::with_capacity(128 + comment_count * single_comment.len());
+        comments.push_str("<?xml version=\"1.0\"?><comments xmlns=\"");
+        comments.push_str(M);
+        comments.push_str("\"><commentList>");
+        for _ in 0..comment_count {
+            comments.push_str(single_comment);
+        }
+        comments.push_str("</commentList></comments>");
+        let sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
+        );
+        let sheet_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
+             </Relationships>"
+        );
+        let zip = structure_xlsx_with_extras(&sheet, Some(&comments), Some(&sheet_rels), "", "Big");
+        let report = structure_of("many-comments.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(xlsx.sheets.len(), 1);
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.comments.len(), MAX_STRUCTURE_ENTRIES - 1);
+        assert!(sheet.cells.is_empty());
+        let total_entries = xlsx.sheets.len()
+            + xlsx.chartsheets.len()
+            + xlsx.unreadable_sheets.len()
+            + xlsx.unreadable_parts.len()
+            + xlsx.defined_names.len()
+            + sheet.merged_cells.len()
+            + sheet.hyperlinks.len()
+            + sheet.comments.len()
+            + sheet.cells.len();
+        assert_eq!(total_entries, MAX_STRUCTURE_ENTRIES);
+        assert!(xlsx.entries_truncated);
+        assert!(!xlsx.text_truncated);
+        assert!(sheet.comments_truncated);
+    }
+
+    #[test]
+    fn xlsx_malformed_styles_degrades_safely_and_surfaces_unreadable_parts() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\" s=\"1\"><v>46037</v></c></row>\
+             </sheetData></worksheet>"
+        );
+        let zip = structure_xlsx_package_with(&[&sheet], None, Some("<styleSheet><broken"), false);
+
+        let report = structure_of("bad-styles.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let cell = &xlsx.sheets[0].cells[0];
+        assert_eq!(cell.kind, "number");
+        assert_eq!(cell.value, Some(XlsxScalar::Number(46_037.0)));
+        assert_eq!(cell.raw_serial, None);
+        assert_eq!(cell.number_format_id, None);
+        assert_eq!(cell.number_format, None);
+        assert_eq!(xlsx.unreadable_parts, ["xl/styles.xml"]);
+        assert!(!xlsx.entries_truncated);
+        assert!(!xlsx.text_truncated);
+
+        // Per-field max_cell_chars also caps unreadable_parts and sets text_truncated.
+        let capped_report = document_structure(
+            zip,
+            Some("bad-styles.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(8),
+        )
+        .expect("bad-styles with max_cell_chars=8");
+        let StructurePayload::Xlsx(capped) = capped_report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(capped.unreadable_parts, ["xl/style"]);
+        assert!(capped.text_truncated);
+        assert!(!capped.entries_truncated);
     }
 
     #[test]
