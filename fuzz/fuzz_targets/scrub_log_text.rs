@@ -196,15 +196,28 @@ fuzz_target!(|s: &str| {
         scrub_log_text("E('x\\r\\nDETAIL:secret')", RuleSet::ALL).as_ref(),
         "E('x')"
     );
-    // DETAIL-eats-@: canonical order pin — the escaped deletion eats the
-    // `@`, the userinfo mask then has nothing to anchor on (kept for
-    // parity, NOT reordered).
+    // Escaped-DETAIL boundary & canonical order: `uri_userinfo` runs before
+    // `pg_detail_lines`, and stops at the earliest authority-inline escaped
+    // `DETAIL:` marker when an `@` follows it so neither the password nor the
+    // DETAIL tail leaks.
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:p')"
+        "pg://u:***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::URI_USERINFO).as_ref(),
+        "pg://u:***\\nDETAIL:x@h')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:p@ss\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
+        "pg://u:***')"
+    );
+    assert_eq!(
+        scrub_log_text("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", RuleSet::ALL).as_ref(),
         "pg://u:***@h')"
     );
     // Empty user is a real shape (masked); empty password is not a mask.

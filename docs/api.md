@@ -893,8 +893,8 @@ def scrub_log_text(
     text: str,
     rules: Sequence[
         Literal[
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -928,6 +928,16 @@ rather than a pattern parameter).
 
 Eleven names, one closed set:
 
+- `uri_userinfo` — `scheme://user:password@host` becomes
+  `scheme://user:***@host`: scheme and username preserved verbatim, empty
+  username handled, splitting userinfo at the last `@` within the authority
+  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
+  containing unencoded `@` are redacted whole without crossing into the path,
+  query, or fragment. When an authority-inline repr-escaped PostgreSQL
+  `DETAIL:` marker (`(?:\\r)?\\n[|+]*DETAIL:`) precedes an `@` within the
+  same authority scan, the marker start acts as a fail-closed boundary: the
+  span up to the marker masks to `***`, leaving the escaped `DETAIL:` run
+  intact for `pg_detail_lines` to drop.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -947,16 +957,7 @@ Eleven names, one closed set:
   > run whose tail matches neither safe delimiter — an unterminated repr
   > (no closing quote), or one with more text behind the quote — scrubs
   > THROUGH END OF LINE: a delimiter miss deletes MORE text, never less of
-  > the secret. Because the deletion takes the whole tail, it can also eat
-  > text a userinfo mask would have needed (`scrub("a://u:p\\nDETAIL:x@h")`
-  > is `"a://u:p"`); run `uri_userinfo` separately when credential removal
-  > must outrank DETAIL parity.
-- `uri_userinfo` — `scheme://user:password@host` becomes
-  `scheme://user:***@host`: scheme and username preserved verbatim, empty
-  username handled, splitting userinfo at the last `@` within the authority
-  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
-  containing unencoded `@` are redacted whole without crossing into the path,
-  query, or fragment.
+  > the secret.
 - `uri_query_creds` — the URI-query anchor of the credential pass over
   the five shared credential names, the grammar shared with
   `libpq_conninfo_creds` below: `[?&]name=value` → `[?&]name=***`.
@@ -1068,13 +1069,18 @@ Eleven names, one closed set:
   is part of `LOG_RULES_ALL`, never the default.
 
 `rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
-order: `pg_detail_lines` → `uri_userinfo` → `auth_headers` →
+order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
 `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
 credential pass → the unified secret pass, each
-rule a whole pass over the current text before the next begins (a DETAIL
-deletion can eat the `@` a userinfo mask anchors on, and `auth_headers`
-must run before `jwt_tokens` so `Authorization: Bearer eyJ…` keeps its
-frame — rule interaction is
+rule a whole pass over the current text before the next begins (`uri_userinfo`
+runs before `pg_detail_lines` with a fail-closed escaped-DETAIL boundary so
+neither a password nor a DETAIL payload survives when both appear on one line:
+`scrub("pg://u:p\\nDETAIL:x@h')")` and
+`scrub("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')")` both return
+`"pg://u:***')"`, while
+`scrub("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')")` returns
+`"pg://u:***@h')"`; and `auth_headers` runs before `jwt_tokens` so
+`Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the
 shared five, `uri_query_creds_extended` the same anchor over the extended
@@ -1085,22 +1091,8 @@ anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
 adds `pem_key_truncated`; `rules=[]` applies no rules (the original object for
 surrogate-free input).
 
-> [!WARNING]
-> The default chain can leave a credential fragment by design:
-> `scrub("pg://u:p\\nDETAIL:x@h')")` is `"pg://u:p')"` (the DETAIL deletion
-> eats the `@`, the userinfo mask then has nothing to anchor on, the
-> password `p` survives). The order is the documented contract (the
-> scrub a worker applies to `str(exc)`/`repr(exc)`/rendered tracebacks
-> before any of it reaches a log line, a span, or an exported attribute —
-> the full canonical chain across its message/traceback/span texts); do NOT
-> reorder to "fix" the fragment.
-> Safe pattern when credential removal outranks DETAIL handling: run
-> `uri_userinfo` separately (e.g.
-> `scrub_log_text(text, ["uri_userinfo"])`, which gives
-> `"pg://u:***@h')"` here) — trading the DETAIL deletion for the mask,
-> deliberately and visibly at the call site.
->
-> A second documented seam: a digit-leading scheme defeats the
+> [!NOTE]
+> A digit-leading scheme defeats the
 > userinfo anchor everywhere in the family — `scrub_log_text`,
 > `scrub_log_text(text, ["uri_userinfo"])`, and `scrub_pii` all leave
 > `1postgres://user:pass@host` whole (the shared scheme anchor is

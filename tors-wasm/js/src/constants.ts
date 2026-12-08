@@ -18,8 +18,8 @@ export const VERSION: string = "0.23.4"; // x-release-please-version
 
 /** The log rules a scrub runs when the caller selects nothing. */
 export const LOG_RULES_DEFAULT = [
-  "pg_detail_lines",
   "uri_userinfo",
+  "pg_detail_lines",
   "auth_headers",
   "oauth_tokens",
   "jwt_tokens",

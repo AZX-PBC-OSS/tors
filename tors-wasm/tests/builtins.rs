@@ -309,6 +309,11 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             "postgresql://user:pass@host/path/alice@example.com",
             "postgresql://user:***@host/path/alice@example.com",
         ),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:p\\nDETAIL:x@h')",
+            "pg://u:***\\nDETAIL:x@h')",
+        ),
         (r#"["uri_query_creds"]"#, "?pwd='a b'c&x=1", "?pwd=***&x=1"),
     ] {
         let once = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
@@ -317,6 +322,24 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             core::scrub_log_text(&once, Some(rules)).expect("the binding accepts the name"),
             once,
             "{rules} is stable on a second call"
+        );
+    }
+
+    for (text, expected) in [
+        ("pg://u:p\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"),
+        ("pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"),
+        (
+            "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+            "pg://u:***@h')",
+        ),
+    ] {
+        let once = core::scrub_log_text(text, None).expect("default rules");
+        assert_eq!(once, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, None).expect("default rules"),
+            once,
+            "{text:?} is stable on a second call"
         );
     }
 }

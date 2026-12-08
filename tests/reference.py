@@ -742,9 +742,8 @@ def reference_first_invalid_offender(
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
 # to the bounded fixed point of the compiled regex chain below (the grammar's
 # per-round definition, quoted in this file), and the canonical rule order
-# (pg_detail_lines' two segmenters
-# first, then uri_userinfo, the four protocol rules, the conninfo credential
-# pass, and the unified secret pass) is the
+# (uri_userinfo first, then pg_detail_lines' two segmenters, the four protocol
+# rules, the conninfo credential pass, and the unified secret pass) is the
 # documented application order of one round; ``reference_scrub_log_text``
 # repeats that round to the same bounded fixed point. The differential
 # harness (tests/test_scrub_log_text_parity.py) runs tors against this
@@ -758,7 +757,8 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
     r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@")
+_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)")
+_URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\r)?\\n[|+]*DETAIL:")
 
 #: The password-family parameter names, from the live module's
 #: ``_CRED_PARAM_NAMES`` (``sslpassword`` is the client-TLS key's
@@ -986,8 +986,8 @@ _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
 #: The accepted rule names, in canonical application order (the
 #: accepted set the binding's `rules=` error names).
 SCRUB_RULES: tuple[str, ...] = (
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
     "oauth_tokens",
     "jwt_tokens",
@@ -1013,17 +1013,44 @@ LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 #: segmenters (real-newline lines, then repr()-flattened escaped runs); the
 #: protocol rules are one pass each; the three conninfo names share ONE pass
 #: (see the anchor split above), so none appears in this table, and the
-#: secret pass is one unified scan (see `_secret_tokens_mask`). Two passes
-#: are not plain substitutions and do not appear here either: `auth_headers`
-#: (its bare arm carries the guards, see `_auth_headers_mask`) and the
-#: secret pass.
+#: secret pass is one unified scan (see `_secret_tokens_mask`). Three passes
+#: are not plain substitutions and do not appear here either: `uri_userinfo`
+#: (which enforces the fail-closed escaped-DETAIL boundary, see
+#: `_uri_userinfo_mask`), `auth_headers` (its bare arm carries the guards, see
+#: `_auth_headers_mask`), and the secret pass.
 _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
-    "uri_userinfo": ((_URI_CRED_RE, r"\1:***@"),),
     "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
     "jwt_tokens": ((_JWT_RE, "***"),),
     "presigned_url_sigs": ((_PRESIGNED_SIG_RE, r"\1***"),),
 }
+
+
+def _uri_userinfo_mask(text: str) -> str:
+    """The `uri_userinfo` pass: split at the last `@` within the authority
+    component (before `/`, `?`, `#`, whitespace, or EOF), or treat the earliest
+    authority-inline repr-escaped PostgreSQL `DETAIL:` marker as a fail-closed
+    boundary when an `@` appears after it inside the same authority scan."""
+    out: list[str] = []
+    pos = 0
+    while (m := _URI_CRED_RE.search(text, pos)) is not None:
+        tail = m.group(2)
+        auth_start = m.start(2)
+        detail_m = _URI_ESCAPED_DETAIL_RE.search(tail)
+        if detail_m is not None and "@" in tail[detail_m.end() :]:
+            end_rel = detail_m.start()
+        else:
+            end_rel = tail.rfind("@")
+        if end_rel <= 0:
+            out.append(text[pos:auth_start])
+            pos = auth_start
+            continue
+        end = auth_start + end_rel
+        out.append(text[pos:auth_start])
+        out.append("***")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _auth_headers_mask(text: str) -> str:
@@ -1112,6 +1139,9 @@ def reference_scrub_log_text_once(
     ran_conninfo = False
     ran_secrets = False
     for name in names:
+        if name == "uri_userinfo":
+            text = _uri_userinfo_mask(text)
+            continue
         if name in (
             "uri_query_creds",
             "uri_query_creds_extended",

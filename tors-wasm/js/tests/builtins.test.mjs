@@ -87,12 +87,24 @@ test("scrubLogText converges in one call for a single named rule", () => {
   // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
+    [["uri_userinfo"], "pg://u:p\\nDETAIL:x@h')", "pg://u:***\\nDETAIL:x@h')"],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
     const once = scrubLogText(text, rules);
     assert.equal(once, expected, name);
     assert.equal(scrubLogText(once, rules), once, `${name} is stable on a second call`);
+  }
+
+  for (const [text, expected] of [
+    ["pg://u:p\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"],
+    ["pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***@h')"],
+  ]) {
+    const once = scrubLogText(text);
+    assert.equal(once, expected, text);
+    assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
   }
 });
 

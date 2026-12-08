@@ -126,8 +126,8 @@ SecretRuleName = Literal[
 SecretRulePreset = Literal["default", "all"]
 
 LogRuleName = Literal[
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
     "oauth_tokens",
     "jwt_tokens",

@@ -14,6 +14,18 @@
 //! the ten high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
 //! truncated-PEM lane:
 //!
+//! * `uri_userinfo`: `scheme://user:password@host` →
+//!   `scheme://user:***@host`. Scheme and username preserved verbatim,
+//!   empty username handled (the `*`-quantified username class), password
+//!   ending at the last `@` within the authority component (before `/`,
+//!   `?`, `#`, whitespace, or EOF), and the `\b` word boundary before the
+//!   scheme honored exactly (see `WORD_DEMOTE_RANGES` for the Unicode seam
+//!   that makes a naive `is_alphanumeric` check under-redact). When an
+//!   authority-inline repr-escaped PostgreSQL `DETAIL:` marker
+//!   (`(?:\\r)?\\n[|+]*DETAIL:`) precedes an `@` within the same authority
+//!   scan, the marker start acts as a fail-closed boundary: the span from
+//!   `:` up to the marker masks to `***`, leaving the escaped `DETAIL:`
+//!   segment intact for `pg_detail_lines` to drop.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
 //!   name — real-newline lines (`^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$`
@@ -49,13 +61,6 @@
 //!   > direction a scrubber may not take. Both old non-matches were
 //!   > unreachable from real `repr()` output; nothing that 0.7.0 scrubbed
 //!   > differently survives in the new chain's output.
-//!
-//! * `uri_userinfo`: `scheme://user:password@host` →
-//!   `scheme://user:***@host`. Scheme and username preserved verbatim,
-//!   empty username handled (the `*`-quantified username class), password
-//!   ending at the first `@`, and the `\b` word boundary before the scheme
-//!   honored exactly (see `WORD_DEMOTE_RANGES` for the Unicode seam that
-//!   makes a naive `is_alphanumeric` check under-redact).
 //! * `auth_headers`: `Authorization` credentials — raw
 //!   (`Authorization: Bearer x`), JSON/repr quoted, or escaped — with the
 //!   schemes `Bearer`/`Token`/`Basic`, plus a standalone
@@ -180,8 +185,8 @@
 //!   the `***`.
 //!
 //! Canonical order (the chain's own application order, not a caller
-//! choice): `pg_detail_lines` (real pass, then escaped pass), then
-//! `uri_userinfo`, then the protocol rules — `auth_headers`,
+//! choice): `uri_userinfo`, then `pg_detail_lines` (real pass, then escaped
+//! pass), then the protocol rules — `auth_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their three names), then the unified secret
@@ -190,23 +195,19 @@
 //! spans ride no other rule's anchors and no established rule sees its
 //! masks), each rule a whole pass over the
 //! current text before the next begins. The order is a contract because
-//! the rules interact: a DETAIL deletion can eat the `@` a userinfo mask
-//! anchors on, `auth_headers` must run before `jwt_tokens` so
+//! the rules interact: running `uri_userinfo` before `pg_detail_lines`
+//! prevents a DETAIL deletion from eating the `@` a userinfo mask anchors
+//! on, while `uri_userinfo`'s fail-closed escaped-DETAIL boundary stops a
+//! password mask at `\nDETAIL:` / `\r\nDETAIL:` so `pg_detail_lines` still
+//! drops the DETAIL payload in full (`pg://u:p\nDETAIL:x@h')` and
+//! `pg://u:pw@h\nDETAIL:email=a@b,ssn=123')` both scrub to `pg://u:***')`,
+//! and `pg://u:pw@h\nDETAIL:  Key (email)=(a@b)')` scrubs to
+//! `pg://u:***@h')`). Likewise `auth_headers` runs before `jwt_tokens` so
 //! `Authorization: Bearer <jwt>` keeps its frame, and the userinfo password
 //! class claims text a param value
 //! would otherwise mask separately — rule interaction is why order is
 //! pinned, the same discipline `replace_many`'s order-freedom argument
 //! inverts.
-//!
-//! > [!WARNING]
-//! > The default chain can leave a credential fragment by design:
-//! > `pg://u:p\nDETAIL:x@h')` scrubs to `pg://u:p')` (the DETAIL deletion
-//! > eats the `@`, the userinfo mask then has nothing to anchor on). The
-//! > order is the documented contract; do NOT reorder to
-//! > "fix" it. Safe pattern when credential removal outranks DETAIL
-//! > handling: run `uri_userinfo` separately (it gives `pg://u:***@h')`
-//! > here), trading the DETAIL deletion for the mask, visibly at the call
-//! > site.
 //!
 //! The passes never rescan their own output (`re.sub`'s no-cascade
 //! semantics) and only allocate when they fire. One public call, however,
@@ -705,8 +706,8 @@ impl RuleSet {
 /// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
 /// lane, so the accepted set a caller sees is the same order the docs use.
 pub const LOG_RULES_DEFAULT_NAMES: [&str; 10] = [
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
     "oauth_tokens",
     "jwt_tokens",
@@ -720,8 +721,8 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 10] = [
 /// The `LOG_RULES_ALL` tuple: the default plus the opt-in truncated-PEM
 /// lane.
 pub const LOG_RULES_ALL_NAMES: [&str; 11] = [
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
     "oauth_tokens",
     "jwt_tokens",
@@ -1026,19 +1027,48 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
     splice_edits(text, &drop_detail_escaped_edits(text), "")
 }
 
+/// Whether `bytes[pos..]` begins an authority-inline repr-escaped PostgreSQL
+/// `DETAIL:` marker: `(?:\\r)?\\n[|+]*DETAIL:` (the whitespace-free subset of
+/// [`drop_detail_escaped_edits`]'s prefix, since whitespace already terminates
+/// the authority scan). Every `[|+]*` run is inspected at most once across the
+/// authority scan: `|`/`+` cannot contain `\`, and a `\n` immediately preceded
+/// by `\r` inside `[auth_start..]` was already checked from that `\r`.
+fn is_escaped_detail_marker(bytes: &[u8], pos: usize, auth_start: usize) -> bool {
+    let after_nl = if bytes[pos..].starts_with(b"\\r\\n") {
+        pos + 4
+    } else if bytes[pos..].starts_with(b"\\n")
+        && !(pos >= auth_start + 2 && &bytes[pos - 2..pos] == b"\\r")
+    {
+        pos + 2
+    } else {
+        return false;
+    };
+    let mut i = after_nl;
+    while i < bytes.len() && matches!(bytes[i], b'|' | b'+') {
+        i += 1;
+    }
+    bytes[i..].starts_with(b"DETAIL:")
+}
+
 /// Mask the password of `scheme://user:password@host` shapes: the scheme
 /// run ending at a `://` (its first char a letter behind a word boundary —
 /// a boundary the run's own `+`/`-`/`.` chars also create), the username
 /// up to the first `:`/`/`/`@`/whitespace, and the password up to the
 /// **last** `@` within the authority component (before `/`, `?`, `#`,
 /// whitespace, or EOF, per RFC 3986 §3.2.1; empty usernames are masked and
-/// empty passwords are left alone). Byte-identical to
-/// `re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@")
-/// .sub(r"\1:***@", text)`.
+/// empty passwords are left alone).
+///
+/// Escaped-DETAIL boundary: if an authority-inline repr-escaped PostgreSQL
+/// `DETAIL:` marker (`(?:\\r)?\\n[|+]*DETAIL:`) precedes an `@` within the
+/// same authority scan, the earliest marker start becomes a fail-closed
+/// boundary and `[colon + 1 .. detail_start]` masks to `***`, leaving the
+/// escaped `DETAIL:` run intact for `pg_detail_lines` to drop without leaking
+/// either the password or the DETAIL tail.
 ///
 /// Strictly linear in the input: every `://` anchor carries `/` (which
 /// terminates both the username and authority scans) and `:` (which
-/// terminates both the backward scheme scan and the forward username scan).
+/// terminates both the backward scheme scan and the forward username scan),
+/// and [`is_escaped_detail_marker`] inspects each `[|+]*` run at most once.
 /// Therefore the backward scheme scans, forward username scans, and forward
 /// authority scans across distinct anchors occupy pairwise disjoint slices
 /// of `text`, and each byte is visited a constant number of times even on
@@ -1098,26 +1128,47 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
             continue;
         };
         // Authority after `:`: scan forward once to the end of the authority
-        // component (`/`, `?`, `#`, whitespace, or EOF) and split userinfo
-        // at the LAST `@` within it (RFC 3986 §3.2.1) so passwords containing
-        // unencoded `@` are redacted whole without crossing into path/query/
-        // fragment. Require at least one char before that `@` so an empty
-        // password (`user:@host`) stays untouched.
+        // component (`/`, `?`, `#`, whitespace, or EOF). Track both the last
+        // `@` (RFC 3986 §3.2.1, so passwords containing unencoded `@` redact
+        // whole) and the earliest repr-escaped `DETAIL:` marker. If an `@`
+        // appears after that marker within the same authority scan, treat the
+        // marker start as a fail-closed boundary so `[colon + 1 .. detail_start]`
+        // masks to `***` while leaving `\nDETAIL:...` intact for `pg_detail_lines`.
+        // Require at least one char before the edit end so empty passwords
+        // (`user:@host`, `user:\nDETAIL:x@h`) stay untouched.
+        let auth_start = colon + 1;
         let mut last_at = None;
-        for (idx, c) in text[colon + 1..].char_indices() {
+        let mut detail_start = None;
+        let mut has_at_after_detail = false;
+        for (idx, c) in text[auth_start..].char_indices() {
             if is_python_space(c) || matches!(c, '/' | '?' | '#') {
                 break;
             }
-            if c == '@' {
-                last_at = Some(colon + 1 + idx);
+            let pos = auth_start + idx;
+            if detail_start.is_none()
+                && c == '\\'
+                && is_escaped_detail_marker(bytes, pos, auth_start)
+            {
+                detail_start = Some(pos);
+            } else if c == '@' {
+                if detail_start.is_some() {
+                    has_at_after_detail = true;
+                    break;
+                }
+                last_at = Some(pos);
             }
         }
-        let Some(end) = last_at.filter(|&at| at > colon + 1) else {
+        let end = if has_at_after_detail {
+            detail_start
+        } else {
+            last_at
+        };
+        let Some(end) = end.filter(|&end| end > auth_start) else {
             continue;
         };
-        // The password only: the `:` and `@` framing stay, the chain's
-        // template re-emitting them around the mask.
-        edits.push((colon + 1, end));
+        // The password only: the `:` and following `@` (or escaped DETAIL
+        // boundary) stay verbatim.
+        edits.push((auth_start, end));
         cursor = end + 1;
     }
     edits
@@ -1996,7 +2047,7 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 }
 
 /// One whole-chain round, in canonical order (caller selection order is
-/// irrelevant): the DETAIL rule's two passes, the userinfo mask, then the
+/// irrelevant): the userinfo mask, the DETAIL rule's two passes, then the
 /// protocol rules (`auth_headers` before `jwt_tokens`, so an
 /// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
 /// whole; `oauth_tokens` before the conninfo/signature passes, whose
@@ -2014,12 +2065,12 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// bounded rounds over this function.
 fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     let mut owned: Option<String> = None;
+    if rules.uri_userinfo() {
+        run_pass(&mut owned, text, mask_uri_userinfo);
+    }
     if rules.pg_detail_lines() {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
-    }
-    if rules.uri_userinfo() {
-        run_pass(&mut owned, text, mask_uri_userinfo);
     }
     if rules.auth_headers() {
         run_pass(&mut owned, text, mask_auth_headers);
@@ -2072,8 +2123,8 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
 /// accepted set cannot drift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogRule {
-    PgDetailLines,
     UriUserinfo,
+    PgDetailLines,
     AuthHeaders,
     OauthTokens,
     JwtTokens,
@@ -2090,8 +2141,8 @@ impl LogRule {
     /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
     /// published tuple.
     pub const ALL: [LogRule; 11] = [
-        LogRule::PgDetailLines,
         LogRule::UriUserinfo,
+        LogRule::PgDetailLines,
         LogRule::AuthHeaders,
         LogRule::OauthTokens,
         LogRule::JwtTokens,
@@ -2226,8 +2277,8 @@ mod tests {
                     host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
                     -----BEGIN PRIVATE KEY-----\nabc";
         let singles = [
-            RuleSet::PG_DETAIL_LINES,
             RuleSet::URI_USERINFO,
+            RuleSet::PG_DETAIL_LINES,
             RuleSet::AUTH_HEADERS,
             RuleSet::OAUTH_TOKENS,
             RuleSet::JWT_TOKENS,
@@ -2935,14 +2986,78 @@ mod tests {
     }
 
     #[test]
-    fn canonical_order_is_the_chain_order() {
-        // The DETAL deletion eats the `@`; with the full chain the userinfo
-        // rule then has nothing to anchor on (under-redaction by design of
-        // the chain, pinned), with userinfo alone the whole password goes.
-        let text = "pg://u:p\\nDETAIL:x@h')";
-        assert_eq!(scrub(text, RuleSet::ALL), "pg://u:p')");
-        assert_eq!(scrub(text, RuleSet::URI_USERINFO), "pg://u:***@h')");
-        assert_eq!(scrub(text, RuleSet::PG_DETAIL_LINES), "pg://u:p')");
+    fn canonical_order_runs_userinfo_before_detail_with_escaped_detail_boundary() {
+        // `uri_userinfo` runs before `pg_detail_lines` so DETAIL deletion cannot
+        // eat the `@` anchor and leak the password, while the fail-closed
+        // escaped-DETAIL boundary stops the mask before `\nDETAIL:` / `\r\nDETAIL:`
+        // so `pg_detail_lines` still drops the DETAIL payload in full.
+        for (text, want_all, want_userinfo_only) in [
+            (
+                "pg://u:p\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:p\\r\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\r\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:p\\n||+DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n||+DETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:email=a@b,ssn=123')",
+            ),
+            (
+                "pg://u:p@ss\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***@h')",
+                "pg://u:***@h\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            (
+                "pg://u:\\nDETAIL:x@h')",
+                "pg://u:')",
+                "pg://u:\\nDETAIL:x@h')",
+            ),
+            (
+                "https://example.com:8080\\nDETAIL:connection refused')",
+                "https://example.com:8080')",
+                "https://example.com:8080\\nDETAIL:connection refused')",
+            ),
+        ] {
+            let full = scrub(text, RuleSet::ALL);
+            assert_eq!(full, want_all, "ALL: {text:?}");
+            assert_eq!(scrub(&full, RuleSet::ALL), full, "ALL idempotent: {text:?}");
+
+            let pair = scrub(text, RuleSet::URI_USERINFO | RuleSet::PG_DETAIL_LINES);
+            assert_eq!(pair, want_all, "URI_USERINFO | PG_DETAIL_LINES: {text:?}");
+            assert_eq!(
+                scrub(&pair, RuleSet::URI_USERINFO | RuleSet::PG_DETAIL_LINES),
+                pair,
+                "pair idempotent: {text:?}"
+            );
+
+            let uinfo = scrub(text, RuleSet::URI_USERINFO);
+            assert_eq!(uinfo, want_userinfo_only, "URI_USERINFO: {text:?}");
+            assert_eq!(
+                scrub(&uinfo, RuleSet::URI_USERINFO),
+                uinfo,
+                "URI_USERINFO idempotent: {text:?}"
+            );
+        }
+        // `pg_detail_lines` alone still drops the DETAIL run without touching userinfo.
+        assert_eq!(
+            scrub("pg://u:p\\nDETAIL:x@h')", RuleSet::PG_DETAIL_LINES),
+            "pg://u:p')"
+        );
     }
 
     #[test]
@@ -3107,8 +3222,8 @@ mod tests {
     fn the_rule_presets_select_the_documented_sets() {
         // The default is exactly the ten high-precision bits; ALL adds the
         // opt-in truncated-PEM lane and nothing else.
-        let default_bits = RuleSet::PG_DETAIL_LINES.0
-            | RuleSet::URI_USERINFO.0
+        let default_bits = RuleSet::URI_USERINFO.0
+            | RuleSet::PG_DETAIL_LINES.0
             | RuleSet::AUTH_HEADERS.0
             | RuleSet::OAUTH_TOKENS.0
             | RuleSet::JWT_TOKENS.0

@@ -48,12 +48,13 @@ What this gate pins, oracle-derived literal by literal:
 - secret_tokens / pem_key_truncated: the high-precision secret grammars
   (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
-- canonical order: the rules apply pg_detail_lines -> uri_userinfo ->
+- canonical order: the rules apply uri_userinfo -> pg_detail_lines ->
   auth_headers -> oauth_tokens -> jwt_tokens -> presigned_url_sigs -> the
   conninfo pass -> the unified secret pass, each rule a whole pass before
   the next; the order is a
-  contract (a DETAIL deletion can eat the ``@`` a userinfo mask would have
-  needed — pinned), duplicates dedupe, caller order is irrelevant.
+  contract (``uri_userinfo`` runs before ``pg_detail_lines`` with a
+  fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
+  payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (ten rules); ``LOG_RULES_ALL``
   adds ``pem_key_truncated``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
@@ -1108,8 +1109,8 @@ class TestDefaultRuleSet:
 
     def test_the_default_tuple_is_the_ten_high_precision_rules(self) -> None:
         assert LOG_RULES_DEFAULT == (
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -1499,26 +1500,63 @@ class TestCanonicalOrder:
             == "scheme://user:pa?password=***"
         )
 
-    def test_detail_deletion_can_eat_the_at_a_userinfo_mask_needs(self) -> None:
-        # THE order pin: the escaped DETAIL run terminates at the quote
-        # after `@h`, deleting through the `@`; with the full chain the
-        # userinfo rule then has no `@` to anchor on and the password `p`
-        # survives (the chain's own shape, pinned); with uri_userinfo alone
-        # the whole password (escaped DETAIL text included) is masked.
-        text = "pg://u:p\\nDETAIL:x@h')"
-        assert scrub_log_text(text) == "pg://u:p')"
-        assert scrub_log_text(text, URI_USER) == "pg://u:***@h')"
-        assert scrub_log_text(text, PG) == "pg://u:p')"
+    @pytest.mark.parametrize(
+        ("text", "want_full", "want_userinfo_only"),
+        [
+            (
+                "pg://u:p\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:p\\r\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\r\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:email=a@b,ssn=123')",
+            ),
+            (
+                "pg://u:p@ss\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***@h')",
+                "pg://u:***@h\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            (
+                "a://u:p\\nDETAIL:x@h",
+                "a://u:***",
+                "a://u:***\\nDETAIL:x@h",
+            ),
+        ],
+    )
+    def test_userinfo_runs_before_detail_with_fail_closed_escaped_detail_boundary(
+        self, text: str, want_full: str, want_userinfo_only: str
+    ) -> None:
+        # `uri_userinfo` runs before `pg_detail_lines` and treats an authority-
+        # inline escaped `DETAIL:` marker followed by `@` as a fail-closed
+        # boundary, masking the password span while leaving `\nDETAIL:...`
+        # intact for `pg_detail_lines` to drop.
+        full = scrub_log_text(text)
+        assert full == want_full
+        assert scrub_log_text(full) == full
 
-    def test_escaped_detail_fail_closed_eats_the_password_before_userinfo_sees_it(self) -> None:
-        # Rule-order interaction: the fail-closed DETAIL deletion scrubs the
-        # unterminated run through end of line — the tail (including the
-        # userinfo password) is already gone when the userinfo rule runs, so
-        # nothing is left for it to mask.
-        text = "a://u:p\\nDETAIL:x@h"
-        assert scrub_log_text(text) == "a://u:p"
-        assert scrub_log_text(text, URI_USER) == "a://u:***@h"
-        assert scrub_log_text(text, PG) == "a://u:p"
+        pair = scrub_log_text(text, ["uri_userinfo", "pg_detail_lines"])
+        assert pair == want_full
+        assert scrub_log_text(pair, ["uri_userinfo", "pg_detail_lines"]) == pair
+
+        uinfo = scrub_log_text(text, URI_USER)
+        assert uinfo == want_userinfo_only
+        assert scrub_log_text(uinfo, URI_USER) == uinfo
+
+    def test_pg_detail_lines_alone_leaves_userinfo_untouched(self) -> None:
+        assert scrub_log_text("pg://u:p\\nDETAIL:x@h')", PG) == "pg://u:p')"
+        assert scrub_log_text("a://u:p\\nDETAIL:x@h", PG) == "a://u:p"
 
 
 class TestRulesParameter:
@@ -1550,7 +1588,7 @@ class TestRulesParameter:
         with pytest.raises(ValueError) as excinfo:
             scrub_log_text("x", ["pg_detail_lines", "uri_creds"])
         assert str(excinfo.value) == (
-            "rules must be one of ('pg_detail_lines', 'uri_userinfo', "
+            "rules must be one of ('uri_userinfo', 'pg_detail_lines', "
             "'auth_headers', 'oauth_tokens', 'jwt_tokens', "
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "

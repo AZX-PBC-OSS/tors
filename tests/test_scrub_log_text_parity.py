@@ -13,7 +13,8 @@ extension is pinned against them exactly (
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
-    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s/?#]+)@")
+    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s/?#]+)")
+    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -62,9 +63,10 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: DETAIL lines (real
-newlines, ExceptionGroup gutters included), then DETAIL runs (repr-flattened
-``\\n`` separators, fail-closed at end of line), then the userinfo mask, then
+caller's rule order: the userinfo mask (with its fail-closed escaped-DETAIL
+boundary), then DETAIL lines (real
+newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
+``\\n`` separators, fail-closed at end of line), then
 the protocol rules — ``auth_headers`` (header and scheme preserved, value
 masked), ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
 the credential-parameter mask (URI-query and libpq keyword anchors,
@@ -149,6 +151,7 @@ from reference import (
     _PG_DETAIL_RE,
     _PRESIGNED_SIG_RE,
     _URI_CRED_RE,
+    _URI_ESCAPED_DETAIL_RE,
     _URI_PARAM_CRED_RE,
     _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
     _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
@@ -172,7 +175,8 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_ESCAPED_RE": (
         r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
-    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@",
+    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)",
+    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
@@ -271,6 +275,7 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
     "_URI_CRED_RE": _URI_CRED_RE,
+    "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
     "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
     "_OAUTH_TOKEN_RE": _OAUTH_TOKEN_RE,
@@ -289,8 +294,8 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
 # keeps `Authorization: Bearer ***` whole).
 RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("full", None),
-    ("pg_detail_lines", ["pg_detail_lines"]),
     ("uri_userinfo", ["uri_userinfo"]),
+    ("pg_detail_lines", ["pg_detail_lines"]),
     ("auth_headers", ["auth_headers"]),
     ("oauth_tokens", ["oauth_tokens"]),
     ("jwt_tokens", ["jwt_tokens"]),
@@ -383,13 +388,13 @@ class TestQuotedPin:
 
     def test_the_canonical_rule_order_is_pinned(self) -> None:
         # The chain order reference and tors both apply, independent of the
-        # caller's rule order: DETAIL's two segmenters, userinfo, the four
+        # caller's rule order: userinfo, DETAIL's two segmenters, the four
         # protocol rules, the conninfo pass (its anchor grammars and key
         # sets under the three names), the unified secret pass, and the
         # opt-in truncated-PEM lane that joins it.
         assert SCRUB_RULES == (
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -734,6 +739,13 @@ _CORPUS: list[str] = [
     # escaped DETAIL inside a would-be password, mixed real text.
     "postgresql://worker:S3cr3t@db/prod?password=fallback",
     "pg://u:p\\nDETAIL:x@h')",
+    "pg://u:p\\r\\nDETAIL:x@h')",
+    "pg://u:p\\n||+DETAIL:x@h')",
+    "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
+    "pg://u:p@ss\\nDETAIL:x@h')",
+    "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+    "pg://u:\\nDETAIL:x@h')",
+    "https://example.com:8080\\nDETAIL:connection refused')",
     "a://u:p\\nDETAIL:x@h",
     "a://u:p@h more text?password=zz",
     "postgres://w:pw@a.b/c?passphrase=sec&other=1",
@@ -1102,8 +1114,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_489
-_RULE_LANE_COUNT = 18  # 12,489 x 18 = 224,802 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_496
+_RULE_LANE_COUNT = 18  # 12,496 x 18 = 224,928 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
