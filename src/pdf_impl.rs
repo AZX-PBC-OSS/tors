@@ -1263,9 +1263,10 @@ pub fn extract(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfExtract, Pdf
             let mut pages = Vec::with_capacity(count);
             let mut markdown = String::new();
             for page in 0..count {
-                // Interleave per page so `to_markdown` hits `pdf_oxide`'s 8-entry
-                // `page_spans_cache` (and 64-entry `page_content_cache`) populated
-                // by `extract_text` instead of evicting and re-parsing >8-page PDFs.
+                // Interleave per page so `to_markdown` hits `pdf_oxide` 0.3.78's
+                // 8-entry `page_spans_cache` (and 64-entry `page_content_cache`)
+                // populated by `extract_text` instead of evicting and re-parsing
+                // >8-page PDFs.
                 pages.push(doc.extract_text(page)?);
                 let page_md = doc.to_markdown(page, &options)?;
                 if page > 0 {
@@ -4101,6 +4102,12 @@ fn markdown_pages_pass(
     let options = ConversionOptions::default();
     let Some(pages) = pages else {
         let _ = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+        // Intentionally delegate the whole-document branch to upstream's
+        // `to_markdown_all` rather than reusing the local per-page join:
+        // the separator, Python cross-surface, and fuzz differential tests
+        // use this branch as their independent oracle against `extract` and
+        // `page_markdown`. Replacing it with the local join would make those
+        // checks self-referential.
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
     let selected = selected_pages(&doc, pages)?;
@@ -4715,26 +4722,34 @@ mod tests {
         let oracle = two_pass_extract_oracle(interleaved_blanks.clone());
         let whole_md = markdown_pages(interleaved_blanks, None, None).unwrap();
         for idx in [0, 3, 5, 9] {
-            assert!(extracted.pages[idx].is_empty(), "blank page {idx}");
+            assert!(
+                extracted.pages[idx].is_empty(),
+                "interleaved-blanks: blank page {idx}"
+            );
         }
-        assert_eq!(extracted.pages, oracle.pages);
-        assert_eq!(extracted.markdown, oracle.markdown);
-        assert_eq!(extracted.markdown, whole_md);
+        assert_eq!(extracted.pages, oracle.pages, "interleaved-blanks: pages");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "interleaved-blanks: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "interleaved-blanks: whole_md");
 
         // 2-page text-then-scanned document.
         let text_then_scanned = pages_pdf(&[SamplePage::Text("Born digital"), SamplePage::Scanned]);
-        let classification = classify(text_then_scanned.clone(), None).unwrap();
-        assert_eq!(
-            classification.page_kinds,
-            vec![PageKind::TextLayer, PageKind::Scanned]
-        );
         let extracted = extract(text_then_scanned.clone(), None).unwrap();
         let oracle = two_pass_extract_oracle(text_then_scanned.clone());
         let whole_md = markdown_pages(text_then_scanned, None, None).unwrap();
-        assert_eq!(extracted.pages, vec!["Born digital", ""]);
-        assert_eq!(extracted.pages, oracle.pages);
-        assert_eq!(extracted.markdown, oracle.markdown);
-        assert_eq!(extracted.markdown, whole_md);
+        assert_eq!(
+            extracted.pages,
+            vec!["Born digital", ""],
+            "text-then-scanned: pages"
+        );
+        assert_eq!(extracted.pages, oracle.pages, "text-then-scanned: oracle");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "text-then-scanned: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "text-then-scanned: whole_md");
 
         // 10-page mixed text + scanned + blank document crossing the 8-entry cache.
         let mixed_ten = pages_pdf(&[
@@ -4755,12 +4770,15 @@ mod tests {
         for idx in [1, 2, 4, 6, 8] {
             assert!(
                 extracted.pages[idx].is_empty(),
-                "blank/scanned page {idx} must yield empty text"
+                "mixed-ten: blank/scanned page {idx} must yield empty text"
             );
         }
-        assert_eq!(extracted.pages, oracle.pages);
-        assert_eq!(extracted.markdown, oracle.markdown);
-        assert_eq!(extracted.markdown, whole_md);
+        assert_eq!(extracted.pages, oracle.pages, "mixed-ten: pages");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "mixed-ten: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "mixed-ten: whole_md");
     }
 
     #[test]

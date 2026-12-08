@@ -68,9 +68,10 @@ jobs:
         # page_tables, page_images, page_text_chars, pdf_page_labels,
         # pdf_security), seven of which parse PDF bytes through that same
         # uncapped parser. Both targets stay built and committed as repro
-        # harnesses (documents_markdown also differential-checks the per-page
-        # markdown join against the whole-document conversion) and join the
-        # run lists when pdf_oxide ships a recursion cap.
+        # harnesses (documents_markdown also differential-checks both
+        # pdf_impl::page_markdown and pdf_impl::extract against the
+        # whole-document conversion) and join the run lists when pdf_oxide
+        # ships a recursion cap.
         #
         # Gitignored writable `corpus/$t` first, tracked read-only `seeds/$t`
         # second when present (the ci.yml fuzz-smoke job's wiring; the seed

@@ -313,6 +313,15 @@ class TestPdfExtract:
         assert pages == [f"Page {idx} body text" for idx in range(page_count)]
         assert markdown == whole_markdown
 
+    def test_rich_multi_page_markdown_matches_to_markdown_and_page_markdown(self) -> None:
+        blob = _rich_multi_page_pdf()
+        pages, markdown = pdf_extract(data=blob)
+        fmt, whole_markdown = to_markdown(data=blob)
+        per_page = pdf_page_markdown(data=blob)
+        assert fmt == "pdf"
+        assert len(pages) == len(per_page)
+        assert markdown == whole_markdown == "\n---\n\n".join(per_page)
+
     def test_contentless_page_is_empty_not_an_error(self, tmp_path: Path) -> None:
         """The scanned-PDF routing case: an image-only page has no text layer, which
         must read as empty output (the caller routes to OCR), never as a raise."""
