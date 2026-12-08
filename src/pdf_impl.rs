@@ -38,7 +38,8 @@
 //! chunking/embedding. For (a), `extract_text(page)` is pdf_oxide's per-page
 //! plain-text surface (glyph-walk assembly), and `classify_document()` is
 //! the cheap whole-document preflight (no OCR, no rasterization) that names
-//! the image-only pages outright. For (b), `to_markdown_all` with default
+//! the image-only pages outright. For (b), `to_markdown` per page (joined
+//! with [`PAGE_SEPARATOR`], byte-identical to `to_markdown_all`) with default
 //! `ConversionOptions`: measured to be the structure-preserving choice:
 //! heading detection on, images off (no base64 bloat in IR),
 //! StructureTreeFirst reading order falling back to XY-Cut on untagged PDFs,
@@ -166,8 +167,10 @@ pub struct PdfExtract {
     /// per-page average is honest, and a zero-page document yields an empty
     /// vec, which the caller reads as "no text layer at all".
     pub pages: Vec<String>,
-    /// `to_markdown_all` over the whole document: headings, lists, tables,
-    /// and `[text](uri)` links, default conversion options.
+    /// Whole-document markdown assembled from per-page `to_markdown` joined
+    /// with [`PAGE_SEPARATOR`] (byte-identical to `to_markdown_all`):
+    /// headings, lists, tables, and `[text](uri)` links, default conversion
+    /// options.
     pub markdown: String,
 }
 
@@ -1245,21 +1248,32 @@ fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfDocument, PdfError>
 }
 
 /// Parse the document's bytes and extract per-page plain text plus the
-/// whole-document markdown: one pass over one open document, so the parse
-/// cost is paid once for both outputs. The bytes are the payload's to
-/// provide: a `path=` it read, or the caller's `data=` verbatim. The whole
-/// pass (scans, parse, extraction) runs under [`with_depth_headroom`].
+/// whole-document markdown: one interleaved per-page pass over one open
+/// document, so both outputs share the parse and per-page span cache. The
+/// bytes are the payload's to provide: a `path=` it read, or the caller's
+/// `data=` verbatim. The whole pass (scans, parse, extraction) runs under
+/// [`with_depth_headroom`].
 pub fn extract(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfExtract, PdfError> {
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
+            let options = ConversionOptions::default();
             let mut pages = Vec::with_capacity(count);
+            let mut markdown = String::new();
             for page in 0..count {
+                // Interleave per page so `to_markdown` hits `pdf_oxide` 0.3.78's
+                // 8-entry `page_spans_cache` (and 64-entry `page_content_cache`)
+                // populated by `extract_text` instead of evicting and re-parsing
+                // >8-page PDFs.
                 pages.push(doc.extract_text(page)?);
+                let page_md = doc.to_markdown(page, &options)?;
+                if page > 0 {
+                    markdown.push_str(PAGE_SEPARATOR);
+                }
+                markdown.push_str(&page_md);
             }
-            let markdown = doc.to_markdown_all(&ConversionOptions::default())?;
             Ok(PdfExtract { pages, markdown })
         },
         pdf_error_identity,
@@ -4088,6 +4102,12 @@ fn markdown_pages_pass(
     let options = ConversionOptions::default();
     let Some(pages) = pages else {
         let _ = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+        // Intentionally delegate the whole-document branch to upstream's
+        // `to_markdown_all` rather than reusing the local per-page join:
+        // the separator, Python cross-surface, and fuzz differential tests
+        // use this branch as their independent oracle against `extract` and
+        // `page_markdown`. Replacing it with the local join would make those
+        // checks self-referential.
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
     let selected = selected_pages(&doc, pages)?;
@@ -4522,6 +4542,287 @@ mod tests {
         assert_eq!(extracted.pages, vec!["Alpha page text", "Beta page text"]);
         assert!(extracted.markdown.contains("Alpha page text"));
         assert!(extracted.markdown.contains("Beta page text"));
+    }
+
+    enum SamplePage<'a> {
+        Text(&'a str),
+        Blank,
+        Scanned,
+    }
+
+    /// Build a byte-deterministic N-page PDF containing any mix of text,
+    /// blank, and scanned (64x64 grayscale image-only) pages.
+    fn pages_pdf(pages: &[SamplePage<'_>]) -> Vec<u8> {
+        let has_scanned = pages.iter().any(|page| matches!(page, SamplePage::Scanned));
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(), // slot 2: filled once page object IDs are known
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        if has_scanned {
+            let pixels = vec![0u8; 64 * 64];
+            objs.push(stream_object(
+                b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                &pixels,
+            ));
+            objs.push(stream_object(b"", b"q 612 0 0 792 0 0 cm /Im0 Do Q"));
+        }
+
+        let mut kids: Vec<String> = Vec::with_capacity(pages.len());
+        for page in pages {
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            match page {
+                SamplePage::Text(text) => {
+                    let stream_id = page_id + 1;
+                    objs.push(
+                        format!(
+                            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /MediaBox [0 0 612 792] /Contents {stream_id} 0 R >>"
+                        )
+                        .into_bytes(),
+                    );
+                    objs.push(stream_object(b"", &content_stream(text)));
+                }
+                SamplePage::Blank => {
+                    objs.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec());
+                }
+                SamplePage::Scanned => {
+                    objs.push(
+                        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"
+                            .to_vec(),
+                    );
+                }
+            }
+        }
+
+        objs[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
+        )
+        .into_bytes();
+        let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
+        objects_pdf(&refs)
+    }
+
+    /// Build a byte-deterministic N-page PDF from optional text per page
+    /// (`None` emits a contentless blank page).
+    fn multi_page_pdf(pages: &[Option<&str>]) -> Vec<u8> {
+        let specs: Vec<SamplePage<'_>> = pages
+            .iter()
+            .map(|page| match page {
+                Some(text) => SamplePage::Text(text),
+                None => SamplePage::Blank,
+            })
+            .collect();
+        pages_pdf(&specs)
+    }
+
+    /// Two-pass reference oracle (`extract_text` over all pages followed by
+    /// `to_markdown_all`) for differential checks against interleaved `extract`.
+    fn two_pass_extract_oracle(bytes: Vec<u8>) -> PdfExtract {
+        let doc = open(bytes, None).unwrap();
+        let count = checked_page_count(&doc, MAX_PAGES).unwrap();
+        let mut pages = Vec::with_capacity(count);
+        for page in 0..count {
+            pages.push(doc.extract_text(page).unwrap());
+        }
+        let markdown = doc.to_markdown_all(&ConversionOptions::default()).unwrap();
+        PdfExtract { pages, markdown }
+    }
+
+    #[test]
+    fn extract_matches_two_pass_oracle_across_cache_boundaries() {
+        // Exercise 0/1-page edge cases and cross both pdf_oxide's 8-entry
+        // `page_spans_cache` and 64-entry `page_content_cache`.
+        for count in [0usize, 1, 8, 9, 12, 65] {
+            let labels: Vec<String> = (0..count)
+                .map(|idx| format!("Page {idx} body line"))
+                .collect();
+            let page_refs: Vec<Option<&str>> = labels.iter().map(|s| Some(s.as_str())).collect();
+            let bytes = multi_page_pdf(&page_refs);
+
+            let extracted = extract(bytes.clone(), None).unwrap();
+            let oracle = two_pass_extract_oracle(bytes.clone());
+            let whole_md = markdown_pages(bytes, None, None).unwrap();
+
+            assert_eq!(extracted.pages.len(), count, "count={count}");
+            assert_eq!(
+                extracted.pages, oracle.pages,
+                "pages drift at count={count}"
+            );
+            assert_eq!(
+                extracted.markdown, oracle.markdown,
+                "markdown drift vs two-pass oracle at count={count}"
+            );
+            assert_eq!(
+                extracted.markdown, whole_md,
+                "markdown drift vs markdown_pages(None) at count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_preserves_literal_separator_text_on_multi_page_pdf() {
+        let labels: Vec<String> = (0..10)
+            .map(|idx| {
+                if idx == 4 {
+                    "---".to_string()
+                } else {
+                    format!("Section {idx} content")
+                }
+            })
+            .collect();
+        let page_refs: Vec<Option<&str>> = labels.iter().map(|s| Some(s.as_str())).collect();
+        let bytes = multi_page_pdf(&page_refs);
+
+        let extracted = extract(bytes.clone(), None).unwrap();
+        let oracle = two_pass_extract_oracle(bytes.clone());
+        let whole_md = markdown_pages(bytes, None, None).unwrap();
+
+        assert_eq!(extracted.pages.len(), 10);
+        assert_eq!(extracted.pages[4], "---");
+        assert_eq!(extracted.pages, oracle.pages);
+        assert_eq!(extracted.markdown, oracle.markdown);
+        assert_eq!(extracted.markdown, whole_md);
+    }
+
+    #[test]
+    fn extract_matches_oracle_on_blank_and_scanned_pages() {
+        // 0-page and 1-page blank documents.
+        for (label, bytes, expected_pages) in [
+            ("zero-page", multi_page_pdf(&[]), Vec::<String>::new()),
+            ("one-blank", multi_page_pdf(&[None]), vec![String::new()]),
+        ] {
+            let extracted = extract(bytes.clone(), None).unwrap();
+            let oracle = two_pass_extract_oracle(bytes.clone());
+            let whole_md = markdown_pages(bytes, None, None).unwrap();
+
+            assert_eq!(extracted.pages, expected_pages, "{label}");
+            assert_eq!(extracted.pages, oracle.pages, "{label}");
+            assert_eq!(extracted.markdown, oracle.markdown, "{label}");
+            assert_eq!(extracted.markdown, whole_md, "{label}");
+            assert!(extracted.markdown.is_empty(), "{label}");
+        }
+
+        // 10-page document with interleaved blank pages.
+        let interleaved_blanks = multi_page_pdf(&[
+            None,
+            Some("Page 1 text"),
+            Some("Page 2 text"),
+            None,
+            Some("Page 4 text"),
+            None,
+            Some("Page 6 text"),
+            Some("Page 7 text"),
+            Some("Page 8 text"),
+            None,
+        ]);
+        let extracted = extract(interleaved_blanks.clone(), None).unwrap();
+        let oracle = two_pass_extract_oracle(interleaved_blanks.clone());
+        let whole_md = markdown_pages(interleaved_blanks, None, None).unwrap();
+        for idx in [0, 3, 5, 9] {
+            assert!(
+                extracted.pages[idx].is_empty(),
+                "interleaved-blanks: blank page {idx}"
+            );
+        }
+        assert_eq!(extracted.pages, oracle.pages, "interleaved-blanks: pages");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "interleaved-blanks: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "interleaved-blanks: whole_md");
+
+        // 2-page text-then-scanned document.
+        let text_then_scanned = pages_pdf(&[SamplePage::Text("Born digital"), SamplePage::Scanned]);
+        let extracted = extract(text_then_scanned.clone(), None).unwrap();
+        let oracle = two_pass_extract_oracle(text_then_scanned.clone());
+        let whole_md = markdown_pages(text_then_scanned, None, None).unwrap();
+        assert_eq!(
+            extracted.pages,
+            vec!["Born digital", ""],
+            "text-then-scanned: pages"
+        );
+        assert_eq!(extracted.pages, oracle.pages, "text-then-scanned: oracle");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "text-then-scanned: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "text-then-scanned: whole_md");
+
+        // 10-page mixed text + scanned + blank document crossing the 8-entry cache.
+        let mixed_ten = pages_pdf(&[
+            SamplePage::Text("Alpha 0"),
+            SamplePage::Scanned,
+            SamplePage::Blank,
+            SamplePage::Text("Delta 3"),
+            SamplePage::Scanned,
+            SamplePage::Text("Foxtrot 5"),
+            SamplePage::Blank,
+            SamplePage::Text("Hotel 7"),
+            SamplePage::Scanned,
+            SamplePage::Text("Juliet 9"),
+        ]);
+        let extracted = extract(mixed_ten.clone(), None).unwrap();
+        let oracle = two_pass_extract_oracle(mixed_ten.clone());
+        let whole_md = markdown_pages(mixed_ten, None, None).unwrap();
+        for idx in [1, 2, 4, 6, 8] {
+            assert!(
+                extracted.pages[idx].is_empty(),
+                "mixed-ten: blank/scanned page {idx} must yield empty text"
+            );
+        }
+        assert_eq!(extracted.pages, oracle.pages, "mixed-ten: pages");
+        assert_eq!(
+            extracted.markdown, oracle.markdown,
+            "mixed-ten: oracle markdown"
+        );
+        assert_eq!(extracted.markdown, whole_md, "mixed-ten: whole_md");
+    }
+
+    #[test]
+    fn extract_fails_closed_on_mid_loop_page_error() {
+        // Page 0 is a valid text page; page 1's target object is `null` instead
+        // of a page dictionary so `open` and page 0 succeed while page 1 errors
+        // inside the loop.
+        let c0 = stream_object(b"", &content_stream("Page zero succeeds"));
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &c0,
+            b"null",
+        ]);
+        assert!(
+            extract(bytes.clone(), None).is_err(),
+            "mid-loop malformed page must fail closed"
+        );
+        assert!(
+            markdown_pages(bytes, None, None).is_err(),
+            "whole-document markdown must fail on the same malformed page"
+        );
+    }
+
+    #[test]
+    fn extract_blank_pages_do_not_overallocate_markdown_buffer() {
+        // 65 blank pages produce only 64 inter-page separators; delegating to
+        // `to_markdown_all` would eagerly reserve 65 * 4096 = 266,240 bytes.
+        let bytes = multi_page_pdf(&vec![None; 65]);
+        let extracted = extract(bytes, None).unwrap();
+
+        assert_eq!(extracted.pages.len(), 65);
+        assert!(extracted.pages.iter().all(String::is_empty));
+        assert_eq!(extracted.markdown.len(), 64 * PAGE_SEPARATOR.len());
+        let cap_ceiling = 4 * extracted.markdown.len().max(1);
+        assert!(
+            extracted.markdown.capacity() <= cap_ceiling,
+            "markdown capacity {} exceeded {} for len {}",
+            extracted.markdown.capacity(),
+            cap_ceiling,
+            extracted.markdown.len()
+        );
     }
 
     /// The /Annots link walk: URI actions surface per page in annotation
