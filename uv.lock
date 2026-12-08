@@ -1449,6 +1449,7 @@ dev = [
     { name = "pytest" },
     { name = "python-docx" },
     { name = "python-pptx" },
+    { name = "pyyaml" },
     { name = "ruff" },
     { name = "xxhash" },
 ]
@@ -1475,6 +1476,7 @@ dev = [
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "python-docx", specifier = ">=1.2" },
     { name = "python-pptx", specifier = ">=1.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", specifier = ">=0.16.6" },
     { name = "xxhash", specifier = "==4.1.0" },
 ]
