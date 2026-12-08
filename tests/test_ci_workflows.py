@@ -166,15 +166,20 @@ def test_fuzz_loops_run_the_same_targets_and_supply_msg_seeds(tmp_path: Path) ->
         [shutil.which("make") or "make", "--no-print-directory", "fuzz-quick"],
         tmp_path,
     )
-    ci_script = _step_script(_job_block(_CI_WORKFLOW, "fuzz-smoke"), "Fuzz (15s per target)")
+    ci_script = step_run(
+        workflow_job(_CI_WORKFLOW, "fuzz-smoke"),
+        "Fuzz (15s per target)",
+        context="ci.yml:fuzz-smoke",
+    )
     ci_calls = run(
         "ci",
         ["bash", "--noprofile", "--norc", "-o", "pipefail", "-c", ci_script],
         tmp_path / "fuzz",
     )
-    weekly_script = _step_script(
-        _job_block(_REPO / ".github/workflows/fuzz.yml", "fuzz"),
+    weekly_script = step_run(
+        workflow_job(_REPO / ".github/workflows/fuzz.yml", "fuzz"),
         "Fuzz (30s per target)",
+        context="fuzz.yml:fuzz",
     )
     weekly_calls = run(
         "weekly",
