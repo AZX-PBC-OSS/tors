@@ -18,11 +18,11 @@ Three generation lanes, one set of gates (tests/documents_gates.py):
 - mutation: corrupted bytes (truncation, flips, splices) must end in a
   typed error or a usable result: never a crash, never a hang.
 
-The API contract is gated where it exists today and skipped with A loud
+The API contract is gated where it exists today and skipped with a loud
 reason where a surface has not landed yet: the skips disappear the moment the
-implementation arrives, and the tests then hold it. The suite imports the payload surface
-from ``tors_documents`` (the tors-documents wheel) with a fallback to
-in-base wrappers: whichever wiring ships, the gates are the same.
+implementation arrives, and the tests then hold it. The suite imports the
+payload surface from ``tors_documents`` (the tors-documents wheel) and skips
+cleanly when the payload wheel is not installed.
 """
 
 from __future__ import annotations
@@ -121,6 +121,17 @@ from documents import (
 from loop_harness import assert_bounded
 
 try:  # the payload wheel (tors[documents])
+    import tors_documents  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "documents surface not built: install the payload wheel "
+            "(uv sync --reinstall-package tors-documents, or maturin develop "
+            "in tors-documents/) — the suite has nothing to validate",
+            allow_module_level=True,
+        )
+    raise
+else:
     from tors_documents import (
         Cell,
         ImageBox,
@@ -156,50 +167,6 @@ try:  # the payload wheel (tors[documents])
         to_markdown,
         to_text,
     )
-except ImportError:  # pragma: no cover - the in-base wiring alternative
-    try:
-        from tors import (  # type: ignore[attr-defined]  # noqa: F401
-            Cell,
-            ImageBox,
-            ImageBytes,
-            NeedsOcrError,
-            PageCharsData,
-            PageGeometry,
-            PageImageEntry,
-            PageImagesData,
-            PageLayout,
-            PageTables,
-            PdfPermissions,
-            PdfSecurity,
-            Row,
-            Table,
-            TextChar,
-            TextLine,
-            TextSpan,
-            Word,
-            document_structure,
-            page_geometry,
-            page_images,
-            page_layout,
-            page_tables,
-            page_text_chars,
-            pdf_classify,
-            pdf_extract,
-            pdf_page_count,
-            pdf_page_labels,
-            pdf_page_markdown,
-            pdf_security,
-            sniff,
-            to_markdown,
-            to_text,
-        )
-    except ImportError:
-        pytest.skip(
-            "documents surface not built: install the payload wheel "
-            "(uv sync --reinstall-package tors-documents, or maturin develop "
-            "in tors-documents/) — the suite has nothing to validate",
-            allow_module_level=True,
-        )
 
 
 SEEDS = (0, 1, 2, 3)

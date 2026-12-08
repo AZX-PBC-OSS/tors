@@ -114,8 +114,8 @@ The full per-function contract (signatures, the `pages=` and
 format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
 [API reference](api.md#torsdocuments). The native docstrings live in
-`tors-documents/src/lib.rs`, held by `tests/test_documents_engines.py` and
-`tests/test_pdf.py`.
+`tors-documents/src/lib.rs`, held by `tests/test_documents_engines.py`,
+`tests/test_documents_structure.py`, and `tests/test_pdf.py`.
 
 The rules in brief:
 
@@ -998,10 +998,11 @@ pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat gap
 23.6 ms on a 9-page document, growing with document size), so this payload
 calls the crate's Rust API directly under `py.detach` instead.
 
-The bands are pinned by the heartbeat-granularity and 8-thread
-byte-identical concurrency gates in `tests/test_documents_engines.py` and
-`tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the
-lane, one 3.12 leg runs it).
+The bands are pinned by the heartbeat-granularity gates in
+`tests/test_documents_engines.py`, `tests/test_documents_structure.py`, and
+`tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the lane,
+one 3.12 leg runs it), alongside the 8-thread byte-identical concurrency gates
+in `tests/test_documents_engines.py` and `tests/test_pdf.py`.
 
 `asyncio.to_thread` is uncancellable mid-pass (the aio docstrings carry this
 too): a `wait_for` timeout returns control while the thread runs the

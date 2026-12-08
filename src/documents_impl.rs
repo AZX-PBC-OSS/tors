@@ -4951,6 +4951,7 @@ struct XlsxTextWalk<'a> {
 
 /// Result of attempting to admit one XLSX structure entry against the unified
 /// entry cap and cumulative text budget.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionOutcome {
     Admitted,
@@ -12380,6 +12381,120 @@ mod tests {
                 .iter()
                 .all(|c| Arc::ptr_eq(c.number_format.as_ref().unwrap(), first_fmt))
         );
+    }
+
+    #[test]
+    fn xlsx_cell_text_budget_latch_stops_zero_text_cells_on_later_sheets() {
+        // Sheet0 trips MAX_XLSX_STRUCTURE_TEXT_BYTES while remaining_text_bytes
+        // is still positive. Sheet1 holds plain numeric (zero-text-byte) cells:
+        // the cell-only text-exhaustion latch must stop Phase 2 emission across
+        // later sheets rather than letting zero-byte cells repopulate Sheet1.
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let chunk = DEFAULT_XLSX_CELL_CHARS; // 32,768 ASCII bytes (no per-cell truncation)
+        let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + "Sheet0".len() + "Sheet1".len();
+        let remaining_after_phase1 = MAX_XLSX_STRUCTURE_TEXT_BYTES - phase1_bytes;
+        let admitted_on_sheet0 = remaining_after_phase1 / chunk;
+        let leftover_bytes = remaining_after_phase1 % chunk;
+        assert!(
+            leftover_bytes > 0,
+            "fixture must leave positive remaining_text_bytes after tripping the budget"
+        );
+
+        let mut sheet0_rows = String::with_capacity((admitted_on_sheet0 + 1) * 48);
+        for row in 1..=(admitted_on_sheet0 + 1) {
+            use std::fmt::Write;
+            let _ = write!(
+                sheet0_rows,
+                "<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"
+            );
+        }
+        let sheet0_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{sheet0_rows}</sheetData></worksheet>"
+        );
+        let sheet1_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row>\
+             <row r=\"2\"><c r=\"A2\"><v>2</v></c></row>\
+             </sheetData></worksheet>"
+        );
+        let sst = structure_xlsx_shared_sst(&"a".repeat(chunk));
+        let zip = structure_xlsx_package(&[&sheet0_xml, &sheet1_xml], Some(&sst));
+
+        let report = structure_of("latch-two-sheets.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(xlsx.sheets.len(), 2);
+        assert_eq!(xlsx.sheets[0].cells.len(), admitted_on_sheet0);
+        assert!(
+            xlsx.sheets[1].cells.is_empty(),
+            "zero-text numeric cells on Sheet1 must remain stopped after Sheet0 tripped the budget"
+        );
+        assert_eq!(xlsx.sheets[1].used_range.as_deref(), Some("A1:A2"));
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.text_truncated);
+    }
+
+    #[test]
+    fn xlsx_cell_text_budget_exact_fit_and_one_byte_over_boundary() {
+        // Cell-side cumulative text budget boundary:
+        // - bytes == remaining_text_bytes -> admitted cleanly, neither truncation flag set
+        // - bytes == remaining_text_bytes + 1 -> refused, both truncation flags set
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let chunk = DEFAULT_XLSX_CELL_CHARS; // 32,768 ASCII bytes
+        let phase1_bytes = "Fan".len() + "Sheet0!$A$1".len() + "Sheet0".len();
+        let remaining_after_phase1 = MAX_XLSX_STRUCTURE_TEXT_BYTES - phase1_bytes;
+        let full_cells = remaining_after_phase1 / chunk;
+        let exact_tail = remaining_after_phase1 % chunk;
+        assert!(
+            exact_tail > 0 && exact_tail < DEFAULT_XLSX_CELL_CHARS,
+            "tail cell must stay within per-cell cap so only the cumulative budget is exercised"
+        );
+
+        let mut base_rows = String::with_capacity(full_cells * 48);
+        for row in 1..=full_cells {
+            use std::fmt::Write;
+            let _ = write!(
+                base_rows,
+                "<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"
+            );
+        }
+        let tail_row = full_cells + 1;
+        let build_case = |tail_bytes: usize| -> XlsxStructure {
+            let sheet_xml = format!(
+                "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{base_rows}\
+                 <row r=\"{tail_row}\"><c r=\"A{tail_row}\" t=\"s\"><v>1</v></c></row>\
+                 </sheetData></worksheet>"
+            );
+            let sst = format!(
+                "<?xml version=\"1.0\"?><sst xmlns=\"{M}\" count=\"2\" uniqueCount=\"2\">\
+                 <si><t>{}</t></si><si><t>{}</t></si></sst>",
+                "a".repeat(chunk),
+                "b".repeat(tail_bytes),
+            );
+            let zip = structure_xlsx_package(&[&sheet_xml], Some(&sst));
+            let report = structure_of("cell-text-boundary.xlsx", &zip);
+            let StructurePayload::Xlsx(xlsx) = report.payload else {
+                panic!("xlsx payload expected");
+            };
+            xlsx
+        };
+
+        let exact = build_case(exact_tail);
+        assert_eq!(exact.sheets[0].cells.len(), full_cells + 1);
+        assert!(!exact.entries_truncated);
+        assert!(!exact.text_truncated);
+        let tail_cell = &exact.sheets[0].cells[full_cells];
+        assert!(!tail_cell.value_truncated);
+        assert!(matches!(
+            &tail_cell.value,
+            Some(XlsxScalar::Text(text)) if text.len() == exact_tail
+        ));
+
+        let over = build_case(exact_tail + 1);
+        assert_eq!(over.sheets[0].cells.len(), full_cells);
+        assert!(over.entries_truncated);
+        assert!(over.text_truncated);
     }
 
     #[test]

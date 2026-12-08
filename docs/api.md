@@ -9559,9 +9559,10 @@ hazard this removes is concrete: the official pdf_oxide pyo3 wheel
 measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
 document under a 10ms ping, growing with document size); this
 payload calls the crate's Rust API directly under `py.detach` instead. The
-band is pinned by the suite
-(`tests/test_documents_engines.py` and `tests/test_pdf.py` hold the
-heartbeat-granularity and 8-thread byte-identical concurrency gates).
+band is pinned by the suite (`tests/test_documents_engines.py`,
+`tests/test_documents_structure.py`, and `tests/test_pdf.py` hold the
+heartbeat-granularity gates; `tests/test_documents_engines.py` and
+`tests/test_pdf.py` also hold the 8-thread byte-identical concurrency gates).
 
 **Error taxonomy** (shared by every path-taking function here):
 

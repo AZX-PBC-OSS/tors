@@ -44,6 +44,17 @@ from documents import (
 )
 
 try:  # the payload wheel (tors[documents])
+    import tors_documents  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "documents surface not built: install the payload wheel "
+            "(uv sync --reinstall-package tors-documents, or maturin develop "
+            "in tors-documents/) — the suite has nothing to validate",
+            allow_module_level=True,
+        )
+    raise
+else:
     from tors_documents import (
         DocxStructure,
         HtmlStructure,
@@ -51,31 +62,14 @@ try:  # the payload wheel (tors[documents])
         document_structure,
         to_markdown,
     )
-except ImportError:  # pragma: no cover - the in-base wiring alternative
-    try:
-        from tors import (  # type: ignore[attr-defined]  # noqa: F401
-            DocxStructure,
-            HtmlStructure,
-            XlsxStructure,
-            document_structure,
-            to_markdown,
-        )
-    except ImportError:
-        pytest.skip(
-            "documents surface not built: install the payload wheel "
-            "(uv sync --reinstall-package tors-documents, or maturin develop "
-            "in tors-documents/) — the suite has nothing to validate",
-            allow_module_level=True,
-        )
 
 
 class TestDocumentStructure:
     """The structure surface's contract: one report, one payload, three
-    per-format shapes from the RAW layers, the refusal families ordered
-    exactly as the review locked them. The fixtures are
-    tests/documents.py's structure generators (never the pinned engines
-    corpus: the raw readers need parts the conversion lane never looks
-    at)."""
+    per-format shapes from the raw layers, and ordered refusal families.
+    The fixtures are tests/documents.py's structure generators (never the
+    pinned engines corpus: the raw readers need parts the conversion lane
+    never looks at)."""
 
     # --- the docx payload -------------------------------------------------
 
@@ -190,12 +184,11 @@ class TestDocumentStructure:
         assert docx.entries_truncated is False
 
     def test_docx_markdown_parity_is_the_outline_subset(self, tmp_path: Path) -> None:
-        """The parity law as the review locked it (F1): parity with
-        backend="oxide" markdown holds where heading-ness comes from
-        w:outlineLvl and the depth is <= 6; the convention rung is a
-        documented SUPERSET. One agreeing case (every outlineLvl heading's
-        # count == the structure's level) and one divergent case (the
-        name-convention heading renders plain text)."""
+        """Parity with backend="oxide" markdown holds where heading-ness comes
+        from w:outlineLvl and the depth is <= 6; the name-convention rung is a
+        documented superset. Verifies one agreeing case (every outlineLvl
+        heading's # count == the structure's level) and one divergent case
+        (the name-convention heading renders as plain text)."""
         _, markdown = to_markdown(data=generate_docx_structure(), backend="oxide")
         rendered = {line.lstrip("#").strip(): len(line) - len(line.lstrip("#"))
                     for line in markdown.splitlines() if line.lstrip().startswith("#")}
@@ -270,7 +263,7 @@ class TestDocumentStructure:
         assert by_ref["A2"].formula == "SUM(B1:B1)"
         assert by_ref["A2"].has_cached_value is True
         assert by_ref["A2"].value == 3.5
-        # a formula with no cached value (the F29(l) pin)
+        # a formula with no cached value
         assert by_ref["A5"].formula == "1+1"
         assert by_ref["A5"].has_cached_value is False
         assert by_ref["A5"].value is None
@@ -283,7 +276,7 @@ class TestDocumentStructure:
             ("B1", STRUCTURE_LINK_URL, None, "the guide"),
             ("C1", None, "Hidden!A1", None),
         ]
-        # the empty sheets: no cells, no bounds (F20's int | None law)
+        # the empty sheets: no cells, optional int bounds are None
         assert xlsx.sheets[1].cells == []
         assert xlsx.sheets[1].used_range is None
         assert (xlsx.sheets[1].max_row, xlsx.sheets[1].max_col) == (None, None)
@@ -1212,8 +1205,7 @@ class TestDocumentStructure:
         assert any(
             cell.content == "inner cell" for cell in nested_outer.grid.cells
         )
-        # no node's text carries the head junk (the F13 replacement for
-        # the tautological MetadataBlock assertion)
+        # no node's text carries <head> boilerplate (<title>, <style>, <script>)
         for node in nodes:
             for junk in ("structure junk", "color: junk", "Structure Page"):
                 assert junk not in (node.text or ""), node.id
@@ -1222,10 +1214,8 @@ class TestDocumentStructure:
         """Fragments resolve through format="html" (the pinned
         looks_like_html policy keeps them unresolvable without a name);
         the malformed document matches the conversion lane's own
-        recovery; BINARY bytes named html are the lane's own binary-input
-        refusal (the structure IS the conversion lane's parse — F26's
-        premise about recovered-garbage structures did not survive
-        contact with the lane's binary gate)."""
+        recovery; binary bytes named html hit the conversion lane's
+        binary-input refusal."""
         with pytest.raises(ValueError, match="unrecognized content"):
             document_structure(data=HTML_FRAGMENT_DOCUMENT.encode())
         report = document_structure(data=generate_html_fragment(), format="html")
@@ -1273,14 +1263,12 @@ class TestDocumentStructure:
     def test_every_refused_format_refuses_gil_side_without_a_body_read(
         self, tmp_path: Path
     ) -> None:
-        """The R7 observable: path= + format="pdf" on a >32 MiB pdf
-        answers the capability refusal, NOT a ceiling refusal — the probe
-        resolves the refusal from the format name alone and no body is
-        read (the 64 KiB format probe runs only when the name alone
-        cannot decide; a 33 MiB read would refuse with the ceiling
-        message instead). Every other refused kind refuses GIL-side from
-        the name too; the messages carry the format and never claim
-        impossibility."""
+        """With path= + format="pdf" on a >32 MiB pdf, the capability
+        refusal fires rather than a size-ceiling refusal: the refusal is
+        decided from the format name alone without reading the body (a
+        33 MiB read would refuse with the ceiling message instead). Every
+        other refused kind refuses GIL-side from the name too; the messages
+        carry the format and never claim impossibility."""
         fat_pdf = tmp_path / "fat.pdf"
         with open(fat_pdf, "wb") as handle:
             handle.write(b"%PDF-1.4\n")
@@ -1370,11 +1358,11 @@ class TestDocumentStructure:
             document_structure(str(missing))
 
     def test_the_encrypted_cfb_without_a_format_is_unknown_format(self) -> None:
-        """F9's qualifier: nothing resolves an encrypted CFB (anydoc's
-        detector answers None for EncryptedPackage), so a data= call with
-        no format is UnknownFormat — the password error needs the format
-        named. WITH format="docx": the engine's own typed
-        password-protected error."""
+        """Content sniffing does not resolve an encrypted CFB (anydoc's
+        detector returns None for EncryptedPackage), so a data= call with
+        no format raises UnknownFormat — surfacing the password error
+        requires naming the format. With format="docx", the engine raises
+        its typed password-protected error."""
         cfb = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 40
         with pytest.raises(ValueError, match="unrecognized content"):
             document_structure(data=cfb)
@@ -1383,12 +1371,11 @@ class TestDocumentStructure:
         assert "encrypted" in str(raised.value)
 
     def test_backend_rules_on_every_row(self, tmp_path: Path) -> None:
-        """The backend matrix: (pdf, anydoc) answers the pdf refusal (the
-        format-level family precedes the backend check — F8's precedence
-        pin); the served office rows refuse anydoc as a capability;
-        auto/oxide are identical on the served rows; html's forced
-        backends are conversion's own UnsupportedBackend pair,
-        byte-identical."""
+        """The backend matrix: (pdf, anydoc) raises the pdf capability
+        refusal (the format-level check precedes the backend check); the
+        served office rows refuse anydoc as a capability; auto/oxide are
+        identical on the served rows; html's forced backends raise
+        conversion's UnsupportedBackend errors, byte-identical."""
         docx_path = tmp_path / "s.docx"
         docx_path.write_bytes(generate_docx_structure())
         with pytest.raises(ValueError, match="cannot serve pdf"):
@@ -1420,18 +1407,18 @@ class TestDocumentStructure:
         ), message
 
     def test_format_is_trusted_and_never_re_sniffed(self) -> None:
-        """F26's pins: format="html" on pdf-ish binary is the lane's own
-        binary refusal (pinned above); format="docx" on pdf bytes is the
-        office leg's typed parse error; the fix-it is sniff(). And the
-        report's format field is the container-aware spelling (the Excel
-        kind's one case: a ZIP package answers xlsx)."""
+        """An explicit format= is trusted rather than re-sniffed:
+        format="html" on binary bytes hits the HTML lane's binary refusal
+        (verified above), and format="docx" on pdf bytes raises the office
+        reader's typed parse error. The report's format field uses the
+        container-aware spelling (an xlsm ZIP package reports xlsx)."""
         with pytest.raises(ValueError, match="office_oxide"):
             document_structure(data=ENGINES_CORPUS["pdf"], format="docx")
         report = document_structure(data=generate_xlsx_structure(), format="xlsm")
         assert report.format == "xlsx"  # the resolved kind's own spelling
 
     def test_data_and_path_answer_identically(self, tmp_path: Path) -> None:
-        """The data=/path= byte parity per served row (F29(c))."""
+        """Verify data= and path= return identical structures for every served format."""
         pairs = [
             ("s.docx", generate_docx_structure()),
             ("s.xlsx", generate_xlsx_structure()),
@@ -1443,9 +1430,9 @@ class TestDocumentStructure:
             assert document_structure(str(path)) == document_structure(data=data)
 
     def test_docm_and_xlsm_are_served(self) -> None:
-        """F29(h): the macro-enabled alias containers resolve onto their
-        served base kinds (the same OOXML packages), ppsx onto the
-        refused pptx (pinned in the refusal test)."""
+        """Macro-enabled alias containers resolve onto their served base
+        kinds (docm -> docx, xlsm -> xlsx), while ppsx resolves onto the
+        refused pptx kind (covered by the refusal test)."""
         docm = document_structure(data=ENGINES_CORPUS["docm_rich"])
         assert docm.format == "docx"
         assert isinstance(docm.payload, DocxStructure)
@@ -1499,18 +1486,16 @@ class TestDocumentStructure:
 
 
 class TestDocumentStructureSpinePins:
-    """The remaining PART 3 pins: the F7 no-read trap's exact cell
-    (path= + format="html" — the shape the geometry spine would answer
-    with ZERO bytes and an empty structure), the unreadable_sheets row,
-    and the in-cell heading's disclosed shape."""
+    """Additional structure edge-case regressions: path= with explicit
+    format="html", unreadable_sheets/unreadable_parts and salvaged
+    worksheet damage reporting, and headings nested inside HTML table
+    cells."""
 
     def test_path_with_format_html_serves_the_real_structure(self, tmp_path: Path) -> None:
-        """F7's trap cell, pinned: `path=` + `format="html"` reads the
-        file and serves the real structure — reusing the geometry spine's
-        no-read door would answer this exact call with zero bytes (html
-        is a no-geometry format) and an empty structure instead. And the
-        refused row beside it: `path=` + `format="odt"` refuses before
-        the read (the R7 observable's positive-resolve half)."""
+        """With `path=` + `format="html"`, the file is read and its real
+        HTML structure is returned (never an empty no-read placeholder).
+        Beside it, `path=` + `format="odt"` refuses the unsupported format
+        before reading the file."""
         path = tmp_path / "page.html"
         path.write_bytes(generate_html_structure())
         report = document_structure(str(path), format="html")
