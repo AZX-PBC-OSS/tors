@@ -83,7 +83,8 @@
 //! un-escaped; pdf_oxide, office_oxide, and html-to-markdown-rs emit text
 //! literally, so theirs is passed through untouched. A message's header
 //! keeps a separate literal-text form so Markdown punctuation in untrusted
-//! header values is not interpreted by the strip pass.
+//! header values is not interpreted by the strip pass. A plain `.msg` body
+//! is likewise already literal text and bypasses Markdown stripping.
 //!
 //! # Page subsets
 //!
@@ -876,6 +877,36 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     sniff_kind(bytes).map(|kind| resolved_name(kind, bytes))
 }
 
+/// A message body is either already plain text or Markdown produced by a
+/// body engine. Keeping those states distinct prevents plain message text
+/// from being mistaken for formatting during the `to_text` pass.
+enum MessageBody {
+    Plain(String),
+    Markdown {
+        markdown: String,
+        unescape_entities: bool,
+    },
+}
+
+impl MessageBody {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Markdown { markdown, .. } => markdown,
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Plain(text) => text,
+            Self::Markdown {
+                markdown,
+                unescape_entities,
+            } => gfm_strip_impl::strip(&markdown, unescape_entities),
+        }
+    }
+}
+
 /// One engine's conversion result, in the shape `to_text` needs. Most
 /// lanes produce one markdown document with one entity policy; the `.msg`
 /// lane keeps the header's literal text separate from a body that may
@@ -887,8 +918,7 @@ enum Rendered {
     },
     Split {
         header: msg_impl::Header,
-        body: String,
-        body_unescape_entities: bool,
+        body: MessageBody,
     },
 }
 
@@ -896,9 +926,10 @@ impl Rendered {
     fn into_markdown(self) -> String {
         match self {
             Rendered::Whole { markdown, .. } => markdown,
-            Rendered::Split { header, body, .. } => {
+            Rendered::Split { header, body } => {
+                let body = body.as_str();
                 let mut out = header.to_markdown(!body.trim().is_empty());
-                out.push_str(&body);
+                out.push_str(body);
                 out
             }
         }
@@ -910,14 +941,9 @@ impl Rendered {
                 markdown,
                 unescape_entities,
             } => gfm_strip_impl::strip(&markdown, unescape_entities),
-            Rendered::Split {
-                header,
-                body,
-                body_unescape_entities,
-            } => join_message_text(
-                header.to_text(),
-                gfm_strip_impl::strip(&body, body_unescape_entities),
-            ),
+            Rendered::Split { header, body } => {
+                join_message_text(header.to_text(), body.into_text())
+            }
         }
     }
 }
@@ -952,6 +978,25 @@ fn input_ceiling_refusal(engine: Engine, size: usize, limit: usize) -> DocumentE
         render_size(limit),
         why,
     ))
+}
+
+/// Content-resolved messages pay a CFB sniff even though geometry runs no
+/// engine. Bind that sniff on the data lane as well as the binding's path
+/// read; an explicit format name is the zero-read exception.
+fn enforce_msg_sniffing_ceiling(
+    bytes: &[u8],
+    kind: Kind,
+    format: Option<&str>,
+    options: &ConvertOptions<'_>,
+) -> Result<(), DocumentError> {
+    if kind != Kind::Msg || format.is_some() {
+        return Ok(());
+    }
+    let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+    if bytes.len() > limit {
+        return Err(input_ceiling_refusal(Engine::Msg, bytes.len(), limit));
+    }
+    Ok(())
 }
 
 /// The shared spine of both public functions: resolve, route, convert. The
@@ -1130,19 +1175,21 @@ fn render(
 /// values such as `\\*`.
 fn message_markdown(bytes: &[u8]) -> Result<Rendered, DocumentError> {
     let message = msg_impl::parse(bytes).map_err(|err| Convert(format!("msg: {err}")))?;
-    let (body, body_unescape_entities) = match message.body {
-        msg_impl::Body::Html(html) => (html_markdown(&html, &[])?, false),
-        msg_impl::Body::Rtf(rtf) => (
-            anydoc::to_markdown_bytes(&rtf, Some(Format::Rtf)).map_err(anydoc_error)?,
-            true,
-        ),
-        msg_impl::Body::Plain(text) => (text, false),
-        msg_impl::Body::None => (String::new(), false),
+    let body = match message.body {
+        msg_impl::Body::Html(html) => MessageBody::Markdown {
+            markdown: html_markdown(&html, &[])?,
+            unescape_entities: false,
+        },
+        msg_impl::Body::Rtf(rtf) => MessageBody::Markdown {
+            markdown: anydoc::to_markdown_bytes(&rtf, Some(Format::Rtf)).map_err(anydoc_error)?,
+            unescape_entities: true,
+        },
+        msg_impl::Body::Plain(text) => MessageBody::Plain(text),
+        msg_impl::Body::None => MessageBody::Plain(String::new()),
     };
     Ok(Rendered::Split {
         header: message.header,
         body,
-        body_unescape_entities,
     })
 }
 
@@ -2812,7 +2859,10 @@ pub fn page_geometry(
     match lane {
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry, `None` (never `[]`), for every backend.
-        None => Ok(vec![None]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![None])
+        }
         Some(Engine::PdfOxide) => {
             let entries = pdf_impl::page_geometry(bytes, options.password).map_err(pdf_error)?;
             Ok(entries
@@ -3066,14 +3116,17 @@ pub fn page_layout(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no layout content, for
         // every backend.
-        None => Ok(vec![pdf_impl::PageLayoutData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            spans: Vec::new(),
-            lines: Vec::new(),
-            images: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageLayoutData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                spans: Vec::new(),
+                lines: Vec::new(),
+                images: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_layout(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)
@@ -3190,13 +3243,16 @@ pub fn page_tables(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no tables, for every
         // backend.
-        None => Ok(vec![pdf_impl::PageTablesData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            tables: Vec::new(),
-            tables_refused: false,
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageTablesData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                tables: Vec::new(),
+                tables_refused: false,
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_tables(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)
@@ -3301,12 +3357,15 @@ pub fn page_images(
         // The no-geometry row: unit = whole document (single-flow), so
         // exactly one entry with no geometry and no images, for every
         // backend.
-        None => Ok(vec![pdf_impl::PageImagesData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            images: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageImagesData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                images: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => pdf_impl::page_images(
             bytes,
             pages.as_deref(),
@@ -3392,12 +3451,15 @@ pub fn page_text_chars(
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
     match lane {
-        None => Ok(vec![pdf_impl::PageCharsData {
-            page_index: 0,
-            format: format_name.to_string(),
-            geometry: None,
-            chars: Vec::new(),
-        }]),
+        None => {
+            enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
+            Ok(vec![pdf_impl::PageCharsData {
+                page_index: 0,
+                format: format_name.to_string(),
+                geometry: None,
+                chars: Vec::new(),
+            }])
+        }
         Some(Engine::PdfOxide) => {
             pdf_impl::page_text_chars(bytes, pages.as_deref(), options.password, format_name)
                 .map_err(pages_error)

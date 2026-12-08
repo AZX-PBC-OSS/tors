@@ -13,6 +13,15 @@
   20,000 cells must stay within the per-field character cap and 64 MiB
   cumulative emitted-text budget with bounded RSS rather than cloning 800 MiB
   of cell text.
+- The ``.msg`` lane's attachment contract: a by-value payload is metadata
+  only, so a message whose payload FAT chain cannot supply its declared
+  length still converts and extracts (the payload is never opened), and a
+  ~31 MiB attachment converts and extracts in a disposable child well under
+  the 256 MiB peak-RSS ceiling with no payload bytes in the output.
+- The ``.msg`` geometry read policy: an OLE container under ``format=None``
+  meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
+  backstop), while an explicit ``format="msg"`` answers the single-flow
+  unit without reading the body at all.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than
@@ -33,10 +42,21 @@ from pathlib import Path
 
 import peak_rss
 import pytest
-from tors_documents import to_text
+from tors_documents import (
+    document_structure,
+    page_geometry,
+    page_images,
+    page_layout,
+    page_tables,
+    page_text_chars,
+    to_markdown,
+    to_text,
+)
 
 from documents import (
     ENGINES_CORPUS,
+    generate_msg_structure,
+    generate_msg_with_attachment,
     generate_xlsx_shared_text,
 )
 
@@ -904,3 +924,244 @@ class TestXlsxTextFanoutStaysBounded:
             f"pre-fix: ~800 MiB from one uncapped clone per cell); the per-cell "
             f"cap and SST interning must keep the payload bounded:\n{report}"
         )
+
+
+# --- the .msg lane's metadata-only attachment contract -----------------------
+
+# A marker the payload carries at its first byte: a hit in rendered output or
+# in a structure payload means attachment bytes were disclosed.
+MSG_PAYLOAD_MARKER = b"ATTACHMENT-PAYLOAD-MARKER"
+
+# The msg ceiling's headroom: an imported child converts the ~31 MiB fixture
+# below at ~52 MiB peak RSS on this tree, so 256 MiB sits several times above
+# the measurement while still catching any change that opens, inflates, or
+# encodes the payload.
+MSG_RSS_CAP_KB = 256 * 1024
+
+# The payload stream's [MS-OXMSG] 2.2.2.1 value name for
+# ``PidTagAttachDataBinary`` (property id, then type).
+MSG_ATTACHMENT_PAYLOAD_STREAM = "__substg1.0_37010102"
+
+_MSG_GEOMETRY_SURFACES = (
+    ("page_geometry", page_geometry),
+    ("page_layout", page_layout),
+    ("page_tables", page_tables),
+    ("page_images", page_images),
+    ("page_text_chars", page_text_chars),
+)
+
+
+def _fat_entry(raw: bytes, sector: int) -> int:
+    """One FAT entry from the header's DIFAT window (the fixtures here stay
+    inside its 109 FAT sectors)."""
+    fat_index = sector // 128
+    fat_sector = int.from_bytes(raw[76 + 4 * fat_index : 80 + 4 * fat_index], "little")
+    assert fat_sector != 0xFFFFFFFF, f"sector {sector} has no FAT sector"
+    at = (fat_sector + 1) * 512 + (sector % 128) * 4
+    return int.from_bytes(raw[at : at + 4], "little")
+
+
+def _declared_payload_and_chain_bytes(raw: bytes, stream_name: str) -> tuple[int, int]:
+    """The named CFB v3 (512-byte sector) stream's directory-declared length
+    and the bytes its FAT chain actually covers."""
+    at = raw.find(stream_name.encode("utf-16-le"))
+    assert at >= 0, f"{stream_name} is not in the container"
+    assert at % 128 == 0, f"{stream_name} is not at a directory-entry boundary"
+    declared = int.from_bytes(raw[at + 120 : at + 128], "little")
+    sector = int.from_bytes(raw[at + 116 : at + 120], "little")
+    sectors = 0
+    while sector != 0xFFFFFFFE:
+        assert sector < 0xFFFFFFFA, f"{stream_name}'s chain is not a plain sector chain"
+        sectors += 1
+        assert sectors < 10_000, stream_name
+        sector = _fat_entry(raw, sector)
+    return declared, sectors * 512
+
+
+_MSG_ATTACHMENT_CHILD = peak_rss.CHILD_PEAK_KIB + """\
+import sys
+
+from tors_documents import document_structure, to_markdown, to_text
+
+path = sys.argv[1]
+marker = sys.argv[2].encode()
+for label, call in (
+    ("MARKDOWN", lambda: to_markdown(path)[1]),
+    ("TEXT", lambda: to_text(path)[1]),
+):
+    try:
+        rendered = call()
+    except BaseException as exc:
+        print(f"{label} raised {type(exc).__name__}: {str(exc)[:200]}")
+        continue
+    print(f"{label} len={len(rendered)} marker={marker in rendered.encode()}")
+try:
+    payload = document_structure(path).payload
+except BaseException as exc:
+    print(f"STRUCTURE raised {type(exc).__name__}: {str(exc)[:200]}")
+else:
+    sizes = [attachment.size_bytes for attachment in payload.attachments]
+    print(f"STRUCTURE sizes={sizes} marker={marker in repr(payload).encode()}")
+kib, src = _peak_kib()
+print(f"hwm={kib} kB source={src}")
+"""
+
+
+def _attachment_report_line(report: str, label: str) -> tuple[int, bool]:
+    """The child's ``<label> len=<n> marker=<bool>`` line."""
+    found = re.search(rf"^{label} len=(\d+) marker=(True|False)$", report, re.M)
+    assert found, f"the child did not report its {label} outcome:\n{report}"
+    return int(found.group(1)), found.group(2) == "True"
+
+
+class TestMsgAttachmentPayloadIsNeverRead:
+    """Attachment payloads are metadata only. The oracle is externally
+    observable: the fixture's directory entry declares the full payload
+    length while its FAT chain stops after one sector, so anything that
+    opens the payload fails or comes up short. Conversion and structure
+    succeeding with the declared size proves the bytes were never read."""
+
+    def test_the_short_chain_fixture_cannot_supply_its_declared_payload(self) -> None:
+        payload = MSG_PAYLOAD_MARKER + b"\xab" * 8192
+        raw = generate_msg_with_attachment(payload, short_chain=True)
+        declared, chain = _declared_payload_and_chain_bytes(
+            raw, MSG_ATTACHMENT_PAYLOAD_STREAM
+        )
+        assert declared == len(payload)
+        assert chain < declared, (
+            "the fixture lost its short chain, so a payload read would succeed "
+            "and the non-read oracle would prove nothing"
+        )
+
+    def test_a_broken_payload_chain_still_serves_metadata_only_output(self) -> None:
+        payload = MSG_PAYLOAD_MARKER + b"\xab" * 8192
+        raw = generate_msg_with_attachment(payload, short_chain=True)
+        markdown = to_markdown(data=raw)[1]
+        text = to_text(data=raw)[1]
+        assert "Attachment message" in markdown
+        assert "Attachment message" in text
+        for rendered in (markdown, text):
+            assert MSG_PAYLOAD_MARKER.decode() not in rendered
+            assert len(rendered) < 256, rendered
+        structure = document_structure(data=raw).payload
+        assert [(a.filename, a.size_bytes, a.method) for a in structure.attachments] == [
+            ("payload.bin", len(payload), "by_value")
+        ]
+        assert MSG_PAYLOAD_MARKER.decode() not in repr(structure)
+
+
+class TestMsgLargeAttachmentMemoryCeiling:
+    """A ~31 MiB by-value attachment (a ~31 MiB message) converts and
+    extracts in a disposable child with small output, the accurate declared
+    size, no payload bytes, and a peak RSS well under 256 MiB."""
+
+    def test_a_large_attachment_stays_under_the_peak_rss_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        payload = MSG_PAYLOAD_MARKER + b"\xab" * (31 * 1024 * 1024 - len(MSG_PAYLOAD_MARKER))
+        raw = generate_msg_with_attachment(payload)
+        assert len(raw) < 32 * 1024 * 1024, (
+            "the fixture must pass the default 32 MiB ceiling without max_bytes"
+        )
+        path = tmp_path / "large_attachment.msg"
+        path.write_bytes(raw)
+
+        done = _run_subprocess(
+            _MSG_ATTACHMENT_CHILD,
+            str(path),
+            MSG_PAYLOAD_MARKER.decode(),
+            timeout=60.0,
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the msg measurement child died:\n{report}"
+        assert done.returncode == 0, f"the msg measurement child failed:\n{report}"
+
+        for label in ("MARKDOWN", "TEXT"):
+            length, marker_disclosed = _attachment_report_line(report, label)
+            assert not marker_disclosed, (
+                f"{label} disclosed attachment payload bytes (the conversion lane "
+                f"must never read or encode the payload):\n{report}"
+            )
+            assert length < 2048, (
+                f"{label} emitted {length} characters for a body-less message "
+                f"with one attachment: the payload was materialized:\n{report}"
+            )
+        found = re.search(r"^STRUCTURE sizes=\[(\d+)\] marker=(True|False)$", report, re.M)
+        assert found, f"the child did not report its STRUCTURE outcome:\n{report}"
+        assert int(found.group(1)) == len(payload), (
+            f"the declared attachment size is not the payload's length:\n{report}"
+        )
+        assert found.group(2) == "False", (
+            f"the structure payload disclosed attachment bytes:\n{report}"
+        )
+        assert _hwm_kb(report) < MSG_RSS_CAP_KB, (
+            f"the ~31 MiB attachment message peaked over {MSG_RSS_CAP_KB} kB RSS "
+            f"(measured ~52,000 kB on this tree): the lane buffered or read the "
+            f"payload it never needs:\n{report}"
+        )
+
+
+class TestMsgGeometryReadPolicy:
+    """The geometry surfaces' `.msg` row is a single flow of nothing: the
+    bytes are never needed for the answer, so an explicit ``format="msg"``
+    skips the read entirely, and the sniffing lane (``format=None``) meters
+    the OLE container at the engine's 32 MiB ceiling rather than the PDF
+    lane's 512 MiB backstop."""
+
+    def test_an_oversized_ole_container_meters_at_the_engine_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "oversized.msg"
+        with open(path, "wb") as handle:
+            handle.write(generate_msg_structure())
+            handle.truncate(33 * 1024 * 1024)
+        # The padded bytes ARE a message this lane answers once it is allowed
+        # to read them: the default refusal below is metering, not an
+        # unreadable file.
+        explicit = 34 * 1024 * 1024
+        assert page_geometry(str(path), max_bytes=explicit) == [None]
+        for name, surface in _MSG_GEOMETRY_SURFACES:
+            with pytest.raises(ValueError) as raised:
+                surface(str(path))
+            message = str(raised.value)
+            assert "default read ceiling" in message and "32.0 MiB" in message, (
+                f"{name} did not meter the OLE container at 32 MiB: {message}"
+            )
+            assert "512.0 MiB" not in message, (
+                f"{name} fell into the PDF lane's read backstop: {message}"
+            )
+
+    def test_oversized_message_bytes_meet_the_same_sniffing_ceiling(self) -> None:
+        """The data lane still pays the container sniff, so residency in the
+        caller's process is not a licence to bypass the message ceiling."""
+        raw = generate_msg_structure()
+        raw += bytes(33 * 1024 * 1024 - len(raw))
+        assert page_geometry(data=raw, max_bytes=len(raw)) == [None]
+        for name, surface in _MSG_GEOMETRY_SURFACES:
+            with pytest.raises(ValueError, match="msg engine lane's input ceiling") as raised:
+                surface(data=raw)
+            assert "32.0 MiB" in str(raised.value), name
+            # The explicit name never sniffs, so the default sniffing ceiling
+            # must not reject the caller's already-resident bytes either.
+            assert len(surface(data=raw, format="msg")) == 1, name
+
+    def test_an_explicit_msg_name_answers_without_reading_the_body(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "vast.msg"
+        with open(path, "wb") as handle:
+            handle.write(generate_msg_structure()[:512])
+            handle.truncate(600 * 1024 * 1024)
+        assert path.stat().st_size > 512 * 1024 * 1024, "the fixture is not sparse-large"
+        for name, surface in _MSG_GEOMETRY_SURFACES:
+            answered = surface(str(path), format="msg")
+            assert len(answered) == 1, f"{name} did not answer the single-flow unit"
+
+        with pytest.raises(OSError):
+            page_geometry(str(tmp_path / "missing.msg"), format="msg")
+        # A directory named like a message: the zero-read door skips the
+        # body, not the source checks the read would have performed.
+        directory = tmp_path / "as-directory.msg"
+        directory.mkdir()
+        with pytest.raises(OSError):
+            page_geometry(str(directory), format="msg")

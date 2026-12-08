@@ -3436,7 +3436,7 @@ EXPECTED_TEXT.update(
 # dependencies for tests that must stay installable offline, and neither pins
 # timestamps or lets the test choose DIFAT placement) and the `cfb` crate the
 # Rust side already uses (not reachable from this process). The writer is
-# ~230 lines, lives only here, and is proven against the reader in both
+# ~300 lines, lives only here, and is proven against the reader in both
 # directions: the fixtures round-trip through the Rust parser, and
 # `test_the_msg_fixture_builds_byte_identical_containers` pins the bytes.
 
@@ -3468,6 +3468,22 @@ _MSG_PT_BINARY = 0x0102
 _MSG_PT_OBJECT = 0x000D
 _MSG_ROOT_HEADER_LEN = 32
 _MSG_OBJECT_HEADER_LEN = 8
+
+
+class _ShortChainStream:
+    """Stream bytes whose directory entry declares the full length while the
+    FAT chain allocates only the first sector: a reader that opens the stream
+    fails or comes up short, but every metadata-only reader still reports
+    ``len(data)`` as the declared size. Used to prove a payload is never
+    read."""
+
+    __slots__ = ("allocated", "data")
+
+    def __init__(self, data: bytes) -> None:
+        if len(data) < _CFB_MINI_CUTOFF:
+            raise ValueError("a short chain needs a regular (non-mini) stream")
+        self.data = data
+        self.allocated = _CFB_SECTOR
 
 
 def _cfb_name_order(name: str) -> tuple[int, bytes]:
@@ -3524,9 +3540,27 @@ def _cfb_container(tree: dict[str, object]) -> bytes:
             nodes[parent]["children"].append(node_id)
             for child_name, child_value in value.items():
                 add(child_name, child_value, node_id)
-        else:
+        elif isinstance(value, _ShortChainStream):
             nodes.append(
-                {"name": name, "type": _CFB_STREAM_ENTRY, "children": [], "data": bytes(value)}
+                {
+                    "name": name,
+                    "type": _CFB_STREAM_ENTRY,
+                    "children": [],
+                    "data": value.data,
+                    "allocated": value.allocated,
+                }
+            )
+            nodes[parent]["children"].append(node_id)
+        else:
+            data = bytes(value)
+            nodes.append(
+                {
+                    "name": name,
+                    "type": _CFB_STREAM_ENTRY,
+                    "children": [],
+                    "data": data,
+                    "allocated": len(data),
+                }
             )
             nodes[parent]["children"].append(node_id)
 
@@ -3568,7 +3602,7 @@ def _cfb_container(tree: dict[str, object]) -> bytes:
             continue
         node["size"] = len(data)
         if len(data) >= _CFB_MINI_CUTOFF:
-            regular.append((node_id, (len(data) + _CFB_SECTOR - 1) // _CFB_SECTOR))
+            regular.append((node_id, (node["allocated"] + _CFB_SECTOR - 1) // _CFB_SECTOR))
             continue
         count = (len(data) + _CFB_MINI_SECTOR - 1) // _CFB_MINI_SECTOR
         start = len(minifat)
@@ -3693,7 +3727,7 @@ def _cfb_container(tree: dict[str, object]) -> bytes:
     out += pad_to_pages(b"".join(struct.pack("<I", value) for value in minifat), minifat_pages)
     out += pad_to_pages(bytes(mini_stream), mini_pages)
     for node_id, count in regular:
-        out += pad_to_pages(nodes[node_id]["data"], count)
+        out += pad_to_pages(nodes[node_id]["data"][: nodes[node_id]["allocated"]], count)
     assert len(out) == (total_pages + 1) * _CFB_SECTOR
     return bytes(out)
 
@@ -3717,7 +3751,7 @@ class MsgBuilder:
     def __init__(self, *, header_len: int = _MSG_ROOT_HEADER_LEN) -> None:
         self._header = bytearray(header_len)
         self._entries: list[tuple[int, int, bytes]] = []
-        self._streams: dict[str, bytes] = {}
+        self._streams: dict[str, bytes | _ShortChainStream] = {}
         self._objects: list[tuple[str, MsgBuilder]] = []
         self._write_property_stream = True
 
@@ -3738,6 +3772,14 @@ class MsgBuilder:
 
     def binary(self, prop_id: int, data: bytes) -> MsgBuilder:
         return self._variable(prop_id, _MSG_PT_BINARY, data)
+
+    def binary_with_short_chain(self, prop_id: int, data: bytes) -> MsgBuilder:
+        """A binary property whose value stream DECLARES ``len(data)`` bytes
+        while its FAT chain allocates only the first sector: the directory
+        metadata and the global FAT stay valid, but a reader that opens the
+        stream fails or comes up short. A call that still reports the
+        declared size proves the stream was never read."""
+        return self._variable(prop_id, _MSG_PT_BINARY, _ShortChainStream(data))
 
     def integer(self, prop_id: int, value: int) -> MsgBuilder:
         self._entries.append(
@@ -3793,7 +3835,9 @@ class MsgBuilder:
         self._write_property_stream = False
         return self
 
-    def _variable(self, prop_id: int, prop_type: int, data: bytes) -> MsgBuilder:
+    def _variable(
+        self, prop_id: int, prop_type: int, data: bytes | _ShortChainStream
+    ) -> MsgBuilder:
         tag = _msg_property_tag(prop_id, prop_type)
         self._entries.append((tag, _MSG_READABLE_WRITABLE, b"\0" * 8))
         self._streams[_msg_substg_name(prop_id, prop_type)] = data
@@ -3858,6 +3902,44 @@ def generate_msg_structure() -> bytes:
         .attachment(0, attached)
         .attachment(1, embedded)
         .build()
+    )
+
+
+def generate_msg_with_attachment(payload: bytes, *, short_chain: bool = False) -> bytes:
+    """A `.msg` carrying one by-value attachment and no body: the shape the
+    memory-ceiling and non-disclosure gates carry a large payload through.
+
+    ``short_chain=True`` allocates only the payload's first sector while the
+    directory entry keeps declaring ``len(payload)`` (metadata intact, global
+    FAT valid): any reader that opens the payload fails, so a conversion or
+    structure call that succeeds and reports the declared size proves the
+    bytes were never read."""
+    attached = MsgBuilder.object()
+    attached.integer(0x3705, 1).string(0x3707, "payload.bin")
+    attached.string(0x370E, "application/octet-stream")
+    if short_chain:
+        attached.binary_with_short_chain(0x3701, payload)
+    else:
+        attached.binary(0x3701, payload)
+    return (
+        MsgBuilder()
+        .declared_counts(0, 1)
+        .string(0x0037, "Attachment message")
+        .attachment(0, attached)
+        .build()
+    )
+
+
+def generate_encrypted_office_package() -> bytes:
+    """A password-protected Office package's outer CFB container: the
+    ``EncryptionInfo`` and ``EncryptedPackage`` streams an encrypted
+    docx/xlsx carries. It shares the OLE magic with `.msg` but holds no MAPI
+    property table, so nothing may resolve it as a message."""
+    return _cfb_container(
+        {
+            "EncryptionInfo": b"\x04\x00\x04\x00" + b"\0" * 60,
+            "EncryptedPackage": b"\0" * (_CFB_MINI_CUTOFF + 1),
+        }
     )
 
 

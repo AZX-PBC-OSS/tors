@@ -30,7 +30,7 @@ class Backend(str, Enum):
     the geometry surfaces (``page_geometry``/``page_layout``) ``AUTO``
     and ``OXIDE`` are additionally identical for every format (the
     geometry lane is a property of the format, not a choice), and the
-    no-geometry formats (html/csv/rtf/epub/odt/ods/odp) answer the same
+    no-geometry formats (html/csv/rtf/epub/odt/ods/odp/msg) answer the same
     single entry on every backend — ``ANYDOC`` included: no engine runs
     there, so nothing is refused and nothing is fallen back (documented
     divergences from this enum's conversion contract)."""
@@ -854,7 +854,8 @@ def to_text(
     ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
     with the markdown
     normalized to plain text: one text shape for every format and
-    engine. Returns ``(Format, text)``. ⚠ A malformed PDF can crash the
+    engine. A plain ``.msg`` body is already literal text and bypasses
+    Markdown stripping. Returns ``(Format, text)``. ⚠ A malformed PDF can crash the
     process (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
 
@@ -1081,7 +1082,7 @@ def page_geometry(
     slide size, EMU ÷ 12700.0, ``None`` everywhere when undeclared),
     xlsx worksheets (all ``None``: an unbounded grid is not a page),
     legacy doc/xls/ppt sections (all ``None``), and exactly one ``None``
-    entry for the single-flow formats (html/csv/rtf/epub/odt/ods/odp:
+    entry for the single-flow formats (html/csv/rtf/epub/odt/ods/odp/msg:
     unit = whole document). ``[]`` only for zero units. ``format=``
     names the format (explicit name wins over sniff wins over
     extension); ``backend=`` is ``"auto"``/``"oxide"`` — identical on
@@ -1090,7 +1091,8 @@ def page_geometry(
     ``[None]`` on the no-geometry row; ``password=`` unlocks an encrypted
     PDF (any other format: a clean error; an encrypted OOXML package: a
     typed ``ValueError``); an explicit ``max_bytes=`` binds before the
-    read, ``None`` keeps the 32 MiB default ceiling on the office leg.
+    read, ``None`` keeps the 32 MiB default ceiling on the office leg and
+    msg under ``format=None``. Explicit ``format="msg"`` takes the zero-read door.
     Runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable
     native stack exhaustion in the pdf_oxide engine): sandbox untrusted
     PDFs (docs/documents.md, SECURITY.md)."""
@@ -1133,7 +1135,8 @@ def page_layout(
     encrypted PDF (any other format: a clean error; an encrypted OOXML
     package: a typed ``ValueError``); an explicit ``max_bytes=`` binds
     before the read, ``None`` keeps the 32 MiB default ceiling on the
-    office leg. Runs GIL-free. ⚠ A malformed PDF can crash the process
+    office leg and msg under ``format=None`` (explicit ``format="msg"`` skips
+    the read). Runs GIL-free. ⚠ A malformed PDF can crash the process
     (uncatchable native stack exhaustion in the pdf_oxide engine):
     sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
 

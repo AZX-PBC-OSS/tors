@@ -1294,7 +1294,9 @@ fn decoder_for_codepage(codepage: u32) -> Option<&'static encoding_rs::Encoding>
         1257 => WINDOWS_1257,
         1258 => WINDOWS_1258,
         10000 => MACINTOSH,
-        20127 => UTF_8,
+        // WHATWG's US-ASCII decoder is Windows-1252, preserving the
+        // high bytes that frequently appear in mislabeled mail.
+        20127 => WINDOWS_1252,
         20866 => KOI8_R,
         21866 => KOI8_U,
         28591 => WINDOWS_1252,
@@ -2229,9 +2231,13 @@ pub(crate) mod fixtures {
         /// Build the CFB v3 container. The root properties stream is always
         /// present (even with no entries) because [MS-OXMSG] requires it.
         pub(crate) fn build(&self) -> Vec<u8> {
+            self.build_with_version(cfb::Version::V3)
+        }
+
+        pub(crate) fn build_with_version(&self, version: cfb::Version) -> Vec<u8> {
             let mut compound: CompoundFile<Cursor<Vec<u8>>> =
-                CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
-                    .expect("an in-memory CFB v3 writer is infallible");
+                CompoundFile::create_with_version(version, Cursor::new(Vec::new()))
+                    .expect("an in-memory CFB writer is infallible");
             self.write_into(&mut compound, "");
             compound.into_inner().into_inner()
         }
@@ -2650,6 +2656,23 @@ mod tests {
         assert_eq!(
             decode_string(&utf16le_stream("Subject"), PT_STRING, 1252),
             "Subject"
+        );
+    }
+
+    #[test]
+    fn a_version_four_message_uses_its_large_sector_layout() {
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_SUBJECT, "CFB v4")
+            .string(PID_TAG_BODY, "large-sector body")
+            .build_with_version(cfb::Version::V4);
+
+        assert!(is_msg_ole(&bytes));
+        let message = parse(&bytes).expect("a CFB v4 message parses");
+        assert_eq!(message.header.subject.as_deref(), Some("CFB v4"));
+        assert_eq!(message.body, Body::Plain("large-sector body".into()));
+        assert_eq!(
+            structure(&bytes).unwrap().body_text.as_deref(),
+            Some("large-sector body")
         );
     }
 

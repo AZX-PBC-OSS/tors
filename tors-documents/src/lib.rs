@@ -6052,7 +6052,8 @@ pub fn to_markdown(
 /// fences, links become `label (url)`), instead of each engine's own
 /// plain-text surface (pdf_oxide's, measured, merges two-column layouts
 /// line-by-line; the normalization keeps the markdown converter's
-/// reading-order blocks).
+/// reading-order blocks). A plain `.msg` body is already literal text and
+/// bypasses Markdown stripping.
 ///
 /// Same arguments, same errors, same GIL model as `to_markdown` (the strip
 /// runs inside the same detached pass).

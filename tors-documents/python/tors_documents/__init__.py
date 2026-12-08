@@ -337,7 +337,8 @@ def to_text(
     ``max_bytes=``, and ``exclude_tags=`` semantics as ``to_markdown``,
     with the markdown
     normalized to plain text: one text shape for every format and
-    engine. Returns ``(Format, text)``."""
+    engine. A plain ``.msg`` body is already literal text and bypasses
+    Markdown stripping. Returns ``(Format, text)``."""
     resolved, text = _native_to_text(
         _coerce_path(path),
         data,
@@ -601,7 +602,7 @@ def page_geometry(
     function's docstring): one entry per unit of the resolved format —
     PDF pages, docx sections, pptx slides, xlsx worksheets, legacy
     sections — ``None`` where that unit declares no geometry, exactly one
-    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub and
+    ``[None]`` entry for the single-flow formats (html/csv/rtf/epub/msg and
     the ODF family, unit = whole document), ``[]`` only for zero units.
     Entries are the native :class:`PageGeometry` (exposed directly, with
     structural ``==`` — the deliberate deviation from the
@@ -613,8 +614,9 @@ def page_geometry(
     answers ``[None]`` on every backend); ``password=`` for an encrypted
     PDF (a password on any other format is a clean error); an explicit
     ``max_bytes=`` binds before the read, ``None`` keeps the 32 MiB
-    default ceiling on the office leg (a post-read check there) while the
-    pdf lane reads under the finite 512 MiB backstop. The whole
+    default ceiling on the office leg and msg under ``format=None`` (explicit
+    ``format="msg"`` skips the read) while the pdf lane reads under the
+    finite 512 MiB backstop. The whole
     read+resolve+geometry pass runs GIL-free. ⚠ A malformed PDF can crash
     the process (uncatchable native stack exhaustion in the pdf_oxide
     engine): sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
@@ -673,8 +675,9 @@ def page_layout(
     is ``"auto"``/``"oxide"`` (identical on this surface; ``"anydoc"`` is
     refused where geometry is obtainable); ``password=`` for an encrypted
     PDF; an explicit ``max_bytes=`` binds before the read, ``None`` keeps
-    the 32 MiB default ceiling on the office leg (a post-read check
-    there) while the pdf lane reads under the finite 512 MiB backstop.
+    the 32 MiB default ceiling on the office leg and msg under ``format=None``
+    (explicit ``format="msg"`` skips the read) while the pdf lane reads
+    under the finite 512 MiB backstop.
     The whole read+resolve+layout pass runs GIL-free. ⚠ A malformed PDF
     can crash the process (uncatchable native stack exhaustion in the
     pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,

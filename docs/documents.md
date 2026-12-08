@@ -359,7 +359,7 @@ geometry at all", and the two deliberately disagree:
 | pptx | slide | slide count | office_oxide (raw layer) | `ValueError` |
 | xlsx | worksheet | worksheet count | office_oxide (count only) | `ValueError` |
 | doc / xls / ppt | section | section count | office_oxide (IR count) | `ValueError` |
-| html / csv / tsv / rtf / epub / odt / ods / odp | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` — nothing to refuse |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` — nothing to refuse |
 
 The worksheet count is the raw layer's kind-filtered WORKSHEETS
 (`SheetKind::Worksheet | Macro`): a chartsheet or dialog tab is not a
@@ -378,7 +378,10 @@ kind and office_oxide's content-type check refuses the slideshow package
 (the same `ValueError` the conversion lane raises). The no-geometry row runs
 no engine and answers the same `[None]` on every backend, `anydoc` included
 — nothing is silently fallen back, so nothing is refused; office units
-always report `rotation = 0` and no crop.
+always report `rotation = 0` and no crop. `msg` under `format=None` is the
+row's metering exception: its OLE sniff is bounded at 32 MiB by default on
+both input lanes, while explicit `format="msg"` needs no bytes and takes the
+zero-read door.
 
 Verified edge, disclosed beside the flag (verified against pdf_oxide
 0.3.78): the `rotation_degrees`
@@ -468,7 +471,7 @@ is the worst answer — so there the entry's `format` field marks
 |---|---|
 | pdf | the spatial detector's tables, per-cell boxes in render space |
 | office families | `[]` with `tables_refused: false` (capability statement; the `format` field is the marker) |
-| html / csv / tsv / rtf / epub / odt / ods / odp | `[]` at the one `geometry=None` entry |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg | `[]` at the one `geometry=None` entry |
 
 Three honesty laws ride on the boxes, and one flag:
 
