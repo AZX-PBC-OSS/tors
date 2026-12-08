@@ -63,7 +63,7 @@ What this gate pins, oracle-derived literal by literal:
   equal object.
 - one-call fixed point: the call runs bounded whole-chain rounds
   internally, so a param replacement that deletes a ``/`` capping the
-  userinfo user run (``x://u?pwd=a/b&:pw@h`` — pinned literally) is fully
+  userinfo user run (``x://u&pwd=a/b&:pw@h`` — pinned literally) is fully
   absorbed before the value is returned; a second call is value-equal. The
   chain is capped at the implementation's round budget and fails closed to
   ``***`` if a value is still changing when the cap is reached, so no
@@ -302,6 +302,26 @@ class TestUriUserinfo:
 
     def test_colons_inside_the_password_stay_inside_the_mask(self) -> None:
         assert scrub_log_text("a://u:p:q@h") == "a://u:***@h"
+        assert scrub_log_text("postgresql://user:p@ss:word@host") == "postgresql://user:***@host"
+
+    def test_email_shaped_usernames_and_near_misses(self) -> None:
+        assert (
+            scrub_log_text("postgresql://user@contoso.com:pass@host/db")
+            == "postgresql://user@contoso.com:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://user@tenant:p@ss@host/db")
+            == "postgresql://user@tenant:***@host/db"
+        )
+        # Near-misses: an email-shaped user without a password (`user@host:port`)
+        # or `:`/`@` inside a query/fragment must stay untouched.
+        for text in (
+            "https://user@example.com:443",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
+            "https://example.com?note=mailto:alice@example.com",
+        ):
+            assert scrub_log_text(text) is text, text
 
     def test_scheme_grammar_letters_digits_plus_dot_dash(self) -> None:
         assert scrub_log_text("DB+sql-x.9://u:pw@h") == "DB+sql-x.9://u:***@h"
@@ -331,12 +351,18 @@ class TestUriUserinfo:
         for mark in ("\u093e", "\u24b6"):
             assert scrub_log_text(f"{mark}https://u:pw@h") == f"{mark}https://u:***@h"
 
-    def test_username_cannot_contain_slash_at_or_whitespace(self) -> None:
-        # `/` ends the username before the `:` the mask needs; U+00A0 and
-        # U+001C are `\s` for the chain (Python's `\s` includes the four
-        # file-separator controls U+001C..U+001F, which Rust's
+    def test_username_cannot_contain_authority_terminators_or_whitespace(self) -> None:
+        # `/`, `?`, and `#` end the authority before the `:` the mask needs;
+        # U+00A0 and U+001C are `\s` for the chain (Python's `\s` includes the
+        # four file-separator controls U+001C..U+001F, which Rust's
         # `is_whitespace` does not — both pinned here through the class).
-        for text in ("a://u/v:pw@h", "a://u\u00a0v:pw@h", "a://u\x1cv:pw@h"):
+        for text in (
+            "a://u/v:pw@h",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
+            "a://u\u00a0v:pw@h",
+            "a://u\x1cv:pw@h",
+        ):
             assert scrub_log_text(text) is text, text
 
     def test_password_cannot_contain_whitespace(self) -> None:
@@ -1952,13 +1978,13 @@ class TestHypothesisInvariants:
     def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
         """Cross-rule multi-pass interaction absorbed by one call: the
         first-pass param value eats the ``/`` that was capping the userinfo
-        user run (``u?pwd=a`` stops at the ``/``), so a later internal pass's
-        user class spans the ``***`` and the ``&`` (``u?pwd=***&``) and the
+        user run (``u&pwd=a`` stops at the ``/``), so a later internal pass's
+        user class spans the ``***`` and the ``&`` (``u&pwd=***&``) and the
         userinfo rule fires. The public value is the fixed point: a second
         call returns it unchanged, and the oracle agrees."""
-        text = "x://u?pwd=a/b&:pw@h"
+        text = "x://u&pwd=a/b&:pw@h"
         once = scrub_log_text(text)
-        assert once == "x://u?pwd=***&:***@h"
+        assert once == "x://u&pwd=***&:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -1967,9 +1993,9 @@ class TestHypothesisInvariants:
         # alternative consumes, and only then does the userinfo rule fire:
         # three value-changing rounds before the fixed point. Pinned so a
         # future two-round "optimization" cannot ship a partial redaction.
-        text = "x://u?pwd='a'/b&:pw@h"
+        text = "x://u&pwd='a'/b&:pw@h"
         once = scrub_log_text(text)
-        assert once == "x://u?pwd=***&:***@h"
+        assert once == "x://u&pwd=***&:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -2011,7 +2037,7 @@ class TestHypothesisInvariants:
         # after a two-round budget, so the oracle must not return its partial
         # value or silently iterate beyond the cap.
         monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)
-        assert reference_scrub_log_text("x://u?pwd='a'/b&:pw@h") == "***"
+        assert reference_scrub_log_text("x://u&pwd='a'/b&:pw@h") == "***"
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)

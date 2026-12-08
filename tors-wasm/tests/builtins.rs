@@ -267,13 +267,13 @@ fn log_scrub_returns_the_one_call_fixed_point() {
     // value in one call, and a second call must be value-equal.
     for text in [
         // The param mask deletes the `/` that capped the userinfo user run.
-        "x://u?pwd=a/b&:pw@h",
+        "x://u&pwd=a/b&:pw@h",
         // The quoted conninfo alternative leaves a tail the unquoted one
         // consumes: three value-changing rounds.
-        "x://u?pwd='a'/b&:pw@h",
+        "x://u&pwd='a'/b&:pw@h",
     ] {
         let once = core::scrub_log_text(text, None).expect("the default set");
-        assert_eq!(once, "x://u?pwd=***&:***@h", "{text:?}");
+        assert_eq!(once, "x://u&pwd=***&:***@h", "{text:?}");
         assert_eq!(
             core::scrub_log_text(&once, None).expect("the default set"),
             once,
@@ -309,6 +309,23 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             "postgresql://user:pass@host/path/alice@example.com",
             "postgresql://user:***@host/path/alice@example.com",
         ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user@contoso.com:pass@host/db",
+            "postgresql://user@contoso.com:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user@tenant:p@ss@host/db",
+            "postgresql://user@tenant:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "https://user@example.com:443",
+            "https://user@example.com:443",
+        ),
+        (r#"["uri_userinfo"]"#, "http://a?b:c@d", "http://a?b:c@d"),
+        (r#"["uri_userinfo"]"#, "http://a#b:c@d", "http://a#b:c@d"),
         (
             r#"["uri_userinfo"]"#,
             "pg://u:p\\nDETAIL:x@h')",

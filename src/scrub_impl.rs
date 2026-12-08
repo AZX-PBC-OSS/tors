@@ -1053,10 +1053,11 @@ fn is_escaped_detail_marker(bytes: &[u8], pos: usize, auth_start: usize) -> bool
 /// Mask the password of `scheme://user:password@host` shapes: the scheme
 /// run ending at a `://` (its first char a letter behind a word boundary —
 /// a boundary the run's own `+`/`-`/`.` chars also create), the username
-/// up to the first `:`/`/`/`@`/whitespace, and the password up to the
-/// **last** `@` within the authority component (before `/`, `?`, `#`,
-/// whitespace, or EOF, per RFC 3986 §3.2.1; empty usernames are masked and
-/// empty passwords are left alone).
+/// up to the first `:`/`/`/`?`/`#`/whitespace (`@` is allowed so email-shaped
+/// usernames such as `user@contoso.com:pass@host` mask cleanly), and the
+/// password up to the **last** `@` within the authority component (before `/`,
+/// `?`, `#`, whitespace, or EOF, per RFC 3986 §3.2.1; empty usernames are
+/// masked and empty passwords are left alone).
 ///
 /// Escaped-DETAIL boundary: if an authority-inline repr-escaped PostgreSQL
 /// `DETAIL:` marker (`(?:\\r)?\\n[|+]*DETAIL:`) precedes an `@` within the
@@ -1113,14 +1114,16 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         // Username: up to the first `:` (the separator the mask needs),
-        // `/`, `@`, or whitespace; empty is a real shape.
+        // `/`, `?`, `#`, or whitespace; empty is a real shape and `@` is
+        // permitted so email-shaped usernames (`user@contoso.com:pass@host`)
+        // redact cleanly without crossing into path, query, or fragment.
         let mut colon = None;
         for (idx, c) in text[anchor + 3..].char_indices() {
             if c == ':' {
                 colon = Some(anchor + 3 + idx);
                 break;
             }
-            if is_python_space(c) || c == '/' || c == '@' {
+            if is_python_space(c) || matches!(c, '/' | '?' | '#') {
                 break;
             }
         }
@@ -1985,7 +1988,7 @@ fn run_pass(owned: &mut Option<String>, text: &str, pass: fn(&str) -> Cow<'_, st
 /// round is one complete chain over the current text, so a firing input is
 /// bounded to this many chains' worth of work; the deepest documented
 /// cross-rule interaction needs three value-changing rounds
-/// (`x://u?pwd='a'/b&:pw@h`, pinned in the tests below), and the fast-path
+/// (`x://u&pwd='a'/b&:pw@h`, pinned in the tests below), and the fast-path
 /// lane needs one.
 const MAX_SCRUB_ROUNDS: usize = 32;
 
@@ -2558,16 +2561,33 @@ mod tests {
             "a://u:abc://u2:***@h2"
         );
         assert_eq!(scrub("a://u:p:q@h", RuleSet::ALL), "a://u:***@h");
+        assert_eq!(
+            scrub("postgresql://user:p@ss:word@host", RuleSet::ALL),
+            "postgresql://user:***@host"
+        );
+        // Email-shaped usernames (`@` inside the username before `:`).
+        assert_eq!(
+            scrub("postgresql://user@contoso.com:pass@host/db", RuleSet::ALL),
+            "postgresql://user@contoso.com:***@host/db"
+        );
+        assert_eq!(
+            scrub("postgresql://user@tenant:p@ss@host/db", RuleSet::ALL),
+            "postgresql://user@tenant:***@host/db"
+        );
         assert_eq!(scrub("-st://u:pw@h", RuleSet::ALL), "-st://u:***@h");
-        // No matches: empty password, digit-led run, word char before, or
-        // authority terminator before `@`.
+        // No matches: empty password, digit-led run, word char before,
+        // email-shaped user without password (`user@host:port`), or authority
+        // terminator (`/`, `?`, `#`) before `:` or `@`.
         for text in [
             "postgresql://user:@host/db",
+            "https://user@example.com:443",
             "1st://u:pw@h",
             "0https://u:pw@h",
             "éhttps://u:pw@h",
             "_https://u:pw@h",
             "a://u/v:pw@h",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
             "a://u\u{a0}v:pw@h",
             "a://u\x1cv:pw@h",
             "a://u:pw host",
@@ -3119,13 +3139,13 @@ mod tests {
         // fires; the third pass re-matches the already-`***` password to
         // itself — the fixed point. The public call absorbs every pass, so
         // its first result is already stable.
-        let text = "x://u?pwd=a/b&:pw@h";
+        let text = "x://u&pwd=a/b&:pw@h";
         assert_eq!(
             scrub_log_text_once(text, RuleSet::ALL),
-            "x://u?pwd=***&:pw@h"
+            "x://u&pwd=***&:pw@h"
         );
         let out = scrub_log_text(text, RuleSet::ALL);
-        assert_eq!(out, "x://u?pwd=***&:***@h");
+        assert_eq!(out, "x://u&pwd=***&:***@h");
         assert!(matches!(out, Cow::Owned(_)), "a firing call stays owned");
         assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
     }
@@ -3137,15 +3157,15 @@ mod tests {
         // round, and only then does the userinfo rule fire. Three
         // value-changing rounds, pinned so a future two-round
         // "optimization" cannot silently ship a partially redacted value.
-        let text = "x://u?pwd='a'/b&:pw@h";
+        let text = "x://u&pwd='a'/b&:pw@h";
         assert_eq!(
             scrub_log_text_once(text, RuleSet::ALL),
-            "x://u?pwd=***/b&:pw@h"
+            "x://u&pwd=***/b&:pw@h"
         );
-        let second = scrub_log_text_once("x://u?pwd=***/b&:pw@h", RuleSet::ALL);
-        assert_eq!(second, "x://u?pwd=***&:pw@h");
+        let second = scrub_log_text_once("x://u&pwd=***/b&:pw@h", RuleSet::ALL);
+        assert_eq!(second, "x://u&pwd=***&:pw@h");
         let third = scrub_log_text_once(second.as_ref(), RuleSet::ALL);
-        assert_eq!(third, "x://u?pwd=***&:***@h");
+        assert_eq!(third, "x://u&pwd=***&:***@h");
         let out = scrub_log_text(text, RuleSet::ALL);
         assert_eq!(out, third);
         assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
@@ -3191,7 +3211,7 @@ mod tests {
         // Two rounds of the three-value-changing-round input leave it still
         // changing, so the bounded helper returns the fail-closed value
         // rather than the unstable partial redaction.
-        let text = "x://u?pwd='a'/b&:pw@h";
+        let text = "x://u&pwd='a'/b&:pw@h";
         let capped = scrub_log_text_bounded(text, RuleSet::ALL, 2);
         assert!(matches!(capped, Cow::Owned(_)));
         assert_eq!(capped, FAIL_CLOSED_SCRUB);
@@ -3203,13 +3223,13 @@ mod tests {
         );
         assert_eq!(
             scrub_log_text_bounded(text, RuleSet::ALL, 4),
-            "x://u?pwd=***&:***@h"
+            "x://u&pwd=***&:***@h"
         );
         // The production budget absorbs the same input to its true fixed
         // point, so the fallback is a cap artifact, not a policy on input.
         assert_eq!(
             scrub_log_text_bounded(text, RuleSet::ALL, MAX_SCRUB_ROUNDS),
-            "x://u?pwd=***&:***@h"
+            "x://u&pwd=***&:***@h"
         );
     }
 

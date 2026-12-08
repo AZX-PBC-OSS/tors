@@ -70,13 +70,13 @@ test("scrubLogText returns the one-call fixed point", () => {
   // value-equal, so no caller-side retry loop is needed.
   for (const text of [
     // The param mask deletes the `/` that capped the userinfo user run.
-    "x://u?pwd=a/b&:pw@h",
+    "x://u&pwd=a/b&:pw@h",
     // The quoted conninfo alternative leaves a tail the unquoted one consumes: three
     // value-changing rounds.
-    "x://u?pwd='a'/b&:pw@h",
+    "x://u&pwd='a'/b&:pw@h",
   ]) {
     const once = scrubLogText(text);
-    assert.equal(once, "x://u?pwd=***&:***@h", text);
+    assert.equal(once, "x://u&pwd=***&:***@h", text);
     assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
   }
 });
@@ -87,6 +87,15 @@ test("scrubLogText converges in one call for a single named rule", () => {
   // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
+    [
+      ["uri_userinfo"],
+      "postgresql://user@contoso.com:pass@host/db",
+      "postgresql://user@contoso.com:***@host/db",
+    ],
+    [["uri_userinfo"], "postgresql://user@tenant:p@ss@host/db", "postgresql://user@tenant:***@host/db"],
+    [["uri_userinfo"], "https://user@example.com:443", "https://user@example.com:443"],
+    [["uri_userinfo"], "http://a?b:c@d", "http://a?b:c@d"],
+    [["uri_userinfo"], "http://a#b:c@d", "http://a#b:c@d"],
     [["uri_userinfo"], "pg://u:p\\nDETAIL:x@h')", "pg://u:***\\nDETAIL:x@h')"],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {

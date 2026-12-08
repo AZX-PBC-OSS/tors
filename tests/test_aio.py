@@ -271,14 +271,14 @@ class TestAwaitCorrectness:
         rule over three value-changing rounds) on the FIRST await, and a
         second await is value-equal. No caller-side iteration, and the
         wrapper adds no round of its own."""
-        corner = "x://u?pwd='a'/b&:pw@h"
+        corner = "x://u&pwd='a'/b&:pw@h"
 
         async def run() -> tuple[str, str]:
             first = await tors.aio.scrub_log_text(corner)
             return first, await tors.aio.scrub_log_text(first)
 
         first, second = asyncio.run(run())
-        assert first == "x://u?pwd=***&:***@h"
+        assert first == "x://u&pwd=***&:***@h"
         assert second == first
 
     @pytest.mark.timing

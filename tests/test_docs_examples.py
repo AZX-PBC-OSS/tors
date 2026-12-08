@@ -121,10 +121,10 @@ class TestApiReferenceExamples:
         # docs/api.md's one-call fixed-point contract: the corner needs
         # several internal rounds, but the first returned value is already
         # fully redacted and stable.
-        text = "x://u?pwd=a/b&:pw@h"
-        assert tors.scrub_log_text(text) == "x://u?pwd=***&:***@h"
+        text = "x://u&pwd=a/b&:pw@h"
+        assert tors.scrub_log_text(text) == "x://u&pwd=***&:***@h"
         assert tors.scrub_log_text(tors.scrub_log_text(text)) == (
-            "x://u?pwd=***&:***@h"
+            "x://u&pwd=***&:***@h"
         )
 
     def test_scrub_log_text_auth_headers_bare_scheme_examples(self) -> None:

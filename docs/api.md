@@ -929,8 +929,11 @@ rather than a pattern parameter).
 Eleven names, one closed set:
 
 - `uri_userinfo` — `scheme://user:password@host` becomes
-  `scheme://user:***@host`: scheme and username preserved verbatim, empty
-  username handled, splitting userinfo at the last `@` within the authority
+  `scheme://user:***@host`: scheme and username preserved verbatim (including
+  empty usernames and email-shaped usernames such as
+  `postgresql://user@contoso.com:pass@host/db`), stopping the username scan at
+  `/`, `?`, `#`, or whitespace so query/fragment `:`/`@` cannot be misread as
+  userinfo, and splitting userinfo at the last `@` within the authority
   component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
   containing unencoded `@` are redacted whole without crossing into the path,
   query, or fragment. When an authority-inline repr-escaped PostgreSQL
@@ -1121,7 +1124,7 @@ one another (a password-param replacement can delete a `/` that was capping
 a userinfo user run), so the call repeats the whole chain until a round
 leaves the value unchanged. The bounded iteration is internal to the same
 single detached transform — no binding-side loop, no caller-side loop. The corner
-`x://u?pwd=a/b&:pw@h` comes back as `x://u?pwd=***&:***@h` on the first
+`x://u&pwd=a/b&:pw@h` comes back as `x://u&pwd=***&:***@h` on the first
 call, and scrubbing that result again returns it unchanged. The round count
 is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
@@ -1159,8 +1162,8 @@ tors.scrub_log_text(
 # "GET https://api.internal/v1?sig=sha%3Dabc&api_key=kk123"  (the base rule
 # answers only the shared five; the extended names ride with
 # "uri_query_creds_extended")
-tors.scrub_log_text("x://u?pwd=a/b&:pw@h")
-# "x://u?pwd=***&:***@h"  (one call: the internal rounds claim the password too)
+tors.scrub_log_text("x://u&pwd=a/b&:pw@h")
+# "x://u&pwd=***&:***@h"  (one call: the internal rounds claim the password too)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).

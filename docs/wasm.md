@@ -44,7 +44,7 @@ scrubPii("george@example.com");              // "@example.com~3efaacf93a33"
 `scrubLogText` returns the stable, fully redacted value in one call: the core
 repeats the whole rule chain until a round leaves the text unchanged (at most
 32 rounds), so a cross-rule interaction such as
-`scrubLogText("x://u?pwd=a/b&:pw@h")` returns `"x://u?pwd=***&:***@h"`
+`scrubLogText("x://u&pwd=a/b&:pw@h")` returns `"x://u&pwd=***&:***@h"`
 immediately, and the result never needs reapplying. A value still changing at
 the cap fails closed to `"***"` rather than leaving a partly redacted string.
 Every selection converges the same way — the `"default"` and `"all"` presets

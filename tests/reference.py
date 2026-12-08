@@ -757,7 +757,7 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
     r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)")
+_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
 _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\r)?\\n[|+]*DETAIL:")
 
 #: The password-family parameter names, from the live module's

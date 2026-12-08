@@ -28,7 +28,7 @@ import { refused, test } from "./support.mjs";
 test("docs built-in scrubbers return their documented outputs", () => {
   assert.equal(scrubLogText("GET /login?password=hunter2"), "GET /login?password=***");
   // The cross-rule corner the docs quote: the first call is already the fixed point.
-  assert.equal(scrubLogText("x://u?pwd=a/b&:pw@h"), "x://u?pwd=***&:***@h");
+  assert.equal(scrubLogText("x://u&pwd=a/b&:pw@h"), "x://u&pwd=***&:***@h");
   assert.equal(scrubSecrets("AKIAIOSFODNN7EXAMPLE"), "AKIA~d46f248e6407");
   assert.equal(scrubPii("george@example.com"), "@example.com~3efaacf93a33");
 

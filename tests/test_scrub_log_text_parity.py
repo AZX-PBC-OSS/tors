@@ -13,7 +13,7 @@ extension is pinned against them exactly (
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
-    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s/?#]+)")
+    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
@@ -175,7 +175,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_ESCAPED_RE": (
         r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
-    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)",
+    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -870,6 +870,14 @@ _CORPUS: list[str] = [
     # alternative leaves a tail the unquoted alternative consumes (three).
     "x://u?pwd=a/b&:pw@h",
     "x://u?pwd='a'/b&:pw@h",
+    "x://u&pwd=a/b&:pw@h",
+    "x://u&pwd='a'/b&:pw@h",
+    "postgresql://user@contoso.com:pass@host/db",
+    "postgresql://user@tenant:p@ss@host/db",
+    "postgresql://user:p@ss:word@host",
+    "https://user@example.com:443",
+    "http://a?b:c@d",
+    "http://a#b:c@d",
 ]
 
 # --- generated grids: the combinatorial neighborhoods of each crux -------------------
@@ -1114,8 +1122,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_496
-_RULE_LANE_COUNT = 18  # 12,496 x 18 = 224,928 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_504
+_RULE_LANE_COUNT = 18  # 12,504 x 18 = 225,072 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524

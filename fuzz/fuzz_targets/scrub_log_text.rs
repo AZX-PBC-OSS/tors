@@ -168,12 +168,29 @@ fuzz_target!(|s: &str| {
     // value-changing rounds), and the quoted conninfo alternative whose tail
     // the unquoted alternative then consumes (three).
     assert_eq!(
-        scrub_log_text("x://u?pwd=a/b&:pw@h", RuleSet::ALL).as_ref(),
-        "x://u?pwd=***&:***@h"
+        scrub_log_text("x://u&pwd=a/b&:pw@h", RuleSet::ALL).as_ref(),
+        "x://u&pwd=***&:***@h"
     );
     assert_eq!(
-        scrub_log_text("x://u?pwd='a'/b&:pw@h", RuleSet::ALL).as_ref(),
-        "x://u?pwd=***&:***@h"
+        scrub_log_text("x://u&pwd='a'/b&:pw@h", RuleSet::ALL).as_ref(),
+        "x://u&pwd=***&:***@h"
+    );
+    // Email-shaped usernames and query/fragment near-misses.
+    assert_eq!(
+        scrub_log_text("postgresql://user@contoso.com:pass@host/db", RuleSet::ALL).as_ref(),
+        "postgresql://user@contoso.com:***@host/db"
+    );
+    assert_eq!(
+        scrub_log_text("https://user@example.com:443", RuleSet::ALL).as_ref(),
+        "https://user@example.com:443"
+    );
+    assert_eq!(
+        scrub_log_text("http://a?b:c@d", RuleSet::ALL).as_ref(),
+        "http://a?b:c@d"
+    );
+    assert_eq!(
+        scrub_log_text("http://a#b:c@d", RuleSet::ALL).as_ref(),
+        "http://a#b:c@d"
     );
     // \b demote-mark: an Other_Alphabetic mark before the scheme IS a
     // boundary, so the mask fires (a naive is_alphanumeric check would skip).
