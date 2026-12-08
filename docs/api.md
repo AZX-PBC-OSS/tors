@@ -68,7 +68,10 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
-  `U+FFFD` in the text stays printable under the modes that keep it.
+  `U+FFFD` stays printable under `minimal` / `default_ignorable` / `renderless` /
+  `nfkc_invisible` (and
+  `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
+  character so replacement characters cannot split secrets or identifiers).
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
 `mode=`, a compiled rule spec, or `replace_many*`'s keys, values, patterns, or
@@ -893,8 +896,8 @@ def scrub_log_text(
     text: str,
     rules: Sequence[
         Literal[
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -928,6 +931,20 @@ rather than a pattern parameter).
 
 Eleven names, one closed set:
 
+- `uri_userinfo` — `scheme://user:password@host` becomes
+  `scheme://user:***@host`: scheme and username preserved verbatim (including
+  empty usernames and email-shaped usernames such as
+  `postgresql://user@contoso.com:pass@host/db`), stopping the username scan at
+  `/`, `?`, `#`, or whitespace so query/fragment `:`/`@` cannot be misread as
+  userinfo, and splitting userinfo at the last `@` within the authority
+  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
+  containing unencoded `@` are redacted whole without crossing into the path,
+  query, or fragment. The authority scan ends at `/`, `?`, `#`, or whitespace;
+  when an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
+  (`(?:\\r)?\\n[ \t|+]*DETAIL:`) starts before the authority ends, its start
+  acts as an unconditional fail-closed boundary: the span from `:` up to the
+  marker masks to `***`, leaving the escaped `DETAIL:` run intact for
+  `pg_detail_lines` to drop.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -947,16 +964,7 @@ Eleven names, one closed set:
   > run whose tail matches neither safe delimiter — an unterminated repr
   > (no closing quote), or one with more text behind the quote — scrubs
   > THROUGH END OF LINE: a delimiter miss deletes MORE text, never less of
-  > the secret. Because the deletion takes the whole tail, it can also eat
-  > text a userinfo mask would have needed (`scrub("a://u:p\\nDETAIL:x@h")`
-  > is `"a://u:p"`); run `uri_userinfo` separately when credential removal
-  > must outrank DETAIL parity.
-- `uri_userinfo` — `scheme://user:password@host` becomes
-  `scheme://user:***@host`: scheme and username preserved verbatim, empty
-  username handled, splitting userinfo at the last `@` within the authority
-  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
-  containing unencoded `@` are redacted whole without crossing into the path,
-  query, or fragment.
+  > the secret.
 - `uri_query_creds` — the URI-query anchor of the credential pass over
   the five shared credential names, the grammar shared with
   `libpq_conninfo_creds` below: `[?&]name=value` → `[?&]name=***`.
@@ -1068,13 +1076,42 @@ Eleven names, one closed set:
   is part of `LOG_RULES_ALL`, never the default.
 
 `rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
-order: `pg_detail_lines` → `uri_userinfo` → `auth_headers` →
+order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
 `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
 credential pass → the unified secret pass, each
-rule a whole pass over the current text before the next begins (a DETAIL
-deletion can eat the `@` a userinfo mask anchors on, and `auth_headers`
-must run before `jwt_tokens` so `Authorization: Bearer eyJ…` keeps its
-frame — rule interaction is
+rule a whole pass over the current text before the next begins (`uri_userinfo`
+runs before `pg_detail_lines` with an unconditional fail-closed boundary for
+authority-inline escaped `DETAIL:` markers recognizing the same
+`(?:\\r)?\\n[ \t|+]*DETAIL:` prefix as `pg_detail_lines`, so neither an
+authority-inline password nor a `DETAIL:` payload survives when both appear on
+one line:
+`scrub("pg://u:p\\nDETAIL:x@h')")`,
+`scrub("pg://u:hunter2\\n    +   | DETAIL:x@h')")`,
+`scrub("pg://u:hunter2\\nDETAIL:no-at')")`, and
+`scrub("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')")` all return
+`"pg://u:***')"`; as a deliberate fail-closed trade-off, a pathless
+`host:port` or `@host` glued directly to an escaped `DETAIL:` marker
+over-redacts to `***` —
+`scrub("https://example.com:8080\\nDETAIL:connection refused')")` returns
+`"https://example.com:***')"`. Authority terminators (`/`, `?`, `#`, and
+whitespace) end the authority scan before any later escaped `DETAIL:` marker,
+so masking before a terminator still requires a genuine `@` before that
+terminator (preserving host and port):
+`scrub("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")` returns
+`"pg://u:***@db:5432/app')"`,
+`scrub("pg://u:pw@db?x=1\\nDETAIL:x@h')")` returns `"pg://u:***@db?x=1')"`,
+`scrub("pg://u:pw@db#f\\nDETAIL:x@h')")` returns `"pg://u:***@db#f')"`, and
+`scrub("pg://u:pw@h \\nDETAIL:x@h')")` returns `"pg://u:***@h ')"`. Without
+an `@` before `/`, `?`, `#`, or whitespace, the authority ends at that
+terminator and is not masked by the authority-inline boundary:
+`scrub("https://example.com:8080/api\\nDETAIL:connection refused')")` returns
+`"https://example.com:8080/api')"`,
+`scrub("pg://u:pw/app\\nDETAIL:x@h')")` returns `"pg://u:pw/app')"`,
+`scrub("pg://u:pw?x=1\\nDETAIL:x@h')")` returns `"pg://u:pw?x=1')"`,
+`scrub("pg://u:pw#f\\nDETAIL:x@h')")` returns `"pg://u:pw#f')"`, and
+`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`.
+And `auth_headers` runs before `jwt_tokens` so
+`Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the
 shared five, `uri_query_creds_extended` the same anchor over the extended
@@ -1085,22 +1122,8 @@ anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
 adds `pem_key_truncated`; `rules=[]` applies no rules (the original object for
 surrogate-free input).
 
-> [!WARNING]
-> The default chain can leave a credential fragment by design:
-> `scrub("pg://u:p\\nDETAIL:x@h')")` is `"pg://u:p')"` (the DETAIL deletion
-> eats the `@`, the userinfo mask then has nothing to anchor on, the
-> password `p` survives). The order is the documented contract (the
-> scrub a worker applies to `str(exc)`/`repr(exc)`/rendered tracebacks
-> before any of it reaches a log line, a span, or an exported attribute —
-> the full canonical chain across its message/traceback/span texts); do NOT
-> reorder to "fix" the fragment.
-> Safe pattern when credential removal outranks DETAIL handling: run
-> `uri_userinfo` separately (e.g.
-> `scrub_log_text(text, ["uri_userinfo"])`, which gives
-> `"pg://u:***@h')"` here) — trading the DETAIL deletion for the mask,
-> deliberately and visibly at the call site.
->
-> A second documented seam: a digit-leading scheme defeats the
+> [!NOTE]
+> A digit-leading scheme defeats the
 > userinfo anchor everywhere in the family — `scrub_log_text`,
 > `scrub_log_text(text, ["uri_userinfo"])`, and `scrub_pii` all leave
 > `1postgres://user:pass@host` whole (the shared scheme anchor is
@@ -1129,7 +1152,7 @@ one another (a password-param replacement can delete a `/` that was capping
 a userinfo user run), so the call repeats the whole chain until a round
 leaves the value unchanged. The bounded iteration is internal to the same
 single detached transform — no binding-side loop, no caller-side loop. The corner
-`x://u?pwd=a/b&:pw@h` comes back as `x://u?pwd=***&:***@h` on the first
+`x://u&pwd=a/b&:pw@h` comes back as `x://u&pwd=***&:***@h` on the first
 call, and scrubbing that result again returns it unchanged. The round count
 is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
@@ -1167,8 +1190,8 @@ tors.scrub_log_text(
 # "GET https://api.internal/v1?sig=sha%3Dabc&api_key=kk123"  (the base rule
 # answers only the shared five; the extended names ride with
 # "uri_query_creds_extended")
-tors.scrub_log_text("x://u?pwd=a/b&:pw@h")
-# "x://u?pwd=***&:***@h"  (one call: the internal rounds claim the password too)
+tors.scrub_log_text("x://u&pwd=a/b&:pw@h")
+# "x://u&pwd=***&:***@h"  (one call: the internal rounds claim the password too)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -1596,15 +1619,19 @@ Six modes, each a fixed table or transformation, no configuration:
   per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
   ideographic full stop `U+3002` to `.`. This is the mode that folds
   widths and compatibility forms onto their canonical spellings.
-- `nfkc_renderless` — the combined mode: drop everything that renders
-  nothing (`renderless`'s set), then apply per-scalar NFKC and drop any
+- `nfkc_renderless` — the combined evasion fold: drop everything that renders
+  nothing (`renderless`'s set) **and literal `U+FFFD`** (so replacement
+  characters injected by attackers or lossy upstream decoders cannot split
+  identifiers or secrets; `renderless`, `nfkc_invisible`, `has_visible_ink`,
+  `strip_invisible`, and `strip_controls` keep literal `U+FFFD` strictly
+  UCD-printable), then apply per-scalar NFKC and drop any
   renderless scalar an expansion produces, fold the Turkish dotted and
   dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (with `fold_fullstop`)
   map `U+3002` to `.`. Printable NFKC expansions survive (`ﬁ` folds to
   `fi`); a non-printable separator such as `U+00A0` is dropped exactly as
   `renderless` drops it. This is the one mode that folds every
-  renderless evasion together with the compatibility and case-outlier
-  lookalikes in a single pass.
+  renderless evasion together with literal `U+FFFD`, compatibility, and
+  case-outlier lookalikes in a single pass.
 - `renderless`, `default_ignorable`, `minimal` — the three
   `strip_invisible` modes, with the offset map.
 - `ascii_printable` — keep only ASCII `0x20..=0x7E`, dropping every

@@ -70,13 +70,13 @@ test("scrubLogText returns the one-call fixed point", () => {
   // value-equal, so no caller-side retry loop is needed.
   for (const text of [
     // The param mask deletes the `/` that capped the userinfo user run.
-    "x://u?pwd=a/b&:pw@h",
+    "x://u&pwd=a/b&:pw@h",
     // The quoted conninfo alternative leaves a tail the unquoted one consumes: three
     // value-changing rounds.
-    "x://u?pwd='a'/b&:pw@h",
+    "x://u&pwd='a'/b&:pw@h",
   ]) {
     const once = scrubLogText(text);
-    assert.equal(once, "x://u?pwd=***&:***@h", text);
+    assert.equal(once, "x://u&pwd=***&:***@h", text);
     assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
   }
 });
@@ -87,12 +87,46 @@ test("scrubLogText converges in one call for a single named rule", () => {
   // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
+    [
+      ["uri_userinfo"],
+      "postgresql://user@contoso.com:pass@host/db",
+      "postgresql://user@contoso.com:***@host/db",
+    ],
+    [["uri_userinfo"], "postgresql://user@tenant:p@ss@host/db", "postgresql://user@tenant:***@host/db"],
+    [["uri_userinfo"], "https://user@example.com:443", "https://user@example.com:443"],
+    [["uri_userinfo"], "http://a?b:c@d", "http://a?b:c@d"],
+    [["uri_userinfo"], "http://a#b:c@d", "http://a#b:c@d"],
+    [["uri_userinfo"], "pg://u:p\\nDETAIL:x@h')", "pg://u:***\\nDETAIL:x@h')"],
+    [
+      ["uri_userinfo"],
+      "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+      "pg://u:***\\n    +   | DETAIL:x@h')",
+    ],
+    [["uri_userinfo"], "pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***\\nDETAIL:no-at')"],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
     const once = scrubLogText(text, rules);
     assert.equal(once, expected, name);
     assert.equal(scrubLogText(once, rules), once, `${name} is stable on a second call`);
+  }
+
+  for (const [text, expected] of [
+    ["pg://u:p\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\n    +   | DETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\n\t| DETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***')"],
+    ["pg://u:foo\\r\\r\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"],
+    ["pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"],
+    ["pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***')"],
+    ["pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***@db:5432/app')"],
+    ["https://example.com:8080\\nDETAIL:connection refused')", "https://example.com:***')"],
+    ["https://example.com:8080/api\\nDETAIL:connection refused')", "https://example.com:8080/api')"],
+  ]) {
+    const once = scrubLogText(text);
+    assert.equal(once, expected, text);
+    assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
   }
 });
 
@@ -737,7 +771,7 @@ test("NFKC expansions before a lone surrogate preserve its mask and source offse
   }
 });
 
-test("a literal U+FFFD in the caller's text stays printable", () => {
+test("a literal U+FFFD stays printable under table modes and drops under nfkc_renderless", () => {
   const literal = `a${REPLACEMENT}b`;
   assert.equal(hasVisibleInk(REPLACEMENT), true);
   assert.equal(stripInvisible(literal), literal);
@@ -745,6 +779,11 @@ test("a literal U+FFFD in the caller's text stays printable", () => {
   assert.equal(foldWithOffsets(literal, "renderless").text, literal);
   assert.equal(foldWithOffsets(literal, "renderless").origins, null);
   assert.equal(scrubLogText(literal), literal);
+
+  const folded = foldWithOffsets(literal, "nfkc_renderless");
+  assert.equal(folded.text, "ab");
+  assert.deepEqual(folded.origins, [0, 2]);
+  assert.deepEqual(unfoldSpans(folded, [[0, 2]]), [[0, 3]]);
 });
 
 test("report spans index the caller's string when lone surrogates precede the match", () => {

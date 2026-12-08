@@ -38,14 +38,18 @@
 //!   then applies per-scalar Unicode 16.0.0 NFKC, optionally mapping the
 //!   ideographic full stop `U+3002` to `.` so a fullwidth sentence end folds
 //!   to the ASCII one a regex-shaped detector expects.
-//! - `nfkc_renderless` (behind the `fold` feature) is the combined mode: it
-//!   drops every renderless scalar, then applies per-scalar NFKC and drops
-//!   any renderless scalar an expansion produces, maps the Turkish dotted
-//!   and dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (like
+//! - `nfkc_renderless` (behind the `fold` feature) is the combined evasion
+//!   fold: it drops every renderless scalar **and literal `U+FFFD`** (so
+//!   replacement characters inserted by attackers or lossy upstream decoders
+//!   cannot split identifiers or secrets), then applies per-scalar NFKC and
+//!   drops any renderless scalar an expansion produces, maps the Turkish
+//!   dotted and dotless I (`U+0130`, `U+0131`) to ASCII `i`, and (like
 //!   `nfkc_invisible`) optionally folds the ideographic full stop. Every
 //!   non-printable separator is dropped exactly as `renderless` drops it
 //!   (`U+00A0` included), while printable NFKC expansions (`ﬁ` -> `fi`)
-//!   survive whole.
+//!   survive whole. Literal `U+FFFD` stays UCD-printable in `renderless`,
+//!   `nfkc_invisible`, `has_visible_ink`, `strip_invisible`, and
+//!   `strip_controls`.
 //!
 //! # Tables
 //!
@@ -299,10 +303,10 @@ pub enum Mode {
     /// one that carries the `unicode-normalization` dependency.
     #[cfg(feature = "fold")]
     NfkcInvisible,
-    /// Drop every renderless scalar, then per-scalar NFKC (dropping any
-    /// renderless expansion), folding the Turkish dotted/dotless I to ASCII
-    /// `i` and optionally the ideographic full stop. Compiled only under the
-    /// `fold` feature, like [`Mode::NfkcInvisible`].
+    /// Drop every renderless scalar and literal `U+FFFD`, then per-scalar NFKC
+    /// (dropping any renderless expansion), folding the Turkish dotted/dotless
+    /// I to ASCII `i` and optionally the ideographic full stop. Compiled only
+    /// under the `fold` feature, like [`Mode::NfkcInvisible`].
     #[cfg(feature = "fold")]
     NfkcRenderless,
 }
@@ -619,8 +623,9 @@ fn fold_table<'a>(
 enum NfkcRules {
     /// `nfkc_invisible`: drop the `minimal` set from the input only.
     Invisible,
-    /// `nfkc_renderless`: drop every renderless scalar from the input and
-    /// from each expansion, and fold the Turkish dotted/dotless I to `i`.
+    /// `nfkc_renderless`: drop every renderless scalar and literal `U+FFFD`
+    /// from the input and from each expansion, and fold the Turkish
+    /// dotted/dotless I to `i`.
     Renderless,
 }
 
@@ -639,12 +644,14 @@ impl NfkcRules {
     }
 
     /// Whether the mode drops `c` on input. `masked` marks a position whose
-    /// original scalar was a lone surrogate; only the renderless rule set
-    /// reasons from printability and so consults it.
+    /// original scalar was a lone surrogate; `NfkcRules::Renderless` also
+    /// drops literal `U+FFFD` so replacement characters cannot split tokens
+    /// during evasion-resistant folding (while table-only `renderless` keeps
+    /// literal `U+FFFD` strictly UCD-printable).
     fn drops(self, c: char, masked: bool) -> bool {
         match self {
             NfkcRules::Invisible => is_minimal(c),
-            NfkcRules::Renderless => is_renderless(c, masked),
+            NfkcRules::Renderless => c == '\u{FFFD}' || is_renderless(c, masked),
         }
     }
 
@@ -1388,6 +1395,33 @@ mod tests {
         }
 
         #[test]
+        fn drops_literal_replacement_char_with_exact_origins() {
+            let folded = fold_with_offsets(
+                "pass\u{FFFD}word_hash",
+                Mode::NfkcRenderless,
+                false,
+                None,
+                true,
+            )
+            .expect("uncapped fold");
+            assert_eq!(folded.text, "password_hash");
+            assert_eq!(
+                folded.origins.expect("offsets requested"),
+                vec![0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            );
+            assert_eq!(folded.chars, 13);
+            // Table-only `renderless` and `nfkc_invisible` keep literal U+FFFD.
+            assert_eq!(
+                fold("pass\u{FFFD}word_hash", Mode::Strip(StripMode::Renderless)),
+                "pass\u{FFFD}word_hash"
+            );
+            assert_eq!(
+                fold("pass\u{FFFD}word_hash", Mode::NfkcInvisible),
+                "pass\u{FFFD}word_hash"
+            );
+        }
+
+        #[test]
         fn only_the_nfkc_modes_accept_fold_fullstop() {
             assert!(Mode::NfkcRenderless.folds_fullstop());
             assert!(fold_with_offsets("x", Mode::NfkcRenderless, true, None, false).is_ok());
@@ -1515,7 +1549,9 @@ mod tests {
             assert_eq!(folded.text, "ab");
             assert_eq!(folded.origins.expect("offsets requested"), vec![0, 2]);
 
-            // Unmasked, the literal replacement is printable and survives.
+            // Unmasked, `nfkc_renderless` still drops literal U+FFFD as an
+            // evasion-fold character while preserving exact source offsets;
+            // table-only `renderless` keeps literal U+FFFD printable.
             let folded = fold_with_offsets_masked(
                 "a\u{FFFD}b",
                 Mode::NfkcRenderless,
@@ -1525,9 +1561,22 @@ mod tests {
                 &[],
             )
             .expect("uncapped fold");
-            assert_eq!(folded.text, "a\u{FFFD}b");
-            assert!(matches!(folded.text, Cow::Borrowed(_)));
-            assert_eq!(folded.origins, None);
+            assert_eq!(folded.text, "ab");
+            assert!(matches!(folded.text, Cow::Owned(_)));
+            assert_eq!(folded.origins.expect("offsets requested"), vec![0, 2]);
+
+            let table_literal = fold_with_offsets_masked(
+                "a\u{FFFD}b",
+                Mode::Strip(StripMode::Renderless),
+                false,
+                None,
+                true,
+                &[],
+            )
+            .expect("uncapped fold");
+            assert_eq!(table_literal.text, "a\u{FFFD}b");
+            assert!(matches!(table_literal.text, Cow::Borrowed(_)));
+            assert_eq!(table_literal.origins, None);
         }
     }
 }

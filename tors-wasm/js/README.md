@@ -81,8 +81,9 @@ foldFullstop?)` bounds the folded output; `hasVisibleInk` and `stripInvisible` c
 The six modes are `"ascii_printable"` (the default), `"renderless"`,
 `"default_ignorable"`, `"minimal"`, and the two NFKC modes that defeat lookalike
 evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin `K`, long-s `ſ`) and
-`"nfkc_renderless"` (the same plus Turkish dotted/dotless I and every renderless
-scalar). A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
+`"nfkc_renderless"` (the same plus Turkish dotted/dotless I, every renderless
+scalar, and literal `U+FFFD` so replacement characters cannot split tokens).
+A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
 the whole source scalar and never onto a lone surrogate:
 
 ```ts

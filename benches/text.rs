@@ -318,7 +318,7 @@ fn bench_scrub_log_text(c: &mut Criterion) {
     // leg pays four whole chains per unit where the corpus above pays two.
     // The dedicated leg exists so a round-count regression shows up as a
     // wall movement here rather than as a hidden multiplier everywhere.
-    let adversarial = "x://u?pwd='a'/b&:pw@h\n".repeat(1024);
+    let adversarial = "x://u&pwd='a'/b&:pw@h\n".repeat(1024);
     group.throughput(Throughput::Bytes(adversarial.len() as u64));
     group.bench_with_input(
         BenchmarkId::new("convergence-corner", format!("{}B", adversarial.len())),

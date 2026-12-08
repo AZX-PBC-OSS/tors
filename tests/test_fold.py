@@ -12,8 +12,8 @@ What this gate pins:
   space kept), ``ascii_printable`` keeps only ``0x20..=0x7E``,
   ``nfkc_invisible`` drops ``minimal`` then applies per-scalar NFKC with the
   ideographic full stop optionally folded to ``.``, and ``nfkc_renderless``
-  drops ``renderless``'s whole set before the same per-scalar NFKC, folding
-  the Turkish dotted/dotless I to ``i`` as well.
+  drops ``renderless``'s whole set plus literal ``U+FFFD`` before the same
+  per-scalar NFKC, folding the Turkish dotted/dotless I to ``i`` as well.
 - ``renderless``'s printable half differentially against CPython's
   ``str.isprintable()`` across the BMP and astral samples: the crate's table
   is pinned at Unicode 16.0.0, so on an interpreter at that UCD the agreement
@@ -33,7 +33,10 @@ What this gate pins:
   lone surrogates (legal, but not UTF-8-encodable) is neutralized 1:1 to
   ``U+FFFD`` at the FFI boundary and classified non-printable, matching the
   original string's own classification (a lone surrogate's
-  ``str.isprintable()`` is ``False``; a literal ``U+FFFD`` stays printable).
+  ``str.isprintable()`` is ``False``; a literal ``U+FFFD`` stays printable in
+  ``renderless``, ``nfkc_invisible``, ``has_visible_ink``, and
+  ``strip_invisible``, while ``nfkc_renderless`` drops literal ``U+FFFD``
+  intentionally as part of its evasion fold).
 """
 
 from __future__ import annotations
@@ -840,18 +843,25 @@ class TestLoneSurrogates:
 
     def test_multibyte_text_and_literal_replacement_keep_distinct_source_indices(self) -> None:
         # Character indices, not UTF-8 byte offsets: two multibyte scalars
-        # precede a masked high surrogate, a printable literal replacement,
-        # and a masked low surrogate. Only the two surrogate positions drop.
+        # precede a masked high surrogate, a literal replacement, and a masked
+        # low surrogate. Table-only `renderless` drops only the two surrogate
+        # positions; `nfkc_renderless` also drops literal `U+FFFD`.
         text = f"é😀{_HIGH_SURROGATE}\ufffd{_LOW_SURROGATE}z"
         for mode in ("minimal", "default_ignorable", "nfkc_invisible"):
             folded = tors.fold_with_offsets(text, mode=mode)
             assert folded.text == "é😀\ufffd\ufffd\ufffdz", mode
             assert folded.origins == [0, 1, 2, 3, 4, 5], mode
-        for mode in ("renderless", "nfkc_renderless"):
-            folded = tors.fold_with_offsets(text, mode=mode)
-            assert folded.text == "é😀\ufffdz", mode
-            assert folded.origins == [0, 1, 3, 5], mode
-            assert tors.unfold_spans(folded, [(2, 3), (3, 4)]) == [(3, 4), (5, 6)], mode
+
+        renderless_folded = tors.fold_with_offsets(text, mode="renderless")
+        assert renderless_folded.text == "é😀\ufffdz"
+        assert renderless_folded.origins == [0, 1, 3, 5]
+        assert tors.unfold_spans(renderless_folded, [(2, 3), (3, 4)]) == [(3, 4), (5, 6)]
+
+        nfkc_renderless_folded = tors.fold_with_offsets(text, mode="nfkc_renderless")
+        assert nfkc_renderless_folded.text == "é😀z"
+        assert nfkc_renderless_folded.origins == [0, 1, 5]
+        assert tors.unfold_spans(nfkc_renderless_folded, [(2, 3)]) == [(5, 6)]
+
         assert tors.strip_invisible(text, mode="renderless") == "é😀\ufffdz"
         ascii_folded = tors.fold_with_offsets(text, mode="ascii_printable")
         assert ascii_folded.text == "z"
@@ -860,7 +870,8 @@ class TestLoneSurrogates:
     def test_earlier_drops_and_nfkc_expansions_do_not_shift_the_surrogate_mask(self) -> None:
         # The first drop precedes the surrogates, and both ligatures expand to
         # two output characters under NFKC. Neither rewrite may advance the
-        # positional mask or misattribute the printable literal U+FFFD.
+        # positional mask or misattribute the printable literal U+FFFD in
+        # table-only `renderless`; `nfkc_renderless` drops literal U+FFFD too.
         text = "\u200b\ufb01\ud800\ufffd\udc00\ufb01"
 
         invisible = tors.fold_with_offsets(text, mode="nfkc_invisible")
@@ -868,13 +879,26 @@ class TestLoneSurrogates:
         assert invisible.origins == [1, 1, 2, 3, 4, 5, 5]
 
         renderless = tors.fold_with_offsets(text, mode="nfkc_renderless")
-        assert renderless.text == "fi\ufffdfi"
-        assert renderless.origins == [1, 1, 3, 5, 5]
+        assert renderless.text == "fifi"
+        assert renderless.origins == [1, 1, 5, 5]
 
         table = tors.fold_with_offsets(text, mode="renderless")
         assert table.text == "\ufb01\ufffd\ufb01"
         assert table.origins == [1, 3, 5]
         assert tors.strip_invisible(text, mode="renderless") == table.text
+
+    def test_nfkc_renderless_drops_literal_replacement_char_with_exact_unfold_spans(self) -> None:
+        source = "pass\ufffdword_hash"
+        folded = tors.fold_with_offsets(source, mode="nfkc_renderless")
+        assert folded.text == "password_hash"
+        assert folded.origins == [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        assert tors.unfold_spans(folded, [(0, 13), (0, 8), (4, 13)]) == [(0, 14), (0, 9), (5, 14)]
+        assert source[0:14] == "pass\ufffdword_hash"
+        assert source[0:9] == "pass\ufffdword"
+        assert source[5:14] == "word_hash"
+        # Table-only `renderless` and `nfkc_invisible` keep literal U+FFFD.
+        assert tors.fold_with_offsets(source, mode="renderless").text is source
+        assert tors.fold_with_offsets(source, mode="nfkc_invisible").text is source
 
     def test_max_chars_applies_after_one_to_one_neutralization(self) -> None:
         text = f"a{_HIGH_SURROGATE}b"
@@ -984,6 +1008,7 @@ _ALPHABET = [
     "\u017f",
     "\u212a",
     "\ufb01",
+    "\ufffd",
 ]
 _TEXT = st.text(alphabet=st.sampled_from(_ALPHABET), max_size=40)
 
@@ -1049,18 +1074,18 @@ class TestFoldConsistency:
     def test_nfkc_renderless_offsets_match_an_independent_per_scalar_fold(
         self, text: str
     ) -> None:
-        """The combined mode is ``renderless``'s drop set composed with
-        ``nfkc_invisible``'s per-scalar NFKC, plus the Turkish I outliers.
-        ``renderless`` is the crate's separately pinned classification of
-        "renders nothing", so it is the oracle that keeps the two rules from
-        drifting apart."""
+        """The combined mode drops ``renderless``'s whole set plus literal
+        ``U+FFFD``, then applies ``nfkc_invisible``'s per-scalar NFKC and folds
+        the Turkish I outliers. ``renderless`` is the crate's separately pinned
+        classification of "renders nothing", so composing it with the explicit
+        ``U+FFFD`` drop keeps the two rules from drifting apart."""
         expected_text_parts: list[str] = []
         expected_origins: list[int] = []
         for index, ch in enumerate(text):
-            if tors.strip_invisible(ch, mode="renderless") == "":
+            if ch == "\ufffd" or tors.strip_invisible(ch, mode="renderless") == "":
                 continue
             for expanded in unicodedata.normalize("NFKC", ch):
-                if tors.strip_invisible(expanded, mode="renderless") == "":
+                if expanded == "\ufffd" or tors.strip_invisible(expanded, mode="renderless") == "":
                     continue
                 if expanded in ("\u0130", "\u0131"):
                     expanded = "i"

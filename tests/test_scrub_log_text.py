@@ -48,12 +48,13 @@ What this gate pins, oracle-derived literal by literal:
 - secret_tokens / pem_key_truncated: the high-precision secret grammars
   (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
-- canonical order: the rules apply pg_detail_lines -> uri_userinfo ->
+- canonical order: the rules apply uri_userinfo -> pg_detail_lines ->
   auth_headers -> oauth_tokens -> jwt_tokens -> presigned_url_sigs -> the
   conninfo pass -> the unified secret pass, each rule a whole pass before
   the next; the order is a
-  contract (a DETAIL deletion can eat the ``@`` a userinfo mask would have
-  needed — pinned), duplicates dedupe, caller order is irrelevant.
+  contract (``uri_userinfo`` runs before ``pg_detail_lines`` with a
+  fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
+  payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (ten rules); ``LOG_RULES_ALL``
   adds ``pem_key_truncated``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
@@ -62,7 +63,7 @@ What this gate pins, oracle-derived literal by literal:
   equal object.
 - one-call fixed point: the call runs bounded whole-chain rounds
   internally, so a param replacement that deletes a ``/`` capping the
-  userinfo user run (``x://u?pwd=a/b&:pw@h`` — pinned literally) is fully
+  userinfo user run (``x://u&pwd=a/b&:pw@h`` — pinned literally) is fully
   absorbed before the value is returned; a second call is value-equal. The
   chain is capped at the implementation's round budget and fails closed to
   ``***`` if a value is still changing when the cap is reached, so no
@@ -76,6 +77,7 @@ import collections.abc
 import itertools
 import json
 import re
+import traceback
 
 import pytest
 from hypothesis import example, given, settings
@@ -208,6 +210,31 @@ class TestPgDetailEscaped:
         assert scrub_log_text("||DETAIL: v") == ""
         assert scrub_log_text("  | ExceptionGroup: x\n") == "  | ExceptionGroup: x\n"
 
+    def test_real_exception_group_traceback_scrubs_detail_lines(self) -> None:
+        # Independent anchor against live CPython `traceback.format_exception`
+        # rendering for nested `ExceptionGroup`s (both real-newline lines and
+        # `repr()`-flattened summaries).
+        inner = ExceptionGroup(
+            "inner",
+            [RuntimeError("duplicate key\nDETAIL:  Key (email)=(alice@example.com) exists.")],
+        )
+        outer = ExceptionGroup("outer", [inner])
+        rendered = "".join(traceback.format_exception(outer))
+        assert "DETAIL:" in rendered
+        assert "alice@example.com" in rendered
+        scrubbed = scrub_log_text(rendered)
+        assert "DETAIL:" not in scrubbed
+        assert "alice@example.com" not in scrubbed
+        assert "duplicate key" in scrubbed
+        assert scrubbed == reference_scrub_log_text(rendered)
+        # Also verify `repr(outer)` flattens and scrubs cleanly.
+        flattened = repr(outer)
+        assert "alice@example.com" in flattened
+        scrubbed_repr = scrub_log_text(flattened)
+        assert "alice@example.com" not in scrubbed_repr
+        assert "DETAIL:" not in scrubbed_repr
+        assert scrubbed_repr == reference_scrub_log_text(flattened)
+
     def test_no_terminator_is_fail_closed_through_end_of_line(self) -> None:
         # Fail-closed leg: a delimiter miss (no closing quote, no trailing
         # escaped newline) scrubs through end of line — a lookahead miss must
@@ -301,6 +328,26 @@ class TestUriUserinfo:
 
     def test_colons_inside_the_password_stay_inside_the_mask(self) -> None:
         assert scrub_log_text("a://u:p:q@h") == "a://u:***@h"
+        assert scrub_log_text("postgresql://user:p@ss:word@host") == "postgresql://user:***@host"
+
+    def test_email_shaped_usernames_and_near_misses(self) -> None:
+        assert (
+            scrub_log_text("postgresql://user@contoso.com:pass@host/db")
+            == "postgresql://user@contoso.com:***@host/db"
+        )
+        assert (
+            scrub_log_text("postgresql://user@tenant:p@ss@host/db")
+            == "postgresql://user@tenant:***@host/db"
+        )
+        # Near-misses: an email-shaped user without a password (`user@host:port`)
+        # or `:`/`@` inside a query/fragment must stay untouched.
+        for text in (
+            "https://user@example.com:443",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
+            "https://example.com?note=mailto:alice@example.com",
+        ):
+            assert scrub_log_text(text) is text, text
 
     def test_scheme_grammar_letters_digits_plus_dot_dash(self) -> None:
         assert scrub_log_text("DB+sql-x.9://u:pw@h") == "DB+sql-x.9://u:***@h"
@@ -330,12 +377,18 @@ class TestUriUserinfo:
         for mark in ("\u093e", "\u24b6"):
             assert scrub_log_text(f"{mark}https://u:pw@h") == f"{mark}https://u:***@h"
 
-    def test_username_cannot_contain_slash_at_or_whitespace(self) -> None:
-        # `/` ends the username before the `:` the mask needs; U+00A0 and
-        # U+001C are `\s` for the chain (Python's `\s` includes the four
-        # file-separator controls U+001C..U+001F, which Rust's
+    def test_username_cannot_contain_authority_terminators_or_whitespace(self) -> None:
+        # `/`, `?`, and `#` end the authority before the `:` the mask needs;
+        # U+00A0 and U+001C are `\s` for the chain (Python's `\s` includes the
+        # four file-separator controls U+001C..U+001F, which Rust's
         # `is_whitespace` does not — both pinned here through the class).
-        for text in ("a://u/v:pw@h", "a://u\u00a0v:pw@h", "a://u\x1cv:pw@h"):
+        for text in (
+            "a://u/v:pw@h",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
+            "a://u\u00a0v:pw@h",
+            "a://u\x1cv:pw@h",
+        ):
             assert scrub_log_text(text) is text, text
 
     def test_password_cannot_contain_whitespace(self) -> None:
@@ -1108,8 +1161,8 @@ class TestDefaultRuleSet:
 
     def test_the_default_tuple_is_the_ten_high_precision_rules(self) -> None:
         assert LOG_RULES_DEFAULT == (
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -1499,26 +1552,151 @@ class TestCanonicalOrder:
             == "scheme://user:pa?password=***"
         )
 
-    def test_detail_deletion_can_eat_the_at_a_userinfo_mask_needs(self) -> None:
-        # THE order pin: the escaped DETAIL run terminates at the quote
-        # after `@h`, deleting through the `@`; with the full chain the
-        # userinfo rule then has no `@` to anchor on and the password `p`
-        # survives (the chain's own shape, pinned); with uri_userinfo alone
-        # the whole password (escaped DETAIL text included) is masked.
-        text = "pg://u:p\\nDETAIL:x@h')"
-        assert scrub_log_text(text) == "pg://u:p')"
-        assert scrub_log_text(text, URI_USER) == "pg://u:***@h')"
-        assert scrub_log_text(text, PG) == "pg://u:p')"
+    @pytest.mark.parametrize(
+        ("text", "want_full", "want_userinfo_only"),
+        [
+            (
+                "pg://u:p\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:p\\r\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\r\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:p\\n||+DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n||+DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n    +   | DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\n\t| DETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\n\t| DETAIL:x@h')",
+            ),
+            (
+                "pg://u:hunter2\\nDETAIL:no-at')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:no-at')",
+            ),
+            (
+                "pg://u:foo\\r\\r\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\r\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:email=a@b,ssn=123')",
+            ),
+            (
+                "pg://u:p@ss\\nDETAIL:x@h')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***')",
+                "pg://u:***\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            (
+                "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+                "pg://u:***@db:5432/app')",
+                "pg://u:***@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+            ),
+            # Deliberately fail-closed on pathless `host:port` glued directly to
+            # an escaped `DETAIL:` marker; path `/` ends authority before the
+            # marker and preserves host and port.
+            (
+                "https://example.com:8080\\nDETAIL:connection refused')",
+                "https://example.com:***')",
+                "https://example.com:***\\nDETAIL:connection refused')",
+            ),
+            (
+                "https://example.com:8080/api\\nDETAIL:connection refused')",
+                "https://example.com:8080/api')",
+                "https://example.com:8080/api\\nDETAIL:connection refused')",
+            ),
+            # Authority terminators (`/`, `?`, `#`, whitespace) end the
+            # authority scan before any escaped `DETAIL:` marker: genuine `@`
+            # before the terminator masks userinfo and preserves host/port;
+            # without `@`, the authority ends cleanly at the terminator.
+            (
+                "pg://u:pw@db?x=1\\nDETAIL:x@h')",
+                "pg://u:***@db?x=1')",
+                "pg://u:***@db?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@db#f\\nDETAIL:x@h')",
+                "pg://u:***@db#f')",
+                "pg://u:***@db#f\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw@h \\nDETAIL:x@h')",
+                "pg://u:***@h ')",
+                "pg://u:***@h \\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw/app\\nDETAIL:x@h')",
+                "pg://u:pw/app')",
+                "pg://u:pw/app\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+                "pg://u:pw?x=1')",
+                "pg://u:pw?x=1\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:pw#f\\nDETAIL:x@h')",
+                "pg://u:pw#f')",
+                "pg://u:pw#f\\nDETAIL:x@h')",
+            ),
+            (
+                "pg://u:s3cret \\nDETAIL:x@h')",
+                "pg://u:s3cret ')",
+                "pg://u:s3cret \\nDETAIL:x@h')",
+            ),
+            (
+                "https://example.com:8080 \\nDETAIL:connection refused')",
+                "https://example.com:8080 ')",
+                "https://example.com:8080 \\nDETAIL:connection refused')",
+            ),
+            (
+                "a://u:p\\nDETAIL:x@h",
+                "a://u:***",
+                "a://u:***\\nDETAIL:x@h",
+            ),
+        ],
+    )
+    def test_userinfo_runs_before_detail_with_fail_closed_escaped_detail_boundary(
+        self, text: str, want_full: str, want_userinfo_only: str
+    ) -> None:
+        # `uri_userinfo` runs before `pg_detail_lines` and treats any
+        # authority-inline escaped `DETAIL:` marker (sharing `pg_detail_lines`'
+        # full gutter grammar) as an unconditional fail-closed boundary, masking
+        # the password span while leaving the marker intact for `pg_detail_lines`
+        # to drop.
+        full = scrub_log_text(text)
+        assert full == want_full
+        assert scrub_log_text(full) == full
 
-    def test_escaped_detail_fail_closed_eats_the_password_before_userinfo_sees_it(self) -> None:
-        # Rule-order interaction: the fail-closed DETAIL deletion scrubs the
-        # unterminated run through end of line — the tail (including the
-        # userinfo password) is already gone when the userinfo rule runs, so
-        # nothing is left for it to mask.
-        text = "a://u:p\\nDETAIL:x@h"
-        assert scrub_log_text(text) == "a://u:p"
-        assert scrub_log_text(text, URI_USER) == "a://u:***@h"
-        assert scrub_log_text(text, PG) == "a://u:p"
+        pair = scrub_log_text(text, ["uri_userinfo", "pg_detail_lines"])
+        assert pair == want_full
+        assert scrub_log_text(pair, ["uri_userinfo", "pg_detail_lines"]) == pair
+
+        uinfo = scrub_log_text(text, URI_USER)
+        assert uinfo == want_userinfo_only
+        assert scrub_log_text(uinfo, URI_USER) == uinfo
+
+    def test_pg_detail_lines_alone_leaves_userinfo_untouched(self) -> None:
+        assert scrub_log_text("pg://u:p\\nDETAIL:x@h')", PG) == "pg://u:p')"
+        assert scrub_log_text("a://u:p\\nDETAIL:x@h", PG) == "a://u:p"
 
 
 class TestRulesParameter:
@@ -1550,7 +1728,7 @@ class TestRulesParameter:
         with pytest.raises(ValueError) as excinfo:
             scrub_log_text("x", ["pg_detail_lines", "uri_creds"])
         assert str(excinfo.value) == (
-            "rules must be one of ('pg_detail_lines', 'uri_userinfo', "
+            "rules must be one of ('uri_userinfo', 'pg_detail_lines', "
             "'auth_headers', 'oauth_tokens', 'jwt_tokens', "
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
@@ -1914,13 +2092,13 @@ class TestHypothesisInvariants:
     def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
         """Cross-rule multi-pass interaction absorbed by one call: the
         first-pass param value eats the ``/`` that was capping the userinfo
-        user run (``u?pwd=a`` stops at the ``/``), so a later internal pass's
-        user class spans the ``***`` and the ``&`` (``u?pwd=***&``) and the
+        user run (``u&pwd=a`` stops at the ``/``), so a later internal pass's
+        user class spans the ``***`` and the ``&`` (``u&pwd=***&``) and the
         userinfo rule fires. The public value is the fixed point: a second
         call returns it unchanged, and the oracle agrees."""
-        text = "x://u?pwd=a/b&:pw@h"
+        text = "x://u&pwd=a/b&:pw@h"
         once = scrub_log_text(text)
-        assert once == "x://u?pwd=***&:***@h"
+        assert once == "x://u&pwd=***&:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -1929,9 +2107,9 @@ class TestHypothesisInvariants:
         # alternative consumes, and only then does the userinfo rule fire:
         # three value-changing rounds before the fixed point. Pinned so a
         # future two-round "optimization" cannot ship a partial redaction.
-        text = "x://u?pwd='a'/b&:pw@h"
+        text = "x://u&pwd='a'/b&:pw@h"
         once = scrub_log_text(text)
-        assert once == "x://u?pwd=***&:***@h"
+        assert once == "x://u&pwd=***&:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -1973,24 +2151,50 @@ class TestHypothesisInvariants:
         # after a two-round budget, so the oracle must not return its partial
         # value or silently iterate beyond the cap.
         monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)
-        assert reference_scrub_log_text("x://u?pwd='a'/b&:pw@h") == "***"
+        assert reference_scrub_log_text("x://u&pwd='a'/b&:pw@h") == "***"
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)
     def test_the_userinfo_mask_always_claims_the_whole_password(self, text: str) -> None:
-        # The exact masked shape, not a substring check: the template's
-        # outer match always fires (fixed scheme/username/separator, the
-        # `@` right after the payload), and no earlier pass can break it —
-        # an escaped-DETAIL deletion inside the payload only shrinks what
-        # gets masked — so the output is exactly the masked template
-        # whatever the payload (a short payload like `a` or `*` would
-        # trivially "survive" a substring check inside the scaffold or the
-        # `***` itself).
+        # The exact masked shape, not a substring check: `_legal_credential_payload`
+        # excludes backslashes so the template exercises the userinfo value class
+        # in isolation (fixed scheme/username/separator, `@` right after the
+        # payload), so the output is exactly the masked template whatever the
+        # payload (a short payload like `a` or `*` would trivially "survive" a
+        # substring check inside the scaffold or the `***` itself).
         payload = _legal_credential_payload(text)
         if payload:
             assert scrub_log_text(f"a://u:{payload}@h") == "a://u:***@h"
         else:
             assert scrub_log_text("a://u:@h") == "a://u:@h"  # empty password: no mask
+
+    @given(
+        text=_ANY_TEXT,
+        sep=st.sampled_from(["\\n", "\\r\\n", "\\r\\r\\n"]),
+        gutter=st.sampled_from(["", "  ", "\t", "| ", "+ ", "    +   | ", "\t| ", "||+"]),
+        detail_tail=st.sampled_from(["x@h", "no-at", "  Key (email)=(a@b)", "secret-row"]),
+    )
+    @settings(max_examples=300)
+    def test_the_userinfo_escaped_detail_boundary_always_masks_and_drops_detail(
+        self, text: str, sep: str, gutter: str, detail_tail: str
+    ) -> None:
+        # Combined userinfo + escaped-DETAIL: with any legal password payload
+        # before any accepted escaped-DETAIL spelling (plain, CRLF, double-\r,
+        # guttered) and any DETAIL tail (with or without `@`), `uri_userinfo`
+        # masks the password unconditionally before `pg_detail_lines` drops the
+        # DETAIL tail, leaving `"a://u:***')"`.
+        payload = _legal_credential_payload(text)
+        if payload:
+            assert (
+                scrub_log_text(f"a://u:{payload}{sep}{gutter}DETAIL:{detail_tail}')")
+                == "a://u:***')"
+            )
+        else:
+            # Empty password before `\n`/`\r\n`: nothing to mask; DETAIL still
+            # drops. Under `\r\r\n`, the leading `\r` precedes `\r\nDETAIL:` and
+            # masks to `***`.
+            want = "a://u:***')" if sep == "\\r\\r\\n" else "a://u:')"
+            assert scrub_log_text(f"a://u:{sep}{gutter}DETAIL:{detail_tail}')") == want
 
     @example(text='a"b')
     @example(text="a'b")

@@ -742,23 +742,27 @@ def reference_first_invalid_offender(
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
 # to the bounded fixed point of the compiled regex chain below (the grammar's
 # per-round definition, quoted in this file), and the canonical rule order
-# (pg_detail_lines' two segmenters
-# first, then uri_userinfo, the four protocol rules, the conninfo credential
-# pass, and the unified secret pass) is the
+# (uri_userinfo first, then pg_detail_lines' two segmenters, the four protocol
+# rules, the conninfo credential pass, and the unified secret pass) is the
 # documented application order of one round; ``reference_scrub_log_text``
 # repeats that round to the same bounded fixed point. The differential
 # harness (tests/test_scrub_log_text_parity.py) runs tors against this
 # reference — a change to any pattern, to the order, or to the round budget
 # is a deliberate grammar change
 # landed in both files together, never a silent tors behavior change.
-_PG_DETAIL_RE = re.compile(r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE)
-# The escaped twin's gutter run is the same group: a grouped exception's
-# repr()-flattened DETAIL run reads `...\\n    +   | DETAIL: row-848`.
+# Both the real-newline and repr-escaped `DETAIL:` gutters share the flat
+# character class `[ \t|+]*` (the exact same byte language as
+# `(?:[ \t]*[|+][ \t]*)*[ \t]*` and `src/scrub_impl.rs::escaped_detail_prefix_end`),
+# keeping Python's backtracking engine linear on long gutter misses.
+_PG_DETAIL_GUTTER = r"[ \t|+]*"
+_PG_DETAIL_RE = re.compile(rf"^{_PG_DETAIL_GUTTER}DETAIL:.*$", re.MULTILINE)
+_PG_DETAIL_ESCAPED_PREFIX = rf"(?:\\r)?\\n{_PG_DETAIL_GUTTER}DETAIL:"
 _PG_DETAIL_ESCAPED_RE = re.compile(
-    r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
+    _PG_DETAIL_ESCAPED_PREFIX + r".*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@")
+_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
+_URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
 
 #: The password-family parameter names, from the live module's
 #: ``_CRED_PARAM_NAMES`` (``sslpassword`` is the client-TLS key's
@@ -986,8 +990,8 @@ _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
 #: The accepted rule names, in canonical application order (the
 #: accepted set the binding's `rules=` error names).
 SCRUB_RULES: tuple[str, ...] = (
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
     "oauth_tokens",
     "jwt_tokens",
@@ -1013,17 +1017,57 @@ LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 #: segmenters (real-newline lines, then repr()-flattened escaped runs); the
 #: protocol rules are one pass each; the three conninfo names share ONE pass
 #: (see the anchor split above), so none appears in this table, and the
-#: secret pass is one unified scan (see `_secret_tokens_mask`). Two passes
-#: are not plain substitutions and do not appear here either: `auth_headers`
-#: (its bare arm carries the guards, see `_auth_headers_mask`) and the
-#: secret pass.
+#: secret pass is one unified scan (see `_secret_tokens_mask`). Three passes
+#: are not plain substitutions and do not appear here either: `uri_userinfo`
+#: (which enforces the fail-closed escaped-DETAIL boundary, see
+#: `_uri_userinfo_mask`), `auth_headers` (its bare arm carries the guards, see
+#: `_auth_headers_mask`), and the secret pass.
 _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
-    "uri_userinfo": ((_URI_CRED_RE, r"\1:***@"),),
     "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
     "jwt_tokens": ((_JWT_RE, "***"),),
     "presigned_url_sigs": ((_PRESIGNED_SIG_RE, r"\1***"),),
 }
+
+
+def _uri_userinfo_mask(text: str) -> str:
+    """The `uri_userinfo` pass: treat the earliest authority-inline
+    repr-escaped PostgreSQL `DETAIL:` marker (sharing
+    `_PG_DETAIL_ESCAPED_PREFIX` with `pg_detail_lines`) as an unconditional
+    fail-closed boundary, or otherwise split at the last `@` within the
+    authority component (before `/`, `?`, `#`, whitespace, or EOF)."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while (m := _URI_CRED_RE.search(text, pos)) is not None:
+        tail = m.group(2)
+        auth_start = m.start(2)
+        auth_end = m.end(2)
+        detail_m: re.Match[str] | None = None
+        if "\\n" in tail:
+            # A marker starting before `auth_end` ends at most after the
+            # `[ \t|+]*` gutter following `auth_end` plus `DETAIL:`. Bounding
+            # `endpos` keeps the oracle linear on inputs with many `\n` misses.
+            scan_end = auth_end
+            while scan_end < n and text[scan_end] in " \t|+":
+                scan_end += 1
+            detail_m = _URI_ESCAPED_DETAIL_RE.search(
+                text, auth_start, scan_end + len("DETAIL:")
+            )
+        if detail_m is not None and detail_m.start() < auth_end:
+            end = detail_m.start()
+        else:
+            at_rel = tail.rfind("@")
+            end = auth_start + at_rel if at_rel > 0 else auth_start
+        if end <= auth_start:
+            out.append(text[pos:auth_start])
+            pos = auth_start
+            continue
+        out.append(text[pos:auth_start])
+        out.append("***")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _auth_headers_mask(text: str) -> str:
@@ -1112,6 +1156,9 @@ def reference_scrub_log_text_once(
     ran_conninfo = False
     ran_secrets = False
     for name in names:
+        if name == "uri_userinfo":
+            text = _uri_userinfo_mask(text)
+            continue
         if name in (
             "uri_query_creds",
             "uri_query_creds_extended",

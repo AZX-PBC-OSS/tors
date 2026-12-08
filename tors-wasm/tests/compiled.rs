@@ -667,7 +667,8 @@ fn masked_fold_reveals_a_secret_split_by_a_neutralized_lone_surrogate() {
     // The boundary handed the core `U+FFFD` where a lone surrogate stood and the
     // surrogate's scalar index in the mask: `renderless` and `nfkc_renderless` then
     // drop the replacement like any other non-printable, so the split key is whole.
-    // Without the mask the printable `U+FFFD` blocks the ASCII tail and nothing fires.
+    // Without the mask, table-only `renderless` keeps printable `U+FFFD` as a
+    // breaker while `nfkc_renderless` drops literal `U+FFFD` as part of its fold.
     let redactor = compiled(json!({"rules": [{
         "kind": "prefix",
         "name": "sk",
@@ -710,6 +711,39 @@ fn masked_fold_reveals_a_secret_split_by_a_neutralized_lone_surrogate() {
             .scrub_folded(masked, Some("minimal"), None, None, &[3])
             .expect("the minimal mode keeps the replacement"),
         masked
+    );
+    // Without a mask, table-only `renderless` keeps literal U+FFFD printable,
+    // while `nfkc_renderless` drops literal U+FFFD to catch split secrets and
+    // leaves unrelated text carrying U+FFFD untouched.
+    assert_eq!(
+        redactor
+            .scrub_folded(masked, Some("renderless"), None, None, &[])
+            .expect("runs"),
+        masked
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(masked, Some("nfkc_renderless"), None, None, &[])
+            .expect("runs"),
+        "***"
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(
+                "caf\u{FFFD} sk-\u{FFFD}abc12345",
+                Some("nfkc_renderless"),
+                None,
+                None,
+                &[]
+            )
+            .expect("runs"),
+        "caf\u{FFFD} ***"
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded("caf\u{FFFD}", Some("nfkc_renderless"), None, None, &[])
+            .expect("runs"),
+        "caf\u{FFFD}"
     );
 }
 

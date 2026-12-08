@@ -7,13 +7,14 @@ extension is pinned against them exactly (
 
 .. code-block:: python
 
-    _PG_DETAIL_RE = re.compile(r"^(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*$", re.MULTILINE)
+    _PG_DETAIL_RE = re.compile(r"^[ \\t|+]*DETAIL:.*$", re.MULTILINE)
     _PG_DETAIL_ESCAPED_RE = re.compile(
-        r"(?:\\\\r)?\\\\n(?:[ \\t]*[|+][ \\t]*)*[ \\t]*DETAIL:.*?"
+        r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:.*?"
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
-    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*):([^\\s/?#]+)@")
+    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
+    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
@@ -62,9 +63,10 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: DETAIL lines (real
-newlines, ExceptionGroup gutters included), then DETAIL runs (repr-flattened
-``\\n`` separators, fail-closed at end of line), then the userinfo mask, then
+caller's rule order: the userinfo mask (with its fail-closed escaped-DETAIL
+boundary), then DETAIL lines (real
+newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
+``\\n`` separators, fail-closed at end of line), then
 the protocol rules — ``auth_headers`` (header and scheme preserved, value
 masked), ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
 the credential-parameter mask (URI-query and libpq keyword anchors,
@@ -149,6 +151,7 @@ from reference import (
     _PG_DETAIL_RE,
     _PRESIGNED_SIG_RE,
     _URI_CRED_RE,
+    _URI_ESCAPED_DETAIL_RE,
     _URI_PARAM_CRED_RE,
     _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
     _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
@@ -168,11 +171,12 @@ _QUOTED_CRED_EQ = r"[ \t]*=[ \t]*"
 _QUOTED_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
 
 QUOTED_PATTERNS: dict[str, str] = {
-    "_PG_DETAIL_RE": r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$",
+    "_PG_DETAIL_RE": r"^[ \t|+]*DETAIL:.*$",
     "_PG_DETAIL_ESCAPED_RE": (
-        r"(?:\\r)?\\n(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
+        r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
-    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s/?#]+)@",
+    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
+    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
@@ -271,6 +275,7 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
     "_URI_CRED_RE": _URI_CRED_RE,
+    "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
     "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
     "_OAUTH_TOKEN_RE": _OAUTH_TOKEN_RE,
@@ -283,14 +288,15 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
 
 # The rule lanes every corpus case runs under: the full chain, each rule
 # alone, and the interaction pairs (pg+userinfo, the pair whose interaction
-# is the canonical-order contract — a DETAIL deletion can eat the `@` the
-# userinfo mask anchors on; the two conninfo names together, the pair
-# that must run as ONE combined pass; and auth+jwt, the pair whose order
-# keeps `Authorization: Bearer ***` whole).
+# is the canonical-order contract — `uri_userinfo` runs before
+# `pg_detail_lines` with a fail-closed escaped-DETAIL boundary so neither a
+# password nor a DETAIL payload survives when both appear on one line; the two
+# conninfo names together, the pair that must run as ONE combined pass; and
+# auth+jwt, the pair whose order keeps `Authorization: Bearer ***` whole).
 RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("full", None),
-    ("pg_detail_lines", ["pg_detail_lines"]),
     ("uri_userinfo", ["uri_userinfo"]),
+    ("pg_detail_lines", ["pg_detail_lines"]),
     ("auth_headers", ["auth_headers"]),
     ("oauth_tokens", ["oauth_tokens"]),
     ("jwt_tokens", ["jwt_tokens"]),
@@ -360,10 +366,13 @@ def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
 class TestQuotedPin:
     @pytest.mark.parametrize("name", sorted(QUOTED_PATTERNS))
     def test_reference_patterns_are_the_quoted_pin(self, name: str) -> None:
+        # Pins the pure-Python reference oracle's compiled regexes against the
+        # quoted pin table above (behavioral parity against Rust's hand-rolled
+        # byte scanners is enforced by the corpus and Hypothesis lanes below).
         assert _COMPILED_PATTERNS[name].pattern == QUOTED_PATTERNS[name], (
             f"reference.py's {name} drifted from the quoted pin in this "
-            "file's header: a re-sync (deliberate, against the live module) "
-            "or a bug; either way the two spellings must not diverge silently"
+            "file's header: a deliberate grammar re-sync or a bug; either way "
+            "the two spellings must not diverge silently"
         )
 
     def test_the_cred_param_names_are_the_quoted_pin(self) -> None:
@@ -383,13 +392,13 @@ class TestQuotedPin:
 
     def test_the_canonical_rule_order_is_pinned(self) -> None:
         # The chain order reference and tors both apply, independent of the
-        # caller's rule order: DETAIL's two segmenters, userinfo, the four
+        # caller's rule order: userinfo, DETAIL's two segmenters, the four
         # protocol rules, the conninfo pass (its anchor grammars and key
         # sets under the three names), the unified secret pass, and the
         # opt-in truncated-PEM lane that joins it.
         assert SCRUB_RULES == (
-            "pg_detail_lines",
             "uri_userinfo",
+            "pg_detail_lines",
             "auth_headers",
             "oauth_tokens",
             "jwt_tokens",
@@ -410,7 +419,7 @@ class TestQuotedPin:
 
 # --- classification pins: the two CPython-re-vs-Rust-std seams ----------------------
 #
-# Lane split (M2): the per-PR differential corpus above runs by default
+# Lane split: the per-PR differential corpus above runs by default
 # (`-m "not timing and not sweep"`); the 67,200-cell exhaustive sweep lane
 # (`-m sweep`, 3.12 leg only) and the timing lane (`-m timing`, 3.12 leg
 # only) are nightly/once-per-push, not per-PR. Headline cell counts must
@@ -734,6 +743,21 @@ _CORPUS: list[str] = [
     # escaped DETAIL inside a would-be password, mixed real text.
     "postgresql://worker:S3cr3t@db/prod?password=fallback",
     "pg://u:p\\nDETAIL:x@h')",
+    "pg://u:p\\r\\nDETAIL:x@h')",
+    "pg://u:p\\n||+DETAIL:x@h')",
+    "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+    "pg://u:hunter2\\n\t| DETAIL:x@h')",
+    "pg://u:hunter2\\nDETAIL:no-at')",
+    "pg://u:foo\\r\\r\\nDETAIL:x@h')",
+    "pg://u:foo\\r\\nbar\\r\\nDETAIL:x@h')",
+    "pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')",
+    "pg://u:p@ss\\nDETAIL:x@h')",
+    "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+    "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+    "pg://u:\\nDETAIL:x@h')",
+    "pg://u:\\n    +   | DETAIL:x@h')",
+    "https://example.com:8080\\nDETAIL:connection refused')",
+    "https://example.com:8080/api\\nDETAIL:connection refused')",
     "a://u:p\\nDETAIL:x@h",
     "a://u:p@h more text?password=zz",
     "postgres://w:pw@a.b/c?passphrase=sec&other=1",
@@ -858,6 +882,14 @@ _CORPUS: list[str] = [
     # alternative leaves a tail the unquoted alternative consumes (three).
     "x://u?pwd=a/b&:pw@h",
     "x://u?pwd='a'/b&:pw@h",
+    "x://u&pwd=a/b&:pw@h",
+    "x://u&pwd='a'/b&:pw@h",
+    "postgresql://user@contoso.com:pass@host/db",
+    "postgresql://user@tenant:p@ss@host/db",
+    "postgresql://user:p@ss:word@host",
+    "https://user@example.com:443",
+    "http://a?b:c@d",
+    "http://a#b:c@d",
 ]
 
 # --- generated grids: the combinatorial neighborhoods of each crux -------------------
@@ -1056,14 +1088,11 @@ def _needle_chain_cases() -> list[str]:
 
 # --- the userinfo fail-chain lane: K anchors sharing one tail -----------------------
 #
-# C1: mask_uri_userinfo's cursor advances only on match, so K failed anchors
-# each re-walk the same tail (the password class [^\s@]+ permits :/?=, so
-# "a://u:"*K + "p"*M has K anchors whose password scans all run to the end:
-# O(K*M), ~486ms pre-fix at K=2000/M=200k where a linear scan is <1ms).
-# The chain's own re is quadratic here too (~4s); availability wins over
-# matching its complexity class. Small-K shapes below join the per-PR
-# differential corpus (parity); the full-K wall + scaling cells are
-# timing-lane (nightly/3.12 leg), not per-PR.
+# `mask_uri_userinfo`'s cursor advances only on match, so without fail-skip K
+# failed anchors each re-walk the same tail (O(K*M), ~486ms at K=2000/M=200k
+# where a linear scan is <1ms). Small-K shapes below join the per-PR
+# differential corpus (parity); the full-K wall cell is timing-lane
+# (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -1102,8 +1131,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_489
-_RULE_LANE_COUNT = 18  # 12,489 x 18 = 224,802 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_512
+_RULE_LANE_COUNT = 18  # 12,512 x 18 = 225,216 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1161,9 +1190,9 @@ class TestCorpusDifferential:
 
     @pytest.mark.parametrize(("lane", "rules"), RULE_LANES, ids=[lane for lane, _ in RULE_LANES])
     def test_tors_matches_the_chain(self, lane: str, rules: list[str] | None) -> None:
-        # One item per lane over the whole case list: 18 items instead of
-        # 18 x 12,489. The loop covers every pair, the executed-count pin at
-        # its end proves the coverage, and `_case_label` names the case a
+        # One item per lane over the whole case list instead of one item per
+        # (lane, text) pair. The loop covers every pair, the executed-count pin
+        # at its end proves the coverage, and `_case_label` names the case a
         # failure came from.
         assert len(RULE_LANES) == _RULE_LANE_COUNT, (
             f"expected {_RULE_LANE_COUNT} rule lanes, found {len(RULE_LANES)}"
@@ -1202,10 +1231,15 @@ _DETAIL_PIECES = st.lists(
         [
             "\\n",
             "\\r\\n",
+            "\\r",
             "DETAIL:",
             "DETAIL",
             " ",
             "\t",
+            "|",
+            "+",
+            "| ",
+            "+ ",
             "'",
             "')",
             "x",
@@ -1213,6 +1247,7 @@ _DETAIL_PIECES = st.lists(
             "HINT:",
             '"',
             ")",
+            "pg://u:",
             "a://u:p@h",
             "?password=v",
             "?api_key=v",
@@ -1283,15 +1318,15 @@ class TestHypothesisDifferential:
     @settings(max_examples=250, deadline=None)
     def test_detail_piece_composite_alphabet(self, pieces: list[str]) -> None:
         # Pieces, not chars: random chars almost never spell `DETAIL:`, so
-        # the escaped-pass's lazy-scan/lookahead machinery needs its inputs
-        # assembled from the real shapes (escaped separators, quote
-        # closers, real newlines, HINT lines, DSNs).
+        # the escaped-pass's lazy-scan/lookahead machinery and the
+        # userinfo/DETAIL boundary need inputs assembled from the real shapes
+        # (escaped separators, ExceptionGroup gutters, quote closers, real
+        # newlines, HINT lines, DSNs).
         text = "".join(pieces)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
-        assert tors.scrub_log_text(text, ["pg_detail_lines"]) == (
-            reference_scrub_log_text(text, ["pg_detail_lines"])
-        )
-        _assert_one_round_parity(text, ["pg_detail_lines"])
+        for rules in (["pg_detail_lines"], ["uri_userinfo"], ["uri_userinfo", "pg_detail_lines"]):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
 
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)
@@ -1464,21 +1499,46 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
 
 @pytest.mark.timing
 def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
-    """C1 linearity contract as a wall band: K=2000 failed userinfo anchors
+    """Linearity contract as a wall band: K=2000 failed userinfo anchors
     sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@`` anywhere) scrubs
-    inside 60ms. PRE-fix this shape cost ~486ms here (each of the K anchors
-    re-walks the tail: O(K*M)); the memoized/fail-skip pass is linear and
-    measures <1ms, so 60ms is a ~60x+ margin only a complexity regression
-    can reach. Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR
-    legs deselect it."""
+    inside 60ms. Without fail-skip, each of the K anchors re-walks the tail
+    (O(K*M)); the fail-skip pass is linear and measures <1ms, so 60ms is a
+    ~60x+ margin only a complexity regression can reach. Timing-lane
+    (``-m timing``): the 3.12 leg runs it, per-PR legs deselect it."""
     text = _userinfo_fail_chain(2000, 200_000)
-    # Parity first: the shape is a no-match (no @), so tors must agree with
-    # the chain exactly (identity), even though the chain itself is
-    # quadratic here (~4s) — availability wins, output stays identical.
     assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
         text, ["uri_userinfo"]
     )
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
+
+
+@pytest.mark.timing
+def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
+    """Linearity contract for both the flattened `[ \\t|+]*` oracle regexes
+    and the native Rust gutter scanner: a gutter flood with no `DETAIL:`
+    terminator must complete in one linear pass (measuring <1ms) inside the
+    60ms ceiling for both escaped and real-newline shapes."""
+    # Bounded oracle timing regression first: with nested `(?:[ \t]*[|+][ \t]*)*`
+    # backtracking, k=8 explodes past tens of seconds; flat `[ \t|+]*` runs
+    # in <0.1ms for both escaped and real-newline twins.
+    oracle_escaped = "a://u:\\n" + "    +   | " * 8
+    oracle_real = "\n" + "    +   | " * 8
+    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_escaped)) < 60.0
+    assert _min_wall_ms(lambda: reference_scrub_log_text(oracle_real)) < 60.0
+    assert tors.scrub_log_text(oracle_escaped) == reference_scrub_log_text(oracle_escaped)
+    assert tors.scrub_log_text(oracle_real) == reference_scrub_log_text(oracle_real)
+
+    # Full 40KB native linearity ceiling for both escaped and real-newline floods.
+    escaped_flood = "a://u:\\n" + "    +   | " * 4_000
+    real_flood = "\n" + "    +   | " * 4_000
+    assert tors.scrub_log_text(escaped_flood, ["uri_userinfo"]) == reference_scrub_log_text(
+        escaped_flood, ["uri_userinfo"]
+    )
+    assert tors.scrub_log_text(escaped_flood) == reference_scrub_log_text(escaped_flood)
+    assert tors.scrub_log_text(real_flood) == reference_scrub_log_text(real_flood)
+    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood, ["uri_userinfo"])) < 60.0
+    assert _min_wall_ms(lambda: tors.scrub_log_text(escaped_flood)) < 60.0
+    assert _min_wall_ms(lambda: tors.scrub_log_text(real_flood)) < 60.0
 
 
 @pytest.mark.timing

@@ -116,15 +116,63 @@ class TestApiReferenceExamples:
             )
             == "connect dsn=postgresql://worker:***@db.internal:5432/prod"
         )
+        # Canonical-order escaped-DETAIL boundary examples in docs/api.md:
+        for example in (
+            "pg://u:p\\nDETAIL:x@h')",
+            "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+            "pg://u:hunter2\\nDETAIL:no-at')",
+            "pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')",
+        ):
+            assert tors.scrub_log_text(example) == "pg://u:***')"
+        assert (
+            tors.scrub_log_text("https://example.com:8080\\nDETAIL:connection refused')")
+            == "https://example.com:***')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")
+            == "pg://u:***@db:5432/app')"
+        )
+        assert (
+            tors.scrub_log_text("https://example.com:8080/api\\nDETAIL:connection refused')")
+            == "https://example.com:8080/api')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@db?x=1\\nDETAIL:x@h')")
+            == "pg://u:***@db?x=1')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@db#f\\nDETAIL:x@h')")
+            == "pg://u:***@db#f')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw@h \\nDETAIL:x@h')")
+            == "pg://u:***@h ')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw/app\\nDETAIL:x@h')")
+            == "pg://u:pw/app')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw?x=1\\nDETAIL:x@h')")
+            == "pg://u:pw?x=1')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:pw#f\\nDETAIL:x@h')")
+            == "pg://u:pw#f')"
+        )
+        assert (
+            tors.scrub_log_text("pg://u:s3cret \\nDETAIL:x@h')")
+            == "pg://u:s3cret ')"
+        )
 
     def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
         # docs/api.md's one-call fixed-point contract: the corner needs
         # several internal rounds, but the first returned value is already
         # fully redacted and stable.
-        text = "x://u?pwd=a/b&:pw@h"
-        assert tors.scrub_log_text(text) == "x://u?pwd=***&:***@h"
+        text = "x://u&pwd=a/b&:pw@h"
+        assert tors.scrub_log_text(text) == "x://u&pwd=***&:***@h"
         assert tors.scrub_log_text(tors.scrub_log_text(text)) == (
-            "x://u?pwd=***&:***@h"
+            "x://u&pwd=***&:***@h"
         )
 
     def test_scrub_log_text_auth_headers_bare_scheme_examples(self) -> None:

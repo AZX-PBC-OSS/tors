@@ -267,13 +267,13 @@ fn log_scrub_returns_the_one_call_fixed_point() {
     // value in one call, and a second call must be value-equal.
     for text in [
         // The param mask deletes the `/` that capped the userinfo user run.
-        "x://u?pwd=a/b&:pw@h",
+        "x://u&pwd=a/b&:pw@h",
         // The quoted conninfo alternative leaves a tail the unquoted one
         // consumes: three value-changing rounds.
-        "x://u?pwd='a'/b&:pw@h",
+        "x://u&pwd='a'/b&:pw@h",
     ] {
         let once = core::scrub_log_text(text, None).expect("the default set");
-        assert_eq!(once, "x://u?pwd=***&:***@h", "{text:?}");
+        assert_eq!(once, "x://u&pwd=***&:***@h", "{text:?}");
         assert_eq!(
             core::scrub_log_text(&once, None).expect("the default set"),
             once,
@@ -309,6 +309,38 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             "postgresql://user:pass@host/path/alice@example.com",
             "postgresql://user:***@host/path/alice@example.com",
         ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user@contoso.com:pass@host/db",
+            "postgresql://user@contoso.com:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "postgresql://user@tenant:p@ss@host/db",
+            "postgresql://user@tenant:***@host/db",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "https://user@example.com:443",
+            "https://user@example.com:443",
+        ),
+        (r#"["uri_userinfo"]"#, "http://a?b:c@d", "http://a?b:c@d"),
+        (r#"["uri_userinfo"]"#, "http://a#b:c@d", "http://a#b:c@d"),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:p\\nDETAIL:x@h')",
+            "pg://u:***\\nDETAIL:x@h')",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:hunter2\\n    +   | DETAIL:x@h')",
+            "pg://u:***\\n    +   | DETAIL:x@h')",
+        ),
+        (
+            r#"["uri_userinfo"]"#,
+            "pg://u:hunter2\\nDETAIL:no-at')",
+            "pg://u:***\\nDETAIL:no-at')",
+        ),
         (r#"["uri_query_creds"]"#, "?pwd='a b'c&x=1", "?pwd=***&x=1"),
     ] {
         let once = core::scrub_log_text(text, Some(rules)).expect("the binding accepts the name");
@@ -317,6 +349,37 @@ fn log_scrub_converges_for_a_single_rule_selection() {
             core::scrub_log_text(&once, Some(rules)).expect("the binding accepts the name"),
             once,
             "{rules} is stable on a second call"
+        );
+    }
+
+    for (text, expected) in [
+        ("pg://u:p\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\n    +   | DETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\n\t| DETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***')"),
+        ("pg://u:foo\\r\\r\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", "pg://u:***')"),
+        ("pg://u:p@ss\\nDETAIL:x@h')", "pg://u:***')"),
+        ("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", "pg://u:***')"),
+        (
+            "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+            "pg://u:***@db:5432/app')",
+        ),
+        (
+            "https://example.com:8080\\nDETAIL:connection refused')",
+            "https://example.com:***')",
+        ),
+        (
+            "https://example.com:8080/api\\nDETAIL:connection refused')",
+            "https://example.com:8080/api')",
+        ),
+    ] {
+        let once = core::scrub_log_text(text, None).expect("default rules");
+        assert_eq!(once, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, None).expect("default rules"),
+            once,
+            "{text:?} is stable on a second call"
         );
     }
 }
@@ -1090,9 +1153,10 @@ fn a_mask_index_counts_scalars_not_utf16_code_units() {
 }
 
 #[test]
-fn an_empty_mask_leaves_a_literal_replacement_printable() {
+fn an_empty_mask_leaves_a_literal_replacement_printable_under_table_modes() {
     // The mask is positional, so the same scalar is ink without it: a literal
-    // `U+FFFD` in the caller's own text is printable, exactly as Python's is.
+    // `U+FFFD` in the caller's own text is printable under `has_visible_ink`,
+    // `strip_invisible`, `strip_controls`, and table-only `renderless`.
     let literal = "a\u{FFFD}b";
     assert!(core::has_visible_ink("\u{FFFD}", &[]));
     assert_eq!(
@@ -1108,4 +1172,27 @@ fn an_empty_mask_leaves_a_literal_replacement_printable() {
             .expect("a valid fold"),
     );
     assert_eq!(folded["text"], literal);
+}
+
+#[test]
+fn nfkc_renderless_drops_a_literal_replacement_with_exact_utf16_offsets() {
+    // `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
+    // character while preserving exact UTF-16 origin coordinates.
+    let raw = core::fold_with_offsets_json(
+        "pass\u{FFFD}word_hash",
+        Some("nfkc_renderless"),
+        None,
+        None,
+        &[],
+    )
+    .expect("a valid fold");
+    let evasion = json(&raw);
+    assert_eq!(evasion["text"], "password_hash");
+    assert_eq!(
+        evasion["origins"],
+        json!([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    );
+    let mapped =
+        json(&core::unfold_spans_json(&raw, "[[0, 13], [0, 8], [4, 13]]").expect("unfold"));
+    assert_eq!(mapped, json!([[0, 14], [0, 9], [5, 14]]));
 }

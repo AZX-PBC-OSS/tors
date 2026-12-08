@@ -51,9 +51,9 @@ export type SecretRules = "default" | "all" | readonly SecretRuleName[];
  * A mode `foldWithOffsets` folds under.
  *
  * `nfkc_invisible` and `nfkc_renderless` normalize each scalar to NFKC (the latter also
- * drops everything that renders nothing and folds the Turkish dotted/dotless I to `i`),
- * which is what defeats fullwidth, ligature, Kelvin, long-s and Turkish-I evasions. The
- * four table modes only delete scalars.
+ * drops everything that renders nothing plus literal `U+FFFD` and folds the Turkish
+ * dotted/dotless I to `i`), which is what defeats fullwidth, ligature, Kelvin, long-s,
+ * Turkish-I, and replacement-character evasions. The four table modes only delete scalars.
  */
 export type FoldMode =
   | "nfkc_invisible"
@@ -78,8 +78,8 @@ export type ControlMode = "c0" | "nonprintable";
  * One call returns the stable, fully redacted value: the core repeats the whole
  * rule chain until a round leaves the text unchanged (at most 32 rounds), failing
  * closed to `"***"` when the value is still changing at the cap. A cross-rule
- * interaction (`scrubLogText("x://u?pwd=a/b&:pw@h")` returns
- * `"x://u?pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
+ * interaction (`scrubLogText("x://u&pwd=a/b&:pw@h")` returns
+ * `"x://u&pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
  * needs reapplying.
  */
 export function scrubLogText(text: string, rules?: LogRules | null): string {

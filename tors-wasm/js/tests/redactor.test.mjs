@@ -881,12 +881,17 @@ test("a secret split by a lone surrogate is revealed by the folded scan", () => 
       assert.equal(redactor.scrubFolded(text, "minimal"), substituted);
     }
 
-    // The mirror case: a caller's literal U+FFFD is printable under the same modes.
+    // Table-only `renderless` keeps a caller's literal U+FFFD printable;
+    // `nfkc_renderless` drops literal U+FFFD as part of its evasion fold while
+    // leaving unrelated text carrying U+FFFD untouched.
     const literal = "sk-\ufffdabc12345";
-    for (const mode of ["renderless", "nfkc_renderless"]) {
-      assert.equal(redactor.containsFolded(literal, mode), false, mode);
-      assert.equal(redactor.scrubFolded(literal, mode), literal, mode);
-    }
+    assert.equal(redactor.containsFolded(literal, "renderless"), false);
+    assert.equal(redactor.scrubFolded(literal, "renderless"), literal);
+    assert.equal(redactor.containsFolded(literal, "nfkc_renderless"), true);
+    assert.equal(redactor.scrubFolded(literal, "nfkc_renderless"), "***");
+    assert.equal(redactor.scrubFolded(`caf\ufffd ${literal}`, "nfkc_renderless"), "caf\ufffd ***");
+    assert.equal(redactor.containsFolded("caf\ufffd", "nfkc_renderless"), false);
+    assert.equal(redactor.scrubFolded("caf\ufffd", "nfkc_renderless"), "caf\ufffd");
   });
 });
 
