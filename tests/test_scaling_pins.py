@@ -1256,3 +1256,37 @@ class TestFoldScaling:
                 "max_chars=1024: the cap is not being enforced inside the "
                 "expansion loop"
             )
+
+
+# --- truncate_suffix_to_bounds: Regional Indicator linear scaling pin --------------
+#
+# `unicode-segmentation`'s `UWordBounds::next_back()` re-scans Regional
+# Indicator runs back to byte 0 on every pair (Theta(N^2) on `"🇺" * N`).
+# Forward-only segmentation stays strictly O(N); this pin guards against any
+# regression to `.split_word_bounds().rev()`.
+
+
+class TestTruncateSuffixScaling:
+    @pytest.mark.timing
+    def test_truncate_suffix_regional_indicator_run_stays_linear(self) -> None:
+        """10k -> 40k Regional Indicator codepoints (4x) at max_chars = N // 2,
+        boundary="word": forward-only segmentation stays O(N) (< 3.0x per
+        doubling), whereas `split_word_bounds().rev()` is quadratic (~4x per
+        doubling, ~16x at 4x)."""
+        small_text = "\U0001f1fa" * 10_000
+        large_text = "\U0001f1fa" * 40_000
+
+        def measure() -> tuple[float, float]:
+            small = _min_wall_ms(
+                lambda: tors.truncate_suffix_to_bounds(small_text, 5_000, "word")
+            )
+            large = _min_wall_ms(
+                lambda: tors.truncate_suffix_to_bounds(large_text, 20_000, "word")
+            )
+            return small, large
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean(measure, check, samples=3, label="the truncate_suffix_to_bounds RI scaling pin")

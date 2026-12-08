@@ -36,7 +36,7 @@ seconds and minutes on large inputs), the input-scaling text/byte
 pipeline codecs and scrubbers
 (``normalize``/``finalize``, ``decode_utf8``/``finalize_utf8``/
 ``decode_utf16``, ``b64_encode_bytes``/``b64_decode``,
-``truncate_ellipsis``/``truncate_to_bounds``, ``strip_controls``,
+``truncate_ellipsis``/``truncate_suffix_to_bounds``/``truncate_to_bounds``, ``strip_controls``,
 ``scrub_log_text``, ``scrub_pii``/``scrub_pii_report``,
 ``scrub_secrets``/``scrub_secrets_report``, the bounds reporters
 ``word_bounds``/``sentence_bounds``, the O(n) document-scale counters
@@ -140,7 +140,7 @@ __all__: list[str] = []
 # (quadratic/linear native passes whose docs measure seconds-to-minutes on
 # large inputs), and the input-scaling text/byte pipeline codecs and
 # scrubbers (normalize/finalize, decode_utf8/finalize_utf8/decode_utf16,
-# b64_encode_bytes/b64_decode, both truncate spellings, strip_controls,
+# b64_encode_bytes/b64_decode, all three truncate spellings, strip_controls,
 # scrub_log_text, scrub_pii/scrub_pii_report, scrub_secrets/
 # scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
 # counters and SimHash fingerprinters word_count/sentence_count/
@@ -233,6 +233,7 @@ _WRAPPED = (
     "strip_invisible",
     "tf_idf",
     "truncate_ellipsis",
+    "truncate_suffix_to_bounds",
     "truncate_to_bounds",
     "weighted_minhash_signature",
     "word_bounds",
