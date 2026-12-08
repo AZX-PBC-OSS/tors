@@ -3587,8 +3587,8 @@ def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
         "4111-1111-1111-1111abc",
         "4111111111111111110a",
     ):
-        assert redactor.find_spans(negative) == []
-        assert redactor.scrub(negative) is negative
+        assert redactor.find_spans(negative) == [], negative
+        assert redactor.scrub(negative) is negative, negative
 
     for text, expected in (
         ("Order A123 4111 1111 1111 1111", "Order A123 ***"),
@@ -3603,8 +3603,8 @@ def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
         ("4111-1111-1111-1111-abc", "***-abc"),
     ):
         once = redactor.scrub(text)
-        assert once == expected
-        assert redactor.scrub(once) is once
+        assert once == expected, text
+        assert redactor.scrub(once) is once, text
 
 
 # --- adversarial shape -----------------------------------------------------

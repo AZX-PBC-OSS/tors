@@ -541,7 +541,8 @@ redaction):
   `4111111111111111`) bounded immediately on both edges by a
   non-ASCII-alphanumeric byte, validated by the ISO/IEC 7812 Luhn
   checksum. That immediate edge check matches `iban` (whereas `us_ssn`
-  checks digit/`-` and `ipv4` checks digit/`.`), so single-token
+  checks digit/`-` and `ipv4` checks digit/`.` on entry and digits only at
+  the end), so single-token
   embedded runs such as commit SHAs (`0f9a4111111111111111b2`) or
   directly letter-glued numbers (`VISA4111111111111111`) stay untouched,
   while `_`, `-`, spaces, and non-ASCII bytes remain clean boundaries —
@@ -709,16 +710,25 @@ timestamps:
   field concatenation without separators, the machine-plausible form.
   The composed call still scrubs the contact half; the key half leaks.
   Separate fields before scrubbing if concatenations are in threat.
-- Directly letter-glued ungrouped credit cards leak WHOLE: under the
-  immediate non-ASCII-alphanumeric boundary rule, a single-token run
-  such as `VISA4111111111111111` (or `4111111111111111a`) is declined by
-  `credit_card` and no later pass in `PII_RULES_ALL` recovers it — the
-  deliberate trade-off that prevents commit SHAs and similar embedded
-  hex identifiers from firing. Similarly, a letter glued onto the final
-  group of a 19-digit spaced card (`4111 1111 1111 1111 003a`) redacts
-  the cleanly bounded 16-digit prefix and leaves the trailing glued
-  group verbatim. Separate card labels from digits before scrubbing if
-  concatenated spellings are in threat.
+- Directly letter-glued credit cards, ungrouped or grouped, leak WHOLE:
+  under the immediate non-ASCII-alphanumeric boundary rule (see the
+  `credit_card` rule bullet above for the full group-end and
+  delimiter-separated boundary mechanics), `credit_card` declines any
+  spelling glued to a letter that has no cleanly bounded 13–19-digit
+  Luhn-valid window inside it: `VISA4111111111111111`,
+  `4111111111111111a`, `VISA4111 1111 1111 1111`,
+  `VISA4111-1111-1111-1111`, `4111 1111 1111 1111x`,
+  `4111-1111-1111-1111exp` — the deliberate trade-off that prevents
+  commit SHAs and similar embedded hex identifiers from firing. Those
+  ordinary ungrouped and 4-4-4-4 grouped 16-digit forms also stay whole
+  under `PII_RULES_ALL` (4-digit groupings stay out of the phone re-scan
+  and bare runs never match it, above). A letter-glued spaced spelling
+  whose remaining groups expose a 10/11-digit space-bridged window at a
+  clean group boundary is only partially recovered: `contact_phone`
+  redacts `1111 1111 003` in `VISA4111 1111 1111 1111 003a` and leaves
+  `VISA4111 1111 ` and `a` verbatim, so unredacted digits still leak.
+  Separate card labels from digits before scrubbing if concatenated
+  spellings are in threat.
 - Preserved-span cloaking under family selection: a span an unselected
   family spends whole stays whole — including any selected family's key
   inside it (a key in a deselected PEM block's body, a key shape inside

@@ -3736,7 +3736,8 @@ fn iban_match_at(text: &str, bytes: &[u8], start: usize, may_hold_uuid: bool) ->
 /// both edges by a non-ASCII-alphanumeric byte, and Luhn-valid. That
 /// immediate edge check matches `iban_match_at` and `canonical_uuid_end_at`
 /// (whereas `us_ssn_match_at` checks digit/`-` and `ipv4_match_at` checks
-/// digit/`.`), so single-token embedded runs like commit SHAs
+/// digit/`.` on entry and digits only at the end), so single-token
+/// embedded runs like commit SHAs
 /// (`0f9a4111111111111111b2`) or directly letter-glued numbers
 /// (`VISA4111111111111111`) stay untouched, while `_`, `-`, spaces, and
 /// non-ASCII bytes remain clean boundaries — delimiter-separated groups
@@ -6728,9 +6729,15 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             // Trailing groups (`4111-111111111111`) form a cleanly bounded 16-digit
             // Luhn-valid card that would redact without canonical-UUID step-over.
             "deadbeef-cafe-babe-4111-111111111111",
-            "aa411111-1111-1111-111a-000000000000",
-            // 12-digit non-card followed by a UUID whose head digits would complete Luhn.
+            // 12-digit non-card whose `002a` prefix never bridges in
+            // `credit_card_match_at`: `structured_pass_impl`'s pass-level
+            // canonical-UUID skip keeps the UUID's trailing 16-zero run
+            // (`0000-000000000000`) from firing.
             "4111-1111-1111 002a0000-0000-0000-0000-000000000000",
+            // `credit_card_match_at`'s `may_hold_uuid` bridge guard: without
+            // it, `444 41111111-1111` forms a 15-digit Luhn-valid candidate
+            // before the pass-level UUID skip is reached.
+            "444 41111111-1111-1111-a000-000000000000",
         ] {
             assert!(
                 matches!(scrub_pii(text, rules, ""), Cow::Borrowed(_)),

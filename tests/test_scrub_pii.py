@@ -3508,6 +3508,18 @@ class TestStructuredPiiZoo:
             ("卡4111-1111-1111-1111元", "4111-1111-1111-1111", "卡{tok}元"),
             ("4111-1111-1111-1111-abc", "4111-1111-1111-1111", "{tok}-abc"),
         ],
+        ids=[
+            "spaced-after-an-alnum-token",
+            "amex-suffix-after-a-glued-head",
+            "dashed-between-hex-groups",
+            "glued-letter-tail",
+            "glued-hex-tail",
+            "clean-year-tail",
+            "underscore-bounded",
+            "underscore-bounded-dashed",
+            "non-ascii-bounded",
+            "dashed-then-glued-letters",
+        ],
     )
     def test_credit_card_keeps_clean_boundaries_and_earlier_clean_groups(
         self, text: str, card: str, expected_template: str
@@ -3675,6 +3687,44 @@ class TestStructuredComposition:
         once = scrub_pii(text, PII_RULES_ALL, salt="")
         twice = scrub_pii(once, PII_RULES_ALL, salt="")
         assert scrub_pii(twice, PII_RULES_ALL, salt="") is twice
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "VISA4111111111111111",
+            "4111111111111111a",
+            "VISA4111 1111 1111 1111",
+            "VISA4111-1111-1111-1111",
+            "4111 1111 1111 1111x",
+            "4111-1111-1111-1111exp",
+        ],
+    )
+    def test_directly_letter_glued_cards_leak_whole_under_all(self, text: str) -> None:
+        # The `credit_card` boundary rule declines any directly letter-glued
+        # spelling with no cleanly bounded 13-19-digit Luhn-valid window,
+        # and no later pass in `PII_RULES_ALL` recovers these ordinary
+        # 16-digit forms — the documented whole-leak trade-off.
+        assert scrub_pii(text, PII_RULES_ALL, salt="") is text
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == text
+        assert rep["spans"] == []
+        assert rep["redacted"] == {}
+
+    def test_a_spaced_letter_glued_card_is_partially_recovered_by_the_phone_rule(
+        self,
+    ) -> None:
+        # `credit_card` alone declines this spelling, but under the full
+        # preset `contact_phone`'s space-bridged group re-cut redacts the
+        # 11-digit window `1111 1111 003`, leaving the glued head and tail
+        # verbatim — partial recovery: unredacted digits still leak.
+        text = "VISA4111 1111 1111 1111 003a"
+        assert scrub_pii(text, ["credit_card"], salt="") is text
+        expected = f"VISA4111 1111 {_phone_token('1111 1111 003')}a"
+        assert scrub_pii(text, PII_RULES_ALL, salt="") == expected
+        rep = scrub_pii_report(text, PII_RULES_ALL, salt="")
+        assert rep["text"] == expected
+        assert rep["spans"] == [{"type": "contact_phone", "start": 14, "end": 27}]
+        assert rep["redacted"] == {"contact_phone": 1}
 
 
 class TestStructuredReport:
