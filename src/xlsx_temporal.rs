@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jiff::ToSpan;
+use office_oxide::xlsx::date::MAX_DATE_SERIAL;
 use office_oxide::xlsx::numfmt::builtin_format_code;
 use office_oxide::xlsx::styles::StyleSheet;
 
@@ -31,12 +32,6 @@ use office_oxide::xlsx::styles::StyleSheet;
 /// is hostile input, and the check runs in O(255) time so it never scans
 /// the string whole.
 pub const MAX_XLSX_NUMBER_FORMAT_CHARS: usize = 255;
-
-/// Excel's largest representable day count (9999-12-31) is serial
-/// 2,958,465. Anything past this guard is not a calendar serial, and
-/// bounding the input before the float-to-integer conversion keeps the
-/// conversion (which saturates) and the jiff span out of absurd ranges.
-const MAX_DECODABLE_SERIAL_DAYS: f64 = 5_000_000.0;
 
 /// `[h]:mm:ss` elapsed durations are day-scaled; this bounds the
 /// multiplied millisecond count well inside `i64` while accepting every
@@ -151,10 +146,12 @@ impl<'a> StyleCompiler<'a> {
         }
     }
 
-    /// The compiled form of a cell's style index, `None` for an
-    /// unstyled cell, an id past the workbook's `cellXfs`, or a workbook
-    /// with no stylesheet part. Cloned out (an `Arc` and two small
-    /// `Copy` fields) so the caller can keep using the walk.
+    /// The compiled form of a cell's direct style index (`<c s="...">`),
+    /// `None` for an unstyled cell, an id past the workbook's `cellXfs`, or
+    /// a workbook with no stylesheet part. Row- and column-carried styles
+    /// (`<row s="...">` and `<col style="...">`) are not inherited when a
+    /// cell omits `s`. Cloned out (an `Arc` and two small `Copy` fields) so
+    /// the caller can keep using the walk.
     pub(crate) fn compiled(&mut self, style_index: Option<u32>) -> Option<CompiledStyle> {
         let styles = self.styles?;
         let index = style_index?;
@@ -699,7 +696,7 @@ pub(crate) fn decode_serial(
 /// count (never hour 24). `None` when the magnitude is not a calendar
 /// serial.
 fn split_serial(serial: f64) -> Option<(i64, i64)> {
-    if !(0.0..=MAX_DECODABLE_SERIAL_DAYS).contains(&serial) {
+    if !(0.0..=MAX_DATE_SERIAL).contains(&serial) {
         return None;
     }
     let mut days = serial.floor() as i64;
@@ -957,6 +954,13 @@ mod tests {
         assert_eq!(two.negative, Some(TemporalKind::Date));
         assert_eq!(two.zero, None);
 
+        // In a two-section format (`positive;negative`), zero inherits the
+        // positive section's classification.
+        let two_zero_temporal = classify("yyyy-mm-dd;0");
+        assert_eq!(two_zero_temporal.positive, Some(TemporalKind::Date));
+        assert_eq!(two_zero_temporal.negative, None);
+        assert_eq!(two_zero_temporal.zero, Some(TemporalKind::Date));
+
         let three = classify("yyyy-mm-dd;0;[h]:mm:ss");
         assert_eq!(three.positive, Some(TemporalKind::Date));
         assert_eq!(three.negative, None);
@@ -1028,6 +1032,23 @@ mod tests {
         let style = compiled(&sheet, 0);
         assert_eq!(style.number_format_id, Some(164));
         assert_eq!(style.sections.positive, Some(TemporalKind::Date));
+    }
+
+    /// An explicit General override (`numFmtId=0` with `applyNumberFormat=1`)
+    /// suppresses inheritance from a temporal `cellStyleXf` so the cell stays
+    /// ordinary numeric.
+    #[test]
+    fn explicit_apply_number_format_general_overrides_temporal_cell_style() {
+        let mut override_general = cell_xf(0);
+        override_general.apply_number_format = true;
+        let date_style = cell_xf(14);
+        let sheet = stylesheet(vec![override_general], vec![date_style], &[]);
+        let style = compiled(&sheet, 0);
+        assert_eq!(style.number_format_id, None);
+        assert_eq!(style.number_format, None);
+        assert_eq!(style.sections.positive, None);
+        assert_eq!(style.sections.negative, None);
+        assert_eq!(style.sections.zero, None);
     }
 
     /// A hostile multi-megabyte code is omitted after the cap check, not
@@ -1175,7 +1196,7 @@ mod tests {
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
-            MAX_DECODABLE_SERIAL_DAYS + 1.0,
+            MAX_DATE_SERIAL + 1.0,
         ] {
             assert_eq!(decode_serial(bad, false, TemporalKind::Time), None, "{bad}");
         }

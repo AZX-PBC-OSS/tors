@@ -1703,23 +1703,98 @@ def generate_xlsx_temporal_1904() -> bytes:
     return buffer.getvalue()
 
 
-def _xlsx_temporal_package(
-    sheet: str, styles: str, date1904: bool = False
+def _xml_attr(text: str) -> str:
+    return _xml_escape(text).replace('"', "&quot;")
+
+
+def _xlsx_package(
+    sheet_xml: str,
+    *,
+    sheet_name: str = "Data",
+    styles_xml: str | None = None,
+    defined_names_xml: str = "",
+    sheet_rels_xml: str | None = None,
+    comments_xml: str | None = None,
+    date1904: bool = False,
+    extra_sheets: list[tuple[str, str]] | None = None,
+    chartsheets: list[str] | None = None,
+    unreadable_sheets: list[str] | None = None,
 ) -> bytes:
-    """A one-sheet workbook over a caller-built worksheet and stylesheet
-    part, with the 1904 flag when asked for."""
+    """A deterministic OOXML workbook package over caller-supplied XML parts,
+    using ``_zip_bytes`` (pinned 1980-01-01 timestamps) and XML-escaping sheet
+    names."""
     main = _MAIN_NS
     r = _DOC_NS
     workbook_properties = '<workbookPr date1904="1"/>' if date1904 else ""
+
+    sheet_entries: list[str] = []
+    rel_entries: list[str] = []
+    parts: list[tuple[str, bytes]] = []
+    next_id = 1
+
+    all_worksheets = [(sheet_name, sheet_xml), *(extra_sheets or [])]
+    for idx, (name, xml) in enumerate(all_worksheets, start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/worksheet" '
+            f'Target="worksheets/sheet{idx}.xml"/>'
+        )
+        parts.append((f"xl/worksheets/sheet{idx}.xml", xml.encode("utf-8")))
+        next_id += 1
+
+    for idx, name in enumerate(chartsheets or [], start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/chartsheet" '
+            f'Target="chartsheets/chart{idx}.xml"/>'
+        )
+        parts.append(
+            (
+                f"xl/chartsheets/chart{idx}.xml",
+                (_XML_DECL + f'<chartsheet xmlns="{main}"/>').encode("utf-8"),
+            )
+        )
+        next_id += 1
+
+    for idx, name in enumerate(unreadable_sheets or [], start=1):
+        rid = f"rId{next_id}"
+        sheet_entries.append(
+            f'<sheet name="{_xml_attr(name)}" sheetId="{next_id}" r:id="{rid}"/>'
+        )
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/worksheet" '
+            f'Target="worksheets/damaged{idx}.xml"/>'
+        )
+        parts.append((f"xl/worksheets/damaged{idx}.xml", b"<worksheet"))
+        next_id += 1
+
+    if styles_xml is not None:
+        rid = f"rId{next_id}"
+        rel_entries.append(
+            f'<Relationship Id="{rid}" Type="{r}/styles" Target="styles.xml"/>'
+        )
+        parts.append(("xl/styles.xml", styles_xml.encode("utf-8")))
+        next_id += 1
+
+    if sheet_rels_xml is not None:
+        parts.append(
+            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels_xml.encode("utf-8"))
+        )
+    if comments_xml is not None:
+        parts.append(("xl/comments1.xml", comments_xml.encode("utf-8")))
+
     workbook = _XML_DECL + (
-        f'<workbook xmlns="{main}" xmlns:r="{r}">{workbook_properties}<sheets>'
-        '<sheet name="Temporal" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        f'<workbook xmlns="{main}" xmlns:r="{r}">{workbook_properties}'
+        f"<sheets>{''.join(sheet_entries)}</sheets>{defined_names_xml}</workbook>"
     )
     workbook_rels = _XML_DECL + (
-        f'<Relationships xmlns="{_REL_NS}">'
-        f'<Relationship Id="rId1" Type="{r}/worksheet" Target="worksheets/sheet1.xml"/>'
-        f'<Relationship Id="rId2" Type="{r}/styles" Target="styles.xml"/>'
-        "</Relationships>"
+        f'<Relationships xmlns="{_REL_NS}">{"".join(rel_entries)}</Relationships>'
     )
     content_types = _XML_DECL + (
         f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_XLSX_MAIN + "</Types>"
@@ -1730,17 +1805,27 @@ def _xlsx_temporal_package(
             ("_rels/.rels", _root_rels("xl/workbook.xml").encode("utf-8")),
             ("xl/workbook.xml", workbook.encode("utf-8")),
             ("xl/_rels/workbook.xml.rels", workbook_rels.encode("utf-8")),
-            ("xl/worksheets/sheet1.xml", sheet.encode("utf-8")),
-            ("xl/styles.xml", styles.encode("utf-8")),
+            *parts,
         ]
+    )
+
+
+def _xlsx_temporal_package(
+    sheet: str, styles: str, date1904: bool = False
+) -> bytes:
+    """A one-sheet workbook over a caller-built worksheet and stylesheet
+    part, with the 1904 flag when asked for."""
+    return _xlsx_package(
+        sheet, sheet_name="Temporal", styles_xml=styles, date1904=date1904
     )
 
 
 def generate_xlsx_temporal_formats() -> bytes:
     """The style paths a writer cannot express directly: a built-in id
-    override, one-level cellStyleXfs inheritance, a cached formula date, an
-    uncached formula, a `t="d"` datetime with milliseconds, and a mixed
-    `positive;negative` format."""
+    override, one-level cellStyleXfs inheritance, an explicit
+    ``applyNumberFormat="1"`` General override over a date cellStyleXf, a
+    cached formula date, an uncached formula, a ``t="d"`` datetime with
+    milliseconds, and a mixed ``positive;negative`` format."""
     main = _MAIN_NS
     sheet = _XML_DECL + (
         f'<worksheet xmlns="{main}"><sheetData>'
@@ -1757,6 +1842,9 @@ def generate_xlsx_temporal_formats() -> bytes:
         # A7/A8: one format, two sections, picked by sign.
         '<row r="7"><c r="A7" s="4"><v>3.5</v></c></row>'
         '<row r="8"><c r="A8" s="4"><v>-3.5</v></c></row>'
+        # A9 explicitly applies General (numFmtId=0, applyNumberFormat=1) over
+        # the date cellStyleXf (xfId=0), suppressing inheritance.
+        '<row r="9"><c r="A9" s="5"><v>46037</v></c></row>'
         "</sheetData></worksheet>"
     )
     styles = _XML_DECL + (
@@ -1767,12 +1855,13 @@ def generate_xlsx_temporal_formats() -> bytes:
         '<numFmt numFmtId="166" formatCode="0.00;[Red]yyyy-mm-dd"/>'
         "</numFmts>"
         '<cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>'
-        '<cellXfs count="5">'
+        '<cellXfs count="6">'
         '<xf numFmtId="0"/>'
         '<xf numFmtId="22"/>'
         '<xf numFmtId="165"/>'
         '<xf numFmtId="0" xfId="0"/>'
         '<xf numFmtId="166"/>'
+        '<xf numFmtId="0" xfId="0" applyNumberFormat="1"/>'
         "</cellXfs></styleSheet>"
     )
     return _xlsx_temporal_package(sheet, styles)

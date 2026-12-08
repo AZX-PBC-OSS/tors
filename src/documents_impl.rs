@@ -12066,6 +12066,242 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_headers_merges_tabs_and_refs_are_capped_at_multibyte_boundaries() {
+        // Cap+1 multibyte strings on every file-controlled metadata field
+        // outside cell values/formulas: sheet name, declared_dimension,
+        // merged_cells, chartsheets, unreadable_sheets, hyperlink.cell_ref,
+        // and comment.cell_ref.
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+
+        let cap = 16usize;
+        let over = "é".repeat(cap + 1);
+        let expected = "é".repeat(cap);
+
+        let workbook = format!(
+            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>\
+             <sheet name=\"{over}\" sheetId=\"1\" r:id=\"rId1\"/>\
+             <sheet name=\"{over}\" sheetId=\"2\" r:id=\"rId2\"/>\
+             <sheet name=\"{over}\" sheetId=\"3\" r:id=\"rId3\"/>\
+             </sheets></workbook>"
+        );
+        let workbook_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+             <Relationship Id=\"rId2\" Type=\"{R}/chartsheet\" Target=\"chartsheets/chart1.xml\"/>\
+             <Relationship Id=\"rId3\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet3.xml\"/>\
+             </Relationships>"
+        );
+        let sheet1 = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\" xmlns:r=\"{R}\">\
+             <dimension ref=\"{over}\"/>\
+             <sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>\
+             <mergeCells count=\"1\"><mergeCell ref=\"{over}\"/></mergeCells>\
+             <hyperlinks><hyperlink ref=\"{over}\" location=\"A1\"/></hyperlinks>\
+             </worksheet>"
+        );
+        let sheet1_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
+             </Relationships>"
+        );
+        let comments = format!(
+            "<?xml version=\"1.0\"?><comments xmlns=\"{M}\"><commentList>\
+             <comment ref=\"{over}\"><text><t>ok</t></text></comment>\
+             </commentList></comments>"
+        );
+        let chart1 = format!("<?xml version=\"1.0\"?><chartsheet xmlns=\"{M}\"/>");
+        let content_types = format!(
+            "<?xml version=\"1.0\"?><Types xmlns=\"{CT}\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             </Types>"
+        );
+        let root_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/>\
+             </Relationships>"
+        );
+        let zip = zip_of(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("xl/workbook.xml", workbook.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                sheet1_rels.as_bytes(),
+            ),
+            ("xl/comments1.xml", comments.as_bytes()),
+            ("xl/chartsheets/chart1.xml", chart1.as_bytes()),
+            ("xl/worksheets/sheet3.xml", b"<worksheet"),
+        ]);
+
+        let options = StructureOptions::default().with_max_cell_chars(cap);
+        let report =
+            document_structure(zip, Some("capped-meta.xlsx"), None, Backend::Auto, &options)
+                .expect("workbook parses cleanly");
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.text_truncated);
+        assert!(!xlsx.entries_truncated);
+        assert_eq!(xlsx.chartsheets, vec![expected.clone()]);
+        assert_eq!(xlsx.unreadable_sheets, vec![expected.clone()]);
+
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.name, expected);
+        assert_eq!(sheet.declared_dimension.as_deref(), Some(expected.as_str()));
+        assert_eq!(sheet.merged_cells, vec![expected.clone()]);
+        assert_eq!(sheet.hyperlinks.len(), 1);
+        assert_eq!(sheet.hyperlinks[0].cell_ref, expected);
+        assert!(sheet.hyperlinks[0].text_truncated);
+        assert_eq!(sheet.comments.len(), 1);
+        assert_eq!(sheet.comments[0].cell_ref, expected);
+        assert!(sheet.comments[0].text_truncated);
+    }
+
+    #[test]
+    fn xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole() {
+        // 65 worksheets each carrying a 1 MiB name and one cell under a 2 MiB
+        // per-field cap: 64 sheets fill the 64 MiB cumulative text budget
+        // exactly, and the 65th sheet is omitted whole (never emitted with an
+        // empty placeholder name and never marshalling its cells).
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+
+        let one_mib_name = "s".repeat(1024 * 1024);
+        let mut sheet_tags = String::new();
+        let mut wb_rels = String::new();
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>42</v></c></row></sheetData></worksheet>"
+        );
+        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+        for idx in 1..=65 {
+            sheet_tags.push_str(&format!(
+                "<sheet name=\"{one_mib_name}\" sheetId=\"{idx}\" r:id=\"rId{idx}\"/>"
+            ));
+            wb_rels.push_str(&format!(
+                "<Relationship Id=\"rId{idx}\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet{idx}.xml\"/>"
+            ));
+            parts.push((
+                format!("xl/worksheets/sheet{idx}.xml"),
+                sheet_xml.as_bytes().to_vec(),
+            ));
+        }
+        let workbook = format!(
+            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\"><sheets>{sheet_tags}</sheets></workbook>"
+        );
+        let workbook_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">{wb_rels}</Relationships>"
+        );
+        let content_types = format!(
+            "<?xml version=\"1.0\"?><Types xmlns=\"{CT}\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             </Types>"
+        );
+        let root_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/>\
+             </Relationships>"
+        );
+        let mut all_parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("xl/workbook.xml", workbook.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+        ];
+        for (path, bytes) in &parts {
+            all_parts.push((path.as_str(), bytes.as_slice()));
+        }
+        let zip = zip_of(&all_parts);
+
+        let options = StructureOptions::default()
+            .with_max_bytes(128 * 1024 * 1024)
+            .with_max_cell_chars(2 * 1024 * 1024);
+        let report = document_structure(zip, Some("huge-tabs.xlsx"), None, Backend::Auto, &options)
+            .expect("workbook parses cleanly");
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(xlsx.sheets.len(), 64);
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.text_truncated);
+        assert!(xlsx.sheets.iter().all(|s| s.name.len() == 1024 * 1024));
+        assert!(xlsx.sheets.iter().all(|s| s.cells.len() == 1));
+    }
+
+    #[test]
+    fn xlsx_per_cell_number_format_charges_cumulative_text_budget() {
+        // A 255-scalar format code built from 4-byte emoji is 1,011 UTF-8
+        // bytes (at the per-style cap, never omitted). Repeated across 66,500
+        // numeric cells (well below MAX_STRUCTURE_ENTRIES = 200,000), its
+        // per-cell byte charge hits the 64 MiB cumulative budget while
+        // keeping one shared `Arc<str>` across emitted cells.
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let fmt_code = format!("\"{}\"0", "🦀".repeat(252));
+        assert_eq!(fmt_code.chars().count(), MAX_XLSX_NUMBER_FORMAT_CHARS);
+        let fmt_bytes = fmt_code.len();
+        assert_eq!(fmt_bytes, 1 + 252 * 4 + 2);
+
+        let styles = format!(
+            "<?xml version=\"1.0\"?><styleSheet xmlns=\"{M}\"><numFmts count=\"1\">\
+             <numFmt numFmtId=\"164\" formatCode=\"{}\"/>\
+             </numFmts><cellXfs count=\"1\"><xf numFmtId=\"164\"/></cellXfs></styleSheet>",
+            xml_text(&fmt_code).replace('"', "&quot;")
+        );
+        let total_cells = 66_500usize;
+        let mut rows = String::with_capacity(total_cells * 48);
+        for row in 1..=total_cells {
+            rows.push_str(&format!(
+                "<row r=\"{row}\"><c r=\"A{row}\" s=\"0\"><v>1</v></c></row>"
+            ));
+        }
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData></worksheet>"
+        );
+        let zip = structure_xlsx_package_with(&[&sheet_xml], None, Some(&styles), false);
+
+        let report = document_structure(
+            zip,
+            Some("fmt-budget.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .expect("workbook parses cleanly");
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(!xlsx.number_format_omitted);
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.text_truncated);
+        let sheet = &xlsx.sheets[0];
+        // Phase 1 charged defined_name "Fan" (3) + "Sheet0!$A$1" (11) +
+        // sheet.name "Sheet0" (6) = 20 bytes (no mergeCells in this sheet).
+        let expected_cells = (MAX_XLSX_STRUCTURE_TEXT_BYTES - 20) / fmt_bytes;
+        assert_eq!(sheet.cells.len(), expected_cells);
+        let first_fmt = sheet.cells[0]
+            .number_format
+            .as_ref()
+            .expect("number format present");
+        assert!(
+            sheet
+                .cells
+                .iter()
+                .all(|c| Arc::ptr_eq(c.number_format.as_ref().unwrap(), first_fmt))
+        );
+    }
+
+    #[test]
     fn the_entry_cap_truncates_with_a_marker() {
         // The cap boundary, measured through the real reader: 199,999
         // cells fit; exactly 200,000 fit; 200,001 truncates to 200,000

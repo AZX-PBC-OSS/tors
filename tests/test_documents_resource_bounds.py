@@ -864,7 +864,7 @@ print(
 
 # The pre-fix fan-out (one uncapped String clone per cell) held 20,000 x
 # 40 KiB ~ 800 MiB for this fixture. The cap + budget hold the payload at
-# 2,048 capped cells backed by one interned shared string, so the 200 MiB
+# 2,047 capped cells backed by one interned shared string, so the 200 MiB
 # ceiling sits ~10x above the measured green baseline and well below the
 # red it catches.
 _XLSX_TEXT_FANOUT_RSS_CAP_KB = 200_000
