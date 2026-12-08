@@ -9617,8 +9617,9 @@ say) still converts, because content, not the name, picks the extractor:
 
 1. an explicit `format=` (extension spelling, no dot, case-insensitive);
 2. the content markers: the binary signatures first (PDF header, RTF open group, OLE
-   stream names, ZIP package mimetype), then the HTML document marker (after a BOM and
-   whitespace, the first markup is `<!DOCTYPE html` or `<html`, case-insensitive), then
+   stream names, ZIP package mimetype), then the HTML document marker (after a UTF-8,
+   UTF-16LE, or UTF-16BE BOM, whitespace, and an optional `<?xml …?>` declaration, the
+   first markup is `<!DOCTYPE html` or `<html`, case-insensitive), then
    the CSV heuristic, the last resort of content resolution: text, not markup, where
    the first up-to-64 non-empty lines each carry the same count (≥1) of one delimiter
    candidate (`,` / `;` / TAB, tried in that order), two lines minimum;
@@ -9788,6 +9789,22 @@ non-HTML refusal follows format resolution inside the detached pass (an
 explicit `format=` names it, otherwise the content markers do), before
 engine conversion.
 
+**HTML character encoding**: every HTML surface (`to_markdown`, `to_text`,
+[`html_title`](#torsdocumentshtml_title), [`html_extract`](#torsdocumentshtml_extract),
+and [`document_structure`](#torsdocumentsdocument_structure)) decodes raw HTML bytes
+once at the byte boundary using a 4-tier pipeline: (1) BOM sniffing (`UTF-8`,
+`UTF-16LE`, `UTF-16BE`, overriding conflicting `<meta>`), (2) a bounded 1,024-byte
+WHATWG `<meta>` prescan (`<meta charset>` and `<meta http-equiv="content-type">`,
+ignoring `REPLACEMENT` and unknown labels and remapping `UTF-16` → `UTF-8` and
+`x-user-defined` → `windows-1252`), (3) a zero-copy valid UTF-8 fast path when
+neither a BOM nor a recognized `<meta>` matched, and (4) a bounded 64 KiB
+`chardetng` fallback anchored at the first non-ASCII byte with
+`Utf8Detection::Allow` and `Iso2022JpDetection::Deny`. Tiers 1 and 2 outrank
+UTF-8 validity: a valid UTF-8 `Café` page declaring `<meta charset="windows-1252">`
+decodes as `CafÃ©` (prepend a UTF-8 BOM to force UTF-8 on a mislabeled page).
+Tier 4 never raises on a wrong guess and decodes the full buffer lossily
+(`U+FFFD`) via `decode_without_bom_handling`.
+
 `to_text` is the same conversion, routing, and
 `pages=`/`password=`/`max_bytes=`/`exclude_tags=`
 semantics, with the markdown normalized to plain text, one text shape for every
@@ -9955,7 +9972,7 @@ own shape, browsers included), measured at ~4× per doubling of depth past
 ~25k nested elements.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or
-copy (`data=`). Like every input budget on this surface it bounds the
+copy (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
 INPUT SIZE, not the engine's peak RSS: the parse itself is early-exit and
 zero-DOM, but the ceiling is a byte cap on what is handed in, not on what
 an engine might inflate it to. Under `None`, a `path=` read is bounded by
@@ -9988,8 +10005,10 @@ def html_extract(
 ```
 
 The document's own title and its boilerplate-stripped GFM markdown, from
-ONE read of one HTML document — the fused ingestion entry: `html_title`'s
-scan and the conversion lane's forced-HTML render paid once, not twice.
+ONE read and ONE byte-boundary encoding decode (BOM → 1,024-byte `<meta>`
+prescan → UTF-8 → bounded `chardetng` fallback) of one HTML document — the
+fused ingestion entry: `html_title`'s scan and the conversion lane's
+forced-HTML render paid once, not twice.
 `exclude_tags=`, `max_bytes=` (and `path=`/`data=`) are
 `to_markdown`'s contract exactly; `max_title_chars=` is a positive
 codepoint budget on the title alone, never the body. The whole pass runs
@@ -10090,10 +10109,16 @@ tors.documents.sniff(b'{"unit": "T-101", "ok": true}\n{"unit": "T-102", "ok": fa
 #  declined by the CSV heuristic; not a documents format, `format=` the escape hatch
 ```
 
-Three doctrine notes, all probed and pinned. XHTML: an `<?xml version="1.0"?>`
+Three doctrine notes, all probed and pinned. XHTML and UTF-16: an `<?xml version="1.0"?>`
 prologue before the doctype is skipped by the HTML marker (XHTML is HTML's XML
-serialization), so `sniff(b'<?xml version="1.0"?><!DOCTYPE html...')` is `Format.HTML`,
-while every other XML vocabulary (`<svg`, DocBook) sniff-answers `None`. JSON-lines:
+serialization), and UTF-8, UTF-16LE, and UTF-16BE BOMs are recognized before the
+marker, so `sniff(b'<?xml version="1.0"?><!DOCTYPE html...')` and UTF-16-encoded HTML
+documents with a BOM both return `Format.HTML`, while HTML fragments (including UTF-16
+fragments like `<div>…</div>`) and every other XML vocabulary (`<svg`, DocBook)
+sniff-answer `None`. For UTF-16LE/UTF-16BE inputs, marker detection inspects at
+most the first 2,048 bytes (1,024 UTF-16 code units) after the BOM (a UTF-16
+document whose marker appears past that prefix returns `None` from `sniff` and
+falls back to extension or explicit `format="html"` routing). JSON-lines:
 record lines opening with `{` (or `[`) are declined by the CSV heuristic: their
 comma counts agree across lines (every record serializes the same keys), so the
 delimiter witness alone would claim them, and anydoc's csv parser would then mangle

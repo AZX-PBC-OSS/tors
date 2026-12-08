@@ -361,9 +361,11 @@ def html_extract(
     max_title_chars: int | None = None,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read and one native pass (the full contract is the native
-    function's docstring), for HTML ingestion: the caller that wants both
-    answers pays for one file read instead of two.
+    from ONE read, ONE byte-boundary encoding decode (BOM → 1,024-byte
+    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback), and one
+    native pass (the full contract is the native function's docstring), for
+    HTML ingestion: the caller that wants both answers pays for one file
+    read instead of two.
 
     The bytes are an HTML document by contract (the HTML lane's
     forced-format entry). ``exclude_tags=`` drops elements and all of their
@@ -394,8 +396,10 @@ def html_title(
     max_chars: int | None = None,
 ) -> str | None:
     """The document's own ``<title>`` text from a file or from bytes,
-    scanned by a linear zero-DOM ``html5ever`` tokenizer sink (the full
-    contract is the native function's docstring). Exactly one of ``path``
+    decoded at the byte boundary (BOM → 1,024-byte ``<meta>`` prescan →
+    UTF-8 → bounded ``chardetng`` fallback) and scanned by a linear zero-DOM
+    ``html5ever`` tokenizer sink (the full contract is the native function's
+    docstring). Exactly one of ``path``
     (a regular file: FIFOs, devices, and sockets are refused before the
     read) or ``data`` (the page's bytes). ``None`` is the ordinary answer
     for a document with no title, an empty one, or one holding only
@@ -426,7 +430,10 @@ def html_title(
 def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what a
     content-sniffed ``to_markdown`` call (without an explicit ``format=``
-    override) would resolve ``data`` to with no path and no extension.
+    override) would resolve ``data`` to with no path and no extension
+    (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML documents,
+    where UTF-16 marker detection inspects the first 2,048 bytes / 1,024
+    code units after the BOM while preserving the no-fragment rule).
     Inspects ZIP packages via a bounded metadata-only preflight and walks
     OLE container directory/FAT chains behind a pre-open 50,000-entry
     directory guard before opening. ``None`` covers unrecognized content

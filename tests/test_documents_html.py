@@ -50,6 +50,14 @@ What this gate pins:
   spellings (sync/async x path/data), with shim-identity re-export,
   cross-function parity, and concurrent (thread + gathered-task)
   byte-identity pinned.
+- byte-boundary HTML auto-encoding (``TestHtmlAutoEncoding``): BOM
+  sniffing (UTF-8, UTF-16LE, UTF-16BE) and UTF-16 HTML sniffing across
+  ``to_markdown``, ``to_text``, ``html_title``, ``html_extract``,
+  ``document_structure``, and ``sniff``; bounded 1,024-byte WHATWG
+  ``<meta>`` prescan (including tier-2-over-tier-3 precedence and BOM
+  override, comment/window exclusions, and WHATWG remapping/replacement
+  rules); valid-UTF-8 passthrough and bounded ``chardetng`` fallback;
+  binary-input refusal and ``max_bytes`` ceiling precedence.
 """
 
 from __future__ import annotations
@@ -238,9 +246,7 @@ class TestExclusion:
         lowercased = to_markdown(
             data=HTML_PAGE.encode(), format="html", exclude_tags=["ASIDE", "Aside"]
         )
-        already_lower = to_markdown(
-            data=HTML_PAGE.encode(), format="html", exclude_tags=["aside"]
-        )
+        already_lower = to_markdown(data=HTML_PAGE.encode(), format="html", exclude_tags=["aside"])
 
         assert lowercased == already_lower
         assert "torque specs" not in lowercased[1]
@@ -272,9 +278,7 @@ class TestExclusion:
     ) -> None:
         """A valid exclusion can cover the whole tree; that is an empty
         conversion, not the lane's missing-content failure."""
-        resolved, markdown = to_markdown(
-            data=HTML_PAGE.encode(), format="html", exclude_tags=[tag]
-        )
+        resolved, markdown = to_markdown(data=HTML_PAGE.encode(), format="html", exclude_tags=[tag])
 
         assert resolved is documents.Format.HTML
         assert markdown == ""
@@ -292,9 +296,7 @@ class TestExclusion:
         assert "link noise" in baseline
         assert "table noise" in baseline
 
-        _resolved, markdown = to_markdown(
-            data=html, format="html", exclude_tags=["a", "aside"]
-        )
+        _resolved, markdown = to_markdown(data=html, format="html", exclude_tags=["a", "aside"])
 
         assert "link noise" not in markdown
         assert "table noise" not in markdown
@@ -487,9 +489,7 @@ class TestArgumentContract:
         )
         assert "torque specs" not in expected[1]
         with pytest.raises(ValueError, match="too many"):
-            to_markdown(
-                data=HTML_PAGE.encode(), format="html", exclude_tags=["aside"] * 257
-            )
+            to_markdown(data=HTML_PAGE.encode(), format="html", exclude_tags=["aside"] * 257)
 
     def test_an_endless_sequence_stops_at_the_cap_without_reading_len(self) -> None:
         """A finite list cannot prove the unbounded-sequence backstop: this
@@ -626,15 +626,12 @@ FAKE_TITLE_TRAPS = {
     "script": '<script>var s = "<title>fake</title>";</script>',
     # An inner </script> in double-escaped script data changes the
     # tokenizer state; it does not close the script element.
-    "script-double-escaped": (
-        "<script><!--<script></script><title>fake</title>--></script>"
-    ),
+    "script-double-escaped": ("<script><!--<script></script><title>fake</title>--></script>"),
     "style": "<style>/* <title>fake</title> */</style>",
     "noscript": "<noscript><title>fake</title></noscript>",
     "template": "<template><title>fake</title></template>",
     "nested-template": (
-        "<template><template><title>fake</title></template>"
-        "<title>fake</title></template>"
+        "<template><template><title>fake</title></template><title>fake</title></template>"
     ),
     "svg": "<svg><title>Logo</title></svg>",
     "nested-svg": "<svg><svg><title>Logo</title></svg><title>Logo</title></svg>",
@@ -664,7 +661,7 @@ FAKE_TITLE_TRAPS = {
     ),
     # With no whitespace before />, the slash is part of the unquoted value,
     # not a self-closing flag; the SVG title remains foreign content.
-    "svg-unquoted-value-slash": '<svg x=y/><title>Logo</title></svg>',
+    "svg-unquoted-value-slash": "<svg x=y/><title>Logo</title></svg>",
     "attribute": '<div data-x="<title>fake</title>"></div>',
     "textarea": "<textarea><title>fake</title></textarea>",
     # HTML closes a comment on --!> as well as -->; treating the former as
@@ -673,8 +670,7 @@ FAKE_TITLE_TRAPS = {
     # HTML raw text inside a template is still raw text: markup spelled by
     # a script string can neither close nor open a template element.
     "template-script-close": (
-        '<template><script>var s = "</template><title>fake</title>";'
-        "</script></template>"
+        '<template><script>var s = "</template><title>fake</title>";</script></template>'
     ),
     "template-script-open": '<template><script>var s = "<template>";</script></template>',
     # Quotes only open quoted values in HTML's before-attribute-value state.
@@ -741,16 +737,11 @@ class TestHtmlTitle:
         assert documents.html_title(data=page.encode()) is None
 
     @pytest.mark.parametrize("foreign_name", ["mglyph", "malignmark"])
-    def test_mathml_text_integration_exceptions_use_foreign_rules(
-        self, foreign_name: str
-    ) -> None:
+    def test_mathml_text_integration_exceptions_use_foreign_rules(self, foreign_name: str) -> None:
         """``mglyph``/``malignmark`` are the MathML text integration
         point's foreign-content exceptions. Their self-closing title closes
         instead of opening HTML RCDATA, so the later document title wins."""
-        page = (
-            f"<math><mtext><{foreign_name}><title/></mtext></math>"
-            "<title>Real</title>"
-        ).encode()
+        page = (f"<math><mtext><{foreign_name}><title/></mtext></math><title>Real</title>").encode()
 
         assert documents.html_title(data=page) == "Real"
         assert documents.html_extract(data=page).title == "Real"
@@ -761,10 +752,7 @@ class TestHtmlTitle:
         its title's slash is ignored and RCDATA runs to EOF — that
         unterminated title element is the document's first one, and its
         text (tags stripped) reaches the real title's spelling."""
-        page = (
-            b"<math><mtext><span><mglyph><title/></span></mtext></math>"
-            b"<title>Real</title>"
-        )
+        page = b"<math><mtext><span><mglyph><title/></span></mtext></math><title>Real</title>"
 
         assert documents.html_title(data=page) == "Real"
         assert documents.html_extract(data=page).title == "Real"
@@ -815,8 +803,7 @@ class TestHtmlTitle:
                 id="select-ordinary-element-stays-open",
             ),
             pytest.param(
-                b"<select><script>x</script><title>fake</title></select>"
-                b"<title>Real</title>",
+                b"<select><script>x</script><title>fake</title></select><title>Real</title>",
                 "fake",
                 id="select-keeps-script-raw-text",
             ),
@@ -826,8 +813,7 @@ class TestHtmlTitle:
                 id="select-an-input-is-void-and-the-title-follows",
             ),
             pytest.param(
-                b"<select><textarea></textarea><title>fake</title></select>"
-                b"<title>Real</title>",
+                b"<select><textarea></textarea><title>fake</title></select><title>Real</title>",
                 "fake",
                 id="select-a-textarea-keeps-its-own-raw-text",
             ),
@@ -857,8 +843,7 @@ class TestHtmlTitle:
                 id="frameset-is-a-frameset-document-past-its-end-tag",
             ),
             pytest.param(
-                b"<div><frameset><title>fake</title></frameset></div>"
-                b"<title>Real</title>",
+                b"<div><frameset><title>fake</title></frameset></div><title>Real</title>",
                 None,
                 id="frameset-is-a-frameset-document-after-an-element",
             ),
@@ -914,9 +899,7 @@ class TestHtmlTitle:
             ),
         ],
     )
-    def test_a_frameset_document_holds_no_title(
-        self, page: bytes, expected: str | None
-    ) -> None:
+    def test_a_frameset_document_holds_no_title(self, page: bytes, expected: str | None) -> None:
         """A ``frameset`` the parser accepts makes a document that can
         hold no title element at all; body content or ``pre``/``listing``
         keeps the parser's ``frameset-ok`` flag false instead, so the
@@ -941,10 +924,7 @@ class TestHtmlTitle:
         "text" mode, which leaves ``frameset-ok`` set: only its start tag
         can block a frameset, and ``script`` is not in that class. The
         implicit body the parser inserts here still allows the frameset."""
-        page = (
-            b"<html><head></head><script>x</script>"
-            b"<frameset><title>fake</title></frameset>"
-        )
+        page = b"<html><head></head><script>x</script><frameset><title>fake</title></frameset>"
 
         assert documents.html_title(data=page) is None
         assert documents.html_extract(data=page).title is None
@@ -963,10 +943,7 @@ class TestHtmlTitle:
         """MathML has no SVG-style ``title`` integration point. Its
         foreign title's end tag must not close an outer SVG title frame;
         the following HTML-integration-point script therefore stays raw."""
-        page = (
-            "<svg><title><math><title></title></math><script/>"
-            "</title></svg><title>Real</title>"
-        )
+        page = "<svg><title><math><title></title></math><script/></title></svg><title>Real</title>"
 
         assert documents.html_title(data=page.encode()) is None
 
@@ -1061,8 +1038,7 @@ class TestHtmlTitle:
         ("page", "expected"),
         [
             pytest.param(
-                b'<head><input type="&#104;idden"></head>'
-                b"<frameset><title>fake</title></frameset>",
+                b'<head><input type="&#104;idden"></head><frameset><title>fake</title></frameset>',
                 None,
                 id="hidden-input-keeps-frameset-eligibility",
             ),
@@ -1089,14 +1065,10 @@ class TestHtmlTitle:
         top-level title), and a DOCTYPE token ends at its first ``>`` even
         inside a quoted public identifier."""
         integration_point = (
-            b"<svg><foreignObject><title>fake</title></foreignObject></svg>"
-            b"<title>Real</title>"
+            b"<svg><foreignObject><title>fake</title></foreignObject></svg><title>Real</title>"
         )
         assert documents.html_title(data=integration_point) == "fake"
-        mathml_point = (
-            b"<math><mtext><title>fake</title></mtext></math>"
-            b"<title>Real</title>"
-        )
+        mathml_point = b"<math><mtext><title>fake</title></mtext></math><title>Real</title>"
         assert documents.html_title(data=mathml_point) == "fake"
         # MathML's annotation-xml is an HTML integration point when its
         # encoding says so.
@@ -1106,7 +1078,7 @@ class TestHtmlTitle:
             b"<title>Real</title>"
         )
         assert documents.html_title(data=annotation_xml) == "fake"
-        doctype_quote = b'<!DOCTYPE html PUBLIC \"><title>fake</title>\">'
+        doctype_quote = b'<!DOCTYPE html PUBLIC "><title>fake</title>">'
         assert documents.html_title(data=doctype_quote) == "fake"
 
     def test_a_multi_megabyte_unclosed_title_stays_bounded(self) -> None:
@@ -1190,9 +1162,7 @@ class TestHtmlTitle:
         ],
         ids=["zero", "negative", "too-large", "bool", "float", "str"],
     )
-    def test_max_chars_must_be_a_positive_int(
-        self, bad: object, error: type[Exception]
-    ) -> None:
+    def test_max_chars_must_be_a_positive_int(self, bad: object, error: type[Exception]) -> None:
         with pytest.raises(error, match="max_chars"):
             documents.html_title(data=b"<title>Real</title>", max_chars=bad)
 
@@ -1216,9 +1186,7 @@ class TestHtmlTitle:
         with pytest.raises(ValueError, match="max_chars"):
             documents.html_title(tmp_path / "absent.html", max_chars=0)
 
-    def test_path_and_data_are_exclusive_and_data_is_strict_bytes(
-        self, tmp_path: Path
-    ) -> None:
+    def test_path_and_data_are_exclusive_and_data_is_strict_bytes(self, tmp_path: Path) -> None:
         page = tmp_path / "report.html"
         page.write_text(TITLE_PAGE, encoding="utf-8")
 
@@ -1393,9 +1361,7 @@ class TestHtmlExtract:
     ``exclude_tags``) answered from one read, with the ordering invariant
     that makes the title survive an exclusion of the head it lives in."""
 
-    def test_one_read_answers_with_the_two_constituents_own_answers(
-        self, tmp_path: Path
-    ) -> None:
+    def test_one_read_answers_with_the_two_constituents_own_answers(self, tmp_path: Path) -> None:
         page = tmp_path / "report.html"
         page.write_text(HTML_PAGE, encoding="utf-8")
 
@@ -1405,9 +1371,10 @@ class TestHtmlExtract:
         # parity: the standalone scanner's title, the conversion pair's
         # forced-HTML markdown
         assert result.title == documents.html_title(page) == "Quarterly report"
-        assert result.markdown == to_markdown(
-            page, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
-        )[1]
+        assert (
+            result.markdown
+            == to_markdown(page, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS)[1]
+        )
         assert "Pump overhaul" in result.markdown
         for noise in BOILERPLATE_TEXT:
             assert noise not in result.markdown, noise
@@ -1428,9 +1395,7 @@ class TestHtmlExtract:
             b"<svg><br><title>Real</title>",
         ):
             assert (
-                documents.html_extract(data=page).title
-                == documents.html_title(data=page)
-                == "Real"
+                documents.html_extract(data=page).title == documents.html_title(data=page) == "Real"
             )
 
     def test_the_title_survives_excluding_the_head_it_lives_in(self) -> None:
@@ -1524,17 +1489,13 @@ class TestHtmlExtract:
         with pytest.raises(error, match="max_title_chars"):
             documents.html_extract(data=HTML_PAGE.encode(), max_title_chars=bad)
 
-    def test_max_title_chars_is_validated_before_anything_is_read(
-        self, tmp_path: Path
-    ) -> None:
+    def test_max_title_chars_is_validated_before_anything_is_read(self, tmp_path: Path) -> None:
         """The argument contract runs under the GIL, before the detached
         pass: a bad budget on an absent path answers its own refusal."""
         with pytest.raises(ValueError, match="max_title_chars"):
             documents.html_extract(tmp_path / "absent.html", max_title_chars=0)
 
-    def test_max_bytes_binds_before_the_read_and_before_the_copy(
-        self, tmp_path: Path
-    ) -> None:
+    def test_max_bytes_binds_before_the_read_and_before_the_copy(self, tmp_path: Path) -> None:
         page = tmp_path / "report.html"
         page.write_bytes(HTML_PAGE.encode())
         budget = len(HTML_PAGE.encode())
@@ -1563,9 +1524,7 @@ class TestHtmlExtract:
             documents.html_extract(data=big)
         assert documents.html_title(data=big) == "Real"
 
-    def test_the_argument_contract_is_the_shared_source_spine(
-        self, tmp_path: Path
-    ) -> None:
+    def test_the_argument_contract_is_the_shared_source_spine(self, tmp_path: Path) -> None:
         page = tmp_path / "report.html"
         page.write_text(HTML_PAGE, encoding="utf-8")
 
@@ -1595,25 +1554,20 @@ class TestHtmlExtractAsyncTwins:
         excluded = documents.HTML_BOILERPLATE_TAGS
         sync_result = documents.html_extract(page, exclude_tags=excluded)
 
-        async_result = asyncio.run(
-            aio_module.html_extract(page, exclude_tags=excluded)
-        )
+        async_result = asyncio.run(aio_module.html_extract(page, exclude_tags=excluded))
 
         assert isinstance(async_result, tors_documents.HtmlExtractResult)
         assert async_result == sync_result
-        assert asyncio.run(
-            aio_module.html_extract(data=HTML_PAGE.encode(), max_title_chars=9)
-        ).title == "Quarterly"
+        assert (
+            asyncio.run(aio_module.html_extract(data=HTML_PAGE.encode(), max_title_chars=9)).title
+            == "Quarterly"
+        )
 
     def test_the_async_spelling_surfaces_the_same_refusals(self) -> None:
         with pytest.raises(ValueError, match="max_title_chars"):
-            asyncio.run(
-                payload_aio.html_extract(data=HTML_PAGE.encode(), max_title_chars=0)
-            )
+            asyncio.run(payload_aio.html_extract(data=HTML_PAGE.encode(), max_title_chars=0))
         with pytest.raises(ValueError, match="exclude_tags"):
-            asyncio.run(
-                payload_aio.html_extract(data=HTML_PAGE.encode(), exclude_tags=["nav a"])
-            )
+            asyncio.run(payload_aio.html_extract(data=HTML_PAGE.encode(), exclude_tags=["nav a"]))
 
 
 # The assembled-ingestion document: one realistic page carrying every trap
@@ -1671,9 +1625,7 @@ class TestAssembledIngestionEndToEnd:
         """Sync and async, path and data=, the shim and the payload: all
         four spellings of the fused pass answer one structurally-equal
         result, with the boilerplate gone and the body's `---` kept."""
-        expected = documents.html_extract(
-            page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
-        )
+        expected = documents.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
 
         from_data = documents.html_extract(
             data=E2E_PAGE.encode(), exclude_tags=documents.HTML_BOILERPLATE_TAGS
@@ -1708,9 +1660,12 @@ class TestAssembledIngestionEndToEnd:
         fused = documents.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
 
         assert fused.title == documents.html_title(page_path)
-        assert fused.markdown == documents.to_markdown(
-            page_path, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
-        )[1]
+        assert (
+            fused.markdown
+            == documents.to_markdown(
+                page_path, format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
+            )[1]
+        )
         aio_md = asyncio.run(
             shim_aio.to_markdown(
                 data=E2E_PAGE.encode(), format="html", exclude_tags=documents.HTML_BOILERPLATE_TAGS
@@ -1730,14 +1685,10 @@ class TestAssembledIngestionEndToEnd:
         through the shim and eight gathered async tasks through the shim's
         aio module all answer the very same result — no torn reads, no
         cross-call bleed between the concurrent native passes."""
-        expected = documents.html_extract(
-            page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
-        )
+        expected = documents.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
 
         def sync_call() -> object:
-            return documents.html_extract(
-                page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS
-            )
+            return documents.html_extract(page_path, exclude_tags=documents.HTML_BOILERPLATE_TAGS)
 
         async def gather_eight() -> list[object]:
             return await asyncio.gather(
@@ -1754,3 +1705,304 @@ class TestAssembledIngestionEndToEnd:
 
         assert from_threads == [expected] * 8
         assert from_tasks == [expected] * 8
+
+
+class TestHtmlAutoEncoding:
+    """Byte-boundary HTML auto-encoding across ``to_markdown``, ``to_text``,
+    ``html_title``, ``html_extract``, ``document_structure``, and ``sniff``."""
+
+    @pytest.mark.parametrize(
+        "codec",
+        [
+            pytest.param("utf-8-sig", id="utf8-bom"),
+            pytest.param("utf-16-le", id="utf16le-bom"),
+            pytest.param("utf-16-be", id="utf16be-bom"),
+        ],
+    )
+    def test_bom_encoded_html_sniffs_routes_and_decodes_across_all_surfaces(
+        self, codec: str, tmp_path: Path
+    ) -> None:
+        page = (
+            "<!DOCTYPE html><html><head><title>Café 日本語</title></head>"
+            "<body><h1>Résumé</h1><p>Naïve façade</p></body></html>"
+        )
+        bom = {"utf-8-sig": b"", "utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff"}[codec]
+        raw = bom + page.encode(codec)
+
+        assert documents.sniff(raw) is documents.Format.HTML
+
+        # Extensionless and mislabeled `.txt` paths both route to HTML via BOM sniffing.
+        extensionless = tmp_path / "download"
+        mislabeled = tmp_path / "page.txt"
+        extensionless.write_bytes(raw)
+        mislabeled.write_bytes(raw)
+
+        for call_fmt, md in (
+            documents.to_markdown(data=raw),
+            documents.to_markdown(extensionless),
+            documents.to_markdown(mislabeled),
+        ):
+            assert call_fmt is documents.Format.HTML
+            assert "Résumé" in md
+            assert "Naïve façade" in md
+            assert "\ufeff" not in md
+
+        txt_fmt, text = documents.to_text(mislabeled)
+        assert txt_fmt is documents.Format.HTML
+        assert "Naïve façade" in text
+
+        assert documents.html_title(data=raw) == "Café 日本語"
+        extracted = documents.html_extract(data=raw)
+        assert extracted.title == "Café 日本語"
+        assert "Naïve façade" in extracted.markdown
+
+        report = documents.document_structure(data=raw)
+        assert report.format == "html"
+        assert isinstance(report.payload, tors_documents.HtmlStructure)
+        assert any("Résumé" in (node.text or "") for node in report.payload.nodes)
+
+    @pytest.mark.parametrize(
+        ("bom", "codec"),
+        [
+            pytest.param(b"\xff\xfe", "utf-16-le", id="utf16le"),
+            pytest.param(b"\xfe\xff", "utf-16-be", id="utf16be"),
+        ],
+    )
+    def test_utf16_xhtml_prologue_sniffs_and_fragments_stay_unsniffed(
+        self, bom: bytes, codec: str
+    ) -> None:
+        xhtml = (
+            '<?xml version="1.0" encoding="UTF-16"?>\n'
+            "<!DOCTYPE html><html><body><p>Café</p></body></html>"
+        )
+        assert documents.sniff(bom + xhtml.encode(codec)) is documents.Format.HTML
+        # The no-fragment rule holds for UTF-16 just as it does for UTF-8.
+        assert documents.sniff(bom + "<div>fragment</div>".encode(codec)) is None
+
+    def test_bom_overrides_conflicting_meta_charset(self) -> None:
+        html = (
+            "<!DOCTYPE html><html><head>"
+            '<meta charset="windows-1252">'
+            "<title>Café</title></head><body><p>Café</p></body></html>"
+        )
+        raw = html.encode("utf-8-sig")
+
+        assert documents.html_title(data=raw) == "Café"
+        extracted = documents.html_extract(data=raw)
+        assert extracted.title == "Café"
+        assert "Café" in extracted.markdown
+
+    @pytest.mark.parametrize(
+        ("meta_tag", "codec", "title_text", "body_text", "expected_title", "expected_body"),
+        [
+            pytest.param(
+                '<meta charset="windows-1252">',
+                "cp1252",
+                "Café €",
+                "Naïve façade €",
+                "Café €",
+                "Naïve façade €",
+                id="double-quoted-windows-1252",
+            ),
+            pytest.param(
+                "<meta charset='shift_jis'>",
+                "shift_jis",
+                "日本語タイトル",
+                "シフトJISの本文です。",
+                "日本語タイトル",
+                "シフトJISの本文です。",
+                id="single-quoted-shift-jis",
+            ),
+            pytest.param(
+                '<meta http-equiv="Content-Type" content="text/html; charset=gbk">',
+                "gbk",
+                "简体中文标题",
+                "简体中文正文内容。",
+                "简体中文标题",
+                "简体中文正文内容。",
+                id="http-equiv-content-type-gbk",
+            ),
+            pytest.param(
+                "<meta charset=euc-kr>",
+                "euc-kr",
+                "한국어 제목",
+                "한국어 본문 내용입니다.",
+                "한국어 제목",
+                "한국어 본문 내용입니다.",
+                id="unquoted-euc-kr",
+            ),
+            pytest.param(
+                '<meta charset="windows-1252">',
+                "utf-8",
+                "Café",
+                "Café",
+                "CafÃ©",
+                "CafÃ©",
+                id="meta-outranks-valid-utf8",
+            ),
+            pytest.param(
+                '<meta charset="windows-1252">',
+                "utf-8-sig",
+                "Café",
+                "Café",
+                "Café",
+                "Café",
+                id="utf8-bom-overrides-mislabeled-meta",
+            ),
+        ],
+    )
+    def test_meta_charset_prescan_decodes_across_all_html_surfaces(
+        self,
+        meta_tag: str,
+        codec: str,
+        title_text: str,
+        body_text: str,
+        expected_title: str,
+        expected_body: str,
+    ) -> None:
+        html = (
+            f"<!DOCTYPE html><html><head>{meta_tag}<title>{title_text}</title></head>"
+            f"<body><h1>{title_text}</h1><p>{body_text}</p></body></html>"
+        )
+        raw = html.encode(codec)
+
+        fmt, md = documents.to_markdown(data=raw)
+        assert fmt is documents.Format.HTML
+        assert expected_body in md
+
+        txt_fmt, text = documents.to_text(data=raw)
+        assert txt_fmt is documents.Format.HTML
+        assert expected_body in text
+
+        assert documents.html_title(data=raw) == expected_title
+
+        extracted = documents.html_extract(data=raw)
+        assert extracted.title == expected_title
+        assert expected_body in extracted.markdown
+
+        report = documents.document_structure(data=raw)
+        assert report.format == "html"
+        assert isinstance(report.payload, tors_documents.HtmlStructure)
+        assert any(expected_body in (node.text or "") for node in report.payload.nodes)
+
+    def test_commented_and_late_meta_declarations_are_ignored(self) -> None:
+        commented = (
+            '<!--><!---><!-- <meta charset="shift_jis"> -->'
+            "<html><head><title>Café</title></head><body><p>Café</p></body></html>"
+        ).encode()
+        assert documents.html_title(data=commented) == "Café"
+        assert "Café" in documents.html_extract(data=commented).markdown
+
+        # A <meta charset> placed past byte 1,024 is outside the WHATWG prescan window.
+        padding = " " * 1040
+        late_meta = (
+            f"<html><head>{padding}"
+            '<meta charset="windows-1252">'
+            "<title>Café</title></head><body><p>Café</p></body></html>"
+        ).encode()
+        assert documents.html_title(data=late_meta) == "Café"
+        assert "Café" in documents.html_extract(data=late_meta).markdown
+
+    def test_whatwg_meta_quirks_utf16_x_user_defined_and_replacement(self) -> None:
+        # WHATWG §13.2.3.2: <meta charset="utf-16"> on ASCII-compatible UTF-8 bytes -> UTF-8.
+        utf16_meta = (
+            '<html><head><meta charset="utf-16"><title>Café</title></head>'
+            "<body><p>Café</p></body></html>"
+        ).encode()
+        ext_utf16 = documents.html_extract(data=utf16_meta)
+        assert ext_utf16.title == "Café"
+        assert "Café" in ext_utf16.markdown
+
+        # WHATWG §13.2.3.2: <meta charset="x-user-defined"> -> Windows-1252.
+        x_user_defined = (
+            b'<html><head><meta charset="x-user-defined">'
+            b"<title>Caf\xe9 \x80</title></head>"
+            b"<body><p>Caf\xe9 \x80</p></body></html>"
+        )
+        ext_xud = documents.html_extract(data=x_user_defined)
+        assert ext_xud.title == "Café €"
+        assert "Café €" in ext_xud.markdown
+
+        # REPLACEMENT encodings (e.g. hz-gb-2312) are ignored rather than blanking text.
+        replacement = (
+            b'<html><head><meta charset="hz-gb-2312"><title>Readable Title</title></head>'
+            b"<body><p>Readable body text</p></body></html>"
+        )
+        ext_repl = documents.html_extract(data=replacement)
+        assert ext_repl.title == "Readable Title"
+        assert "Readable body text" in ext_repl.markdown
+
+    def test_unlabeled_non_utf8_and_padded_head_fall_back_to_chardetng(self) -> None:
+        win1252 = (
+            b"<!DOCTYPE html><html><head><title>Caf\xe9</title></head>"
+            b"<body><p>Na\xefve fa\xe7ade</p></body></html>"
+        )
+        ext_win = documents.html_extract(data=win1252)
+        assert ext_win.title == "Café"
+        assert "Naïve façade" in ext_win.markdown
+
+        # Non-ASCII Shift_JIS starting after >64 KiB of ASCII <style> padding.
+        japanese = "日本語の文章と漢字かな交じり文のテストです。"
+        padded_sjis = (
+            b"<!DOCTYPE html><html><head><style>"
+            + (b" " * (70 * 1024))
+            + b"</style><title>"
+            + japanese.encode("shift_jis")
+            + b"</title></head><body><p>"
+            + japanese.encode("shift_jis")
+            + b"</p></body></html>"
+        )
+        ext_sjis = documents.html_extract(data=padded_sjis)
+        assert ext_sjis.title == japanese
+        assert japanese in ext_sjis.markdown
+
+    def test_valid_utf8_and_esc_bytes_stay_utf8_while_explicit_utf8_is_lossy(self) -> None:
+        valid_utf8 = (
+            "<!DOCTYPE html><html><head><title>Café 日本語</title></head>"
+            "<body><p>Before \x1b$B after</p></body></html>"
+        ).encode()
+        ext = documents.html_extract(data=valid_utf8)
+        assert ext.title == "Café 日本語"
+        assert "Before \x1b$B after" in ext.markdown
+
+        # Explicit UTF-8 BOM or <meta charset=utf-8> pins UTF-8 lossy decoding.
+        assert documents.html_title(data=b"\xef\xbb\xbf<title>caf\xe9</title>") == "caf\ufffd"
+        assert (
+            documents.html_title(data=b"<meta charset=utf-8><title>caf\xe9</title>") == "caf\ufffd"
+        )
+
+    def test_binary_refusal_and_max_bytes_ceiling_enforcement(self) -> None:
+        docx_bytes = ENGINES_CORPUS["docx"]
+        with pytest.raises(ValueError, match="binary data"):
+            documents.to_markdown(data=docx_bytes, format="html")
+        with pytest.raises(ValueError, match="binary data"):
+            documents.html_extract(data=docx_bytes)
+        with pytest.raises(ValueError, match="binary data"):
+            documents.document_structure(data=docx_bytes, format="html")
+
+        # When binary input also exceeds max_bytes, the ceiling error takes
+        # precedence over the binary-input refusal across every HTML surface.
+        for call in (
+            lambda: documents.to_markdown(data=docx_bytes, format="html", max_bytes=16),
+            lambda: documents.to_text(data=docx_bytes, format="html", max_bytes=16),
+            lambda: documents.html_title(data=docx_bytes, max_bytes=16),
+            lambda: documents.html_extract(data=docx_bytes, max_bytes=16),
+            lambda: documents.document_structure(data=docx_bytes, format="html", max_bytes=16),
+        ):
+            with pytest.raises(ValueError, match="max_bytes"):
+                call()
+
+        sjis_page = (
+            b"<!DOCTYPE html><html><head><meta charset='shift_jis'>"
+            b"<title>" + "日本語".encode("shift_jis") + b"</title></head>"
+            b"<body><p>" + "本文テキスト".encode("shift_jis") + b"</p></body></html>"
+        )
+        for call in (
+            lambda: documents.to_markdown(data=sjis_page, format="html", max_bytes=16),
+            lambda: documents.to_text(data=sjis_page, format="html", max_bytes=16),
+            lambda: documents.html_title(data=sjis_page, max_bytes=16),
+            lambda: documents.html_extract(data=sjis_page, max_bytes=16),
+            lambda: documents.document_structure(data=sjis_page, format="html", max_bytes=16),
+        ):
+            with pytest.raises(ValueError, match="max_bytes"):
+                call()

@@ -1054,8 +1054,41 @@ Per-format disclosures a consumer should read before relying on the fields:
 ## HTML ingestion
 
 Web pages are the one format whose ingestion is its own surface: a fetched
-page carries chrome the article does not need, and a `<title>` the
-conversion pair alone never surfaces.
+page carries chrome the article does not need, a `<title>` the conversion pair
+alone never surfaces, and raw bytes that are not always UTF-8.
+
+- **Auto-encoding at the byte boundary:** every HTML entry point
+  (`to_markdown`, `to_text`, `html_title`, `html_extract` — decoded once for
+  both outputs — and `document_structure`) decodes raw bytes through one
+  4-tier pipeline before parsing (a BOM or recognized `<meta>` outranks UTF-8
+  validity, following the WHATWG Encoding Standard):
+
+    1. **BOM sniffing** (`UTF-8`, `UTF-16LE`, `UTF-16BE`): strips the BOM and
+       overrides any conflicting `<meta>` declaration (prepending a UTF-8 BOM
+       forces UTF-8 on a mislabeled page). `sniff()` and content-based format
+       resolution also recognize UTF-16LE/UTF-16BE BOMs over a bounded
+       2,048-byte (1,024 code-unit) prefix after the BOM preceding optional
+       `<?xml …?>` and `<!DOCTYPE html` / `<html` (while preserving the
+       no-fragment rule).
+    2. **Bounded WHATWG `<meta>` prescan** (first 1,024 bytes): parses
+       `<meta charset="…">` and `<meta http-equiv="content-type" content="…; charset=…">`
+       (skipping HTML comments and tag attributes), ignores WHATWG `REPLACEMENT`
+       labels (such as `hz-gb-2312` / `iso-2022-kr`) as well as unknown labels
+       (such as `utf-7`), and applies WHATWG HTML §13.2.3.2 remapping
+       (`UTF-16` → `UTF-8`, `x-user-defined` → `windows-1252`). Because tier 2
+       outranks tier 3, a valid UTF-8 `Café` page declaring
+       `<meta charset="windows-1252">` decodes as `CafÃ©` unless a UTF-8 BOM
+       overrides it.
+    3. **Valid UTF-8 fast path**: when neither a BOM nor a recognized `<meta>`
+       matched, zero-copy borrow when the full input is valid UTF-8, so
+       unlabeled valid UTF-8 and ASCII inputs are never altered by heuristics.
+    4. **Bounded `chardetng` fallback** (only when no BOM or recognized `<meta>`
+       matched and UTF-8 validation fails): samples up to 64 KiB anchored at
+       the first non-ASCII byte (catching non-ASCII text even after large ASCII
+       `<head>`/`<style>` blocks) with `Utf8Detection::Allow` and
+       `Iso2022JpDetection::Deny`, then decodes the full buffer lossily
+       (`U+FFFD`) via `decode_without_bom_handling`; it never raises on a wrong
+       guess.
 
 - `exclude_tags=` on `to_markdown`/`to_text` drops every element whose tag
   name is listed, together with all of its nested descendants — the

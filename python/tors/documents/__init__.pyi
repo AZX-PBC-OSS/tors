@@ -882,15 +882,17 @@ def html_extract(
     max_title_chars: int | None = None,
 ) -> HtmlExtractResult:
     """The document's own title and its boilerplate-stripped GFM markdown
-    from ONE read: ``.title`` is scanned from the raw HTML before
-    ``exclude_tags=`` applies (excluding ``head``/``title`` cannot erase
-    it), and ``.markdown`` carries no YAML frontmatter (a body that
-    legitimately opens with a ``---`` rule keeps it). ``exclude_tags=``
-    takes validated tag names; ``max_title_chars`` is a positive codepoint
-    budget for the title; ``max_bytes`` binds before the read or copy, and
-    under ``None`` the conversion lane's 32 MiB default ceiling applies on
-    both lanes (a ``path=`` read refuses pre-read; an over-ceiling ``data=``
-    call refuses before the scan, after its copy). Runs GIL-free."""
+    from ONE read and ONE byte-boundary encoding decode (BOM → 1,024-byte
+    ``<meta>`` prescan → UTF-8 → bounded ``chardetng`` fallback): ``.title``
+    is scanned from the raw HTML before ``exclude_tags=`` applies (excluding
+    ``head``/``title`` cannot erase it), and ``.markdown`` carries no YAML
+    frontmatter (a body that legitimately opens with a ``---`` rule keeps
+    it). ``exclude_tags=`` takes validated tag names; ``max_title_chars`` is
+    a positive codepoint budget for the title; ``max_bytes`` binds before
+    the read or copy, and under ``None`` the conversion lane's 32 MiB
+    default ceiling applies on both lanes (a ``path=`` read refuses
+    pre-read; an over-ceiling ``data=`` call refuses before the scan, after
+    its copy). Runs GIL-free."""
 
 def html_title(
     path: str | os.PathLike[str] | None = None,
@@ -900,14 +902,15 @@ def html_title(
     max_chars: int | None = None,
 ) -> str | None:
     """The document's own ``<title>`` text from a file or from bytes,
-    scanned by a linear zero-DOM ``html5ever`` tokenizer sink. Exactly one
-    of ``path=`` (a regular file) or ``data=``; ``None`` = no title, an
-    empty one, or one holding only whitespace/controls. Fake titles in
-    comments, bogus comments, raw-text elements, and ``<template>``
-    fragments never win. SVG/MathML-namespace titles are foreign; titles
-    under HTML integration points are HTML and can win. A frameset
-    document holds no title. Scanning runs in strictly O(n) time
-    regardless of nesting depth (no DOM tree is built). One known
+    decoded at the byte boundary (BOM → 1,024-byte ``<meta>`` prescan →
+    UTF-8 → bounded ``chardetng`` fallback) and scanned by a linear zero-DOM
+    ``html5ever`` tokenizer sink. Exactly one of ``path=`` (a regular file)
+    or ``data=``; ``None`` = no title, an empty one, or one holding only
+    whitespace/controls. Fake titles in comments, bogus comments, raw-text
+    elements, and ``<template>`` fragments never win. SVG/MathML-namespace
+    titles are foreign; titles under HTML integration points are HTML and
+    can win. A frameset document holds no title. Scanning runs in strictly
+    O(n) time regardless of nesting depth (no DOM tree is built). One known
     limitation: the tokenizer sink tracks no "in select" insertion mode,
     so a title inside ``<select>`` becomes the document's title. Nested
     markup is stripped, entities decoded, C0 controls and DEL become
@@ -919,7 +922,10 @@ def html_title(
 def sniff(data: bytes) -> Format | None:
     """The content-marker format detector over bytes alone: what a
     content-sniffed ``to_markdown`` call (without an explicit ``format=``
-    override) would resolve ``data`` to with no path and no extension.
+    override) would resolve ``data`` to with no path and no extension
+    (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML documents,
+    where UTF-16 marker detection inspects the first 2,048 bytes / 1,024
+    code units after the BOM while preserving the no-fragment rule).
     ZIP packages are inspected via a bounded metadata-only preflight and
     OLE containers walk their directory/FAT chain behind a pre-open
     50,000-entry directory guard before opening. ``None`` covers

@@ -107,11 +107,12 @@ aho-corasick = { version = "1", optional = true }
 # disabled, unused.
 rs_merkle = { version = "1.5", optional = true }
 fastcdc = { version = "5.0.0", optional = true }
-# detect_encoding's guesser (the engine Firefox ships) plus the crate whose
-# `&'static Encoding` it returns: chardetng doesn't re-export it, so calling
-# `.name()` on the guess needs encoding_rs named directly; already pulled in
-# transitively by chardetng, so this adds no new package to the tree, only a
-# direct edge to one already resolved.
+# detect_encoding's guesser (the engine Firefox ships) and the HTML lane's
+# unlabeled-bytes fallback, plus the crate whose `&'static Encoding` it returns:
+# chardetng doesn't re-export it, so calling `.name()` / BOM sniffing /
+# WHATWG label lookup / decoding needs encoding_rs named directly; already
+# pulled in transitively by chardetng, so this adds no new package to the tree,
+# only a direct edge to one already resolved.
 chardetng = { version = "1.0.0", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 rust-stemmers = { version = "1.2.0", optional = true }
@@ -405,7 +406,10 @@ full = [
 # xlsx temporal decoder's calendar authority (`structure_xlsx`'s numFmt
 # date/time/duration math): the same already-locked crate the json_repair
 # surface uses, so promoting it to this feature adds no package to any
-# lockfile.
+# lockfile. `encoding_rs` and `chardetng` power the HTML byte-boundary
+# decoder (BOM sniffing, WHATWG `<meta>` charset lookup, and bounded fallback
+# detection): already locked direct optional dependencies of `full`, so
+# promoting them to `documents` adds zero new crates to any lockfile.
 documents = [
     "dep:pdf_oxide",
     "dep:anydoc",
@@ -423,6 +427,7 @@ documents = [
     "dep:cfb",
     "dep:crc32fast",
     "dep:encoding_rs",
+    "dep:chardetng",
     "dep:jiff",
 ]
 

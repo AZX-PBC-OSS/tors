@@ -351,13 +351,13 @@ impl std::error::Error for MsgError {
     }
 }
 
-/// The decoded body of a message. `Html` carries UTF-8 bytes (already
-/// decoded through the message's internet codepage) for the HTML engine;
-/// `Rtf` carries decompressed RTF for anydoc's RTF reader; `Plain` is the
-/// decoded `PR_BODY` text.
+/// The decoded body of a message. `Html` carries decoded UTF-8 HTML
+/// (already decoded through the message's internet codepage) for the
+/// string-level HTML converter; `Rtf` carries decompressed RTF for
+/// anydoc's RTF reader; `Plain` is the decoded `PR_BODY` text.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Body {
-    Html(Vec<u8>),
+    Html(String),
     Rtf(Vec<u8>),
     Plain(String),
     None,
@@ -1630,8 +1630,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
     let body =
         if let Some(html) = reader.binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)? {
             // PR_HTML is a byte string in the internet codepage; decode it
-            // once so the HTML engine receives valid UTF-8.
-            Body::Html(decode_codepage(&html, internet_codepage).into_bytes())
+            // once into a String so the HTML converter does not re-decode
+            // raw bytes or honor a legacy in-band <meta charset>.
+            Body::Html(decode_codepage(&html, internet_codepage))
         } else if let Some(rtf) =
             reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
         {
@@ -2887,15 +2888,15 @@ mod tests {
 
     #[test]
     fn the_body_priority_is_html_then_rtf_then_plain() {
-        let html = b"<p>from html</p>";
+        let html = "<p>from html</p>";
         let bytes = MsgBuilder::new()
-            .binary(PID_TAG_HTML, html)
+            .binary(PID_TAG_HTML, html.as_bytes())
             .binary(PID_TAG_RTF_COMPRESSED, MS_OXRTFCP_EXAMPLE_1)
             .string(PID_TAG_BODY, "from plain")
             .build();
         assert_eq!(
             parse(&bytes).unwrap().body,
-            Body::Html(html.to_vec()),
+            Body::Html(html.into()),
             "PR_HTML wins"
         );
 
@@ -2965,7 +2966,7 @@ mod tests {
             .build();
         assert_eq!(
             parse(&bytes).unwrap().body,
-            Body::Html(b"<p>caf\xc3\xa9</p>".to_vec())
+            Body::Html("<p>café</p>".into())
         );
     }
 
