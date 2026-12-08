@@ -44,6 +44,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import tors
 
 _PYI = Path(__file__).resolve().parent.parent / "python" / "tors" / "__init__.pyi"
@@ -558,7 +560,11 @@ def _declared_type_names(source: str | None = None) -> tuple[set[str], set[str]]
                 "teach _declared_type_names how to classify it"
             )
     public = {name for name in declared if not name.startswith("_")}
-    private = {name for name in declared if name.startswith("_")}
+    private = {
+        name
+        for name in declared
+        if name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+    }
     return public, private
 
 
@@ -582,6 +588,24 @@ def _stub_type_reexports(source: str | None = None) -> set[str]:
     return reexports
 
 
+def _assert_stub_reexports_match_types(
+    types_source: str | None = None,
+    stub_source: str | None = None,
+) -> tuple[set[str], set[str]]:
+    """Assert ``__init__.pyi`` explicitly re-exports every public declaration in ``_types.py``."""
+    public_types, private_types = _declared_type_names(types_source)
+    assert public_types, "no public type declarations parsed from tors._types"
+    assert private_types, "no private helpers parsed from tors._types"
+
+    stub_reexports = _stub_type_reexports(stub_source)
+    assert stub_reexports == public_types, (
+        "python/tors/__init__.pyi re-exports from ._types drifted from tors._types: "
+        f"missing from stub: {sorted(public_types - stub_reexports)}; "
+        f"stale in stub: {sorted(stub_reexports - public_types)}"
+    )
+    return public_types, private_types
+
+
 def test_promised_runtime_types_are_importable_from_tors() -> None:
     """Every public type alias and TypedDict defined in ``tors._types`` must
     be explicitly re-exported by both runtime ``tors`` (with ``is`` identity,
@@ -589,16 +613,7 @@ def test_promised_runtime_types_are_importable_from_tors() -> None:
     ``_``-prefixed helpers remain private to ``tors._types``."""
     import tors._types as _types
 
-    public_types, private_types = _declared_type_names()
-    assert public_types, "no public type declarations parsed from tors._types"
-    assert private_types, "no private helpers parsed from tors._types"
-
-    stub_reexports = _stub_type_reexports()
-    assert stub_reexports == public_types, (
-        "python/tors/__init__.pyi re-exports from ._types drifted from tors._types: "
-        f"missing from stub: {sorted(public_types - stub_reexports)}; "
-        f"stale in stub: {sorted(stub_reexports - public_types)}"
-    )
+    public_types, private_types = _assert_stub_reexports_match_types()
 
     exported = set(tors.__all__)
     missing_runtime = sorted(name for name in public_types if not hasattr(tors, name))
@@ -614,7 +629,9 @@ def test_promised_runtime_types_are_importable_from_tors() -> None:
         assert name not in exported, f"{name} is a type-only export and must stay out of __all__"
 
     for private_name in sorted(private_types):
-        assert hasattr(_types, private_name)
+        assert hasattr(_types, private_name), (
+            f"tors._types is missing private helper {private_name}"
+        )
         assert not hasattr(tors, private_name), f"{private_name} must remain internal to _types"
 
 
@@ -625,19 +642,20 @@ def test_type_reexport_guard_catches_unexported_additions_and_implicit_imports()
     base_types = _TYPES_PY.read_text(encoding="utf-8")
     base_pyi = _PYI.read_text(encoding="utf-8")
 
-    added_public, added_private = _declared_type_names(
-        base_types + "\nPairScore = tuple[int, float]\n_InternalScratch = int\n"
+    with pytest.raises(AssertionError, match="PairScore"):
+        _assert_stub_reexports_match_types(
+            base_types + "\nPairScore = tuple[int, float]\n_InternalScratch = int\n",
+            base_pyi,
+        )
+
+    _, private_with_helpers = _assert_stub_reexports_match_types(
+        base_types + "\n_InternalScratch = int\n__all__ = []\n",
+        base_pyi,
     )
-    stub_reexports = _stub_type_reexports(base_pyi)
-    assert added_public - stub_reexports == {"PairScore"}
-    assert "_InternalScratch" in added_private
-    assert "_InternalScratch" not in added_public
+    assert "_InternalScratch" in private_with_helpers
+    assert "__all__" not in private_with_helpers
 
     implicit_reexport = base_pyi.replace("Span as Span", "Span", 1)
     assert implicit_reexport != base_pyi, "the mutation did not apply: fix the guard test"
-    try:
-        _stub_type_reexports(implicit_reexport)
-    except AssertionError as exc:
-        assert "Span as Span" in str(exc)
-    else:
-        raise AssertionError("an implicit ._types import without `as` was accepted")
+    with pytest.raises(AssertionError, match="Span as Span"):
+        _assert_stub_reexports_match_types(base_types, implicit_reexport)

@@ -86,11 +86,6 @@ def _string_mapping(
     return out
 
 
-def workflow_env(workflow: Mapping[str, Any], *, context: str = "workflow") -> dict[str, str]:
-    """Return a workflow's top-level ``env`` mapping (empty if omitted)."""
-    return _string_mapping(workflow, "env", context=context)
-
-
 def job_env(job: Mapping[str, Any], *, context: str = "job") -> dict[str, str]:
     """Return a job's ``env`` mapping (empty if omitted)."""
     return _string_mapping(job, "env", context=context)
