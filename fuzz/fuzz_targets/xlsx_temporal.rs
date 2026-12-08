@@ -64,10 +64,10 @@ fn fuzz_one(data: &[u8]) -> Option<XlsxTemporalSample> {
     Some(sample)
 }
 
-/// Verify once at fuzzer startup that representative committed seeds parse
-/// through the shared entry point into their expected classifications,
-/// effective format ids, and verbatim format codes (catching accidental
-/// trailing newlines or framing drift).
+/// Verify once at fuzzer startup that every committed seed parses through the
+/// shared entry point into its expected classification, effective format id,
+/// verbatim format code, and decode outcome (catching accidental trailing
+/// newlines or framing drift).
 fn verify_committed_seeds() {
     let bare_id_cases: [(&str, &[u8], &str, u32); 4] = [
         (
@@ -116,32 +116,230 @@ fn verify_committed_seeds() {
         }
     }
 
-    let custom_dt = fuzz_one(include_bytes!("../seeds/xlsx_temporal/custom-datetime"))
-        .expect("committed seed custom-datetime failed to parse");
-    assert_eq!(custom_dt.declared, Some("datetime"));
-    assert_eq!(custom_dt.number_format_id, Some(164));
-    assert_eq!(
-        custom_dt.number_format.as_deref(),
-        Some("yyyy-mm-dd hh:mm:ss"),
-        "custom-datetime format code drifted (check for stray trailing newline)"
-    );
-    assert!(custom_dt.decoded.is_some());
+    struct DeclaredSeed {
+        name: &'static str,
+        bytes: &'static [u8],
+        expected_declared: Option<&'static str>,
+        expected_id: Option<u32>,
+        expected_format: Option<&'static str>,
+        expected_omitted: bool,
+        expect_decoded: bool,
+    }
 
-    let general = fuzz_one(include_bytes!("../seeds/xlsx_temporal/general-format"))
-        .expect("committed seed general-format failed to parse");
-    assert_eq!(general.declared, None);
-    assert_eq!(general.number_format, None);
-    assert!(!general.number_format_omitted);
-    assert_eq!(general.decoded, None);
+    let declared_cases: [DeclaredSeed; 20] = [
+        DeclaredSeed {
+            name: "comparison-condition",
+            bytes: include_bytes!("../seeds/xlsx_temporal/comparison-condition"),
+            expected_declared: None,
+            expected_id: Some(164),
+            expected_format: Some("[>100]yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "currency-false-positive",
+            bytes: include_bytes!("../seeds/xlsx_temporal/currency-false-positive"),
+            expected_declared: None,
+            expected_id: Some(164),
+            expected_format: Some("USD #,##0.00"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "custom-datetime",
+            bytes: include_bytes!("../seeds/xlsx_temporal/custom-datetime"),
+            expected_declared: Some("datetime"),
+            expected_id: Some(164),
+            expected_format: Some("yyyy-mm-dd hh:mm:ss"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "custom-time-millis",
+            bytes: include_bytes!("../seeds/xlsx_temporal/custom-time-millis"),
+            expected_declared: Some("time"),
+            expected_id: Some(164),
+            expected_format: Some("h:mm:ss.000"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "elapsed-duration",
+            bytes: include_bytes!("../seeds/xlsx_temporal/elapsed-duration"),
+            expected_declared: Some("duration"),
+            expected_id: Some(164),
+            expected_format: Some("[h]:mm:ss"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "extreme-serial",
+            bytes: include_bytes!("../seeds/xlsx_temporal/extreme-serial"),
+            expected_declared: Some("date"),
+            expected_id: Some(14),
+            expected_format: Some("yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "general-format",
+            bytes: include_bytes!("../seeds/xlsx_temporal/general-format"),
+            expected_declared: None,
+            expected_id: Some(164),
+            expected_format: None,
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "infinite-duration-serial",
+            bytes: include_bytes!("../seeds/xlsx_temporal/infinite-duration-serial"),
+            expected_declared: Some("duration"),
+            expected_id: Some(46),
+            expected_format: Some("[h]:mm:ss"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "locale-bracket",
+            bytes: include_bytes!("../seeds/xlsx_temporal/locale-bracket"),
+            expected_declared: Some("date"),
+            expected_id: Some(164),
+            expected_format: Some("[$-409]e/m/d"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "meridiem-time",
+            bytes: include_bytes!("../seeds/xlsx_temporal/meridiem-time"),
+            expected_declared: Some("time"),
+            expected_id: Some(164),
+            expected_format: Some("h:mm AM/PM"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "negative-duration",
+            bytes: include_bytes!("../seeds/xlsx_temporal/negative-duration"),
+            expected_declared: Some("duration"),
+            expected_id: Some(165),
+            expected_format: Some("[h]:mm:ss"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "non-finite-serial",
+            bytes: include_bytes!("../seeds/xlsx_temporal/non-finite-serial"),
+            expected_declared: Some("date"),
+            expected_id: Some(14),
+            expected_format: Some("yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "oversized-format-code",
+            bytes: include_bytes!("../seeds/xlsx_temporal/oversized-format-code"),
+            expected_declared: None,
+            expected_id: Some(164),
+            expected_format: None,
+            expected_omitted: true,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "per-section-negative",
+            bytes: include_bytes!("../seeds/xlsx_temporal/per-section-negative"),
+            expected_declared: Some("date"),
+            expected_id: Some(164),
+            expected_format: Some("0.00;[Red]yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "phantom-leap-serial",
+            bytes: include_bytes!("../seeds/xlsx_temporal/phantom-leap-serial"),
+            expected_declared: Some("date"),
+            expected_id: Some(14),
+            expected_format: Some("yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "quoted-cjk-literals",
+            bytes: include_bytes!("../seeds/xlsx_temporal/quoted-cjk-literals"),
+            expected_declared: Some("date"),
+            expected_id: Some(164),
+            expected_format: Some("yyyy\"年\"m\"月\"d\"日\""),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "quoted-semicolons",
+            bytes: include_bytes!("../seeds/xlsx_temporal/quoted-semicolons"),
+            expected_declared: Some("date"),
+            expected_id: Some(164),
+            expected_format: Some("\"a;b\"yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "serial-at-max-date",
+            bytes: include_bytes!("../seeds/xlsx_temporal/serial-at-max-date"),
+            expected_declared: Some("date"),
+            expected_id: Some(14),
+            expected_format: Some("yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+        DeclaredSeed {
+            name: "serial-past-max-date",
+            bytes: include_bytes!("../seeds/xlsx_temporal/serial-past-max-date"),
+            expected_declared: Some("date"),
+            expected_id: Some(14),
+            expected_format: Some("yyyy-mm-dd"),
+            expected_omitted: false,
+            expect_decoded: false,
+        },
+        DeclaredSeed {
+            name: "zero-duration",
+            bytes: include_bytes!("../seeds/xlsx_temporal/zero-duration"),
+            expected_declared: Some("duration"),
+            expected_id: Some(46),
+            expected_format: Some("[h]:mm:ss"),
+            expected_omitted: false,
+            expect_decoded: true,
+        },
+    ];
 
-    let oversized = fuzz_one(include_bytes!(
-        "../seeds/xlsx_temporal/oversized-format-code"
-    ))
-    .expect("committed seed oversized-format-code failed to parse");
-    assert!(oversized.number_format_omitted);
-    assert_eq!(oversized.declared, None);
-    assert_eq!(oversized.number_format, None);
-    assert_eq!(oversized.decoded, None);
+    for case in declared_cases {
+        let sample = fuzz_one(case.bytes)
+            .unwrap_or_else(|| panic!("committed seed {} failed to parse", case.name));
+        assert_eq!(
+            sample.declared, case.expected_declared,
+            "committed seed {} classification drifted",
+            case.name
+        );
+        assert_eq!(
+            sample.number_format_id, case.expected_id,
+            "committed seed {} effective number_format_id drifted",
+            case.name
+        );
+        assert_eq!(
+            sample.number_format.as_deref(),
+            case.expected_format,
+            "committed seed {} format code drifted (check for stray trailing newline)",
+            case.name
+        );
+        assert_eq!(
+            sample.number_format_omitted, case.expected_omitted,
+            "committed seed {} omission flag drifted",
+            case.name
+        );
+        assert_eq!(
+            sample.decoded.is_some(),
+            case.expect_decoded,
+            "committed seed {} decoded presence drifted",
+            case.name
+        );
+    }
 }
 
 /// Split the next whitespace-terminated field off `text`: the field and the

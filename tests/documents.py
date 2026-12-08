@@ -1143,7 +1143,7 @@ def generate_html_rich() -> bytes:
 # part an image rid points at, the chartsheet relationship, and the
 # declared <dimension> that lies. Byte-deterministic through `_zip_bytes`
 # like every generator here; consumed by the structure suite
-# (tests/test_documents_engines.py's TestDocumentStructure) via `data=`,
+# (tests/test_documents_structure.py's TestDocumentStructure) via `data=`,
 # never by the pinned engines corpus (whose committed copies these would
 # otherwise have to re-derive).
 
