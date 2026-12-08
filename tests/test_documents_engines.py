@@ -5849,7 +5849,7 @@ class TestDocumentStructure:
         assert (xlsx.sheets[1].max_row, xlsx.sheets[1].max_col) == (None, None)
         # no text bound fired on this fixture
         assert all(cell.value_truncated is False for cell in sheet.cells)
-        assert xlsx.cell_text_truncated is False
+        assert xlsx.text_truncated is False
 
     def test_xlsx_cell_text_is_capped_at_codepoint_boundaries(self) -> None:
         """The default 32,768-scalar cap across all three text shapes
@@ -5859,7 +5859,7 @@ class TestDocumentStructure:
         unflagged."""
         long = "é" * 40_000
         xlsx = document_structure(data=generate_xlsx_text_shapes(long, long, long)).payload
-        assert xlsx.cell_text_truncated is True
+        assert xlsx.text_truncated is True
         assert xlsx.entries_truncated is False
         by_ref = {cell.ref: cell for cell in xlsx.sheets[0].cells}
         for ref in ("A1", "A2", "A3"):
@@ -5869,14 +5869,14 @@ class TestDocumentStructure:
             assert len(cell.value) == 32_768, ref
         short = "within budget"
         xlsx = document_structure(data=generate_xlsx_text_shapes(short, short, short)).payload
-        assert xlsx.cell_text_truncated is False
+        assert xlsx.text_truncated is False
         for cell in xlsx.sheets[0].cells:
             assert (cell.value, cell.value_truncated) == (short, False)
         # the cap counts scalar values, not bytes: 20,000 two-byte scalars
         # exceed the cap in bytes but not in scalar count, so no cut
         wide = "é" * 20_000
         xlsx = document_structure(data=generate_xlsx_text_shapes(wide, wide, wide)).payload
-        assert xlsx.cell_text_truncated is False
+        assert xlsx.text_truncated is False
         for cell in xlsx.sheets[0].cells:
             assert (cell.value, cell.value_truncated) == (wide, False)
 
@@ -5890,7 +5890,7 @@ class TestDocumentStructure:
         xlsx = document_structure(data=data, max_cell_chars=10).payload
         cell = xlsx.sheets[0].cells[0]
         assert (cell.value, cell.value_truncated) == ("é" * 10, True)
-        assert xlsx.cell_text_truncated is True
+        assert xlsx.text_truncated is True
         cell = document_structure(data=data, max_cell_chars=100).payload.sheets[0].cells[0]
         assert (cell.value, cell.value_truncated) == ("é" * 100, False)
         for bad in (True, False, 1.5, "10"):
@@ -5941,9 +5941,11 @@ class TestDocumentStructure:
         shared = "x" * (40 * 1024)
         xlsx = document_structure(data=generate_xlsx_shared_text(shared, 2_500)).payload
         assert xlsx.entries_truncated is True
-        assert xlsx.cell_text_truncated is True
+        assert xlsx.text_truncated is True
         cells = xlsx.sheets[0].cells
-        assert len(cells) == 64 * 1024 * 1024 // 32_768
+        # Phase 1 charges the small metadata entries first, leaving
+        # 64 MiB minus those bytes -> 2,047 complete 32 KiB cells fit.
+        assert len(cells) == (64 * 1024 * 1024 // 32_768) - 1
         capped = shared[:32_768]
         assert all(cell.value == capped for cell in cells)
         assert all(cell.value_truncated for cell in cells)
@@ -5969,13 +5971,231 @@ class TestDocumentStructure:
     def test_xlsx_repr_bounds_cell_text_and_reports_truncation(self) -> None:
         """A 32 KiB cell's repr stays a preview (never the whole value)
         and reports ``value_truncated``; the payload repr reports
-        ``cell_text_truncated``."""
+        ``text_truncated``."""
         long = "é" * 40_000
         report = document_structure(data=generate_xlsx_text_shapes(long, long, long))
         cell_repr = repr(report.payload.sheets[0].cells[0])
         assert len(cell_repr) < 1_000
         assert "value_truncated=true" in cell_repr
-        assert "cell_text_truncated=true" in repr(report.payload)
+        assert "text_truncated=true" in repr(report.payload)
+
+    @staticmethod
+    def _xlsx_zip(
+        sheet_xml: str,
+        *,
+        sheet_name: str = "Data",
+        defined_names_xml: str = "",
+        sheet_rels_xml: str | None = None,
+        comments_xml: str | None = None,
+    ) -> bytes:
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        doc_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        rels_ct = "application/vnd.openxmlformats-package.relationships+xml"
+        wb_ct = (
+            "application/vnd.openxmlformats-officedocument"
+            ".spreadsheetml.sheet.main+xml"
+        )
+        workbook_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<workbook xmlns="{main}" xmlns:r="{doc_ns}">'
+            f'<sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets>'
+            f"{defined_names_xml}</workbook>"
+        )
+        workbook_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{doc_ns}/worksheet" '
+            'Target="worksheets/sheet1.xml"/>'
+            "</Relationships>"
+        )
+        root_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{doc_ns}/officeDocument" '
+            'Target="xl/workbook.xml"/>'
+            "</Relationships>"
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Types xmlns="{ct_ns}">'
+            f'<Default Extension="rels" ContentType="{rels_ct}"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{wb_ct}"/>'
+            "</Types>"
+        )
+        parts: list[tuple[str, str]] = [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook_xml),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/worksheets/sheet1.xml", sheet_xml),
+        ]
+        if sheet_rels_xml is not None:
+            parts.append(("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels_xml))
+        if comments_xml is not None:
+            parts.append(("xl/comments1.xml", comments_xml))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, body in parts:
+                zf.writestr(name, body.encode("utf-8"))
+        return buf.getvalue()
+
+    def test_xlsx_non_value_text_fields_are_capped_and_bounded_in_repr(self) -> None:
+        """Hostile long formulas, comments, defined-name values, and hyperlinks
+        are capped at ``max_cell_chars``, set their per-item flags and
+        ``XlsxStructure.text_truncated`` without setting ``entries_truncated``,
+        and stay compact in ``repr()``."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        doc_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+        long_text = "é" * 40_000
+        formula = f'"{long_text}"'
+        href = "https://example.com/" + ("a" * 40_000)
+
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}" xmlns:r="{doc_ns}"><sheetData>'
+            f'<row r="1"><c r="A1"><f>{formula}</f><v>1</v></c></row>'
+            "</sheetData><hyperlinks>"
+            f'<hyperlink ref="A1" r:id="rId2" tooltip="{long_text}"/>'
+            "</hyperlinks></worksheet>"
+        )
+        sheet_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{doc_ns}/comments" Target="../comments1.xml"/>'
+            f'<Relationship Id="rId2" Type="{doc_ns}/hyperlink" '
+            f'Target="{href}" TargetMode="External"/>'
+            "</Relationships>"
+        )
+        comments_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<comments xmlns="{main}">'
+            f"<authors><author>{long_text}</author></authors>"
+            '<commentList><comment ref="A1" authorId="0">'
+            f"<text><t>{long_text}</t></text></comment></commentList>"
+            "</comments>"
+        )
+        defined_names_xml = (
+            "<definedNames>"
+            f'<definedName name="BigName" localSheetId="0">{long_text}</definedName>'
+            "</definedNames>"
+        )
+        data = self._xlsx_zip(
+            sheet_xml,
+            defined_names_xml=defined_names_xml,
+            sheet_rels_xml=sheet_rels,
+            comments_xml=comments_xml,
+        )
+
+        xlsx = document_structure(data=data).payload
+        assert xlsx.text_truncated is True
+        assert xlsx.entries_truncated is False
+        sheet = xlsx.sheets[0]
+        assert sheet.formulas_dropped == 0
+        assert sheet.comments_truncated is False
+
+        cell = sheet.cells[0]
+        assert cell.formula_truncated is True
+        assert cell.value_truncated is False
+        assert cell.formula == formula[:32_768]
+        assert len(repr(cell)) < 1_000
+        assert "formula_truncated=true" in repr(cell)
+
+        comment = sheet.comments[0]
+        assert comment.text_truncated is True
+        assert comment.text == long_text[:32_768]
+        assert comment.author == long_text[:32_768]
+        assert len(repr(comment)) < 1_000
+
+        dn = xlsx.defined_names[0]
+        assert dn.text_truncated is True
+        assert dn.value == long_text[:32_768]
+        assert len(repr(dn)) < 1_000
+
+        link = sheet.hyperlinks[0]
+        assert link.text_truncated is True
+        assert link.href == href[:32_768]
+        assert link.tooltip == long_text[:32_768]
+        assert len(repr(link)) < 1_000
+
+    def test_xlsx_cumulative_text_budget_bounds_huge_comments(self) -> None:
+        """65 comments of 1 MiB each under a 2 MiB per-field cap stop at 64
+        comments and report ``entries_truncated``, ``text_truncated``, and
+        ``sheet.comments_truncated``."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        doc_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+        one_mib = "c" * (1024 * 1024)
+        entries = "".join(
+            f'<comment ref="A{i}"><text><t>{one_mib}</t></text></comment>'
+            for i in range(1, 66)
+        )
+        comments_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<comments xmlns="{main}"><commentList>{entries}</commentList></comments>'
+        )
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}"><sheetData>'
+            '<row r="1"><c r="A1"><v>1</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        sheet_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{doc_ns}/comments" Target="../comments1.xml"/>'
+            "</Relationships>"
+        )
+        data = self._xlsx_zip(
+            sheet_xml,
+            sheet_name="Comments",
+            sheet_rels_xml=sheet_rels,
+            comments_xml=comments_xml,
+        )
+
+        xlsx = document_structure(
+            data=data, max_cell_chars=2 * 1024 * 1024
+        ).payload
+        assert xlsx.entries_truncated is True
+        assert xlsx.text_truncated is True
+        assert xlsx.sheets[0].comments_truncated is True
+        assert len(xlsx.sheets[0].comments) == 64
+
+    def test_xlsx_dropped_shared_formulas_report_sheet_loss(self) -> None:
+        """An >8,192-char shared-formula master plus follower causes upstream
+        formula dropping that surfaces on ``XlsxSheet.formulas_dropped`` while
+        cached values stay intact."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        oversized_master = '"' + ("x" * 8_200) + '"'
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}"><sheetData>'
+            '<row r="1"><c r="A1">'
+            f'<f t="shared" ref="A1:A2" si="0">{oversized_master}</f>'
+            "<v>10</v></c></row>"
+            '<row r="2"><c r="A2"><f t="shared" si="0"/><v>20</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        styles_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<styleSheet xmlns="{main}">'
+            '<cellXfs count="1"><xf numFmtId="0"/></cellXfs>'
+            "</styleSheet>"
+        )
+        xlsx = document_structure(
+            data=_xlsx_temporal_package(sheet_xml, styles_xml)
+        ).payload
+        sheet = xlsx.sheets[0]
+        assert sheet.formulas_dropped == 2
+        assert [(c.ref, c.value, c.formula, c.has_cached_value) for c in sheet.cells] == [
+            ("A1", 10.0, None, False),
+            ("A2", 20.0, None, False),
+        ]
 
     def test_xlsx_temporal_number_formats_decode_real_workbook_serials(self) -> None:
         """An openpyxl-authored workbook carries the serials and formats a
@@ -6266,7 +6486,7 @@ class TestDocumentStructure:
             assert len(xlsx.sheets[0].cells) == expected, count
             assert xlsx.entries_truncated is truncated, count
             # the entry cap is not a text bound: numeric cells carry no text
-            assert xlsx.cell_text_truncated is False, count
+            assert xlsx.text_truncated is False, count
             # the metadata stays complete past the cap: the FULL computed
             # range, the sheet name, the bounds
             assert xlsx.sheets[0].used_range == f"A1:A{count}", count

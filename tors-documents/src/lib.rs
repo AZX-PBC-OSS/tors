@@ -3688,14 +3688,18 @@ impl TextChar {
 /// affected payload and all sheet/range/merge/name
 /// metadata complete — a marshalling bound, never a refusal.
 ///
-/// `max_cell_chars` bounds each emitted xlsx cell's text, in Unicode
-/// scalar values: `None` applies the 32,768 default (Excel's own in-cell
-/// limit), a positive `int` overrides it. The cap is applied on UTF-8
-/// codepoint boundaries with no ellipsis, reported per cell in
-/// `XlsxCell.value_truncated`; the whole payload additionally stays
-/// inside a 64 MiB cumulative emitted-text budget (a repeated shared
-/// string is interned once and capped once), and either bound sets
-/// `XlsxStructure.cell_text_truncated`. A `bool`/non-`int` is a
+/// `max_cell_chars` bounds each emitted xlsx text field (cell string/error
+/// values, cell formulas, comment text/authors, defined name/value/sheet
+/// names, and hyperlink href/anchor/tooltips), in Unicode scalar values:
+/// `None` applies the 32,768 default (Excel's own in-cell limit), a positive
+/// `int` overrides it. The cap is applied on UTF-8 codepoint boundaries with
+/// no ellipsis, reported per item in `XlsxCell.value_truncated` /
+/// `XlsxCell.formula_truncated` / `XlsxComment.text_truncated` /
+/// `XlsxDefinedName.text_truncated` / `XlsxHyperlink.text_truncated`; the
+/// whole payload additionally stays inside a 64 MiB cumulative emitted-text
+/// budget (metadata first, then cells; a repeated shared string is interned
+/// once and capped once), and either bound sets
+/// `XlsxStructure.text_truncated`. A `bool`/non-`int` is a
 /// `TypeError`, a non-positive value a `ValueError`, and a non-`None`
 /// value on a docx or html row a `ValueError` (the knob serves xlsx; it
 /// is never silently ignored). Both option refusals are sequenced after
@@ -4062,18 +4066,19 @@ fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
 
 fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
     format!(
-        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={})",
+        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={}, formula_truncated={})",
         cell.reference,
         cell.row,
         cell.col,
         cell.kind,
         xlsx_scalar_repr(cell.value.as_ref()),
-        option_str_repr(cell.formula.as_deref()),
+        option_text_preview_repr(cell.formula.as_deref()),
         cell.has_cached_value,
         option_float64_repr(cell.raw_serial),
         option_match_repr(cell.number_format_id),
         option_text_preview_repr(cell.number_format.as_deref()),
         cell.value_truncated,
+        cell.formula_truncated,
     )
 }
 
@@ -4091,36 +4096,40 @@ fn xlsx_scalar_repr(value: Option<&documents_impl::XlsxScalar>) -> String {
 
 fn xlsx_hyperlink_repr(link: &documents_impl::XlsxHyperlink) -> String {
     format!(
-        "XlsxHyperlink(cell_ref={:?}, href={}, anchor={})",
+        "XlsxHyperlink(cell_ref={:?}, href={}, anchor={}, tooltip={}, text_truncated={})",
         link.cell_ref,
-        option_str_repr(link.href.as_deref()),
-        option_str_repr(link.anchor.as_deref()),
+        option_text_preview_repr(link.href.as_deref()),
+        option_text_preview_repr(link.anchor.as_deref()),
+        option_text_preview_repr(link.tooltip.as_deref()),
+        link.text_truncated,
     )
 }
 
 fn xlsx_comment_repr(comment: &documents_impl::XlsxComment) -> String {
     format!(
-        "XlsxComment(cell_ref={:?}, author={}, text={:?})",
+        "XlsxComment(cell_ref={:?}, author={}, text={}, text_truncated={})",
         comment.cell_ref,
-        option_str_repr(comment.author.as_deref()),
-        comment.text,
+        option_text_preview_repr(comment.author.as_deref()),
+        text_preview_repr(&comment.text),
+        comment.text_truncated,
     )
 }
 
 fn xlsx_defined_name_repr(name: &documents_impl::XlsxDefinedName) -> String {
     format!(
-        "XlsxDefinedName(name={:?}, value={:?}, local_sheet_id={}, local_sheet_name={}, hidden={})",
-        name.name,
-        name.value,
+        "XlsxDefinedName(name={}, value={}, local_sheet_id={}, local_sheet_name={}, hidden={}, text_truncated={})",
+        text_preview_repr(&name.name),
+        text_preview_repr(&name.value),
         option_match_repr(name.local_sheet_id),
-        option_str_repr(name.local_sheet_name.as_deref()),
+        option_text_preview_repr(name.local_sheet_name.as_deref()),
         name.hidden,
+        name.text_truncated,
     )
 }
 
 fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
     format!(
-        "XlsxSheet(name={:?}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={:?}, hyperlinks={}, comments={})",
+        "XlsxSheet(name={:?}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={:?}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={})",
         sheet.name,
         sheet.state,
         option_str_repr(sheet.used_range.as_deref()),
@@ -4131,19 +4140,21 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
         sheet.merged_cells,
         structure_list_repr(&sheet.hyperlinks, xlsx_hyperlink_repr),
         structure_list_repr(&sheet.comments, xlsx_comment_repr),
+        sheet.formulas_dropped,
+        sheet.comments_truncated,
     )
 }
 
 fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
     format!(
-        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, cell_text_truncated={}, number_format_omitted={})",
+        "XlsxStructure(sheets={}, chartsheets={:?}, defined_names={}, date1904={}, unreadable_sheets={:?}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
         structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
         xlsx.chartsheets,
         structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
         xlsx.date1904,
         xlsx.unreadable_sheets,
         xlsx.entries_truncated,
-        xlsx.cell_text_truncated,
+        xlsx.text_truncated,
         xlsx.number_format_omitted,
     )
 }
@@ -4673,18 +4684,19 @@ impl XlsxStructure {
         self.inner.unreadable_sheets.clone()
     }
 
-    /// True when cells stopped at `MAX_STRUCTURE_ENTRIES` or at the
-    /// cumulative 64 MiB emitted-text budget.
+    /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` or when the
+    /// cumulative 64 MiB emitted-text budget omitted cells or metadata
+    /// entries.
     #[getter]
     fn entries_truncated(&self) -> bool {
         self.inner.entries_truncated
     }
 
-    /// True when any emitted cell's text was capped at the per-cell
-    /// character limit, or the cumulative text budget stopped emission.
+    /// True when any covered text field was capped at `max_cell_chars`, or
+    /// when the cumulative text budget omitted an entry.
     #[getter]
-    fn cell_text_truncated(&self) -> bool {
-        self.inner.cell_text_truncated
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
     }
 
     /// True when a number format's code exceeded
@@ -4795,7 +4807,22 @@ impl XlsxSheet {
             .collect()
     }
 
-    /// Structural equality (all ten fields).
+    /// Number of formulas dropped upstream by the parser (e.g. an oversized
+    /// shared-formula master or followers past the parser's text budget).
+    #[getter]
+    fn formulas_dropped(&self) -> usize {
+        self.inner.formulas_dropped
+    }
+
+    /// True when comments were omitted from this sheet (either upstream by
+    /// the parser or locally because the cumulative 64 MiB text budget
+    /// stopped emitting this sheet's comments).
+    #[getter]
+    fn comments_truncated(&self) -> bool {
+        self.inner.comments_truncated
+    }
+
+    /// Structural equality (all twelve fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -4903,14 +4930,20 @@ impl XlsxCell {
         self.inner.number_format.as_deref().map(str::to_string)
     }
 
-    /// True when this cell's text was capped at the per-cell character
-    /// limit; numeric, boolean, temporal and empty cells are never cut.
+    /// True when this cell's value text was capped at `max_cell_chars`;
+    /// numeric, boolean, temporal and empty cells are never cut.
     #[getter]
     fn value_truncated(&self) -> bool {
         self.inner.value_truncated
     }
 
-    /// Structural equality (all eleven fields).
+    /// True when this cell's formula text was capped at `max_cell_chars`.
+    #[getter]
+    fn formula_truncated(&self) -> bool {
+        self.inner.formula_truncated
+    }
+
+    /// Structural equality (all twelve fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -4961,7 +4994,14 @@ impl XlsxDefinedName {
         self.inner.hidden
     }
 
-    /// Structural equality (all five fields).
+    /// True when `name`, `value`, or `local_sheet_name` was capped at
+    /// `max_cell_chars`.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all six fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -5003,7 +5043,14 @@ impl XlsxHyperlink {
         self.inner.tooltip.clone()
     }
 
-    /// Structural equality (all four fields).
+    /// True when `href`, `anchor`, or `tooltip` was capped at
+    /// `max_cell_chars`.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all five fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -5039,7 +5086,13 @@ impl XlsxComment {
         &self.inner.text
     }
 
-    /// Structural equality (all three fields).
+    /// True when `author` or `text` was capped at `max_cell_chars`.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all four fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }

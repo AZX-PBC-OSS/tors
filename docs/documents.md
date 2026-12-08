@@ -701,22 +701,36 @@ The surface-wide laws:
   bounds PAYLOAD MARSHALLING, not the parse — the engine has already
   materialized everything by the time the cap applies — and it never
   refuses.
-- **One cell-text budget, truncate-with-marker.** XLSX text is additionally
-  bounded on the payload side. `max_cell_chars` caps each emitted cell's
-  text in Unicode scalar values on UTF-8 codepoint boundaries with no
-  ellipsis (`None` applies `DEFAULT_XLSX_CELL_CHARS`, 32,768 — Excel's own
-  in-cell limit; a positive `int` overrides it; decoded ISO-8601 temporal
-  values are bounded by construction and are never cut), and the whole
+- **One text budget, truncate-with-marker.** XLSX text is additionally
+  bounded on the payload side. `max_cell_chars` caps every covered XLSX
+  text field in Unicode scalar values on UTF-8 codepoint boundaries with
+  no ellipsis (`None` applies `DEFAULT_XLSX_CELL_CHARS`, 32,768 — Excel's
+  own in-cell limit; a positive `int` overrides it; decoded ISO-8601
+  temporal values are bounded by construction and are never cut). Covered
+  fields are cell string/error values (`XlsxCell.value_truncated`), cell
+  formulas (`XlsxCell.formula_truncated`), comment text/authors
+  (`XlsxComment.text_truncated`), defined name/value/local-sheet-name
+  fields (`XlsxDefinedName.text_truncated`), and hyperlink
+  href/anchor/tooltip fields (`XlsxHyperlink.text_truncated`). The whole
   payload additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`
-  (64 MiB) of cumulatively emitted cell text in sheet order. A capped cell
-  reports
-  `value_truncated: true`; either bound sets
-  `cell_text_truncated: true` on the payload. When the cumulative budget
-  trips, cell emission stops (the same truncate-with-marker rule as the
-  entry cap, `entries_truncated` included) and the sheet/range/merge/
-  hyperlink/comment/defined-name metadata stays complete. Shared strings
-  are interned once per SST index, so a string repeated across thousands
-  of cells costs one allocation, and the cap is applied to that one copy.
+  (64 MiB) of cumulatively emitted UTF-8 text in two phases: bounded
+  metadata first (defined names, then per-sheet hyperlinks and comments),
+  followed by cells in document order (charging value + formula bytes
+  atomically per cell). This is a logical emitted-text budget (an interned
+  shared string is charged per referencing cell), not an exact process-RSS
+  ceiling. Any capped field or budget stop sets `text_truncated: true` on
+  the payload; `entries_truncated: true` is set only when entries are
+  omitted (and omitting comments also sets `XlsxSheet.comments_truncated`),
+  never merely because a field was shortened. Two-phase ordering ensures
+  small workbook/sheet metadata survives cell-text fan-out while hostile
+  metadata stays bounded. Shared strings are interned once per SST index,
+  so a string repeated across thousands of cells costs one allocation, and
+  the cap is applied to that one copy. Upstream parser loss is propagated
+  verbatim per sheet: `XlsxSheet.formulas_dropped` reports formulas the
+  parser dropped (such as a shared-formula master longer than Excel's
+  8,192-character limit and its followers, never incremented for local
+  `max_cell_chars` formula capping), and `XlsxSheet.comments_truncated`
+  reports upstream or local comment-list omission.
   A non-`None` `max_cell_chars` on a docx or html row is a `ValueError`;
   the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
@@ -795,14 +809,19 @@ Per-format disclosures a consumer should read before relying on the fields:
   and a comparison-conditioned format is rejected rather than guessed
   at. A `formatCode` past 255 scalar values is omitted (`number_format:
   None`, `XlsxStructure.number_format_omitted: true`) and its cells stay
-  non-temporal. String and error text is bounded at the
-  per-cell cap (32,768 scalar values by default, see `max_cell_chars`),
-  and `value_truncated` says whether that cell's text was cut; decoded
-  ISO-8601 temporal values (serial-decoded and `t="d"`) are bounded by
-  construction and are never
-  cut. Formulas report text and cached value both, labeled (`formula` +
+  non-temporal. String, error, formula, comment, defined-name, and
+  hyperlink text is bounded at the per-field cap (32,768 scalar values by
+  default, see `max_cell_chars`), with per-item truncation flags
+  (`value_truncated`, `formula_truncated`, `text_truncated`) and
+  `XlsxStructure.text_truncated`; decoded ISO-8601 temporal values
+  (serial-decoded and `t="d"`) are bounded by construction and are never
+  cut. Formulas report resolved text (including shared-formula follower
+  expansion) and cached value both, labeled (`formula` +
   `has_cached_value`), and a cached numeric result decodes through the
-  same number-format path. The used range is COMPUTED
+  same number-format path; if the parser dropped a shared formula
+  (`XlsxSheet.formulas_dropped`), `formula` is `None` and
+  `has_cached_value` is `False` while the cached value itself remains on
+  the cell. The used range is COMPUTED
   from the parsed cells (styled-empty cells included); the declared
   `<dimension>` rides beside it for provenance, never as the source.
 - **html.** The node kinds are the NINE the live collector emits

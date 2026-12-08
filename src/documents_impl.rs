@@ -3315,13 +3315,16 @@ pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 /// and [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] bounds the total.
 pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 
-/// The cumulative byte budget for emitted XLSX cell text across the
-/// whole payload (all sheets): every emitted cell charges its UTF-8 text
-/// length against it in document order. When the charge would exceed the
-/// budget, cell emission stops, `entries_truncated` and
-/// `cell_text_truncated` are set, and the sheet/range/merge/hyperlink/
-/// comment/defined-name metadata stays complete — the parse has already
-/// materialized the workbook; this bounds what the payload hands on.
+/// The cumulative UTF-8 text budget across one XLSX structure payload
+/// (64 MiB — twice the input ceiling). Emitted text from workbook defined
+/// names, sheet hyperlinks, sheet comments, cell string/error/temporal
+/// values, and cell formulas charges its emitted UTF-8 byte length against
+/// it (metadata first in Phase 1, then cells in document order in Phase 2).
+/// This is a logical emitted-text budget (interned shared strings are
+/// charged per referencing cell), not an exact process-RSS bound. When a
+/// charge would exceed the remaining budget, emission of that list stops
+/// and `entries_truncated` + `text_truncated` are set (plus
+/// `XlsxSheet::comments_truncated` if a sheet's comment list stopped early).
 pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The structure surface's caller-tuned knobs beyond the routing
@@ -3329,7 +3332,7 @@ pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 /// structure-only knob rides the conversion surface, and no
 /// conversion-only knob (a password, an element exclusion) rides this
 /// one. `Default` is the measured-safe posture: the 32 MiB input ceiling
-/// and the 32,768-scalar-value per-cell text cap.
+/// and the 32,768-scalar-value per-field XLSX text cap.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct StructureOptions {
@@ -3337,12 +3340,14 @@ pub struct StructureOptions {
     /// [`DEFAULT_ANYDOC_INPUT_LIMIT`] default. Same contract as
     /// [`ConvertOptions::max_bytes`].
     pub max_bytes: Option<usize>,
-    /// The per-cell cap on emitted XLSX text, in Unicode scalar values;
-    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Serves the xlsx row
-    /// only: a `Some` value on the docx or html rows is a `Convert`
-    /// refusal, never a silently-ignored knob. Decoded ISO-8601 temporal
-    /// values are bounded by construction and are never cut (they still
-    /// charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]).
+    /// The per-field cap on emitted XLSX text, in Unicode scalar values;
+    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Applies to cell
+    /// string/error values, cell formulas, comment text/authors, defined
+    /// name/value/sheet-name fields, and hyperlink href/anchor/tooltip
+    /// fields. Serves the xlsx row only: a `Some` value on the docx or html
+    /// rows is a `Convert` refusal, never a silently-ignored knob. Decoded
+    /// ISO-8601 temporal values are bounded by construction and are never
+    /// cut (they still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]).
     pub max_cell_chars: Option<usize>,
 }
 
@@ -3835,15 +3840,16 @@ pub struct XlsxStructure {
     /// own (name, error) pairs' names. Content IS partial here; the law
     /// is report-the-loss, the intact sheets served.
     pub unreadable_sheets: Vec<String>,
-    /// True when cells stopped at [`MAX_STRUCTURE_ENTRIES`] or at
-    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] (the marshalling bounds;
-    /// sheet/range/merge/name metadata above stays complete — never a
-    /// refusal).
+    /// True when emission stopped at [`MAX_STRUCTURE_ENTRIES`] or when
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] omitted any cells, defined names,
+    /// hyperlinks, or comments. Never set merely because a field was
+    /// shortened by `max_cell_chars`.
     pub entries_truncated: bool,
-    /// True when any emitted cell's text was capped at the per-cell
-    /// character limit, or when the cumulative text budget stopped cell
-    /// emission.
-    pub cell_text_truncated: bool,
+    /// True when any covered text field (cell value, cell formula, comment
+    /// text/author, defined name/value/sheet name, or hyperlink
+    /// href/anchor/tooltip) was capped at `max_cell_chars`, or when the
+    /// cumulative text budget omitted an entry.
+    pub text_truncated: bool,
     /// True when any compiled number format's code exceeded
     /// [`MAX_XLSX_NUMBER_FORMAT_CHARS`]. Such a code is omitted (never
     /// truncated mid-token): the cells that named it stay non-temporal
@@ -3885,6 +3891,16 @@ pub struct XlsxSheet {
     pub hyperlinks: Vec<XlsxHyperlink>,
     /// The sheet's cell comments, document order.
     pub comments: Vec<XlsxComment>,
+    /// Number of formulas dropped upstream by the parser (for example, a
+    /// shared-formula master longer than Excel's 8,192-character limit, its
+    /// followers, or followers past the parser's text budget). Never
+    /// incremented for local `max_cell_chars` formula capping.
+    pub formulas_dropped: usize,
+    /// True when comments were omitted from this sheet — either upstream by
+    /// the parser or locally because the cumulative 64 MiB text budget
+    /// stopped emitting this sheet's comment list. Not set merely because an
+    /// individual comment's text or author was shortened by `max_cell_chars`.
+    pub comments_truncated: bool,
 }
 
 /// One XLSX cell: the reference, value and formula, with the original serial
@@ -3903,15 +3919,16 @@ pub struct XlsxCell {
     /// "duration" | "empty"`. A numeric cell whose number format is a
     /// date, datetime, time or elapsed-duration format is decoded:
     /// `date`/`datetime`/`time`/`duration` with a strict ISO-8601 value.
-    /// A calendar serial that Excel cannot represent (the phantom
-    /// 1900-02-29, a negative date, a date past 9999-12-31) keeps its
-    /// declared kind with `value: None` and `raw_serial: Some(n)`; a time
-    /// format reports `time` for a time-of-day serial (`0.0 <= n < 1.0`).
-    /// `value_truncated` never applies to these bounded strings.
+    /// A calendar serial that is out of range (the phantom 1900-02-29, a
+    /// negative date/time, a date past 9999-12-31, or a non-finite serial)
+    /// keeps its declared kind with `value: None` and `raw_serial: Some(n)`;
+    /// a time-only format decodes the fractional time of day even on a full
+    /// datetime serial. `value_truncated` never applies to these bounded
+    /// strings.
     pub kind: &'static str,
     /// The value by `kind`: number → float, boolean → bool,
     /// string/error → the string, a decoded temporal cell → the ISO-8601
-    /// string, empty → `None`. Text is bounded at the caller's per-cell
+    /// string, empty → `None`. Text is bounded at the caller's per-field
     /// cap ([`StructureOptions::max_cell_chars`],
     /// [`DEFAULT_XLSX_CELL_CHARS`] when unset): UTF-8 codepoint-boundary
     /// safe, no ellipsis, and `value_truncated` says whether this cell's
@@ -3919,12 +3936,16 @@ pub struct XlsxCell {
     /// and are never cut. A missing shared-string index reports `""` (the
     /// renderer's own `unwrap_or("")`).
     pub value: Option<XlsxScalar>,
-    /// The `<f>` formula text, verbatim, when present.
+    /// The resolved `<f>` formula text (including shared-formula follower
+    /// expansion), capped at `max_cell_chars`, when present.
     pub formula: Option<String>,
     /// Formula cells: whether a cached value rode the file (`formula` is
     /// Some AND the value is not Empty). A formula whose cached `<v>` is
     /// absent reports False; a `t="e"` cell with no `<v>` parses to the
-    /// empty error string and reports True (the file stated an error).
+    /// empty error string and reports True (the file stated an error). Note
+    /// that if the parser dropped a shared formula (`XlsxSheet::formulas_dropped`),
+    /// `formula` is `None` and `has_cached_value` is `false` even when the
+    /// cell still holds its cached value.
     pub has_cached_value: bool,
     /// The numeric value exactly as the file stores it, on a numeric cell
     /// whose number format decoded as temporal — an invalid or non-finite
@@ -3942,13 +3963,13 @@ pub struct XlsxCell {
     /// General, omitted for size (reported on
     /// [`XlsxStructure::number_format_omitted`]), or a built-in id whose
     /// canonical code text the engine does not carry (the locale 27–36 and
-    /// 50–58 formats, where `number_format_id` and the temporal
-    /// classification are still reported).
+    /// 50–58 formats, where `number_format_id` is still reported).
     pub number_format: Option<Arc<str>>,
-    /// True when this cell's text was capped at the per-cell character
-    /// limit. Numeric, boolean, empty and temporal cells are never
-    /// truncated.
+    /// True when this cell's value text was capped at `max_cell_chars`.
+    /// Numeric, boolean, empty and temporal cells are never truncated.
     pub value_truncated: bool,
+    /// True when this cell's formula text was capped at `max_cell_chars`.
+    pub formula_truncated: bool,
 }
 
 /// The Python-side value a cell's `value` getter returns: bool | float |
@@ -3969,10 +3990,11 @@ pub enum XlsxScalar {
 
 /// One sheet-scoped or workbook-level defined name.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxDefinedName {
-    /// The name.
+    /// The name, capped at `max_cell_chars`.
     pub name: String,
-    /// The formula/reference value, verbatim.
+    /// The formula/reference value, capped at `max_cell_chars`.
     pub value: String,
     /// The sheet the name is scoped to, 0-based into `workbook.sheets`
     /// (the workbook's OWN sheet list — chartsheets included — never
@@ -3980,35 +4002,48 @@ pub struct XlsxDefinedName {
     /// name.
     pub local_sheet_id: Option<u32>,
     /// That sheet's display name resolved from `workbook.sheets`, when
-    /// `local_sheet_id` is in range.
+    /// `local_sheet_id` is in range, capped at `max_cell_chars`.
     pub local_sheet_name: Option<String>,
     /// The name's hidden flag, verbatim.
     pub hidden: bool,
+    /// True when `name`, `value`, or `local_sheet_name` was capped at
+    /// `max_cell_chars`.
+    pub text_truncated: bool,
 }
 
 /// One XLSX sheet hyperlink: `href`/`anchor` split exactly like
 /// [`DocxLink`] (a sheet-internal location is not a URL string).
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxHyperlink {
     /// The cell the link sits on ("A1").
     pub cell_ref: String,
-    /// The external URL. `None` for an internal location.
+    /// The external URL, capped at `max_cell_chars`. `None` for an internal
+    /// location.
     pub href: Option<String>,
-    /// The internal location (sheet/cell). `None` for a URL.
+    /// The internal location (sheet/cell), capped at `max_cell_chars`.
+    /// `None` for a URL.
     pub anchor: Option<String>,
-    /// The tooltip, when declared.
+    /// The tooltip, capped at `max_cell_chars`, when declared.
     pub tooltip: Option<String>,
+    /// True when `href`, `anchor`, or `tooltip` was capped at
+    /// `max_cell_chars`.
+    pub text_truncated: bool,
 }
 
 /// One XLSX cell comment.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct XlsxComment {
     /// The cell the comment is attached to.
     pub cell_ref: String,
-    /// The comment's author, when the part names one.
+    /// The comment's author, capped at `max_cell_chars`, when the part
+    /// names one.
     pub author: Option<String>,
-    /// The comment's text.
+    /// The comment's text, capped at `max_cell_chars`.
     pub text: String,
+    /// True when `author` or `text` was capped at `max_cell_chars`.
+    pub text_truncated: bool,
 }
 
 /// The HTML structure payload: the collector's flat node
@@ -4702,42 +4737,76 @@ fn structure_xlsx(
     max_cell_chars: Option<usize>,
 ) -> XlsxStructure {
     use office_oxide::ir::SheetKind;
-    let mut sheets = Vec::new();
-    let mut chartsheets = Vec::new();
     let mut entries_truncated = false;
     let mut budget = MAX_STRUCTURE_ENTRIES;
     let mut walk = XlsxTextWalk::new(raw, max_cell_chars.unwrap_or(DEFAULT_XLSX_CELL_CHARS));
+
+    // Phase 1: marshal and charge bounded metadata first (defined names, then
+    // per-sheet hyperlinks and comments) so small metadata survives cell-text
+    // fan-out while hostile metadata stays bounded against the same 64 MiB
+    // cumulative text budget.
+    let mut defined_names = Vec::new();
+    for name in &raw.workbook.defined_names {
+        let (capped_name, name_cut) = walk.cap_owned(&name.name);
+        let (capped_value, value_cut) = walk.cap_owned(&name.value);
+        let raw_sheet_name = name
+            .local_sheet_id
+            .and_then(|id| raw.workbook.sheets.get(id as usize))
+            .map(|sheet| sheet.name.as_str());
+        let (capped_sheet_name, sheet_cut) = walk.cap_opt(raw_sheet_name);
+        let entry_bytes = capped_name
+            .len()
+            .saturating_add(capped_value.len())
+            .saturating_add(capped_sheet_name.as_deref().map_or(0, str::len));
+        if !walk.charge_text(entry_bytes) {
+            entries_truncated = true;
+            walk.text_truncated = true;
+            break;
+        }
+        let text_truncated = name_cut || value_cut || sheet_cut;
+        if text_truncated {
+            walk.text_truncated = true;
+        }
+        defined_names.push(XlsxDefinedName {
+            name: capped_name,
+            value: capped_value,
+            local_sheet_id: name.local_sheet_id,
+            local_sheet_name: capped_sheet_name,
+            hidden: name.hidden,
+            text_truncated,
+        });
+    }
+
+    let mut chartsheets = Vec::new();
+    let mut worksheets: Vec<(&office_oxide::xlsx::Worksheet, XlsxSheet)> = Vec::new();
     for ws in &raw.worksheets {
         match ws.kind {
             SheetKind::Chart | SheetKind::Dialog => chartsheets.push(ws.name.clone()),
             SheetKind::Worksheet | SheetKind::Macro => {
-                sheets.push(structure_sheet(
-                    ws,
-                    &mut walk,
-                    &mut budget,
-                    &mut entries_truncated,
-                ));
+                let sheet = structure_sheet_metadata(ws, &mut walk, &mut entries_truncated);
+                worksheets.push((ws, sheet));
             }
         }
     }
+
+    // Phase 2: marshal cells afterward in document order against the
+    // remaining entry and cumulative text budgets.
+    let mut sheets = Vec::with_capacity(worksheets.len());
+    for (ws, mut sheet) in worksheets {
+        structure_sheet_cells(
+            ws,
+            &mut sheet.cells,
+            &mut walk,
+            &mut budget,
+            &mut entries_truncated,
+        );
+        sheets.push(sheet);
+    }
+
     XlsxStructure {
         sheets,
         chartsheets,
-        defined_names: raw
-            .workbook
-            .defined_names
-            .iter()
-            .map(|name| XlsxDefinedName {
-                name: name.name.clone(),
-                value: name.value.clone(),
-                local_sheet_id: name.local_sheet_id,
-                local_sheet_name: name
-                    .local_sheet_id
-                    .and_then(|id| raw.workbook.sheets.get(id as usize))
-                    .map(|sheet| sheet.name.clone()),
-                hidden: name.hidden,
-            })
-            .collect(),
+        defined_names,
         date1904: raw.workbook.date1904,
         unreadable_sheets: raw
             .unreadable_sheets
@@ -4745,21 +4814,21 @@ fn structure_xlsx(
             .map(|(name, _)| name.clone())
             .collect(),
         entries_truncated,
-        cell_text_truncated: walk.cell_text_truncated,
+        text_truncated: walk.text_truncated,
         number_format_omitted: walk.styles.number_format_omitted,
     }
 }
 
-/// The xlsx walk's text state, shared across every sheet: the per-cell
+/// The xlsx walk's text state, shared across every sheet: the per-field
 /// character cap, the shared-string memo, and the cumulative emitted-text
 /// budget.
 ///
 /// The memo is the fan-out bound: a string repeated across thousands of
 /// cells is capped ONCE per SST index and the resulting `Arc<str>` is
 /// cloned into every cell, so the payload holds one allocation per unique
-/// string, never one per cell. Inline and error strings are each the cell's
-/// own value and are capped per cell without interning. Temporal ISO values
-/// are bounded by construction and exempt from that per-cell cap.
+/// string, never one per cell. Inline, error, formula, comment, defined-name,
+/// and hyperlink strings are capped per field without interning. Temporal ISO
+/// values are bounded by construction and exempt from that per-field cap.
 struct XlsxTextWalk<'a> {
     raw: &'a office_oxide::xlsx::XlsxDocument,
     max_cell_chars: usize,
@@ -4771,9 +4840,9 @@ struct XlsxTextWalk<'a> {
     styles: xlsx_temporal::StyleCompiler<'a>,
     /// True once the cumulative text budget stopped cell emission.
     budget_exhausted: bool,
-    /// True when any emitted cell's text was capped, or the budget
-    /// stopped emission (`XlsxStructure::cell_text_truncated`).
-    cell_text_truncated: bool,
+    /// True when any covered text field was capped, or the cumulative budget
+    /// omitted an entry (`XlsxStructure::text_truncated`).
+    text_truncated: bool,
 }
 
 impl<'a> XlsxTextWalk<'a> {
@@ -4785,7 +4854,7 @@ impl<'a> XlsxTextWalk<'a> {
             shared: HashMap::new(),
             styles: xlsx_temporal::StyleCompiler::new(raw.styles.as_ref()),
             budget_exhausted: false,
-            cell_text_truncated: false,
+            text_truncated: false,
         }
     }
 
@@ -4795,7 +4864,7 @@ impl<'a> XlsxTextWalk<'a> {
         self.styles.compiled(style_index)
     }
 
-    /// One shared string, capped once at the per-cell limit and memoized
+    /// One shared string, capped once at the per-field limit and memoized
     /// by SST index. A missing index is the renderer's own empty string.
     fn shared_string(&mut self, index: u32) -> (Arc<str>, bool) {
         if let Some(hit) = self.shared.get(&index) {
@@ -4808,7 +4877,7 @@ impl<'a> XlsxTextWalk<'a> {
         interned
     }
 
-    /// An inline or error string the raw layer owns: capped at the per-cell
+    /// An inline or error string the raw layer owns: capped at the per-field
     /// limit and copied into the cell's own `Arc` (the raw layer keeps
     /// ownership, so the payload cannot share it).
     fn borrowed_text(&self, text: &str) -> (Arc<str>, bool) {
@@ -4816,8 +4885,26 @@ impl<'a> XlsxTextWalk<'a> {
         (Arc::<str>::from(bounded), truncated)
     }
 
-    /// Charge one cell's emitted UTF-8 text against the cumulative
-    /// budget. `false` means the cell does not fit: emission stops.
+    /// Cap an owned string field at the per-field character limit.
+    fn cap_owned(&self, text: &str) -> (String, bool) {
+        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        (bounded.to_string(), truncated)
+    }
+
+    /// Cap an optional string field at the per-field character limit.
+    fn cap_opt(&self, text: Option<&str>) -> (Option<String>, bool) {
+        match text {
+            Some(s) => {
+                let (bounded, truncated) = cap_cell_text(s, self.max_cell_chars);
+                (Some(bounded.to_string()), truncated)
+            }
+            None => (None, false),
+        }
+    }
+
+    /// Charge one entry's emitted UTF-8 text against the cumulative
+    /// budget. `false` means the entry does not fit: emission of that list
+    /// stops.
     fn charge_text(&mut self, bytes: usize) -> bool {
         if bytes > self.remaining_text_bytes {
             return false;
@@ -4842,16 +4929,13 @@ fn cap_cell_text(text: &str, limit: usize) -> (&str, bool) {
     }
 }
 
-/// One worksheet's payload. `budget` is the shared entry budget across
-/// every sheet (the cap is per-PAYLOAD, applied in document order);
-/// `truncated` flips once cells are dropped and never flips back.
-fn structure_sheet(
+/// Phase 1 for one worksheet: sheet metadata, computed used range, bounded
+/// hyperlinks and comments, and upstream loss propagation.
+fn structure_sheet_metadata(
     ws: &office_oxide::xlsx::Worksheet,
     walk: &mut XlsxTextWalk<'_>,
-    budget: &mut usize,
-    truncated: &mut bool,
+    entries_truncated: &mut bool,
 ) -> XlsxSheet {
-    let date1904 = walk.raw.workbook.date1904;
     let state = match ws.state {
         office_oxide::xlsx::SheetState::Visible => "visible",
         office_oxide::xlsx::SheetState::Hidden => "hidden",
@@ -4884,7 +4968,92 @@ fn structure_sheet(
             maxr = max_row + 1,
         )
     });
-    let mut cells = Vec::new();
+
+    let mut hyperlinks = Vec::new();
+    for link in &ws.hyperlinks {
+        let (raw_href, raw_anchor) = match &link.target {
+            office_oxide::xlsx::HyperlinkTarget::External(url) => (Some(url.as_ref()), None),
+            office_oxide::xlsx::HyperlinkTarget::Internal(anchor) => (None, Some(anchor.as_str())),
+        };
+        let (href, href_cut) = walk.cap_opt(raw_href);
+        let (anchor, anchor_cut) = walk.cap_opt(raw_anchor);
+        let (tooltip, tooltip_cut) = walk.cap_opt(link.tooltip.as_deref());
+        let entry_bytes = href
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(anchor.as_deref().map_or(0, str::len))
+            .saturating_add(tooltip.as_deref().map_or(0, str::len));
+        if !walk.charge_text(entry_bytes) {
+            *entries_truncated = true;
+            walk.text_truncated = true;
+            break;
+        }
+        let text_truncated = href_cut || anchor_cut || tooltip_cut;
+        if text_truncated {
+            walk.text_truncated = true;
+        }
+        hyperlinks.push(XlsxHyperlink {
+            cell_ref: link.cell_ref.clone(),
+            href,
+            anchor,
+            tooltip,
+            text_truncated,
+        });
+    }
+
+    let mut comments = Vec::new();
+    let mut local_comments_omitted = false;
+    for comment in ws.comments.iter() {
+        let (author, author_cut) = walk.cap_opt(comment.author.as_deref());
+        let (text, text_cut) = walk.cap_owned(&comment.text);
+        let entry_bytes = author
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(text.len());
+        if !walk.charge_text(entry_bytes) {
+            *entries_truncated = true;
+            walk.text_truncated = true;
+            local_comments_omitted = true;
+            break;
+        }
+        let text_truncated = author_cut || text_cut;
+        if text_truncated {
+            walk.text_truncated = true;
+        }
+        comments.push(XlsxComment {
+            cell_ref: comment.cell_ref.clone(),
+            author,
+            text,
+            text_truncated,
+        });
+    }
+
+    XlsxSheet {
+        name: ws.name.clone(),
+        state,
+        used_range,
+        declared_dimension: ws.dimension.clone(),
+        max_row: any.then_some(max_row as usize),
+        max_col: any.then_some(max_col as usize),
+        cells: Vec::new(),
+        merged_cells: ws.merged_cells.clone(),
+        hyperlinks,
+        comments,
+        formulas_dropped: ws.formulas_dropped,
+        comments_truncated: ws.comments_truncated || local_comments_omitted,
+    }
+}
+
+/// Phase 2 for one worksheet: marshal cells in document order against the
+/// shared entry cap and remaining cumulative text budget.
+fn structure_sheet_cells(
+    ws: &office_oxide::xlsx::Worksheet,
+    cells: &mut Vec<XlsxCell>,
+    walk: &mut XlsxTextWalk<'_>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    let date1904 = walk.raw.workbook.date1904;
     'outer: for row in &ws.rows {
         for cell in &row.cells {
             if *budget == 0 || walk.budget_exhausted {
@@ -4948,18 +5117,21 @@ fn structure_sheet(
                     )
                 }
             };
-            let emitted_text_bytes = match &value {
+            let (formula, formula_truncated) = walk.cap_opt(cell.formula());
+            let value_bytes = match &value {
                 Some(XlsxScalar::Text(text)) => text.len(),
                 Some(XlsxScalar::Bool(_) | XlsxScalar::Number(_)) | None => 0,
             };
+            let formula_bytes = formula.as_deref().map_or(0, str::len);
+            let emitted_text_bytes = value_bytes.saturating_add(formula_bytes);
             if !walk.charge_text(emitted_text_bytes) {
                 walk.budget_exhausted = true;
-                walk.cell_text_truncated = true;
+                walk.text_truncated = true;
                 *truncated = true;
                 break 'outer;
             }
-            if value_truncated {
-                walk.cell_text_truncated = true;
+            if value_truncated || formula_truncated {
+                walk.text_truncated = true;
             }
             *budget -= 1;
             cells.push(XlsxCell {
@@ -4968,57 +5140,16 @@ fn structure_sheet(
                 col: cell.reference.col as usize,
                 kind,
                 value,
-                formula: cell.formula().map(str::to_string),
-                // A formula whose cached <v> is absent parses to Empty;
-                // a t="e" cell with no <v> parses to Error("") — both
-                // are the file's own statement.
-                has_cached_value: cell.formula().is_some()
+                has_cached_value: formula.is_some()
                     && !matches!(cell.value, office_oxide::xlsx::CellValue::Empty),
+                formula,
                 raw_serial,
                 number_format_id: style.as_ref().and_then(|style| style.number_format_id),
                 number_format: style.as_ref().and_then(|style| style.number_format.clone()),
                 value_truncated,
+                formula_truncated,
             });
         }
-    }
-    XlsxSheet {
-        name: ws.name.clone(),
-        state,
-        used_range,
-        declared_dimension: ws.dimension.clone(),
-        max_row: any.then_some(max_row as usize),
-        max_col: any.then_some(max_col as usize),
-        cells,
-        merged_cells: ws.merged_cells.clone(),
-        hyperlinks: ws
-            .hyperlinks
-            .iter()
-            .map(|link| {
-                let (href, anchor) = match &link.target {
-                    office_oxide::xlsx::HyperlinkTarget::External(url) => {
-                        (Some(url.to_string()), None)
-                    }
-                    office_oxide::xlsx::HyperlinkTarget::Internal(anchor) => {
-                        (None, Some(anchor.clone()))
-                    }
-                };
-                XlsxHyperlink {
-                    cell_ref: link.cell_ref.clone(),
-                    href,
-                    anchor,
-                    tooltip: link.tooltip.clone(),
-                }
-            })
-            .collect(),
-        comments: ws
-            .comments
-            .iter()
-            .map(|comment| XlsxComment {
-                cell_ref: comment.cell_ref.clone(),
-                author: comment.author.as_deref().map(str::to_string),
-                text: comment.text.clone(),
-            })
-            .collect(),
     }
 }
 
@@ -11086,7 +11217,7 @@ mod tests {
         let StructurePayload::Xlsx(xlsx) = report.payload else {
             panic!("xlsx payload expected");
         };
-        assert!(xlsx.cell_text_truncated);
+        assert!(xlsx.text_truncated);
         assert!(!xlsx.entries_truncated);
         assert_eq!(xlsx.sheets[0].cells.len(), 3);
         for cell in &xlsx.sheets[0].cells {
@@ -11109,7 +11240,7 @@ mod tests {
         let StructurePayload::Xlsx(xlsx) = report.payload else {
             panic!("xlsx payload expected");
         };
-        assert!(!xlsx.cell_text_truncated);
+        assert!(!xlsx.text_truncated);
         for cell in &xlsx.sheets[0].cells {
             assert!(!cell.value_truncated, "{}", cell.reference);
             assert_eq!(cell.value, Some(XlsxScalar::Text(short.into())));
@@ -11125,7 +11256,7 @@ mod tests {
         let StructurePayload::Xlsx(xlsx) = report.payload else {
             panic!("xlsx payload expected");
         };
-        assert!(!xlsx.cell_text_truncated);
+        assert!(!xlsx.text_truncated);
         for cell in &xlsx.sheets[0].cells {
             assert!(!cell.value_truncated, "{}", cell.reference);
             assert_eq!(cell.value, Some(XlsxScalar::Text(wide.as_str().into())));
@@ -11154,7 +11285,7 @@ mod tests {
         };
         assert_eq!(text.chars().count(), 10);
         assert!(shared.starts_with(text.as_ref()));
-        assert!(xlsx.cell_text_truncated);
+        assert!(xlsx.text_truncated);
     }
 
     /// A workbook stylesheet with the number formats the temporal decode
@@ -11502,10 +11633,12 @@ mod tests {
             panic!("xlsx payload expected");
         };
         let sheet = &xlsx.sheets[0];
-        assert_eq!(sheet.cells.len(), 64);
+        // The `"Fan"` defined name (14 bytes) is charged in Phase 1 before
+        // cells, leaving 64 MiB - 14 bytes -> 63 complete 1 MiB cells fit.
+        assert_eq!(sheet.cells.len(), 63);
         assert!(xlsx.entries_truncated);
-        assert!(xlsx.cell_text_truncated);
-        // The per-cell cap did not fire (each cell is below the scalar
+        assert!(xlsx.text_truncated);
+        // The per-field cap did not fire (each cell is below the scalar
         // override); the UTF-8 byte budget alone stopped the walk.
         assert!(sheet.cells.iter().all(|cell| !cell.value_truncated));
         // Metadata is intact: the full computed range, the sheet name,
@@ -11521,10 +11654,10 @@ mod tests {
     #[test]
     fn the_xlsx_text_budget_is_shared_across_sheets() {
         // Two sheets, 33 cells each, 1 MiB per cell: the 64 MiB budget is
-        // the whole payload's, so the first sheet emits all 33 and the
-        // second stops after 31. The second sheet still exists with its
-        // complete metadata — the budget halts emission, not the sheet
-        // walk.
+        // the whole payload's (with Phase 1's 14-byte defined name charged
+        // first), so the first sheet emits all 33 and the second stops after
+        // 30. The second sheet still exists with its complete metadata — the
+        // budget halts emission, not the sheet walk.
         let shared = "a".repeat(1024 * 1024);
         let first = structure_xlsx_fanout_sheet(33);
         let second = structure_xlsx_fanout_sheet(33);
@@ -11543,12 +11676,346 @@ mod tests {
         };
         assert_eq!(xlsx.sheets.len(), 2);
         assert_eq!(xlsx.sheets[0].cells.len(), 33);
-        assert_eq!(xlsx.sheets[1].cells.len(), 31);
+        assert_eq!(xlsx.sheets[1].cells.len(), 30);
         assert!(xlsx.entries_truncated);
-        assert!(xlsx.cell_text_truncated);
+        assert!(xlsx.text_truncated);
         assert_eq!(xlsx.sheets[1].name, "Sheet1");
         assert_eq!(xlsx.sheets[1].used_range.as_deref(), Some("A1:A33"));
         assert_eq!(xlsx.sheets[1].merged_cells, ["A1:A2"]);
+    }
+
+    fn structure_xlsx_with_extras(
+        sheet_xml: &str,
+        comments_xml: Option<&str>,
+        sheet_rels_xml: Option<&str>,
+        defined_names_xml: &str,
+        sheet_name: &str,
+    ) -> Vec<u8> {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+        let workbook = format!(
+            "<?xml version=\"1.0\"?><workbook xmlns=\"{M}\" xmlns:r=\"{R}\">\
+             <sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\
+             {defined_names_xml}</workbook>",
+            xml_text(sheet_name)
+        );
+        let workbook_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+             </Relationships>"
+        );
+        let content_types = format!(
+            "<?xml version=\"1.0\"?><Types xmlns=\"{CT}\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             </Types>"
+        );
+        let root_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"xl/workbook.xml\"/>\
+             </Relationships>"
+        );
+        let mut parts: Vec<(&str, Vec<u8>)> = vec![
+            ("[Content_Types].xml", content_types.into_bytes()),
+            ("_rels/.rels", root_rels.into_bytes()),
+            ("xl/workbook.xml", workbook.into_bytes()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.into_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes().to_vec()),
+        ];
+        if let Some(rels) = sheet_rels_xml {
+            parts.push((
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                rels.as_bytes().to_vec(),
+            ));
+        }
+        if let Some(comments) = comments_xml {
+            parts.push(("xl/comments1.xml", comments.as_bytes().to_vec()));
+        }
+        let borrowed: Vec<(&str, &[u8])> = parts.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        zip_of(&borrowed)
+    }
+
+    #[test]
+    fn xlsx_non_value_text_fields_are_capped_and_flagged() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let long = "é".repeat(40_000);
+        let formula = format!("\"{long}\"");
+        // Keep the external relationship target under office_oxide's 64 KiB
+        // `MAX_RELATIONSHIP_TARGET_BYTES` while still exceeding `DEFAULT_XLSX_CELL_CHARS`.
+        let href = format!("https://example.com/{}", "a".repeat(40_000));
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\" xmlns:r=\"{R}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><f>{}</f><v>1</v></c></row>\
+             </sheetData><hyperlinks>\
+             <hyperlink ref=\"A1\" r:id=\"rId2\" tooltip=\"{}\"/>\
+             </hyperlinks></worksheet>",
+            xml_text(&formula),
+            xml_text(&long),
+        );
+        let sheet_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
+             <Relationship Id=\"rId2\" Type=\"{R}/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>\
+             </Relationships>",
+            xml_text(&href),
+        );
+        let comments_xml = format!(
+            "<?xml version=\"1.0\"?><comments xmlns=\"{M}\">\
+             <authors><author>{}</author></authors>\
+             <commentList><comment ref=\"A1\" authorId=\"0\"><text><t>{}</t></text></comment></commentList>\
+             </comments>",
+            xml_text(&long),
+            xml_text(&long),
+        );
+        let defined_names = format!(
+            "<definedNames><definedName name=\"BigName\" localSheetId=\"0\">{}</definedName></definedNames>",
+            xml_text(&long)
+        );
+        let zip = structure_xlsx_with_extras(
+            &sheet_xml,
+            Some(&comments_xml),
+            Some(&sheet_rels),
+            &defined_names,
+            "Data",
+        );
+        let report = structure_of("capped-fields.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.text_truncated);
+        assert!(!xlsx.entries_truncated);
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.formulas_dropped, 0);
+        assert!(!sheet.comments_truncated);
+
+        let cell = &sheet.cells[0];
+        assert!(cell.formula_truncated);
+        assert!(!cell.value_truncated);
+        let capped_formula = cell.formula.as_deref().expect("formula present");
+        assert_eq!(capped_formula.chars().count(), DEFAULT_XLSX_CELL_CHARS);
+        assert!(formula.starts_with(capped_formula));
+
+        let comment = &sheet.comments[0];
+        assert!(comment.text_truncated);
+        assert_eq!(comment.text.chars().count(), DEFAULT_XLSX_CELL_CHARS);
+        assert!(long.starts_with(&comment.text));
+        assert_eq!(
+            comment.author.as_deref().unwrap().chars().count(),
+            DEFAULT_XLSX_CELL_CHARS
+        );
+
+        let dn = &xlsx.defined_names[0];
+        assert!(dn.text_truncated);
+        assert_eq!(dn.value.chars().count(), DEFAULT_XLSX_CELL_CHARS);
+        assert!(long.starts_with(&dn.value));
+
+        let link = &sheet.hyperlinks[0];
+        assert!(link.text_truncated);
+        assert_eq!(
+            link.href.as_deref().unwrap().chars().count(),
+            DEFAULT_XLSX_CELL_CHARS
+        );
+        assert_eq!(
+            link.tooltip.as_deref().unwrap().chars().count(),
+            DEFAULT_XLSX_CELL_CHARS
+        );
+    }
+
+    #[test]
+    fn xlsx_cumulative_text_budget_bounds_comments_and_formulas() {
+        // 65 comments of 1 MiB each under a 2 MiB per-field cap: 64 fit,
+        // the 65th exceeds the 64 MiB cumulative budget and trips
+        // `entries_truncated`, `text_truncated`, and `sheet.comments_truncated`.
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let one_mib = "c".repeat(1024 * 1024);
+        let mut comment_entries = String::new();
+        for idx in 1..=65 {
+            comment_entries.push_str(&format!(
+                "<comment ref=\"A{idx}\"><text><t>{one_mib}</t></text></comment>"
+            ));
+        }
+        let comments_xml = format!(
+            "<?xml version=\"1.0\"?><comments xmlns=\"{M}\"><commentList>{comment_entries}</commentList></comments>"
+        );
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
+        );
+        let sheet_rels = format!(
+            "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+             <Relationship Id=\"rId1\" Type=\"{R}/comments\" Target=\"../comments1.xml\"/>\
+             </Relationships>"
+        );
+        let zip = structure_xlsx_with_extras(
+            &sheet_xml,
+            Some(&comments_xml),
+            Some(&sheet_rels),
+            "",
+            "Comments",
+        );
+        let options = StructureOptions::default()
+            .with_max_bytes(128 * 1024 * 1024)
+            .with_max_cell_chars(2 * 1024 * 1024);
+        let report = document_structure(
+            zip,
+            Some("many-comments.xlsx"),
+            None,
+            Backend::Auto,
+            &options,
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(xlsx.entries_truncated);
+        assert!(xlsx.text_truncated);
+        let sheet = &xlsx.sheets[0];
+        assert!(sheet.comments_truncated);
+        assert_eq!(sheet.comments.len(), 64);
+
+        // 65 formula cells of 1 MiB each: 64 fit, the 65th trips the
+        // cumulative 64 MiB text budget.
+        let one_mib_formula = "a".repeat(1024 * 1024);
+        let mut rows = String::new();
+        for idx in 1..=65 {
+            rows.push_str(&format!(
+                "<row r=\"{idx}\"><c r=\"A{idx}\"><f>{one_mib_formula}</f><v>1</v></c></row>"
+            ));
+        }
+        let formula_sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData></worksheet>"
+        );
+        let formula_zip = structure_xlsx_with_extras(&formula_sheet, None, None, "", "Formulas");
+        let formula_report = document_structure(
+            formula_zip,
+            Some("many-formulas.xlsx"),
+            None,
+            Backend::Auto,
+            &options,
+        )
+        .unwrap();
+        let StructurePayload::Xlsx(formula_xlsx) = formula_report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert!(formula_xlsx.entries_truncated);
+        assert!(formula_xlsx.text_truncated);
+        assert_eq!(formula_xlsx.sheets[0].cells.len(), 64);
+        assert!(!formula_xlsx.sheets[0].comments_truncated);
+    }
+
+    #[test]
+    fn xlsx_upstream_dropped_shared_formulas_are_reported_on_sheet() {
+        // A shared-formula master exceeding Excel's 8,192-char limit plus one
+        // follower causes office_oxide to drop both formulas and record
+        // `ws.formulas_dropped == 2` while preserving cached values.
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let oversized_master = format!("\"{}\"", "x".repeat(8_200));
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">{}</f><v>10</v></c></row>\
+             <row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\"/><v>20</v></c></row>\
+             </sheetData></worksheet>",
+            xml_text(&oversized_master)
+        );
+        let zip = structure_xlsx_with_extras(&sheet_xml, None, None, "", "Shared");
+        let report = structure_of("dropped-shared.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.formulas_dropped, 2);
+        assert_eq!(sheet.cells.len(), 2);
+        assert_eq!(sheet.cells[0].formula, None);
+        assert!(!sheet.cells[0].has_cached_value);
+        assert_eq!(sheet.cells[0].value, Some(XlsxScalar::Number(10.0)));
+        assert_eq!(sheet.cells[1].formula, None);
+        assert!(!sheet.cells[1].has_cached_value);
+        assert_eq!(sheet.cells[1].value, Some(XlsxScalar::Number(20.0)));
+    }
+
+    #[test]
+    fn xlsx_upstream_comments_truncated_flag_propagates_to_sheet() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let sheet_xml = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"
+        );
+        let zip = structure_xlsx_with_extras(&sheet_xml, None, None, "", "UpstreamLoss");
+        let mut raw = office_oxide::xlsx::XlsxDocument::from_reader(Cursor::new(&zip))
+            .expect("fixture parses cleanly");
+        raw.worksheets[0].comments_truncated = true;
+        let xlsx = structure_xlsx(&raw, None);
+        assert!(xlsx.sheets[0].comments_truncated);
+    }
+
+    #[test]
+    fn documents_nonpdf_xlsx_seed_parses_with_all_sentinels() {
+        let seed = include_bytes!("../fuzz/seeds/documents_nonpdf/xlsx_temporal_structure");
+        assert!(
+            seed.len() > 6,
+            "seed must carry 6-byte Arbitrary header + zip"
+        );
+        let selector = u32::from_le_bytes(seed[0..4].try_into().unwrap());
+        assert_eq!(
+            (u64::from(selector) * 15) >> 32,
+            4,
+            "selector must pick Xlsx"
+        );
+        let ceiling = u16::from_le_bytes(seed[4..6].try_into().unwrap()) as usize;
+        let xlsx_bytes = &seed[6..];
+        assert_eq!(ceiling, xlsx_bytes.len());
+
+        let report = document_structure(
+            xlsx_bytes.to_vec(),
+            None,
+            Some("xlsx"),
+            Backend::Auto,
+            &StructureOptions::default(),
+        )
+        .expect("committed seed must parse cleanly");
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("expected Xlsx payload");
+        };
+        let sheet = &xlsx.sheets[0];
+        assert!(
+            sheet
+                .cells
+                .iter()
+                .any(|c| c.kind == "date" && c.value == Some(XlsxScalar::Text("2026-01-15".into()))),
+            "seed must contain a decoded temporal cell"
+        );
+        assert!(
+            sheet
+                .cells
+                .iter()
+                .any(|c| c.kind == "string" && c.value == Some(XlsxScalar::Text("hello".into()))),
+            "seed must contain a shared-string cell"
+        );
+        assert!(
+            sheet
+                .cells
+                .iter()
+                .any(|c| c.formula.as_deref() == Some("1+1")),
+            "seed must contain a formula cell"
+        );
+        assert!(
+            sheet
+                .comments
+                .iter()
+                .any(|c| c.author.as_deref() == Some("QA") && c.text == "seed note"),
+            "seed must contain a comment"
+        );
+        assert!(
+            xlsx.defined_names.iter().any(|d| d.name == "SeedRange"),
+            "seed must contain a defined name"
+        );
     }
 
     #[test]
@@ -11602,7 +12069,7 @@ mod tests {
             assert_eq!(xlsx.sheets[0].cells.len(), expected, "{count}");
             assert_eq!(xlsx.entries_truncated, truncated, "{count}");
             // the entry cap is not a text bound: numeric cells carry no text
-            assert!(!xlsx.cell_text_truncated, "{count}");
+            assert!(!xlsx.text_truncated, "{count}");
             // the metadata stays complete past the cap: the used range is
             // the FULL computed range even when cells were dropped
             let sheet = &xlsx.sheets[0];

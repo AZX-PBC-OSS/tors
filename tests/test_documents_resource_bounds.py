@@ -857,7 +857,7 @@ except OSError:
     hwm_kb, source = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "ru_maxrss"
 print(
     f"cells={len(sheet.cells)} entries_truncated={report.payload.entries_truncated} "
-    f"cell_text_truncated={report.payload.cell_text_truncated} "
+    f"text_truncated={report.payload.text_truncated} "
     f"elapsed={elapsed:.3f}s hwm={hwm_kb} kB source={source}"
 )
 """
@@ -885,12 +885,16 @@ class TestXlsxTextFanoutStaysBounded:
         done = _run_subprocess(_XLSX_TEXT_FANOUT_CHILD, str(path), timeout=60.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
         assert done.returncode == 0, f"the fan-out workbook failed:\n{report}"
-        assert "cells=2048" in done.stdout, (
-            f"the 64 MiB emitted-text budget did not stop emission at 2,048 "
+        match = re.search(r"\bcells=(\d+)\b", done.stdout)
+        assert match is not None, f"missing cells count in output:\n{report}"
+        # Phase 1 charges the small metadata entries first, leaving
+        # 64 MiB minus those bytes -> 2,047 complete 32 KiB cells fit.
+        assert int(match.group(1)) == 2047, (
+            f"the 64 MiB emitted-text budget did not stop emission at 2,047 "
             f"32 KiB cells:\n{report}"
         )
         assert "entries_truncated=True" in done.stdout, report
-        assert "cell_text_truncated=True" in done.stdout, report
+        assert "text_truncated=True" in done.stdout, report
         peak = _hwm_kb(done.stdout)
         assert peak < _XLSX_TEXT_FANOUT_RSS_CAP_KB, (
             f"the shared-string fan-out reached {peak} kB peak RSS (measured "

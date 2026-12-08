@@ -1706,7 +1706,7 @@ class TestDocumentStructureExamples:
         assert (
             len(cell.value),
             cell.value_truncated,
-            big.payload.cell_text_truncated,
+            big.payload.text_truncated,
         ) == (100, True, True)
 
 

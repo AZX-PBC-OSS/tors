@@ -165,15 +165,25 @@ structure: tors.documents.DocumentStructure = tors.documents.document_structure(
 )
 assert isinstance(structure.payload, tors.documents.HtmlStructure)
 if isinstance(structure.payload, tors.documents.XlsxStructure):
-    assert structure.payload.cell_text_truncated
+    assert structure.payload.text_truncated
     assert not structure.payload.number_format_omitted
+    for defined_name in structure.payload.defined_names:
+        assert not defined_name.text_truncated
     for sheet in structure.payload.sheets:
+        dropped: int = sheet.formulas_dropped
+        comments_cut: bool = sheet.comments_truncated
+        assert dropped == 0 and not comments_cut
+        for link in sheet.hyperlinks:
+            assert not link.text_truncated
+        for comment in sheet.comments:
+            assert not comment.text_truncated
         for cell in sheet.cells:
             serial: float | None = cell.raw_serial
             format_id: int | None = cell.number_format_id
             format_code: str | None = cell.number_format
             assert serial is None and format_id is None and format_code is None
             assert cell.value_truncated
+            assert not cell.formula_truncated
 
 
 async def _consume_aio() -> None:

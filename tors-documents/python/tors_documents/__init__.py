@@ -889,11 +889,12 @@ def document_structure(
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the 200,000-entry payload
     cap truncates with ``entries_truncated`` (metadata stays complete),
-    never refusing. ``max_cell_chars=`` bounds each emitted xlsx cell's
-    text in Unicode scalar values (``None`` applies the 32,768 default),
-    and the whole payload also stays inside a 64 MiB cumulative
-    emitted-text budget; a capped cell reports ``value_truncated`` and
-    either bound sets ``cell_text_truncated`` on the payload. A non-``None``
+    never refusing. ``max_cell_chars=`` bounds each emitted xlsx text
+    field (cell values, formulas, comments, defined names, and hyperlinks)
+    in Unicode scalar values (``None`` applies the 32,768 default), and
+    the whole payload also stays inside a 64 MiB cumulative emitted-text
+    budget; capped items report their truncation flag and either bound
+    sets ``text_truncated`` on the payload. A non-``None``
     cap on docx/html is a ``ValueError``. A number-format code past 255
     scalar values is omitted, reported on ``number_format_omitted``. The
     whole read+resolve+structure pass runs GIL-free."""

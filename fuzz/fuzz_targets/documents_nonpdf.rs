@@ -9,8 +9,9 @@
 #![no_main]
 
 use std::io::Cursor;
+use std::sync::Once;
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
     Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_XLSX_NUMBER_FORMAT_CHARS,
@@ -25,6 +26,8 @@ mod temporal_iso;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+const XLSX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/xlsx_temporal_structure");
+static SEED_SELF_CHECK: Once = Once::new();
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
 enum NonPdfFormat {
@@ -110,6 +113,74 @@ struct Input {
 }
 
 fuzz_target!(|input: Input| {
+    SEED_SELF_CHECK.call_once(verify_xlsx_seed);
+    fuzz_one(input);
+});
+
+/// Verify once per fuzzer process that the committed XLSX seed decodes
+/// through `Arbitrary` into `NonPdfFormat::Xlsx`, reaches `document_structure`,
+/// exercises all five positive structure sentinels, and satisfies the full
+/// XLSX structure contract.
+fn verify_xlsx_seed() {
+    let seed_input = Input::arbitrary_take_rest(Unstructured::new(XLSX_SEED))
+        .expect("committed XLSX seed must decode via Arbitrary");
+    assert!(
+        matches!(seed_input.format, NonPdfFormat::Xlsx),
+        "committed XLSX seed must select NonPdfFormat::Xlsx, got {:?}",
+        seed_input.format
+    );
+    let report = document_structure(
+        seed_input.data.clone(),
+        None,
+        Some(seed_input.format.as_str()),
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .expect("committed XLSX seed must parse through document_structure");
+    let StructurePayload::Xlsx(xlsx) = report.payload else {
+        panic!("committed XLSX seed did not return an Xlsx payload");
+    };
+    let sheet = xlsx
+        .sheets
+        .first()
+        .expect("committed XLSX seed must have a worksheet");
+    assert!(
+        sheet
+            .cells
+            .iter()
+            .any(|c| c.kind == "date" && c.value == Some(XlsxScalar::Text("2026-01-15".into()))),
+        "committed XLSX seed must exercise temporal decoding"
+    );
+    assert!(
+        sheet
+            .cells
+            .iter()
+            .any(|c| c.kind == "string" && c.value == Some(XlsxScalar::Text("hello".into()))),
+        "committed XLSX seed must exercise shared-string interning"
+    );
+    assert!(
+        sheet
+            .cells
+            .iter()
+            .any(|c| c.formula.as_deref() == Some("1+1")),
+        "committed XLSX seed must exercise formula marshalling"
+    );
+    assert!(
+        sheet
+            .comments
+            .iter()
+            .any(|c| c.author.as_deref() == Some("QA") && c.text == "seed note"),
+        "committed XLSX seed must exercise comment marshalling"
+    );
+    assert!(
+        xlsx.defined_names.iter().any(|d| d.name == "SeedRange"),
+        "committed XLSX seed must exercise defined-name marshalling"
+    );
+    assert_xlsx_structure_contract(&xlsx);
+    fuzz_one(seed_input);
+}
+
+fn fuzz_one(input: Input) {
     if input.data.len() > MAX_INPUT_BYTES {
         return;
     }
@@ -236,17 +307,59 @@ fuzz_target!(|input: Input| {
             buf.capacity()
         );
     }
-});
+}
+
+/// Assert a string field respects `DEFAULT_XLSX_CELL_CHARS` and charge its
+/// UTF-8 byte length against the cumulative payload budget.
+fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
+    let codepoints = text.chars().count();
+    assert!(
+        codepoints <= DEFAULT_XLSX_CELL_CHARS,
+        "{label} exceeded per-field cap: {codepoints} codepoints"
+    );
+    *text_bytes = text_bytes.saturating_add(text.len());
+}
 
 /// The XLSX structure payload's contract on whatever workbook the bytes happen
-/// to make: a closed cell-kind vocabulary, per-cell text capped at
-/// `DEFAULT_XLSX_CELL_CHARS`, cumulative emitted cell text inside
+/// to make: a closed cell-kind vocabulary, every covered text field capped at
+/// `DEFAULT_XLSX_CELL_CHARS`, cumulative emitted text (defined names,
+/// hyperlinks, comments, cell values, and formulas) inside
 /// `MAX_XLSX_STRUCTURE_TEXT_BYTES`, number formats inside their cap, a raw
 /// serial only on a numeric temporal cell, and every temporal value strict
 /// ISO-8601.
 fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
     let mut text_bytes = 0usize;
+    let mut any_item_truncated = false;
+
+    for dn in &xlsx.defined_names {
+        charge_bounded_field(&dn.name, "defined_name.name", &mut text_bytes);
+        charge_bounded_field(&dn.value, "defined_name.value", &mut text_bytes);
+        if let Some(sheet_name) = &dn.local_sheet_name {
+            charge_bounded_field(sheet_name, "defined_name.local_sheet_name", &mut text_bytes);
+        }
+        any_item_truncated |= dn.text_truncated;
+    }
+
     for sheet in &xlsx.sheets {
+        for link in &sheet.hyperlinks {
+            if let Some(href) = &link.href {
+                charge_bounded_field(href, "hyperlink.href", &mut text_bytes);
+            }
+            if let Some(anchor) = &link.anchor {
+                charge_bounded_field(anchor, "hyperlink.anchor", &mut text_bytes);
+            }
+            if let Some(tooltip) = &link.tooltip {
+                charge_bounded_field(tooltip, "hyperlink.tooltip", &mut text_bytes);
+            }
+            any_item_truncated |= link.text_truncated;
+        }
+        for comment in &sheet.comments {
+            if let Some(author) = &comment.author {
+                charge_bounded_field(author, "comment.author", &mut text_bytes);
+            }
+            charge_bounded_field(&comment.text, "comment.text", &mut text_bytes);
+            any_item_truncated |= comment.text_truncated;
+        }
         for cell in &sheet.cells {
             assert!(
                 matches!(
@@ -271,13 +384,12 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
                 );
             }
             if let Some(XlsxScalar::Text(text)) = &cell.value {
-                let codepoints = text.chars().count();
-                assert!(
-                    codepoints <= DEFAULT_XLSX_CELL_CHARS,
-                    "cell text over the per-cell cap reached the payload: {codepoints} codepoints"
-                );
-                text_bytes += text.len();
+                charge_bounded_field(text, "cell.value", &mut text_bytes);
             }
+            if let Some(formula) = &cell.formula {
+                charge_bounded_field(formula, "cell.formula", &mut text_bytes);
+            }
+            any_item_truncated |= cell.value_truncated || cell.formula_truncated;
             match cell.kind {
                 "date" | "datetime" | "time" | "duration" => {
                     match (&cell.value, cell.raw_serial) {
@@ -315,8 +427,14 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
             }
         }
     }
+    if any_item_truncated {
+        assert!(
+            xlsx.text_truncated,
+            "per-item truncation flag set without XlsxStructure.text_truncated"
+        );
+    }
     assert!(
         text_bytes <= MAX_XLSX_STRUCTURE_TEXT_BYTES,
-        "emitted cell text exceeded the cumulative byte budget: {text_bytes}"
+        "emitted text exceeded the cumulative byte budget: {text_bytes}"
     );
 }
