@@ -8346,10 +8346,11 @@ def ndcg_at_k[T: Hashable](
     *,
     k: int | None = None,
     gains: dict[T, float] | dict[T, int] | None = None,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
-def mrr[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T]) -> float: ...
-def recall_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
-def precision_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int) -> float: ...
+def mrr[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], *, duplicates: DuplicatePolicy = "deduplicate") -> float: ...
+def recall_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int, *, duplicates: DuplicatePolicy = "deduplicate") -> float: ...
+def precision_at_k[T: Hashable](ranked: list[T], relevant: set[T] | frozenset[T], k: int, *, duplicates: DuplicatePolicy = "deduplicate") -> float: ...
 ```
 
 **Async**: each of the five has an awaitable twin under `asyncio.to_thread` (see [Async use](async.md)): `await tors.aio.rank_fuse(...)`, `await tors.aio.ndcg_at_k(...)`, `await tors.aio.mrr(...)`, `await tors.aio.recall_at_k(...)`, and `await tors.aio.precision_at_k(...)`. Honest caveat, measured: the fusion dedup walk and the metrics' membership walks are interpreter-side hashing and stay GIL-held inside the worker thread (ratios 0.56-0.62 at 200k entries against the bespoke 0.80 budget for `rank_fuse`, ceiling-only 0.85-0.91 at 100k ids for `ndcg_at_k`), so the hop buys the detached arithmetic and the caller's concurrency shape; past ~10^6 total entries the walk alone holds the GIL for 100ms+ and no placement buys it back.
@@ -8439,31 +8440,50 @@ wrong-type-entry contract `bm25_rank`'s corpus walk keeps).
   trec_eval's own convention for a run shorter than `k` (a system that
   returned fewer results is not punished for positions it never filled).
 
-Both set formulas assume deduped input: a duplicate counts once, at its
-first occurrence (e.g. `recall_at_k(["a", "a", "b"], {"a", "b"}, 2)` is
-`1.0`, not `0.5`).
+**Duplicate handling (`duplicates=`)**: all four metrics accept keyword-only
+`duplicates: DuplicatePolicy = "deduplicate"` (`"deduplicate"` or
+`"preserve_positions"`):
 
-A duplicated id inside `ranked` counts once, at its first occurrence
-(the same dedup-first contract `rank_fuse` keeps: a repeat is a malformed
-ranking, and counting it twice would inflate precision and push nDCG past
-1). `k` past the ranking's length simply uses every available position
-(nDCG clamps `k` the same way).
+- `"deduplicate"` (default): folds repeated ids inside `ranked` to their
+  first occurrence, advancing later ids upward (the same dedup-first
+  contract `rank_fuse` keeps; e.g. `recall_at_k(["a", "a", "b"], {"a", "b"}, 2)`
+  is `1.0` and `mrr(["x", "x", "a"], {"a"})` is `0.5`). Effective length is
+  the deduplicated length: short-run `precision_at_k` divides by
+  `min(k, len(deduped))` and `ndcg_at_k` clamps `k` to `len(deduped)`.
+- `"preserve_positions"`: preserves every ranked slot at its original
+  position and scores any repeat occurrence of an already-seen id as a
+  non-relevant miss (gain `0.0`), so duplicates can never earn double
+  credit while still occupying their rank slots (e.g.
+  `mrr(["x", "x", "a"], {"a"}, duplicates="preserve_positions")` is `1/3`,
+  `recall_at_k(["x", "x", "a"], {"a"}, 2, duplicates="preserve_positions")` is
+  `0.0`, and `precision_at_k(["a", "a", "b"], {"a", "b"}, 2, duplicates="preserve_positions")`
+  is `0.5`). Effective length is the original `len(ranked)`: short-run
+  `precision_at_k` divides by `min(k, len(ranked))` (so
+  `precision_at_k(["a", "a"], {"a"}, 10, duplicates="preserve_positions")` is
+  `0.5`, not `1.0`) and `ndcg_at_k` clamps `k` to `min(k, len(ranked))`
+  (with `k=None` equal to `k=len(ranked)` on non-empty rankings) while
+  normalizing against the unique judged ideal pool.
+
+`duplicates` is validated before walking `ranked` or `gains`: an
+unrecognized string raises `ValueError` listing the allowed values, and a
+non-`str` raises `TypeError`. `k` past the effective ranking length simply
+uses every available position (nDCG clamps `k` the same way).
 
 **Edge-input policy** (the family's one contract): empty DATA answers a
 well-defined `0.0`: an empty `ranked`, an empty `relevant` set (no
 relevant document exists, so no hit is possible), and the
 zero-ideal-DCG case (nothing judged relevant) included. Out-of-range
-NUMERICS raise `ValueError` (`k < 1` everywhere `k` appears; a negative
-or non-finite `gains` value; a zero, negative, or non-finite `weights`
-value). Wrong TYPES raise `TypeError`
-(a non-list `ranked`/`ranked_lists`, a non-set `relevant` (exactly `set`
-or `frozenset`), a non-dict `gains`, a non-numeric `gains` value (the
-extraction failure), a non-sequence `weights` (a bare `str` included), a
-non-numeric `weights` entry, an unhashable id, whose error is
-Python's own; a `bool` where an int belongs (`k=True`) extracts as its
-`0`/`1` value, the int-extraction convention, while a `bool` in `gains`
-or `weights` is a `TypeError` (a non-numeric value including `bool` is
-refused: `True`/`False` are not gains or weights). For
+NUMERICS or unrecognized policy names raise `ValueError` (`k < 1` everywhere
+`k` appears; an unrecognized `duplicates` value; a negative or non-finite
+`gains` value; a zero, negative, or non-finite `weights` value). Wrong TYPES
+raise `TypeError` (a non-list `ranked`/`ranked_lists`, a non-set `relevant`
+(exactly `set` or `frozenset`), a non-dict `gains`, a non-numeric `gains`
+value (the extraction failure), a non-`str` `duplicates`, a non-sequence
+`weights` (a bare `str` included), a non-numeric `weights` entry, an
+unhashable id, whose error is Python's own; a `bool` where an int belongs
+(`k=True`) extracts as its `0`/`1` value, the int-extraction convention,
+while a `bool` in `gains` or `weights` is a `TypeError` (a non-numeric value
+including `bool` is refused: `True`/`False` are not gains or weights)). For
 nDCG, legal finite gains can be so large the DCG and
 IDCG sums overflow to `+inf`; the score then saturates instead of
 dividing `inf/inf` (NaN): `1.0` when `DCG >= IDCG`, `0.0` when a finite
@@ -8536,6 +8556,10 @@ tors.ndcg_at_k(ranked, relevant, k=2)     # 0.6131471927654584
 # (k=2's ideal packs two of the three relevant ids at ranks 1-2; one hit
 # at rank 1 scores 1/1.6309...)
 tors.ndcg_at_k(ranked, relevant, gains={"cat-a": 3.0, "bird-c": 1.0})
+
+# Preserve original slot positions when evaluating runs that may emit duplicates:
+tors.mrr(["x", "x", "a"], {"a"}, duplicates="preserve_positions")                # 0.3333333333333333
+tors.precision_at_k(["a", "a", "b"], {"a", "b"}, 2, duplicates="preserve_positions")  # 0.5
 ```
 
 ## `tors.score_fuse`

@@ -103,8 +103,10 @@
 //! - **recall@k / precision@k**: the standard definitions,
 //!   `|relevant ∩ ranked[:k]| / |relevant|` and `|relevant ∩ ranked[:k]| / min(k,
 //!   |ranked|)` (trec_eval's convention: a run shorter than `k` is not
-//!   punished for positions it never filled). Both formulas assume
-//!   deduped input; a duplicate counts once, at its first occurrence.
+//!   punished for positions it never filled). Under [`DuplicatePolicy::Deduplicate`]
+//!   (the default) duplicates fold to their first occurrence; under
+//!   [`DuplicatePolicy::PreservePositions`] repeats stay at their original
+//!   positions with zero relevance/gain.
 //!
 //! # Edge-input policy (the module's one contract, stated once)
 //!
@@ -143,6 +145,34 @@
 //! input class (gains within ~16 orders of magnitude of f64's
 //! ceiling) no caller supplies, so the saturation is the documented
 //! approximation, not a hidden one.
+
+/// The accepted `duplicates=` policy names for the IR ranking metrics.
+pub const DUPLICATE_POLICY_NAMES: &[&str] = &["deduplicate", "preserve_positions"];
+
+/// Duplicate-handling policy for the IR ranking metrics (`mrr`,
+/// `recall_at_k`, `precision_at_k`, `ndcg_at_k`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicatePolicy {
+    /// Fold duplicate ids to their first occurrence (the default),
+    /// compacting later positions upward.
+    Deduplicate,
+    /// Preserve every ranked slot at its original position and treat any
+    /// repeat occurrence of an already-seen id as a non-relevant miss
+    /// (gain 0.0).
+    PreservePositions,
+}
+
+/// Parse the `duplicates=` parameter into a [`DuplicatePolicy`].
+pub fn parse_duplicate_policy(name: &str) -> Result<DuplicatePolicy, String> {
+    match name {
+        "deduplicate" => Ok(DuplicatePolicy::Deduplicate),
+        "preserve_positions" => Ok(DuplicatePolicy::PreservePositions),
+        _ => Err(format!(
+            "unrecognized duplicates policy {name:?}; valid choices are: {}",
+            DUPLICATE_POLICY_NAMES.join(", ")
+        )),
+    }
+}
 
 /// Reciprocal-rank-fuses the deduplicated lists (Cormack, Clarke &
 /// Buüttcher, SIGIR 2009: `score(d) = Σ 1/(k + r(d))`, ranks 1-based),
@@ -823,5 +853,26 @@ mod tests {
             fused.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    // --- DuplicatePolicy ------------------------------------------------
+
+    #[test]
+    fn parse_duplicate_policy_accepts_closed_vocabulary_and_rejects_unknowns() {
+        assert_eq!(
+            DUPLICATE_POLICY_NAMES,
+            &["deduplicate", "preserve_positions"]
+        );
+        assert_eq!(
+            parse_duplicate_policy("deduplicate"),
+            Ok(DuplicatePolicy::Deduplicate)
+        );
+        assert_eq!(
+            parse_duplicate_policy("preserve_positions"),
+            Ok(DuplicatePolicy::PreservePositions)
+        );
+        let err = parse_duplicate_policy("keep_all").unwrap_err();
+        assert!(err.contains("deduplicate"));
+        assert!(err.contains("preserve_positions"));
     }
 }

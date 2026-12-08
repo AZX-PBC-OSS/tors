@@ -13,6 +13,9 @@ from ._types import (
     DedupResult as DedupResult,
 )
 from ._types import (
+    DuplicatePolicy as DuplicatePolicy,
+)
+from ._types import (
     GroundingReport as GroundingReport,
 )
 from ._types import (
@@ -2452,79 +2455,92 @@ def rank_fuse[T: Hashable](
 # linear gain function (for binary relevance the paper's exponential
 # 2^rel - 1 variant is identical). The ideal DCG sorts the complete judged
 # pool -- every id in relevant (at its gain) plus every gains key --
-# descending and discounts the same way. A duplicated id inside ranked
-# counts once, at its first occurrence (the same dedup-first contract
-# rank_fuse keeps).
+# descending and discounts the same way.
+#
+# duplicates="deduplicate" (default) folds repeated ids inside ranked to
+# their first occurrence, compacting later ids upward (the same dedup-first
+# contract rank_fuse keeps). duplicates="preserve_positions" keeps every
+# ranked slot at its original position and scores repeat occurrences of an
+# already-seen id as gain 0.0, preserving len(ranked).
 #
 # k=None (the default) scores the whole ranking; k is clamped to the
-# deduplicated ranking's length. Edge inputs are well-defined zeros: an
-# empty ranked, an
-# empty relevant (with no gains), and the zero-ideal-DCG case (nothing
-# judged relevant) all answer 0.0. Legal finite gains can be so large the
-# DCG and IDCG sums overflow to +inf (three gains of 1e308, or two of
-# 1.7e308); the normalization saturates instead of dividing inf/inf (NaN):
-# when either sum is non-finite the score is 1.0 if DCG >= IDCG else 0.0,
-# and a finite ratio clamps to [0.0, 1.0]. k < 1 and a negative or
-# non-finite gains value raise ValueError; a non-list ranked, a non-set
-# relevant (exactly set or frozenset), a non-dict gains, or a non-numeric
-# gains value raise TypeError; an unhashable id raises TypeError (Python's
-# own hash error).
+# effective ranking length (deduplicated length under "deduplicate",
+# original len(ranked) under "preserve_positions"). Edge inputs are
+# well-defined zeros: an empty ranked, an empty relevant (with no gains),
+# and the zero-ideal-DCG case (nothing judged relevant) all answer 0.0.
+# Legal finite gains can be so large the DCG and IDCG sums overflow to +inf
+# (three gains of 1e308, or two of 1.7e308); the normalization saturates
+# instead of dividing inf/inf (NaN): when either sum is non-finite the score
+# is 1.0 if DCG >= IDCG else 0.0, and a finite ratio clamps to [0.0, 1.0].
+# k < 1, an unrecognized duplicates value, and a negative or non-finite
+# gains value raise ValueError; a non-list ranked, a non-set relevant
+# (exactly set or frozenset), a non-dict gains, a non-numeric gains value,
+# a non-str duplicates value, or an unhashable id raise TypeError.
 #
 # GIL note: the per-position gain walk (one __contains__/dict lookup per
-# ranked id -- interpreter hashing) under the GIL, the DCG/IDCG arithmetic
-# under one py.detach, a single float out.
+# unique ranked id -- interpreter hashing) under the GIL, the DCG/IDCG
+# arithmetic under one py.detach, a single float out.
 def ndcg_at_k[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
     *,
     k: int | None = None,
     gains: dict[T, float] | dict[T, int] | None = None,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 
 # Reciprocal rank of the first relevant result (1/rank, ranks 1-based),
 # 0.0 when no ranked result is relevant -- and for an empty ranked: the
-# same well-defined zero. A duplicated id counts once at its first
-# occurrence (the family's dedup-first contract). relevant is exactly a
-# set or frozenset of ids
-# (TypeError otherwise); an unhashable id raises TypeError (Python's own
-# hash error).
+# same well-defined zero. duplicates="deduplicate" (default) folds repeated
+# ids to their first occurrence; duplicates="preserve_positions" keeps
+# repeat slots at their original positions as misses. relevant is exactly a
+# set or frozenset of ids (TypeError otherwise); an unrecognized duplicates
+# raises ValueError; a non-str duplicates or an unhashable id raises
+# TypeError.
 #
 # GIL note: the per-position membership walk under the GIL, the arithmetic
 # under one py.detach, a single float out.
 def mrr[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 
-# recall@k: |relevant ∩ ranked[:k]| / |relevant| (the formula assumes
-# deduped input: a duplicate counts once, at its first occurrence). A k
-# past the ranking's
-# length simply uses every available position; a duplicated id counts once
-# at its first occurrence (the family's dedup-first contract). Edge inputs
-# are well-defined
-# zeros: an empty ranked and an empty relevant both answer 0.0. k < 1
-# raises ValueError; a non-set relevant raises TypeError; an unhashable id
-# raises TypeError (Python's own hash error). Same GIL model as mrr.
+# recall@k: |relevant ∩ ranked[:k]| / |relevant|. Under
+# duplicates="deduplicate" (default) repeated ids fold to their first
+# occurrence; under duplicates="preserve_positions" repeat slots stay at
+# their original positions as misses (not counted twice). A k past the
+# ranking's length simply uses every available position. Edge inputs are
+# well-defined zeros: an empty ranked and an empty relevant both answer 0.0.
+# k < 1 and an unrecognized duplicates raise ValueError; a non-set relevant,
+# a non-str duplicates, or an unhashable id raise TypeError. Same GIL model
+# as mrr.
 def recall_at_k[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
     k: int,
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 
 # precision@k: |relevant ∩ ranked[:k]| / min(k, len(ranked)) -- trec_eval's
 # own convention for a run shorter than k: a system that returned fewer
-# results is not punished for positions it never filled (len(ranked) is the
-# DEDUPLICATED length: a duplicated id counts once at its first occurrence,
-# the family's dedup-first contract; the formula assumes deduped input).
-# Edge inputs are
-# well-defined zeros: an empty ranked and an empty relevant both answer
-# 0.0. k < 1 raises ValueError; a non-set relevant raises TypeError; an
-# unhashable id raises TypeError (Python's own hash error). Same GIL model
-# as mrr.
+# results is not punished for positions it never filled. Under
+# duplicates="deduplicate" (default) repeated ids fold to their first
+# occurrence and the denominator uses the deduplicated length clamped to k;
+# under duplicates="preserve_positions" repeat slots stay at their original
+# positions as misses and the denominator uses the original min(k,
+# len(ranked)). Edge inputs are well-defined zeros: an empty ranked and an
+# empty relevant both answer 0.0. k < 1 and an unrecognized duplicates raise
+# ValueError; a non-set relevant, a non-str duplicates, or an unhashable id
+# raise TypeError. Same GIL model as mrr.
 def precision_at_k[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
     k: int,
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 
 # Score-based fusion, the score-space sibling of rank_fuse (same id

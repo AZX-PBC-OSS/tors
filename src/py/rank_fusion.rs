@@ -276,17 +276,20 @@ pub fn rank_fuse(
     Ok(out.into_any().unbind())
 }
 
-/// `tors.ndcg_at_k(ranked, relevant, *, k=None, gains=None) -> float`:
+/// `tors.ndcg_at_k(ranked, relevant, *, k=None, gains=None, duplicates="deduplicate") -> float`:
 /// normalized discounted cumulative gain at `k` (Järvelin & Kekäläinen,
 /// ACM TOIS 20(4), 2002), in `[0.0, 1.0]`. `ranked` is a list of ids
 /// (best first); `relevant` is a set of relevant ids (binary relevance
 /// 1.0) or, with `gains`, the baseline set whose members a graded
 /// `gains` dict overrides: the gain of id `d` is `gains[d]` when the
 /// dict contains it, else `1.0` when `d` is in `relevant`, else `0.0`.
-/// A duplicated id inside `ranked` counts once, at its first occurrence
-/// (the same dedup-first contract `rank_fuse` keeps: a repeat is a
-/// malformed ranking, and counting it twice would inflate the DCG past
-/// what the ideal can match).
+///
+/// `duplicates` controls how repeated ids inside `ranked` are handled:
+/// - `"deduplicate"` (default): folds each duplicate id to its first
+///   occurrence, compacting later ids upward (`rank_fuse`'s contract).
+/// - `"preserve_positions"`: keeps every ranked slot at its original
+///   position and scores any repeat occurrence of an already-seen id as
+///   gain `0.0`, preserving `len(ranked)`.
 ///
 /// The DCG uses the paper's log2 discount, rank 1 undiscounted:
 /// `DCG@k = sum over i in 1..k of gain_i / log2(i + 1)` over the linear
@@ -297,46 +300,57 @@ pub fn rank_fuse(
 /// exactly the paper's normalization.
 ///
 /// `k=None` (the default) scores the whole ranking; `k` is clamped to
-/// the deduplicated ranking's length. Edge inputs are well-defined zeros: an
-/// empty `ranked`, an empty `relevant` (with no `gains`), and the
-/// zero-ideal-DCG case (nothing judged relevant) all answer `0.0`.
-/// Legal finite gains can be so large the DCG and IDCG sums overflow to
-/// `+inf` (three gains of 1e308, or two of 1.7e308); the normalization
-/// saturates instead of dividing `inf/inf` (NaN): when either sum is
-/// non-finite the score is `1.0` if `DCG >= IDCG` else `0.0`, and a
-/// finite ratio clamps to `[0.0, 1.0]` (the monotone-total policy, since
-/// the ideal pool contains every ranked gain under the same discount
-/// schedule, so an overflowed DCG can at most match the overflowed ideal.
-/// `k < 1` and a negative or non-finite `gains` value raise `ValueError`;
-/// a non-list `ranked`, a non-set `relevant`, a non-dict `gains`, or a
-/// non-numeric `gains` value raise `TypeError` (the extraction failure);
-/// an unhashable id raises
-/// `TypeError` (Python's own hash error).
+/// the effective ranking length (deduplicated length under `"deduplicate"`,
+/// original `len(ranked)` under `"preserve_positions"`). Edge inputs are
+/// well-defined zeros: an empty `ranked`, an empty `relevant` (with no
+/// `gains`), and the zero-ideal-DCG case (nothing judged relevant) all
+/// answer `0.0`. Legal finite gains can be so large the DCG and IDCG sums
+/// overflow to `+inf` (three gains of 1e308, or two of 1.7e308); the
+/// normalization saturates instead of dividing `inf/inf` (NaN): when
+/// either sum is non-finite the score is `1.0` if `DCG >= IDCG` else
+/// `0.0`, and a finite ratio clamps to `[0.0, 1.0]` (the monotone-total
+/// policy, since the ideal pool contains every ranked gain under the same
+/// discount schedule, so an overflowed DCG can at most match the
+/// overflowed ideal). `k < 1`, an unrecognized `duplicates` policy, and a
+/// negative or non-finite `gains` value raise `ValueError`; a non-list
+/// `ranked`, a non-set `relevant`, a non-dict `gains`, a non-numeric
+/// `gains` value, a non-str `duplicates`, or an unhashable id raise
+/// `TypeError`.
 ///
 /// GIL model: the argument checks and the per-position gain walk (one
 /// `__contains__`/dict lookup per ranked id, interpreter hashing) under
 /// the GIL, the DCG/IDCG arithmetic under one `py.detach`, a single
 /// float out (no marshalling class).
-#[pyfunction(signature = (ranked, relevant, *, k = None, gains = None))]
+#[pyfunction(signature = (ranked, relevant, *, k = None, gains = None, duplicates = "deduplicate"))]
 pub fn ndcg_at_k(
     py: Python<'_>,
     ranked: Bound<'_, PyList>,
     relevant: Bound<'_, PyAny>,
     k: Option<i64>,
     gains: Option<&Bound<'_, PyDict>>,
+    duplicates: &str,
 ) -> PyResult<f64> {
+    let policy =
+        rank_fusion_impl::parse_duplicate_policy(duplicates).map_err(PyValueError::new_err)?;
     check_relevant(&relevant)?;
     let k = k.map(check_k).transpose()?;
-    // The GIL-held gain walk: per-position gains over `ranked` (the
-    // dedup-first contract: a repeat is skipped entirely, the same fold
-    // rank_fuse applies), plus the judged pool for the ideal (relevant
-    // ids at 1.0 where `gains` does not override, plus every gains key
-    // at its value).
+    // The GIL-held gain walk: per-position gains over `ranked` (under
+    // `Deduplicate` repeats are skipped; under `PreservePositions` repeats
+    // emit 0.0 without re-querying `gains` or `relevant`, preserving
+    // `len(ranked)`), plus the judged pool for the ideal (relevant ids at
+    // 1.0 where `gains` does not override, plus every gains key at its
+    // value).
     let seen = PySet::empty(py)?;
     let mut position_gains: Vec<f64> = Vec::with_capacity(ranked.len());
     for item in ranked.iter() {
         if seen.contains(item.as_any())? {
-            continue;
+            match policy {
+                rank_fusion_impl::DuplicatePolicy::Deduplicate => continue,
+                rank_fusion_impl::DuplicatePolicy::PreservePositions => {
+                    position_gains.push(0.0);
+                    continue;
+                }
+            }
         }
         seen.add(item.as_any())?;
         let gain = match gains {
@@ -378,95 +392,117 @@ pub fn ndcg_at_k(
     Ok(py.detach(|| rank_fusion_impl::ndcg_at_k(&position_gains, ideal_pool, k)))
 }
 
-/// `tors.mrr(ranked, relevant) -> float`: mean reciprocal rank of a
-/// single ranking: the reciprocal rank of the first relevant result,
-/// `1/rank` with ranks 1-based, `0.0` when no ranked result is relevant
-/// (and for an empty `ranked`: the same well-defined zero). A
-/// duplicated id counts once at its first occurrence (the family's
-/// dedup-first contract). `relevant`
-/// is a set of relevant ids (exactly a set or frozenset; `TypeError`
-/// otherwise); an unhashable id raises `TypeError` (Python's own hash
-/// error).
+/// `tors.mrr(ranked, relevant, *, duplicates="deduplicate") -> float`:
+/// mean reciprocal rank of a single ranking: the reciprocal rank of the
+/// first relevant result, `1/rank` with ranks 1-based, `0.0` when no
+/// ranked result is relevant (and for an empty `ranked`: the same
+/// well-defined zero). `duplicates="deduplicate"` (default) folds repeated
+/// ids to their first occurrence; `duplicates="preserve_positions"` keeps
+/// repeat slots at their original positions as misses. `relevant` is a set
+/// of relevant ids (exactly a set or frozenset; `TypeError` otherwise); an
+/// unrecognized `duplicates` raises `ValueError`; a non-str `duplicates`
+/// or an unhashable id raises `TypeError`.
 ///
 /// GIL model: the per-position membership walk (interpreter hashing)
 /// under the GIL, the trivial reciprocal under one `py.detach`, a single
 /// float out.
-#[pyfunction(signature = (ranked, relevant))]
-pub fn mrr(py: Python<'_>, ranked: Bound<'_, PyList>, relevant: Bound<'_, PyAny>) -> PyResult<f64> {
+#[pyfunction(signature = (ranked, relevant, *, duplicates = "deduplicate"))]
+pub fn mrr(
+    py: Python<'_>,
+    ranked: Bound<'_, PyList>,
+    relevant: Bound<'_, PyAny>,
+    duplicates: &str,
+) -> PyResult<f64> {
+    let policy =
+        rank_fusion_impl::parse_duplicate_policy(duplicates).map_err(PyValueError::new_err)?;
     check_relevant(&relevant)?;
-    let flags = relevance_flags(&ranked, &relevant)?;
+    let flags = relevance_flags(&ranked, &relevant, policy)?;
     Ok(py.detach(|| rank_fusion_impl::mrr(&flags)))
 }
 
-/// `tors.recall_at_k(ranked, relevant, k) -> float`: the fraction of the
-/// relevant set found in the top `k` positions,
-/// `|relevant ∩ ranked[:k]| / |relevant|` (the formula assumes deduped
-/// input: a duplicate counts once, at its first occurrence). A `k` past
-/// the ranking's
-/// length simply uses every available position; a duplicated id counts
-/// once at its first occurrence (the family's dedup-first contract).
-/// The empty-relevant case is the core's own documented `0.0` (pinned
-/// crate-side). `k < 1` raises
-/// `ValueError`; a non-set `relevant` raises `TypeError`; an unhashable
-/// id raises `TypeError` (Python's own hash error).
+/// `tors.recall_at_k(ranked, relevant, k, *, duplicates="deduplicate") -> float`:
+/// the fraction of the relevant set found in the top `k` positions,
+/// `|relevant ∩ ranked[:k]| / |relevant|`. Under `duplicates="deduplicate"`
+/// (default) a repeat folds to its first occurrence; under
+/// `duplicates="preserve_positions"` repeat slots stay at their original
+/// positions as misses (not counted twice). A `k` past the ranking's
+/// length simply uses every available position. The empty-relevant case is
+/// the core's own documented `0.0` (pinned crate-side). `k < 1` and an
+/// unrecognized `duplicates` raise `ValueError`; a non-set `relevant`, a
+/// non-str `duplicates`, or an unhashable id raise `TypeError`.
 ///
 /// GIL model: `mrr`'s classes exactly (membership walk under the GIL,
 /// arithmetic detached, single float out).
-#[pyfunction(signature = (ranked, relevant, k))]
+#[pyfunction(signature = (ranked, relevant, k, *, duplicates = "deduplicate"))]
 pub fn recall_at_k(
     py: Python<'_>,
     ranked: Bound<'_, PyList>,
     relevant: Bound<'_, PyAny>,
     k: i64,
+    duplicates: &str,
 ) -> PyResult<f64> {
+    let policy =
+        rank_fusion_impl::parse_duplicate_policy(duplicates).map_err(PyValueError::new_err)?;
     check_relevant(&relevant)?;
     let k = check_k(k)?;
-    let flags = relevance_flags(&ranked, &relevant)?;
+    let flags = relevance_flags(&ranked, &relevant, policy)?;
     let n_relevant = relevant.len()?;
     Ok(py.detach(|| rank_fusion_impl::recall_at_k(&flags, n_relevant, k)))
 }
 
-/// `tors.precision_at_k(ranked, relevant, k) -> float`: the fraction of
-/// the top `k` positions that are relevant,
+/// `tors.precision_at_k(ranked, relevant, k, *, duplicates="deduplicate") -> float`:
+/// the fraction of the top `k` positions that are relevant,
 /// `|relevant ∩ ranked[:k]| / min(k, len(ranked))`, trec_eval's own
 /// convention for a run shorter than `k`: a system that returned fewer
-/// results is not punished for positions it never filled (the formula
-/// assumes deduped input: a duplicate counts once, at its first
-/// occurrence). A duplicated
-/// id counts once at its first occurrence (the family's dedup-first
-/// contract), so the denominator is the DEDUPLICATED ranking's length
-/// clamped to `k`. Edge inputs
-/// are well-defined zeros: an empty `ranked` and an empty `relevant`
-/// both answer `0.0`. `k < 1` raises `ValueError`; a non-set `relevant`
-/// raises `TypeError`; an unhashable id raises `TypeError` (Python's
-/// own hash error).
+/// results is not punished for positions it never filled. Under
+/// `duplicates="deduplicate"` (default) repeats fold to their first
+/// occurrence and the denominator uses the deduplicated length clamped to
+/// `k`; under `duplicates="preserve_positions"` repeat slots stay at their
+/// original positions as misses and the denominator uses the original
+/// `min(k, len(ranked))`. Edge inputs are well-defined zeros: an empty
+/// `ranked` and an empty `relevant` both answer `0.0`. `k < 1` and an
+/// unrecognized `duplicates` raise `ValueError`; a non-set `relevant`, a
+/// non-str `duplicates`, or an unhashable id raise `TypeError`.
 ///
 /// GIL model: `mrr`'s classes exactly.
-#[pyfunction(signature = (ranked, relevant, k))]
+#[pyfunction(signature = (ranked, relevant, k, *, duplicates = "deduplicate"))]
 pub fn precision_at_k(
     py: Python<'_>,
     ranked: Bound<'_, PyList>,
     relevant: Bound<'_, PyAny>,
     k: i64,
+    duplicates: &str,
 ) -> PyResult<f64> {
+    let policy =
+        rank_fusion_impl::parse_duplicate_policy(duplicates).map_err(PyValueError::new_err)?;
     check_relevant(&relevant)?;
     let k = check_k(k)?;
-    let flags = relevance_flags(&ranked, &relevant)?;
+    let flags = relevance_flags(&ranked, &relevant, policy)?;
     Ok(py.detach(|| rank_fusion_impl::precision_at_k(&flags, k)))
 }
 
 /// The shared GIL-held membership walk: one `__contains__` dispatch per
-/// ranked id (Python's own hash/equality semantics), into the plain
-/// flags the detached metric arithmetic consumes. Dedup-first, the same
-/// contract `rank_fuse` keeps: a repeat inside `ranked` is skipped
-/// entirely; the same document cannot occupy two metric positions.
-fn relevance_flags(ranked: &Bound<'_, PyList>, relevant: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+/// unique ranked id (Python's own hash/equality semantics), into the plain
+/// flags the detached metric arithmetic consumes. Under `Deduplicate`, a
+/// repeat inside `ranked` is skipped; under `PreservePositions`, a repeat
+/// emits `false` without re-querying `relevant`, preserving `len(ranked)`.
+fn relevance_flags(
+    ranked: &Bound<'_, PyList>,
+    relevant: &Bound<'_, PyAny>,
+    policy: rank_fusion_impl::DuplicatePolicy,
+) -> PyResult<Vec<bool>> {
     let py = ranked.py();
     let seen = PySet::empty(py)?;
     let mut flags = Vec::with_capacity(ranked.len());
     for item in ranked.iter() {
         if seen.contains(item.as_any())? {
-            continue;
+            match policy {
+                rank_fusion_impl::DuplicatePolicy::Deduplicate => continue,
+                rank_fusion_impl::DuplicatePolicy::PreservePositions => {
+                    flags.push(false);
+                    continue;
+                }
+            }
         }
         seen.add(item.as_any())?;
         flags.push(relevant.contains(item.as_any())?);

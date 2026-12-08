@@ -575,11 +575,20 @@ class TestRankFusionScaling:
         the same), gate 3.0x per doubling. A per-list rescan of the
         accumulated id table (the quadratic shape) would measure ~4x per
         doubling here."""
-        small, large = (
-            _min_wall_ms(lambda: tors.rank_fuse(_fusion_lists(10_000))),
-            _min_wall_ms(lambda: tors.rank_fuse(_fusion_lists(40_000))),
-        )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+        small_lists = _fusion_lists(10_000)
+        large_lists = _fusion_lists(40_000)
+
+        def measure() -> tuple[float, float]:
+            return (
+                _min_wall_ms(lambda: tors.rank_fuse(small_lists)),
+                _min_wall_ms(lambda: tors.rank_fuse(large_lists)),
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+
+        first_clean(measure, check, samples=3, label="the rank_fuse scaling pin")
 
     @pytest.mark.timing
     def test_weighted_rank_fuse_stays_linear_in_total_list_length(self) -> None:
@@ -603,11 +612,13 @@ class TestRankFusionScaling:
         over up to 3. A per-list rescan of the id table would measure
         ~4x per doubling here."""
         weights = [2.0, 1.0, 1.0, 1.0, 0.5]
+        small_lists = _fusion_lists(100_000)
+        large_lists = _fusion_lists(400_000)
 
         def measure() -> tuple[float, float]:
             return (
-                _min_wall_ms(lambda: tors.rank_fuse(_fusion_lists(100_000), weights=weights)),
-                _min_wall_ms(lambda: tors.rank_fuse(_fusion_lists(400_000), weights=weights)),
+                _min_wall_ms(lambda: tors.rank_fuse(small_lists, weights=weights)),
+                _min_wall_ms(lambda: tors.rank_fuse(large_lists, weights=weights)),
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -634,13 +645,16 @@ class TestRankFusionScaling:
         asymmetric-preemption windows amortize, so the ratio stays
         in band under the same load. The quadratic red side (~16x per
         4x) still fails the 9x gate by far."""
-        def shape(n: int) -> float:
-            ranked = [f"id_{i}" for i in range(n)]
-            relevant = {ranked[i] for i in range(0, n, 3)}
-            return tors.ndcg_at_k(ranked, relevant)
+        small_ranked = [f"id_{i}" for i in range(100_000)]
+        small_relevant = {small_ranked[i] for i in range(0, 100_000, 3)}
+        large_ranked = [f"id_{i}" for i in range(400_000)]
+        large_relevant = {large_ranked[i] for i in range(0, 400_000, 3)}
 
         def measure() -> tuple[float, float]:
-            return _min_wall_ms(lambda: shape(100_000)), _min_wall_ms(lambda: shape(400_000))
+            return (
+                _min_wall_ms(lambda: tors.ndcg_at_k(small_ranked, small_relevant)),
+                _min_wall_ms(lambda: tors.ndcg_at_k(large_ranked, large_relevant)),
+            )
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
@@ -681,11 +695,14 @@ class TestScoreFusionScaling:
         (~2.0-2.2x per doubling, ambient load ~2-4), gate 3.0x per
         doubling. A per-list rescan of the id table (the quadratic
         shape) would measure ~4x per doubling here."""
+        small_lists = _scored_lists(10_000)
+        large_lists = _scored_lists(40_000)
+
         def measure() -> list[tuple[float, float]]:
             return [
                 (
-                    _min_wall_ms(lambda m=m: tors.score_fuse(_scored_lists(10_000), method=m)),
-                    _min_wall_ms(lambda m=m: tors.score_fuse(_scored_lists(40_000), method=m)),
+                    _min_wall_ms(lambda m=m: tors.score_fuse(small_lists, method=m)),
+                    _min_wall_ms(lambda m=m: tors.score_fuse(large_lists, method=m)),
                 )
                 for m in ("combmnz", "borda", "linear")
             ]

@@ -313,3 +313,9 @@ class DedupResult(TypedDict):
 # (or one with no bucket-sharing signatures) yields `{"pairs": []}`.
 class CandidatePairs(TypedDict):
     pairs: list[tuple[int, int]]
+
+
+# The IR metrics' `duplicates=` closed set (`mrr`, `recall_at_k`,
+# `precision_at_k`, `ndcg_at_k`): see rank_fusion_impl.rs's
+# DUPLICATE_POLICY_NAMES.
+DuplicatePolicy = Literal["deduplicate", "preserve_positions"]
