@@ -11956,69 +11956,6 @@ mod tests {
     }
 
     #[test]
-    fn documents_nonpdf_xlsx_seed_parses_with_all_sentinels() {
-        let seed = include_bytes!("../fuzz/seeds/documents_nonpdf/xlsx_temporal_structure");
-        assert!(
-            seed.len() > 6,
-            "seed must carry 6-byte Arbitrary header + zip"
-        );
-        let selector = u32::from_le_bytes(seed[0..4].try_into().unwrap());
-        assert_eq!(
-            (u64::from(selector) * 15) >> 32,
-            4,
-            "selector must pick Xlsx"
-        );
-        let ceiling = u16::from_le_bytes(seed[4..6].try_into().unwrap()) as usize;
-        let xlsx_bytes = &seed[6..];
-        assert_eq!(ceiling, xlsx_bytes.len());
-
-        let report = document_structure(
-            xlsx_bytes.to_vec(),
-            None,
-            Some("xlsx"),
-            Backend::Auto,
-            &StructureOptions::default(),
-        )
-        .expect("committed seed must parse cleanly");
-        let StructurePayload::Xlsx(xlsx) = report.payload else {
-            panic!("expected Xlsx payload");
-        };
-        let sheet = &xlsx.sheets[0];
-        assert!(
-            sheet
-                .cells
-                .iter()
-                .any(|c| c.kind == "date" && c.value == Some(XlsxScalar::Text("2026-01-15".into()))),
-            "seed must contain a decoded temporal cell"
-        );
-        assert!(
-            sheet
-                .cells
-                .iter()
-                .any(|c| c.kind == "string" && c.value == Some(XlsxScalar::Text("hello".into()))),
-            "seed must contain a shared-string cell"
-        );
-        assert!(
-            sheet
-                .cells
-                .iter()
-                .any(|c| c.formula.as_deref() == Some("1+1")),
-            "seed must contain a formula cell"
-        );
-        assert!(
-            sheet
-                .comments
-                .iter()
-                .any(|c| c.author.as_deref() == Some("QA") && c.text == "seed note"),
-            "seed must contain a comment"
-        );
-        assert!(
-            xlsx.defined_names.iter().any(|d| d.name == "SeedRange"),
-            "seed must contain a defined name"
-        );
-    }
-
-    #[test]
     fn the_entry_cap_truncates_with_a_marker() {
         // The cap boundary, measured through the real reader: 199,999
         // cells fit; exactly 200,000 fit; 200,001 truncates to 200,000

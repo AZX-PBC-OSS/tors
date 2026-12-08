@@ -9,7 +9,6 @@
 #![no_main]
 
 use std::io::Cursor;
-use std::sync::Once;
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -27,7 +26,6 @@ const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const XLSX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/xlsx_temporal_structure");
-static SEED_SELF_CHECK: Once = Once::new();
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
 enum NonPdfFormat {
@@ -106,21 +104,20 @@ const fn kind_supports_structure(kind: Kind) -> bool {
 }
 
 #[derive(Arbitrary, Debug)]
-struct Input {
+struct Input<'a> {
     format: NonPdfFormat,
     ceiling: u16,
-    data: Vec<u8>,
+    data: &'a [u8],
 }
 
-fuzz_target!(|input: Input| {
-    SEED_SELF_CHECK.call_once(verify_xlsx_seed);
+fuzz_target!(init: verify_xlsx_seed(), |input: Input<'_>| {
     fuzz_one(input);
 });
 
-/// Verify once per fuzzer process that the committed XLSX seed decodes
-/// through `Arbitrary` into `NonPdfFormat::Xlsx`, reaches `document_structure`,
-/// exercises all five positive structure sentinels, and satisfies the full
-/// XLSX structure contract.
+/// Verify once at fuzzer startup that the committed XLSX seed decodes through
+/// `Arbitrary` into `NonPdfFormat::Xlsx` with its contiguous raw ZIP payload,
+/// reaches `document_structure`, exercises all five positive structure
+/// sentinels, and satisfies the full XLSX structure contract.
 fn verify_xlsx_seed() {
     let seed_input = Input::arbitrary_take_rest(Unstructured::new(XLSX_SEED))
         .expect("committed XLSX seed must decode via Arbitrary");
@@ -129,8 +126,18 @@ fn verify_xlsx_seed() {
         "committed XLSX seed must select NonPdfFormat::Xlsx, got {:?}",
         seed_input.format
     );
+    assert_eq!(
+        seed_input.data,
+        &XLSX_SEED[6..],
+        "committed XLSX seed must borrow the contiguous ZIP payload after the 6-byte header"
+    );
+    assert_eq!(
+        usize::from(seed_input.ceiling),
+        seed_input.data.len(),
+        "committed XLSX seed ceiling must match payload length"
+    );
     let report = document_structure(
-        seed_input.data.clone(),
+        seed_input.data.to_vec(),
         None,
         Some(seed_input.format.as_str()),
         Backend::Auto,
@@ -177,14 +184,13 @@ fn verify_xlsx_seed() {
         "committed XLSX seed must exercise defined-name marshalling"
     );
     assert_xlsx_structure_contract(&xlsx);
-    fuzz_one(seed_input);
 }
 
-fn fuzz_one(input: Input) {
+fn fuzz_one(input: Input<'_>) {
     if input.data.len() > MAX_INPUT_BYTES {
         return;
     }
-    let data = input.data.as_slice();
+    let data = input.data;
 
     // 1. Sniffing never panics and is deterministic. We never feed sniff's
     //    result (or `format = None`) into conversion so PDF bytes never reach

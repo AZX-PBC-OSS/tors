@@ -7,15 +7,16 @@
 //! ZIP workbook is needed to reach it. One fuzz unit is text:
 //!
 //! ```text
-//! <numFmtId> <date1904: 0|1> <serial> <format code…>
+//! <numFmtId> <date1904: 0|1> <serial>[ <format code…>]
 //! ```
 //!
-//! The three fields are whitespace-terminated and the format code is the
-//! remainder verbatim, so quotes, escapes, brackets, and inner semicolons
-//! survive. An empty remainder means the workbook declared no `<numFmt>`
-//! override and the id resolves through Excel's built-in table alone — the
-//! layout `fuzz/seeds/xlsx_temporal/` stores, where each seed ends immediately
-//! after its code (a trailing newline would become part of the code).
+//! Bare-id seeds (no format code) resolve through Excel's built-in table alone
+//! and work with or without a trailing whitespace terminator after `<serial>`.
+//! When a workbook-declared format code is present, it starts immediately after
+//! the single whitespace separator following `<serial>` and is passed verbatim
+//! (preserving quotes, escapes, brackets, and inner semicolons), so seeds with
+//! a non-empty format code must not carry a trailing newline unless that
+//! newline is intended as part of the code.
 
 #![no_main]
 
@@ -27,30 +28,22 @@ use tors::documents_impl::{
 #[path = "temporal_iso.rs"]
 mod temporal_iso;
 
-fuzz_target!(|data: &[u8]| {
-    let Ok(text) = std::str::from_utf8(data) else {
-        return;
-    };
-    let Some((number_format_id, rest)) = split_field(text) else {
-        return;
-    };
-    let Some((date1904, rest)) = split_field(rest) else {
-        return;
-    };
-    let Some((serial, code)) = split_field(rest) else {
-        return;
-    };
-    let Ok(number_format_id) = number_format_id.parse::<u32>() else {
-        return;
-    };
+fuzz_target!(init: verify_committed_seeds(), |data: &[u8]| {
+    let _ = fuzz_one(data);
+});
+
+fn fuzz_one(data: &[u8]) -> Option<XlsxTemporalSample> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (number_format_id, rest) = split_field(text)?;
+    let (date1904, rest) = split_field(rest)?;
+    let (serial, code) = split_field(rest).unwrap_or((rest, ""));
+    let number_format_id = number_format_id.parse::<u32>().ok()?;
     let date1904 = match date1904 {
         "0" => false,
         "1" => true,
-        _ => return,
+        _ => return None,
     };
-    let Ok(serial) = serial.parse::<f64>() else {
-        return;
-    };
+    let serial = serial.parse::<f64>().ok()?;
     let declared_code = (!code.is_empty()).then_some(code);
 
     let sample = xlsx_temporal_sample(number_format_id, declared_code, date1904, serial);
@@ -68,7 +61,88 @@ fuzz_target!(|data: &[u8]| {
         );
     }
     assert_temporal_contract(date1904, serial, &sample);
-});
+    Some(sample)
+}
+
+/// Verify once at fuzzer startup that representative committed seeds parse
+/// through the shared entry point into their expected classifications,
+/// effective format ids, and verbatim format codes (catching accidental
+/// trailing newlines or framing drift).
+fn verify_committed_seeds() {
+    let bare_id_cases: [(&str, &[u8], &str, u32); 4] = [
+        (
+            "builtin-date-serial",
+            include_bytes!("../seeds/xlsx_temporal/builtin-date-serial"),
+            "date",
+            14,
+        ),
+        (
+            "builtin-datetime-serial",
+            include_bytes!("../seeds/xlsx_temporal/builtin-datetime-serial"),
+            "datetime",
+            22,
+        ),
+        (
+            "builtin-duration-serial",
+            include_bytes!("../seeds/xlsx_temporal/builtin-duration-serial"),
+            "duration",
+            46,
+        ),
+        (
+            "date1904-serial",
+            include_bytes!("../seeds/xlsx_temporal/date1904-serial"),
+            "date",
+            14,
+        ),
+    ];
+    for (name, bytes, expected_declared, expected_id) in bare_id_cases {
+        for variant in [bytes, bytes.trim_ascii_end()] {
+            let sample = fuzz_one(variant)
+                .unwrap_or_else(|| panic!("committed seed {name} failed to parse"));
+            assert_eq!(
+                sample.declared,
+                Some(expected_declared),
+                "committed seed {name} classification drifted"
+            );
+            assert_eq!(
+                sample.number_format_id,
+                Some(expected_id),
+                "committed seed {name} effective number_format_id drifted"
+            );
+            assert!(
+                sample.decoded.is_some(),
+                "committed seed {name} failed to decode a temporal value"
+            );
+        }
+    }
+
+    let custom_dt = fuzz_one(include_bytes!("../seeds/xlsx_temporal/custom-datetime"))
+        .expect("committed seed custom-datetime failed to parse");
+    assert_eq!(custom_dt.declared, Some("datetime"));
+    assert_eq!(custom_dt.number_format_id, Some(164));
+    assert_eq!(
+        custom_dt.number_format.as_deref(),
+        Some("yyyy-mm-dd hh:mm:ss"),
+        "custom-datetime format code drifted (check for stray trailing newline)"
+    );
+    assert!(custom_dt.decoded.is_some());
+
+    let general = fuzz_one(include_bytes!("../seeds/xlsx_temporal/general-format"))
+        .expect("committed seed general-format failed to parse");
+    assert_eq!(general.declared, None);
+    assert_eq!(general.number_format, None);
+    assert!(!general.number_format_omitted);
+    assert_eq!(general.decoded, None);
+
+    let oversized = fuzz_one(include_bytes!(
+        "../seeds/xlsx_temporal/oversized-format-code"
+    ))
+    .expect("committed seed oversized-format-code failed to parse");
+    assert!(oversized.number_format_omitted);
+    assert_eq!(oversized.declared, None);
+    assert_eq!(oversized.number_format, None);
+    assert_eq!(oversized.decoded, None);
+}
 
 /// Split the next whitespace-terminated field off `text`: the field and the
 /// remainder after its terminator, so a format code keeps its own spacing.
