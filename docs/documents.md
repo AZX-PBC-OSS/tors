@@ -132,7 +132,8 @@ The rules in brief:
   worksheet XML, and is refused (the engines do not read it). `None` sniffs
   the format from content markers (the PDF header, the RTF open group, OLE
   stream names, the ZIP package mimetype, the HTML document marker, with a
-  delimiter-agreement heuristic for signature-less CSV), with the path's
+  delimiter-agreement heuristic over the first 64 KiB UTF-8 prefix for
+  signature-less CSV), with the path's
   extension as the fallback, so a mislabeled file still converts. OLE stream
   names are corroborated by the message's MAPI property table, so a legacy
   `doc`/`xls`/`ppt` container is never taken for an Outlook message. The returned

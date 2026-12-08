@@ -61,8 +61,10 @@
 //! spellings, plus `msg`, the engine this crate ships itself) beats
 //! everything. Without one, the format is sniffed from
 //! the bytes' content markers (PDF header, RTF open group, OLE stream
-//! names, ZIP mimetype, HTML document marker) with the input name's
-//! extension as the last resort for signature-less formats (CSV): the
+//! names, ZIP mimetype, HTML document marker, and the bounded 64 KiB CSV
+//! delimiter heuristic) with the input name's
+//! extension as the last resort for formats content cannot name (such as
+//! single-column CSV or HTML fragments): the
 //! `path=` the payload read, when there was one; the `data=` entry has no
 //! name and rests on `format=`/markers alone, the doctrine [`sniff`]
 //! encodes, and the extension resolves through the same [`Kind::from_name`]
@@ -261,6 +263,24 @@ impl Kind {
             return Some(Kind::Msg);
         }
         Format::from_extension(spelled).map(Kind::from_anydoc)
+    }
+
+    /// Whether this format can be packaged as a ZIP container (OOXML, ODF, or
+    /// EPUB). Exhaustive so adding a new [`Kind`] must declare its container
+    /// family.
+    fn is_zip_container(self) -> bool {
+        match self {
+            Kind::Docx
+            | Kind::Excel
+            | Kind::Pptx
+            | Kind::Odt
+            | Kind::Ods
+            | Kind::Odp
+            | Kind::Epub => true,
+            Kind::Pdf | Kind::Html | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Csv | Kind::Msg => {
+                false
+            }
+        }
     }
 
     fn from_anydoc(format: Format) -> Kind {
@@ -870,14 +890,18 @@ pub fn to_text_with<'a>(
 /// from content alone — no path, no extension. Checks the PDF header, the
 /// RTF open group, OLE stream names (including the `.msg` MAPI property
 /// table, after a pre-open OLE directory and FAT walk capped at 50,000
-/// entries), the ZIP package mimetype, and the HTML document marker. `None`
-/// means the content names no format (a signature-less text format such as
-/// CSV, not a document at all, or an OLE container rejected by the pre-open
-/// directory guard, which conversion refuses on the same guard). The
-/// reported name is the conversion's own [`resolved_name`] — Excel's
-/// container-aware case included (an OLE workbook sniffs as `xls`, a ZIP
-/// one as `xlsx`) — so content-sniffed conversion and `sniff` agree on the
-/// container-true name, while an explicit `format=` overrides sniffing.
+/// entries), ZIP package metadata (via a bounded metadata-only preflight),
+/// the HTML document marker, and the CSV delimiter-agreement heuristic
+/// (bounded to the first 64 KiB UTF-8 prefix). `None` means the content
+/// names no format (unstructured prose, single-column text needing an
+/// extension or `format=`, declined shapes such as JSON-lines, ZIP packages
+/// whose metadata exceeds the sniff caps, or an OLE container rejected by
+/// the pre-open directory guard, which conversion refuses on the same
+/// guard). The reported name is the conversion's own [`resolved_name`] —
+/// Excel's container-aware case included (an OLE workbook sniffs as `xls`,
+/// a ZIP one as `xlsx`) — so content-sniffed conversion and `sniff` agree
+/// on the container-true name, while an explicit `format=` overrides
+/// sniffing.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     sniff_kind(bytes).map(|kind| resolved_name(kind, bytes))
 }
@@ -1241,31 +1265,57 @@ fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
 /// or one byte past `ceiling`. Returns the bytes and whether the input
-/// exceeded `ceiling`. Never allocates more than `ceiling + 1 + CHUNK` and
-/// never grows through infallible `reserve`, so an oversized input surfaces
-/// as an `OutOfMemory` io error rather than an allocation abort. The read
-/// is self-limiting regardless of what the file's stat claimed. Callers guarantee
-/// `buf.len() <= ceiling` on entry (the prefix is always <= SNIFF_PREFIX + 1,
-/// which is below any ceiling used here).
+/// exceeded `ceiling`. Uses bounded geometric growth capped at
+/// `ceiling.saturating_add(1)` (never pre-allocating `ceiling` on small reads,
+/// consuming existing spare capacity before growing, and snapping to
+/// `ceiling + 1` once within one chunk so power-of-two ceilings avoid a final
+/// full-buffer copy for the +1 overflow sentinel; returned capacity remains at
+/// least any larger caller-supplied capacity and may include allocator rounding
+/// from `try_reserve_exact`). Every reservation goes through fallible
+/// `try_reserve_exact` (with a single-chunk fallback under tight address-space
+/// limits) and never calls infallible `reserve`, so an allocation failure
+/// surfaces as an `OutOfMemory` io error rather than an abort. The read is
+/// self-limiting regardless of what the file's stat claimed. Callers guarantee
+/// `buf.len() <= ceiling` on entry (the prefix is always <=
+/// [`SNIFF_PREFIX_BYTES`] + 1, which is below any ceiling used here).
 pub fn read_bounded_into<R: std::io::Read>(
     mut reader: R,
     mut buf: Vec<u8>,
     ceiling: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     const CHUNK: usize = 64 * 1024;
+    let max_cap = ceiling.saturating_add(1);
     loop {
-        if buf.len() > ceiling {
+        let start = buf.len();
+        if start > ceiling {
             return Ok((buf, true));
         }
-        // The `buf.len() > ceiling` guard above guarantees
-        // `ceiling.saturating_add(1) - buf.len() >= 1`, so `want >= 1`; the
-        // saturating add keeps the reader sound even at `ceiling == usize::MAX`
-        // (a plain `ceiling + 1` would overflow there).
-        let want = std::cmp::min(CHUNK, ceiling.saturating_add(1) - buf.len());
-        let start = buf.len();
-        buf.try_reserve_exact(want).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "input too large to buffer")
-        })?;
+        // `start <= ceiling`, so `max_cap >= start`. The only case where
+        // `remaining == 0` is `ceiling == usize::MAX && start == usize::MAX`
+        // (unreachable on any real address space, since a `Vec<u8>` cannot
+        // exceed `isize::MAX`).
+        let remaining = max_cap - start;
+        if remaining == 0 {
+            return Ok((buf, false));
+        }
+        // Reuse existing spare capacity first; grow only when the buffer is full.
+        if start == buf.capacity() {
+            let mut target_cap = buf.capacity().saturating_mul(2).max(CHUNK).min(max_cap);
+            if max_cap - target_cap <= CHUNK {
+                target_cap = max_cap;
+            }
+            let min_additional = std::cmp::min(CHUNK, remaining);
+            buf.try_reserve_exact(target_cap - start)
+                .or_else(|_| buf.try_reserve_exact(min_additional))
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "input too large to buffer",
+                    )
+                })?;
+        }
+        let spare = buf.capacity() - start;
+        let want = std::cmp::min(CHUNK, std::cmp::min(remaining, spare));
         buf.resize(start + want, 0);
         let n = match reader.read(&mut buf[start..]) {
             Ok(n) => n,
@@ -1285,23 +1335,79 @@ pub fn read_bounded_into<R: std::io::Read>(
     }
 }
 
+/// Provisional read-ceiling classification for one prefix view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvisionalLane {
+    Metered,
+    Unmetered,
+}
+
+/// Whether `bytes` opens with a binary container signature (ZIP local file
+/// header or OLE2 Compound File header). All supported ZIP and OLE document
+/// formats are metered on the conversion spine, and all OLE formats plus the
+/// ZIP office formats are metered on the geometry spine (while ZIP-based
+/// ODT/ODS/ODP/EPUB sit on the geometry no-geometry row). Used only by
+/// provisional read-ceiling classification when no explicit `format=` overrides
+/// content sniffing, so a container whose identifying metadata lies past the
+/// sniff prefix cannot inherit an unmetered `.pdf` name-hint fallback.
+fn has_metered_container_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ZIP_LOCAL_HEADER_SIG) || is_ole_container(bytes)
+}
+
+/// Combine the newline-trimmed `head` and untrimmed `prefix` lane judgements:
+/// a positive `Metered` result in EITHER view always wins (so a trimmed head
+/// that lost a binary trailer or fell back to an unmetered extension can never
+/// override a metered resolution in the full prefix, and vice versa). Only
+/// return `fallback` when neither view is metered and at least one positively
+/// resolves unmetered; an all-`None` prefix errs safe at the metered ceiling.
+fn resolve_provisional_ceiling(
+    prefix: &[u8],
+    fallback: usize,
+    lane: impl Fn(&[u8]) -> Option<ProvisionalLane>,
+) -> usize {
+    let p = lane(prefix);
+    if p == Some(ProvisionalLane::Metered) {
+        return DEFAULT_ANYDOC_INPUT_LIMIT;
+    }
+    // Drop a trailing partial line so the CSV witness sees only whole lines.
+    let end = match memchr::memrchr(b'\n', prefix) {
+        Some(nl) => nl + 1,
+        None => prefix.len(),
+    };
+    let head = &prefix[..end];
+    let h = if head.len() == prefix.len() {
+        p
+    } else {
+        lane(head)
+    };
+    if h == Some(ProvisionalLane::Metered) {
+        return DEFAULT_ANYDOC_INPUT_LIMIT;
+    }
+    if h == Some(ProvisionalLane::Unmetered) || p == Some(ProvisionalLane::Unmetered) {
+        fallback
+    } else {
+        DEFAULT_ANYDOC_INPUT_LIMIT
+    }
+}
+
 /// The most bytes worth reading before the authoritative `resolve()` runs,
 /// judged from a prefix. Content markers decide, exactly as `resolve()` does,
-/// so a `.pdf`-named CSV is treated as the metered lane it really is. A
-/// metered lane (anydoc/office_oxide/html/msg) returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
-/// only a prefix that POSITIVELY resolves to the unmetered pdf lane
-/// returns `fallback`. A prefix whose lane cannot be told at all (a truncated
-/// ZIP central directory, a content-blind leader) also returns the metered
-/// ceiling, erring safe: content that never resolves is refused by `resolve()`
-/// anyway, and content that resolves only past the prefix is either a metered
-/// lane (the same 32 MiB ceiling, post-read — enforced here during the read)
-/// or a marker-buried pdf (an explicit `max_bytes=` unlocks it). Without
-/// this, a 64 KiB content-blind leader on an extensionless metered file would
-/// hand the attacker the fallback and move the refusal post-read. Only
-/// complete lines of the prefix are considered, so a prefix cut mid-line does
-/// not skew the CSV heuristic — but the untrimmed prefix is checked too, so a
-/// long partial final line (a CSV row wider than the prefix, no trailing
-/// newline) whose completeness the trim would erase is still metered.
+/// so a `.pdf`-named CSV is treated as the metered lane it really is; when
+/// `format` is `None`, ZIP local-header and OLE2 container signatures also
+/// classify as metered before any `name_hint` fallback so a large container
+/// whose directory sits past the sniff prefix cannot inherit `.pdf`. A
+/// metered lane (anydoc/office_oxide/html/msg) in either the newline-trimmed
+/// head or the untrimmed prefix always returns `DEFAULT_ANYDOC_INPUT_LIMIT`;
+/// only when neither view resolves metered and at least one POSITIVELY
+/// resolves to the unmetered pdf lane does this return `fallback`. A prefix
+/// whose lane cannot be told at all (a truncated ZIP central directory, a
+/// content-blind leader) also returns the metered ceiling, erring safe:
+/// content that never resolves is refused by `resolve()` anyway, and content
+/// that resolves only past the prefix is either a metered lane (the same
+/// 32 MiB ceiling, post-read — enforced here during the read) or a
+/// marker-buried pdf (an explicit `max_bytes=` unlocks it). Without this, a
+/// 64 KiB content-blind leader on an extensionless metered file would hand
+/// the caller the fallback and move the refusal post-read.
 pub fn provisional_read_ceiling(
     prefix: &[u8],
     name_hint: Option<&str>,
@@ -1309,32 +1415,19 @@ pub fn provisional_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
-    // Some(true) = a metered lane (anydoc/office_oxide/html/msg); Some(false) =
-    // positively unmetered (pdf_oxide); None = the prefix does not
-    // resolve at all. None is deliberately NOT the fallback: see below.
-    let lane = |bytes: &[u8]| {
-        resolve(bytes, name_hint, format)
-            .ok()
-            .and_then(|kind| engine_for(kind, backend).ok())
-            .map(|engine| engine != Engine::PdfOxide)
-    };
-    // Drop a trailing partial line so the CSV witness sees only whole lines.
-    let end = match prefix.iter().rposition(|&b| b == b'\n') {
-        Some(nl) => nl + 1,
-        None => prefix.len(),
-    };
-    let head = &prefix[..end];
-    // Meter unless a view POSITIVELY resolves to the unmetered pdf lane. The
-    // trim protects the mid-line-cut delimiter case; the untrimmed check
-    // closes the long-row CSV gap where the trim would drop the only witness
-    // lines. An all-None prefix (unresolvable content, no name to consult)
-    // meters — the safe direction, matching the OR's own bias toward metering.
-    let unmetered = lane(head) == Some(false) || lane(prefix) == Some(false);
-    if unmetered {
-        fallback
-    } else {
-        DEFAULT_ANYDOC_INPUT_LIMIT
-    }
+    resolve_provisional_ceiling(prefix, fallback, |bytes| {
+        if format.is_none() && has_metered_container_signature(bytes) {
+            return Some(ProvisionalLane::Metered);
+        }
+        let kind = resolve(bytes, name_hint, format).ok()?;
+        let engine = engine_for(kind, backend).ok()?;
+        Some(match engine {
+            Engine::PdfOxide => ProvisionalLane::Unmetered,
+            Engine::OfficeOxide | Engine::Anydoc | Engine::Html2Md | Engine::Msg => {
+                ProvisionalLane::Metered
+            }
+        })
+    })
 }
 
 /// The geometry surface's pre-read capability probe: the
@@ -1373,15 +1466,20 @@ pub fn probe_geometry_capability(
 /// ([`geometry_engine`]), not the conversion routing table, because the
 /// two meter different lanes: the office leg amplifies its container into
 /// resident memory, and the msg row must bound OLE sniffing even though no
-/// geometry engine runs, so those rows use the 32 MiB default. The pdf row
-/// (pdf_oxide's own limits govern) and the other no-geometry rows carry NO
-/// default ceiling: an unbounded-prefix 40 MiB HTML is answered `[None]`,
-/// not refused, on this surface, `path=` and `data=` alike (the parity the
-/// conversion table's ceiling broke). An explicit `max_bytes` still binds
-/// everywhere, pre-read — this function is only consulted under `None`.
-/// An unresolvable prefix meters — the safe direction (the office leg's
-/// post-read default still binds if the full bytes resolve there), the
-/// conversion twin's own bias.
+/// geometry engine runs, so those rows — and, when `format` is `None`,
+/// prefixes opening with OLE2 container signatures or ZIP signatures that do
+/// not resolve to a ZIP-backed non-`msg` no-geometry row (such as a container
+/// renamed `.pdf` or `.html`) — use the 32 MiB default (taking strict
+/// precedence if resolved in either the newline-trimmed head or the untrimmed
+/// prefix). The pdf row (pdf_oxide's own limits govern) and the other
+/// no-geometry rows (including ZIP-based ODT/ODS/ODP/EPUB packages whose
+/// central directory sits past the sniff prefix) carry NO default ceiling: an
+/// unbounded-prefix 40 MiB HTML or ODT is answered `[None]`, not refused, on
+/// this surface, `path=` and `data=` alike (the parity the conversion table's
+/// ceiling broke). An explicit `max_bytes` still binds everywhere, pre-read —
+/// this function is only consulted under `None`. An unresolvable prefix meters
+/// — the safe direction (the office leg's post-read default still binds if the
+/// full bytes resolve there), the conversion twin's own bias.
 pub fn provisional_geometry_read_ceiling(
     prefix: &[u8],
     name_hint: Option<&str>,
@@ -1389,36 +1487,46 @@ pub fn provisional_geometry_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
-    // Some(true) = a row with no default ceiling (pdf row / no-geometry
-    // row); Some(false) = a metered row; None = the prefix does not
-    // resolve at all (meters, the safe direction). `.msg` is the
-    // no-geometry row's exception: it shares the OLE header with the
-    // office containers, so a content-resolved `.msg` (or an OLE file the
-    // msg sniffer confirms) meters at the 32 MiB default exactly as the
-    // conversion lane does; only an explicit `format="msg"` takes the
-    // binding's zero-read door, never this ceiling.
-    let lane = |bytes: &[u8]| -> Option<bool> {
+    resolve_provisional_ceiling(prefix, fallback, |bytes| {
+        if format.is_none() && has_metered_container_signature(bytes) {
+            // Every supported OLE format (`doc`/`xls`/`ppt`/`msg`) is metered
+            // on the geometry spine, as are ZIP office containers and
+            // containers mislabeled with non-ZIP extensions (such as `.pdf` or
+            // `.html`). Only ZIP packages resolving to a ZIP-backed non-`msg`
+            // no-geometry row (`geometry_engine == Ok(None)`: ODT/ODS/ODP/EPUB)
+            // stay unmetered so large packages whose central directory sits
+            // past the sniff prefix preserve `path=`/`data=` parity.
+            if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
+                && resolve(bytes, name_hint, None).is_ok_and(|kind| {
+                    kind.is_zip_container()
+                        && kind != Kind::Msg
+                        && matches!(geometry_engine(kind, backend, bytes), Ok(None))
+                })
+            {
+                return Some(ProvisionalLane::Unmetered);
+            }
+            return Some(ProvisionalLane::Metered);
+        }
         let kind = resolve(bytes, name_hint, format).ok()?;
         if kind == Kind::Msg {
-            return Some(false);
+            return Some(ProvisionalLane::Metered);
         }
-        let engine = geometry_engine(kind, backend, bytes).ok()?;
-        Some(matches!(engine, Some(Engine::PdfOxide) | None))
-    };
-    // Drop a trailing partial line so the CSV witness sees only whole
-    // lines — the conversion twin's trim (the untrimmed view below closes
-    // the long-row gap the trim opens).
-    let end = match prefix.iter().rposition(|&b| b == b'\n') {
-        Some(nl) => nl + 1,
-        None => prefix.len(),
-    };
-    let head = &prefix[..end];
-    let unmetered = lane(head) == Some(true) || lane(prefix) == Some(true);
-    if unmetered {
-        fallback
-    } else {
-        DEFAULT_ANYDOC_INPUT_LIMIT
-    }
+        match geometry_engine(kind, backend, bytes) {
+            Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+            Ok(Some(Engine::PdfOxide) | None) => Some(ProvisionalLane::Unmetered),
+            // `geometry_engine` only returns `PdfOxide`, `OfficeOxide`, `None`,
+            // or `Err(_)`; any other engine lane is unreachable and fails safe.
+            Ok(Some(_)) => Some(ProvisionalLane::Metered),
+            Err(_) => match geometry_engine(kind, Backend::Auto, bytes) {
+                // Under `Backend::Anydoc`, office formats return a capability
+                // refusal from `geometry_engine`; keep the office family
+                // metered so a newline-trimmed head falling back to a
+                // no-geometry extension never overrides an office prefix.
+                Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+                _ => None,
+            },
+        }
+    })
 }
 
 /// Whether an explicit format NAME lands on the geometry table's
@@ -1590,11 +1698,30 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     }
 }
 
+/// Maximum prefix read for two-phase content sniffing and scanned by
+/// [`looks_like_csv`]: bounds UTF-8 validation and delimiter counting to O(1)
+/// time and memory regardless of total input size, and is shared with the
+/// binding crate's phase-1 prefix read so the two bounds cannot drift.
+pub const SNIFF_PREFIX_BYTES: usize = 64 * 1024;
+
 /// The CSV heuristic: the last resort of content resolution, after every
 /// binary marker and the HTML check declined: text, not markup, where the
-/// first up-to-64 non-empty lines each contain the same count (≥1) of one
-/// delimiter candidate (`,` / `;` / tab, tried in that order). Two lines
-/// minimum: a single line of comma-separated words is prose, not a table.
+/// first up-to-64 non-empty lines within the first [`SNIFF_PREFIX_BYTES`]
+/// (64 KiB) UTF-8 prefix each contain the same count (≥1) of one delimiter
+/// candidate (`,` / `;` / tab, tried in that order). Two lines minimum: a
+/// single line of comma-separated words is prose, not a table.
+///
+/// Prefix bound contract: inputs longer than 64 KiB are sliced at
+/// `SNIFF_PREFIX_BYTES` before UTF-8 validation. When that artificial cut splits
+/// a valid multi-byte UTF-8 scalar (`err.error_len().is_none()`), only the
+/// 1..=3 trailing bytes are trimmed; genuinely invalid UTF-8 inside the 64 KiB
+/// prefix or a truncated sequence at true EOF (`bytes.len() <= SNIFF_PREFIX_BYTES`)
+/// is rejected. When truncated and the prefix contains at least two complete
+/// non-empty lines before the last `\n`, those complete lines decide alone so
+/// a mid-row cut never poisons delimiter agreement; when fewer than two
+/// complete lines fit in 64 KiB (wide-row CSV), the untrimmed prefix is
+/// evaluated directly.
+///
 /// The edge behavior, probed and pinned in the tests: a UTF-8 BOM rides
 /// the first field harmlessly (it is not a delimiter); `lines()` strips a
 /// trailing `\r`, so CRLF files count cleanly (a lone `\r` is not a line
@@ -1612,16 +1739,41 @@ fn looks_like_html(bytes: &[u8]) -> bool {
 /// an explicit `format=` always overrides the heuristic, and every
 /// marker-bearing format was already ruled out before it runs.
 fn looks_like_csv(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let truncated = bytes.len() > SNIFF_PREFIX_BYTES;
+    let raw = &bytes[..bytes.len().min(SNIFF_PREFIX_BYTES)];
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&raw[..err.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    fn collect_lines(slice: &str) -> Vec<&str> {
+        slice
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(64)
+            .collect()
+    }
+    let lines = if truncated {
+        if let Some(last_nl) = memchr::memrchr(b'\n', text.as_bytes()) {
+            let complete = collect_lines(&text[..=last_nl]);
+            if complete.len() >= 2 {
+                complete
+            } else {
+                collect_lines(text)
+            }
+        } else {
+            collect_lines(text)
+        }
+    } else {
+        collect_lines(text)
+    };
+    let Some((&first, rest)) = lines.split_first() else {
         return false;
     };
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(64)
-        .collect();
-    if lines.len() < 2 {
+    if rest.is_empty() {
         return false;
     }
     // JSON-Lines is the one structured format whose comma counts agree
@@ -1631,19 +1783,16 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
     // with `{` (or `[`): not this heuristic's format. The cost is the
     // rare csv whose first field opens with a brace: name it with
     // format=, the same escape hatch every other rejected shape has.
-    if lines
-        .first()
-        .is_some_and(|first| first.starts_with('{') || first.starts_with('['))
-    {
+    if first.starts_with('{') || first.starts_with('[') {
         return false;
     }
-    const CANDIDATES: [char; 3] = [',', ';', '\t'];
-    CANDIDATES.iter().any(|delimiter| {
-        let counts: Vec<usize> = lines
-            .iter()
-            .map(|line| line.chars().filter(|c| c == delimiter).count())
-            .collect();
-        counts.iter().all(|count| *count >= 1) && counts.iter().all(|count| *count == counts[0])
+    const CANDIDATES: [u8; 3] = *b",;\t";
+    CANDIDATES.iter().any(|&delim| {
+        let first_count = memchr::memchr_iter(delim, first.as_bytes()).count();
+        first_count >= 1
+            && rest
+                .iter()
+                .all(|line| memchr::memchr_iter(delim, line.as_bytes()).count() == first_count)
     })
 }
 
@@ -11347,17 +11496,18 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_infinite_stream_is_bounded_without_doubling() {
+    fn read_bounded_infinite_stream_uses_bounded_geometric_growth() {
         use std::io::Read as _;
-        // io::repeat is infinite; the read must stop and must not over-allocate.
+        // io::repeat is infinite; bounded geometric growth must stop at
+        // ceiling + 1 and never allocate past ceiling + 1.
         let r: std::io::Repeat = std::io::repeat(0u8);
         let (bytes, over) =
             super::read_bounded_into(r.take(u64::MAX), Vec::new(), 1_000_000).unwrap();
         assert!(over);
-        // capacity stays near the ceiling, proving no geometric doubling.
+        assert_eq!(bytes.len(), 1_000_001);
         assert!(
-            bytes.capacity() <= 1_000_000 + 1 + 64 * 1024,
-            "capacity {} overshot",
+            bytes.capacity() <= 1_000_000 + 1,
+            "capacity {} overshot ceiling + 1",
             bytes.capacity()
         );
     }
@@ -11488,6 +11638,73 @@ mod tests {
                 "{hint}"
             );
         }
+        // ZIP-based no-geometry rows (ODT/ODS/ODP/EPUB) whose central
+        // directory lies past the sniff prefix stay unmetered on geometry
+        // across every backend (preserving `path=`/`data=` parity), while the
+        // conversion spine keeps metering all ZIP containers at 32 MiB and
+        // `.pdf`-renamed ZIP containers stay metered on both spines.
+        let truncated_zip = b"PK\x03\x04\x14\x00\x00\x00truncated";
+        for hint in ["a.odt", "a.ods", "a.odp", "a.epub"] {
+            for backend in [Backend::Auto, Backend::Oxide, Backend::Anydoc] {
+                assert_eq!(
+                    provisional_geometry_read_ceiling(
+                        truncated_zip,
+                        Some(hint),
+                        None,
+                        backend,
+                        PROVISIONAL_FALLBACK,
+                    ),
+                    PROVISIONAL_FALLBACK,
+                    "geometry ceiling must stay unmetered for truncated ZIP {hint} under {backend:?}"
+                );
+            }
+            assert_eq!(
+                provisional_read_ceiling(
+                    truncated_zip,
+                    Some(hint),
+                    None,
+                    Backend::Auto,
+                    PROVISIONAL_FALLBACK,
+                ),
+                DEFAULT_ANYDOC_INPUT_LIMIT,
+                "conversion ceiling must still meter truncated ZIP {hint}"
+            );
+            // OLE containers cannot be ODT/ODS/ODP/EPUB and stay metered on
+            // geometry even under those extensions.
+            assert_eq!(
+                provisional_geometry_read_ceiling(
+                    b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1truncated",
+                    Some(hint),
+                    None,
+                    Backend::Auto,
+                    PROVISIONAL_FALLBACK,
+                ),
+                DEFAULT_ANYDOC_INPUT_LIMIT,
+                "geometry ceiling must meter OLE container named {hint}"
+            );
+        }
+        assert_eq!(
+            provisional_read_ceiling(
+                truncated_zip,
+                Some("a.pdf"),
+                None,
+                Backend::Auto,
+                PROVISIONAL_FALLBACK,
+            ),
+            DEFAULT_ANYDOC_INPUT_LIMIT,
+            "conversion ceiling must meter truncated ZIP named a.pdf"
+        );
+        assert_eq!(
+            provisional_geometry_read_ceiling(
+                truncated_zip,
+                Some("a.pdf"),
+                None,
+                Backend::Auto,
+                PROVISIONAL_FALLBACK,
+            ),
+            DEFAULT_ANYDOC_INPUT_LIMIT,
+            "geometry ceiling must meter truncated ZIP named a.pdf"
+        );
         assert_eq!(
             provisional_geometry_read_ceiling(
                 b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
@@ -11662,12 +11879,339 @@ mod tests {
     #[test]
     fn read_bounded_usize_max_ceiling_does_not_overflow() {
         use std::io::Cursor;
-        // The pub reader must be sound at the extreme ceiling: `ceiling + 1`
-        // would overflow, but `saturating_add(1)` keeps `want` well-formed.
+        const CHUNK: usize = 64 * 1024;
+        // The pub reader must be sound at extreme ceilings (`ceiling + 1`
+        // would overflow) and must not pre-allocate `ceiling` on small reads.
         let (bytes, over) =
             super::read_bounded_into(Cursor::new(vec![0u8; 10]), Vec::new(), usize::MAX).unwrap();
         assert_eq!(bytes.len(), 10);
         assert!(!over);
+        assert!(
+            bytes.capacity() <= CHUNK,
+            "tiny read with usize::MAX ceiling over-allocated: cap={}",
+            bytes.capacity()
+        );
+
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![1u8; 32]), Vec::new(), 512 * 1024 * 1024)
+                .unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert!(!over);
+        assert!(
+            bytes.capacity() <= CHUNK,
+            "tiny read with 512 MiB ceiling over-allocated: cap={}",
+            bytes.capacity()
+        );
+    }
+
+    #[test]
+    fn read_bounded_reuses_spare_capacity_across_short_reads() {
+        const CHUNK: usize = 64 * 1024;
+        struct ShortReader {
+            remaining: usize,
+            step: usize,
+        }
+        impl std::io::Read for ShortReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = self.remaining.min(self.step).min(buf.len());
+                buf[..n].fill(0x5A);
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+        let (bytes, over) = super::read_bounded_into(
+            ShortReader {
+                remaining: 500,
+                step: 100,
+            },
+            Vec::new(),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(!over);
+        assert_eq!(bytes.len(), 500);
+        assert!(bytes.iter().all(|&b| b == 0x5A));
+        assert_eq!(
+            bytes.capacity(),
+            CHUNK,
+            "short reads must reuse spare capacity without extra reservations"
+        );
+    }
+
+    #[test]
+    fn read_bounded_prefilled_buffer_exact_and_excess_capacity() {
+        use std::io::Cursor;
+        const PREFIX_LEN: usize = 64 * 1024;
+
+        // Exact-capacity pre-filled prefix grows cleanly and caps at ceiling + 1.
+        let mut exact_prefix = vec![b'a'; PREFIX_LEN];
+        exact_prefix.shrink_to_fit();
+        assert_eq!(exact_prefix.capacity(), PREFIX_LEN);
+        let ceiling = 256 * 1024;
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![b'b'; ceiling]), exact_prefix, ceiling)
+                .unwrap();
+        assert!(over);
+        assert_eq!(bytes.len(), ceiling + 1);
+        assert!(bytes[..PREFIX_LEN].iter().all(|&b| b == b'a'));
+        assert!(bytes[PREFIX_LEN..].iter().all(|&b| b == b'b'));
+        assert!(
+            bytes.capacity() <= ceiling + 1,
+            "power-of-two ceiling snapped capacity {} past ceiling + 1",
+            bytes.capacity()
+        );
+
+        // Excess-capacity pre-filled prefix consumes existing spare capacity
+        // without reallocating.
+        let mut excess_prefix = Vec::with_capacity(200_000);
+        excess_prefix.resize(PREFIX_LEN, b'c');
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![b'd'; 10_000]), excess_prefix, 1_000_000)
+                .unwrap();
+        assert!(!over);
+        assert_eq!(bytes.len(), PREFIX_LEN + 10_000);
+        assert_eq!(bytes.capacity(), 200_000);
+    }
+
+    #[test]
+    fn read_bounded_zero_and_boundary_ceilings() {
+        use std::io::{Cursor, Read as _};
+
+        // ceiling == 0: empty reader accepted, 1-byte reader flagged.
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(Vec::<u8>::new()), Vec::new(), 0).unwrap();
+        assert!(!over);
+        assert!(bytes.is_empty());
+
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![42u8]), Vec::new(), 0).unwrap();
+        assert!(over);
+        assert_eq!(bytes, vec![42u8]);
+
+        // Exact ceiling and one-past-ceiling starting from a non-empty prefix.
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![9u8; 7]), vec![1u8, 2, 3], 10).unwrap();
+        assert!(!over);
+        assert_eq!(bytes.len(), 10);
+
+        let (bytes, over) =
+            super::read_bounded_into(Cursor::new(vec![9u8; 8]), vec![1u8, 2, 3], 10).unwrap();
+        assert!(over);
+        assert_eq!(bytes.len(), 11);
+
+        // Power-of-two ceiling with infinite stream lands at ceiling + 1 with
+        // no overshoot past max_cap.
+        let pow2 = 256 * 1024;
+        let (bytes, over) =
+            super::read_bounded_into(std::io::repeat(0u8).take(u64::MAX), Vec::new(), pow2)
+                .unwrap();
+        assert!(over);
+        assert_eq!(bytes.len(), pow2 + 1);
+        assert_eq!(bytes.capacity(), pow2 + 1);
+    }
+
+    #[test]
+    fn read_bounded_retries_after_interrupted_error() {
+        struct InterruptOnceReader {
+            interrupted: bool,
+            payload: &'static [u8],
+            pos: usize,
+        }
+        impl std::io::Read for InterruptOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "interrupted read",
+                    ));
+                }
+                let rem = &self.payload[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let (bytes, over) = super::read_bounded_into(
+            InterruptOnceReader {
+                interrupted: false,
+                payload: b"after-eintr",
+                pos: 0,
+            },
+            b"pre-".to_vec(),
+            1024,
+        )
+        .unwrap();
+        assert!(!over);
+        assert_eq!(bytes, b"pre-after-eintr");
+    }
+
+    #[test]
+    fn looks_like_csv_respects_64kib_utf8_prefix_and_truncation_edges() {
+        const PREFIX: usize = super::SNIFF_PREFIX_BYTES;
+
+        // 2-, 3-, and 4-byte UTF-8 scalars straddling byte 65,536 at every
+        // possible split offset must trim the artificial cut cleanly.
+        for ch in ["é", "€", "😀"] {
+            let char_bytes = ch.as_bytes();
+            assert!(char_bytes.len() >= 2);
+            for inside in 1..char_bytes.len() {
+                let mut data = b"a,b\nc,d\ne,".to_vec();
+                let pad = PREFIX - inside - data.len();
+                data.extend(std::iter::repeat_n(b'x', pad));
+                data.extend_from_slice(char_bytes);
+                data.extend_from_slice(b"\nf,g\n");
+                assert!(data.len() > PREFIX);
+                assert_eq!(
+                    sniff(&data),
+                    Some("csv"),
+                    "UTF-8 char {ch:?} with {inside} byte(s) before 64 KiB boundary must still sniff as CSV"
+                );
+            }
+        }
+
+        // Invalid UTF-8 immediately before byte 65,536 must be rejected.
+        let mut invalid_before_cut = b"a,b\nc,d\ne,".to_vec();
+        invalid_before_cut.resize(PREFIX - 1, b'x');
+        invalid_before_cut.push(0xFF);
+        invalid_before_cut.extend_from_slice(b"tail\nf,g\n");
+        assert_eq!(sniff(&invalid_before_cut), None);
+
+        // Truncated multi-byte UTF-8 sequence at true EOF (len == 64 KiB,
+        // not truncated) must still be rejected.
+        let mut truncated_at_eof = b"a,b\nc,d\ne,".to_vec();
+        truncated_at_eof.resize(PREFIX - 1, b'x');
+        truncated_at_eof.push(0xC3); // incomplete 2-byte lead at true EOF
+        assert_eq!(truncated_at_eof.len(), PREFIX);
+        assert_eq!(sniff(&truncated_at_eof), None);
+
+        // Truncated trailing row at the 64 KiB boundary after >= 2 complete
+        // rows: complete rows decide, so a partial trailing row missing a
+        // delimiter never poisons a valid CSV, while an inconsistent complete
+        // prefix still rejects.
+        let mut valid_with_truncated_tail = Vec::new();
+        for _ in 0..3 {
+            valid_with_truncated_tail.extend_from_slice(b"col1,");
+            valid_with_truncated_tail.extend(std::iter::repeat_n(b'a', 20 * 1024));
+            valid_with_truncated_tail.extend_from_slice(b",col3\n");
+        }
+        // 4th row crosses 64 KiB before its first comma appears.
+        valid_with_truncated_tail.extend(std::iter::repeat_n(b'z', 10 * 1024));
+        valid_with_truncated_tail.extend_from_slice(b",mid,end\n");
+        assert!(valid_with_truncated_tail.len() > PREFIX);
+        assert_eq!(sniff(&valid_with_truncated_tail), Some("csv"));
+
+        let mut inconsistent_complete_prefix = b"a,b\nc,d,e\n".to_vec();
+        inconsistent_complete_prefix.extend(std::iter::repeat_n(b'x', PREFIX));
+        assert_eq!(sniff(&inconsistent_complete_prefix), None);
+
+        // Multi-MiB valid CSV (accepted) and multi-MiB plain text (rejected).
+        let big_csv = b"unit,status,region\nT-101,healthy,us-east\n".repeat(60_000);
+        assert!(big_csv.len() > 2 * 1024 * 1024);
+        assert_eq!(sniff(&big_csv), Some("csv"));
+
+        let big_prose =
+            b"This is plain text without consistent delimiters across lines.\nAnother line with a comma, right here.\n"
+                .repeat(25_000);
+        assert!(big_prose.len() > 2 * 1024 * 1024);
+        assert_eq!(sniff(&big_prose), None);
+
+        // Wide-row CSV (< 2 complete lines in 64 KiB): falls back to the
+        // untrimmed 64 KiB prefix and still resolves CSV.
+        let mut wide_row = b"unit,status\na,".to_vec();
+        wide_row.extend(std::iter::repeat_n(b'x', 80 * 1024));
+        assert_eq!(sniff(&wide_row), Some("csv"));
+
+        // Prefix-local delimiter agreement: trailing non-CSV lines past 64 KiB
+        // do not overturn an unambiguous >=2-row complete prefix.
+        let mut later_non_csv = b"a,b\nc,d\n".to_vec();
+        later_non_csv.extend(std::iter::repeat_n(b'x', 70 * 1024));
+        later_non_csv.extend_from_slice(b"\nz\n");
+        assert!(later_non_csv.len() > PREFIX);
+        assert_eq!(sniff(&later_non_csv), Some("csv"));
+
+        // Invalid UTF-8 strictly past byte 65,536 is outside the bounded
+        // prefix and is not scanned.
+        let mut invalid_after_cut = b"a,b\nc,d\n".to_vec();
+        invalid_after_cut.resize(PREFIX, b'x');
+        invalid_after_cut.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        assert!(invalid_after_cut.len() > PREFIX);
+        assert_eq!(sniff(&invalid_after_cut), Some("csv"));
+    }
+
+    #[test]
+    fn provisional_trimmed_head_metered_overrides_unmetered_prefix_fallback() {
+        // Full prefix has a delimiter-less trailing partial row, so it falls
+        // back to `.pdf` (unmetered); the newline-trimmed head (`a,b\nc,d\n`)
+        // positively resolves CSV (metered) and must win.
+        let prefix = b"a,b\nc,d\ne";
+        assert_eq!(sniff(prefix), None);
+        assert_eq!(sniff(b"a,b\nc,d\n"), Some("csv"));
+        let c = provisional_read_ceiling(
+            prefix,
+            Some("x.pdf"),
+            None,
+            Backend::Auto,
+            PROVISIONAL_FALLBACK,
+        );
+        assert_eq!(c, DEFAULT_ANYDOC_INPUT_LIMIT);
+    }
+
+    #[test]
+    fn provisional_container_signatures_meter_before_extension_fallback() {
+        // ZIP and OLE2 prefixes whose identifying directories lie past 64 KiB
+        // cannot be classified by `sniff()` alone, yet must stay on the 32 MiB
+        // metered lane across both tables even when named `.pdf` or `.html`.
+        for (label, prefix) in [
+            ("zip", &b"PK\x03\x04\x14\x00\x00\x00truncated"[..]),
+            ("ole", &b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1truncated"[..]),
+        ] {
+            assert_eq!(
+                sniff(prefix),
+                None,
+                "{label} prefix must leave authoritative sniff() unchanged"
+            );
+            assert_eq!(
+                provisional_read_ceiling(
+                    prefix,
+                    Some("x.pdf"),
+                    None,
+                    Backend::Auto,
+                    PROVISIONAL_FALLBACK,
+                ),
+                DEFAULT_ANYDOC_INPUT_LIMIT,
+                "conversion ceiling must meter {label} container named .pdf"
+            );
+            for hint in ["x.pdf", "x.html"] {
+                assert_eq!(
+                    provisional_geometry_read_ceiling(
+                        prefix,
+                        Some(hint),
+                        None,
+                        Backend::Auto,
+                        PROVISIONAL_FALLBACK,
+                    ),
+                    DEFAULT_ANYDOC_INPUT_LIMIT,
+                    "geometry ceiling must meter {label} container named {hint}"
+                );
+            }
+            // Explicit `format="pdf"` still overrides content sniffing.
+            assert_eq!(
+                provisional_read_ceiling(
+                    prefix,
+                    Some("x.pdf"),
+                    Some("pdf"),
+                    Backend::Auto,
+                    PROVISIONAL_FALLBACK,
+                ),
+                PROVISIONAL_FALLBACK,
+                "explicit format=pdf must still override {label} container signature"
+            );
+        }
     }
 
     #[test]
@@ -11679,6 +12223,85 @@ mod tests {
         prefix.extend(std::iter::repeat_n(b'x', 80 * 1024));
         let c = provisional_read_ceiling(&prefix, None, None, Backend::Auto, PROVISIONAL_FALLBACK);
         assert_eq!(c, DEFAULT_ANYDOC_INPUT_LIMIT);
+    }
+
+    #[test]
+    fn provisional_long_row_csv_named_pdf_stays_metered() {
+        // Long-row CSV with a `.pdf` name hint: trimming to the last newline
+        // leaves only the header line (not CSV), which falls back to `.pdf`
+        // (unmetered), while the full prefix resolves CSV (metered). The
+        // metered resolution must win over the unmetered fallback.
+        let mut prefix = b"unit,status\na,".to_vec();
+        prefix.extend(std::iter::repeat_n(b'x', 80 * 1024));
+        let c = provisional_read_ceiling(
+            &prefix,
+            Some("x.pdf"),
+            None,
+            Backend::Auto,
+            PROVISIONAL_FALLBACK,
+        );
+        assert_eq!(c, DEFAULT_ANYDOC_INPUT_LIMIT);
+    }
+
+    #[test]
+    fn provisional_office_zip_with_embedded_newline_stays_metered_across_both_tables() {
+        // A valid DOCX ZIP whose stored XML contains `\n` before the central
+        // directory: the newline-trimmed `head` loses the EOCD and fails ZIP
+        // sniffing (falling back to `.pdf` / `.html`), while the full `prefix`
+        // positively resolves DOCX. Both provisional ceiling functions must
+        // keep the metered ceiling.
+        let docx = zip_of(&[
+            (
+                "[Content_Types].xml",
+                b"<?xml version=\"1.0\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+            ),
+            (
+                "_rels/.rels",
+                b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+            ),
+            ("word/document.xml", b"<w:document/>"),
+        ]);
+        let nl = docx
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .expect("fixture must contain a newline before EOCD");
+        assert_eq!(sniff(&docx[..=nl]), None);
+        assert_eq!(sniff(&docx), Some("docx"));
+
+        assert_eq!(
+            provisional_read_ceiling(
+                &docx,
+                Some("x.pdf"),
+                None,
+                Backend::Auto,
+                PROVISIONAL_FALLBACK,
+            ),
+            DEFAULT_ANYDOC_INPUT_LIMIT
+        );
+        for hint in ["x.pdf", "x.html", "x.csv", "x.odt"] {
+            assert_eq!(
+                provisional_geometry_read_ceiling(
+                    &docx,
+                    Some(hint),
+                    None,
+                    Backend::Auto,
+                    PROVISIONAL_FALLBACK,
+                ),
+                DEFAULT_ANYDOC_INPUT_LIMIT,
+                "geometry ceiling must stay metered for DOCX named {hint}"
+            );
+            assert_eq!(
+                provisional_geometry_read_ceiling(
+                    &docx,
+                    Some(hint),
+                    None,
+                    Backend::Anydoc,
+                    PROVISIONAL_FALLBACK,
+                ),
+                DEFAULT_ANYDOC_INPUT_LIMIT,
+                "geometry ceiling under anydoc must stay metered for DOCX named {hint}"
+            );
+        }
     }
 
     // --- the oxide lane's decompression audit: the container shapes it

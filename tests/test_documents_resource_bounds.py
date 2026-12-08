@@ -18,6 +18,11 @@
   length still converts and extracts (the payload is never opened), and a
   ~31 MiB attachment converts and extracts in a disposable child well under
   the 256 MiB peak-RSS ceiling with no payload bytes in the output.
+- Bounded ``sniff(data)`` memory usage: sniffing a valid OOXML package with
+  a 300 MiB deflated document body resolves ``Format.DOCX`` without inflating
+  the body, and sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
+  100 bytes while inflating to 200 MiB returns ``None`` cleanly — both with
+  incremental Linux ``VmHWM`` growth under 16 MiB.
 - The ``.msg`` geometry read policy: an OLE container under ``format=None``
   meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
   backstop), while an explicit ``format="msg"`` answers the single-flow
@@ -398,8 +403,9 @@ _BOMB_RSS_CAP_KB = 400_000
 
 
 def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: str) -> None:
-    """The fix-4 contract, shared by both bomb pins: no signal death, and
-    either a typed refusal naming the ceiling or a bounded conversion."""
+    """Bounded total-decompression contract shared by both zip-bomb cases: no
+    signal death, and either a typed ValueError naming the ceiling or a
+    bounded conversion under the RSS cap."""
     report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
     assert done.returncode not in (-6, -9, 134, 137), (
         f"the oxide lane died by signal on the zip bomb (rc={done.returncode}) "
@@ -424,25 +430,17 @@ def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: s
 
 
 class TestOxideLaneBoundsTotalDecompression:
-    """Fix 4's pins: the oxide lane must not turn a sub-MiB zip into
-    gigabytes of resident memory. Red, measured on this tree: both bombs
-    below CONVERT on backend="oxide" at ~2.1 GiB peak RSS in ~1.2 s (a
-    ~3,600x RSS-to-input expansion): office_oxide 0.1.10 caps each part
-    at 512 MiB but nothing caps the total across parts, and our seam
-    checks only the compressed input against the 32 MiB lane ceiling
-    (src/documents_impl.rs), which a 600 KiB zip sails under. The
-    anydoc control refuses the same bomb pre-decompression (~20 MiB RSS
-    on this tree, instant, naming max_entry_bytes): the boundedness the oxide lane must
-    match. Green: the call either raises a catchable ValueError naming
-    the ceiling/max_bytes or completes with peak RSS under the cap;
-    never a signal death (SIGABRT/SIGKILL are allocator/oom-killer
-    shapes, uncatchable and pinned out). Green, measured on this tree
-    (quiet box): both bombs below refuse (the honest one pre-inflation
-    through the declared-size sum, the declared lie 0.019 s into
-    streamed inflation, naming the 536,870,912-byte ceiling across all
-    parts) at the ~20 MiB child baseline, so the 400 MiB cap is ~20x
-    above every green cell and the 60 s probe timeout ~3000x above the
-    slowest green wall."""
+    """Bounded total decompression and typed refusal on the oxide lane: a
+    sub-MiB OOXML archive must not expand into gigabytes of resident memory.
+    office_oxide 0.1.10 caps each part at 512 MiB but not the total across
+    parts, and the 32 MiB input ceiling checks only compressed bytes, so the
+    oxide seam audits total decompressed bytes across all parts against the
+    512 MiB ceiling (pre-inflation on declared sizes and streamed during
+    inflation when declared sizes lie). Each case must either raise a
+    catchable ValueError naming the ceiling/max_bytes or finish under the
+    400 MiB RSS cap, never dying by signal (SIGABRT/SIGKILL). The anydoc
+    control refuses the same bomb pre-decompression via its 128 MiB per-entry
+    cap."""
 
     def test_two_part_bomb_is_refused_or_bounded(self, tmp_path: Path) -> None:
         """600 MiB total across two honest 300 MiB parts (each far under
@@ -568,11 +566,17 @@ def _pdf_with_declared_count(count: int) -> bytes:
     )
 
 
-def _deflate_zeros(total: int) -> tuple[bytes, int]:
-    """Stream-compress ``total`` zero bytes without holding the expansion."""
-    compressor = zlib.compressobj(9)
+def _deflate_repeated(
+    total: int,
+    *,
+    fill: bytes = b"\x00",
+    wbits: int = zlib.MAX_WBITS,
+) -> tuple[bytes, int]:
+    """Stream-compress ``total`` bytes of ``fill`` without holding the expansion."""
+    assert len(fill) == 1, "fill must be a single byte"
+    compressor = zlib.compressobj(9, zlib.DEFLATED, wbits)
     crc = 0
-    chunk = bytes(1 << 20)
+    chunk = fill * (1 << 20)
     remaining = total
     parts: list[bytes] = []
     while remaining > 0:
@@ -679,7 +683,7 @@ def _docx_declared_bomb(declared: int, payload: bytes, crc: int) -> bytes:
 
 
 def _pdf_with_xref_stream_bomb(decoded_len: int, declared_entries: int) -> bytes:
-    payload, _crc = _deflate_zeros(decoded_len)
+    payload, _crc = _deflate_repeated(decoded_len)
     stream_dict = (
         f"<< /Type /XRef /Size 1 /W [1 2 1] /Index [0 {declared_entries}]"
         f" /Filter /FlateDecode /Length {len(payload)} /Root 2 0 R >>"
@@ -780,7 +784,7 @@ class TestSinglePartLyingDecompressionCap:
 
     def test_oxide_lane_stays_bounded_when_part_lies_about_size(self, tmp_path: Path) -> None:
         expansion = 3 * 1024 * 1024 * 1024
-        payload, crc = _deflate_zeros(expansion)
+        payload, crc = _deflate_repeated(expansion)
         assert len(payload) < 8 * 1024 * 1024
         docx = _docx_declared_bomb(10 * 1024 * 1024, payload, crc)
         p = tmp_path / "liar.docx"
@@ -1166,3 +1170,115 @@ class TestMsgGeometryReadPolicy:
         directory.mkdir()
         with pytest.raises(OSError):
             page_geometry(str(directory), format="msg")
+
+
+# --- bounded sniff memory usage ----------------------------------------------
+
+# Incremental VmHWM ceiling around a single `sniff(data)` call (16 MiB):
+# metadata-only ZIP sniffing caps `[Content_Types].xml` at 2 MiB and never
+# inflates document bodies, so both positive large-body DOCX detection and
+# oversized-metadata refusal stay well below this bound.
+_SNIFF_RSS_DELTA_CAP_KIB = 16_384
+
+_SNIFF_MEMORY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import Format, sniff
+
+with open(sys.argv[1], "rb") as fh:
+    data = fh.read()
+before_kib, _ = _peak_kib()
+detected = sniff(data)
+after_kib, source = _peak_kib()
+delta_kib = after_kib - before_kib
+if detected is None:
+    label = "None"
+else:
+    assert isinstance(detected, Format), f"unexpected sniff result type: {type(detected)!r}"
+    label = detected.value
+print(
+    f"detected={label} before={before_kib} after={after_kib} "
+    f"delta={delta_kib} kB source={source}"
+)
+"""
+)
+
+
+def _parse_sniff_memory_report(report: str) -> tuple[str, int, str]:
+    """Parse ``detected``, incremental ``delta`` (KiB), and RSS ``source``."""
+    found = re.search(r"detected=(\S+) before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)", report)
+    assert found, f"the sniff child did not report its outcome and peak RSS:\n{report}"
+    return found.group(1), int(found.group(2)), found.group(3)
+
+
+class TestSniffStaysMemoryBounded:
+    """``sniff(data)`` inspects ZIP packages via a bounded metadata-only
+    preflight without inflating document bodies or unbounded metadata entries."""
+
+    def test_sniff_valid_docx_with_large_deflated_body_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "large_body.docx"
+        _zip_bomb_docx(path, [("word/document.xml", 300)])
+        assert path.stat().st_size < 1024 * 1024, "the fixture lost its compact compressed shape"
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "docx", f"expected Format.DOCX, got {detected!r}:\n{report}"
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 300 MiB deflated DOCX body "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
+    def test_sniff_crafted_zip_with_lying_content_types_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        payload, crc = _deflate_repeated(200 * 1024 * 1024, fill=b" ", wbits=-zlib.MAX_WBITS)
+        assert len(payload) < 1024 * 1024, "the fixture lost its compact compressed shape"
+        body = b"<w:document/>"
+        archive_bytes = _zip_bytes(
+            [
+                (
+                    "_rels/.rels",
+                    _MINIMAL_RELS,
+                    0,
+                    len(_MINIMAL_RELS),
+                    zlib.crc32(_MINIMAL_RELS) & 0xFFFFFFFF,
+                ),
+                (
+                    "word/document.xml",
+                    body,
+                    0,
+                    len(body),
+                    zlib.crc32(body) & 0xFFFFFFFF,
+                ),
+                ("[Content_Types].xml", payload, 8, 100, crc),
+            ]
+        )
+        path = tmp_path / "lying_content_types.zip"
+        path.write_bytes(archive_bytes)
+        with zipfile.ZipFile(path) as archive:
+            assert archive.getinfo("[Content_Types].xml").file_size == 100, (
+                "the fixture lost its declared-size lie"
+            )
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "None", (
+            f"expected None for oversized [Content_Types].xml, got {detected!r}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 200 MiB lying [Content_Types].xml "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )

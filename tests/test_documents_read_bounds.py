@@ -14,20 +14,24 @@ skips).
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import subprocess
 import sys
 import textwrap
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import peak_rss
 import pytest
-from tors_documents import Format, to_text
+from tors_documents import Format, page_geometry, sniff, to_text
 
 from documents import ENGINES_CORPUS
 
 _PDF_BYTES = ENGINES_CORPUS["pdf_two_page"]
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 _MIB = 1024 * 1024
 _SNIFF_PREFIX = 64 * 1024
@@ -250,6 +254,40 @@ def _html_with_sentinels(total: int, head_token: str, tail_token: str) -> bytes:
     assert len(out) == total
     assert tail_token.encode() in out[-50:]
     return out
+
+
+def _fat_stored_docx() -> bytes:
+    """Build a >32 MiB stored DOCX whose ZIP central directory sits far past
+    the 64 KiB sniff prefix."""
+    with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["docx_rich"])) as src:
+        entries = [(i.filename, src.read(i.filename)) for i in src.infolist()]
+    filler = b"<w:p><w:r><w:t>geometry filler paragraph</w:t></w:r></w:p>" * 640_000
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        for name, part in entries:
+            if name == "word/document.xml":
+                part = part.replace(b"</w:body>", filler + b"</w:body>")
+            archive.writestr(name, part)
+    raw = buffer.getvalue()
+    assert len(raw) > _METERED_CEILING, f"fixture only {len(raw)} bytes"
+    return raw
+
+
+def _fat_stored_odt() -> bytes:
+    """Build a >32 MiB stored ODT whose ZIP central directory sits far past
+    the 64 KiB sniff prefix."""
+    with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["odt_rich"])) as src:
+        entries = [(i.filename, src.read(i.filename)) for i in src.infolist()]
+    filler = b"<text:p>geometry filler paragraph</text:p>" * 850_000
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        for name, part in entries:
+            if name == "content.xml":
+                part = part.replace(b"</office:text>", filler + b"</office:text>")
+            archive.writestr(name, part)
+    raw = buffer.getvalue()
+    assert len(raw) > _METERED_CEILING, f"fixture only {len(raw)} bytes"
+    return raw
 
 
 # --- 1. Metered 32 MiB ceiling boundaries ------------------------------------
@@ -496,6 +534,63 @@ class TestProvisionalLaneSniffing:
         assert "default read ceiling" in msg and "32.0 MiB" in msg, msg
         peak_rss.skip_unmeasurable_peak(src)
         assert rss_mib < 200.0, f"peak RSS {rss_mib:.1f} MiB:\n{msg}"
+
+    @pytest.mark.parametrize("surface", [to_text, page_geometry], ids=["convert", "geometry"])
+    def test_stored_docx_with_metadata_past_prefix_meters_during_read(
+        self, tmp_path: Path, surface: Callable[[str], object]
+    ) -> None:
+        """A >32 MiB stored DOCX whose ZIP central directory lies past the 64 KiB
+        sniff prefix refuses during the read at the 32 MiB default ceiling on
+        both conversion and geometry lanes, whether named ``.docx`` or ``.pdf``."""
+        raw = _fat_stored_docx()
+        for name in ("x.docx", "x.pdf"):
+            path = tmp_path / name
+            path.write_bytes(raw)
+            with pytest.raises(ValueError) as raised:
+                surface(str(path))
+            message = str(raised.value)
+            assert "default read ceiling" in message and "32.0 MiB" in message, (
+                f"{name} was not refused during read at 32 MiB: {message}"
+            )
+
+    @pytest.mark.parametrize("surface", [to_text, page_geometry], ids=["convert", "geometry"])
+    @pytest.mark.parametrize("name", ["x.doc", "x.pdf"])
+    def test_ole_container_with_metadata_past_prefix_meters_during_read(
+        self, tmp_path: Path, surface: Callable[[str], object], name: str
+    ) -> None:
+        """An OLE2 container whose directory cannot be resolved from the 64 KiB
+        prefix refuses during the read at the 32 MiB default ceiling on both
+        conversion and geometry lanes, even when renamed ``.pdf``."""
+        path = tmp_path / name
+        _write_sparse(path, _OLE_MAGIC, 33 * _MIB)
+        with pytest.raises(ValueError) as raised:
+            surface(str(path))
+        message = str(raised.value)
+        assert "default read ceiling" in message and "32.0 MiB" in message, (
+            f"{name} was not refused during read at 32 MiB: {message}"
+        )
+
+
+    def test_large_stored_odt_preserves_geometry_path_data_parity_and_meters_convert(
+        self, tmp_path: Path
+    ) -> None:
+        """A >32 MiB stored ODT whose ZIP central directory lies past the 64 KiB
+        sniff prefix preserves ``path=``/``data=`` parity on ``page_geometry``
+        (``[None]``, no default ceiling on the no-geometry row) while conversion
+        still meters during the read at 32 MiB."""
+        raw = _fat_stored_odt()
+        assert sniff(raw) == Format.ODT
+        assert sniff(raw[:_SNIFF_PREFIX]) is None
+        path = tmp_path / "large.odt"
+        path.write_bytes(raw)
+        assert page_geometry(data=raw) == [None]
+        assert page_geometry(str(path)) == [None]
+        with pytest.raises(ValueError) as raised:
+            to_text(str(path))
+        message = str(raised.value)
+        assert "default read ceiling" in message and "32.0 MiB" in message, (
+            f"conversion did not refuse >32 MiB ODT during read at 32 MiB: {message}"
+        )
 
 
 # --- 5. Error kinds, special files, and OOM mapping --------------------------
