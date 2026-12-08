@@ -11076,12 +11076,11 @@ on xlsx, metadata is marshalled in Phase 1 before cells in Phase 2 so
 normal-sized metadata survives cell-count truncation while hostile
 metadata counts stay bounded), never refusing.
 `max_cell_chars=` bounds each emitted file-controlled variable-length xlsx
-text field (worksheet names, declared dimensions, merged-cell ranges,
-chartsheet, unreadable-sheet, and unreadable-part names, defined
-name/value/sheet-name fields, hyperlink cell_ref/href/anchor/tooltip
-fields, comment cell_ref/author/text fields, cell string/error values,
-and cell formulas)
-in Unicode scalar values (`None` applies the 32,768 default — one above
+text field (worksheet names, declared dimensions, worksheet damage notices,
+merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part names,
+defined name/value/sheet-name fields, hyperlink cell_ref/href/anchor/tooltip
+fields, comment cell_ref/author/text fields, cell string/error values, and
+cell formulas) in Unicode scalar values (`None` applies the 32,768 default — one above
 Excel's documented 32,767-character in-cell limit; decoded ISO-8601
 temporal values are bounded by construction and never cut) and all
 file-controlled variable-length text across the payload (including per-cell
@@ -11252,7 +11251,7 @@ values and was omitted; its cells stay non-temporal with
 
 ## `tors.documents.XlsxSheet`
 
-One xlsx worksheet; `==` is structural (all twelve fields). Attributes:
+One xlsx worksheet; `==` is structural (all thirteen fields). Attributes:
 `name: str` (capped at `max_cell_chars`), `state: str` (`"visible" |
 "hidden" | "veryHidden"`), `used_range: str | None` (COMPUTED from the
 parsed cells — min/max over every present cell, styled-but-empty included —
@@ -11265,10 +11264,14 @@ list[XlsxHyperlink]`, `comments: list[XlsxComment]`, `formulas_dropped:
 int` (count of formulas dropped upstream by the parser, such as an
 oversized shared-formula master > 8,192 chars and its followers or
 followers past the parser's text budget; never incremented for local
-`max_cell_chars` capping), and `comments_truncated: bool` (True when
+`max_cell_chars` capping), `comments_truncated: bool` (True when
 comments were omitted upstream by the parser or locally by the 200,000-
 entry cap or the 64 MiB cumulative text budget; not set merely for
-per-comment text capping).
+per-comment text capping), and `damage: str | None` (set when the
+worksheet's XML is malformed or truncated and only rows before the damage
+were salvaged: describes what was kept and where parsing stopped; capped at
+`max_cell_chars` and charged against the cumulative 64 MiB text budget;
+`None` for intact worksheets).
 
 ## `tors.documents.XlsxCell`
 

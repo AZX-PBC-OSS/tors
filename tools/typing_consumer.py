@@ -174,7 +174,8 @@ if isinstance(structure.payload, tors.documents.XlsxStructure):
     for sheet in structure.payload.sheets:
         dropped: int = sheet.formulas_dropped
         comments_cut: bool = sheet.comments_truncated
-        assert dropped == 0 and not comments_cut
+        sheet_damage: str | None = sheet.damage
+        assert dropped == 0 and not comments_cut and sheet_damage is None
         for link in sheet.hyperlinks:
             assert not link.text_truncated
         for comment in sheet.comments:

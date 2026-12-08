@@ -3692,11 +3692,12 @@ impl TextChar {
 /// marshalling bound, never a refusal.
 ///
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
-/// xlsx text field (worksheet names, declared dimensions, merged-cell
-/// ranges, chartsheet, unreadable-sheet, and unreadable-part names, defined
-/// name/value/sheet names, hyperlink cell_ref/href/anchor/tooltips, comment
-/// cell_ref/authors/text, cell string/error values, and cell formulas), in
-/// Unicode scalar values: `None` applies the 32,768 default (one above
+/// xlsx text field (worksheet names, declared dimensions, worksheet damage
+/// notices, merged-cell ranges, chartsheet, unreadable-sheet, and
+/// unreadable-part names, defined name/value/sheet names, hyperlink
+/// cell_ref/href/anchor/tooltips, comment cell_ref/authors/text, cell
+/// string/error values, and cell formulas), in Unicode scalar values: `None`
+/// applies the 32,768 default (one above
 /// Excel's documented 32,767-character in-cell limit), a positive `int`
 /// overrides it. The cap is applied on UTF-8 codepoint boundaries with no
 /// ellipsis, reported per item in `XlsxCell.value_truncated` /
@@ -4142,7 +4143,7 @@ fn xlsx_defined_name_repr(name: &documents_impl::XlsxDefinedName) -> String {
 
 fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
     format!(
-        "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={})",
+        "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={}, damage={})",
         text_preview_repr(&sheet.name),
         sheet.state,
         option_str_repr(sheet.used_range.as_deref()),
@@ -4155,6 +4156,7 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
         structure_list_repr(&sheet.comments, xlsx_comment_repr),
         sheet.formulas_dropped,
         sheet.comments_truncated,
+        option_text_preview_repr(sheet.damage.as_deref()),
     )
 }
 
@@ -4848,7 +4850,15 @@ impl XlsxSheet {
         self.inner.comments_truncated
     }
 
-    /// Structural equality (all twelve fields).
+    /// Set when the worksheet's XML is malformed or truncated and only rows
+    /// before the damage were salvaged: describes what was kept and where
+    /// parsing stopped. Capped at `max_cell_chars`; `None` for intact sheets.
+    #[getter]
+    fn damage(&self) -> Option<String> {
+        self.inner.damage.clone()
+    }
+
+    /// Structural equality (all thirteen fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }

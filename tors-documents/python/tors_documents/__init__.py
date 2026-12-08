@@ -869,9 +869,9 @@ def document_structure(
     (``type``-discriminated, shared strings dereferenced and bounded at
     the per-field text cap, numeric date/datetime/time/duration number
     formats decoded to strict ISO-8601 with ``raw_serial`` and format
-    provenance), formulas
-    text+cache both labeled, merges, hyperlinks, comments, defined
-    names, ``unreadable_sheets``, ``unreadable_parts``; html: the conversion
+    provenance), formulas text+cache both labeled, merges, hyperlinks,
+    comments, defined names, ``unreadable_sheets``, ``unreadable_parts``;
+    html: the conversion
     lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
     ranges and url/title, table grids with spans and header flags) — the
@@ -891,11 +891,11 @@ def document_structure(
     cap (shared across metadata entries and cells on xlsx, just as across
     blocks/cells on docx and nodes/grid-cells on html) truncates with
     ``entries_truncated``, never refusing. ``max_cell_chars=`` bounds each
-    emitted file-controlled variable-length xlsx text field (worksheet
-    names, declared dimensions, merged-cell ranges, chartsheet,
-    unreadable-sheet, and unreadable-part names, defined names, hyperlinks,
-    comments, cell values, and formulas) in Unicode
-    scalar values (``None`` applies the 32,768 default), and all
+    emitted file-controlled variable-length xlsx text field (worksheet names,
+    declared dimensions, worksheet damage notices, merged-cell ranges,
+    chartsheet, unreadable-sheet, and unreadable-part names, defined names,
+    hyperlinks, comments, cell values, and formulas) in Unicode scalar values
+    (``None`` applies the 32,768 default), and all
     file-controlled variable-length text across the payload (including
     per-cell ``number_format`` strings) also stays inside a 64 MiB
     cumulative emitted-text budget; capped items report their truncation

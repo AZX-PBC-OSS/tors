@@ -7130,8 +7130,42 @@ class TestDocumentStructureSpinePins:
         assert capped.text_truncated is True
         assert capped.entries_truncated is False
 
+    def test_xlsx_truncated_worksheet_salvages_rows_and_surfaces_damage(self) -> None:
+        """When a worksheet's XML is truncated part-way through, complete rows
+        before the damage are salvaged, ``sheet.damage`` records the loss,
+        ``repr(sheet)`` includes ``damage=``, and ``max_cell_chars`` caps
+        ``sheet.damage`` cleanly with ``text_truncated=True``."""
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        truncated_sheet = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{main}"><sheetData>'
+            '<row r="1"><c r="A1"><v>10</v></c></row>'
+            '<row r="2"><c r="A2"><v>20</v></c></row>'
+            '<row r="3"><c r="A3"><v>30</v></c></row>'
+            '<row r="4"><c r="A4"><v>99'
+        )
+        data = _xlsx_package(truncated_sheet)
+
+        xlsx = document_structure(data=data).payload
+        assert len(xlsx.sheets) == 1
+        sheet = xlsx.sheets[0]
+        assert sheet.used_range == "A1:A3"
+        assert [cell.value for cell in sheet.cells] == [10.0, 20.0, 30.0]
+        assert isinstance(sheet.damage, str) and sheet.damage
+        assert "damage=" in repr(sheet)
+        assert xlsx.entries_truncated is False
+        assert xlsx.text_truncated is False
+
+        capped = document_structure(data=data, max_cell_chars=8).payload
+        capped_sheet = capped.sheets[0]
+        assert isinstance(capped_sheet.damage, str)
+        assert len(capped_sheet.damage) == 8
+        assert sheet.damage.startswith(capped_sheet.damage)
+        assert capped.text_truncated is True
+        assert capped.entries_truncated is False
+
     def test_a_heading_inside_a_table_cell_is_table_content(self) -> None:
-        """The disclosed shape (F29(j)): a heading inside a table cell
+        """The disclosed shape: a heading inside a table cell
         produces NO Heading node (the collector's in_table_cell gate) —
         its text is the table cell's content, exactly where the
         conversion lane renders it. Structure and conversion agree; the

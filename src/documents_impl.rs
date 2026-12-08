@@ -3663,9 +3663,9 @@ pub struct DocxStructure {
     /// Comment body count.
     pub comments: usize,
     /// The raw layer's `unreadable_parts` verbatim (header/footer/note
-    /// parts that exist but could not be read or parsed): the
-    /// report-the-loss law, `XlsxStructure.unreadable_sheets`' twin (the
-    /// asymmetry the review flagged was a bug, not a choice).
+    /// parts that exist but could not be read or parsed): mirrors
+    /// [`XlsxStructure::unreadable_parts`] so partial-read loss is always on
+    /// record rather than skipped silently.
     pub unreadable_parts: Vec<String>,
     /// True when the budget stopped the build at
     /// [`MAX_STRUCTURE_ENTRIES`] — blocks OR the table cells inside a
@@ -3885,9 +3885,9 @@ pub struct XlsxStructure {
     /// field was shortened by `max_cell_chars`.
     pub entries_truncated: bool,
     /// True when any file-controlled variable-length text field (sheet
-    /// name, declared dimension, merged-cell range, chartsheet,
-    /// unreadable-sheet, or unreadable-part name, defined name/value/sheet
-    /// name, hyperlink cell_ref/href/anchor/tooltip, comment
+    /// name, declared dimension, worksheet damage notice, merged-cell range,
+    /// chartsheet, unreadable-sheet, or unreadable-part name, defined
+    /// name/value/sheet name, hyperlink cell_ref/href/anchor/tooltip, comment
     /// cell_ref/author/text, cell value, or cell formula) was capped at
     /// `max_cell_chars`, or when the cumulative text budget omitted an
     /// entry.
@@ -3928,9 +3928,13 @@ pub struct XlsxSheet {
     /// The sheet's present cells, row-major, sparse.
     pub cells: Vec<XlsxCell>,
     /// The merged ranges as ref strings ("B2:C3"), capped at
-    /// `max_cell_chars`.
+    /// `max_cell_chars`. Emission stops when [`MAX_STRUCTURE_ENTRIES`] or
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] is exhausted, setting
+    /// [`XlsxStructure::entries_truncated`].
     pub merged_cells: Vec<String>,
-    /// The sheet's hyperlinks, part order.
+    /// The sheet's hyperlinks, part order. Emission stops when
+    /// [`MAX_STRUCTURE_ENTRIES`] or [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] is
+    /// exhausted, setting [`XlsxStructure::entries_truncated`].
     pub hyperlinks: Vec<XlsxHyperlink>,
     /// The sheet's cell comments, document order.
     pub comments: Vec<XlsxComment>,
@@ -3945,6 +3949,11 @@ pub struct XlsxSheet {
     /// list. Not set merely because an individual comment's text or author
     /// was shortened by `max_cell_chars`.
     pub comments_truncated: bool,
+    /// Set when the worksheet's XML is malformed or truncated and only rows
+    /// before the damage were salvaged: describes what was kept and where
+    /// parsing stopped. Capped at `max_cell_chars` and charged against
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]; `None` for intact worksheets.
+    pub damage: Option<String>,
 }
 
 /// One XLSX cell: the reference, value and formula, with the original serial
@@ -5069,21 +5078,24 @@ fn cap_cell_text(text: &str, limit: usize) -> (&str, bool) {
     }
 }
 
-/// Phase 1 for one worksheet: sheet header (`name` + `declared_dimension`),
-/// computed used range, bounded merged ranges, hyperlinks and comments, and
-/// upstream loss propagation. Returns `None` if the sheet's header itself
-/// does not fit the remaining entry or cumulative text budget (omitting the
-/// sheet whole).
+/// Phase 1 for one worksheet: sheet header (`name`, `declared_dimension`,
+/// and `damage`), computed used range, bounded merged ranges, hyperlinks and
+/// comments, and upstream loss propagation. Returns `None` if the sheet's
+/// header itself does not fit the remaining entry or cumulative text budget
+/// (omitting the sheet whole).
 fn structure_sheet_metadata(
     ws: &office_oxide::xlsx::Worksheet,
     walk: &mut XlsxTextWalk<'_>,
 ) -> Option<XlsxSheet> {
     let (name, name_cut) = walk.cap_owned(&ws.name);
     let (declared_dimension, dim_cut) = walk.cap_opt(ws.dimension.as_deref());
+    let (damage, damage_cut) = walk.cap_opt(ws.damage.as_deref());
     let header_bytes = name
         .len()
-        .saturating_add(declared_dimension.as_deref().map_or(0, str::len));
-    if !walk.admit_metadata_entry(header_bytes, name_cut || dim_cut) {
+        .saturating_add(declared_dimension.as_deref().map_or(0, str::len))
+        .saturating_add(damage.as_deref().map_or(0, str::len));
+    let header_cut = name_cut || dim_cut || damage_cut;
+    if !walk.admit_metadata_entry(header_bytes, header_cut) {
         return None;
     }
 
@@ -5193,6 +5205,7 @@ fn structure_sheet_metadata(
         comments,
         formulas_dropped: ws.formulas_dropped,
         comments_truncated: ws.comments_truncated || local_comments_omitted,
+        damage,
     })
 }
 
@@ -11764,15 +11777,17 @@ mod tests {
 
     #[test]
     fn the_xlsx_text_budget_stops_emission_and_keeps_metadata() {
-        // 256 Ki four-byte scalars (1 MiB of UTF-8) across 65 cells with
-        // a 2×2^20-scalar per-cell cap: 64 cells fill the 64 MiB cumulative
-        // byte budget exactly, and the 65th's charge exceeds it — so
-        // emission stops with both markers set while metadata stays complete.
+        // 256 Ki four-byte scalars (1 MiB of UTF-8) across 64 cells plus a
+        // 65th temporal cell, with a 2×2^20-scalar per-cell cap: Phase 1
+        // metadata is charged before cells, leaving strictly less than 64 MiB
+        // so 63 complete 1 MiB cells fit and the 64th exceeds the 64 MiB
+        // cumulative byte budget — stopping emission with both markers set
+        // while metadata stays complete.
         let shared = "🦀".repeat(256 * 1024);
         let options = StructureOptions::default().with_max_cell_chars(2 * 1024 * 1024);
         // The 65th cell is temporal: its ten-byte ISO date must charge the
         // same budget as shared text rather than slipping through as a new
-        // value shape after the 64 shared cells exactly fill 64 MiB.
+        // value shape after earlier cells exhaust the 64 MiB budget.
         let sheet = structure_xlsx_fanout_sheet(64).replace(
             "</sheetData>",
             "<row r=\"65\"><c r=\"A65\" s=\"0\"><v>46037</v></c></row></sheetData>",
@@ -11793,8 +11808,11 @@ mod tests {
             panic!("xlsx payload expected");
         };
         let sheet = &xlsx.sheets[0];
-        // The `"Fan"` defined name (14 bytes) is charged in Phase 1 before
-        // cells, leaving 64 MiB - 14 bytes -> 63 complete 1 MiB cells fit.
+        // Phase 1 charges the `"Fan"` defined name (14 bytes), `"Sheet0"`
+        // header (6 bytes), and `"A1:A2"` merge ref (5 bytes) — 25 bytes
+        // total — before cells (and any per-cell `number_format` bytes also
+        // charge the budget), leaving 64 MiB - 25 bytes so 63 complete 1 MiB
+        // cells fit.
         assert_eq!(sheet.cells.len(), 63);
         assert!(xlsx.entries_truncated);
         assert!(xlsx.text_truncated);
@@ -11814,10 +11832,11 @@ mod tests {
     #[test]
     fn the_xlsx_text_budget_is_shared_across_sheets() {
         // Two sheets, 33 cells each, 1 MiB per cell: the 64 MiB budget is
-        // the whole payload's (with Phase 1's 14-byte defined name charged
-        // first), so the first sheet emits all 33 and the second stops after
-        // 30. The second sheet still exists with its complete metadata — the
-        // budget halts emission, not the sheet walk.
+        // the whole payload's (with Phase 1 metadata — defined name, two
+        // sheet names, and two merge refs, 36 bytes total — charged first),
+        // so the first sheet emits all 33 and the second stops after 30. The
+        // second sheet still exists with its complete metadata — the budget
+        // halts emission, not the sheet walk.
         let shared = "a".repeat(1024 * 1024);
         let first = structure_xlsx_fanout_sheet(33);
         let second = structure_xlsx_fanout_sheet(33);
@@ -12491,6 +12510,65 @@ mod tests {
             panic!("xlsx payload expected");
         };
         assert_eq!(capped.unreadable_parts, ["xl/style"]);
+        assert!(capped.text_truncated);
+        assert!(!capped.entries_truncated);
+    }
+
+    #[test]
+    fn xlsx_truncated_worksheet_salvaged_rows_surface_damage_and_respect_cap() {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let truncated_sheet = format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>\
+             <row r=\"1\"><c r=\"A1\"><v>10</v></c></row>\
+             <row r=\"2\"><c r=\"A2\"><v>20</v></c></row>\
+             <row r=\"3\"><c r=\"A3\"><v>30</v></c></row>\
+             <row r=\"4\"><c r=\"A4\"><v>99"
+        );
+        let zip = structure_xlsx_package_with(&[&truncated_sheet], None, None, false);
+
+        let report = structure_of("salvaged.xlsx", &zip);
+        let StructurePayload::Xlsx(xlsx) = report.payload else {
+            panic!("xlsx payload expected");
+        };
+        assert_eq!(xlsx.sheets.len(), 1);
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:A3"));
+        assert_eq!(sheet.cells.len(), 3);
+        let values: Vec<_> = sheet.cells.iter().map(|c| c.value.clone()).collect();
+        assert_eq!(
+            values,
+            vec![
+                Some(XlsxScalar::Number(10.0)),
+                Some(XlsxScalar::Number(20.0)),
+                Some(XlsxScalar::Number(30.0)),
+            ]
+        );
+        let damage = sheet
+            .damage
+            .as_deref()
+            .expect("truncated worksheet must surface damage notice");
+        assert!(!damage.is_empty());
+        assert!(!xlsx.entries_truncated);
+        assert!(!xlsx.text_truncated);
+
+        // Per-field max_cell_chars also caps sheet.damage and sets text_truncated.
+        let capped_report = document_structure(
+            zip,
+            Some("salvaged.xlsx"),
+            None,
+            Backend::Auto,
+            &StructureOptions::default().with_max_cell_chars(8),
+        )
+        .expect("salvaged worksheet with max_cell_chars=8");
+        let StructurePayload::Xlsx(capped) = capped_report.payload else {
+            panic!("xlsx payload expected");
+        };
+        let capped_damage = capped.sheets[0]
+            .damage
+            .as_deref()
+            .expect("capped damage notice must remain Some");
+        assert_eq!(capped_damage.chars().count(), 8);
+        assert!(damage.starts_with(capped_damage));
         assert!(capped.text_truncated);
         assert!(!capped.entries_truncated);
     }

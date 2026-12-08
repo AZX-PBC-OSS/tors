@@ -684,12 +684,15 @@ The surface-wide laws:
   those are the anchors. A caller wanting office or PDF coordinates is on
   `page_geometry`/`page_tables`/`page_layout`.
 - **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`,
-  `XlsxStructure.unreadable_sheets`, and `XlsxStructure.unreadable_parts`
-  carry the raw layers' own cannot-parse records (capped at `max_cell_chars`
-  on XLSX); the intact parts are served. In particular, when a workbook's
-  `xl/styles.xml` is malformed and fails to parse, numeric date serials
-  cannot be decoded and stay ordinary `"number"` cells, and
-  `"xl/styles.xml"` is recorded in `XlsxStructure.unreadable_parts`.
+  `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`, and
+  `XlsxSheet.damage` carry the raw layers' own cannot-parse and salvage
+  records (capped at `max_cell_chars` on XLSX); the intact parts are served.
+  In particular, when a workbook's `xl/styles.xml` is malformed and fails to
+  parse, numeric date serials cannot be decoded and stay ordinary `"number"`
+  cells, and `"xl/styles.xml"` is recorded in
+  `XlsxStructure.unreadable_parts`. When a worksheet's XML is malformed or
+  truncated part-way through, the rows before the damage are salvaged and
+  `XlsxSheet.damage` records what was kept and where parsing stopped.
 - **One entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
   (200,000) bounds the payload's entry lists in document order as ONE
   running budget that counts every materialized entry OBJECT: docx
@@ -718,7 +721,8 @@ The surface-wide laws:
   ISO-8601 temporal values are bounded by construction and are never cut,
   and `number_format` codes keep their own 255-scalar-value cap). Covered
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
-  (`XlsxSheet.declared_dimension`), merged-cell range strings
+  (`XlsxSheet.declared_dimension`), worksheet damage notices
+  (`XlsxSheet.damage`), merged-cell range strings
   (`XlsxSheet.merged_cells`), chartsheet names (`XlsxStructure.chartsheets`),
   unreadable-sheet names (`XlsxStructure.unreadable_sheets`),
   unreadable-part names (`XlsxStructure.unreadable_parts`), defined
@@ -844,10 +848,10 @@ Per-format disclosures a consumer should read before relying on the fields:
   serials cannot be decoded and stay ordinary `"number"` cells with
   `raw_serial=None` and `number_format_id=None`, and `"xl/styles.xml"` is
   recorded in `XlsxStructure.unreadable_parts`. All file-controlled
-  variable-length text (sheet names, declared dimensions, merged-cell
-  ranges, chartsheet, unreadable-sheet, and unreadable-part names, defined
-  names, hyperlinks, comments, cell string/error values, and formulas) is
-  bounded at the per-field cap
+  variable-length text (sheet names, declared dimensions, worksheet damage
+  notices, merged-cell ranges, chartsheet, unreadable-sheet, and
+  unreadable-part names, defined names, hyperlinks, comments, cell
+  string/error values, and formulas) is bounded at the per-field cap
   (32,768 scalar values by default — one above Excel's documented 32,767-
   character in-cell limit; see `max_cell_chars`), with per-item truncation
   flags (`value_truncated`, `formula_truncated`, `text_truncated`) and

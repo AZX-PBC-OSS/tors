@@ -384,6 +384,9 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
         if let Some(dim) = &sheet.declared_dimension {
             charge_bounded_field(dim, "sheet.declared_dimension", &mut text_bytes);
         }
+        if let Some(damage) = &sheet.damage {
+            charge_bounded_field(damage, "sheet.damage", &mut text_bytes);
+        }
         for merged in &sheet.merged_cells {
             charge_bounded_field(merged, "sheet.merged_cells", &mut text_bytes);
         }

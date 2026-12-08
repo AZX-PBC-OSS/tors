@@ -637,6 +637,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "comments",
             "formulas_dropped",
             "comments_truncated",
+            "damage",
         ],
         "XlsxCell": [
             "ref",
