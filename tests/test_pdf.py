@@ -65,6 +65,7 @@ from documents import (
 )
 from tors.documents import (
     page_layout,
+    pdf_classify,
     pdf_extract,
     pdf_page_count,
     pdf_page_labels,
@@ -753,7 +754,344 @@ class TestMalformedPageTreesAndMaxPages:
         for fn in (
             pdf_page_count,
             pdf_extract,
+            pdf_classify,
             pdf_page_markdown,
         ):
             with pytest.raises(ValueError, match="max_pages"):
                 fn(data=blob)
+
+
+class TestPdfClassifyEvidence:
+    """Per-page classification evidence, fail-closed per-page error propagation,
+    ``ImageText`` hybrid routing, signal accuracy, immutability, and async parity."""
+
+    @staticmethod
+    def _gray_image_obj() -> bytes:
+        pixels = b"\x00" * (64 * 64)
+        return (
+            b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 "
+            b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4096 >>\n"
+            b"stream\n" + pixels + b"\nendstream"
+        )
+
+    @staticmethod
+    def _stream_obj(content: bytes) -> bytes:
+        return (
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream"
+        )
+
+    def test_missing_mediabox_on_second_page_fails_closed_with_page_index(self) -> None:
+        from tors.documents import pdf_classify
+
+        c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                c0,
+                b"<< /Type /Page /Parent 2 0 R >>",
+            ]
+        )
+        with pytest.raises(ValueError, match=r"page 1"):
+            pdf_classify(data=blob)
+
+    def test_null_page_object_on_second_page_fails_closed_with_page_index(self) -> None:
+        from tors.documents import pdf_classify
+
+        c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                c0,
+                b"null",
+            ]
+        )
+        with pytest.raises(ValueError, match=r"page 1"):
+            pdf_classify(data=blob)
+
+    def test_count_exceeding_kids_fails_closed_with_page_index(self) -> None:
+        from tors.documents import pdf_classify
+
+        c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 3 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                c0,
+            ]
+        )
+        with pytest.raises(ValueError, match=r"page 1"):
+            pdf_classify(data=blob)
+
+    def test_zero_page_pdf_returns_empty_classification(self) -> None:
+        from tors.documents import pdf_classify
+
+        cls = pdf_classify(data=generate_pdf_zero_pages())
+        assert cls.page_count == 0
+        assert cls.pages == []
+        assert cls.page_kinds == []
+        assert cls.pages_needing_ocr == []
+        assert cls.has_text is False
+        assert cls.image_only is False
+
+    def test_image_text_hybrid_routing_and_ocr_list(self) -> None:
+        from tors.documents import PageKind, pdf_classify
+
+        hybrid_stream = self._stream_obj(
+            b"q 200 0 0 250 50 50 cm /Im0 Do Q\n"
+            b"BT /F1 12 Tf 50 700 Td "
+            b"(Quarterly financial report with embedded chart figure.) Tj ET"
+        )
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 6 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._gray_image_obj(),
+                hybrid_stream,
+            ]
+        )
+        cls = pdf_classify(data=blob)
+        assert cls.page_count == 1
+        assert cls.page_kinds == [PageKind.IMAGE_TEXT]
+        assert all(isinstance(kind, PageKind) for kind in cls.page_kinds)
+        assert cls.pages_needing_ocr == [0]
+        assert cls.has_text is True
+        assert cls.image_only is False
+
+        (page,) = cls.pages
+        assert page.page_index == 0
+        assert type(page.kind) is str
+        assert page.kind == PageKind.IMAGE_TEXT
+        assert page.reason == "ok"
+        assert page.text_char_count >= 24
+        assert 0.05 < page.image_area_ratio < 0.80
+
+    def test_per_page_signals_invariants_immutability_equality_and_aio_parity(self) -> None:
+        import asyncio
+
+        from tors.documents import PageClassification, PageKind, pdf_classify
+        from tors.documents import aio as documents_aio
+
+        text_stream = self._stream_obj(
+            b"BT /F1 12 Tf 50 700 Td "
+            b"(Quarterly engineering report with clean native text.) Tj ET"
+        )
+        scan_stream = self._stream_obj(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+        sidecar_stream = self._stream_obj(
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            b"BT /F1 12 Tf 3 Tr 50 700 Td "
+            b"(Searchable invisible OCR text layer over scanned page.) Tj ET"
+        )
+        vector_stream = self._stream_obj(b"50 50 200 100 re S\n100 200 m 300 400 l S")
+
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._gray_image_obj(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 10 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 11 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 12 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 13 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                text_stream,
+                scan_stream,
+                sidecar_stream,
+                vector_stream,
+            ]
+        )
+
+        cls = pdf_classify(data=blob)
+        assert cls.page_count == 5
+        assert len(cls.pages) == cls.page_count == len(cls.page_kinds)
+        assert [p.page_index for p in cls.pages] == list(range(cls.page_count))
+        assert [p.kind for p in cls.pages] == cls.page_kinds
+        assert cls.page_kinds == [
+            PageKind.TEXT,
+            PageKind.SCANNED,
+            PageKind.TEXT,
+            PageKind.EMPTY,
+            PageKind.EMPTY,
+        ]
+        assert all(isinstance(kind, PageKind) for kind in cls.page_kinds)
+        assert cls.pages_needing_ocr == [1]
+        assert cls.has_text is True
+        assert cls.image_only is False
+
+        # Born-digital text page
+        assert all(type(page.kind) is str for page in cls.pages)
+        p_text = cls.pages[0]
+        assert isinstance(p_text, PageClassification)
+        assert p_text.kind == PageKind.TEXT
+        assert p_text.reason == "native_text_high_confidence"
+        assert p_text.text_char_count >= 24
+        assert p_text.text_area_ratio > 0.0
+        assert p_text.image_area_ratio == 0.0
+        assert p_text.invisible_text_ratio == 0.0
+        assert p_text.garbled_ratio == 0.0
+
+        # Scanned image-only page
+        p_scan = cls.pages[1]
+        assert p_scan.kind == PageKind.SCANNED
+        assert p_scan.reason == "no_text_layer_present"
+        assert p_scan.text_char_count == 0
+        assert p_scan.image_area_ratio >= 0.99
+
+        # OCR-sidecar 3 Tr invisible text page
+        p_sidecar = cls.pages[2]
+        assert p_sidecar.kind == PageKind.TEXT
+        assert p_sidecar.reason == "native_text_high_confidence"
+        assert p_sidecar.invisible_text_ratio >= 0.99
+        assert p_sidecar.image_area_ratio >= 0.99
+
+        # Vector-path page
+        p_vector = cls.pages[3]
+        assert p_vector.kind == PageKind.EMPTY
+        assert p_vector.vector_path_count > 0
+        assert p_vector.text_char_count == 0
+
+        # Blank page
+        p_blank = cls.pages[4]
+        assert p_blank.kind == PageKind.EMPTY
+        assert p_blank.reason == "empty"
+        assert p_blank.text_char_count == 0
+        assert p_blank.image_area_ratio == 0.0
+        assert p_blank.vector_path_count == 0
+
+        # Immutability on every exposed field
+        for attr in (
+            "page_index",
+            "kind",
+            "reason",
+            "text_char_count",
+            "text_area_ratio",
+            "image_area_ratio",
+            "invisible_text_ratio",
+            "garbled_ratio",
+            "vector_path_count",
+        ):
+            with pytest.raises(AttributeError):
+                setattr(p_text, attr, 0)
+
+        # Structural equality and clean repr
+        cls_again = pdf_classify(data=blob)
+        assert cls.pages == cls_again.pages
+        assert p_text == cls_again.pages[0]
+        assert p_text != p_scan
+        assert p_text != "not a PageClassification"
+        text_a_blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._stream_obj(
+                    b"BT /F1 12 Tf 50 700 Td "
+                    b"(Quarterly engineering report with clean native text.) Tj ET"
+                ),
+            ]
+        )
+        text_b_blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._stream_obj(
+                    b"BT /F1 12 Tf 50 700 Td "
+                    b"(Quarterly engineering report with clean native text and extra detail.) Tj ET"
+                ),
+            ]
+        )
+        p_text_a = pdf_classify(data=text_a_blob).pages[0]
+        p_text_b = pdf_classify(data=text_b_blob).pages[0]
+        assert p_text_a.page_index == p_text_b.page_index == 0
+        assert p_text_a.kind == p_text_b.kind == "text"
+        assert p_text_a.reason == p_text_b.reason == "native_text_high_confidence"
+        assert p_text_a.text_char_count != p_text_b.text_char_count
+        assert p_text_a != p_text_b
+        text_repr = repr(p_text)
+        assert text_repr.startswith(
+            'PageClassification(page_index=0, kind="text", reason="native_text_high_confidence"'
+        )
+        assert "vector_path_count=0)" in text_repr
+
+        # Async parity
+        aio_cls = asyncio.run(documents_aio.pdf_classify(data=blob))
+        assert aio_cls.page_count == cls.page_count
+        assert aio_cls.page_kinds == cls.page_kinds
+        assert all(isinstance(kind, PageKind) for kind in aio_cls.page_kinds)
+        assert aio_cls.pages_needing_ocr == cls.pages_needing_ocr
+        assert aio_cls.has_text == cls.has_text
+        assert aio_cls.image_only == cls.image_only
+        assert aio_cls.pages == cls.pages
+
+    def test_corrupt_flate_image_stream_pins_upstream_best_effort_limit(self) -> None:
+        import zlib
+
+        from tors.documents import PageKind, pdf_classify
+
+        def _make_flate_image_pdf(payload: bytes) -> bytes:
+            image_obj = (
+                b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 "
+                b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode "
+                + f"/Length {len(payload)} >>\nstream\n".encode("ascii")
+                + payload
+                + b"\nendstream"
+            )
+            scan_stream = self._stream_obj(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+            return _objects_pdf(
+                [
+                    b"<< /Type /Catalog /Pages 2 0 R >>",
+                    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                    b"<< /Type /Page /Parent 2 0 R "
+                    b"/Resources << /XObject << /Im0 4 0 R >> >> "
+                    b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                    image_obj,
+                    scan_stream,
+                ]
+            )
+
+        healthy_cls = pdf_classify(data=_make_flate_image_pdf(zlib.compress(b"\x00" * (64 * 64))))
+        assert healthy_cls.page_kinds == [PageKind.SCANNED]
+        assert all(isinstance(kind, PageKind) for kind in healthy_cls.page_kinds)
+        assert healthy_cls.pages_needing_ocr == [0]
+        assert healthy_cls.pages[0].reason == "no_text_layer_present"
+        assert healthy_cls.pages[0].image_area_ratio >= 0.99
+
+        # Under pdf_oxide 0.3.78's best-effort gather_page_signals
+        # (extract_images(page).unwrap_or_default() / extract_images_filtered),
+        # a corrupt Flate image decode failure is swallowed rather than returned
+        # as an error, so the damaged scanned page currently classifies as empty
+        # with zero image coverage and is omitted from pages_needing_ocr.
+        corrupt_cls = pdf_classify(
+            data=_make_flate_image_pdf(b"\xff\xfe\xfd\xfcnot-valid-zlib-stream")
+        )
+        assert corrupt_cls.page_kinds == [PageKind.EMPTY]
+        assert all(isinstance(kind, PageKind) for kind in corrupt_cls.page_kinds)
+        assert corrupt_cls.pages_needing_ocr == []
+        assert corrupt_cls.pages[0].reason == "empty"
+        assert corrupt_cls.pages[0].image_area_ratio == 0.0
