@@ -198,6 +198,48 @@ fn pii_domestic_phone_preserves_canonical_uuids_and_redacts_adjacent_phones() {
 }
 
 #[test]
+fn pii_credit_card_preserves_commit_shas_and_redacts_clean_boundaries() {
+    let commit = "commit 0f9a4111111111111111b2 merged";
+    assert_eq!(
+        core::scrub_pii(commit, Some(r#"["credit_card"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+        commit
+    );
+    let report = json(
+        &core::scrub_pii_report_json(commit, Some(r#"["credit_card"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+    );
+    assert_eq!(report["text"], commit);
+    assert_eq!(report["spans"].as_array().expect("a span list").len(), 0);
+
+    // An earlier clean group survives a letter-glued suffix, and non-ASCII
+    // neighbors stay clean boundaries with UTF-16 span offsets.
+    let text = "\u{1f510}卡4111 1111 1111 1111 003a";
+    let report = json(
+        &core::scrub_pii_report_json(text, Some(r#"["credit_card"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+    );
+    let (start, end) = span(&report, 0);
+    assert_eq!(report["spans"].as_array().expect("a span list").len(), 1);
+    assert_eq!(report["spans"][0]["type"], "credit_card");
+    assert_eq!(js_slice(text, start, end), "4111 1111 1111 1111");
+    let scrubbed = report["text"].as_str().expect("the scrubbed text");
+    let token_and_tail = scrubbed
+        .strip_prefix("\u{1f510}卡cc~")
+        .expect("token head must start with prefix + cc~");
+    let digest = token_and_tail
+        .strip_suffix(" 003a")
+        .expect("trailing letter-glued group must stay verbatim");
+    assert_eq!(digest.len(), 12);
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected 12 lowercase hex chars, got {digest:?}"
+    );
+}
+
+#[test]
 fn pii_rule_and_family_errors_are_coded() {
     assert_err(
         core::scrub_pii("x", Some(r#"["nope"]"#), None, None),

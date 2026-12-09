@@ -3571,6 +3571,42 @@ def test_pii_contact_phone_builtin_keeps_canonical_uuids_and_masks_adjacent_phon
     )
 
 
+def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
+    """The `pii:credit_card` builtin rule enforces non-ASCII-alphanumeric
+    boundaries per candidate group end, keeping single-token embedded runs
+    intact while redacting cleanly bounded delimiter-separated groups."""
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("cc", "pii:credit_card")])
+    commit = "commit 0f9a4111111111111111b2 merged"
+    assert redactor.find_spans(commit) == []
+    assert redactor.scrub(commit) is commit
+
+    for negative in (
+        "VISA4111111111111111",
+        "x4111111111111111",
+        "4111111111111111a",
+        "4111-1111-1111-1111abc",
+        "4111111111111111110a",
+    ):
+        assert redactor.find_spans(negative) == [], negative
+        assert redactor.scrub(negative) is negative, negative
+
+    for text, expected in (
+        ("Order A123 4111 1111 1111 1111", "Order A123 ***"),
+        ("VISA4102 3782 822463 10005", "VISA4102 ***"),
+        ("deadbeef-4111-1111-1111-1111-cafe", "deadbeef-***-cafe"),
+        ("4111 1111 1111 1111 003", "***"),
+        ("4111 1111 1111 1111 003a", "*** 003a"),
+        ("4111 1111 1111 1111 00px", "*** 00px"),
+        ("4111 1111 1111 1111 2025", "*** 2025"),
+        ("_4111111111111111_bar", "_***_bar"),
+        ("卡4111-1111-1111-1111元", "卡***元"),
+        ("4111-1111-1111-1111-abc", "***-abc"),
+    ):
+        once = redactor.scrub(text)
+        assert once == expected, text
+        assert redactor.scrub(once) is once, text
+
+
 # --- adversarial shape -----------------------------------------------------
 
 
