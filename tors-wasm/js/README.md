@@ -163,9 +163,12 @@ const worker = CompiledRedactor.fromRules([
   Rule.builtin("bearer", "log:bare_bearer"),
 ]);
 
-worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret");
-// "connect postgres://***@db.internal:5432/prod with Bearer ***"
-worker.free();
+try {
+  worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret");
+  // "connect postgres://***@db.internal:5432/prod with Bearer ***"
+} finally {
+  worker.free();
+}
 ```
 
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer

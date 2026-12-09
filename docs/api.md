@@ -1013,9 +1013,14 @@ Fourteen names, one closed set:
   empty authority stays untouched (`https://example.com\\nDETAIL:`,
   `https://@host\\nDETAIL:`, `https://:\\nDETAIL:`). It also leaves
   `https://@host` and `https://:@host` (zero credential bytes),
-  `mailto:a@b`, and an `@` in a path, query, or fragment untouched, so
-  `host:port` is never mistaken for userinfo — `https://example.com:8080/api`
-  is unchanged. Part of `LOG_RULES_ALL`, never the default.
+  `mailto:a@b`, and an `@` in a path, query, or fragment untouched. A
+  `host:port` authority with no `@` is never mistaken for userinfo:
+  `https://example.com:8080/api` is unchanged, and a pathless one stays
+  untouched too unless it is glued directly to an escaped `DETAIL:` marker,
+  where it is indistinguishable from `user:password` and masks the whole
+  `host:port` — `https://example.com:8080\\nDETAIL:connection refused` returns
+  `https://***\\nDETAIL:connection refused`. Part of `LOG_RULES_ALL`, never
+  the default.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -3124,7 +3129,7 @@ own pass order preserved). A `log:<rule>` builtin applies that rule's
 single-round span scanner; it does not run `scrub_log_text`'s outer
 fixed-point iteration. This is how a consumer stages a built-in
 scrub beside its own rules, and it also gets a built-in's span set back
-from `find_spans`. The two opt-in log lanes are `log:` builtins like any
+from `find_spans`. The new opt-in log lanes are `log:` builtins like any
 other:
 
 ```python

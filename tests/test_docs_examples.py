@@ -192,13 +192,20 @@ class TestApiReferenceExamples:
     def test_scrub_log_text_uri_userinfo_full_boundaries(self) -> None:
         # docs/api.md's `uri_userinfo_full` bullet: the widest mode masks the
         # whole userinfo, truncates fail-closed only after a real candidate,
-        # and leaves empty authorities, non-URI userinfo, and host:port alone.
+        # leaves empty authorities and non-URI userinfo alone, and leaves a
+        # `host:port` authority alone unless a pathless one is glued to the
+        # escaped `DETAIL:` marker that makes it indistinguishable from
+        # `user:password`.
         for text, expected in [
             ("https://token@host", "https://***@host"),
             ("postgres://user:pass@host", "postgres://***@host"),
             ("https://u:p@ss\\nDETAIL:", "https://***\\nDETAIL:"),
             ("postgres://user:secret\\nDETAIL:", "postgres://***\\nDETAIL:"),
             ("https://token@h\\nDETAIL:", "https://***\\nDETAIL:"),
+            (
+                "https://example.com:8080\\nDETAIL:connection refused",
+                "https://***\\nDETAIL:connection refused",
+            ),
         ]:
             assert tors.scrub_log_text(text, ["uri_userinfo_full"]) == expected, text
         for text in (
@@ -208,6 +215,7 @@ class TestApiReferenceExamples:
             "https://@host",
             "https://:@host",
             "mailto:a@b",
+            "https://example.com:8080",
             "https://example.com:8080/api",
         ):
             assert tors.scrub_log_text(text, ["uri_userinfo_full"]) is text, text

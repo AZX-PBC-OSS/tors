@@ -994,6 +994,71 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
     assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
 
 
+_COMPOSITE_LOG_TEXT = st.lists(
+    st.sampled_from(
+        [
+            "Authorization: Bearer ",
+            "Bearer ",
+            "bearer ",
+            "BEARER ",
+            "Basic ",
+            "Token ",
+            "ab1234",
+            "ab123",
+            "abc.def",
+            "abCdef",
+            "secretword",
+            "status-secret",
+            "a123456789012345",
+            "***",
+            "https://token@h",
+            "postgres://u:pw@h",
+            " ",
+            "\t",
+            "\n",
+            ":",
+            "=",
+            ",",
+            "'",
+            "é",
+            "\u093e",
+        ]
+    ),
+    max_size=16,
+)
+
+
+@given(_COMPOSITE_LOG_TEXT)
+@settings(max_examples=100, deadline=None)
+def test_log_builtins_match_the_scrub_chain_on_composite_text(
+    pieces: list[str],
+) -> None:
+    # Nested schemes and rejected prefixes exercise the redactor's overlap
+    # resolution, not just the scanners' isolated headline shapes.
+    text = "".join(pieces)
+    configurations = [
+        (
+            ["bare_bearer"],
+            [tors.Rule.builtin("bearer", "log:bare_bearer")],
+        ),
+        (
+            ["uri_userinfo_full"],
+            [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")],
+        ),
+        (
+            ["uri_userinfo_full", "auth_headers", "bare_bearer"],
+            [
+                tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+                tors.Rule.builtin("auth", "log:auth_headers"),
+                tors.Rule.builtin("bearer", "log:bare_bearer"),
+            ],
+        ),
+    ]
+    for rules, specs in configurations:
+        redactor = tors.CompiledRedactor(specs)
+        assert redactor.scrub(text) == tors.scrub_log_text(text, rules), rules
+
+
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]
