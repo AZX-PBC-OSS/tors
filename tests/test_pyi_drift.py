@@ -241,6 +241,38 @@ def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
     assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
 
 
+def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `DuplicatePolicy` is accepted by all four IR metrics,
+    and each metric's invalid-policy error reports exactly the advertised set."""
+    from typing import get_args
+
+    published = set(get_args(tors.DuplicatePolicy))
+    assert published, "DuplicatePolicy advertises no policies"
+
+    # One call shape per metric, both halves of the pin reading the same
+    # arity: recall_at_k/precision_at_k take a required positional k, the
+    # other two do not.
+    metrics = (
+        ("mrr", lambda **kw: tors.mrr(["a"], {"a"}, **kw)),
+        ("recall_at_k", lambda **kw: tors.recall_at_k(["a"], {"a"}, 1, **kw)),
+        ("precision_at_k", lambda **kw: tors.precision_at_k(["a"], {"a"}, 1, **kw)),
+        ("ndcg_at_k", lambda **kw: tors.ndcg_at_k(["a"], {"a"}, **kw)),
+    )
+    for name, call in metrics:
+        for policy in published:
+            assert isinstance(call(duplicates=policy), float)
+        with pytest.raises(ValueError, match="valid choices are:") as exc_info:
+            call(duplicates="__invalid__")
+        reported = {
+            choice.strip()
+            for choice in str(exc_info.value).split("valid choices are: ", 1)[1].split(",")
+        }
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while DuplicatePolicy advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
 def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
     """The partition pin: a stub name is a ``def`` (function or class) or
     an annotated constant, never both. A name spelled both ways is the

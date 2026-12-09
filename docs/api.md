@@ -8442,7 +8442,8 @@ wrong-type-entry contract `bm25_rank`'s corpus walk keeps).
 
 **Duplicate handling (`duplicates=`)**: all four metrics accept keyword-only
 `duplicates: DuplicatePolicy = "deduplicate"` (`"deduplicate"` or
-`"preserve_positions"`):
+`"preserve_positions"`; the alias is defined in `python/tors/_types.py`
+and re-exported as `tors.DuplicatePolicy`):
 
 - `"deduplicate"` (default): folds repeated ids inside `ranked` to their
   first occurrence, advancing later ids upward (the same dedup-first

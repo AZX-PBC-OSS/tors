@@ -410,8 +410,8 @@ class TestRankFuseWeightsEdgeCases:
         assert all(0.0 < s < 1e-305 for _, s in fused)
 
     def test_a_doc_whose_votes_underflow_still_appears(self) -> None:
-        # The P1 pin, green (the core emits on the vote-existence
-        # signal, not score positivity): a legal weight whose EVERY vote
+        # The core emits on the vote-existence signal, not score
+        # positivity: a legal weight whose EVERY vote
         # underflows to 0.0 (5e-324, the smallest subnormal, at k=60:
         # 5e-324/61 rounds to 0.0) no longer drops the doc -- the
         # documented contract (one (id, score) pair per distinct id
@@ -1154,9 +1154,9 @@ class TestNdcgUnitIntervalHunt:
 
 class TestNdcgArgumentDiscipline:
     def test_non_numeric_gain_raises_type_error(self) -> None:
-        # The IMPL's answer is TypeError (pyo3's extract failure). NOTE:
-        # docs/api.md and the docstring claim ValueError for a
-        # "non-numeric gains value"; a doc/impl drift, reported as P2.
+        # The IMPL's answer is TypeError (pyo3's extract failure), the
+        # docs' own type split (a non-numeric gains value is a wrong
+        # TYPE, not an out-of-range NUMERIC).
         with pytest.raises(TypeError):
             ndcg_at_k(["a"], set(), gains={"a": "high"})  # type: ignore[dict-item]
 
@@ -1196,8 +1196,7 @@ class TestMetricDedupSemantics:
     """The dedup-first contract deliberately diverges from the textbook
     `ranked[:k]` formulas when `ranked` contains repeats, pinned here
     as the DOCUMENTED behavior (docs/api.md: a repeat is a malformed
-    ranking, counted once at its first occurrence), with the divergence
-    reported in the findings as a P2 surprise."""
+    ranking, counted once at its first occurrence)."""
 
     def test_recall_counts_a_duplicate_ranking_more_generously_than_trec(self) -> None:
         # trec_eval's ranked[:2] = [a, a] finds 1 distinct relevant doc:
@@ -1622,8 +1621,7 @@ class TestSaturationMonotonicity:
         # is NOT bounded near the true value the way the 1.0 branch's
         # "over-report" framing suggests: it spans the whole interval.
         # Pinned as the documented answer (api.md's own branch, and the
-        # crate's own finite-dcg/infinite-ideal unit test); the finding
-        # is the docs' one-sided error framing, not this number.
+        # crate's own finite-dcg/infinite-ideal unit test).
         a = 1.75e308
         # B: the smallest float whose discounted addition to a overflows.
         b_big = float((Fraction(_MAX_F64) - Fraction(a)) * _LOG2_3)
@@ -1714,9 +1712,7 @@ class TestFloatNoiseOracle:
     def test_bool_gains_are_refused_not_laundered(self) -> None:
         # The house bool-reject convention (the extract_signature
         # pattern): True/False are not numbers here, so a bool gain
-        # raises TypeError instead of laundering to 1.0/0.0. The old
-        # laundering was flagged FINDING (P2) as undocumented behavior;
-        # fixed to the convention rather than documented.
+        # raises TypeError instead of laundering to 1.0/0.0.
         with pytest.raises(TypeError, match="gains values must be numbers, not bool"):
             ndcg_at_k(["a", "b"], set(), gains={"a": True, "b": False})
         with pytest.raises(TypeError, match="gains values must be numbers, not bool"):
@@ -1761,8 +1757,7 @@ class TestRankFuseIdEqualityTraps:
 
     def test_bool_k_launders_to_one(self) -> None:
         # k=True is an int subclass and launders to k=1 everywhere k is
-        # accepted. FINDING (P2): undocumented laundering; pinned so it
-        # cannot drift silently either way.
+        # accepted; pinned so it cannot drift silently either way.
         assert rank_fuse([["a", "b"]], k=True) == rank_fuse([["a", "b"]], k=1)
         assert recall_at_k(["a", "b"], {"a"}, k=True) == recall_at_k(["a", "b"], {"a"}, 1)
         assert precision_at_k(["a", "b"], {"a"}, k=True) == precision_at_k(
@@ -2215,13 +2210,15 @@ class TestMetricDuplicatePolicies:
 
         for bad_type in (None, 123, True, b"deduplicate"):
             for ranked, relevant in [([], set()), ([{"un": "hashable"}], {"a"})]:
-                with pytest.raises(TypeError):
+                # The extraction message distinguishes policy rejection from the
+                # unhashable ranked id, which would otherwise satisfy TypeError too.
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
                     mrr(ranked, relevant, duplicates=bad_type)  # type: ignore[arg-type]
-                with pytest.raises(TypeError):
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
                     recall_at_k(ranked, relevant, 1, duplicates=bad_type)  # type: ignore[arg-type]
-                with pytest.raises(TypeError):
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
                     precision_at_k(ranked, relevant, 1, duplicates=bad_type)  # type: ignore[arg-type]
-                with pytest.raises(TypeError):
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
                     ndcg_at_k(ranked, relevant, duplicates=bad_type)  # type: ignore[arg-type]
 
     def test_duplicates_is_keyword_only_and_absent_from_fusion_functions(self) -> None:
@@ -2233,6 +2230,16 @@ class TestMetricDuplicatePolicies:
             precision_at_k(["a"], {"a"}, 1, "preserve_positions")  # type: ignore[misc]
         with pytest.raises(TypeError):
             ndcg_at_k(["a"], {"a"}, 1)  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            ndcg_at_k(["a"], {"a"}, 1, None, "preserve_positions")  # type: ignore[misc]
+        # PyO3 rejects every positional call past `relevant` (2 positional
+        # arguments), so neither arity check above isolates `duplicates`
+        # from `k`/`gains`; the signature kind pin does, on all four metrics.
+        for fn in (mrr, recall_at_k, precision_at_k, ndcg_at_k):
+            assert (
+                inspect.signature(fn).parameters["duplicates"].kind
+                is inspect.Parameter.KEYWORD_ONLY
+            )
         assert "duplicates" not in inspect.signature(rank_fuse).parameters
         assert "duplicates" not in inspect.signature(tors.score_fuse).parameters
 

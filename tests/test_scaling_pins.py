@@ -569,12 +569,12 @@ class TestRankFusionScaling:
         call is linear (up to the sort's log factor) in TOTAL list
         length, the sum across lists, not the longest one, is the cost
         driver, because every entry is walked and voted. Measured
-        1.26ms -> 5.72ms, ratio 4.6 (~2.15x per doubling, ambient load
-        ~5-20; the box's large-dict cache-miss band sits ~2.2-2.4x per
-        doubling; a pure-Python dict walk over the same shapes measures
-        the same), gate 3.0x per doubling. A per-list rescan of the
-        accumulated id table (the quadratic shape) would measure ~4x per
-        doubling here."""
+        ~0.60ms -> ~2.50ms, ratio ~4.0-4.2 (~2.0x per doubling), gate
+        3.0x per doubling. A per-list rescan of the accumulated id
+        table (the quadratic shape) would measure ~4x per doubling
+        here. Load robustness (tests/loop_harness.py): the ratio is
+        load-independent, so the cell passes on the first clean window
+        over up to 3 (first_clean, samples=3)."""
         small_lists = _fusion_lists(10_000)
         large_lists = _fusion_lists(40_000)
 
@@ -593,24 +593,19 @@ class TestRankFusionScaling:
     @pytest.mark.timing
     def test_weighted_rank_fuse_stays_linear_in_total_list_length(self) -> None:
         """The weighted spelling over the same shape as the unweighted
-        pin above, at the recalibrated in-scale span (100k -> 400k total
-        entries across 5 lists, one weight per list; the 10k small side
-        is sub-scheduler-slice and kept a clean floor under co-tenant
-        load while the large side's draws hit bursts -- the exact
-        asymmetric-preemption skew this file's recalibrated cells
-        document, and the one that reddened this cell in-suite once).
-        The weighted pass is the same detach with a multiply per vote,
-        so the linear class carries over; the gate is this file's own
-        3.5x-per-doubling idiom for a band that runs higher: at this
-        span the box's large-dict cache-miss band measures ~2.85-3.1x
-        per doubling (quiet: 15-16ms -> 124-141ms, ratios 7.8-9.14x per
-        4x, ambient load ~5-20), which no 3.0x-per-doubling gate admits;
-        3.5x (12.25x per 4x) sits ~35% above the worst observed honest
-        window while a quadratic's 16x per 4x still blows through. Load
-        robustness (tests/loop_harness.py): the ratio is
+        pin above, at 100k -> 400k total entries across 5 lists (one
+        weight per list): both sides time multi-slice memory-bound
+        floors at this span, so co-tenant load inflates them together
+        and the ratio holds. The weighted pass is the same detach with
+        a multiply per vote, so the linear class carries over.
+        Measured ~6.5-9.1ms -> ~32-37ms, ratios ~3.9-5.5 per 4x
+        (~2.0-2.4x per doubling, ambient load ~13-24; ~6.9-7.3ms ->
+        ~38-45ms, ratios ~5.2-6.1 at load ~40-60), gate 3.0x per
+        doubling. Load robustness (tests/loop_harness.py): the ratio is
         load-independent, so the cell passes on the first clean window
-        over up to 3. A per-list rescan of the id table would measure
-        ~4x per doubling here."""
+        over up to 3 (first_clean, samples=3). A per-list rescan of
+        the id table (the quadratic shape) would measure ~4x per
+        doubling here."""
         weights = [2.0, 1.0, 1.0, 1.0, 0.5]
         small_lists = _fusion_lists(100_000)
         large_lists = _fusion_lists(400_000)
@@ -623,32 +618,33 @@ class TestRankFusionScaling:
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
-            _assert_linear_per_doubling(small, large, 4, 3.5)
+            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
         first_clean(measure, check, samples=3, label="the weighted rank_fuse scaling pin")
 
     @pytest.mark.timing
     def test_ndcg_at_k_stays_linear_in_ranking_length(self) -> None:
-        """100k -> 400k ranked ids (4x; the relevant set scales with it):
-        the membership walk is a constant number of set ops per id, the
-        detached arithmetic tail is O(n), gate 3.0x per doubling.
-        Recalibrated (was 25k -> 100k): sustained-2x-plus co-tenant load
-        drove the 100k wall to ~41ms (memory-band-bound large-set
-        cache-miss band, ~2.3x its quiet 18.3ms) while the 25k side kept
-        a clean ~3.4ms floor -- the ratio read 12.4x in every window
-        against the 9x gate, the exact sub-slice-floor skew
-        test_chunk_text_overlap_scaling.py documented ("the 50k base it
-        used to time was ~1.1ms, sub-slice, and a deliberately starved
-        run reddened the cell through exactly that skew"). Both sides
-        now time multi-slice memory-bound floors (measured quiet:
-        ~18ms -> ~85ms, ratio ~4.7, ~2.3x per doubling) whose
-        asymmetric-preemption windows amortize, so the ratio stays
-        in band under the same load. The quadratic red side (~16x per
-        4x) still fails the 9x gate by far."""
-        small_ranked = [f"id_{i}" for i in range(100_000)]
-        small_relevant = {small_ranked[i] for i in range(0, 100_000, 3)}
-        large_ranked = [f"id_{i}" for i in range(400_000)]
-        large_relevant = {large_ranked[i] for i in range(0, 400_000, 3)}
+        """200k -> 800k ranked ids (4x; the relevant set scales with
+        it): the membership walk is a constant number of set ops per
+        id, the detached arithmetic tail is O(n), gate 3.0x per
+        doubling. Sized for cache symmetry: at 100k -> 400k the 100k
+        side stayed cache-resident (~4.3ms) while the 400k side
+        spilled into the memory-bandwidth-bound band (~26ms), so the
+        quiet ratio already read ~5.9 and co-tenant load -- which
+        inflates the spilling side harder -- carried it to ~6.5 median
+        (~6.9 worst) against the 9x gate; at 200k -> 800k both sides
+        spill (measured quiet: ~10.4-12.2ms -> ~60-68ms, ratios
+        ~4.9-6.1, ~2.2-2.5x per doubling) and inflate together, so the
+        ratio holds ~5.3-6.3 under the same load. Load robustness
+        (tests/loop_harness.py): at this span the ratio is close
+        enough to load-independent that the cell passes on the first
+        clean window over up to 3 (first_clean, samples=3). The
+        quadratic red side
+        (~16x per 4x) still fails the 9x gate by far."""
+        small_ranked = [f"id_{i}" for i in range(200_000)]
+        small_relevant = {small_ranked[i] for i in range(0, 200_000, 3)}
+        large_ranked = [f"id_{i}" for i in range(800_000)]
+        large_relevant = {large_ranked[i] for i in range(0, 800_000, 3)}
 
         def measure() -> tuple[float, float]:
             return (
@@ -691,10 +687,13 @@ class TestScoreFusionScaling:
         distinct) sort, so the whole call is linear (up to the sort's
         log factor) in TOTAL entries, rank_fuse's own pin's class
         (borda's vote is one divide per entry, the same linear class).
-        Measured 1.9-2.2ms -> 8-9ms across the methods, ratios 4.0-4.6
-        (~2.0-2.2x per doubling, ambient load ~2-4), gate 3.0x per
-        doubling. A per-list rescan of the id table (the quadratic
-        shape) would measure ~4x per doubling here."""
+        Measured ~0.71-0.87ms -> ~2.9-3.6ms across the methods, ratios
+        ~3.9-4.8 (~2.0-2.2x per doubling), gate 3.0x per doubling. A
+        per-list rescan of the id table (the quadratic shape) would
+        measure ~4x per doubling here. Load robustness
+        (tests/loop_harness.py): the ratio is load-independent, so the
+        cell passes on the first clean window over up to 3
+        (first_clean, samples=3)."""
         small_lists = _scored_lists(10_000)
         large_lists = _scored_lists(40_000)
 
@@ -1038,7 +1037,7 @@ class TestMinhashEngineScaling:
 # sentences by a binary-search pair into the sorted segmentation --
 # O((S + C) log(S + C)). The first cut scanned every chunk per sentence
 # and every sentence per chunk (O(S * C)): measured 802ms -> 6530ms for
-# a 3x input at document scale (8.1x; the finding's box measured the
+# a 3x input at document scale (8.1x; a second box measured the
 # same shape 355ms -> 2956ms, 8.3x).
 
 
@@ -1051,10 +1050,10 @@ class TestChunkQualityScanScaling:
     @pytest.mark.timing
     def test_the_sentence_chunk_sweep_stays_linear(self) -> None:
         """~19k -> ~58k chunks over ~0.9 -> ~2.7 MB (3x input), the
-        family's own output at the finding's document scale: the sweep
+        family's own output at document scale: the sweep
         is one boundary sort plus a binary-search pair per sentence and
         per chunk, so a 3x input measures ~3x (the old O(S*C) scans
-        measured 8.1x here, 355ms -> 2956ms on the finding's box). The
+        measured 8.1x here, 355ms -> 2956ms on a second box). The
         gate is this axis's own 3.5x-per-3x band -- a linear sweep sits
         ~10% under it on a quiet box while a quadratic's 8x+ blows
         through; the ratio is load-independent, so the cell passes on
