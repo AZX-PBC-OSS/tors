@@ -37,6 +37,22 @@ What this gate pins, oracle-derived literal by literal:
   ``Authorization: Bearer eyJ...`` keeps its frame, and ``cookie_headers``
   masks cookie values whole before ``oauth_tokens``, ``jwt_tokens``, conninfo,
   and ``secret_tokens``.
+- bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
+  ``Bearer ***``, covering the short and digit-free credentials
+  ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
+  a separate named rule (``log:auth_headers`` stays byte-for-byte pinned),
+  fused into ONE left-to-right pass with ``auth_headers``' arms when both are
+  selected. The grammar: the protocol rules' ``[A-Za-z0-9_]`` left anchor, an
+  ASCII case-insensitive ``Bearer`` scheme only, a horizontal-whitespace
+  separator, and an RFC 6750 §2.1 ``b64token`` value run ending at end of
+  text, whitespace, or a structural closer — never at ``:``. The run must
+  carry an ASCII letter and clear the strong shape (``len >= 6``, any scheme
+  case: a digit, one of ``_ . + / = ~``, or internal mixed case) or the
+  hyphenated shape (``len >= 8``, uppercase-``B`` scheme, a ``-`` flanked by
+  ASCII alphanumerics). A rejected candidate is non-consuming. Disclosed
+  tradeoffs: a sentence-initial ``Bearer non-transferable`` masks, while
+  lowercase prose (``bearer status-secret``) and a plain single word
+  (``Bearer secretword``) do not.
 - uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds: the
   shared and extended credential connection
   parameters, ONE pass under three names (the anchor grammars and key sets
@@ -59,7 +75,8 @@ What this gate pins, oracle-derived literal by literal:
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
 - canonical order: the rules apply the userinfo pass (in its widest mode
   when ``uri_userinfo_full`` is selected) -> pg_detail_lines ->
-  auth_headers -> cookie_headers -> oauth_tokens -> jwt_tokens ->
+  auth_headers (with the opt-in ``bare_bearer`` arm fused into that one
+  pass) -> cookie_headers -> oauth_tokens -> jwt_tokens ->
   presigned_url_sigs -> the
   conninfo pass -> the unified secret pass, each rule a whole pass before
   the next; the order is a
@@ -67,7 +84,7 @@ What this gate pins, oracle-derived literal by literal:
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (eleven rules); ``LOG_RULES_ALL``
-  adds ``pem_key_truncated`` and ``uri_userinfo_full``.
+  adds ``pem_key_truncated``, ``uri_userinfo_full``, and ``bare_bearer``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires in any round — including the ``***`` fixed points, where a rule
   fires but the spliced output equals the input: those return a fresh,
@@ -79,7 +96,8 @@ What this gate pins, oracle-derived literal by literal:
   chain is capped at the implementation's round budget and fails closed to
   ``***`` if a value is still changing when the cap is reached, so no
   caller ever reapplies the scrub or sees an intermediate redaction. The
-  per-round grammar and canonical order are unchanged.
+  fixed-point wrapper is distinct from the per-round grammar and canonical
+  pass order pinned above.
 """
 
 from __future__ import annotations
@@ -140,6 +158,7 @@ URI_USER_FULL = ["uri_userinfo_full"]
 URI_QUERY = ["uri_query_creds"]
 LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
+BARE_BEARER = ["bare_bearer"]
 COOKIE = ["cookie_headers"]
 OAUTH = ["oauth_tokens"]
 JWT = ["jwt_tokens"]
@@ -1022,6 +1041,154 @@ class TestAuthHeaders:
         assert reference_scrub_log_text(text, AUTH) == expected
 
 
+class TestBareBearer:
+    """The opt-in bare-Bearer rule: a token-shaped ``Bearer <token>`` value
+    masks as ``Bearer ***`` while ``log:auth_headers`` keeps its own
+    byte-for-byte contract, and the two arms run in one fused pass when both
+    are selected."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The strong shape (len >= 6, any scheme case): an ASCII digit,
+            # a non-hyphen token punctuation byte, or internal mixed case.
+            ("Bearer ab1234", "Bearer ***"),
+            ("bearer ab1234", "bearer ***"),
+            ("BEARER ab1234", "BEARER ***"),
+            ("Bearer abc.def", "Bearer ***"),
+            ("Bearer abc_def", "Bearer ***"),
+            ("Bearer abc+def", "Bearer ***"),
+            ("Bearer abc/def", "Bearer ***"),
+            ("Bearer abcde=", "Bearer ***"),
+            ("Bearer abcde==", "Bearer ***"),
+            ("Bearer abc~de", "Bearer ***"),
+            ("Bearer abCdef", "Bearer ***"),
+            # The hyphenated shape (len >= 8, uppercase-B scheme).
+            ("Bearer abcd-efg", "Bearer ***"),
+            ("Bearer status-secret", "Bearer ***"),
+            ("BEARER api-token", "BEARER ***"),
+            # Only the value masks; the frame and any structural closer stay.
+            ("curl -H 'Bearer status-secret'", "curl -H 'Bearer ***'"),
+            ("(Bearer ab1234)", "(Bearer ***)"),
+            ("Bearer ab1234, next", "Bearer ***, next"),
+        ],
+    )
+    def test_token_shaped_values_mask_to_the_frame(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, BARE_BEARER) == expected, text
+        # One-round fixed point: the masked output never re-fires.
+        assert scrub_log_text(expected, BARE_BEARER) == expected, text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Lowercase hyphenated prose: the hyphenated lane needs the
+            # uppercase-B scheme.
+            "bearer non-transferable",
+            "bearer co-signer",
+            "bearer status-secret",
+            "bearer abcd-efg",
+            # A plain single word carries no shape tell.
+            "Bearer secretword",
+            "bearer secretword",
+            # Below the strong floor, and below the hyphenated floor when the
+            # hyphen is the only tell.
+            "Bearer ab12",
+            "Bearer ab-cd",
+            # Digits and punctuation with no ASCII letter.
+            "Bearer 123456",
+            "Bearer 12-34-56-78",
+            "Bearer ...",
+            # Only `Bearer` opens this rule.
+            "Token ab1234",
+            "Basic ab1234",
+            # Horizontal whitespace only: a newline is not a separator.
+            "Bearer\nab1234",
+            # A non-clean `:` right boundary (a header frame, not a token).
+            "Bearer Authorization: Bearer short",
+            # No valid token run at all (the `***` fixed point included).
+            "Bearer ***",
+            "Bearer ",
+            "Bearer",
+            # Padding is trailing only, and the run before it is non-empty.
+            "Bearer ab=cd",
+            "Bearer =ab123",
+            # Hyphens that no alphanumeric pair flanks.
+            "Bearer -abcdefg",
+            "Bearer abcdefg-",
+            "Bearer ab--cdefg",
+            # The left anchor blocks a mid-word scheme.
+            "fooBearer ab1234",
+            "abBearer ab1234",
+            "_Bearer ab1234",
+        ],
+    )
+    def test_prose_and_malformed_candidates_are_identity(self, text: str) -> None:
+        assert scrub_log_text(text, BARE_BEARER) is text, text
+        assert reference_scrub_log_text(text, BARE_BEARER) == text, text
+
+    @pytest.mark.parametrize("closer", [",", ";", "'", '"', ")", "]", "}", ">"])
+    def test_every_structural_closer_is_a_clean_right_boundary(self, closer: str) -> None:
+        text = f"Bearer ab1234{closer}"
+
+        assert scrub_log_text(text, BARE_BEARER) == f"Bearer ***{closer}"
+
+    def test_a_rejected_candidate_never_consumes_a_later_credential(self) -> None:
+        for text, expected in (
+            (
+                "Bearer Authorization: Bearer ab1234",
+                "Bearer Authorization: Bearer ***",
+            ),
+            ("Bearer short Bearer ab1234", "Bearer short Bearer ***"),
+            ("Bearer a:b Bearer ab1234", "Bearer a:b Bearer ***"),
+        ):
+            assert scrub_log_text(text, BARE_BEARER) == expected, text
+            assert reference_scrub_log_text(text, BARE_BEARER) == expected, text
+
+    def test_the_auth_headers_contract_is_unchanged(self) -> None:
+        # The pinned rule keeps its own verdict on every value it always
+        # masked, and still spares what it always spared.
+        for text, expected in (
+            ("Authorization: Bearer short", "Authorization: Bearer ***"),
+            ("Authorization: Bearer status-secret", "Authorization: Bearer ***"),
+            ("Bearer a123456789012345", "Bearer ***"),
+            ("Bearer ab1234", "Bearer ab1234"),
+        ):
+            assert scrub_log_text(text, AUTH) == expected, text
+            assert reference_scrub_log_text(text, AUTH) == expected, text
+
+    def test_fused_with_auth_headers_in_one_pass(self) -> None:
+        text = "Authorization: Bearer short Bearer ab1234"
+        expected = "Authorization: Bearer *** Bearer ***"
+        for rules in (
+            ["auth_headers", "bare_bearer"],
+            ["bare_bearer", "auth_headers"],
+            ["auth_headers", "auth_headers", "bare_bearer"],
+        ):
+            assert scrub_log_text(text, rules) == expected, rules
+            assert reference_scrub_log_text(text, rules) == expected, rules
+        # `auth_headers` alone keeps leaving the short bare value alone.
+        assert scrub_log_text(text, AUTH) == "Authorization: Bearer *** Bearer ab1234"
+
+    def test_the_pass_runs_before_jwt_tokens(self) -> None:
+        # A padded JWT masks whole under `bare_bearer` (its `=` is token
+        # padding), while `jwt_tokens` alone stops before the `=`.
+        padded = f"Bearer {JWT_TOKEN}="
+        assert scrub_log_text(padded, JWT) == "Bearer ***="
+        assert scrub_log_text(padded, ["bare_bearer", "jwt_tokens"]) == "Bearer ***"
+        assert reference_scrub_log_text(padded, ["bare_bearer", "jwt_tokens"]) == (
+            "Bearer ***"
+        )
+
+    def test_the_rule_is_opt_in(self) -> None:
+        text = "Bearer status-secret"
+        assert scrub_log_text(text) is text
+        assert scrub_log_text(text, AUTH) is text
+        assert scrub_log_text(text, LOG_RULES_ALL) == "Bearer ***"
+        assert scrub_log_text(text, BARE_BEARER) == "Bearer ***"
+        assert "bare_bearer" not in LOG_RULES_DEFAULT
+        assert "bare_bearer" in LOG_RULES_ALL
+
+
 class TestCookieHeaders:
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -1614,6 +1781,7 @@ class TestDefaultRuleSet:
         assert LOG_RULES_ALL == LOG_RULES_DEFAULT + (
             "pem_key_truncated",
             "uri_userinfo_full",
+            "bare_bearer",
         )
 
     def test_the_default_chain_runs_every_default_rule(self) -> None:
@@ -2362,7 +2530,7 @@ class TestRulesParameter:
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
             "'secret_tokens', 'pem_key_truncated', "
-            "'uri_userinfo_full'), not \"uri_creds\""
+            "'uri_userinfo_full', 'bare_bearer'), not \"uri_creds\""
         )
 
     @pytest.mark.parametrize(

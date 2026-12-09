@@ -954,6 +954,46 @@ def test_builtin_uri_userinfo_full_masks_the_whole_userinfo_with_redactor_spans(
     assert narrow.scrub(text) == "https://token@h postgres://u:***@db/x"
 
 
+def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("bearer", "log:bare_bearer")])
+
+    text = "Bearer status-secret and Bearer ab1234"
+    masked = "Bearer *** and Bearer ***"
+    assert redactor.scrub(text) == masked
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["bare_bearer"])
+    report = redactor.scrub_report(text)
+    assert report["text"] == masked
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [
+        (7, 20),
+        (32, 38),
+    ]
+    # The prose the conservative `auth_headers` guard protects stays as it is,
+    # and so does an already-masked value.
+    for untouched in [
+        "bearer status-secret",
+        "Bearer secretword",
+        "Bearer Authorization: Bearer short",
+        "Bearer ***",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    # The two builtins compose exactly as the fused pass does.
+    fused = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    mixed = "Authorization: Bearer short Bearer ab1234"
+    assert fused.scrub(mixed) == "Authorization: Bearer *** Bearer ***"
+    assert fused.scrub(mixed) == tors.scrub_log_text(
+        mixed, ["auth_headers", "bare_bearer"]
+    )
+    # `log:auth_headers` keeps its own pinned verdict on the same text.
+    narrow = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
+    assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
+
+
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]

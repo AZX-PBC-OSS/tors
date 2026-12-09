@@ -1305,6 +1305,36 @@ test("a log:uri_userinfo_full builtin masks the whole userinfo with UTF-16 spans
   );
 });
 
+test("a log:bare_bearer builtin masks token-shaped values with UTF-16 spans", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("bearer", "log:bare_bearer")]),
+    (redactor) => {
+      // The opt-in rule covers the short and digit-free credentials the
+      // conservative `log:auth_headers` bare guard spares, and nothing else.
+      assert.equal(redactor.scrub("Bearer status-secret"), "Bearer ***");
+      assert.equal(redactor.scrub("Bearer ab1234"), "Bearer ***");
+      for (const untouched of [
+        "bearer status-secret",
+        "Bearer secretword",
+        "Bearer Authorization: Bearer short",
+      ]) {
+        assert.equal(redactor.scrub(untouched), untouched);
+        assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      // An astral scalar before the value: the span is two UTF-16 units wide,
+      // so a caller slicing with it recovers the token it replaced.
+      const text = "🔐 Bearer status-secret";
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "🔐 Bearer ***");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "status-secret");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

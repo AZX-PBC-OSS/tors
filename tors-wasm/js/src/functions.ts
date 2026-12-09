@@ -76,8 +76,8 @@ export type ControlMode = "c0" | "nonprintable";
  * Scrub the credential material an exception text carries.
  *
  * `rules` absent or `"default"` runs the high-precision default set; `"all"` adds
- * the opt-in truncated-PEM and full-userinfo lanes; an array selects exactly the
- * named rules.
+ * the opt-in truncated-PEM, full-userinfo, and bare-bearer lanes; an array
+ * selects exactly the named rules.
  *
  * One call returns the stable, fully redacted value: the core repeats the whole
  * rule chain until a round leaves the text unchanged (at most 32 rounds), failing

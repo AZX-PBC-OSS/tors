@@ -519,6 +519,7 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "https://token@host",
             "https://***@host",
         ),
+        ("bare_bearer", "Bearer status-secret", "Bearer ***"),
     ];
     for (name, text, expected) in cases {
         let selection = format!(r#"["{name}"]"#);
@@ -543,6 +544,23 @@ fn every_log_rule_name_selects_the_canonical_rule() {
         )
         .expect("default rules include cookie_headers"),
         "Set-Cookie: ***"
+    );
+    assert_eq!(
+        core::scrub_log_text("Bearer status-secret", None).expect("default rules"),
+        "Bearer status-secret",
+        "bare_bearer is opt-in"
+    );
+    assert_eq!(
+        core::scrub_log_text("Bearer status-secret", Some("all")).expect("all rules"),
+        "Bearer ***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer short Bearer ab1234",
+            Some(r#"["auth_headers","bare_bearer"]"#),
+        )
+        .expect("the fused auth-header pass"),
+        "Authorization: Bearer *** Bearer ***"
     );
     assert_eq!(
         core::scrub_log_text("cookie: chocolate chip", None).expect("prose stays untouched"),

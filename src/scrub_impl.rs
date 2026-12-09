@@ -4,7 +4,7 @@
 //! tracebacks before any of it reaches a log line, a span, or an
 //! exported attribute.
 //!
-//! Thirteen rules, one name each. Twelve are pinned to the documented
+//! Fourteen rules, one name each. Thirteen are pinned to the documented
 //! grammar (the reference implementation this module implements lives in
 //! `tests/reference.py` and is differentially enforced by
 //! `tests/test_scrub_log_text_parity.py`); `pem_key_truncated` is the opt-in
@@ -12,7 +12,8 @@
 //! `secret_impl`'s cited vendor grammars and splices each span to `***`.
 //! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
 //! the eleven high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
-//! two opt-in lanes, `pem_key_truncated` and `uri_userinfo_full`:
+//! three opt-in lanes, `pem_key_truncated`, `uri_userinfo_full`, and
+//! `bare_bearer`:
 //!
 //! * `uri_userinfo`: `scheme://user:password@host` →
 //!   `scheme://user:***@host`. Scheme and username preserved verbatim,
@@ -94,6 +95,33 @@
 //!   standalone it must also carry at least 16 bytes of value with an ASCII
 //!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
+//! * `bare_bearer` (opt-in): a token-shaped bare `Bearer` credential span
+//!   masks to `Bearer ***`, covering the short and digit-free credentials
+//!   `auth_headers`' conservative bare-scheme guard deliberately spares
+//!   (`Bearer status-secret`, `Bearer ab1234`). That guard is byte-for-byte
+//!   pinned and this rule is never a parameter of it: the wider shape is a
+//!   separate named rule, and the two arms fuse into ONE left-to-right pass
+//!   when both are selected (`auth_headers`' arms answer first at each
+//!   position, so a span it already claims keeps its pinned verdict). The
+//!   exact matching contract: the protocol rules' `[A-Za-z0-9_]` left
+//!   boundary; an ASCII case-insensitive `Bearer` scheme only (never
+//!   `Token`/`Basic`); a horizontal-whitespace separator only; and a value
+//!   run of RFC 6750 §2.1 `b64token` bytes (`[A-Za-z0-9._~+/-]+` plus its
+//!   trailing `=*` padding) ending at end of text, Python whitespace, or a
+//!   structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — NOT at
+//!   `:`, so `Bearer Authorization: Bearer short` and an already-masked
+//!   `Bearer ***` never fire. The run must carry an ASCII letter and clear
+//!   one of two shape guards: the STRONG shape (`len >= 6`, any scheme
+//!   case: an ASCII digit, non-hyphen token punctuation (`_ . + / = ~`), or
+//!   internal mixed case) or the HYPHENATED shape (`len >= 8`, scheme
+//!   starting with an uppercase `B`, a `-` flanked by ASCII alphanumerics on
+//!   both sides). A rejected candidate is non-consuming (the scan resumes
+//!   one byte later), so it can never swallow a later credential. The
+//!   guards' disclosed tradeoffs: a sentence-initial `Bearer
+//!   non-transferable` masks, while lowercase prose (`bearer status-secret`,
+//!   `bearer of bad news`) and a plain single word (`Bearer secretword`) do
+//!   not — the opt-in surface buys coverage of the token shapes downstream
+//!   telemetry scrubbers see at the price of some prose specificity.
 //! * `cookie_headers`: HTTP `Cookie` and `Set-Cookie` headers — raw,
 //!   JSON/repr quoted, escaped, or wrapper-quoted (`curl -H 'Cookie: …'`,
 //!   `Error('Cookie: …')`). Header name, optional quotes, and `[ \t]*:[ \t]*`
@@ -225,7 +253,8 @@
 //! Canonical order (the chain's own application order, not a caller
 //! choice): the userinfo pass (`uri_userinfo`, or the fused widest mode
 //! `uri_userinfo_full`), then `pg_detail_lines` (real pass, then escaped
-//! pass), then the protocol rules — `auth_headers`, `cookie_headers`,
+//! pass), then the protocol rules — `auth_headers` (fused with the opt-in
+//! `bare_bearer` arm when both are selected), `cookie_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their three names), then the unified secret
@@ -680,6 +709,9 @@ impl RuleSet {
     /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
     /// credentials.
     pub const AUTH_HEADERS: Self = Self(64);
+    /// Mask token-shaped bare `Bearer <token>` spans (opt-in: the wider
+    /// shape `auth_headers`' bare-scheme guard deliberately spares).
+    pub const BARE_BEARER: Self = Self(8192);
     /// Mask the OAuth credential parameters (`access_token`,
     /// `refresh_token`, `id_token`, `client_secret`, `client_assertion` and
     /// their camelCase spellings), backslash escapes included.
@@ -711,10 +743,14 @@ impl RuleSet {
             | Self::JWT_TOKENS.0
             | Self::PRESIGNED_URL_SIGS.0,
     );
-    /// `LOG_RULES_ALL`: the default plus the two opt-in lanes, the
-    /// truncated-PEM lane and the full-userinfo pass.
-    pub const ALL: Self =
-        Self(Self::DEFAULT.0 | Self::PEM_KEY_TRUNCATED.0 | Self::URI_USERINFO_FULL.0);
+    /// `LOG_RULES_ALL`: the default plus the three opt-in lanes, the
+    /// truncated-PEM, full-userinfo, and bare-bearer passes.
+    pub const ALL: Self = Self(
+        Self::DEFAULT.0
+            | Self::PEM_KEY_TRUNCATED.0
+            | Self::URI_USERINFO_FULL.0
+            | Self::BARE_BEARER.0,
+    );
 
     fn pg_detail_lines(self) -> bool {
         self.0 & Self::PG_DETAIL_LINES.0 != 0
@@ -746,6 +782,10 @@ impl RuleSet {
 
     fn auth_headers(self) -> bool {
         self.0 & Self::AUTH_HEADERS.0 != 0
+    }
+
+    fn bare_bearer(self) -> bool {
+        self.0 & Self::BARE_BEARER.0 != 0
     }
 
     fn cookie_headers(self) -> bool {
@@ -797,11 +837,12 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "secret_tokens",
 ];
 
-/// The `LOG_RULES_ALL` tuple: the default plus the two opt-in lanes, the
-/// truncated-PEM lane and the full-userinfo pass, appended after it so
+/// The `LOG_RULES_ALL` tuple: the default plus the three opt-in lanes, the
+/// truncated-PEM lane, the full-userinfo pass, and the bare-bearer pass,
+/// appended after it so
 /// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
 /// tuple.
-pub const LOG_RULES_ALL_NAMES: [&str; 13] = [
+pub const LOG_RULES_ALL_NAMES: [&str; 14] = [
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
@@ -815,6 +856,7 @@ pub const LOG_RULES_ALL_NAMES: [&str; 13] = [
     "secret_tokens",
     "pem_key_truncated",
     "uri_userinfo_full",
+    "bare_bearer",
 ];
 
 impl std::ops::BitOrAssign for RuleSet {
@@ -1492,30 +1534,154 @@ fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
     guarded.then_some((start, end))
 }
 
+/// One left-to-right walk collecting the value spans `span_at` accepts, in
+/// order: the walk every value-preserving rule pass shares, so the two
+/// cursor rules live in exactly one place — a rejected candidate is
+/// non-consuming (the scan resumes one byte later, never swallowing a later
+/// credential), and an accepted span resumes at its end (no pass rescans a
+/// span it already reported).
+fn value_spans(
+    text: &str,
+    span_at: impl Fn(usize) -> Option<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let Some((start, end)) = span_at(pos) else {
+            pos += 1;
+            continue;
+        };
+        spans.push((start, end));
+        pos = end;
+    }
+    spans
+}
+
 /// Mask `Authorization` header credentials and standalone
 /// `Bearer`/`Token`/`Basic` credentials. One pass; only the value is
 /// replaced, so `Authorization: Bearer <jwt>` becomes
 /// `Authorization: Bearer ***` (which is also why this rule must run
 /// BEFORE `jwt_tokens`).
 fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut edits: Vec<(usize, usize)> = Vec::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some((start, end)) =
-            auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
-        else {
-            pos += 1;
-            continue;
-        };
-        edits.push((start, end));
-        pos = end;
-    }
-    edits
+    value_spans(text, |pos| {
+        auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
+    })
 }
 
 fn mask_auth_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_auth_headers_edits(text), "***")
+}
+
+/// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
+/// `ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`.
+fn is_b64token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+}
+
+/// The clean right boundary a `bare_bearer` token run must end at: end of
+/// text, Python whitespace, or a structural closer. Deliberately NOT `:` — a
+/// run that continues into a header frame (`Bearer Authorization: Bearer
+/// short`) is prose, and a masked `Bearer ***` fixed point must not re-fire.
+/// `end` is a char boundary by construction: the caller's byte walk only ever
+/// steps over ASCII `b64token` bytes, so it stops on an ASCII byte, on the
+/// lead byte of a multi-byte char, or at end of text.
+fn is_bare_bearer_right_boundary(text: &str, end: usize) -> bool {
+    match text[end..].chars().next() {
+        None => true,
+        Some(c) => {
+            is_python_space(c) || matches!(c, ',' | ';' | '\'' | '"' | ')' | ']' | '}' | '>')
+        }
+    }
+}
+
+/// The shortest token the `bare_bearer` STRONG shape accepts: below it the
+/// rule would mask ordinary words.
+const BARE_BEARER_MIN_STRONG_BYTES: usize = 6;
+
+/// The shortest token the `bare_bearer` HYPHENATED shape accepts. Longer
+/// than the strong floor because `a-b`-shaped prose ("co-signer",
+/// "non-transferable") is common, so the hyphen only earns its keep on
+/// longer hyphenated identifiers.
+const BARE_BEARER_MIN_HYPHENATED_BYTES: usize = 8;
+
+/// Whether the token carries both cases past its first byte: a capitalised
+/// opening letter is ordinary prose ("Bearer Non-transferable"), while a
+/// case switch inside the token is the base64/identifier tell.
+fn has_internal_mixed_case(token: &[u8]) -> bool {
+    let tail = &token[1..];
+    tail.iter().any(u8::is_ascii_lowercase) && tail.iter().any(u8::is_ascii_uppercase)
+}
+
+/// Whether a `bare_bearer` token candidate is credential-shaped: it must
+/// carry an ASCII letter and clear one of the two shape guards. See the
+/// module docs for the exact grammar and the prose tradeoffs each guard
+/// makes.
+fn is_bare_bearer_token(token: &[u8], upper_b_scheme: bool) -> bool {
+    if !token.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let strong = token.len() >= BARE_BEARER_MIN_STRONG_BYTES
+        && (token.iter().any(u8::is_ascii_digit)
+            || token
+                .iter()
+                .any(|b| matches!(b, b'_' | b'.' | b'+' | b'/' | b'=' | b'~'))
+            || has_internal_mixed_case(token));
+    let hyphenated = upper_b_scheme
+        && token.len() >= BARE_BEARER_MIN_HYPHENATED_BYTES
+        && token
+            .windows(3)
+            .any(|w| w[1] == b'-' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric());
+    strong || hyphenated
+}
+
+/// The `bare_bearer` value span at `pos`, or `None`: a token-shaped bare
+/// `Bearer <token>` run (the exact matching contract is in the module docs).
+fn bare_bearer_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+    const SCHEME: &[u8] = b"Bearer";
+    let bytes = text.as_bytes();
+    if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let scheme_end = starts_with_re_ci(text, pos, SCHEME)?;
+    if !matches!(bytes.get(scheme_end), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let start = skip_hspace(bytes, scheme_end);
+    let mut end = start;
+    while bytes.get(end).is_some_and(|b| is_b64token_byte(*b)) {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    while bytes.get(end) == Some(&b'=') {
+        end += 1;
+    }
+    if !is_bare_bearer_right_boundary(text, end) {
+        return None;
+    }
+    is_bare_bearer_token(&bytes[start..end], bytes[pos] == b'B').then_some((start, end))
+}
+
+fn mask_bare_bearer_edits(text: &str) -> Vec<(usize, usize)> {
+    value_spans(text, |pos| bare_bearer_value(text, pos))
+}
+
+fn mask_bare_bearer(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_bare_bearer_edits(text), "***")
+}
+
+/// The fused `auth_headers` + `bare_bearer` pass: ONE left-to-right walk, so
+/// a selection naming both never scans the text twice and the two grammars
+/// cannot disagree about a span both claim (`auth_headers`' arms answer
+/// first at each position, keeping their byte-for-byte pinned verdict).
+fn mask_auth_bearer(text: &str) -> Cow<'_, str> {
+    let spans = value_spans(text, |pos| {
+        auth_header_value(text, pos)
+            .or_else(|| bare_scheme_value(text, pos))
+            .or_else(|| bare_bearer_value(text, pos))
+    });
+    splice_edits(text, &spans, "***")
 }
 
 /// The HTTP cookie header names, longest first (matched ASCII
@@ -2413,8 +2579,9 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// selected, since it subsumes `uri_userinfo`), the DETAIL rule's two
 /// passes, then the protocol rules (`auth_headers` before `jwt_tokens`, so an
 /// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
-/// whole; `oauth_tokens` before the conninfo/signature passes, whose
-/// anchors it would otherwise compete with), the signature rule, the
+/// whole, its scan fused with the opt-in `bare_bearer` arm; `oauth_tokens`
+/// before the conninfo/signature passes, whose anchors it would otherwise
+/// compete with), the signature rule, the
 /// combined conninfo pass, and LAST the unified secret-token pass (the
 /// `secret_impl` high-precision grammars plus, when selected, the fused
 /// truncated-PEM lane — one scan over the union). Each pass runs over the
@@ -2440,8 +2607,14 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
-    if rules.auth_headers() {
-        run_pass(&mut owned, text, mask_auth_headers);
+    // One auth-header pass, the opt-in `bare_bearer` arm fused into it when
+    // both are selected: the arms answer in one left-to-right walk, so the
+    // two rules cannot mask the same span twice or disagree about it.
+    match (rules.auth_headers(), rules.bare_bearer()) {
+        (true, true) => run_pass(&mut owned, text, mask_auth_bearer),
+        (true, false) => run_pass(&mut owned, text, mask_auth_headers),
+        (false, true) => run_pass(&mut owned, text, mask_bare_bearer),
+        (false, false) => {}
     }
     if rules.cookie_headers() {
         run_pass(&mut owned, text, mask_cookie_headers);
@@ -2507,13 +2680,14 @@ pub enum LogRule {
     SecretTokens,
     PemKeyTruncated,
     UriUserinfoFull,
+    BareBearer,
 }
 
 impl LogRule {
     /// Every rule, in name order: the index-aligned twin of
     /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
     /// published tuple.
-    pub const ALL: [LogRule; 13] = [
+    pub const ALL: [LogRule; 14] = [
         LogRule::UriUserinfo,
         LogRule::PgDetailLines,
         LogRule::AuthHeaders,
@@ -2527,6 +2701,7 @@ impl LogRule {
         LogRule::SecretTokens,
         LogRule::PemKeyTruncated,
         LogRule::UriUserinfoFull,
+        LogRule::BareBearer,
     ];
 
     /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
@@ -2554,6 +2729,7 @@ impl LogRule {
             Self::LibpqConninfoCreds => RuleSet::LIBPQ_CONNINFO_CREDS,
             Self::SecretTokens => RuleSet::SECRET_TOKENS,
             Self::PemKeyTruncated => RuleSet::PEM_KEY_TRUNCATED,
+            Self::BareBearer => RuleSet::BARE_BEARER,
         }
     }
 
@@ -2589,6 +2765,7 @@ impl LogRule {
             Self::UriUserinfo => mask_uri_userinfo_edits(text),
             Self::UriUserinfoFull => mask_uri_userinfo_full_edits(text),
             Self::AuthHeaders => mask_auth_headers_edits(text),
+            Self::BareBearer => mask_bare_bearer_edits(text),
             Self::CookieHeaders => mask_cookie_headers_edits(text),
             Self::OauthTokens => mask_oauth_tokens_edits(text),
             Self::JwtTokens => mask_jwt_tokens_edits(text),
@@ -2689,6 +2866,7 @@ mod tests {
             RuleSet::SECRET_TOKENS,
             RuleSet::PEM_KEY_TRUNCATED,
             RuleSet::URI_USERINFO_FULL,
+            RuleSet::BARE_BEARER,
         ];
         assert_eq!(singles.len(), LogRule::ALL.len());
         for (index, rule) in singles.iter().enumerate() {
@@ -3902,6 +4080,7 @@ mod tests {
             RuleSet::LIBPQ_CONNINFO_CREDS,
             RuleSet::SECRET_TOKENS,
             RuleSet::PEM_KEY_TRUNCATED,
+            RuleSet::BARE_BEARER,
         ] {
             assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
         }
@@ -3942,7 +4121,7 @@ mod tests {
     #[test]
     fn the_rule_presets_select_the_documented_sets() {
         // The default is exactly the eleven high-precision bits; ALL adds the
-        // two opt-in lanes and nothing else.
+        // three opt-in lanes and nothing else.
         let default_bits = RuleSet::URI_USERINFO.0
             | RuleSet::PG_DETAIL_LINES.0
             | RuleSet::AUTH_HEADERS.0
@@ -3957,14 +4136,17 @@ mod tests {
         assert_eq!(RuleSet::DEFAULT.0, default_bits);
         assert_eq!(
             RuleSet::ALL.0,
-            default_bits | RuleSet::PEM_KEY_TRUNCATED.0 | RuleSet::URI_USERINFO_FULL.0
+            default_bits
+                | RuleSet::PEM_KEY_TRUNCATED.0
+                | RuleSet::URI_USERINFO_FULL.0
+                | RuleSet::BARE_BEARER.0
         );
         assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 11);
-        assert_eq!(LOG_RULES_ALL_NAMES.len(), 13);
+        assert_eq!(LOG_RULES_ALL_NAMES.len(), 14);
         assert_eq!(LOG_RULES_ALL_NAMES[..11], LOG_RULES_DEFAULT_NAMES);
         assert_eq!(
             LOG_RULES_ALL_NAMES[11..],
-            ["pem_key_truncated", "uri_userinfo_full"],
+            ["pem_key_truncated", "uri_userinfo_full", "bare_bearer"],
             "the opt-in lanes are appended last"
         );
         for name in LOG_RULES_ALL_NAMES {
@@ -4261,6 +4443,160 @@ mod tests {
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn bare_bearer_masks_the_strong_and_hyphenated_shapes() {
+        for (text, want) in [
+            // The strong shape (len >= 6, any scheme case): an ASCII digit.
+            ("Bearer ab1234", "Bearer ***"),
+            ("bearer ab1234", "bearer ***"),
+            ("BEARER ab1234", "BEARER ***"),
+            // ... a non-hyphen token punctuation byte.
+            ("Bearer abc.def", "Bearer ***"),
+            ("Bearer abc_def", "Bearer ***"),
+            ("Bearer abc+def", "Bearer ***"),
+            ("Bearer abc/def", "Bearer ***"),
+            ("Bearer abcde=", "Bearer ***"),
+            ("Bearer abc~de", "Bearer ***"),
+            // ... or internal mixed case.
+            ("Bearer abCdef", "Bearer ***"),
+            // The hyphenated shape (len >= 8, uppercase-B scheme).
+            ("Bearer status-secret", "Bearer ***"),
+            ("BEARER api-token", "BEARER ***"),
+            // Only the token span masks; the frame and a structural closer stay.
+            ("curl -H 'Bearer status-secret'", "curl -H 'Bearer ***'"),
+            ("(Bearer ab1234)", "(Bearer ***)"),
+            ("Bearer ab1234, next", "Bearer ***, next"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::BARE_BEARER), want, "{text:?}");
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::BARE_BEARER),
+                want,
+                "{text:?} is a one-round value"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bearer_leaves_prose_and_malformed_candidates_alone() {
+        for text in [
+            // Lowercase hyphenated prose: the hyphenated shape needs the
+            // uppercase-B scheme, so financial prose keeps its words.
+            "bearer non-transferable",
+            "bearer co-signer",
+            "bearer status-secret",
+            // A plain single word carries no shape tell.
+            "Bearer secretword",
+            "bearer secretword",
+            // Below the strong floor, and below the hyphenated floor when the
+            // hyphen is the only tell.
+            "Bearer ab12",
+            "Bearer ab-cd",
+            // Digits and punctuation with no ASCII letter.
+            "Bearer 123456",
+            "Bearer 12-34-56-78",
+            "Bearer ...",
+            // Only `Bearer` opens this rule.
+            "Token ab1234",
+            "Basic ab1234",
+            // Horizontal whitespace only: a newline is not a separator.
+            "Bearer\nab1234",
+            // A non-clean `:` right boundary (a header frame, not a token).
+            "Bearer Authorization: Bearer short",
+            // No valid token run at all (the `***` fixed point included).
+            "Bearer ***",
+            "Bearer ",
+            "Bearer",
+            // Hyphens that no alphanumeric pair flanks.
+            "Bearer -abcdefg",
+            "Bearer abcdefg-",
+            "Bearer ab--cdefg",
+            // The left anchor blocks a mid-word scheme.
+            "fooBearer ab1234",
+            "abBearer ab1234",
+            "_Bearer ab1234",
+        ] {
+            assert!(
+                matches!(scrub_log_text(text, RuleSet::BARE_BEARER), Cow::Borrowed(_)),
+                "expected identity borrow for {text:?}"
+            );
+            assert!(
+                LogRule::BareBearer.spans(text).is_empty(),
+                "expected no spans for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_bare_bearer_candidate_never_consumes_a_later_credential() {
+        for (text, want) in [
+            (
+                "Bearer Authorization: Bearer ab1234",
+                "Bearer Authorization: Bearer ***",
+            ),
+            ("Bearer short Bearer ab1234", "Bearer short Bearer ***"),
+            ("Bearer a:b Bearer ab1234", "Bearer a:b Bearer ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::BARE_BEARER), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bare_bearer_fuses_into_the_auth_headers_pass_before_jwt_tokens() {
+        // One pass, both rules: the header's own verdict masks the short
+        // value it always masked, and the arm masks the token it would not.
+        let text = "Authorization: Bearer short Bearer ab1234";
+        assert_eq!(
+            scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER),
+            "Authorization: Bearer *** Bearer ***"
+        );
+        assert_eq!(
+            LogRule::AuthHeaders.spans(text),
+            vec![(22, 27)],
+            "the header arm keeps its pinned span"
+        );
+        // The pass runs before `jwt_tokens`: a padded JWT masks whole under
+        // `bare_bearer`, while `jwt_tokens` alone would stop before its `=`.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+        let padded = format!("Bearer {jwt}=");
+        assert_eq!(scrub(&padded, RuleSet::JWT_TOKENS), "Bearer ***=");
+        assert_eq!(
+            scrub(&padded, RuleSet::BARE_BEARER | RuleSet::JWT_TOKENS),
+            "Bearer ***"
+        );
+        // The fused output stays an `auth_headers` fixed point, and the
+        // standalone rule's spans agree with its own chain lane.
+        for text in [
+            "Authorization: Bearer short Bearer ab1234",
+            "Bearer a:b Bearer status-secret",
+            "Bearer ab1234 Authorization: Bearer abc.def",
+        ] {
+            let fused = scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER);
+            assert_eq!(
+                scrub(&fused, RuleSet::AUTH_HEADERS),
+                fused,
+                "{text:?}: the fused output is an `auth_headers` fixed point"
+            );
+            assert_eq!(
+                splice_edits(text, &LogRule::BareBearer.spans(text), "***"),
+                scrub(text, RuleSet::BARE_BEARER),
+                "{text:?}: `LogRule::BareBearer` agrees with its own lane"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bearer_is_opt_in() {
+        let text = "Bearer status-secret";
+        assert!(matches!(
+            scrub_log_text(text, RuleSet::DEFAULT),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(scrub(text, RuleSet::ALL), "Bearer ***");
+        assert_eq!(scrub(text, RuleSet::BARE_BEARER), "Bearer ***");
+        assert!(!RuleSet::DEFAULT.bare_bearer());
+        assert!(RuleSet::ALL.bare_bearer());
     }
 
     #[test]

@@ -2,9 +2,10 @@
 
 The oracle is this repo's own pure-Python reference
 (``tests/reference.py::reference_scrub_log_text``): the compiled regexes
-quoted below define the regex-backed rules (paired with ``_auth_headers_mask``'s
-bare-scheme guards), while ``cookie_headers`` (``_cookie_headers_mask``) and
-``secret_tokens`` / ``pem_key_truncated`` (``_secret_tokens_mask``) are
+quoted below define the regex-backed rules (paired with the fused
+``_auth_bearer_mask``'s bare-scheme guards), while ``cookie_headers``
+(``_cookie_headers_mask``) and ``secret_tokens`` / ``pem_key_truncated``
+(``_secret_tokens_mask``) are
 hand-rolled pure-Python reference scanners in ``tests/reference.py`` — the
 extension is pinned against them exactly (
 
@@ -85,8 +86,14 @@ the current text. ``auth_headers`` runs BEFORE ``cookie_headers`` and
 whole, and its bare arm pairs the quoted pattern with value guards: a
 standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
-``reference_scrub_log_text`` applies in ``_auth_headers_mask`` (the same
-pairing discipline ``secret_tokens`` below carries); the
+``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
+pairing discipline ``secret_tokens`` below carries). The opt-in
+``bare_bearer`` name rides that same pass: one left-to-right scan whose
+``auth_headers`` arms answer first and whose bare arm then masks a
+token-shaped ``Bearer <token>`` run (RFC 6750 §2.1 ``b64token``, clean right
+boundary — never ``:`` — and the strong ``len >= 6`` or uppercase-``B``
+hyphenated ``len >= 8`` shape guard), so the two grammars cannot disagree
+about a span both would claim; the
 conninfo pass is ONE pass under THREE names
 (``uri_query_creds`` selects the ``[?&]`` anchor grammar over the six
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
@@ -303,14 +310,17 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
     ("auth+jwt", ["auth_headers", "jwt_tokens"]),
     ("auth+cookie", ["auth_headers", "cookie_headers"]),
+    # The fused auth-header pass: both arms in one left-to-right walk.
+    ("auth+bare_bearer", ["auth_headers", "bare_bearer"]),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
     ("uri_userinfo_full", ["uri_userinfo_full"]),
     ("userinfo+userinfo_full", ["uri_userinfo", "uri_userinfo_full"]),
     ("pg+userinfo_full", ["pg_detail_lines", "uri_userinfo_full"]),
-    # The published `tors.LOG_RULES_ALL` preset (every name, both opt-in lanes
-    # included): the selection that ships as `"all"` in both bindings.
+    ("bare_bearer", ["bare_bearer"]),
+    # The published `tors.LOG_RULES_ALL` preset (every name, the three opt-in
+    # lanes included): the selection that ships as `"all"` in both bindings.
     ("all-preset", list(tors.LOG_RULES_ALL)),
 ]
 
@@ -404,6 +414,7 @@ class TestQuotedPin:
             "secret_tokens",
             "pem_key_truncated",
             "uri_userinfo_full",
+            "bare_bearer",
         )
 
     def test_the_published_preset_is_the_reference_tuple(self) -> None:
@@ -901,6 +912,42 @@ _CORPUS: list[str] = [
     "Bearer a123456789012345",
     "Token ghp_0123456789abcdef",
     "Basic dXNlcjpwYXNzMTIzNDU2",
+    # The opt-in bare-Bearer rule: the strong and hyphenated shapes, the
+    # prose it deliberately spares, the non-clean `:` boundary, the
+    # non-consuming rejection, and the fused pass with `auth_headers`.
+    "Bearer status-secret",
+    "BEARER api-token",
+    "Bearer ab1234",
+    "bearer ab1234",
+    "Bearer abc.def",
+    "Bearer abCdef",
+    "Bearer abCdef=",
+    "Bearer secretword",
+    "bearer non-transferable",
+    "bearer co-signer",
+    "bearer status-secret",
+    "Bearer Authorization: Bearer ab1234",
+    "Bearer short Bearer ab1234",
+    "Bearer a:b Bearer ab1234",
+    "Bearer ***",
+    "fooBearer ab1234",
+    "Bearer abcdefg-",
+    "curl -H 'Bearer status-secret'",
+    "Authorization: Bearer short Bearer ab1234",
+    "Authorization: Bearer status-secret",
+    # The classification seam at the value's right boundary and the left
+    # anchor: Python whitespace (NBSP, U+001C) ends a run cleanly, a
+    # zero-width space does not, and a non-ASCII prefix is not an ASCII word
+    # byte on either side.
+    "Bearer ab1234\u00a0",
+    "Bearer ab1234\u001c",
+    "Bearer ab1234\u200b",
+    "Bearer ab1234\u093e",
+    "\u24b6Bearer ab1234",
+    "éBearer ab1234",
+    # The separator is `[ \t]+` only: a Unicode space there is not the rule's
+    # grammar, while it does end a token run on the value side.
+    "Bearer\u00a0ab1234",
     "basic\tdXNlcjpwYXNzMTIzNDU2",
     "Bearer " + "é" * 8 + "0",
     "Bearer " + "é" * 7 + "0",
@@ -1212,6 +1259,57 @@ def _bare_auth_grid() -> list[str]:
     ]
 
 
+# The bare-Bearer neighborhoods: the left-anchor seams, every scheme case the
+# two shape lanes distinguish, the strong and hyphenated shapes with their
+# near misses, and the right-boundary candidates. The shape guards are the one
+# place the rule's pattern alone is not the whole rule, so they are crossed
+# here rather than left to the hypothesis alphabets, which cannot spell a
+# scheme.
+_BARE_BEARER_GRID_PREFIX = ["", " ", "-", "0", "\u093e"]
+_BARE_BEARER_GRID_SCHEME = ["Bearer", "bearer", "BEARER", "bEaReR"]
+_BARE_BEARER_GRID_TOKEN = [
+    "ab1234",  # strong: a digit, at the 6-byte floor
+    "ab123",  # 5 bytes: below the strong floor
+    "abc.def",  # strong: token punctuation
+    "abCdef",  # strong: internal mixed case
+    "ABcdef",  # strong: internal mixed case, uppercase opening
+    "Abcdef",  # no tell: a capitalised word
+    "secretword",  # no tell: a plain word
+    "status-secret",  # hyphenated
+    "api-token",  # hyphenated
+    "ab-cd",  # 5 bytes: below the hyphenated floor
+    "-abcdefg",  # unflanked leading hyphen
+    "abcdefg-",  # unflanked trailing hyphen
+    "123456",  # letterless digits
+    "====",  # letterless padding
+]
+_BARE_BEARER_GRID_TAIL = ["", " ", ":", ",", "."]
+
+
+def _bare_bearer_grid() -> list[str]:
+    out = [
+        f"{prefix}{scheme} {token}{tail}"
+        for prefix, scheme, token, tail in itertools.product(
+            _BARE_BEARER_GRID_PREFIX,
+            _BARE_BEARER_GRID_SCHEME,
+            _BARE_BEARER_GRID_TOKEN,
+            _BARE_BEARER_GRID_TAIL,
+        )
+    ]
+    # The separator seam and the value-run edges the single-space grid cannot
+    # spell: tabs (a separator), a newline (not one), `=` padding, and a
+    # value run that continues into a header frame.
+    out.extend(
+        f"{scheme}{sep}{token}"
+        for scheme, sep, token in itertools.product(
+            _BARE_BEARER_GRID_SCHEME,
+            ["\t", " \t", "\n"],
+            ["ab1234", "ab1234=", "Authorization: Bearer ab1234", "ab1234***"],
+        )
+    )
+    return out
+
+
 # --- the needle-chain lane: K escaped DETAIL needles sharing one line ------------------
 #
 # The escaped pass's line state (line end, line start, trailing-ws start) is
@@ -1282,6 +1380,7 @@ _CORPUS_CASES: list[str] = (
     + _escaped_grid()
     + _param_grid()
     + _bare_auth_grid()
+    + _bare_bearer_grid()
     + _needle_chain_cases()
     + _userinfo_fail_cases()
     + [scrub_corpus(1024), scrub_corpus(100 * 1024), scrub_corpus(1024 * 1024)]
@@ -1292,8 +1391,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 13_217
-_RULE_LANE_COUNT = 24  # 13,217 x 24 = 317,208 (lane, text) pairs
+_CORPUS_CASE_COUNT = 14_692
+_RULE_LANE_COUNT = 26  # 14,692 x 26 = 381,992 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1437,6 +1536,43 @@ _DETAIL_PIECES = st.lists(
     min_size=0,
     max_size=24,
 )
+_BARE_BEARER_PIECES = st.lists(
+    st.sampled_from(
+        [
+            "Bearer",
+            "bearer",
+            "BEARER",
+            "Bearer ",
+            "Bearer\t",
+            "Bearer\n",
+            "baby",
+            "ab1234",
+            "ab123",
+            "abc.def",
+            "abcde=",
+            "abCdef",
+            "secretword",
+            "status-secret",
+            "co-signer",
+            "-abcdefg",
+            "abcdefg-",
+            "ab--cdefg",
+            "123456",
+            "***",
+            "=",
+            ":",
+            ",",
+            "'",
+            ")",
+            " ",
+            "\t",
+            "\n",
+            "\u093e",
+        ]
+    ),
+    min_size=0,
+    max_size=16,
+)
 _FULL_UNICODE = st.text(
     alphabet=st.characters(max_codepoint=0x10FFFF, exclude_categories=("Cs",)),
     max_size=48,
@@ -1497,6 +1633,24 @@ class TestHypothesisDifferential:
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
+
+    @given(_BARE_BEARER_PIECES)
+    @settings(max_examples=250, deadline=None)
+    def test_bare_bearer_piece_composite_alphabet(self, pieces: list[str]) -> None:
+        # Pieces, not chars: the bare-Bearer grammar needs a scheme, a
+        # separator, and a token run in sequence, and the divergence class is
+        # the shape/boundary decision at each candidate, so the inputs are
+        # assembled from the real shapes (both shape lanes, their near misses,
+        # the boundary candidates, and the non-consuming rejection runs).
+        text = "".join(pieces)
+        for rules in (
+            ["bare_bearer"],
+            ["auth_headers", "bare_bearer"],
+            ["bare_bearer", "jwt_tokens"],
+        ):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
+        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)
@@ -1723,6 +1877,8 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         ("auth_headers", "Bearer "),
         ("auth_headers", "Token "),
         ("auth_headers", "Basic "),
+        ("bare_bearer", "Bearer a:b "),
+        ("bare_bearer", "bearer _ "),
         ("cookie_headers", "Cookie: "),
         ("cookie_headers", "Set-Cookie: chocolate "),
         ("cookie_headers", "Cookie: a"),
@@ -1738,6 +1894,8 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         "bearer-flood",
         "token-flood",
         "basic-flood",
+        "bare-bearer-boundary-flood",
+        "bare-bearer-shape-flood",
         "cookie-empty-flood",
         "set-cookie-prose-flood",
         "cookie-no-eq-flood",

@@ -118,6 +118,15 @@ test("scrubLogText converges in one call for a single named rule", () => {
     [["uri_userinfo_full"], "postgres://user:pass@host/db", "postgres://***@host/db"],
     [["uri_userinfo_full"], "https://@host", "https://@host"],
     [["uri_userinfo_full"], "https://:@host", "https://:@host"],
+    [["bare_bearer"], "Bearer status-secret", "Bearer ***"],
+    [["bare_bearer"], "BEARER api-token", "BEARER ***"],
+    [["bare_bearer"], "bearer status-secret", "bearer status-secret"],
+    [["bare_bearer"], "Bearer secretword", "Bearer secretword"],
+    [
+      ["auth_headers", "bare_bearer"],
+      "Authorization: Bearer short Bearer ab1234",
+      "Authorization: Bearer *** Bearer ***",
+    ],
     [
       ["uri_userinfo", "uri_userinfo_full"],
       "https://token@h postgres://u:pw@db",
@@ -174,11 +183,13 @@ test("the log preset constants select what the module selects", () => {
   assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /sid=abc/);
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /wJalrXUtnFEMI/);
-  // Both opt-in lanes are selected by `all` and by the constant, never by default:
-  // an unterminated PEM header and a passwordless authority.
+  // The opt-in lanes are selected by `all` and by the constant, never by default:
+  // an unterminated PEM header, a passwordless authority, and a token-shaped
+  // bare bearer credential the conservative `auth_headers` guard spares.
   for (const text of [
     "-----BEGIN RSA PRIVATE KEY-----\nMII",
     "https://token@host",
+    "Bearer status-secret",
   ]) {
     assert.equal(scrubLogText(text, LOG_RULES_DEFAULT), text);
     assert.equal(scrubLogText(text, LOG_RULES_ALL), scrubLogText(text, "all"));

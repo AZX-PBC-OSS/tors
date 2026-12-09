@@ -327,8 +327,14 @@ def scrub_secrets_report(
 # uri_userinfo_full is selected: the WHOLE userinfo segment masks
 # (scheme://***@host), so passwordless scheme://token@host authorities mask
 # too, and selecting uri_userinfo alongside it changes nothing (one fused
-# pass). LOG_RULES_ALL adds the opt-in pem_key_truncated and
-# uri_userinfo_full lanes. [] is the
+# pass). The auth-header scan runs one left-to-right pass over its own two
+# arms plus, when the opt-in bare_bearer rule is selected, a token-shaped
+# bare Bearer <token> arm (a bare Bearer whose value is not a header frame:
+# RFC 6750 b64token run, clean right boundary, and a strong or hyphenated
+# shape guard) -- so a short or digit-free bearer credential masks as
+# Bearer *** without touching log:auth_headers' pinned contract. LOG_RULES_ALL
+# adds the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
+# lanes. [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
 # the accepted set. SECURITY POLICY: the
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
@@ -356,7 +362,8 @@ def scrub_log_text(
 
 # The `scrub_log_text` rule presets, in published name order: the exact
 # membership `rules=None` (= LOG_RULES_DEFAULT) and the opt-in
-# `pem_key_truncated` / `uri_userinfo_full` lanes (= LOG_RULES_ALL) select.
+# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` lanes
+# (= LOG_RULES_ALL) select.
 # Passing a preset tuple back as `rules=` selects the same set.
 LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 LOG_RULES_ALL: tuple[LogRuleName, ...]

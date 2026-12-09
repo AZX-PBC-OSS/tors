@@ -67,6 +67,7 @@ void mappedCompiled;
 const rules: readonly RuleSpec[] = [
   Rule.builtin("jwt", "log:jwt_tokens", { stage: 2 }),
   Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+  Rule.builtin("bearer", "log:bare_bearer"),
   Rule.prefix("sk", ["sk-"], { minTail: 4, replace: Replace.maskCapture() }),
   Rule.segment("marker", [Seg.literal("abc"), Seg.run("hex", { min: 8 })]),
   Rule.context(
@@ -104,6 +105,7 @@ export function scrubWithHandles(): readonly string[] {
   void scrubLogText("text", null);
   void scrubLogText("text", "all");
   void scrubLogText("text", ["uri_userinfo_full"]);
+  void scrubLogText("text", ["bare_bearer"]);
   void scrubSecrets("text", null, null);
   void scrubSecretsReport("text", null, null);
   void scrubPii("text", null, null, null);
