@@ -256,7 +256,7 @@
 //!   the `***`.
 //!
 //! Canonical order (the chain's own application order, not a caller
-//! choice): the userinfo pass (`uri_userinfo`, or the fused widest mode
+//! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
 //! `uri_userinfo_full`), then `pg_detail_lines` (real pass, then escaped
 //! pass), then the protocol rules — `auth_headers` (combined with the opt-in
 //! `bare_bearer` scan by overlap union when both are selected), `cookie_headers`,
@@ -842,9 +842,9 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "secret_tokens",
 ];
 
-/// The `LOG_RULES_ALL` tuple: the default plus the three opt-in lanes, the
-/// truncated-PEM lane, the full-userinfo pass, and the bare-bearer pass,
-/// appended after it so
+/// The `LOG_RULES_ALL` tuple: the default rules plus the opt-in
+/// `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer` lanes,
+/// appended after them so
 /// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
 /// tuple.
 pub const LOG_RULES_ALL_NAMES: [&str; 14] = [
@@ -1540,11 +1540,11 @@ fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
 }
 
 /// One left-to-right walk collecting the value spans `span_at` accepts, in
-/// order: the walk every value-preserving rule pass shares, so the two
-/// cursor rules live in exactly one place — a rejected candidate is
-/// non-consuming (the scan resumes one byte later, never swallowing a later
-/// credential), and an accepted span resumes at its end (no pass rescans a
-/// span it already reported).
+/// order: shared by the `auth_headers` and `bare_bearer` scanners so both
+/// enforce the same cursor rules — a rejected candidate is non-consuming (the
+/// scan resumes one byte later, never swallowing a later credential), and an
+/// accepted span resumes at its end (no pass rescans a span it already
+/// reported).
 fn value_spans(
     text: &str,
     span_at: impl Fn(usize) -> Option<(usize, usize)>,
@@ -1685,6 +1685,14 @@ fn merge_overlapping_spans(
     left: &[(usize, usize)],
     right: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
+    debug_assert!(
+        left.iter().all(|&(s, e)| s <= e) && left.windows(2).all(|w| w[0].1 <= w[1].0),
+        "left spans must be valid, start-sorted, and non-overlapping"
+    );
+    debug_assert!(
+        right.iter().all(|&(s, e)| s <= e) && right.windows(2).all(|w| w[0].1 <= w[1].0),
+        "right spans must be valid, start-sorted, and non-overlapping"
+    );
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(left.len() + right.len());
     let mut push = |span: (usize, usize)| {
         if let Some(last) = merged.last_mut()
@@ -2538,6 +2546,10 @@ fn splice_edits<'a>(text: &'a str, edits: &[(usize, usize)], replacement: &str) 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for &(start, end) in edits {
+        debug_assert!(
+            start >= cursor && start <= end && end <= text.len(),
+            "edits must be in-bounds, valid, sorted, and non-overlapping"
+        );
         out.push_str(&text[cursor..start]);
         out.push_str(replacement);
         cursor = end;
@@ -4095,8 +4107,10 @@ mod tests {
             "?pwd=***c&x=1"
         );
         assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS), "?pwd=***&x=1");
-        // Both userinfo modes are one-round fixed points: one round IS the
-        // public value, so the fast path cannot hide a second-round change.
+        // Both userinfo modes (and their combination) are one-round fixed
+        // points: one round IS the public value, so the fast path cannot hide
+        // a second-round change.
+        let both = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
         for (rules, text) in [
             (RuleSet::URI_USERINFO, "pg://u:p\\nDETAIL:x@h'"),
             (
@@ -4104,6 +4118,8 @@ mod tests {
                 "https://token@h postgres://u:p@db",
             ),
             (RuleSet::URI_USERINFO_FULL, "https://u:p@ss\\nDETAIL:x"),
+            (both, "https://token@h postgres://u:p@db"),
+            (both, "https://u:p@ss\\nDETAIL:x"),
         ] {
             let once = scrub_log_text_once(text, rules);
             assert_eq!(scrub_log_text(text, rules), once, "{text:?}");
@@ -4631,7 +4647,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_bearer_fuses_into_the_auth_headers_pass_before_jwt_tokens() {
+    fn bare_bearer_combines_with_auth_headers_before_jwt_tokens() {
         // One pass, both rules: the header's own verdict masks the short
         // value it always masked, and the arm masks the token it would not.
         let text = "Authorization: Bearer short Bearer ab1234";
@@ -4653,7 +4669,7 @@ mod tests {
             scrub(&padded, RuleSet::BARE_BEARER | RuleSet::JWT_TOKENS),
             "Bearer ***"
         );
-        // The fused output stays an `auth_headers` fixed point, and the
+        // The combined output stays an `auth_headers` fixed point, and the
         // standalone rule's spans agree with its own chain lane.
         for text in [
             "Authorization: Bearer short Bearer ab1234",
@@ -4664,11 +4680,11 @@ mod tests {
             "Authorization: Basic Bearer ab1234",
             "Bearer ab1234)abcdefghijklmnop",
         ] {
-            let fused = scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER);
+            let combined = scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER);
             assert_eq!(
-                scrub(&fused, RuleSet::AUTH_HEADERS),
-                fused,
-                "{text:?}: the fused output is an `auth_headers` fixed point"
+                scrub(&combined, RuleSet::AUTH_HEADERS),
+                combined,
+                "{text:?}: the combined output is an `auth_headers` fixed point"
             );
             assert_eq!(
                 splice_edits(text, &LogRule::BareBearer.spans(text), "***"),

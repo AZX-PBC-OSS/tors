@@ -27,8 +27,8 @@ What this gate pins, oracle-derived literal by literal:
   disagree).
 - uri_userinfo_full (opt-in): the same pass in its widest mode — the whole
   userinfo segment masks, ``scheme://***@host``, so passwordless
-  ``scheme://token@host`` authorities mask too. Fused with ``uri_userinfo``
-  into ONE pass (widest mode wins), and the escaped ``DETAIL:`` marker
+  ``scheme://token@host`` authorities mask too. Shares ONE pass with
+  ``uri_userinfo`` (widest mode wins), and the escaped ``DETAIL:`` marker
   truncates the mask fail-closed only after a real userinfo candidate.
 - auth_headers / cookie_headers / oauth_tokens / jwt_tokens /
   presigned_url_sigs: the five protocol credential shapes. Each preserves the
@@ -1162,7 +1162,7 @@ class TestBareBearer:
             assert scrub_log_text(text, AUTH) == expected, text
             assert reference_scrub_log_text(text, AUTH) == expected, text
 
-    def test_fused_with_auth_headers_in_one_pass(self) -> None:
+    def test_combined_with_auth_headers_in_one_pass(self) -> None:
         text = "Authorization: Bearer short Bearer ab1234"
         expected = "Authorization: Bearer *** Bearer ***"
         for rules in (
@@ -1285,9 +1285,10 @@ class TestBareBearer:
         # downstream `cookie_headers` and `oauth_tokens` mask the secret.
         assert scrub_log_text(text, BARE_BEARER) is text, text
         assert reference_scrub_log_text(text, BARE_BEARER) == text, text
-        assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        got_all = scrub_log_text(text, LOG_RULES_ALL)
+        assert got_all == expected_all, text
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
-        assert "secret123" not in expected_all
+        assert "secret123" not in got_all
 
     def test_the_pass_runs_before_jwt_tokens(self) -> None:
         # A padded JWT masks whole under `bare_bearer` (its `=` is token
@@ -2993,12 +2994,14 @@ class TestHypothesisInvariants:
     def test_the_userinfo_fast_path_lane_is_a_one_call_fixed_point(
         self, text: str
     ) -> None:
-        # The password lane skips the confirming round on the premise that
-        # its mask re-matches only itself. This asserts the premise through
-        # the public entry point, so a mask change that makes the lane need
-        # another round fails rather than returning an intermediate redaction.
-        once = scrub_log_text(text, URI_USER)
-        assert scrub_log_text(once, URI_USER) == once
+        # The userinfo fast path (password mode, full mode, or both together)
+        # skips the confirming round on the premise that its mask re-matches
+        # only itself. This asserts the premise through the public entry point,
+        # so a mask change that makes any fast-path selection need another
+        # round fails rather than returning an intermediate redaction.
+        for rules in (URI_USER, URI_USER_FULL, ["uri_userinfo", "uri_userinfo_full"]):
+            once = scrub_log_text(text, rules)
+            assert scrub_log_text(once, rules) == once, rules
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)

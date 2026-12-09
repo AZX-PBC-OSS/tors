@@ -353,7 +353,7 @@ fn log_scrub_defaults_presets_and_selection_agree() {
             "postgres://u:pw@h",
             Some(r#"["uri_userinfo","uri_userinfo_full"]"#)
         )
-        .expect("a fused selection"),
+        .expect("a combined userinfo selection"),
         "postgres://***@h"
     );
 }
@@ -521,6 +521,16 @@ fn every_log_rule_name_selects_the_canonical_rule() {
         ),
         ("bare_bearer", "Bearer status-secret", "Bearer ***"),
     ];
+    assert_eq!(
+        cases.len(),
+        tors::scrub_impl::LOG_RULES_ALL_NAMES.len(),
+        "every published log rule must have a case in this table"
+    );
+    let case_names: std::collections::BTreeSet<&str> =
+        cases.iter().map(|&(name, _, _)| name).collect();
+    let expected_names: std::collections::BTreeSet<&str> =
+        tors::scrub_impl::LOG_RULES_ALL_NAMES.into_iter().collect();
+    assert_eq!(case_names, expected_names);
     for (name, text, expected) in cases {
         let selection = format!(r#"["{name}"]"#);
         assert_eq!(

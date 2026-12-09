@@ -2,8 +2,8 @@
 
 The oracle is this repo's own pure-Python reference
 (``tests/reference.py::reference_scrub_log_text``): the compiled regexes
-quoted below define the regex-backed rules (paired with the fused
-``_auth_bearer_mask``'s bare-scheme guards), while ``cookie_headers``
+quoted below define the regex-backed rules (paired with
+``_auth_bearer_mask``'s independent-scan/overlap-union bare-scheme guards), while ``cookie_headers``
 (``_cookie_headers_mask``) and ``secret_tokens`` / ``pem_key_truncated``
 (``_secret_tokens_mask``) are
 hand-rolled pure-Python reference scanners in ``tests/reference.py`` — the
@@ -22,12 +22,12 @@ extension is pinned against them exactly (
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
         re.IGNORECASE,
     )
     _AUTH_HEADER_RE = re.compile(
-        r"(?<![A-Za-z0-9_])"
+        r"(?a:(?<![A-Za-z0-9_]))"
         r"(?:(?P<framed>(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
         r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+)"
         r"|(?P<bare>(?:Bearer|Token|Basic)[ \\t]+))"
@@ -35,7 +35,7 @@ extension is pinned against them exactly (
         re.IGNORECASE,
     )
     _OAUTH_TOKEN_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
         r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
         r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*"
         r"(?:(?P<quoted>[\\"'])|(?P<escaped>\\\\[\\"']))?)"
@@ -49,7 +49,7 @@ extension is pinned against them exactly (
         r"\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"
     )
     _PRESIGNED_SIG_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
         r"|signature|sig)=)([0-9A-Za-z_%\\-]+)",
         re.IGNORECASE,
     )
@@ -68,8 +68,8 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: the userinfo mask (password mode, or the fused widest
-mode when ``uri_userinfo_full`` is selected; both carry the fail-closed
+caller's rule order: the userinfo mask (password mode, or widest-mode-wins
+when ``uri_userinfo_full`` is selected; both carry the fail-closed
 escaped-DETAIL boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
@@ -88,12 +88,13 @@ standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
 ``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
 pairing discipline ``secret_tokens`` below carries). The opt-in
-``bare_bearer`` name rides that same pass: one left-to-right scan whose
-``auth_headers`` arms answer first and whose bare arm then masks a
-token-shaped ``Bearer <token>`` run (RFC 6750 §2.1 ``b64token``, clean right
-boundary — never ``:`` — and the strong ``len >= 6`` or uppercase-``B``
-hyphenated ``len >= 8`` shape guard), so the two grammars cannot disagree
-about a span both would claim; the
+``bare_bearer`` name combines with ``auth_headers`` in that same pass: each
+grammar scans the input independently (``bare_bearer`` matching a token-shaped
+``Bearer <token>`` run — RFC 6750 §2.1 ``b64token``, clean right boundary
+excluding ``:``, and the strong ``len >= 6`` or uppercase-``B`` hyphenated
+``len >= 8`` shape guard) and overlapping value spans are unioned before
+splicing, so ``auth_headers`` keeps its wider span on shared matches while a
+framed header value never hides a following bare-Bearer credential; the
 conninfo pass is ONE pass under THREE names
 (``uri_query_creds`` selects the ``[?&]`` anchor grammar over the six
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
@@ -195,21 +196,21 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
         + r")("
         + _QUOTED_CRED_VALUE
         + r")"
     ),
     "_AUTH_HEADER_RE": (
-        r"(?<![A-Za-z0-9_])"
+        r"(?a:(?<![A-Za-z0-9_]))"
         r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
         r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
         r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
         r"(?P<value>[^\s,;\"'\\]+)"
     ),
     "_OAUTH_TOKEN_RE": (
-        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
         r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
         r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
         r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
@@ -220,7 +221,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     ),
     "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
     "_PRESIGNED_SIG_RE": (
-        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
         r"|signature|sig)=)([0-9A-Za-z_%\-]+)"
     ),
 }
@@ -310,7 +311,7 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
     ("auth+jwt", ["auth_headers", "jwt_tokens"]),
     ("auth+cookie", ["auth_headers", "cookie_headers"]),
-    # The fused auth-header pass: both arms in one left-to-right walk.
+    # Combined auth-header + bare-Bearer pass: independent scans with overlap union.
     ("auth+bare_bearer", ["auth_headers", "bare_bearer"]),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
@@ -398,8 +399,9 @@ class TestQuotedPin:
 
     def test_the_canonical_rule_name_order_is_pinned(self) -> None:
         # The published name order, independent of the caller's selection
-        # order. Application order is separate: the fused userinfo pass runs
-        # first even though its opt-in widest-mode name is appended last.
+        # order. Application order is separate: the userinfo pass
+        # (widest-mode-wins) runs first even though its opt-in widest-mode name
+        # is appended last.
         assert SCRUB_RULES == (
             "uri_userinfo",
             "pg_detail_lines",
@@ -914,7 +916,7 @@ _CORPUS: list[str] = [
     "Basic dXNlcjpwYXNzMTIzNDU2",
     # The opt-in bare-Bearer rule: the strong and hyphenated shapes, the
     # prose it deliberately spares, the non-clean `:` boundary, the
-    # non-consuming rejection, and the fused pass with `auth_headers`.
+    # non-consuming rejection, and the combined pass with `auth_headers`.
     "Bearer status-secret",
     "BEARER api-token",
     "Bearer ab1234",
@@ -961,6 +963,20 @@ _CORPUS: list[str] = [
     "Bearer ab1234\u093e",
     "\u24b6Bearer ab1234",
     "éBearer ab1234",
+    # Unicode case-fold neighbors of ASCII letters (`ſ`, `İ`, `ı`, `K`): none
+    # is an ASCII word byte, so the left boundary admits them while the head
+    # still folds Unicode case (`Baſic`, `ToKen`, `Basİc` below).
+    "\u017fBearer ab1234",
+    "\u0130Bearer ab1234",
+    "\u0131Bearer ab1234",
+    "\u212aBearer ab1234",
+    "\u017fAuthorization: Bearer x1",
+    "\u0130Authorization: Bearer x1",
+    "\u0131Authorization: Bearer x1",
+    "\u212aAuthorization: Bearer x1",
+    "\u017faccess_token=x1",
+    "\u017fsig=abc123",
+    "\u017fpassword=secret",
     # The separator is `[ \t]+` only: a Unicode space there is not the rule's
     # grammar, while it does end a token run on the value side.
     "Bearer\u00a0ab1234",
@@ -1416,8 +1432,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 14_936
-_RULE_LANE_COUNT = 26  # 14,936 x 26 = 388,336 (lane, text) pairs
+_CORPUS_CASE_COUNT = 14_947
+_RULE_LANE_COUNT = 26  # 14,947 x 26 = 388,622 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1564,6 +1580,8 @@ _DETAIL_PIECES = st.lists(
 _BARE_BEARER_PIECES = st.lists(
     st.sampled_from(
         [
+            "Authorization: ",
+            '"Authorization": "',
             "Bearer",
             "bearer",
             "BEARER",
@@ -1588,10 +1606,15 @@ _BARE_BEARER_PIECES = st.lists(
             ":",
             ",",
             "'",
+            '"',
             ")",
             " ",
             "\t",
             "\n",
+            "\u017f",
+            "\u0130",
+            "\u0131",
+            "\u212a",
             "\u00a0",
             "\x1c",
             "\x1f",

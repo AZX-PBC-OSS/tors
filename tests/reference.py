@@ -821,9 +821,12 @@ _OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 #: standalone credential whose scheme is its own head. The two arms are
 #: named because they do not share a value contract: the frame names the
 #: credential, while a bare scheme is only one word away from ordinary
-#: prose, so the fused `_auth_bearer_mask` applies the bare-scheme guards there.
+#: prose, so `_auth_bearer_mask` applies the bare-scheme guards there.
+#: Only the left-boundary lookbehind is ASCII-scoped (`(?a:...)`) so
+#: `IGNORECASE` does not pull `ſ`/`İ`/`ı`/`K` into `[A-Za-z0-9_]` while
+#: keeping Unicode case folds on the head (`Baſic`, `ToKen`, `Basİc`).
 _AUTH_HEADER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?a:(?<![A-Za-z0-9_]))"
     r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
     r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
     r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
@@ -853,7 +856,7 @@ _OAUTH_KEY_NAMES = (
     "idToken",
 )
 _OAUTH_TOKEN_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
+    r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
     r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
     r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
     r"((?(quoted)"
@@ -881,7 +884,7 @@ _PRESIGNED_SIG_NAMES = (
     "sig",
 )
 _PRESIGNED_SIG_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
+    r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
     r"([0-9A-Za-z_%\-]+)",
     re.IGNORECASE,
 )
@@ -940,7 +943,7 @@ _CRED_PARAM_NAMES_EXTENDED = (
 #: (deliberately NOT stopping at ``@`` — a password may legally contain an
 #: unencoded ``@``), names are IGNORECASE.
 _URI_PARAM_CRED_RE = re.compile(
-    r"((?:[?&]|(?<![A-Za-z0-9_]))(?:"
+    r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -964,7 +967,7 @@ _URI_QUERY_ANCHOR_CRED_RE = re.compile(
     re.IGNORECASE,
 )
 _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:"
+    r"((?a:(?<![A-Za-z0-9_]))(?:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -994,7 +997,7 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
 #: the lookbehind always the shared six.
 _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     r"((?:[?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
-    r"|(?<![A-Za-z0-9_])(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
+    r"|(?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
     + _CRED_EQ
     + r")("
     + _CRED_VALUE
@@ -1175,15 +1178,16 @@ def _uri_userinfo_full_mask(text: str) -> str:
     return "".join(out)
 
 
-#: The candidate heads the fused `auth_headers` + `bare_bearer` scan can
+#: The candidate heads the `auth_headers` and `bare_bearer` scanners can
 #: start a match with: the header name and the three scheme words, each
-#: behind the protocol rules' `[A-Za-z0-9_]` left anchor. The scan walks
-#: candidate heads rather than characters, so the arm checks only run where
-#: a match is possible (a long log line costs one regex scan plus constant
-#: work per head). `IGNORECASE` here is an accelerator only: it can never
-#: miss a head the arms below accept.
+#: behind the protocol rules' ASCII `[A-Za-z0-9_]` left anchor (`(?a:...)`
+#: keeps `ſ`/`İ`/`ı`/`K` out of the lookbehind while preserving Unicode case
+#: folds on the head). The scan walks candidate heads rather than characters,
+#: so the arm checks only run where a match is possible (a long log line costs
+#: one regex scan plus constant work per head). `IGNORECASE` here is an
+#: accelerator only: it can never miss a head the arms below accept.
 _AUTH_BEARER_HEADS_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:Authorization|Bearer|Token|Basic)",
+    r"(?a:(?<![A-Za-z0-9_]))(?:Authorization|Bearer|Token|Basic)",
     re.IGNORECASE,
 )
 
@@ -1566,7 +1570,7 @@ def reference_scrub_log_text_once(
     ``rules is None`` runs ``LOG_RULES_DEFAULT``; a list/tuple selects a
     sub-chain (deduped; caller order is irrelevant because the passes below
     are spelled in the chain's canonical order — the same contract tors
-    spells); ``[]`` is the identity. Both fused passes run ONCE regardless
+    spells); ``[]`` is the identity. Both combined passes run ONCE regardless
     of which of their names are selected: the userinfo pass first and in
     widest mode (``uri_userinfo_full`` when selected, subsuming
     ``uri_userinfo``), then the ``auth_headers`` pass (combined with
@@ -1591,7 +1595,7 @@ def reference_scrub_log_text_once(
     selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
     # The userinfo pass runs FIRST and in widest mode: `uri_userinfo_full`
     # subsumes the password-only mask, so a selection naming both runs the
-    # full scanner once (the live chain's fused pass), never a second mask.
+    # full scanner once (widest mode wins), never a second mask.
     if "uri_userinfo_full" in selected:
         text = _uri_userinfo_full_mask(text)
     elif "uri_userinfo" in selected:

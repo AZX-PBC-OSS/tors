@@ -11,8 +11,8 @@ use crate::scrub_impl::{self, RuleSet};
 /// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
 /// accepted set; the names dedupe and apply in canonical order
 /// (`uri_userinfo`/`uri_userinfo_full` → `pg_detail_lines` → `auth_headers`
-/// (with `bare_bearer` fused into the same pass) → `cookie_headers` →
-/// `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
+/// (combined with `bare_bearer` by independent scans and overlap union) →
+/// `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
 /// the combined conninfo pass → the unified secret pass), so caller order is
 /// irrelevant by construction.
 fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
@@ -42,9 +42,10 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole
 /// userinfo segment), mask `Authorization` credentials and guarded
-/// standalone `Bearer`/`Token`/`Basic` credentials (fused into the same
-/// pass as the opt-in `bare_bearer` rule, which masks token-shaped bare
-/// `Bearer <token>` spans the conservative bare-scheme guard spares),
+/// standalone `Bearer`/`Token`/`Basic` credentials (combined with the
+/// opt-in `bare_bearer` rule via independent scans and overlap union, which
+/// masks token-shaped bare `Bearer <token>` spans the conservative
+/// bare-scheme guard spares),
 /// `Cookie`/`Set-Cookie`
 /// header values, OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query

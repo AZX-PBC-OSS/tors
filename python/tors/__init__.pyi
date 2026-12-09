@@ -326,8 +326,8 @@ def scrub_secrets_report(
 # spliced to ***. The userinfo pass runs in its widest mode when the opt-in
 # uri_userinfo_full is selected: the WHOLE userinfo segment masks
 # (scheme://***@host), so passwordless scheme://token@host authorities mask
-# too, and selecting uri_userinfo alongside it changes nothing (one fused
-# pass). The auth-header pass combines `auth_headers` with the opt-in
+# too, and selecting uri_userinfo alongside it changes nothing (widest mode
+# wins). The auth-header pass combines `auth_headers` with the opt-in
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
 # b64token run, clean right boundary excluding `:`, and a strong or
 # hyphenated shape guard): when both are selected, both grammars scan the

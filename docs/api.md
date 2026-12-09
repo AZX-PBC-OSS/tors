@@ -1003,8 +1003,8 @@ Fourteen names, one closed set:
   authentication username is personal data, rather than stopping at the
   password. The scanner is `uri_userinfo`'s (the shared scheme anchor, the
   authority scan ending at `/`, `?`, `#`, or whitespace, and the same
-  authority-inline repr-escaped `DETAIL:` boundary), fused with
-  `uri_userinfo` into ONE pass whenever both are named, widest mode winning,
+  authority-inline repr-escaped `DETAIL:` boundary), sharing ONE pass with
+  `uri_userinfo` whenever both are named, widest mode winning,
   so a selection naming both can never mask twice or disagree. The escaped
   `DETAIL:` marker is not itself a match anchor in this mode: a real
   non-empty candidate before it truncates fail-closed, so
@@ -3134,7 +3134,7 @@ own pass order preserved). A `log:<rule>` builtin applies that rule's
 single-round span scanner; it does not run `scrub_log_text`'s outer
 fixed-point iteration. This is how a consumer stages a built-in
 scrub beside its own rules, and it also gets a built-in's span set back
-from `find_spans`. The new opt-in log lanes are `log:` builtins like any
+from `find_spans`. The opt-in log lanes are `log:` builtins like any
 other:
 
 ```python
