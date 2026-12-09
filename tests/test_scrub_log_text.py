@@ -25,6 +25,11 @@ What this gate pins, oracle-derived literal by literal:
   RFC 3986 §3.2.1 — ``\\b`` word boundary before the scheme — including the
   Unicode cases where CPython's ``\\w`` and a naive Rust alphanumeric check
   disagree).
+- uri_userinfo_full (opt-in): the same pass in its widest mode — the whole
+  userinfo segment masks, ``scheme://***@host``, so passwordless
+  ``scheme://token@host`` authorities mask too. Fused with ``uri_userinfo``
+  into ONE pass (widest mode wins), and the escaped ``DETAIL:`` marker
+  truncates the mask fail-closed only after a real userinfo candidate.
 - auth_headers / cookie_headers / oauth_tokens / jwt_tokens /
   presigned_url_sigs: the five protocol credential shapes. Each preserves the
   non-secret frame (header name, scheme, key, delimiter) and masks only the
@@ -52,7 +57,8 @@ What this gate pins, oracle-derived literal by literal:
 - secret_tokens / pem_key_truncated: the high-precision secret grammars
   (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
-- canonical order: the rules apply uri_userinfo -> pg_detail_lines ->
+- canonical order: the rules apply the userinfo pass (in its widest mode
+  when ``uri_userinfo_full`` is selected) -> pg_detail_lines ->
   auth_headers -> cookie_headers -> oauth_tokens -> jwt_tokens ->
   presigned_url_sigs -> the
   conninfo pass -> the unified secret pass, each rule a whole pass before
@@ -61,7 +67,7 @@ What this gate pins, oracle-derived literal by literal:
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (eleven rules); ``LOG_RULES_ALL``
-  adds ``pem_key_truncated``.
+  adds ``pem_key_truncated`` and ``uri_userinfo_full``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires in any round — including the ``***`` fixed points, where a rule
   fires but the spliced output equals the input: those return a fresh,
@@ -130,6 +136,7 @@ EXTENDED_RULE_NAMES = (
 
 PG = ["pg_detail_lines"]
 URI_USER = ["uri_userinfo"]
+URI_USER_FULL = ["uri_userinfo_full"]
 URI_QUERY = ["uri_query_creds"]
 LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
@@ -412,6 +419,126 @@ class TestUriUserinfo:
     def test_no_at_after_the_password_means_no_mask(self) -> None:
         text = "a://u:pw host"
         assert scrub_log_text(text) is text
+
+
+class TestUriUserinfoFull:
+    """The opt-in widest mode: the whole userinfo segment masks, so a
+    passwordless ``scheme://token@host`` authority masks too, while,
+    without an escaped ``DETAIL:`` marker, a ``host:port`` authority (no
+    ``@``), empty and colon-only userinfo, and ``@`` outside the authority
+    stay untouched."""
+
+    def test_every_userinfo_shape_masks_whole(self) -> None:
+        for text, expected in (
+            ("https://token@host", "https://***@host"),
+            ("postgres://user:pass@host", "postgres://***@host"),
+            ("https://user:@host", "https://***@host"),
+            ("https://:pass@host", "https://***@host"),
+            # The last `@` in the authority ends the userinfo (RFC 3986
+            # §3.2.1), so an unencoded `@` inside a password masks whole.
+            ("https://user@contoso.com:p@ss@host", "https://***@host"),
+            ("postgresql://worker:hunter2@db/prod", "postgresql://***@db/prod"),
+            ("http://u:p@192.168.1.1:8080/x", "http://***@192.168.1.1:8080/x"),
+        ):
+            assert scrub_log_text(text, URI_USER_FULL) == expected, text
+            assert scrub_log_text(expected, URI_USER_FULL) == expected, text
+
+    def test_authorities_without_userinfo_bytes_stay_untouched(self) -> None:
+        # Empty and colon-only userinfo carry no credential bytes; no `@` in
+        # the authority means a host (`host:port` included), never userinfo;
+        # and an `@` in a path, query, or fragment is not authority text.
+        for text in (
+            "https://@host",
+            "https://:@host",
+            "https://example.com",
+            "https://example.com:8080/api",
+            "mailto:a@b",
+            "https://host/path/alice@example.com",
+            "https://host?email=alice@example.com",
+            "https://host#section@2",
+            "a://u:pw host",
+            "plain text",
+        ):
+            assert scrub_log_text(text, URI_USER_FULL) is text, text
+
+    def test_authority_inline_escaped_detail_fails_closed(self) -> None:
+        # The marker is never an independent match anchor: it truncates the
+        # mask only after a real candidate, and the mask then runs THROUGH it
+        # (fail-closed: text after an `@` may be a password tail).
+        for text, expected in (
+            (
+                "postgres://user:secret\\nDETAIL:connection refused",
+                "postgres://***\\nDETAIL:connection refused",
+            ),
+            ("https://u:p@ss\\nDETAIL:x@h", "https://***\\nDETAIL:x@h"),
+            ("https://token@h\\nDETAIL:x@h", "https://***\\nDETAIL:x@h"),
+            ("https://:pass\\r\\nDETAIL:x", "https://***\\r\\nDETAIL:x"),
+            (
+                "https://u:p\\n    +   | DETAIL:x",
+                "https://***\\n    +   | DETAIL:x",
+            ),
+        ):
+            assert scrub_log_text(text, URI_USER_FULL) == expected, text
+            assert scrub_log_text(expected, URI_USER_FULL) == expected, text
+        # No candidate before the marker: a host, an empty userinfo, and an
+        # empty username plus password are not credentials, so the marker
+        # cannot create a mask out of them.
+        for text in (
+            "https://example.com\\nDETAIL:x",
+            "https://@host\\nDETAIL:x",
+            "https://:\\nDETAIL:x",
+            "https://::\\nDETAIL:x",
+            "https://:@host\\nDETAIL:x",
+            "https://example.com:8080/api\\nDETAIL:x",
+        ):
+            assert scrub_log_text(text, URI_USER_FULL) is text, text
+
+    def test_selecting_both_userinfo_rules_runs_the_widest_mode_once(self) -> None:
+        text = "https://token@h postgres://u:pw@db/x"
+        widest = "https://***@h postgres://***@db/x"
+        assert scrub_log_text(text, URI_USER_FULL) == widest
+        assert scrub_log_text(text, URI_USER + URI_USER_FULL) == widest
+        assert scrub_log_text(text, URI_USER_FULL + URI_USER) == widest
+        assert scrub_log_text(text, ["uri_userinfo_full", "uri_userinfo"]) == widest
+        # ...and the password-only rule alone keeps its own narrower output.
+        assert scrub_log_text(text, URI_USER) == "https://token@h postgres://u:***@db/x"
+
+    def test_the_rule_is_opt_in(self) -> None:
+        text = "https://token@host"
+        assert scrub_log_text(text) is text
+        assert scrub_log_text(text, URI_USER) is text
+        assert scrub_log_text(text, LOG_RULES_ALL) == "https://***@host"
+        assert scrub_log_text(text, ["uri_userinfo_full"]) == "https://***@host"
+        assert "uri_userinfo_full" not in LOG_RULES_DEFAULT
+        assert "uri_userinfo_full" in LOG_RULES_ALL
+
+    def test_the_detail_rule_still_drops_the_marker_the_full_mask_kept(self) -> None:
+        assert (
+            scrub_log_text("postgres://user:secret\\nDETAIL:x@h')", ["uri_userinfo_full"])
+            == "postgres://***\\nDETAIL:x@h')"
+        )
+        assert (
+            scrub_log_text(
+                "postgres://user:secret\\nDETAIL:x@h')",
+                ["uri_userinfo_full", "pg_detail_lines"],
+            )
+            == "postgres://***')"
+        )
+
+    def test_the_scheme_grammar_is_required_and_adversarial_shapes_mask(self) -> None:
+        for text in ("1st://u:pw@h", "0https://u:pw@h", "_https://u:pw@h"):
+            assert scrub_log_text(text, URI_USER_FULL) is text, text
+        assert scrub_log_text("\u093ehttps://u:pw@h", URI_USER_FULL) == (
+            "\u093ehttps://***@h"
+        )
+        # An `@` flood inside one authority and many failing anchors sharing one
+        # tail (the shapes the pass's fail-skip exists for) settle to the right
+        # value in one call; the wall-clock linearity contract is the parity
+        # suite's timing lane, not a unit assertion.
+        flood = "postgresql://" + "@" * 4_000 + "host/db"
+        assert scrub_log_text(flood, URI_USER_FULL) == "postgresql://***@host/db"
+        fail_chain = "a://u:" * 2_000 + "p" * 20_000
+        assert scrub_log_text(fail_chain, URI_USER_FULL) is fail_chain
 
 
 class TestUriQueryCreds:
@@ -1484,7 +1611,10 @@ class TestDefaultRuleSet:
             "libpq_conninfo_creds",
             "secret_tokens",
         )
-        assert LOG_RULES_ALL == LOG_RULES_DEFAULT + ("pem_key_truncated",)
+        assert LOG_RULES_ALL == LOG_RULES_DEFAULT + (
+            "pem_key_truncated",
+            "uri_userinfo_full",
+        )
 
     def test_the_default_chain_runs_every_default_rule(self) -> None:
         text = (
@@ -2231,7 +2361,8 @@ class TestRulesParameter:
             "'auth_headers', 'cookie_headers', 'oauth_tokens', 'jwt_tokens', "
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
-            "'secret_tokens', 'pem_key_truncated'), not \"uri_creds\""
+            "'secret_tokens', 'pem_key_truncated', "
+            "'uri_userinfo_full'), not \"uri_creds\""
         )
 
     @pytest.mark.parametrize(
@@ -2544,11 +2675,10 @@ class TestHypothesisInvariants:
     def test_the_userinfo_fast_path_lane_is_a_one_call_fixed_point(
         self, text: str
     ) -> None:
-        # The only lane that skips the confirming round is `uri_userinfo`,
-        # on the premise that its mask re-matches only itself. This asserts
-        # the premise through the public entry point, so a mask change that
-        # makes the lane need another round fails here rather than silently
-        # returning an intermediate redaction.
+        # The password lane skips the confirming round on the premise that
+        # its mask re-matches only itself. This asserts the premise through
+        # the public entry point, so a mask change that makes the lane need
+        # another round fails rather than returning an intermediate redaction.
         once = scrub_log_text(text, URI_USER)
         assert scrub_log_text(once, URI_USER) == once
 

@@ -743,7 +743,8 @@ def reference_first_invalid_offender(
 # to the bounded fixed point of the reference chain below (compiled regexes
 # plus the ``_cookie_headers_mask`` and ``_secret_tokens_mask`` reference
 # scanners and ``_auth_headers_mask``'s bare-scheme guards), and the canonical
-# rule order (uri_userinfo first, then pg_detail_lines' two segmenters, the
+# rule order (the userinfo pass first, in its widest mode when
+# uri_userinfo_full is selected, then pg_detail_lines' two segmenters, the
 # five protocol rules — auth_headers, cookie_headers, oauth_tokens, jwt_tokens,
 # presigned_url_sigs — the conninfo credential pass, and the unified secret
 # pass) is the documented application order of one round;
@@ -765,6 +766,11 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
 )
 _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
 _URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
+#: The `uri_userinfo_full` anchor: a scheme run behind a Python `\b` word
+#: boundary, ending at `://`. Same scheme grammar as `_URI_CRED_RE`, with no
+#: username/password tail, so the widest mode sees the passwordless
+#: authorities the password rule cannot.
+_URI_FULL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 #: The shared credential parameter names (``aws_secret_access_key`` plus the
 #: password-family names; ``sslpassword`` is the client-TLS key's passphrase).
@@ -995,8 +1001,11 @@ _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: The accepted rule names, in canonical application order (the
-#: accepted set the binding's `rules=` error names).
+#: The accepted rule names, in canonical name order (the accepted set the
+#: binding's `rules=` error names). The two opt-in lanes are appended after
+#: the default tuple, the same order `src/scrub_impl.rs`'s
+#: `LOG_RULES_ALL_NAMES` publishes; pass order is separate (see
+#: `reference_scrub_log_text_once`).
 SCRUB_RULES: tuple[str, ...] = (
     "uri_userinfo",
     "pg_detail_lines",
@@ -1010,27 +1019,32 @@ SCRUB_RULES: tuple[str, ...] = (
     "libpq_conninfo_creds",
     "secret_tokens",
     "pem_key_truncated",
+    "uri_userinfo_full",
 )
+
+#: The opt-in lanes: never part of `rules=None`.
+_OPT_IN_RULES: tuple[str, ...] = ("pem_key_truncated", "uri_userinfo_full")
 
 #: The `LOG_RULES_DEFAULT` preset: every high-precision rule (no
-#: truncated-PEM lane). `rules=None` selects exactly this set.
+#: truncated-PEM lane, no full-userinfo lane). `rules=None` selects exactly
+#: this set.
 LOG_RULES_DEFAULT: tuple[str, ...] = tuple(
-    name for name in SCRUB_RULES if name != "pem_key_truncated"
+    name for name in SCRUB_RULES if name not in _OPT_IN_RULES
 )
 
-#: The `LOG_RULES_ALL` preset: the default plus the opt-in truncated-PEM
-#: lane.
+#: The `LOG_RULES_ALL` preset: the default plus the opt-in lanes.
 LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 
 #: Each rule's passes, in order: the DETAIL rule is one name over two
 #: segmenters (real-newline lines, then repr()-flattened escaped runs); the
 #: protocol rules are one pass each; the three conninfo names share ONE pass
 #: (see the anchor split above), so none appears in this table, and the
-#: secret pass is one unified scan (see `_secret_tokens_mask`). Three passes
-#: are not plain substitutions and do not appear here either: `uri_userinfo`
-#: (which enforces the fail-closed escaped-DETAIL boundary, see
-#: `_uri_userinfo_mask`), `auth_headers` (its bare arm carries the guards, see
-#: `_auth_headers_mask`), and the secret pass.
+#: secret pass is one unified scan (see `_secret_tokens_mask`). The passes
+#: that are not plain substitutions do not appear here either: the fused
+#: userinfo pass (`uri_userinfo`/`uri_userinfo_full`, which enforces the
+#: fail-closed escaped-DETAIL boundary, see `_uri_userinfo_mask` and
+#: `_uri_userinfo_full_mask`), `auth_headers` (its bare arm carries the guards,
+#: see `_auth_headers_mask`), and the secret pass.
 _SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
     "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
@@ -1073,6 +1087,99 @@ def _uri_userinfo_mask(text: str) -> str:
             pos = auth_start
             continue
         out.append(text[pos:auth_start])
+        out.append("***")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _escaped_detail_starts_at(text: str, pos: int, authority_start: int) -> bool:
+    """True when `text[pos:]` opens the repr-escaped `DETAIL:` marker
+    (`(?:\\r)?\\n[ \\t|+]*DETAIL:`, the gutter grammar
+    `_PG_DETAIL_ESCAPED_PREFIX` spells), bottoming out at a marker whose `\n`
+    is not the second half of a `\r\n` pair already tested from its `\r`."""
+    if text.startswith("\\r\\n", pos):
+        i = pos + 4
+    elif text.startswith("\\n", pos) and not (
+        pos >= authority_start + 2 and text[pos - 2 : pos] == "\\r"
+    ):
+        i = pos + 2
+    else:
+        return False
+    while i < len(text) and text[i] in " \t|+":
+        i += 1
+    return text.startswith("DETAIL:", i)
+
+
+def _has_credential_char(text: str, start: int, end: int) -> bool:
+    """True when `text[start:end]` holds a userinfo char other than the `:`
+    separator: a non-empty username or password. A colon-only userinfo
+    (`https://:@host`) carries no credential bytes."""
+    return any(ch != ":" for ch in text[start:end])
+
+
+def _uri_userinfo_full_mask(text: str) -> str:
+    """The `uri_userinfo_full` pass: mask the WHOLE userinfo segment —
+    `scheme://***@host` for both `user:password` and passwordless `token`
+    userinfo. One authority scan per `://` anchor tracks the last `@` (RFC
+    3986 §3.2.1: the userinfo ends at the last `@` before `/`, `?`, `#`,
+    whitespace, or EOF), the first `:`, and the earliest authority-inline
+    repr-escaped `DETAIL:` marker.
+
+    `detail_start` is never an independent match anchor: it truncates the
+    mask there only after a real candidate — an `@` with a non-empty
+    userinfo, or (with no `@`) a `:` whose username or password has bytes —
+    and the mask then runs THROUGH the marker, the fail-closed direction
+    (`https://u:p@ss\\nDETAIL:` and `postgres://user:secret\\nDETAIL:` mask
+    through it; `https://example.com\\nDETAIL:`, `https://@host\\nDETAIL:`
+    and `https://:\\nDETAIL:` stay untouched). Empty and colon-only userinfo
+    (`https://@host`, `https://:@host`) and, without a marker, authorities
+    with no `@` mask nothing, so `host:port` is never mistaken for
+    userinfo."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while (m := _URI_FULL_RE.search(text, pos)) is not None:
+        authority_start = m.end()
+        last_at: int | None = None
+        first_colon: int | None = None
+        detail_start: int | None = None
+        i = authority_start
+        while i < n:
+            ch = text[i]
+            if ch.isspace() or ch in "/?#":
+                break
+            if ch == "\\" and _escaped_detail_starts_at(text, i, authority_start):
+                detail_start = i
+                break
+            if ch == "@":
+                last_at = i
+            elif ch == ":" and first_colon is None:
+                first_colon = i
+            i += 1
+        end: int | None = None
+        if detail_start is not None:
+            end = detail_start
+            if last_at is not None:
+                eligible = last_at > authority_start and _has_credential_char(
+                    text, authority_start, last_at
+                )
+            else:
+                eligible = first_colon is not None and _has_credential_char(
+                    text, authority_start, detail_start
+                )
+        elif last_at is not None:
+            end = last_at
+            eligible = last_at > authority_start and _has_credential_char(
+                text, authority_start, last_at
+            )
+        else:
+            eligible = False
+        if not eligible or end is None:
+            out.append(text[pos:authority_start])
+            pos = authority_start
+            continue
+        out.append(text[pos:authority_start])
         out.append("***")
         pos = end
     out.append(text[pos:])
@@ -1269,8 +1376,8 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
     tail the unquoted alternative consumes), so this runs whole-chain rounds
     until a round leaves the value unchanged, at most ``MAX_SCRUB_ROUNDS``
     of them, then fails closed to ``FAIL_CLOSED_SCRUB``. The live
-    implementation's ``uri_userinfo``-only one-round fast path is a pure
-    optimization of the same result, so the oracle does not mirror it.
+    implementation's userinfo-only one-round fast paths are pure
+    optimizations of the same result, so the oracle does not mirror them.
     """
     current = text
     for _ in range(MAX_SCRUB_ROUNDS):
@@ -1289,7 +1396,10 @@ def reference_scrub_log_text_once(
     ``rules is None`` runs ``LOG_RULES_DEFAULT`` in canonical order; a
     list/tuple
     selects a sub-chain (deduped, canonical order — the same contract tors
-    spells); ``[]`` is the identity. The conninfo credential pass runs ONCE
+    spells); ``[]`` is the identity. The userinfo pass runs first and in
+    widest mode (``uri_userinfo_full`` when selected, fused with
+    ``uri_userinfo``), matching the live chain's fused pass. The conninfo
+    credential pass runs ONCE
     even when several of its names are selected: the pattern each ``=``
     position answers to is the combined alternation of the SELECTED
     anchor/key-set pairs — the query anchor matches the widest selected key
@@ -1306,12 +1416,20 @@ def reference_scrub_log_text_once(
     """
     selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
     names = [name for name in SCRUB_RULES if name in selected]
+    # The userinfo pass runs FIRST and in widest mode: `uri_userinfo_full`
+    # subsumes the password-only mask, so a selection naming both runs the
+    # full scanner once (the live chain's fused pass), never a second mask.
+    # Both names are skipped in the loop below; the full lane's tuple
+    # position is a NAME order, not this pass's application order.
+    if "uri_userinfo_full" in selected:
+        text = _uri_userinfo_full_mask(text)
+    elif "uri_userinfo" in selected:
+        text = _uri_userinfo_mask(text)
     ran_conninfo = False
     ran_secrets = False
     for name in names:
-        if name == "uri_userinfo":
-            text = _uri_userinfo_mask(text)
-            continue
+        if name in ("uri_userinfo", "uri_userinfo_full"):
+            continue  # the fused pass above already ran
         if name in (
             "uri_query_creds",
             "uri_query_creds_extended",

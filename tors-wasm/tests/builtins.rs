@@ -336,6 +336,26 @@ fn log_scrub_defaults_presets_and_selection_agree() {
         core::scrub_log_text(truncated, Some("all")).expect("the all preset"),
         "***"
     );
+    // The other opt-in lane: a passwordless authority masks only under the
+    // default-plus-opt-in preset (`all`), never the default set, and the
+    // widest mode subsumes the password-only rule.
+    let passwordless = "https://token@host";
+    assert_eq!(
+        core::scrub_log_text(passwordless, None).expect("the default set"),
+        passwordless
+    );
+    assert_eq!(
+        core::scrub_log_text(passwordless, Some("all")).expect("the all preset"),
+        "https://***@host"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "postgres://u:pw@h",
+            Some(r#"["uri_userinfo","uri_userinfo_full"]"#)
+        )
+        .expect("a fused selection"),
+        "postgres://***@h"
+    );
 }
 
 #[test]
@@ -363,8 +383,8 @@ fn log_scrub_returns_the_one_call_fixed_point() {
 #[test]
 fn log_scrub_converges_for_a_single_rule_selection() {
     // The binding parses the names into the rule set, so both a one-round lane
-    // and a lane that needs the loop are observable here: `uri_userinfo` alone
-    // is a proven one-round fixed point, while the conninfo value grammar's
+    // and a lane that needs the loop are observable here: each userinfo mode
+    // alone is a proven one-round fixed point, while the conninfo value grammar's
     // quoted alternative leaves a tail the unquoted one consumes next round.
     for (rules, text, expected) in [
         (
@@ -493,6 +513,11 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "pem_key_truncated",
             "-----BEGIN RSA PRIVATE KEY-----\nMII",
             "***",
+        ),
+        (
+            "uri_userinfo_full",
+            "https://token@host",
+            "https://***@host",
         ),
     ];
     for (name, text, expected) in cases {

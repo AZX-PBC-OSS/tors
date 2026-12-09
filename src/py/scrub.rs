@@ -10,40 +10,27 @@ use crate::scrub_impl::{self, RuleSet};
 /// closed-set-of-strings convention as `errors=`/`boundary=` (the
 /// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
 /// accepted set; the names dedupe and apply in canonical order
-/// (`uri_userinfo` → `pg_detail_lines` → `auth_headers` → `cookie_headers` →
-/// `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the combined
-/// conninfo pass → the unified secret pass), so caller order is irrelevant by
-/// construction.
+/// (`uri_userinfo`/`uri_userinfo_full` → `pg_detail_lines` → `auth_headers` →
+/// `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
+/// the combined conninfo pass → the unified secret pass), so caller order is
+/// irrelevant by construction.
 fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
     let Some(names) = rules else {
         return Ok(RuleSet::DEFAULT);
     };
     let mut set = RuleSet::EMPTY;
     for name in &names {
-        match name.as_str() {
-            "pg_detail_lines" => set |= RuleSet::PG_DETAIL_LINES,
-            "uri_userinfo" => set |= RuleSet::URI_USERINFO,
-            "uri_query_creds" => set |= RuleSet::URI_QUERY_CREDS,
-            "uri_query_creds_extended" => set |= RuleSet::URI_QUERY_CREDS_EXTENDED,
-            "libpq_conninfo_creds" => set |= RuleSet::LIBPQ_CONNINFO_CREDS,
-            "secret_tokens" => set |= RuleSet::SECRET_TOKENS,
-            "auth_headers" => set |= RuleSet::AUTH_HEADERS,
-            "cookie_headers" => set |= RuleSet::COOKIE_HEADERS,
-            "oauth_tokens" => set |= RuleSet::OAUTH_TOKENS,
-            "jwt_tokens" => set |= RuleSet::JWT_TOKENS,
-            "presigned_url_sigs" => set |= RuleSet::PRESIGNED_URL_SIGS,
-            "pem_key_truncated" => set |= RuleSet::PEM_KEY_TRUNCATED,
-            other => {
-                let accepted = crate::scrub_impl::LOG_RULES_ALL_NAMES
-                    .iter()
-                    .map(|n| format!("'{n}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(PyValueError::new_err(format!(
-                    "rules must be one of ({accepted}), not {other:?}"
-                )));
-            }
-        }
+        let Some(rule) = RuleSet::from_name(name) else {
+            let accepted = crate::scrub_impl::LOG_RULES_ALL_NAMES
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PyValueError::new_err(format!(
+                "rules must be one of ({accepted}), not {name:?}"
+            )));
+        };
+        set |= rule;
     }
     Ok(set)
 }
@@ -52,7 +39,8 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// linear scans + splice under one `py.detach` — drop PostgreSQL DETAIL
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
-/// userinfo passwords, mask `Authorization` credentials and guarded
+/// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole
+/// userinfo segment), mask `Authorization` credentials and guarded
 /// standalone `Bearer`/`Token`/`Basic` credentials, `Cookie`/`Set-Cookie`
 /// header values, OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
@@ -70,9 +58,9 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 ///
 /// `rules=None` (the default) runs `LOG_RULES_DEFAULT`, the eleven
 /// high-precision rules in canonical order; `LOG_RULES_ALL` adds the
-/// opt-in `pem_key_truncated` lane; `rules=[]` is the identity;
-/// duplicates dedupe and caller order is irrelevant (rule interaction is
-/// why order is a contract, not a choice).
+/// opt-in `pem_key_truncated` and `uri_userinfo_full` lanes; `rules=[]` is
+/// the identity; duplicates dedupe and caller order is irrelevant (rule
+/// interaction is why order is a contract, not a choice).
 ///
 /// One-call contract: the chain repeats over its own output until the value
 /// stops changing (capped at the core's round budget; a value still

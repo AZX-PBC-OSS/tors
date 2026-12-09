@@ -39,7 +39,7 @@ import { refused, test } from "./support.mjs";
 /** A well-formed AWS access key: the shape the secret rules match. */
 const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
 
-test("scrubLogText redacts the default rules and only adds the truncated-PEM lane under all", () => {
+test("scrubLogText redacts the default rules and adds the opt-in lanes under all", () => {
   assert.equal(scrubLogText("password=hunter2"), "password=***");
   assert.equal(
     scrubLogText('{"access_token": "\\u005asecret\\/123", "client_secret": "s3cr3t"}'),
@@ -93,8 +93,9 @@ test("scrubLogText returns the one-call fixed point", () => {
 
 test("scrubLogText converges in one call for a single named rule", () => {
   // The package parses the names into the rule set, so both a one-round lane and a lane
-  // that needs the loop are observable: `uri_userinfo` alone is a one-round fixed point,
-  // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
+  // that needs the loop are observable: the userinfo lanes (`uri_userinfo` and the
+  // opt-in widest mode `uri_userinfo_full`) are one-round fixed points, while a quoted
+  // conninfo value leaves a tail the unquoted one consumes next round.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
     [
@@ -113,6 +114,15 @@ test("scrubLogText converges in one call for a single named rule", () => {
       "pg://u:***\\n    +   | DETAIL:x@h')",
     ],
     [["uri_userinfo"], "pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***\\nDETAIL:no-at')"],
+    [["uri_userinfo_full"], "https://token@host", "https://***@host"],
+    [["uri_userinfo_full"], "postgres://user:pass@host/db", "postgres://***@host/db"],
+    [["uri_userinfo_full"], "https://@host", "https://@host"],
+    [["uri_userinfo_full"], "https://:@host", "https://:@host"],
+    [
+      ["uri_userinfo", "uri_userinfo_full"],
+      "https://token@h postgres://u:pw@db",
+      "https://***@h postgres://***@db",
+    ],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
@@ -164,6 +174,16 @@ test("the log preset constants select what the module selects", () => {
   assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /sid=abc/);
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /wJalrXUtnFEMI/);
+  // Both opt-in lanes are selected by `all` and by the constant, never by default:
+  // an unterminated PEM header and a passwordless authority.
+  for (const text of [
+    "-----BEGIN RSA PRIVATE KEY-----\nMII",
+    "https://token@host",
+  ]) {
+    assert.equal(scrubLogText(text, LOG_RULES_DEFAULT), text);
+    assert.equal(scrubLogText(text, LOG_RULES_ALL), scrubLogText(text, "all"));
+    assert.notEqual(scrubLogText(text, LOG_RULES_ALL), text);
+  }
 });
 
 test("scrubSecrets replaces a vendor secret with a stable token that keeps its head", () => {

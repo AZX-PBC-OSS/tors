@@ -1275,6 +1275,36 @@ test("exactKeys case-insensitivity and multi-builtin redactor composition", () =
   );
 });
 
+test("a log:uri_userinfo_full builtin masks the whole userinfo with UTF-16 spans", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("userinfo_full", "log:uri_userinfo_full")]),
+    (redactor) => {
+      // The widest userinfo mode: a passwordless authority masks too, while an
+      // empty or colon-only userinfo and a host-only authority stay as they are.
+      assert.equal(redactor.scrub("https://token@host"), "https://***@host");
+      assert.equal(redactor.scrub("postgres://u:pw@db/x"), "postgres://***@db/x");
+      for (const untouched of [
+        "https://@host",
+        "https://:@host",
+        "https://example.com:8080/api",
+      ]) {
+        assert.equal(redactor.scrub(untouched), untouched);
+        assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      // An astral scalar before the URL: the span is two UTF-16 units wide, so a
+      // caller slicing with it recovers the userinfo it replaced.
+      const text = "🔐 https://token@host";
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "🔐 https://***@host");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "token");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

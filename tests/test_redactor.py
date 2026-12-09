@@ -927,6 +927,33 @@ def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None
         assert redactor.scrub(text) is text, text
 
 
+def test_builtin_uri_userinfo_full_masks_the_whole_userinfo_with_redactor_spans() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")]
+    )
+
+    # The opt-in widest mode subsumes the password rule: a passwordless
+    # authority masks too, and the spans are the whole userinfo segment.
+    text = "https://token@h postgres://u:pw@db/x"
+    assert redactor.scrub(text) == "https://***@h postgres://***@db/x"
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["uri_userinfo_full"])
+    report = redactor.scrub_report(text)
+    assert report["text"] == "https://***@h postgres://***@db/x"
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [(8, 13), (27, 31)]
+    # Empty and colon-only userinfo, and a host-only authority, stay as they are.
+    for untouched in [
+        "https://@host",
+        "https://:@host",
+        "https://::\\nDETAIL:x",
+        "https://example.com:8080/api",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    # The password-only rule keeps its own narrower span on the same text.
+    narrow = tors.CompiledRedactor([tors.Rule.builtin("userinfo", "log:uri_userinfo")])
+    assert narrow.scrub(text) == "https://token@h postgres://u:***@db/x"
+
+
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]

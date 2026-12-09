@@ -17,6 +17,7 @@ extension is pinned against them exactly (
         re.MULTILINE,
     )
     _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
+    _URI_FULL_RE = re.compile(r"\\b[a-zA-Z][a-zA-Z0-9+.-]*://")
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
@@ -66,8 +67,9 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: the userinfo mask (with its fail-closed escaped-DETAIL
-boundary), then DETAIL lines (real
+caller's rule order: the userinfo mask (password mode, or the fused widest
+mode when ``uri_userinfo_full`` is selected; both carry the fail-closed
+escaped-DETAIL boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
 the protocol rules — ``auth_headers`` (header and scheme preserved, value
@@ -158,7 +160,10 @@ from reference import (
     _PRESIGNED_SIG_RE,
     _URI_CRED_RE,
     _URI_ESCAPED_DETAIL_RE,
+    _URI_FULL_RE,
     _URI_PARAM_CRED_RE,
+    LOG_RULES_ALL,
+    LOG_RULES_DEFAULT,
     SCRUB_RULES,
     reference_scrub_log_text,
     reference_scrub_log_text_once,
@@ -180,6 +185,7 @@ QUOTED_PATTERNS: dict[str, str] = {
         r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
+    "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
         r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
@@ -259,6 +265,7 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
     "_URI_CRED_RE": _URI_CRED_RE,
+    "_URI_FULL_RE": _URI_FULL_RE,
     "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
     "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
@@ -299,6 +306,12 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
+    ("uri_userinfo_full", ["uri_userinfo_full"]),
+    ("userinfo+userinfo_full", ["uri_userinfo", "uri_userinfo_full"]),
+    ("pg+userinfo_full", ["pg_detail_lines", "uri_userinfo_full"]),
+    # The published `tors.LOG_RULES_ALL` preset (every name, both opt-in lanes
+    # included): the selection that ships as `"all"` in both bindings.
+    ("all-preset", list(tors.LOG_RULES_ALL)),
 ]
 
 #: The single-rule selections, DERIVED from the lane table above so a lane
@@ -373,12 +386,10 @@ class TestQuotedPin:
         lengths = [len(n) for n in QUOTED_CRED_PARAM_NAMES_EXTENDED]
         assert lengths == sorted(lengths, reverse=True)
 
-    def test_the_canonical_rule_order_is_pinned(self) -> None:
-        # The chain order reference and tors both apply, independent of the
-        # caller's rule order: userinfo, DETAIL's two segmenters, the five
-        # protocol rules, the conninfo pass (its anchor grammars and key
-        # sets under the three names), the unified secret pass, and the
-        # opt-in truncated-PEM lane that joins it.
+    def test_the_canonical_rule_name_order_is_pinned(self) -> None:
+        # The published name order, independent of the caller's selection
+        # order. Application order is separate: the fused userinfo pass runs
+        # first even though its opt-in widest-mode name is appended last.
         assert SCRUB_RULES == (
             "uri_userinfo",
             "pg_detail_lines",
@@ -392,7 +403,16 @@ class TestQuotedPin:
             "libpq_conninfo_creds",
             "secret_tokens",
             "pem_key_truncated",
+            "uri_userinfo_full",
         )
+
+    def test_the_published_preset_is_the_reference_tuple(self) -> None:
+        # Two spellings of the same published set: the binding's preset tuple
+        # and the oracle's canonical name tuple. A rule added to one alone
+        # would leave the differential corpus running a different chain than
+        # `rules="all"` does.
+        assert tuple(tors.LOG_RULES_ALL) == LOG_RULES_ALL
+        assert tuple(tors.LOG_RULES_DEFAULT) == LOG_RULES_DEFAULT
 
     def test_every_rule_has_a_single_rule_differential_lane(self) -> None:
         # `_SINGLE_RULE_LANES` is derived from RULE_LANES, so a rule added to
@@ -994,6 +1014,60 @@ def _userinfo_grid() -> list[str]:
     return out
 
 
+# The full-userinfo mode's neighborhoods: the same prefix/scheme seams as the
+# password grid, crossed with every authority shape the widest mode decides
+# differently — passwordless userinfo, empty and colon-only userinfo, an
+# authority with no `@` (a host, `host:port` included), multi-`@` userinfo,
+# and an authority-inline escaped `DETAIL:` marker both with and without a
+# candidate before it.
+_USERINFO_FULL_GRID_USERINFO = [
+    "token@h",
+    "u:pw@h",
+    "u:@h",
+    ":pw@h",
+    "@h",
+    ":@h",
+    "::@h",
+    "u:p@ss@h",
+    "user@contoso.com:p@h",
+    "example.com:8080",
+    "example.com",
+    "token@h\\nDETAIL:x",
+    "u:p@ss\\nDETAIL:x",
+    "u:pw\\n    +   | DETAIL:x",
+    "@h\\nDETAIL:x",
+    ":\\nDETAIL:x",
+    "example.com\\nDETAIL:x",
+]
+
+
+def _userinfo_full_grid() -> list[str]:
+    # The boundary seams the scheme check shares with the password grid (`""`
+    # at text start, a non-word space, a word char, and an Other_Alphabetic
+    # mark CPython's `\w` rejects) over the full scheme alphabet, crossed with
+    # every authority shape above.
+    out = []
+    for prefix, scheme, authority in itertools.product(
+        ["", " ", "_", "\u093e"], _USERINFO_GRID_SCHEME, _USERINFO_FULL_GRID_USERINFO
+    ):
+        out.append(f"{prefix}{scheme}://{authority}")
+    # The widest mode's authority terminators: an `@` in a path, query, or
+    # fragment is never userinfo, and a second authority still masks.
+    out.extend(
+        [
+            "https://host/path/alice@example.com",
+            "https://host?email=alice@example.com",
+            "https://host#section@2",
+            "mailto:a@b",
+            "https://token@h postgres://u:pw@db/x",
+            "a://u:p://q@h",
+            "a://u:abc://u2:p2@h2",
+            "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+        ]
+    )
+    return out
+
+
 _ESCAPED_GRID_OPENER = ["", "E('", 'E("', "x ", "\n", "''"]
 _ESCAPED_GRID_ESC_NL = ["\\n", "\\r\\n"]
 _ESCAPED_GRID_WS = ["", " ", "\t", " \t "]
@@ -1204,6 +1278,7 @@ def _userinfo_fail_cases() -> list[str]:
 _CORPUS_CASES: list[str] = (
     _CORPUS
     + _userinfo_grid()
+    + _userinfo_full_grid()
     + _escaped_grid()
     + _param_grid()
     + _bare_auth_grid()
@@ -1217,8 +1292,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_597
-_RULE_LANE_COUNT = 20  # 12,597 x 20 = 251,940 (lane, text) pairs
+_CORPUS_CASE_COUNT = 13_217
+_RULE_LANE_COUNT = 24  # 13,217 x 24 = 317,208 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1376,6 +1451,7 @@ class TestHypothesisDifferential:
         for rules in (
             ["pg_detail_lines"],
             ["uri_userinfo"],
+            ["uri_userinfo_full"],
             ["uri_query_creds"],
             ["uri_query_creds_extended"],
         ):
@@ -1395,6 +1471,7 @@ class TestHypothesisDifferential:
         for rules in (
             ["pg_detail_lines"],
             ["uri_userinfo"],
+            ["uri_userinfo_full"],
             ["uri_query_creds"],
             ["uri_query_creds_extended"],
         ):
@@ -1411,7 +1488,13 @@ class TestHypothesisDifferential:
         # newlines, HINT lines, DSNs).
         text = "".join(pieces)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
-        for rules in (["pg_detail_lines"], ["uri_userinfo"], ["uri_userinfo", "pg_detail_lines"]):
+        for rules in (
+            ["pg_detail_lines"],
+            ["uri_userinfo"],
+            ["uri_userinfo_full"],
+            ["uri_userinfo", "pg_detail_lines"],
+            ["uri_userinfo_full", "pg_detail_lines"],
+        ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
 
@@ -1585,18 +1668,22 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
 
 
 @pytest.mark.timing
-def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
-    """Linearity contract as a wall band: K=2000 failed userinfo anchors
-    sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@`` anywhere) scrubs
-    inside 60ms. Without fail-skip, each of the K anchors re-walks the tail
-    (O(K*M)); the fail-skip pass is linear and measures <1ms, so 60ms is a
-    ~60x+ margin only a complexity regression can reach. Timing-lane
-    (``-m timing``): the 3.12 leg runs it, per-PR legs deselect it."""
+@pytest.mark.parametrize(
+    "rules",
+    [["uri_userinfo"], ["uri_userinfo_full"]],
+    ids=["password-mode", "full-mode"],
+)
+def test_scrub_userinfo_fail_chain_wall_stays_linear(rules: list[str]) -> None:
+    """Linearity contract as a wall band, for both userinfo modes: K=2000
+    failed anchors sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@``
+    anywhere) scrub inside 60ms. Without fail-skip, each of the K anchors
+    re-walks the tail (O(K*M)); the fail-skip pass is linear and measures
+    <1ms, so 60ms is a ~60x+ margin only a complexity regression can reach.
+    Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs deselect
+    it."""
     text = _userinfo_fail_chain(2000, 200_000)
-    assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
-        text, ["uri_userinfo"]
-    )
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
+    assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0
 
 
 @pytest.mark.timing
