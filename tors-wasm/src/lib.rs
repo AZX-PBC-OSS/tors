@@ -130,7 +130,7 @@ pub fn scrub_pii_report_json(
 }
 
 /// Forward to [`core::has_visible_ink`]; `mask` marks the neutralized
-/// lone-surrogate positions (see [`printability_mask`]).
+/// lone-surrogate positions (see `printability_mask`).
 #[wasm_bindgen]
 pub fn has_visible_ink(text: &str, mask: Option<Vec<u32>>) -> bool {
     core::has_visible_ink(text, &printability_mask(mask))
@@ -191,6 +191,24 @@ pub fn unfold_spans_json(folded_json: &str, spans_json: &str) -> Result<String, 
     js(core::unfold_spans_json(folded_json, spans_json))
 }
 
+/// Validate a folded scan's options without scanning text, in
+/// [`core::fold_with_offsets_json`]'s exact order: `max_chars`, then
+/// `fold_fullstop`, then the mode name and the fullstop/mode combination.
+///
+/// The TypeScript boundary calls this when it refuses an oversized input
+/// before copying it into WASM, so an incoherent option still reports itself
+/// instead of being hidden behind the input limit.
+#[wasm_bindgen]
+pub fn validate_fold_options(
+    mode: Option<String>,
+    max_chars: Option<JsValue>,
+    fold_fullstop: JsValue,
+) -> Result<(), String> {
+    js(parse_max_chars(max_chars.as_ref()))?;
+    let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+    js(core::validate_fold_options(mode.as_deref(), fold_fullstop))
+}
+
 /// Immutable compiled redactor handle wrapping [`compiled::Redactor`].
 #[wasm_bindgen]
 pub struct WasmRedactor {
@@ -222,6 +240,39 @@ impl WasmRedactor {
     /// Forward to [`compiled::Redactor::contains`].
     pub fn contains(&self, text: &str) -> Result<bool, String> {
         js(self.inner.contains(text))
+    }
+
+    /// Forward to [`compiled::Redactor::max_input_chars`].
+    pub fn max_input_chars(&self) -> Option<u32> {
+        self.inner.max_input_chars()
+    }
+
+    /// Forward to [`compiled::Redactor::overflow_replacement`].
+    pub fn overflow_replacement(&self) -> Option<String> {
+        self.inner.overflow_replacement()
+    }
+
+    /// Forward to [`compiled::Redactor::find_spans_folded_json`], validating
+    /// `max_chars` as a raw JS number and `fold_fullstop` as a raw JS boolean.
+    pub fn find_spans_folded(
+        &self,
+        text: &str,
+        mode: Option<String>,
+        max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
+        resolve_overlaps: bool,
+        mask: Option<Vec<u32>>,
+    ) -> Result<String, String> {
+        let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self.inner.find_spans_folded_json(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            resolve_overlaps,
+            &printability_mask(mask),
+        ))
     }
 
     /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars`

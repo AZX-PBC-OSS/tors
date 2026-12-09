@@ -6,8 +6,23 @@
 //! a rule set written for the Python binding compiles here unchanged:
 //!
 //! ```json
-//! {"rules": [...], "default_replace": "***", "salt": null, "max_spans": null}
+//! {
+//!   "rules": [...],
+//!   "default_replace": "***",
+//!   "salt": null,
+//!   "max_spans": null,
+//!   "max_input_chars": null,
+//!   "on_limit_exceeded": "throw",
+//!   "overflow_replacement": null
+//! }
 //! ```
+//!
+//! `max_input_chars` caps the Unicode scalar values one scan accepts, and
+//! `on_limit_exceeded` selects what a scan past a compiled limit answers:
+//! `"throw"` (the default) refuses, while `"redact"` answers fail-closed with
+//! `overflow_replacement` (default `"***"`, never a rule's own replacement).
+//! Span reports refuse either way: they cannot be fabricated from text the
+//! engine did not scan.
 //!
 //! Every object in it is closed: an unknown field, an unknown charset /
 //! boundary / validator / replacement / rule-kind spelling, or a value the
@@ -46,9 +61,10 @@ use serde_json::{Map, Value};
 
 use tors::fold_impl;
 use tors::redactor_impl::{
-    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
-    KeyMatcherOptions, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError,
-    RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
+    CompiledRedactorOptions, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy, MAX_RULES,
+    MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec,
+    RuleSpecKind, Seg, Validator,
 };
 
 use crate::core::{
@@ -598,6 +614,41 @@ struct RedactorSpec {
     salt: Option<String>,
     #[serde(default)]
     max_spans: Option<u32>,
+    #[serde(default)]
+    max_input_chars: Option<u32>,
+    #[serde(default)]
+    on_limit_exceeded: Option<String>,
+    #[serde(default)]
+    overflow_replacement: Option<String>,
+}
+
+/// Resolve the spec's `on_limit_exceeded`/`overflow_replacement` pair into the
+/// engine's fail-closed policy.
+///
+/// The spec is closed, so a replacement configured under `"throw"`, or an
+/// unknown action, refuses the whole document: the combination has no meaning,
+/// and silently keeping one half of it would leave a config that does not do
+/// what it says. `"redact"` defaults to the `"***"` literal, never a rule's
+/// own replacement, because an unread input says nothing about which rules
+/// would have matched.
+fn parse_limit_policy(
+    on_limit_exceeded: Option<&str>,
+    overflow_replacement: Option<String>,
+) -> Result<LimitPolicy, CoreError> {
+    match on_limit_exceeded.unwrap_or("throw") {
+        "throw" => match overflow_replacement {
+            None => Ok(LimitPolicy::Throw),
+            Some(_) => Err(CoreError::invalid_spec(
+                "overflow_replacement requires on_limit_exceeded \"redact\"",
+            )),
+        },
+        "redact" => Ok(LimitPolicy::Redact(
+            overflow_replacement.unwrap_or_else(|| "***".to_owned()),
+        )),
+        other => Err(CoreError::invalid_spec(format!(
+            "on_limit_exceeded must be \"throw\" or \"redact\", not {other:?}"
+        ))),
+    }
 }
 
 /// A compiled rule set: parse once, scan many texts.
@@ -628,10 +679,31 @@ impl Redactor {
             .into_iter()
             .map(|value| rule(value, &default_replace))
             .collect::<Result<Vec<_>, _>>()?;
-        let max_spans = spec.max_spans.map(|limit| limit as usize);
-        let compiled = CompiledRedactor::compile(specs, spec.salt, max_spans)
+        let limit_policy =
+            parse_limit_policy(spec.on_limit_exceeded.as_deref(), spec.overflow_replacement)?;
+        // `CompiledRedactorOptions` is non-exhaustive outside the engine's own
+        // crate, so the option set is built from its defaults field by field.
+        let mut options = CompiledRedactorOptions::default();
+        options.salt = spec.salt;
+        options.max_spans = spec.max_spans.map(|limit| limit as usize);
+        options.max_input_chars = spec.max_input_chars.map(|limit| limit as usize);
+        options.limit_policy = limit_policy;
+        let compiled = CompiledRedactor::compile_with_options(specs, options)
             .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
         Ok(Self(compiled))
+    }
+
+    /// The most Unicode scalar values one scan accepts, or `None` for no cap.
+    pub fn max_input_chars(&self) -> Option<u32> {
+        // The spec bounds the cap to `u32`, so narrowing the engine's value
+        // back to the spec's unit is lossless.
+        self.0.max_input_chars().map(|max| max as u32)
+    }
+
+    /// The replacement a `"redact"` overflow answers with, or `None` under
+    /// `"throw"`.
+    pub fn overflow_replacement(&self) -> Option<String> {
+        self.0.overflow_replacement().map(str::to_owned)
     }
 
     /// The redacted text.
@@ -654,15 +726,35 @@ impl Redactor {
     /// every rule's surviving candidates are reported unresolved, so a partial
     /// overlap shows both spans.
     pub fn find_spans_json(&self, text: &str, resolve_overlaps: bool) -> Result<String, CoreError> {
-        let mut spans: Vec<SpanWire> = self
+        let spans = self
             .0
             .find_spans(text, resolve_overlaps)
-            .map_err(scan_error)?
-            .into_iter()
-            .map(SpanWire::from)
-            .collect();
-        offsets::remap_codepoint_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
-        json_of(&spans)
+            .map_err(scan_error)?;
+        spans_document(text, spans)
+    }
+
+    /// The spans a folded scan redacts, as JSON in UTF-16 code units.
+    ///
+    /// `mode`, `fold_fullstop` and `max_chars` mean what they mean in
+    /// [`Self::scrub_folded`]; `resolve_overlaps` selects between the resolved
+    /// unions and every lane's surviving candidates. A limit overflow always
+    /// refuses, whatever the compiled policy: a report can never be fabricated
+    /// from a text the engine did not scan.
+    pub fn find_spans_folded_json(
+        &self,
+        text: &str,
+        mode: Option<&str>,
+        fold_fullstop: Option<bool>,
+        max_chars: Option<usize>,
+        resolve_overlaps: bool,
+        mask: fold_impl::PrintabilityMask<'_>,
+    ) -> Result<String, CoreError> {
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
+        let spans = self
+            .0
+            .find_spans_folded_masked(text, mode, fold_fullstop, max_chars, resolve_overlaps, mask)
+            .map_err(scan_error)?;
+        spans_document(text, spans)
     }
 
     /// The scrubbed text, the per-rule counts, and the spans (JSON).
@@ -698,8 +790,7 @@ impl Redactor {
         max_chars: Option<usize>,
         mask: fold_impl::PrintabilityMask<'_>,
     ) -> Result<String, CoreError> {
-        let mode = parse_fold_mode(mode)?;
-        let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
         self.0
             .scrub_folded_masked(text, mode, fold_fullstop, max_chars, mask)
             .map(|out| out.into_owned())
@@ -723,12 +814,32 @@ impl Redactor {
         max_chars: Option<usize>,
         mask: fold_impl::PrintabilityMask<'_>,
     ) -> Result<bool, CoreError> {
-        let mode = parse_fold_mode(mode)?;
-        let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
         self.0
             .contains_folded_masked(text, mode, fold_fullstop, max_chars, mask)
             .map_err(scan_error)
     }
+}
+
+/// Resolve a folded scan's `mode`/`fold_fullstop` pair, exactly as
+/// [`Redactor::scrub_folded`] does.
+fn fold_options(
+    mode: Option<&str>,
+    fold_fullstop: Option<bool>,
+) -> Result<(fold_impl::Mode, bool), CoreError> {
+    let mode = parse_fold_mode(mode)?;
+    let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
+    Ok((mode, fold_fullstop))
+}
+
+/// A span report as JSON, in UTF-16 code-unit offsets of `text`.
+fn spans_document(
+    text: &str,
+    spans: Vec<tors::redactor_impl::SpanInfo>,
+) -> Result<String, CoreError> {
+    let mut spans: Vec<SpanWire> = spans.into_iter().map(SpanWire::from).collect();
+    offsets::remap_codepoint_spans(text, &mut spans, |s| (&mut s.start, &mut s.end));
+    json_of(&spans)
 }
 
 /// Classify a scan refusal by the code the boundary reports.

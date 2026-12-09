@@ -23,6 +23,10 @@ export interface WasmRedactorHandle {
   scrub_report_json(text: string): string;
   find_spans_json(text: string, resolveOverlaps: boolean): string;
   contains(text: string): boolean;
+  /** The compiled Unicode-scalar input cap, or `undefined` when unbounded. */
+  max_input_chars(): number | undefined;
+  /** The `"redact"` overflow answer, or `undefined` under `"throw"`. */
+  overflow_replacement(): string | undefined;
   scrub_folded(
     text: string,
     mode?: string | null,
@@ -37,6 +41,14 @@ export interface WasmRedactorHandle {
     foldFullstop?: boolean,
     mask?: Uint32Array,
   ): boolean;
+  find_spans_folded(
+    text: string,
+    mode: string | null,
+    maxChars: number | null,
+    foldFullstop: boolean | undefined,
+    resolveOverlaps: boolean,
+    mask?: Uint32Array,
+  ): string;
   free(): void;
 }
 
@@ -80,6 +92,11 @@ interface WasmModule {
     mask?: Uint32Array,
   ): string;
   unfold_spans_json(foldedJson: string, spansJson: string): string;
+  validate_fold_options(
+    mode: string | null,
+    maxChars: number | null,
+    foldFullstop: boolean | undefined,
+  ): void;
 }
 
 /** The exports this package calls, checked by name when the module loads. */
@@ -97,6 +114,7 @@ const EXPORTS = [
   "strip_controls",
   "fold_with_offsets_json",
   "unfold_spans_json",
+  "validate_fold_options",
 ] as const satisfies readonly (keyof WasmModule)[];
 
 const require = createRequire(import.meta.url);

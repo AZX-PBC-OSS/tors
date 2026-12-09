@@ -11,9 +11,11 @@ import {
   unfoldSpans,
   type CompiledSpan,
   type ControlMode,
+  type FoldedFindSpansOptions,
   type FoldMode,
   type FoldedText,
   type KeyMatcherOptions,
+  type LimitExceededAction,
   type RedactorReport,
   type SpanInput,
 } from "../src/index.js";
@@ -95,12 +97,20 @@ export function scrubWithHandles(): readonly string[] {
   const composed: KeyMatcherOptions = { splitCamelCase: true, separatorEquivalence: true };
   using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8, salt: null });
   using defaultRedactor = CompiledRedactor.fromRules([Rule.prefix("q", ["q-"], null)], null);
+  const limitAction: LimitExceededAction = "redact";
+  using limited = CompiledRedactor.fromRules(rules, {
+    maxInputChars: 1024,
+    onLimitExceeded: limitAction,
+    overflowReplacement: "***",
+  });
+  using throwing = CompiledRedactor.fromRules(rules, { maxInputChars: 0, onLimitExceeded: "throw" });
   using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
   using defaultMatcher = CompiledKeyMatcher.fromKeys(["token"], null);
   using camelMatcher = CompiledKeyMatcher.fromKeys(["api"], camelOnly);
   using equivalentMatcher = CompiledKeyMatcher.fromKeys(["api_key"], equivalent);
   using composedMatcher = CompiledKeyMatcher.fromKeys(["api_key"], composed);
   void defaultRedactor;
+  void throwing;
   void defaultMatcher;
   void scrubLogText("text", null);
   void scrubLogText("text", "all");
@@ -117,6 +127,14 @@ export function scrubWithHandles(): readonly string[] {
   const equivalentMatched: string | undefined = equivalentMatcher.matchingKey("x-api-key");
   const composedMatched: string | undefined = composedMatcher.matchingKey("xApiKey");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
+  const foldedOptions: FoldedFindSpansOptions = {
+    mode: diMode,
+    maxChars: 64,
+    foldFullstop: true,
+    resolveOverlaps: false,
+  };
+  const foldedSpans: readonly CompiledSpan[] = limited.findSpansFolded("text", foldedOptions);
+  const defaultFoldedSpans: readonly CompiledSpan[] = limited.findSpansFolded("text", null);
   const foundFolded: boolean = redactor.containsFolded("text", "nfkc_renderless", 64, true);
   const foundDiFolded: boolean = redactor.containsFolded("text", diMode, 64, false);
   const foldedText: string = redactor.scrubFolded("text", "nfkc_invisible", 64, false);
@@ -127,6 +145,8 @@ export function scrubWithHandles(): readonly string[] {
   return [
     ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...spans.map((span) => span.label),
+    ...foldedSpans.map((span) => `${span.rule}:${span.start}-${span.end}`),
+    ...defaultFoldedSpans.map((span) => span.label),
     `${matched ?? ""}:${camelMatched ?? ""}:${equivalentMatched ?? ""}`,
     `${composedMatched ?? ""}:${count}:${foldedText}`,
     String(foundFolded),
