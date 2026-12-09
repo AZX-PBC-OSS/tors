@@ -55,13 +55,18 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   ``eyJ`` never
   matches: one consumer's API legitimately carries eyJ-shaped non-secret
   cursors) — each a literal prefix plus a minimal ``[A-Za-z0-9_-]`` tail
-  consumed maximally, tried longest-prefix-first with fall-through, and
-  never firing mid-token (a prefix glued to a preceding key-charset char
-  is that token's fragment, the ``xak-...`` cut), UNLESS that char ends
-  a complete escape sequence (``%XX``, ``\\uXXXX``, ``\\xHH``, ``\\NNN``
-  octal, ``\\X``): logs carry keys inside JSON strings, .NET spellings,
-  URL encodings, C byte-repr and octal spellings, and the escape's tail
-  byte is formatting material, not a word.
+  consumed maximally and tried longest-prefix-first with fall-through to
+  the shorter heads the left boundary permits. The left boundary is
+  three-state: a prefix glued to a preceding word char (``[A-Za-z0-9_]``)
+  is that token's fragment and never fires (the ``xak-...`` cut), UNLESS
+  that char ends a complete escape sequence (``%XX``, ``\\uXXXX``,
+  ``\\xHH``, ``\\NNN`` octal, ``\\X``), an ANSI CSI sequence, or opens a
+  ``-----BEGIN `` PEM head; a literal ``-`` admits the unambiguous vendor
+  prefixes only, so hyphen-joined labels (``-AKIA...``) scrub while
+  kebab-case prose (``locale-sk-...``) does not; anything else is a clean
+  boundary. Logs carry keys inside JSON strings, .NET spellings, URL
+  encodings, C byte-repr and octal spellings, and the escape's tail byte
+  is formatting material, not a word.
 - the rules contract: ``None`` = ``PII_RULES_DEFAULT`` in the canonical
   pipeline order
   (api_keys FIRST — a key's tail can spell a dash-separated domestic

@@ -32,13 +32,18 @@
 //!   implementation — a bug-for-bug transcription cannot catch grammar
 //!   drift such as refusing a digit-led Slack final section.
 //! * The structured lane: a token-grammar-aware generator (a valid
-//!   head, the section skeleton, boundary jitter) so COMPLETE token
+//!   head, the tail skeleton, boundary jitter) so COMPLETE token
 //!   spellings — digit-led slack final sections included — occur at
 //!   meaningful rates instead of the flat alphabet's combinatorial
-//!   mercy. The jitter is boundary-clean (no key-charset chars, no
-//!   `%`/`\` spellings), where oracle parity is exact; the
-//!   hostile-glue and escape shapes ride the raw lane, whose oracle
-//!   transcribes the carve-outs.
+//!   mercy. Every canonical `VENDOR_ROWS` row (and the `gh?_` and
+//!   `Bearer eyJ` marker lanes) is spellable, at a tail one byte short
+//!   of, at, and one byte over its pinned width, and each case picks an
+//!   explicit left-boundary lead — none, a literal `'-'`, or a word
+//!   byte — so `Clean`, `Hyphen` and `Blocked` are all reachable across
+//!   the corpus. The jitter itself is boundary-clean (no
+//!   key-charset chars, no `%`/`\` spellings), where oracle parity is
+//!   exact; the hostile-glue and escape shapes ride the raw lane, whose
+//!   oracle transcribes the carve-outs.
 //! * The report-vs-scrub consistency: `scrub_secrets_report`'s text is
 //!   the scrub's text for the same args, and every span re-derives from
 //!   the INPUT (one pass, input coordinates).
@@ -196,6 +201,27 @@ fn is_vclass(c: char, class: VClass) -> bool {
         VClass::Hex => is_hex(c),
         VClass::Whsec => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'),
         VClass::Whsk => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='),
+    }
+}
+
+/// The alphabet one vendor tail class admits, so a generated tail is a
+/// valid run of its row's own class rather than a near-miss of the wrong
+/// shape.
+fn vclass_alphabet(class: VClass) -> &'static [u8] {
+    // The shared key charset: base62 plus the two separators.
+    const KEY: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+    // Azure: base64 plus the padding `=`.
+    const AZURE: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/=";
+    // The `whsec_` class: the Azure set plus the separators Stripe's
+    // non-base64 secrets carry.
+    const WHSEC: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/_-=";
+    match class {
+        VClass::Key => KEY,
+        VClass::Aws => AWS_TAIL,
+        VClass::Alnum => B62,
+        VClass::Hex => HEX,
+        VClass::Whsec => WHSEC,
+        VClass::Whsk => AZURE,
     }
 }
 
@@ -896,12 +922,18 @@ enum Grammar {
     Stripe,
     GithubModern,
     GithubLegacy,
+    /// Any canonical [`VENDOR_ROWS`] row, by index: every vendor tail
+    /// shape (the dashed `whsec_` class, the segmented rows, the base64
+    /// Azure class) and every hyphen flag, without duplicating the table.
+    Vendor(u8),
+    /// `Bearer eyJ…`: the JWT marker lane.
+    Jwt,
 }
 
 /// Boundary-clean jitter alphabet: punctuation and CJK only — nothing
 /// in the shared glue class, no `%`/`\` escape spellings, no dash — so
-/// a generated token sits at a clean boundary, where oracle parity is
-/// exact (the hostile-glue and escape shapes ride the raw lane).
+/// the surrounding jitter cannot change the explicit lead's boundary state
+/// (the hostile-glue and escape shapes ride the raw lane).
 const JITTER: &[u8] = " \t=,;:.!?()[]{}\"'`|\u{e9}\u{3042}\u{1f600}".as_bytes();
 const DIGITS: &[u8] = b"0123456789";
 const B62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -923,13 +955,14 @@ fn spell(entropy: &mut &[u8], alphabet: &[u8], len: usize) -> String {
 }
 
 /// A token-grammar-aware case: a complete per-grammar token skeleton
-/// (valid head + section structure) with boundary jitter, so complete
+/// (valid head + tail structure) with boundary jitter, so complete
 /// token spellings — digit-led Slack final sections included — occur at
 /// meaningful rates rather than relying on flat-alphabet coincidence.
 #[derive(Debug, Arbitrary)]
 struct TokenCase {
     grammar: Grammar,
-    /// Slack digit-section count bias and section width bias.
+    /// Slack digit-section count bias and section width bias (and the
+    /// vendor/JWT tail-width bias: `min - 1`, `min`, `min + 1`).
     sections: u8,
     width: u8,
     /// Slack final-run length bias.
@@ -938,6 +971,10 @@ struct TokenCase {
     digit_led: bool,
     pre_len: u8,
     post_len: u8,
+    /// The char glued directly before the token: none (the clean case),
+    /// a literal `'-'` (the hyphen arm), or a word byte (the blocked
+    /// arm) — the three `LeftBoundary` states.
+    lead: u8,
     entropy: Vec<u8>,
 }
 
@@ -1007,10 +1044,47 @@ impl TokenCase {
                 format!("{prefix}{}", spell(&mut ent, B62, 36))
             }
             Grammar::GithubLegacy => spell(&mut ent, HEX, 40),
+            Grammar::Vendor(k) => {
+                let row = &VENDOR_ROWS[k as usize % VENDOR_ROWS.len()];
+                let mut token = String::from(row.head);
+                match row.tail {
+                    // One byte short of, at, and one byte over the pinned
+                    // minimum: both the near-miss refusal and the match fire.
+                    VTail::Run(min, class) => {
+                        let width = min.saturating_sub(1) + (self.width % 3) as usize;
+                        token.push_str(&spell(&mut ent, vclass_alphabet(class), width));
+                    }
+                    VTail::Split(width, delim, min, first, second) => {
+                        let first_width = width.saturating_sub(1) + (self.width % 3) as usize;
+                        token.push_str(&spell(&mut ent, vclass_alphabet(first), first_width));
+                        token.push(delim);
+                        token.push_str(&spell(&mut ent, vclass_alphabet(second), min));
+                    }
+                }
+                token
+            }
+            Grammar::Jwt => {
+                // `Bearer` + space + `eyJ`, then the three maximal segments
+                // (the marker consumed the first segment's own head).
+                let mut token = String::from("Bearer eyJ");
+                for seg in 0..3 {
+                    let width = 8 + (self.width % 5) as usize;
+                    token.push_str(&spell(&mut ent, vclass_alphabet(VClass::Key), width));
+                    if seg < 2 {
+                        token.push('.');
+                    }
+                }
+                token
+            }
         };
         let pre = spell(&mut ent, JITTER, (self.pre_len % 5) as usize);
         let post = spell(&mut ent, JITTER, (self.post_len % 5) as usize);
-        (token.clone(), format!("{pre}{token}{post}"))
+        let lead = match self.lead % 3 {
+            0 => "",
+            1 => "-",
+            _ => "_",
+        };
+        (token.clone(), format!("{pre}{lead}{token}{post}"))
     }
 }
 

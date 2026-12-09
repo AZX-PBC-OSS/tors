@@ -909,8 +909,9 @@ class TestSecretBoundaryLeakGuards:
             assert self._secret(rule, token) not in out, (rule, text)
 
     def test_head_suffix_of_a_longer_word_never_fires(self, rule: str, token: str) -> None:
-        # The head glued to a preceding key-charset char is mid-token:
-        # `MYAKIA...` (AKIA as the suffix of a longer word), `xxoxb-...`.
+        # The head glued to a preceding word char (`[A-Za-z0-9_]`) is
+        # mid-token: `MYAKIA...` (AKIA as the suffix of a longer word),
+        # `xxoxb-...`.
         for glued in ["M" + token, "x" + token, "_" + token]:
             assert tors.scrub_secrets(glued, [rule]) == glued, glued
 

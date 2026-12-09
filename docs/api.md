@@ -1395,7 +1395,7 @@ identifier).
   live/temporary credential prefixes. AWS documents no checksum for
   access key IDs, so none is validated and none is claimed. False
   positives: `[0-9A-Z]` strings at least 20 chars with an `AKIA`/`ASIA`
-  head at a clean boundary — rare outside real key material.
+  head at a clean or hyphen boundary — rare outside real key material.
 - `slack_token` — case-insensitive `xox[abprso]-` + one or more
   digit-run/dash sections + a final alphanumeric run: detect-secrets'
   Slack detector (`xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+` under

@@ -761,6 +761,65 @@ _CORPUS: list[str] = [
     f"key={_AWS_ID} ok",  # punctuation boundary fires
     f"-{_AWS_ID}",  # hyphen left boundary fires for unambiguous prefixes
     f"build-hf_{'a' * 20}",  # hyphen left boundary fires for Hugging Face
+    # Hyphen-preceded table rows: every unambiguous vendor prefix in the
+    # secret surface's canonical grammar accepts a literal `'-'` left
+    # boundary, so each row no existing case places on a hyphen boundary
+    # (`-AKIA…` and `build-hf_…` above already do) gets its own minimal
+    # synthesized token. This keeps a per-row drift (a mistyped tail class,
+    # a lost hyphen flag) a parity failure instead of a silent coverage
+    # hole.
+    f"-{_ASIA_ID}",
+    f"-github_pat_{'a' * 22}",
+    f"-glagent-{'a' * 20}",
+    f"-glsoat-{'a' * 20}",
+    f"-glffct-{'a' * 20}",
+    f"-glpat-{'a' * 20}",
+    f"-glrtr-{'a' * 20}",
+    f"-glcbt-{'a' * 20}",
+    f"-glptt-{'a' * 20}",
+    f"-glimt-{'a' * 20}",
+    f"-gloas-{'a' * 20}",
+    f"-glft-{'a' * 20}",
+    f"-gldt-{'a' * 20}",
+    f"-glrt-{'a' * 20}",
+    f"-glwt-{'a' * 20}",
+    f"-{_GH_TOKEN}",  # the `gh?_` lane (the secret surface's own base62 tail)
+    f"-gsk_{'a' * 20}",
+    f"-sk-svcacct-{'a' * 20}",
+    f"-sk-proj-{'a' * 20}",
+    f"-sk-ant-{'a' * 20}",
+    f"-sk_live_{'a' * 24}",
+    f"-sk_test_{'a' * 24}",
+    f"-pk_live_{'a' * 24}",
+    f"-pk_test_{'a' * 24}",
+    f"-rk_live_{'a' * 24}",
+    f"-rk_test_{'a' * 24}",
+    f"-pypi-AgE{'a' * 50}",
+    f"-pat{'a' * 14}.{'a' * 64}",
+    f"-AccountKey={'a' * 40}",
+    f"-AIza{'a' * 35}",
+    f"-azxdev_{'a' * 20}",
+    f"-fw_{'a' * 20}",
+    f"-whsk_{'a' * 24}",
+    f"-ya29.{'a' * 20}",
+    f"-npm_{'a' * 36}",
+    f"-SG.{'a' * 22}.{'a' * 43}",
+    f"-_gitlab_session={'a' * 40}",
+    # The Standard Webhooks `whsec_` tail class itself carries `'-'`, so a
+    # dashed webhook secret pins the reference's `whsec` class on both
+    # boundaries (its 24th byte is a `-`, not a padding char).
+    f"whsec_{'a' * 23}-x",
+    f"-whsec_{'a' * 23}-x",
+    "prefix-xoxb-1-2-abc123",  # the Slack section lane accepts a hyphen lead
+    # The hyphen-DENIED short lowercase heads: a literal `'-'` must not make
+    # them fire (kebab-case prose), the mirror of the rows above.
+    f"-ak-{'a' * 20}",
+    f"-fw-{'a' * 20}",
+    f"-wk-{'a' * 20}",
+    f"-wd-{'a' * 43}",
+    f"-w-{'a' * 43}",
+    f"-xai-{'a' * 20}",
+    f"-cn-{'a' * 12}.{'a' * 43}",
     f"my_{_AWS_ID}",  # underscore stays blocked
     f"env_hf_{'a' * 20}",  # underscore stays blocked
     "deploy-cn-north-1-production-service-v2",  # kebab-case short head stays untouched
@@ -1158,8 +1217,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_550
-_RULE_LANE_COUNT = 20  # 12,550 x 20 = 251,000 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_597
+_RULE_LANE_COUNT = 20  # 12,597 x 20 = 251,940 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1282,12 +1341,13 @@ _DETAIL_PIECES = st.lists(
             "E('",
             # secret-token pieces (the unified secret pass's shapes and its glue
             # class): a firing token, its near-miss extensions, a token's
-            # own output spelling (a fixed point), and the boundary chars
-            # the grammar's glue class refuses.
+            # own output spelling (a fixed point), and the chars that select
+            # the hyphen or blocked mid-token boundary arm.
             _AWS_ID,
             _AWS_ID + "X",
             "X" + _AWS_ID,
             "xoxb-1-2-abc123",
+            f"whsec_{'a' * 23}-x",
             _STRIPE_LIVE,
             _GH_TOKEN,
             "0123456789abcdef0123456789abcdef01234567",

@@ -150,9 +150,10 @@
 //!   admin-served ledger. Growing the family set is a new-evidence
 //!   decision, never a drive-by. Three discipline rules:
 //!   the prefixes are tried LONGEST-FIRST with fall-through (a
-//!   too-short `sk-ant-` tail falls through to the bare `sk-` family,
-//!   whose own tail swallows the `ant-` spelling — still scrubbed, with
-//!   the generic prefix); a prefix glued to a preceding word char
+//!   too-short `sk-ant-` tail falls through to the bare `sk-` family on
+//!   a non-hyphen boundary, the shorter head's own tail swallowing the
+//!   `ant-` spelling — still scrubbed, with the generic prefix); a
+//!   prefix glued to a preceding word char
 //!   (`[A-Za-z0-9_]`) is MID-TOKEN and never fires (`xak-…`, `my_AKIA…` —
 //!   the same reasoning as the phone rule's clean-boundary cut, and what
 //!   keeps a second key glued to a token's digest hex from firing) UNLESS
@@ -1987,8 +1988,10 @@ pub(crate) struct KeyGrammar {
 /// it: the group is contiguous, and [`grammars_for_anchor`] slices it
 /// out). Within a group the entries are tried in order and the first
 /// whose own grammar holds wins, so `sk-ant-` outranks bare `sk-`, and a
-/// too-short `sk-ant-` tail FALLS THROUGH to the `sk-` family, whose tail
-/// swallows the `ant-` spelling (still scrubbed, the generic prefix);
+/// too-short `sk-ant-` tail FALLS THROUGH on a non-hyphen boundary to the
+/// `sk-` family, whose tail swallows the `ant-` spelling (still scrubbed,
+/// the generic prefix — after a literal `'-'` bare `sk-` does not admit
+/// the boundary, so the short `sk-ant-` tail stays visible);
 /// entries that do not prefix one another (`github_pat_` vs `ghp_`) can
 /// never both match at one position regardless. This is the
 /// evidence-backed closed set, the leaked-credential shapes the consumers
@@ -2015,9 +2018,9 @@ pub(crate) struct KeyGrammar {
 /// A
 /// sibling prefix lands as a table row, never a reopened ticket. The
 /// JWT, Slack and PEM families live outside this table (their grammars
-/// are marker/span/section shapes, not head-plus-tail), tried after it
-/// on their disjoint head bytes (`B`/`x`/`-`, which no table head starts
-/// with).
+/// are marker/span/section shapes, not head-plus-tail), tried after it;
+/// no table head prefixes a marker head or vice versa, so that order
+/// cannot change a match.
 pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
     // `g`: the GitHub, GitLab and Groq families, longest literal first
     // (github_pat_ has no shorter head inside the group; gho_/ghu_/ghs_/
@@ -2615,9 +2618,10 @@ const fn bucket_range(head: u8) -> (usize, usize) {
 }
 
 /// The head-byte groups the anchor dispatch slices out, in the order
-/// [`is_key_anchor`] spells them. `B`, `x`, `X` and `-` carry no table rows
-/// (the JWT, Slack and PEM marker grammars own those heads) and every
-/// other byte's group is derived by [`bucket_range`]. A `match` on the
+/// [`is_key_anchor`] spells them. `B`, `X` and `-` carry no table rows
+/// (the JWT, Slack and PEM marker grammars own those heads); `x` carries
+/// both the `xai-` row and Slack's marker. Every group is derived by
+/// [`bucket_range`]. A `match` on the
 /// byte, not a 256-entry range table: the table would put a load→load
 /// pair (range entry, then the row slice) on the walk's carried chain at
 /// every anchor, and the arm compares stay off it (the same reasoning
@@ -2645,8 +2649,9 @@ const UNDERSCORE_BUCKET: (usize, usize) = bucket_range(b'_');
 /// the walk's per-anchor cost (one match arm plus the group's own
 /// `starts_with` compares, never a scan of the whole table), and it is
 /// what keeps a grown table from taxing every anchor byte: prose's
-/// letters walk one to seven rows, a `-` (the PEM head, and the common
-/// dash of ordinary hyphenated text) walks none.
+/// letters walk only their own head-byte group (the few rows that byte
+/// can begin), a `-` (the PEM head, and the common dash of ordinary
+/// hyphenated text) walks none.
 #[inline]
 pub(crate) fn grammars_for_anchor(b: u8) -> &'static [KeyGrammar] {
     let (start, len) = match b {
@@ -2665,8 +2670,8 @@ pub(crate) fn grammars_for_anchor(b: u8) -> &'static [KeyGrammar] {
         b'h' => H_BUCKET,
         b'S' => S_UPPER_BUCKET,
         b'_' => UNDERSCORE_BUCKET,
-        // `B`/`x`/`-` own no table rows; any other byte is not an anchor
-        // at all (is_key_anchor filtered it already).
+        // Any other byte has no table rows and is not an anchor at all
+        // (is_key_anchor filtered it already).
         _ => (0, 0),
     };
     &KEY_GRAMMARS[start..start + len]
@@ -3161,6 +3166,29 @@ pub(crate) enum KeyLeftBoundary {
     Blocked,
 }
 
+impl KeyLeftBoundary {
+    /// Whether a [`KEY_GRAMMARS`] row may match at this boundary — the one
+    /// table-grammar gate both scanner loops (`keys_pass_impl` and
+    /// `secret_impl::scan_secrets`) share: `Clean` admits every row,
+    /// `Hyphen` only the rows whose head is an unambiguous vendor prefix,
+    /// and `Blocked` none.
+    ///
+    /// Total on purpose even though both loops short-circuit `Blocked`
+    /// before iterating, so any future caller (or a direct unit test) gets
+    /// the complete contract. Non-table arms keep their own boundary
+    /// rules: `jwt_match_at`, `pem_match_at` and the opt-in bare-40-hex
+    /// class stay `Clean`-only, and Slack inherits only the earlier
+    /// `Blocked` short-circuit.
+    #[inline]
+    pub(crate) fn permits_table_grammar(self, grammar: &KeyGrammar) -> bool {
+        match self {
+            KeyLeftBoundary::Clean => true,
+            KeyLeftBoundary::Hyphen => grammar.allows_hyphen_left,
+            KeyLeftBoundary::Blocked => false,
+        }
+    }
+}
+
 /// Classify the left boundary at `pos` for both `pii_impl::keys_pass_impl`
 /// and `secret_impl::scan_secrets`.
 ///
@@ -3188,34 +3216,6 @@ pub(crate) fn key_left_boundary(bytes: &[u8], pos: usize) -> KeyLeftBoundary {
     }
 }
 
-/// The keys pass: every leftmost match of a family grammar becomes
-/// `<family prefix>~<digest>` — the prefix VERBATIM (the non-secret half
-/// that tells the operator WHICH credential to rotate: `sk-` vs
-/// `sk-ant-` vs `github_pat_`), the digest over the FULL match (prefix +
-/// tail) — except PEM, whose token prefix is the constant `PEM`. One
-/// linear walk: a byte no prefix can start with advances one byte; an
-/// anchor byte pays the boundary check first — a prefix glued to a
-/// preceding key-charset char is MID-TOKEN and never fires (`xak-…`: in
-/// real text a key glued to a word is that word's fragment, the same
-/// reasoning as the phone rule's clean-boundary cut, and it is what
-/// keeps a second key glued to a token's digest hex from firing),
-/// UNLESS that char ends a complete escape sequence (`%XX`, `\uXXXX`,
-/// `\xHH`, `\NNN`, `\X`; see `escape_ends_before`) or an ANSI CSI
-/// sequence (see `ansi_csi_ends_before`), whose tail byte is
-/// formatting material and the head after it a fresh start, OR the
-/// position opens a PEM BEGIN head (see `pem_begin_head_at`: armor and
-/// glued key material are not a word). The check sits
-/// ahead of the grammar tries because it is the cheap arm (one table
-/// load, one more on a non-hex tail) while the tries are a handful of
-/// prefix compares: prose and dash runs are anchor-dense and
-/// candidate-poor, so the cheap gate keeps them linear; then
-/// the head-byte group of the family table longest-first with
-/// fall-through (a too-short tail falls through to the shorter
-/// prefixes), then the JWT marker grammar (its `B` head shares no
-/// prefix with any table family), then the PEM span grammar (its `-`
-/// head likewise). The tail run is MAXIMAL: a key glued to further
-/// charset material is one long key, over-redaction in the safe
-/// direction. `Cow::Borrowed` when nothing matches.
 /// The report's span kind: the contact rule that fired, or the key
 /// family that did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3264,8 +3264,9 @@ pub struct PassRec {
 /// whole and preserved verbatim (counted in `rec.skipped`, never
 /// re-scanned inside: the preserved span stays whole, the "we preserved
 /// a JWT, log it separately" semantic) — and a family whose grammar
-/// fails (too-short tail) falls through to the shorter prefixes exactly
-/// as before. `Cow::Borrowed` when nothing matched (selected or not: a
+/// fails (too-short tail) falls through to the shorter heads the left
+/// boundary permits (a `Hyphen` boundary drops every head that does not
+/// admit one). `Cow::Borrowed` when nothing matched (selected or not: a
 /// skipped span still passes its bytes through untouched).
 fn keys_pass_impl<'a>(
     text: &'a str,
@@ -3308,14 +3309,15 @@ fn keys_pass_impl<'a>(
         // 0 for PEM (the token's `PEM` is a constant).
         let mut hit: Option<(KeyFamily, usize, usize)> = None;
         for grammar in grammars_for_anchor(b) {
-            if boundary == KeyLeftBoundary::Hyphen && !grammar.allows_hyphen_left {
+            if !boundary.permits_table_grammar(grammar) {
                 continue;
             }
             if let Some(end) = grammar_match_at(bytes, pos, grammar) {
                 hit = Some((grammar.family, grammar.head.len(), end));
                 break;
             }
-            // A too-short tail falls through to the shorter heads.
+            // A too-short tail falls through to the shorter heads this
+            // boundary permits.
         }
         if hit.is_none() && boundary == KeyLeftBoundary::Clean && matches!(b, b'B' | b'b') {
             hit = jwt_match_at(bytes, pos).map(|end| (KeyFamily::Jwt, b"Bearer".len(), end));
@@ -4519,6 +4521,40 @@ pub fn scrub_pii_report(text: &str, rules: PiiRules, salt: &str) -> ScrubReport 
     }
 }
 
+/// The hyphen-denied table heads, spelled INDEPENDENTLY of
+/// [`KeyGrammar::allows_hyphen_left`] so the exhaustive boundary tests in
+/// this module and in `secret_impl` fail when a row's flag is mistyped
+/// rather than quietly agreeing with the table they exist to pin.
+#[cfg(test)]
+pub(crate) const HYPHEN_DENIED_HEADS: &[&[u8]] = &[
+    b"sk-", b"ak-", b"fw-", b"wk-", b"wd-", b"w-", b"cn-", b"xai-",
+];
+
+/// A minimal valid token for `grammar`: its literal head plus `'A'` bytes
+/// (members of every [`KeyTailClass`]) at exactly the pinned width. A
+/// [`KeyTail::Split`] row gets its exact-width first segment, the
+/// delimiter and the second minimum, which keeps the two `cn-` rows
+/// (segmented vs shared-class run) mutually distinguishable.
+#[cfg(test)]
+pub(crate) fn minimal_key_token(grammar: &KeyGrammar) -> String {
+    let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
+    let tail = match grammar.tail {
+        KeyTail::Run { min, .. } => "A".repeat(min),
+        KeyTail::Split {
+            first_width,
+            delim,
+            second_min,
+            ..
+        } => format!(
+            "{}{}{}",
+            "A".repeat(first_width),
+            delim as char,
+            "A".repeat(second_min)
+        ),
+    };
+    format!("{head}{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5627,7 +5663,32 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             key_left_boundary(b"-x-----BEGIN RSA PRIVATE KEY-----", 2),
             KeyLeftBoundary::Clean
         );
+    }
 
+    #[test]
+    fn the_table_boundary_gate_covers_every_boundary_state() {
+        // All three arms of `permits_table_grammar`: `Clean` admits every
+        // row, `Hyphen` only the hyphen-permitting ones, `Blocked` none —
+        // the whole contract, including the arm both scanner loops reach
+        // through their own `Blocked` short-circuit.
+        let allowed = KEY_GRAMMARS
+            .iter()
+            .find(|g| g.allows_hyphen_left)
+            .expect("the table carries hyphen-permitting rows");
+        let denied = KEY_GRAMMARS
+            .iter()
+            .find(|g| !g.allows_hyphen_left)
+            .expect("the table carries hyphen-denying rows");
+        assert!(KeyLeftBoundary::Clean.permits_table_grammar(allowed));
+        assert!(KeyLeftBoundary::Clean.permits_table_grammar(denied));
+        assert!(KeyLeftBoundary::Hyphen.permits_table_grammar(allowed));
+        assert!(!KeyLeftBoundary::Hyphen.permits_table_grammar(denied));
+        assert!(!KeyLeftBoundary::Blocked.permits_table_grammar(allowed));
+        assert!(!KeyLeftBoundary::Blocked.permits_table_grammar(denied));
+    }
+
+    #[test]
+    fn a_short_family_tail_falls_through_only_on_a_non_hyphen_boundary() {
         // Short `sk-ant-` tail falls through to bare `sk-` on a clean boundary,
         // but does NOT fall through after a literal hyphen because bare `sk-`
         // rejects `KeyLeftBoundary::Hyphen`.
@@ -5646,7 +5707,10 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             scrub(&format!("-{full_ant}"), keys_only(), ""),
             format!("-sk-ant-~{}", digest("", &full_ant))
         );
+    }
 
+    #[test]
+    fn a_split_tail_bounds_its_first_segment_at_a_pem_begin_head() {
         // Bounded first-segment walk on `KeyTail::Split` preserves the PEM BEGIN cut.
         let pem = pem_block("RSA");
         let sg_pem = format!("SG.{}{pem}", key_tail(22));
@@ -5654,6 +5718,55 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             scrub(&sg_pem, keys_only(), ""),
             format!("SG.{}PEM~{}", key_tail(22), digest("", &pem))
         );
+    }
+
+    #[test]
+    fn every_table_row_gates_the_hyphen_left_boundary_independently() {
+        // One token per `KEY_GRAMMARS` row, driven through the public
+        // `scrub_pii` at all four left boundaries against `HYPHEN_DENIED_HEADS`
+        // — an expectation list derived from nothing in the table's own
+        // `allows_hyphen_left` flags, so flipping a flag on an unexercised
+        // row fails here instead of passing silently.
+        for grammar in KEY_GRAMMARS {
+            let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
+            let token = minimal_key_token(grammar);
+            let token_digest = digest("", &token);
+            let denied = HYPHEN_DENIED_HEADS.contains(&grammar.head);
+
+            assert_eq!(
+                scrub(&token, keys_only(), ""),
+                format!("{head}~{token_digest}"),
+                "clean boundary for head {head:?}"
+            );
+
+            let hyphenated = format!("-{token}");
+            let expected = if denied {
+                hyphenated.clone()
+            } else {
+                format!("-{head}~{token_digest}")
+            };
+            assert_eq!(
+                scrub(&hyphenated, keys_only(), ""),
+                expected,
+                "hyphen boundary for head {head:?}"
+            );
+
+            for glue in ["_", "x"] {
+                let glued = format!("{glue}{token}");
+                assert!(
+                    matches!(scrub_pii(&glued, keys_only(), ""), Cow::Borrowed(_)),
+                    "{glue:?}-glued head {head:?} must stay mid-token"
+                );
+            }
+        }
+        // Every independently-listed denied head must actually be a table
+        // row (a typo here would otherwise stop pinning that head).
+        for denied in HYPHEN_DENIED_HEADS {
+            assert!(
+                KEY_GRAMMARS.iter().any(|g| g.head == *denied),
+                "{denied:?} is not a KEY_GRAMMARS head"
+            );
+        }
     }
 
     #[test]

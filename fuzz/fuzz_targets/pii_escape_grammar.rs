@@ -4,17 +4,24 @@
 //! backslash runs of every parity and length 0-6, and every accepted
 //! spellings `\xHH` and octal among them), so the existing `pii` target's byte-drain
 //! generator starves exactly the region where the boundary rule lives.
-//! This target assembles inputs from a grammar: escape spellings glued
-//! directly to key-shaped tokens (`sk-` + a key-charset tail whose
-//! length brackets the openai family's 20-char minimum), with
-//! key-tail-byte fillers between them, so nearly every input lands on a
-//! boundary-rule question.
+//! This target assembles inputs from a grammar: escape spellings and
+//! standalone `'-'` fillers glued directly to key-shaped tokens, with
+//! boundary-shaping fillers (` `, `:`, `_`, `-`) between them, so nearly
+//! every input lands on a boundary-rule question. The token pieces cover
+//! hyphen-permitted and
+//! hyphen-denied heads and all three segmented rows, with tails one byte
+//! short of, at, and one byte over each pinned width — so the hyphen arm
+//! of the left boundary, the clean-only fall-through asymmetry and the
+//! bounded first-segment walk are all reachable on short fuzz runs.
 //!
 //! The oracle is a full-output differential against a hand-synced twin
 //! of the keys pass, the `pii` target's discipline narrowed to one
-//! pipeline stage: the prefix-boundary rule (a prefix glued to a
-//! preceding key-charset char is mid-token UNLESS a recognized escape
-//! sequence ends right before it), the family table with fall-through,
+//! pipeline stage: the three-state prefix-boundary rule (`Clean` /
+//! `Hyphen` / `Blocked` — a prefix glued to a preceding word char is
+//! mid-token, a literal `'-'` admits only the hyphen-permitted heads,
+//! UNLESS a recognized escape sequence, an ANSI CSI sequence or a PEM
+//! BEGIN head ends right before it), the family table with fall-through
+//! to the heads the boundary permits,
 //! the span families, the mask lanes, and the token digests (sha2 +
 //! const-hex, spelled independently). The keys-only lane isolates the
 //! stage: no email/phone interaction is possible in either machine.
@@ -586,15 +593,74 @@ fn substitute_keys(chars: &[char], hits: &[KeyHit], salt: &str) -> String {
 
 // --- the grammar-aware generator ---------------------------------------
 
+/// A canonical run-row head with its pinned tail width and class:
+/// hyphen-permitted and hyphen-denied rows both, so the boundary gate
+/// always gets a real question.
+const KEY_RUN_HEADS: &[(&str, usize, TailClass)] = &[
+    ("github_pat_", 22, TailClass::Key),
+    ("AIza", 35, TailClass::Key),
+    ("AKIA", 16, TailClass::Aws),
+    ("sk-ant-", 20, TailClass::Key),
+    ("sk-", 20, TailClass::Key),
+    ("whsec_", 24, TailClass::Whsec),
+    ("hf_", 20, TailClass::Alnum),
+    ("ak-", 20, TailClass::Key),
+];
+
+/// A canonical segmented row: the literal head, its pinned first-segment
+/// width, and the second segment's minimum and class.
+const KEY_SPLIT_HEADS: &[(&str, usize, TailClass, usize, TailClass)] = &[
+    ("SG.", 22, TailClass::Key, 43, TailClass::Key),
+    ("pat", 14, TailClass::Alnum, 64, TailClass::Hex),
+    ("cn-", 12, TailClass::Key, 43, TailClass::Key),
+];
+
+/// The base62 alphabet every vendor tail class admits a subset of.
+const B62_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// The shared key charset: base62 plus the two separators.
+const KEY_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+/// The Azure class: base64 plus the padding `=`.
+const AZURE_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/=";
+/// The Standard Webhooks `whsec_` class: the Azure set plus the two
+/// separators Stripe's non-base64 secrets carry.
+const WHSEC_ALPHABET: &[u8] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/_-=";
+
+/// The alphabet one tail class admits, so a generated run is a valid run
+/// of its row's own class rather than a near-miss of the wrong shape.
+fn class_alphabet(class: TailClass) -> &'static [u8] {
+    match class {
+        TailClass::Key => KEY_ALPHABET,
+        TailClass::Aws => b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        TailClass::Azure => AZURE_ALPHABET,
+        TailClass::Whsec => WHSEC_ALPHABET,
+        TailClass::Alnum => B62_ALPHABET,
+        TailClass::Hex => b"0123456789abcdefABCDEF",
+    }
+}
+
+/// Append `len` chars of `class` from the tail entropy's low bits (cycling
+/// the alphabet when it runs dry).
+fn push_run(out: &mut String, class: TailClass, len: usize, seed: u8) {
+    let alphabet = class_alphabet(class);
+    for k in 0..len {
+        out.push(alphabet[(seed as usize + k) % alphabet.len()] as char);
+    }
+}
+
 /// One input piece. The set is chosen so the byte-drain economy of the
 /// raw `pii` generator is inverted: every piece either IS a boundary-rule
 /// question or supplies the key-tail byte that makes the next key one.
 #[derive(arbitrary::Arbitrary, Debug)]
 enum Piece {
-    /// `sk-` + a key-charset tail whose length brackets the openai
-    /// family's 20-char minimum (19 = one short, 20 = exact, 21 = one
-    /// over; the length rides the tail byte's low bits).
-    Key,
+    /// A hyphen-permitted or hyphen-denied run row ([`KEY_RUN_HEADS`] by
+    /// low bits) with a tail one byte short, at, or one byte over its
+    /// pinned minimum — so both the match and the fall-through fire.
+    Key(u8),
+    /// A segmented row ([`KEY_SPLIT_HEADS`]) whose first segment is one
+    /// byte short of, at, or one byte over its pinned width, so the
+    /// bounded first-segment walk and the width refusal are reachable.
+    SplitKey(u8),
     /// `%XY` with hex X/Y (a recognized escape), or `%zq` with the low
     /// bit choosing non-hex letters (NOT an escape: `%` itself is not a
     /// key-tail char, but the trailing letter is, so the glued key after
@@ -613,8 +679,9 @@ enum Piece {
     /// A raw ESC control byte (U+001B): not a key-tail char, so the
     /// glued key after it is a clean boundary through the plain arm.
     RawEsc,
-    /// ` ` / `:` / `_` fillers (space is a clean non-tail boundary; `:`
-    /// and `_` are key-tail bytes that force the mid-token arm).
+    /// ` ` / `:` / `_` / `-` fillers, one per left-boundary state: ` ` and
+    /// `:` are non-tail chars (a clean boundary), `_` is a word char (the
+    /// blocked mid-token arm), and `-` is the hyphen arm.
     Filler(u8),
 }
 
@@ -622,12 +689,20 @@ impl Piece {
     fn push(&self, out: &mut String, tail_byte: u8) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         match self {
-            Piece::Key => {
-                let tail_len = 18 + (tail_byte as usize % 5); // 18..=22 around the 20 minimum
-                out.push_str("sk-");
-                for k in 0..tail_len {
-                    out.push(HEX[(tail_byte as usize + k) % 16] as char);
-                }
+            Piece::Key(k) => {
+                let (head, min, class) = KEY_RUN_HEADS[*k as usize % KEY_RUN_HEADS.len()];
+                let tail_len = min - 1 + (tail_byte as usize % 3);
+                out.push_str(head);
+                push_run(out, class, tail_len, tail_byte);
+            }
+            Piece::SplitKey(k) => {
+                let (head, width, first, second_min, second) =
+                    KEY_SPLIT_HEADS[*k as usize % KEY_SPLIT_HEADS.len()];
+                let first_len = width - 1 + (tail_byte as usize % 3);
+                out.push_str(head);
+                push_run(out, first, first_len, tail_byte);
+                out.push('.');
+                push_run(out, second, second_min, tail_byte);
             }
             Piece::Pct(hex) => {
                 out.push('%');
@@ -666,10 +741,11 @@ impl Piece {
                 }
             }
             Piece::RawEsc => out.push('\u{1b}'),
-            Piece::Filler(k) => out.push(match k % 3 {
+            Piece::Filler(k) => out.push(match k % 4 {
                 0 => ' ',
                 1 => ':',
-                _ => '_',
+                2 => '_',
+                _ => '-',
             }),
         }
     }

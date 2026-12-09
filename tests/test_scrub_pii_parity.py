@@ -508,17 +508,20 @@ def _both_lane_has_domestic_shape(text: str, salt: str | None) -> bool:
 # table longest-prefix-first with fall-through, the maximal tail run in
 # the family's own charset (the shared [A-Za-z0-9_-] for most, [0-9A-Z]
 # for the AWS pair, [A-Za-z0-9+/=] for the Azure marker), the
-# prefix-boundary rule (a prefix glued to a preceding key-charset char is
-# mid-token, the `xak-` cut — the escape arms (%XX, \uXXXX, \xHH, \NNN
-# octal, \X) and the PEM carve-out aside: a complete escape sequence or a
-# `-----BEGIN ` head after a dash run or shared close IS a clean
-# boundary, the formatting material being armor, not a word), the JWT
+# prefix-boundary rule, three-state (`blocked`: a prefix glued to a
+# preceding word char is mid-token, the `xak-` cut; `hyphen`: a literal
+# `-` admits only the rows flagged hyphen-permitted; `clean`: everything
+# else — the escape arms (%XX, \uXXXX, \xHH, \NNN octal, \X) and the PEM
+# carve-out aside: a complete escape sequence or a `-----BEGIN ` head
+# after a dash run or shared close IS a clean boundary, the formatting
+# material being armor, not a word), the JWT
 # marker scoping, and the PEM span (both markers, same words) —
 # used only to route inputs between the lanes, the same posture as
 # `has_domestic_shape`. The scanner's first-byte dispatch is a pure
 # optimization and is deliberately NOT mirrored: every family prefix is
-# tried at every clean position, which is behaviorally identical and one
-# less thing to drift. Each row is `(head, tail)` where `tail` is the
+# tried at every non-blocked position, which is behaviorally identical and
+# one less thing to drift. Each row is `(head, tail, allows_hyphen_left)`
+# where `tail` is the
 # table's two shapes: `_R(min, charset)` is one maximal run,
 # `_S(width, delim, min, charset)` is an exact-width run, one delimiter
 # byte, then a minimum-width run. The row set is
@@ -876,7 +879,8 @@ def has_api_key_shape(text: str) -> bool:
                 continue
             if _tail_end(text, i + len(prefix), tail) is not None:
                 return True
-            # a too-short tail falls through to the shorter heads
+            # a too-short tail falls through to the shorter heads this
+            # boundary admits
         if _slack_span_at(text, i) is not None:
             return True
         if boundary == "clean" and _jwt_span_at(text, i) is not None:

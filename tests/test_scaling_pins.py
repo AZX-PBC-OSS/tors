@@ -74,6 +74,42 @@ def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, g
     )
 
 
+_MIB = 1024 * 1024
+
+
+def _sized(unit: str, size_bytes: int) -> str:
+    return unit * max(1, size_bytes // len(unit))
+
+
+def _assert_linear_sweep(
+    build,
+    call,
+    *,
+    sizes: tuple[float, ...] = (1, 2, 4, 8),
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+) -> list[float]:
+    """Assert ``call`` stays linear across a four-point size sweep.
+
+    Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
+    `str` allocation, so timing it would add a per-byte constant to both sides
+    of every ratio and dilute the growth signal the cell exists to carry (the
+    file's own convention, e.g. `_lsh_signatures`). The measured walls (ms) are
+    returned so a cell can record them."""
+    texts = [build(int(mib * _MIB)) for mib in sizes]
+    measured: list[float] = []
+
+    def measure() -> list[float]:
+        return [_min_wall_ms(lambda text=text: call(text)) for text in texts]
+
+    def check(walls: list[float]) -> None:
+        for small, large in itertools.pairwise(walls):
+            _assert_linear_per_doubling(small, large, 2, gate)
+        measured[:] = walls
+
+    first_clean(measure, check, samples=3, label="the linear size sweep")
+    return measured
+
+
 # --- chunk_hierarchical: separator-heavy custom hierarchies ------------------------
 #
 # The LangChain-pattern surface takes ANY caller literal list; a list of
@@ -230,44 +266,51 @@ class TestScrubSecretsEscapeScaling:
         )
         _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
+
+# --- scrub_secrets / scrub_pii: hyphen left-boundary near-miss floods ---------------
+#
+# A literal `'-'` before a head opens the hyphen boundary, which is exactly
+# where a failed candidate can walk too far: the shapes below flood it.
+
+
+class TestKeyHyphenLeftBoundaryScaling:
     @pytest.mark.timing
     @pytest.mark.parametrize("surface", ["secrets", "pii"])
     @pytest.mark.parametrize(
-        ("kind", "builder"),
+        "unit",
         [
-            (
-                "bearer-hyphen-hf-flood",
-                lambda n: "Bearer eyJ" + ("-Bearer eyJ" + "-hf_" + "a" * 19) * n,
-            ),
-            (
-                "hyphen-sg-split-flood",
-                lambda n: ("-SG." + "a" * 19) * n,
-            ),
+            # `-Bearer` never enters the JWT segment grammar (that lane is
+            # `Clean`-only) and `hf_`'s tail fails within 19 bytes: a
+            # hyphen-dense near-miss flood.
+            "-Bearer eyJ-hf_" + "a" * 19,
+            # The over-width `KeyTail::Split` first segment: `SG.`'s `Shared`
+            # run reaches `first_width + 1 = 23` bytes and is cut there, so
+            # the bounded truncation path is the one this flood exercises.
+            "-SG." + "a" * 40,
         ],
         ids=["bearer-hyphen-hf", "hyphen-sg-split"],
     )
     def test_hyphen_left_boundary_near_miss_floods_stay_linear(
-        self, surface: str, kind: str, builder
+        self, surface: str, unit: str
     ) -> None:
-        """Hyphen-preceded near-miss floods stay strictly linear.
+        """Hyphen-preceded near-miss floods stay linear across a size sweep.
 
-        `jwt_match_at` stays `Clean`-only so `-Bearer eyJ` never re-opens a
-        segment walk inside a failed run, `hf_` fails in <= 19 bytes (O(1)),
-        and `KeyTail::Split` (`SG.`) bounds its first-segment walk to
-        `first_width + 1` bytes (O(1)).
+        A coarse linear-flood guard (not an isolated proof of any one gate):
+        the `-SG.` unit drives `KeyTail::Split`'s bounded `first_width + 1`
+        truncation at every unit, and the mixed `-Bearer` / `-hf_` flood
+        exercises hyphen-dense rescanning.
         """
-        _ = kind
 
         def scrub(text: str) -> str:
             if surface == "secrets":
                 return tors.scrub_secrets(text, "all")
             return tors.scrub_pii(text, ["api_keys"])
 
-        small, large = (
-            _min_wall_ms(lambda: scrub(builder(2_000))),
-            _min_wall_ms(lambda: scrub(builder(8_000))),
+        _assert_linear_sweep(
+            lambda size: _sized(unit, size),
+            scrub,
+            sizes=(0.5, 1, 2, 4),
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 
 # --- scrub_log_text: traceback-shaped corpora --------------------------------------
@@ -1044,41 +1087,6 @@ class TestChunkQualityScanScaling:
 # The `max_chars` bomb is its own cell: the abort is constant work (the cap is
 # reached inside the expansion loop's first few scalars), so a growth ratio is
 # not the signal; the signal is that an 8 MiB U+FDFA bomb never materializes.
-
-_MIB = 1024 * 1024
-
-
-def _sized(unit: str, size_bytes: int) -> str:
-    return unit * max(1, size_bytes // len(unit))
-
-
-def _assert_linear_sweep(
-    build,
-    call,
-    *,
-    sizes: tuple[float, ...] = (1, 2, 4, 8),
-    gate: float = LINEAR_GATE_PER_DOUBLING,
-) -> list[float]:
-    """Assert ``call`` stays linear across a four-point size sweep.
-
-    Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
-    `str` allocation, so timing it would add a per-byte constant to both sides
-    of every ratio and dilute the growth signal the cell exists to carry (the
-    file's own convention, e.g. `_lsh_signatures`). The measured walls (ms) are
-    returned so a cell can record them."""
-    texts = [build(int(mib * _MIB)) for mib in sizes]
-    measured: list[float] = []
-
-    def measure() -> list[float]:
-        return [_min_wall_ms(lambda text=text: call(text)) for text in texts]
-
-    def check(walls: list[float]) -> None:
-        for small, large in itertools.pairwise(walls):
-            _assert_linear_per_doubling(small, large, 2, gate)
-        measured[:] = walls
-
-    first_clean(measure, check, samples=3, label="the linear size sweep")
-    return measured
 
 
 class TestCompiledRedactorScaling:

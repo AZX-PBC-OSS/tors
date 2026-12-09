@@ -127,8 +127,8 @@
 //!
 //! ## Composition
 //!
-//! One left-to-right scan. At each clean boundary the enabled
-//! prefixed/marker grammars are tried in deterministic
+//! One left-to-right scan. At each non-blocked boundary, the enabled
+//! grammars eligible for that boundary are tried in deterministic
 //! longest-prefix-first order over the shared table (`github_pat_`
 //! before any `gh[posur]_` head, so the fine-grained kind is reported),
 //! the first holding grammar winning the span. `github_legacy_token`
@@ -213,9 +213,9 @@
 //! intentionally recall-biased; the docs say so, docs/api.md carries the
 //! same table):
 //!
-//! * `aws_access_key`: FP only on 20-char `[0-9A-Z]` strings with an
-//!   `AKIA`/`ASIA` head at a clean boundary; no checksum exists to
-//!   check.
+//! * `aws_access_key`: FP only on `[0-9A-Z]` strings of at least 20 chars
+//!   with an `AKIA`/`ASIA` head at a clean or hyphen boundary; no checksum
+//!   exists to check.
 //! * `slack_token`: FP on any `xox?-digit-dash-alnum` shape; the
 //!   digit-section structure is Slack-specific enough that FP shows up
 //!   almost only in token-shaped test fixtures.
@@ -871,14 +871,15 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
             // The canonical head-plus-tail grammars, in the shared
             // table's deterministic longest-prefix-first order: the
             // first HOLDING ENABLED grammar wins the position (a
-            // too-short tail falls through to the shorter heads). An
-            // unselected or keys-rule-only grammar is skipped BEFORE its
-            // tail walk: some tail classes admit a later clean anchor,
+            // too-short tail falls through to the shorter heads this
+            // boundary permits). An unselected or keys-rule-only grammar is
+            // skipped BEFORE its tail walk: some tail classes admit a later
+            // clean anchor,
             // so matching and then discarding it would rescan the suffix
             // at every marker instead of preserving the linear-pass
             // invariant.
             for grammar in grammars_for_anchor(b) {
-                if boundary == KeyLeftBoundary::Hyphen && !grammar.allows_hyphen_left {
+                if !boundary.permits_table_grammar(grammar) {
                     continue;
                 }
                 if is_github_prefix_head(grammar.head) {
@@ -893,9 +894,9 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                 }
             }
             // The `gh?_` heads keep this module's own base62 tail class
-            // (see `github_modern_match_at`); they share no head with
-            // any table row, so this is still longest-prefix-first. All
-            // five prefixes are unambiguous vendor heads (`Clean | Hyphen`).
+            // (see `github_modern_match_at`); their table rows are skipped
+            // above, so this is still longest-prefix-first. All five
+            // prefixes are unambiguous vendor heads (`Clean | Hyphen`).
             if hit.is_none() && b == b'g' && rules.github_token() {
                 hit = github_modern_match_at(bytes, pos)
                     .map(|end| (end, SecretKind::GitHubToken, SpanHead::Verbatim(4)));
@@ -1433,7 +1434,7 @@ mod tests {
             scrub(&format!("_{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("_{token}")
         );
-        // A dash-glued head is mid-token by the shared glue class.
+        // The legacy hex class is Clean-only, so a dash-glued head stays out.
         assert_eq!(
             scrub(&format!("-{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("-{token}")
@@ -2163,5 +2164,71 @@ mod tests {
             scrub_secrets(&out_hf_only, SecretRules::HUGGINGFACE_TOKEN, ""),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn every_secret_table_row_gates_the_hyphen_left_boundary_independently() {
+        // The secret surface's own exhaustive pin: every `KEY_GRAMMARS` row
+        // this scanner carries, one minimal token each, through the public
+        // `scrub_secrets_report` at all four left boundaries against the keys
+        // rule's independent `HYPHEN_DENIED_HEADS` — so a mistyped flag or a
+        // lost gate fails in BOTH scanners, and neither can drift from the
+        // other's boundary contract.
+        let mut scanned = 0usize;
+        for grammar in crate::pii_impl::KEY_GRAMMARS {
+            let Some(kind) = secret_grammar_for(grammar, SecretRules::ALL) else {
+                continue;
+            };
+            scanned += 1;
+            let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
+            let token = crate::pii_impl::minimal_key_token(grammar);
+            let token_digest = digest(&token);
+            let denied = crate::pii_impl::HYPHEN_DENIED_HEADS.contains(&grammar.head);
+
+            for (lead, fires) in [("", true), ("-", !denied), ("_", false), ("x", false)] {
+                let input = format!("{lead}{token}");
+                let rep = scrub_secrets_report(&input, SecretRules::ALL, "");
+                if !fires {
+                    // The row's own head is mid-token at this boundary. A
+                    // later lane may legitimately anchor after the token's
+                    // own punctuation (`AccountKey=` / `_gitlab_session=`
+                    // leave a bare 40-hex run the opt-in legacy lane reads),
+                    // so the invariant is that nothing starts AT the head.
+                    assert!(
+                        rep.spans.iter().all(|span| span.start != lead.len()),
+                        "{lead:?} lead fired at head {head:?}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    rep.text,
+                    format!("{lead}{head}~{token_digest}"),
+                    "{lead:?} lead for head {head:?}"
+                );
+                assert_eq!(rep.spans.len(), 1, "{lead:?} lead for head {head:?}");
+                assert_eq!(rep.spans[0].start, lead.len(), "{head:?}");
+                assert_eq!(rep.spans[0].end, input.len(), "{head:?}");
+                assert_eq!(rep.spans[0].kind, kind, "{head:?}");
+                // 1-round idempotence on the tokens that fired.
+                assert!(
+                    matches!(
+                        scrub_secrets(&rep.text, SecretRules::ALL, ""),
+                        Cow::Borrowed(_)
+                    ),
+                    "not idempotent after {head:?}: {:?}",
+                    rep.text
+                );
+            }
+        }
+        // The seven keys-rule-only AWS resource-ID rows (`AGPA`, `AIDA`,
+        // `AIPA`, `ANPA`, `ANVA`, `AROA`, `A3T`) are the only table rows
+        // `secret_grammar_for` rejects; every other row must have been driven
+        // above (the five `gh?_` rows included, though they match through
+        // `github_modern_match_at` rather than the table loop).
+        assert_eq!(
+            scanned,
+            crate::pii_impl::KEY_GRAMMARS.len() - 7,
+            "secret-surface row count"
+        );
     }
 }

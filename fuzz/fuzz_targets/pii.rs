@@ -34,16 +34,19 @@
 //!   of the differential).
 //!
 //! The keys grammar here transcribes the scanner EXACTLY — the family
-//! table in longest-prefix-first order with fall-through on a too-short
-//! tail, the per-family tail alphabets (the shared key charset, the AWS
+//! table in longest-prefix-first order with fall-through (a too-short
+//! tail falls through to the shorter heads the left boundary permits),
+//! the per-family tail alphabets (the shared key charset, the AWS
 //! uppercase-only run, the Azure base64-plus-`=` run), the PEM span
 //! (words-pinned BEGIN/END markers, the first verifying END wins) and
-//! the JWT segment grammar behind their markers, the prefix-boundary
-//! rule (a prefix glued to a preceding key-charset char is mid-token,
-//! before any family), and the mask selection (the first holding
-//! grammar wins; an unselected span is spent whole and preserved
-//! verbatim) — so a drift on either side fails as a differential
-//! mismatch naming the input.
+//! the JWT segment grammar behind their markers, the three-state
+//! prefix-boundary rule (`Clean` / `Hyphen` / `Blocked`: a prefix glued
+//! to a preceding word char is mid-token, a literal `'-'` admits only
+//! the hyphen-permitted heads, before any family — the escape,
+//! ANSI CSI and PEM BEGIN carves aside), and the mask selection (the
+//! first holding grammar wins; an unselected span is spent whole and
+//! preserved verbatim) — so a drift on either side fails as a
+//! differential mismatch naming the input.
 //!
 //! The oracle's digests are spelled independently (sha2 + const-hex,
 //! the same hand-synced-to-root pin discipline the normalize target's
@@ -492,12 +495,6 @@ fn tail_run_end(chars: &[char], at: usize, class: TailClass) -> usize {
     })
 }
 
-/// The family table, the scanner's own order: (literal prefix, minimum
-/// tail length, family index, tail alphabet), LONGEST-PREFIX-FIRST with
-/// fall-through on a too-short tail. An independent transcription of
-/// `pii_impl::KEY_FAMILIES` — the same hand-synced pin discipline as
-/// the Nd table above. Rows whose prefixes share no head byte can never
-/// tie at one position, so the order among them is immaterial; only the
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LeftBoundary {
     Clean,
@@ -520,10 +517,18 @@ fn left_boundary_at(chars: &[char], i: usize) -> LeftBoundary {
     }
 }
 
-/// `sk-` prefix chain (`sk-svcacct-`/`sk-proj-`/`sk-ant-` over bare
-/// `sk-`) exercises the fall-through, and the `gl…` rows are one
-/// provider's documented token-prefix enumeration (no row a prefix of
-/// another).
+/// The family table, the scanner's own order: (literal prefix, minimum
+/// tail length, family index, tail alphabet, hyphen-permitted),
+/// LONGEST-PREFIX-FIRST with fall-through on a too-short tail — skipping
+/// the heads a `Hyphen` boundary does not admit. An independent
+/// transcription of `pii_impl::KEY_GRAMMARS` (the `KEY_FAMILIES` name is
+/// the Python binding's family-name tuple, a different thing) — the same
+/// hand-synced pin discipline as the Nd table above. Rows whose prefixes
+/// share no head byte can never tie at one position, so the order among
+/// them is immaterial; only the `sk-` prefix chain
+/// (`sk-svcacct-`/`sk-proj-`/`sk-ant-` over bare `sk-`) exercises the
+/// fall-through, and the `gl…` rows are one provider's documented
+/// token-prefix enumeration (no row a prefix of another).
 const KEY_FAMILIES: &[(&str, usize, usize, TailClass, bool)] = &[
     ("_gitlab_session=", 40, FAM_GITLAB, TailClass::Azure, true),
     ("github_pat_", 22, FAM_GITHUB, TailClass::Key, true),
@@ -826,13 +831,14 @@ struct KeyHit {
 
 /// The key match set at one lane mask: every position whose grammar
 /// HOLDS, in the scanner's leftmost walk. Transcribes the scanner
-/// exactly — the prefix-boundary rule first (a prefix glued to a
-/// preceding key-charset char is mid-token and never fires, before any
-/// family; a PEM BEGIN head is the carved-out clean boundary, the twin
-/// of `pem_begin_head_at`), then the segmented
-/// rows, then the family table longest-first with fall-through, then
-/// the Slack and span families (their heads share no byte with any
-/// table row, so trying them after it IS longest-first). The FIRST
+/// exactly — the three-state prefix-boundary rule first (`Blocked` is
+/// mid-token for every family; a literal `'-'` is `Hyphen`, which only
+/// the hyphen-permitted heads admit; a PEM BEGIN head is the carved-out
+/// clean boundary, the twin of `pem_begin_head_at`), then the segmented
+/// rows, then the family table longest-first with fall-through to the
+/// heads the boundary permits, then
+/// the Slack and span families (no marker head prefixes a table head or
+/// vice versa, so trying them after it IS longest-first). The FIRST
 /// holding grammar wins its span even when its family is unselected —
 /// there is no fall-through past a hold on mask grounds; the mask only
 /// decides redact versus spent-whole-verbatim, recorded per hit. The
@@ -872,7 +878,8 @@ fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
                     hit = Some((tail_end, prefix.chars().count(), fam));
                     break;
                 }
-                // A too-short tail falls through to the shorter prefixes.
+                // A too-short tail falls through to the shorter heads
+                // this boundary permits.
             }
         }
         if hit.is_none() {
