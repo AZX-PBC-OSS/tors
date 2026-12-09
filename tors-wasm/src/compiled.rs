@@ -22,9 +22,9 @@
 //! - `invalid_rule` — an unknown named term (rule kind, charset, boundary,
 //!   validator, replacement mode, segment kind, anchor, quote mode, redact
 //!   target, key-match mode, `builtin` spec);
-//! - `span_limit_exceeded` / `char_limit_exceeded` — a scan ran past the
-//!   compiled `max_spans` budget, or a valid `max_chars` cap was exceeded
-//!   while folding.
+//! - `span_limit_exceeded` / `char_limit_exceeded` / `input_limit_exceeded` —
+//!   a scan ran past a compiled budget: `max_spans`, a valid `max_chars` cap
+//!   while folding, or `max_input_chars`.
 //!
 //! # Hostile specs
 //!
@@ -643,8 +643,8 @@ impl Redactor {
     }
 
     /// Does at least one rule fire?
-    pub fn contains(&self, text: &str) -> bool {
-        self.0.contains(text)
+    pub fn contains(&self, text: &str) -> Result<bool, CoreError> {
+        self.0.contains(text).map_err(scan_error)
     }
 
     /// The redaction spans as JSON, in UTF-16 code units.
@@ -739,6 +739,9 @@ fn scan_error(error: RedactorError) -> CoreError {
         }
         RedactorErrorKind::CharLimitExceeded => {
             CoreError::char_limit_exceeded(error.message().to_owned())
+        }
+        RedactorErrorKind::InputLimitExceeded => {
+            CoreError::input_limit_exceeded(error.message().to_owned())
         }
         RedactorErrorKind::Refused => CoreError::invalid_spec(error.message().to_owned()),
     }

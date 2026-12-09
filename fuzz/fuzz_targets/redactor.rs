@@ -386,7 +386,7 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
 
     // `contains` is exactly the fire predicate.
     assert_eq!(
-        redactor.contains(text),
+        redactor.contains(text).expect("no input cap set"),
         !spans.is_empty(),
         "contains() disagrees with find_spans() on {text:?}"
     );

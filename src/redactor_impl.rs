@@ -101,10 +101,19 @@
 //! # Caps
 //!
 //! Compile time refuses a spec that reaches past the engine's budgets
-//! (256 rules, 64 KiB of total spec bytes, 16 segments per rule, 32
-//! separator bytes, 128 allowlist entries, and every named literal
-//! non-empty); runtime refuses to answer past `max_spans` with an error
-//! instead of silently truncating a report.
+//! (256 rules, 64 KiB of total spec bytes counting the overflow
+//! replacement, 16 segments per rule, 32 separator bytes, 128 allowlist
+//! entries, and every named literal non-empty); runtime refuses to answer
+//! past `max_input_chars` or `max_spans` instead of silently truncating a
+//! report.
+//!
+//! [`LimitPolicy::Redact`] turns exactly the three bounded-work refusals
+//! (input, character, and span limits) into a fail-closed answer: `scrub`
+//! returns the configured replacement and `contains` answers `true`, while
+//! `find_spans` and `scrub_report` still refuse, because a span report that
+//! cannot be completed must never look clean. Every other refusal — a
+//! `Refused`, such as `fold_fullstop` without an NFKC mode — is a bad
+//! argument and always propagates.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -128,8 +137,8 @@ pub const REDACTOR_DEFAULT_SALT: &str = "tors/compiled_redactor/v1";
 /// The most rules one compiled redactor may carry.
 pub const MAX_RULES: usize = 256;
 /// The most literal/spec bytes one compiled redactor may carry (all
-/// prefixes, phrases, keys, separators, allowlist entries, literals, and
-/// replacement text, summed).
+/// prefixes, phrases, keys, separators, allowlist entries, literals, per-rule
+/// replacement text, and the overflow replacement, summed).
 pub const MAX_SPEC_BYTES: usize = 64 * 1024;
 /// The most segments one `segment`/`context` rule may carry.
 pub const MAX_SEGMENTS: usize = 16;
@@ -155,6 +164,8 @@ pub enum RedactorErrorKind {
     SpanLimitExceeded,
     /// A valid `max_chars` was exceeded while folding.
     CharLimitExceeded,
+    /// The text is longer than the compiled `max_input_chars` budget.
+    InputLimitExceeded,
 }
 
 impl RedactorErrorKind {
@@ -165,6 +176,7 @@ impl RedactorErrorKind {
             Self::Refused => "refused",
             Self::SpanLimitExceeded => "span_limit_exceeded",
             Self::CharLimitExceeded => "char_limit_exceeded",
+            Self::InputLimitExceeded => "input_limit_exceeded",
         }
     }
 }
@@ -191,6 +203,26 @@ impl RedactorError {
             kind: RedactorErrorKind::SpanLimitExceeded,
             message: format!("max_spans exceeded: more than {max} redactions"),
         }
+    }
+
+    fn input_limit_exceeded(max: usize) -> Self {
+        Self {
+            kind: RedactorErrorKind::InputLimitExceeded,
+            message: format!("max_input_chars exceeded: more than {max} characters"),
+        }
+    }
+
+    /// Is this one of the engine's three bounded-work refusals — the input,
+    /// character, or span budget? [`LimitPolicy::Redact`] answers exactly
+    /// these and nothing else: a `Refused` (`FullstopRequiresNfkc`) is a bad
+    /// argument, so the fail-closed fallback must never swallow it.
+    pub fn is_limit_exceeded(&self) -> bool {
+        matches!(
+            self.kind,
+            RedactorErrorKind::InputLimitExceeded
+                | RedactorErrorKind::SpanLimitExceeded
+                | RedactorErrorKind::CharLimitExceeded
+        )
     }
 
     /// A folding refusal, classified so a binding can tell a caller's
@@ -2456,12 +2488,49 @@ pub struct Report {
     pub spans: Vec<SpanInfo>,
 }
 
+/// What a scan does when it would exceed a compiled budget
+/// (`max_input_chars`, `max_chars`, or `max_spans`).
+///
+/// The two arms are the only reachable states: `Redact` carries its own
+/// replacement, so "throw, but with a replacement configured" cannot be
+/// built.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LimitPolicy {
+    /// Propagate the limit refusal as an error.
+    #[default]
+    Throw,
+    /// Answer fail-closed instead: `scrub` returns this replacement,
+    /// `contains` answers `true`, and span reports still refuse.
+    Redact(String),
+}
+
+/// Everything [`CompiledRedactor::compile_with_options`] needs.
+///
+/// `#[non_exhaustive]` because every limit the engine grows is another field
+/// here: a caller constructs one from [`Default`], so a new limit stays an
+/// additive change rather than a break at every call site.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct CompiledRedactorOptions {
+    /// `Replace.token` domain-separation salt: `None` is
+    /// [`REDACTOR_DEFAULT_SALT`], `""` selects unsalted digests.
+    pub salt: Option<String>,
+    /// The most redactions one scan may report before it refuses.
+    pub max_spans: Option<usize>,
+    /// The most Unicode scalar values one scan may accept.
+    pub max_input_chars: Option<usize>,
+    /// What a limit overflow answers.
+    pub limit_policy: LimitPolicy,
+}
+
 /// A redaction spec compiled once: immutable, `Send + Sync`, and safe to
 /// share across threads.
 pub struct CompiledRedactor {
     rules: Vec<CompiledRule>,
     salt: String,
     max_spans: Option<usize>,
+    max_input_chars: Option<usize>,
+    limit_policy: LimitPolicy,
 }
 
 impl CompiledRedactor {
@@ -2472,28 +2541,54 @@ impl CompiledRedactor {
         salt: Option<String>,
         max_spans: Option<usize>,
     ) -> Result<Self> {
+        Self::compile_with_options(
+            specs,
+            CompiledRedactorOptions {
+                salt,
+                max_spans,
+                ..CompiledRedactorOptions::default()
+            },
+        )
+    }
+
+    /// Compile `specs` with the full option set: token salt, `max_spans`,
+    /// `max_input_chars`, and the limit overflow policy.
+    pub fn compile_with_options(
+        specs: Vec<RuleSpec>,
+        options: CompiledRedactorOptions,
+    ) -> Result<Self> {
+        let CompiledRedactorOptions {
+            salt,
+            max_spans,
+            max_input_chars,
+            limit_policy,
+        } = options;
         if specs.len() > MAX_RULES {
             return Err(RedactorError::new(format!(
                 "too many rules: {} (maximum {MAX_RULES})",
                 specs.len()
             )));
         }
+        // The replacement is spec bytes too: every refused scan clones it,
+        // so an unbounded one would be an unbounded per-scan allocation.
+        let mut spec_bytes = match &limit_policy {
+            LimitPolicy::Redact(replacement) => replacement.len(),
+            LimitPolicy::Throw => 0,
+        };
+        check_spec_budget(spec_bytes)?;
         let mut rules = Vec::with_capacity(specs.len());
-        let mut spec_bytes = 0usize;
         for (index, spec) in specs.into_iter().enumerate() {
             let (rule, bytes) = compile_rule(spec, index)?;
-            spec_bytes += bytes;
-            if spec_bytes > MAX_SPEC_BYTES {
-                return Err(RedactorError::new(format!(
-                    "rule specs exceed the {MAX_SPEC_BYTES}-byte budget"
-                )));
-            }
+            spec_bytes = spec_bytes.saturating_add(bytes);
+            check_spec_budget(spec_bytes)?;
             rules.push(rule);
         }
         Ok(Self {
             rules,
             salt: salt.unwrap_or_else(|| REDACTOR_DEFAULT_SALT.to_owned()),
             max_spans,
+            max_input_chars,
+            limit_policy,
         })
     }
 
@@ -2507,9 +2602,32 @@ impl CompiledRedactor {
         self.rules.is_empty()
     }
 
+    /// The most Unicode scalar values one scan accepts, or `None` for no
+    /// input cap.
+    pub fn max_input_chars(&self) -> Option<usize> {
+        self.max_input_chars
+    }
+
+    /// The replacement a [`LimitPolicy::Redact`] overflow answers with, or
+    /// `None` under [`LimitPolicy::Throw`].
+    pub fn overflow_replacement(&self) -> Option<&str> {
+        match &self.limit_policy {
+            LimitPolicy::Redact(replacement) => Some(replacement),
+            LimitPolicy::Throw => None,
+        }
+    }
+
     /// Redact `text`. `Cow::Borrowed` exactly when the output is the input
-    /// (no rule fired, or a replacement reproduced the matched text).
+    /// (no rule fired, a replacement reproduced the matched text, or the
+    /// overflow replacement equals the input).
     pub fn scrub<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
+        self.limit_answer(self.scrub_body(text), |replacement| {
+            overflow_cow(replacement, text)
+        })
+    }
+
+    fn scrub_body<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
+        self.check_input_chars(text)?;
         if self.is_empty() {
             return Ok(Cow::Borrowed(text));
         }
@@ -2543,8 +2661,15 @@ impl CompiledRedactor {
     /// so a hit costs one rule's scan of one stage. This is the fire
     /// predicate, not a text-difference predicate: a replacement that
     /// happens to reproduce the matched text still answers `true` while
-    /// [`Self::scrub`] returns the input unchanged.
-    pub fn contains(&self, text: &str) -> bool {
+    /// [`Self::scrub`] returns the input unchanged. Under
+    /// [`LimitPolicy::Redact`] an input past `max_input_chars` answers `true`
+    /// (fail-closed) instead of refusing.
+    pub fn contains(&self, text: &str) -> Result<bool> {
+        self.limit_answer(self.contains_body(text), |_| true)
+    }
+
+    fn contains_body(&self, text: &str) -> Result<bool> {
+        self.check_input_chars(text)?;
         let mut scan = ValidatorScan::default();
         for stage in 0..=3u8 {
             // `Stop` ends a rule's walk at its first surviving candidate, so
@@ -2559,13 +2684,13 @@ impl CompiledRedactor {
                     continue;
                 }
                 if !rule_candidates(rule, index, text, &self.salt, &mut keep).is_empty() {
-                    return true;
+                    return Ok(true);
                 }
             }
             // No surviving candidate means no splice: a later stage scans
             // the same bytes.
         }
-        false
+        Ok(false)
     }
 
     /// The candidate spans. With `resolve_overlaps`, the staged pipeline is
@@ -2574,7 +2699,11 @@ impl CompiledRedactor {
     /// one stage; spans from different stages can overlap when a later rule
     /// matches an earlier replacement. Without it, every rule's surviving
     /// candidates are reported against the input text, unresolved.
+    ///
+    /// A limit overflow always refuses, whatever the [`LimitPolicy`]: a
+    /// report that cannot be completed must never look clean.
     pub fn find_spans(&self, text: &str, resolve_overlaps: bool) -> Result<Vec<SpanInfo>> {
+        self.check_input_chars(text)?;
         if !resolve_overlaps {
             let mut scan = ValidatorScan::default();
             let mut spans: Vec<InputSpan> = Vec::new();
@@ -2631,8 +2760,11 @@ impl CompiledRedactor {
 
     /// Redact `text` and account for every redaction. The text and the
     /// spans come from ONE staged pass, so `report.text == scrub(text)` is
-    /// true by construction.
+    /// true by construction. A limit overflow always refuses, whatever the
+    /// [`LimitPolicy`]: a report that cannot be completed must never look
+    /// clean.
     pub fn scrub_report(&self, text: &str) -> Result<Report> {
+        self.check_input_chars(text)?;
         let (scrubbed, collected) = self.pipeline(text)?;
         let mut counts: Vec<(String, usize)> = Vec::new();
         let mut spans = Vec::with_capacity(collected.len());
@@ -2738,6 +2870,25 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
     ) -> Result<Cow<'a, str>> {
+        self.limit_answer(
+            self.scrub_folded_body(text, mode, fold_fullstop, max_chars, mask),
+            |replacement| overflow_cow(replacement, text),
+        )
+    }
+
+    fn scrub_folded_body<'a>(
+        &self,
+        text: &'a str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<Cow<'a, str>> {
+        // The fold arguments are checked BEFORE the input cap so an
+        // incoherent `fold_fullstop` is always `Refused`, never reported as
+        // (or swallowed by the policy as) a limit overflow.
+        fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
+        self.check_input_chars(text)?;
         let folded =
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
                 .map_err(RedactorError::from_fold)?;
@@ -2944,15 +3095,32 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
     ) -> Result<bool> {
+        self.limit_answer(
+            self.contains_folded_body(text, mode, fold_fullstop, max_chars, mask),
+            |_| true,
+        )
+    }
+
+    fn contains_folded_body(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<bool> {
+        // See `scrub_folded_body`: the fold arguments win over the input cap.
+        fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
+        self.check_input_chars(text)?;
         let folded =
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
                 .map_err(RedactorError::from_fold)?;
         if folded.origins.is_none() {
             // The identity fold: folded and original coordinates coincide, so
             // the direct fire predicate answers with no offset tables.
-            return Ok(self.contains(text));
+            return self.contains_body(text);
         }
-        if self.contains(text) {
+        if self.contains_body(text)? {
             // The raw lane fires, so the union fires: answer before building
             // the offset tables or scanning the folded text.
             return Ok(true);
@@ -3049,6 +3217,41 @@ impl CompiledRedactor {
         }
     }
 
+    /// Refuse a text longer than the compiled `max_input_chars`, measured in
+    /// Unicode scalar values.
+    ///
+    /// Two byte-length shortcuts make the common answers O(1): a UTF-8 scalar
+    /// is at least one byte (`len <= max` accepts) and at most four
+    /// (`len > max * 4` rejects), so only the narrow band between them walks
+    /// the text, and then only as far as its `max + 1`st scalar. Measured in
+    /// scalar values so the count matches `max_chars` and the Python/JS
+    /// surfaces exactly.
+    fn check_input_chars(&self, text: &str) -> Result<()> {
+        let Some(max) = self.max_input_chars else {
+            return Ok(());
+        };
+        if text.len() <= max {
+            return Ok(());
+        }
+        if text.len() > max.saturating_mul(4) || text.chars().nth(max).is_some() {
+            return Err(RedactorError::input_limit_exceeded(max));
+        }
+        Ok(())
+    }
+
+    /// Apply the compiled [`LimitPolicy`] to a scan outcome. Under
+    /// `LimitPolicy::Redact`, a limit overflow is answered with `on_limit`
+    /// instead of propagating; every other refusal still propagates, so a
+    /// bad argument is never reported as a redaction.
+    fn limit_answer<T>(&self, outcome: Result<T>, on_limit: impl FnOnce(&str) -> T) -> Result<T> {
+        match (outcome, &self.limit_policy) {
+            (Err(error), LimitPolicy::Redact(replacement)) if error.is_limit_exceeded() => {
+                Ok(on_limit(replacement))
+            }
+            (outcome, _) => outcome,
+        }
+    }
+
     fn check_list(&self, spans: &[InputSpan]) -> Result<()> {
         self.check_spans(spans.len())
     }
@@ -3058,6 +3261,29 @@ impl CompiledRedactor {
     /// replace only their capture, not the whole resolved span.
     fn render(&self, span: &Resolved, text: &str, out: &mut String) -> (usize, usize) {
         render_span(&self.rules, &self.salt, span, text, out)
+    }
+}
+
+/// The compile-time spec budget: refuse once the accumulated spec bytes pass
+/// [`MAX_SPEC_BYTES`]. The caller accumulates with `saturating_add`, so a
+/// 32-bit target cannot wrap a huge spec past this check.
+fn check_spec_budget(used: usize) -> Result<()> {
+    if used > MAX_SPEC_BYTES {
+        return Err(RedactorError::new(format!(
+            "the compiled spec exceeds the {MAX_SPEC_BYTES}-byte budget"
+        )));
+    }
+    Ok(())
+}
+
+/// A limit overflow's answer under [`LimitPolicy::Redact`]: the replacement,
+/// borrowed from the input exactly when it is the input, so a caller can
+/// still rely on `Cow::Borrowed` meaning `is`.
+fn overflow_cow<'a>(replacement: &str, text: &'a str) -> Cow<'a, str> {
+    if replacement == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(replacement.to_owned())
     }
 }
 
@@ -6624,7 +6850,7 @@ mod tests {
             spans.iter().map(|span| (span.start, span.end)).collect();
         assert_eq!(geometry, vec![(11, 35)]);
         assert_eq!(scrub(&redactor, text), "password=x:password=***");
-        assert!(redactor.contains(text));
+        assert!(redactor.contains(text).expect("no input cap"));
 
         // A quoted rejected value nests the same way: the unquoted pair
         // inside it is a candidate of the same rule and survives.
@@ -6748,7 +6974,7 @@ mod tests {
             let out = redactor.scrub(text).expect("scan runs");
             assert!(matches!(out, Cow::Borrowed(_)), "{text:?} -> {out:?}");
             assert_eq!(out, text);
-            assert!(!redactor.contains(text));
+            assert!(!redactor.contains(text).expect("no input cap"));
             assert!(redactor.find_spans(text, false).expect("runs").is_empty());
         }
     }
@@ -6983,8 +7209,8 @@ mod tests {
     #[test]
     fn contains_stops_at_the_first_firing_rule() {
         let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
-        assert!(redactor.contains("sk-abc12345"));
-        assert!(!redactor.contains("nothing here"));
+        assert!(redactor.contains("sk-abc12345").expect("no input cap"));
+        assert!(!redactor.contains("nothing here").expect("no input cap"));
     }
 
     #[test]
@@ -7012,6 +7238,352 @@ mod tests {
         let err = redactor.scrub(two).expect_err("second span refused");
         assert!(err.message().contains("max_spans"), "{}", err.message());
         assert_eq!(scrub(&redactor, "sk-abc12345"), "***");
+    }
+
+    // --- input limits and overflow policy ----------------------------------
+
+    fn options(
+        max_input_chars: Option<usize>,
+        limit_policy: LimitPolicy,
+    ) -> CompiledRedactorOptions {
+        CompiledRedactorOptions {
+            max_input_chars,
+            limit_policy,
+            ..CompiledRedactorOptions::default()
+        }
+    }
+
+    fn capped(specs: Vec<RuleSpec>, max_input_chars: usize) -> CompiledRedactor {
+        CompiledRedactor::compile_with_options(
+            specs,
+            options(Some(max_input_chars), LimitPolicy::Throw),
+        )
+        .expect("specs compile")
+    }
+
+    fn redacting(
+        specs: Vec<RuleSpec>,
+        max_input_chars: usize,
+        replacement: &str,
+    ) -> CompiledRedactor {
+        CompiledRedactor::compile_with_options(
+            specs,
+            options(
+                Some(max_input_chars),
+                LimitPolicy::Redact(replacement.to_owned()),
+            ),
+        )
+        .expect("specs compile")
+    }
+
+    #[test]
+    fn max_input_chars_counts_scalar_values_and_includes_the_exact_cap() {
+        let redactor = capped(Vec::new(), 3);
+        // Three scalars, whatever their UTF-8 widths.
+        for text in ["", "abc", "ééé", "日本語", "a\u{1f600}b"] {
+            assert_eq!(redactor.scrub(text).expect("within the cap"), text);
+        }
+        for text in [
+            "abcd",
+            "éééé",
+            "日本語x",
+            "a\u{1f600}bc",
+            "\u{10000}\u{10000}\u{10000}\u{10000}",
+        ] {
+            let error = redactor.scrub(text).expect_err("over the cap");
+            assert_eq!(
+                error.kind(),
+                RedactorErrorKind::InputLimitExceeded,
+                "{text:?} is over a three-scalar cap"
+            );
+        }
+        let zero = capped(Vec::new(), 0);
+        assert_eq!(zero.scrub("").expect("empty fits"), "");
+        assert_eq!(
+            zero.scrub("a")
+                .expect_err("one scalar over a zero cap")
+                .kind(),
+            RedactorErrorKind::InputLimitExceeded
+        );
+    }
+
+    #[test]
+    fn every_scan_method_enforces_max_input_chars_even_on_a_rule_free_redactor() {
+        let redactor = capped(Vec::new(), 3);
+        let over = "abcd";
+        let expect_limit = |error: RedactorError| {
+            assert_eq!(
+                error.kind(),
+                RedactorErrorKind::InputLimitExceeded,
+                "{}",
+                error.message()
+            );
+        };
+        expect_limit(redactor.scrub(over).expect_err("over the cap"));
+        expect_limit(redactor.contains(over).expect_err("over the cap"));
+        expect_limit(redactor.find_spans(over, true).expect_err("over the cap"));
+        expect_limit(redactor.find_spans(over, false).expect_err("over the cap"));
+        expect_limit(redactor.scrub_report(over).expect_err("over the cap"));
+        expect_limit(
+            redactor
+                .scrub_folded(over, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect_err("over the cap"),
+        );
+        expect_limit(
+            redactor
+                .contains_folded(over, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect_err("over the cap"),
+        );
+        expect_limit(
+            redactor
+                .scrub_folded_masked(over, fold_impl::Mode::AsciiPrintable, false, None, &[])
+                .expect_err("over the cap"),
+        );
+        expect_limit(
+            redactor
+                .contains_folded_masked(over, fold_impl::Mode::AsciiPrintable, false, None, &[])
+                .expect_err("over the cap"),
+        );
+        // The cap is a bound, not a rewrite: the identity holds at the cap.
+        assert_eq!(redactor.scrub("abc").expect("within the cap"), "abc");
+        assert!(!redactor.contains("abc").expect("within the cap"));
+    }
+
+    #[test]
+    fn only_the_three_budgets_count_as_limit_overflows() {
+        let input = capped(Vec::new(), 1).scrub("ab").expect_err("over the cap");
+        let spans = CompiledRedactor::compile(vec![prefix("sk", &["sk-"], 4)], None, Some(0))
+            .expect("compiles")
+            .scrub("sk-abc12345")
+            .expect_err("over the span budget");
+        let chars = compile(vec![prefix("sk", &["sk-"], 4)])
+            .scrub_folded(
+                "sk-abc12345",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                Some(1),
+            )
+            .expect_err("over the char budget");
+        for error in [input, spans, chars] {
+            assert!(error.is_limit_exceeded(), "{error} is a limit overflow");
+        }
+        // A refusal is a bad argument, not bounded work: the public scan path
+        // still surfaces it and the policy does not treat it as a limit.
+        let refused = compile(vec![prefix("sk", &["sk-"], 4)])
+            .scrub_folded("x", fold_impl::Mode::AsciiPrintable, true, None)
+            .expect_err("an impossible fold_fullstop refuses");
+        assert!(!refused.is_limit_exceeded());
+        assert_eq!(
+            RedactorErrorKind::InputLimitExceeded.as_str(),
+            "input_limit_exceeded"
+        );
+    }
+
+    #[test]
+    fn limit_policy_redact_answers_scrub_and_contains_fail_closed() {
+        let over = "sk-abc12345";
+        // The input cap is 3 scalars, so every scan of `over` overflows.
+        let redactor = redacting(vec![prefix("sk", &["sk-"], 4)], 3, "[overflow]");
+        assert_eq!(redactor.scrub(over).expect("policy answers"), "[overflow]");
+        assert!(redactor.contains(over).expect("policy answers"));
+        let mode = fold_impl::Mode::AsciiPrintable;
+        assert_eq!(
+            redactor
+                .scrub_folded(over, mode, false, None)
+                .expect("policy answers"),
+            "[overflow]"
+        );
+        assert!(
+            redactor
+                .contains_folded(over, mode, false, None)
+                .expect("policy answers")
+        );
+        // A replacement equal to the input keeps the borrow contract intact.
+        let echo = redacting(Vec::new(), 1, over);
+        assert!(matches!(
+            echo.scrub(over).expect("policy answers"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            echo.scrub_folded(over, mode, false, None)
+                .expect("policy answers"),
+            Cow::Borrowed(_)
+        ));
+        // Within the cap the policy is invisible and the rule still redacts.
+        let within = redacting(vec![prefix("sk", &["sk-"], 4)], 32, "[overflow]");
+        assert_eq!(within.scrub(over).expect("within the cap"), "***");
+        assert!(within.contains(over).expect("within the cap"));
+    }
+
+    #[test]
+    fn limit_policy_redact_still_refuses_span_reports() {
+        let over = redacting(vec![prefix("sk", &["sk-"], 4)], 3, "***");
+        let text = "sk-abc12345";
+        for error in [
+            over.find_spans(text, true).expect_err("spans refuse"),
+            over.find_spans(text, false).expect_err("spans refuse"),
+            over.scrub_report(text).expect_err("reports refuse"),
+        ] {
+            assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
+        }
+        // The span budget is a limit overflow too: `scrub` answers, the two
+        // span reports still refuse a report they cannot complete.
+        let budget = CompiledRedactor::compile_with_options(
+            vec![prefix("sk", &["sk-"], 4)],
+            CompiledRedactorOptions {
+                max_spans: Some(1),
+                limit_policy: LimitPolicy::Redact("***".to_owned()),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("compiles");
+        let two = "sk-abc12345 and sk-def67890";
+        assert_eq!(budget.scrub(two).expect("policy answers"), "***");
+        for error in [
+            budget.find_spans(two, true).expect_err("spans refuse"),
+            budget.find_spans(two, false).expect_err("spans refuse"),
+            budget.scrub_report(two).expect_err("reports refuse"),
+        ] {
+            assert_eq!(error.kind(), RedactorErrorKind::SpanLimitExceeded);
+        }
+    }
+
+    #[test]
+    fn limit_policy_redact_discards_partial_staged_output() {
+        let mut first = prefix("first", &["aa-"], 4);
+        first.replace = Some(Replace::Literal("<first>".to_owned()));
+        let mut second = prefix("second", &["bb-"], 4);
+        second.stage = 1;
+        let redactor = CompiledRedactor::compile_with_options(
+            vec![first, second],
+            CompiledRedactorOptions {
+                max_spans: Some(1),
+                limit_policy: LimitPolicy::Redact("[overflow]".to_owned()),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("compiles");
+        let text = "aa-aaaa bb-bbbb";
+        // Stage 0 has already replaced its match when stage 1 overflows the
+        // cumulative span budget. Neither public body may leak that partial
+        // output instead of the configured fail-closed answer.
+        assert_eq!(redactor.scrub(text).expect("policy answers"), "[overflow]");
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("policy answers"),
+            "[overflow]"
+        );
+    }
+
+    #[test]
+    fn limit_policy_redact_answers_the_folded_limits() {
+        let redactor = CompiledRedactor::compile_with_options(
+            Vec::new(),
+            options(None, LimitPolicy::Redact("***".to_owned())),
+        )
+        .expect("compiles");
+        let mode = fold_impl::Mode::AsciiPrintable;
+        // The fold's own `max_chars` refusal is a limit overflow: the policy
+        // answers it instead of the partial buffer or an error.
+        assert_eq!(
+            redactor
+                .scrub_folded("abc", mode, false, Some(1))
+                .expect("policy answers"),
+            "***"
+        );
+        assert!(
+            redactor
+                .contains_folded("abc", mode, false, Some(1))
+                .expect("policy answers")
+        );
+        // ... and so is a folded stage that exceeds `max_spans`.
+        let budget = CompiledRedactor::compile_with_options(
+            vec![prefix("sk", &["sk-"], 4)],
+            CompiledRedactorOptions {
+                max_spans: Some(1),
+                limit_policy: LimitPolicy::Redact("***".to_owned()),
+                ..CompiledRedactorOptions::default()
+            },
+        )
+        .expect("compiles");
+        assert_eq!(
+            budget
+                .scrub_folded("sk-abc12345 sk-\u{200b}def67890", mode, false, None)
+                .expect("policy answers"),
+            "***"
+        );
+    }
+
+    #[test]
+    fn fold_argument_refusals_win_over_the_input_limit() {
+        let over = "sk-abc12345";
+        let redactor = capped(vec![prefix("sk", &["sk-"], 4)], 3);
+        // An incoherent `fold_fullstop` is a bad argument, never a limit
+        // overflow, so it answers `Refused` before the input cap is read.
+        let error = redactor
+            .scrub_folded(over, fold_impl::Mode::AsciiPrintable, true, None)
+            .expect_err("an impossible fold_fullstop refuses");
+        assert_eq!(error.kind(), RedactorErrorKind::Refused);
+        // ... and the input cap outranks the fold's char cap.
+        let error = redactor
+            .scrub_folded(over, fold_impl::Mode::AsciiPrintable, false, Some(1))
+            .expect_err("the input cap wins");
+        assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
+        // The fail-closed policy swallows limit overflows only, so the fold
+        // argument refusal still reaches the caller.
+        let redacting_over = redacting(vec![prefix("sk", &["sk-"], 4)], 3, "***");
+        for error in [
+            redacting_over
+                .scrub_folded(over, fold_impl::Mode::AsciiPrintable, true, None)
+                .expect_err("the refusal is not a limit overflow"),
+            redacting_over
+                .contains_folded(over, fold_impl::Mode::AsciiPrintable, true, None)
+                .expect_err("the refusal is not a limit overflow"),
+        ] {
+            assert_eq!(error.kind(), RedactorErrorKind::Refused);
+        }
+    }
+
+    #[test]
+    fn compile_with_options_charges_the_overflow_replacement_against_the_spec_budget() {
+        let oversized = "x".repeat(MAX_SPEC_BYTES + 1);
+        let error = CompiledRedactor::compile_with_options(
+            Vec::new(),
+            options(None, LimitPolicy::Redact(oversized)),
+        )
+        .err()
+        .expect("the replacement is spec bytes");
+        assert_eq!(error.kind(), RedactorErrorKind::Refused);
+        assert!(error.message().contains("budget"), "{}", error.message());
+
+        // The inclusive budget covers the replacement AND the rules, not
+        // merely each in isolation.
+        let at_budget = "x".repeat(MAX_SPEC_BYTES);
+        CompiledRedactor::compile_with_options(
+            Vec::new(),
+            options(None, LimitPolicy::Redact(at_budget.clone())),
+        )
+        .expect("a replacement exactly at the budget compiles");
+        let error = CompiledRedactor::compile_with_options(
+            vec![prefix("sk", &["sk-"], 4)],
+            options(None, LimitPolicy::Redact(at_budget)),
+        )
+        .err()
+        .expect("rule bytes share the replacement's budget");
+        assert_eq!(error.kind(), RedactorErrorKind::Refused);
+
+        let redactor = CompiledRedactor::compile_with_options(
+            vec![prefix("sk", &["sk-"], 4)],
+            options(Some(64), LimitPolicy::Redact("***".to_owned())),
+        )
+        .expect("compiles");
+        assert_eq!(redactor.max_input_chars(), Some(64));
+        assert_eq!(redactor.overflow_replacement(), Some("***"));
+
+        let throwing = compile(vec![prefix("sk", &["sk-"], 4)]);
+        assert_eq!(throwing.max_input_chars(), None);
+        assert_eq!(throwing.overflow_replacement(), None);
     }
 
     // --- folded detection ---------------------------------------------------
@@ -7165,7 +7737,7 @@ mod tests {
                 redactor
                     .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
                     .expect("runs"),
-                redactor.contains(text),
+                redactor.contains(text).expect("no input cap"),
                 "the identity fold did not delegate to contains for {text:?}"
             );
         }
@@ -7190,7 +7762,7 @@ mod tests {
                 .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
                 .expect("runs")
         );
-        assert!(redactor.contains(text));
+        assert!(redactor.contains(text).expect("no input cap"));
     }
 
     #[test]
@@ -7346,7 +7918,10 @@ mod tests {
         ];
 
         for (redactor, text, expected_raw) in &cases {
-            assert!(redactor.contains(text), "raw contains failed on {text:?}");
+            assert!(
+                redactor.contains(text).expect("no input cap"),
+                "raw contains failed on {text:?}"
+            );
             assert_eq!(scrub(redactor, text), *expected_raw);
             for mode in fold_modes() {
                 assert!(

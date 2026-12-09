@@ -24,6 +24,8 @@ pub enum ErrorCode {
     SpanLimitExceeded,
     /// Folded output exceeded a valid `max_chars` cap.
     CharLimitExceeded,
+    /// Input is longer than the compiled `max_input_chars` budget.
+    InputLimitExceeded,
     /// Internal failure not attributable to caller input.
     Internal,
 }
@@ -39,6 +41,7 @@ impl ErrorCode {
             ErrorCode::InvalidArgument => "invalid_argument",
             ErrorCode::SpanLimitExceeded => "span_limit_exceeded",
             ErrorCode::CharLimitExceeded => "char_limit_exceeded",
+            ErrorCode::InputLimitExceeded => "input_limit_exceeded",
             ErrorCode::Internal => "internal_error",
         }
     }
@@ -86,6 +89,10 @@ impl CoreError {
 
     pub fn char_limit_exceeded(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::CharLimitExceeded, message)
+    }
+
+    pub fn input_limit_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InputLimitExceeded, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -143,6 +150,7 @@ mod tests {
             (ErrorCode::InvalidArgument, "invalid_argument"),
             (ErrorCode::SpanLimitExceeded, "span_limit_exceeded"),
             (ErrorCode::CharLimitExceeded, "char_limit_exceeded"),
+            (ErrorCode::InputLimitExceeded, "input_limit_exceeded"),
             (ErrorCode::Internal, "internal_error"),
         ];
         for (code, spelling) in codes {

@@ -219,13 +219,10 @@ pub(crate) fn resolve_fold_fullstop(
     mode: Mode,
     fold_fullstop: Option<bool>,
 ) -> Result<bool, CoreError> {
-    match fold_fullstop {
-        None => Ok(mode.folds_fullstop()),
-        Some(true) if !mode.folds_fullstop() => Err(CoreError::invalid_argument(
-            FoldError::FullstopRequiresNfkc.to_string(),
-        )),
-        Some(flag) => Ok(flag),
-    }
+    let flag = fold_fullstop.unwrap_or_else(|| mode.folds_fullstop());
+    fold_impl::check_fold_options(mode, flag)
+        .map_err(|error| CoreError::invalid_argument(error.to_string()))?;
+    Ok(flag)
 }
 
 /// Parse a strip mode for `strip_invisible` (default: `"renderless"`).

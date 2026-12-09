@@ -220,8 +220,8 @@ impl WasmRedactor {
     }
 
     /// Forward to [`compiled::Redactor::contains`].
-    pub fn contains(&self, text: &str) -> bool {
-        self.inner.contains(text)
+    pub fn contains(&self, text: &str) -> Result<bool, String> {
+        js(self.inner.contains(text))
     }
 
     /// Forward to [`compiled::Redactor::scrub_folded`], validating `max_chars`

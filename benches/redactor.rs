@@ -351,7 +351,7 @@ fn bench_scrub_lanes(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("contains", &label),
             &text,
-            |bench, text| bench.iter(|| redactor.contains(black_box(text))),
+            |bench, text| bench.iter(|| redactor.contains(black_box(text)).expect("no cap")),
         );
         group.bench_with_input(
             BenchmarkId::new("find_spans", &label),

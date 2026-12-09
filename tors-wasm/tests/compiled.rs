@@ -430,8 +430,8 @@ fn contains_answers_the_fire_predicate() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
     ]}));
-    assert!(redactor.contains("x sk-abc12345 y"));
-    assert!(!redactor.contains("x y"));
+    assert!(redactor.contains("x sk-abc12345 y").expect("a scan"));
+    assert!(!redactor.contains("x y").expect("a scan"));
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn masked_fold_reveals_a_secret_split_by_a_neutralized_lone_surrogate() {
     }]}));
     let masked = "sk-\u{FFFD}abc12345";
     assert!(
-        !redactor.contains(masked),
+        !redactor.contains(masked).expect("a scan"),
         "the raw scan cannot span the replacement"
     );
     for mode in ["renderless", "nfkc_renderless", "ascii_printable"] {
@@ -825,7 +825,7 @@ fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
             redactor
                 .contains_folded(text, Some("ascii_printable"), None, None, &[])
                 .expect("runs"),
-            redactor.contains(text),
+            redactor.contains(text).expect("a scan"),
             "the identity fold did not answer `contains` for {text:?}"
         );
     }
@@ -851,7 +851,7 @@ fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
             .contains_folded(text, None, None, None, &[])
             .expect("runs")
     );
-    assert!(redactor.contains(text));
+    assert!(redactor.contains(text).expect("a scan"));
 }
 
 #[test]
@@ -959,7 +959,7 @@ fn max_spans_refuses_instead_of_truncating() {
     );
     // The fire predicates answer at the first surviving candidate, before any
     // budget applies: they detect, they do not splice.
-    assert!(redactor.contains(two));
+    assert!(redactor.contains(two).expect("a scan"));
     assert!(
         redactor
             .contains_folded(
@@ -1096,7 +1096,7 @@ fn deeply_nested_json_specs_fail_closed_at_parse_limit() {
 fn an_empty_rules_array_is_the_identity() {
     let redactor = compiled(json!({"rules": []}));
     assert_eq!(redactor.scrub("unchanged").expect("a scan"), "unchanged");
-    assert!(!redactor.contains("unchanged"));
+    assert!(!redactor.contains("unchanged").expect("a scan"));
 }
 
 #[test]

@@ -677,7 +677,8 @@ impl CompiledRedactor {
     /// `contains(text)`: does any rule fire?
     fn contains(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<bool> {
         let view = borrow_str_surrogate_safe(&text)?;
-        Ok(py.detach(|| self.core.contains(view.text())))
+        py.detach(|| self.core.contains(view.text()))
+            .map_err(|err| value_error(py, err))
     }
 
     /// `find_spans(text, *, resolve_overlaps=True)`: the redaction spans as
