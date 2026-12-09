@@ -88,8 +88,9 @@ The cuts below are decisions, not oversights:
   functions around the single engine — and the bundled-lemma-data cut below
   is about per-language datasets, not about naming a 16-codepoint hex
   alphabet. The same cut is why `scrub_log_text`'s rules
-  are the closed set of twelve *names* in the API reference, not patterns:
-  each rule is a
+  are the closed set of fourteen *names* in the API reference, not patterns:
+  the eleven high-precision defaults plus the opt-in `pem_key_truncated`,
+  `uri_userinfo_full`, and `bare_bearer` lanes. Each rule is a
   call-site regex the
   scrub exists to implement, hand-rolled in Rust and pinned byte-identical
   to the quoted grammar — a caller-supplied pattern language

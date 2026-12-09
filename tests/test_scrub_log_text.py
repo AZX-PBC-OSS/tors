@@ -1811,6 +1811,36 @@ class TestDefaultRuleSet:
         assert scrub_log_text(text) is text
         assert scrub_log_text(text, LOG_RULES_ALL) == "***"
 
+    def test_the_all_preset_composes_both_optin_lanes_with_the_default_chain(self) -> None:
+        # One assembled payload through the real entry point: a passwordless
+        # authority, an escaped DETAIL run, a framed Authorization header, a
+        # bare short Bearer token, a JWT, query credentials, and a vendor
+        # secret. The default chain spares only the two opt-in shapes.
+        text = (
+            "provision failed: postgres://worker@db.internal:5432/prod\n"
+            "JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')\n"
+            "Authorization: Bearer framed-token-1234567890\n"
+            f"Bearer status-secret and token {JWT_TOKEN}\n"
+            "GET https://api.internal/v1?access_token=t1&password=hunter2\n"
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        )
+        assert scrub_log_text(text, LOG_RULES_ALL) == (
+            "provision failed: postgres://***@db.internal:5432/prod\n"
+            "JobError('duplicate key')\n"
+            "Authorization: Bearer ***\n"
+            "Bearer *** and token ***\n"
+            "GET https://api.internal/v1?access_token=***&password=***\n"
+            "AWS_SECRET_ACCESS_KEY=***"
+        )
+        assert scrub_log_text(text) == (
+            "provision failed: postgres://worker@db.internal:5432/prod\n"
+            "JobError('duplicate key')\n"
+            "Authorization: Bearer ***\n"
+            "Bearer status-secret and token ***\n"
+            "GET https://api.internal/v1?access_token=***&password=***\n"
+            "AWS_SECRET_ACCESS_KEY=***"
+        )
+
 
 class TestProtocolComposition:
     def test_authorization_bearer_jwt_keeps_its_frame(self) -> None:

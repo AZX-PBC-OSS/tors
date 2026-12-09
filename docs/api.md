@@ -955,6 +955,8 @@ def scrub_log_text(
             "libpq_conninfo_creds",
             "secret_tokens",
             "pem_key_truncated",
+            "uri_userinfo_full",
+            "bare_bearer",
         ]
     ]
     | None = None,
@@ -963,7 +965,8 @@ def scrub_log_text(
 #: The `rules=None` default: the eleven high-precision rules, in canonical
 #: pass order.
 tors.LOG_RULES_DEFAULT: tuple[str, ...]
-#: The default plus the opt-in truncated-PEM lane.
+#: The default plus the three opt-in lanes: `pem_key_truncated`,
+#: `uri_userinfo_full`, and `bare_bearer`.
 tors.LOG_RULES_ALL: tuple[str, ...]
 ```
 
@@ -977,7 +980,7 @@ harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
-Twelve names, one closed set:
+Fourteen names, one closed set:
 
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim (including
@@ -993,6 +996,26 @@ Twelve names, one closed set:
   acts as an unconditional fail-closed boundary: the span from `:` up to the
   marker masks to `***`, leaving the escaped `DETAIL:` run intact for
   `pg_detail_lines` to drop.
+- `uri_userinfo_full` — the opt-in widest mode of the SAME userinfo pass: the
+  WHOLE userinfo segment masks, so `scheme://user:password@host` and the
+  passwordless `scheme://token@host` both become `scheme://***@host`. Opting
+  in is how a caller says a bare authority token is a credential and an
+  authentication username is personal data, rather than stopping at the
+  password. The scanner is `uri_userinfo`'s (the shared scheme anchor, the
+  authority scan ending at `/`, `?`, `#`, or whitespace, and the same
+  authority-inline repr-escaped `DETAIL:` boundary), fused with
+  `uri_userinfo` into ONE pass whenever both are named, widest mode winning,
+  so a selection naming both can never mask twice or disagree. The escaped
+  `DETAIL:` marker is not itself a match anchor in this mode: a real
+  non-empty candidate before it truncates fail-closed, so
+  `https://u:p@ss\\nDETAIL:`, `postgres://user:secret\\nDETAIL:`, and
+  `https://token@h\\nDETAIL:` mask through the marker, while a host-only or
+  empty authority stays untouched (`https://example.com\\nDETAIL:`,
+  `https://@host\\nDETAIL:`, `https://:\\nDETAIL:`). It also leaves
+  `https://@host` and `https://:@host` (zero credential bytes),
+  `mailto:a@b`, and an `@` in a path, query, or fragment untouched, so
+  `host:port` is never mistaken for userinfo — `https://example.com:8080/api`
+  is unchanged. Part of `LOG_RULES_ALL`, never the default.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -1085,6 +1108,38 @@ Twelve names, one closed set:
   from prose, so the value must also be at least 16 UTF-8 bytes long and
   contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
   while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
+- `bare_bearer` — the opt-in bare-token lane: a token-shaped standalone
+  `Bearer <token>` masks its value (`Bearer status-secret` → `Bearer ***`),
+  covering the token shapes the `auth_headers` bare-scheme guard deliberately
+  spares (runs under its 16-byte floor, and digit-free runs) when the shape
+  guards below still separate them from prose. `auth_headers` itself stays
+  byte-for-byte unchanged and unparameterized; the opt-in shape is a
+  separate named rule, and the two arms fuse into ONE left-to-right pass
+  when both are selected (`auth_headers`' arms answer first at each
+  position, so a span it claims keeps its pinned verdict). The contract:
+  the `[A-Za-z0-9_]` left word boundary; the ASCII case-insensitive scheme
+  `Bearer` ONLY (never `Token` or `Basic`); a horizontal-whitespace
+  separator only; and a value run of RFC 6750 §2.1 `b64token` bytes
+  (`[A-Za-z0-9._~+/-]+` plus trailing `=*` padding) ending at end of text,
+  whitespace under Python's `str.isspace` rule, or a structural closer
+  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`, so
+  `Bearer Authorization: Bearer short` and an already-masked `Bearer ***`
+  never fire. The run must carry an ASCII letter and pass one of two shape
+  guards: the STRONG shape (`len >= 6`, any scheme case: an ASCII digit,
+  non-hyphen token punctuation (`_ . + / = ~`), or internal mixed case) or
+  the HYPHENATED shape (`len >= 8`, scheme starting with an uppercase `B`,
+  a `-` flanked by ASCII alphanumerics on both sides). A rejected candidate
+  is non-consuming (the scan resumes one byte later), so it never swallows a
+  later valid `Bearer` token.
+
+  > [!IMPORTANT]
+  > The disclosed tradeoffs, accepted by opting in: a sentence-initial
+  > `Bearer non-transferable under the license` matches (`Bearer *** under
+  > the license`), while lowercase prose (`bearer status-secret`,
+  > `bearer of bad news`) and a plain single word (`Bearer secretword`) do
+  > not. The lane buys coverage of the guarded short and digit-free token
+  > shapes downstream telemetry sees, at the price of some prose specificity on
+  > single words and on hyphenated words after a capitalized `Bearer`.
 - `cookie_headers` — HTTP `Cookie` and `Set-Cookie` headers (ASCII
   case-insensitive, bounded away from identifier words and `-` so
   `my-cookie:`, `X-Cookie:`, and `accept_cookie:` stay untouched), across
@@ -1154,7 +1209,9 @@ Twelve names, one closed set:
   is part of `LOG_RULES_ALL`, never the default.
 
 `rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
-order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
+order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
+lane is selected) → `pg_detail_lines` → `auth_headers` (the opt-in
+`bare_bearer` arm fused into that one pass when selected) →
 `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
 the conninfo credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
@@ -1197,7 +1254,8 @@ set, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
 six); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
-adds `pem_key_truncated`; `rules=[]` applies no rules (the original object for
+adds the three opt-in lanes — `pem_key_truncated`, `uri_userinfo_full`, and
+`bare_bearer`; `rules=[]` applies no rules (the original object for
 surrogate-free input).
 
 > [!NOTE]
@@ -1274,6 +1332,13 @@ tors.scrub_log_text("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLE
 # "AWS_SECRET_ACCESS_KEY=***"
 tors.scrub_log_text("x://u&pwd=a/b&:pw@h")
 # "x://u&pwd=***&:***@h"  (one call: the internal rounds claim the password too)
+tors.scrub_log_text(
+    "connect postgres://worker@db.internal:5432/prod",
+    ["uri_userinfo_full"],
+)
+# "connect postgres://***@db.internal:5432/prod"  (the opt-in widest mode)
+tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
+# "retry with Bearer ***"  (the opt-in bare-token lane)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
@@ -3059,7 +3124,20 @@ own pass order preserved). A `log:<rule>` builtin applies that rule's
 single-round span scanner; it does not run `scrub_log_text`'s outer
 fixed-point iteration. This is how a consumer stages a built-in
 scrub beside its own rules, and it also gets a built-in's span set back
-from `find_spans`.
+from `find_spans`. The two opt-in log lanes are `log:` builtins like any
+other:
+
+```python
+import tors
+from tors import Rule
+
+worker = tors.CompiledRedactor([
+    Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+    Rule.builtin("bearer", "log:bare_bearer"),
+])
+worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret")
+# 'connect postgres://***@db.internal:5432/prod with Bearer ***'
+```
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
 `prefixes` (non-empty), `min_tail` (>= 1, builder default 8),

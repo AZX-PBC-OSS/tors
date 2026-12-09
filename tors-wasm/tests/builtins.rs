@@ -336,7 +336,7 @@ fn log_scrub_defaults_presets_and_selection_agree() {
         core::scrub_log_text(truncated, Some("all")).expect("the all preset"),
         "***"
     );
-    // The other opt-in lane: a passwordless authority masks only under the
+    // The full-userinfo opt-in lane: a passwordless authority masks only under the
     // default-plus-opt-in preset (`all`), never the default set, and the
     // widest mode subsumes the password-only rule.
     let passwordless = "https://token@host";

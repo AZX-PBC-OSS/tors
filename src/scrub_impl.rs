@@ -4159,6 +4159,41 @@ mod tests {
     }
 
     #[test]
+    fn the_all_preset_composes_both_optin_lanes_with_the_default_chain() {
+        // One assembled payload through the real entry point: a passwordless
+        // authority, an escaped DETAIL run, a framed Authorization header, a
+        // bare short Bearer token, a JWT, query credentials, and a vendor
+        // secret. The default chain spares only the two opt-in shapes.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+        let text = format!(
+            "provision failed: postgres://worker@db.internal:5432/prod\n\
+             JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')\n\
+             Authorization: Bearer framed-token-1234567890\n\
+             Bearer status-secret and token {jwt}\n\
+             GET https://api.internal/v1?access_token=t1&password=hunter2\n\
+             AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        );
+        assert_eq!(
+            scrub(&text, RuleSet::ALL),
+            "provision failed: postgres://***@db.internal:5432/prod\n\
+             JobError('duplicate key')\n\
+             Authorization: Bearer ***\n\
+             Bearer *** and token ***\n\
+             GET https://api.internal/v1?access_token=***&password=***\n\
+             AWS_SECRET_ACCESS_KEY=***"
+        );
+        assert_eq!(
+            scrub(&text, RuleSet::DEFAULT),
+            "provision failed: postgres://worker@db.internal:5432/prod\n\
+             JobError('duplicate key')\n\
+             Authorization: Bearer ***\n\
+             Bearer status-secret and token ***\n\
+             GET https://api.internal/v1?access_token=***&password=***\n\
+             AWS_SECRET_ACCESS_KEY=***"
+        );
+    }
+
+    #[test]
     fn cookie_headers_mask_entire_values_and_ignore_prose() {
         for (text, want) in [
             ("Cookie: sid=abc; theme=dark", "Cookie: ***"),

@@ -37,9 +37,19 @@ Presets are exported as constants and run without loading WebAssembly:
 import { LOG_RULES_DEFAULT, PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");       // LOG_RULES_DEFAULT
-scrubLogText(line, "all");           // LOG_RULES_ALL, adds the truncated-PEM lane
+scrubLogText(line, "all");           // LOG_RULES_ALL, adds the truncated-PEM, full-userinfo, and bare-Bearer lanes
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
+```
+
+The three opt-in log lanes stay off by default and are selected by name,
+`"all"`, or `LOG_RULES_ALL`:
+
+```ts
+scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
+// "connect postgres://***@db.internal:5432/prod"
+scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
+// "retry with Bearer ***"
 ```
 
 `stripControls` scrubs control runs out of a single-line log field or display
@@ -141,6 +151,23 @@ The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
 `tors.CompiledRedactor` accepts in its rules list, so a spec is portable between
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
 `@azx-pbc/tors/builders` imports the builders without loading WebAssembly.
+A `log:` builtin stages one of `scrubLogText`'s named rules in the compiled
+pass, opt-in lanes included:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const worker = CompiledRedactor.fromRules([
+  Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+  Rule.builtin("bearer", "log:bare_bearer"),
+]);
+
+worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret");
+// "connect postgres://***@db.internal:5432/prod with Bearer ***"
+worker.free();
+```
+
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
 the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any

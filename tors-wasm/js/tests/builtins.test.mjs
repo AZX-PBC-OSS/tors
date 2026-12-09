@@ -197,6 +197,45 @@ test("the log preset constants select what the module selects", () => {
   }
 });
 
+test("the all preset composes both opt-in lanes with the default chain", () => {
+  // One assembled payload through the package boundary: a passwordless
+  // authority, an escaped DETAIL run, a framed Authorization header, a bare
+  // short Bearer token, a JWT, query credentials, and a vendor secret. The
+  // default chain spares only the two opt-in shapes.
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+  const text = [
+    "provision failed: postgres://worker@db.internal:5432/prod",
+    "JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')",
+    "Authorization: Bearer framed-token-1234567890",
+    `Bearer status-secret and token ${jwt}`,
+    "GET https://api.internal/v1?access_token=t1&password=hunter2",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  ].join("\n");
+
+  assert.equal(
+    scrubLogText(text, LOG_RULES_ALL),
+    [
+      "provision failed: postgres://***@db.internal:5432/prod",
+      "JobError('duplicate key')",
+      "Authorization: Bearer ***",
+      "Bearer *** and token ***",
+      "GET https://api.internal/v1?access_token=***&password=***",
+      "AWS_SECRET_ACCESS_KEY=***",
+    ].join("\n"),
+  );
+  assert.equal(
+    scrubLogText(text),
+    [
+      "provision failed: postgres://worker@db.internal:5432/prod",
+      "JobError('duplicate key')",
+      "Authorization: Bearer ***",
+      "Bearer status-secret and token ***",
+      "GET https://api.internal/v1?access_token=***&password=***",
+      "AWS_SECRET_ACCESS_KEY=***",
+    ].join("\n"),
+  );
+});
+
 test("scrubSecrets replaces a vendor secret with a stable token that keeps its head", () => {
   const scrubbed = scrubSecrets(AWS_KEY);
   assert.match(scrubbed, /^AKIA~[0-9a-f]{12}$/);
