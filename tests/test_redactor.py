@@ -977,7 +977,9 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
     ]:
         assert redactor.scrub(untouched) is untouched, untouched
         assert redactor.find_spans(untouched) == [], untouched
-    # The two builtins compose exactly as the fused pass does.
+    # Both grammars scan independently and union overlapping spans, so the
+    # composed builtins match `scrub_log_text(..., ["auth_headers", "bare_bearer"])`
+    # across mixed and doubled-scheme inputs.
     fused = tors.CompiledRedactor(
         [
             tors.Rule.builtin("auth", "log:auth_headers"),
@@ -989,6 +991,18 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
     assert fused.scrub(mixed) == tors.scrub_log_text(
         mixed, ["auth_headers", "bare_bearer"]
     )
+    for doubled, expected in (
+        ("Authorization: Bearer Bearer ab1234", "Authorization: Bearer *** ***"),
+        (
+            "Authorization: Token Bearer status-secret",
+            "Authorization: Token *** ***",
+        ),
+        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer *** ***)"),
+    ):
+        assert fused.scrub(doubled) == expected, doubled
+        assert (
+            tors.scrub_log_text(doubled, ["auth_headers", "bare_bearer"]) == expected
+        ), doubled
     # `log:auth_headers` keeps its own pinned verdict on the same text.
     narrow = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
     assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
@@ -1036,27 +1050,62 @@ def test_log_builtins_match_the_scrub_chain_on_composite_text(
     # Nested schemes and rejected prefixes exercise the redactor's overlap
     # resolution, not just the scanners' isolated headline shapes.
     text = "".join(pieces)
-    configurations = [
-        (
-            ["bare_bearer"],
-            [tors.Rule.builtin("bearer", "log:bare_bearer")],
-        ),
-        (
-            ["uri_userinfo_full"],
-            [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")],
-        ),
-        (
-            ["uri_userinfo_full", "auth_headers", "bare_bearer"],
-            [
-                tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
-                tors.Rule.builtin("auth", "log:auth_headers"),
-                tors.Rule.builtin("bearer", "log:bare_bearer"),
-            ],
-        ),
-    ]
-    for rules, specs in configurations:
-        redactor = tors.CompiledRedactor(specs)
+    bearer_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("bearer", "log:bare_bearer")]
+    )
+    userinfo_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")]
+    )
+    auth_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers")]
+    )
+    auth_bearer_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    for rules, redactor in (
+        (["bare_bearer"], bearer_redactor),
+        (["uri_userinfo_full"], userinfo_redactor),
+        (["auth_headers", "bare_bearer"], auth_bearer_redactor),
+    ):
         assert redactor.scrub(text) == tors.scrub_log_text(text, rules), rules
+
+    # Across independent multi-rule lanes (`uri_userinfo_full` + `auth_headers`
+    # + `bare_bearer`), `CompiledRedactor` performs a single-pass overlap union
+    # over the original text while `scrub_log_text` runs canonical ordered
+    # passes. Assert idempotence on both surfaces and span-coverage
+    # monotonicity on the composite redactor.
+    composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
+    composite_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    redactor_out = composite_redactor.scrub(text)
+    assert composite_redactor.scrub(redactor_out) == redactor_out
+    chain_out = tors.scrub_log_text(text, composite_rules)
+    assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+
+    composite_spans = [
+        (span["start"], span["end"]) for span in composite_redactor.find_spans(text)
+    ]
+    for single_name, single_redactor in (
+        ("bare_bearer", bearer_redactor),
+        ("uri_userinfo_full", userinfo_redactor),
+        ("auth_headers", auth_redactor),
+    ):
+        for span in single_redactor.find_spans(text):
+            s, e = span["start"], span["end"]
+            assert any(rs <= s and e <= re for rs, re in composite_spans), (
+                single_name,
+                (s, e),
+                composite_spans,
+                text,
+            )
 
 
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:

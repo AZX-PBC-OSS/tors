@@ -100,17 +100,22 @@
 //!   `auth_headers`' conservative bare-scheme guard deliberately spares
 //!   (`Bearer status-secret`, `Bearer ab1234`). That guard is byte-for-byte
 //!   pinned and this rule is never a parameter of it: the wider shape is a
-//!   separate named rule, and the two arms fuse into ONE left-to-right pass
-//!   when both are selected (`auth_headers`' arms answer first at each
-//!   position, so a span it already claims keeps its pinned verdict). The
-//!   exact matching contract: the protocol rules' `[A-Za-z0-9_]` left
-//!   boundary; an ASCII case-insensitive `Bearer` scheme only (never
-//!   `Token`/`Basic`); a horizontal-whitespace separator only; and a value
-//!   run of RFC 6750 §2.1 `b64token` bytes (`[A-Za-z0-9._~+/-]+` plus its
-//!   trailing `=*` padding) ending at end of text, Python whitespace, or a
-//!   structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — NOT at
-//!   `:`, so `Bearer Authorization: Bearer short` and an already-masked
-//!   `Bearer ***` never fire. The run must carry an ASCII letter and clear
+//!   separate named rule, and when both `auth_headers` and `bare_bearer` are
+//!   selected both grammars scan the input and overlapping value spans are
+//!   unioned before splicing (keeping `auth_headers`' wider span on shared
+//!   matches while ensuring a framed header value never hides a following
+//!   bare-Bearer credential). The exact matching contract: the protocol
+//!   rules' `[A-Za-z0-9_]` left boundary; an ASCII case-insensitive `Bearer`
+//!   scheme only (never `Token`/`Basic`); a horizontal-whitespace separator
+//!   only; and a value run of RFC 6750 §2.1 `b64token` bytes
+//!   (`[A-Za-z0-9._~+/-]+` plus its trailing `=*` padding) ending at end of
+//!   text, Python whitespace, or a structural closer
+//!   (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`,
+//!   because `:` terminates header and key-value frames such as
+//!   `Bearer access_token: secret` and `Bearer Set-Cookie: sid=secret`, so
+//!   admitting `:` would overwrite the key or header name and suppress
+//!   downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run
+//!   must carry an ASCII letter and clear
 //!   one of two shape guards: the STRONG shape (`len >= 6`, any scheme
 //!   case: an ASCII digit, non-hyphen token punctuation (`_ . + / = ~`), or
 //!   internal mixed case) or the HYPHENATED shape (`len >= 8`, scheme
@@ -253,8 +258,8 @@
 //! Canonical order (the chain's own application order, not a caller
 //! choice): the userinfo pass (`uri_userinfo`, or the fused widest mode
 //! `uri_userinfo_full`), then `pg_detail_lines` (real pass, then escaped
-//! pass), then the protocol rules — `auth_headers` (fused with the opt-in
-//! `bare_bearer` arm when both are selected), `cookie_headers`,
+//! pass), then the protocol rules — `auth_headers` (combined with the opt-in
+//! `bare_bearer` scan by overlap union when both are selected), `cookie_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their three names), then the unified secret
@@ -1579,9 +1584,11 @@ fn is_b64token_byte(b: u8) -> bool {
 }
 
 /// The clean right boundary a `bare_bearer` token run must end at: end of
-/// text, Python whitespace, or a structural closer. Deliberately NOT `:` — a
-/// run that continues into a header frame (`Bearer Authorization: Bearer
-/// short`) is prose, and a masked `Bearer ***` fixed point must not re-fire.
+/// text, Python whitespace, or a structural closer. Deliberately NOT `:` — `:`
+/// terminates header and key-value frames such as `Bearer access_token: secret`
+/// and `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the
+/// key/header name and suppress downstream `cookie_headers` / `oauth_tokens` /
+/// KV scrubbing.
 /// `end` is a char boundary by construction: the caller's byte walk only ever
 /// steps over ASCII `b64token` bytes, so it stops on an ASCII byte, on the
 /// lead byte of a multi-byte char, or at end of text.
@@ -1671,17 +1678,58 @@ fn mask_bare_bearer(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_bare_bearer_edits(text), "***")
 }
 
-/// The fused `auth_headers` + `bare_bearer` pass: ONE left-to-right walk, so
-/// a selection naming both never scans the text twice and the two grammars
-/// cannot disagree about a span both claim (`auth_headers`' arms answer
-/// first at each position, keeping their byte-for-byte pinned verdict).
+/// Merge two start-sorted, non-overlapping span slices in O(|left| + |right|),
+/// unioning strictly overlapping spans (`span.0 < last.1`) while keeping
+/// adjacent spans (`span.0 == last.1`) distinct.
+fn merge_overlapping_spans(
+    left: &[(usize, usize)],
+    right: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(left.len() + right.len());
+    let mut push = |span: (usize, usize)| {
+        if let Some(last) = merged.last_mut()
+            && span.0 < last.1
+        {
+            last.1 = last.1.max(span.1);
+            return;
+        }
+        merged.push(span);
+    };
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        if left[i].0 <= right[j].0 {
+            push(left[i]);
+            i += 1;
+        } else {
+            push(right[j]);
+            j += 1;
+        }
+    }
+    for &span in &left[i..] {
+        push(span);
+    }
+    for &span in &right[j..] {
+        push(span);
+    }
+    merged
+}
+
+/// The combined `auth_headers` + `bare_bearer` pass: both grammars scan the
+/// input independently and overlapping value spans are unioned before splicing,
+/// keeping `auth_headers`' wider span on shared matches while ensuring a
+/// framed header value never hides a following bare-Bearer credential.
 fn mask_auth_bearer(text: &str) -> Cow<'_, str> {
-    let spans = value_spans(text, |pos| {
-        auth_header_value(text, pos)
-            .or_else(|| bare_scheme_value(text, pos))
-            .or_else(|| bare_bearer_value(text, pos))
-    });
-    splice_edits(text, &spans, "***")
+    let auth = mask_auth_headers_edits(text);
+    let bearer = mask_bare_bearer_edits(text);
+    match (auth.is_empty(), bearer.is_empty()) {
+        (true, true) => Cow::Borrowed(text),
+        (false, true) => splice_edits(text, &auth, "***"),
+        (true, false) => splice_edits(text, &bearer, "***"),
+        (false, false) => {
+            let merged = merge_overlapping_spans(&auth, &bearer);
+            splice_edits(text, &merged, "***")
+        }
+    }
 }
 
 /// The HTTP cookie header names, longest first (matched ASCII
@@ -2535,15 +2583,21 @@ const FAIL_CLOSED_SCRUB: &str = "***";
 /// its replacement is value-equal, so a `***` fixed point returns a fresh,
 /// equal string.
 pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    // The userinfo pass alone is a proven one-round value fixed point: the
-    // password mask re-matches its own `***` password to itself, and the
-    // full-userinfo mask re-matches the `***` userinfo it splices (its
+    // The userinfo pass alone (either mode, or both together since the widest
+    // mode subsumes the password-only mode) is a proven one-round value fixed
+    // point: the password mask re-matches its own `***` password to itself,
+    // and the full-userinfo mask re-matches the `***` userinfo it splices (its
     // `scheme_start`/authority scan removes no `://` anchor and arms no new
     // one, and the `***` carries no `@`, `:`, or escaped `DETAIL:` marker to
     // change the scan's verdict). No other single rule qualifies: the
     // conninfo value grammar's quoted alternative can leave a tail that the
     // unquoted alternative consumes on the next round.
-    if matches!(rules, RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL) {
+    const URI_USERINFO_BOTH: RuleSet =
+        RuleSet(RuleSet::URI_USERINFO.0 | RuleSet::URI_USERINFO_FULL.0);
+    if matches!(
+        rules,
+        RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL | URI_USERINFO_BOTH
+    ) {
         return scrub_log_text_once(text, rules);
     }
     scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS)
@@ -2579,7 +2633,8 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// selected, since it subsumes `uri_userinfo`), the DETAIL rule's two
 /// passes, then the protocol rules (`auth_headers` before `jwt_tokens`, so an
 /// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
-/// whole, its scan fused with the opt-in `bare_bearer` arm; `oauth_tokens`
+/// whole, combined with the opt-in `bare_bearer` scan by overlap union when
+/// both are selected; `oauth_tokens`
 /// before the conninfo/signature passes, whose anchors it would otherwise
 /// compete with), the signature rule, the
 /// combined conninfo pass, and LAST the unified secret-token pass (the
@@ -2607,9 +2662,9 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
-    // One auth-header pass, the opt-in `bare_bearer` arm fused into it when
-    // both are selected: the arms answer in one left-to-right walk, so the
-    // two rules cannot mask the same span twice or disagree about it.
+    // One auth-header pass: when both `auth_headers` and the opt-in
+    // `bare_bearer` rule are selected, both grammars scan the input and
+    // overlapping value spans are unioned before splicing.
     match (rules.auth_headers(), rules.bare_bearer()) {
         (true, true) => run_pass(&mut owned, text, mask_auth_bearer),
         (true, false) => run_pass(&mut owned, text, mask_auth_headers),
@@ -2852,26 +2907,10 @@ mod tests {
                     ?X-Amz-Signature=abcdef&password=p1\n\
                     host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
                     -----BEGIN PRIVATE KEY-----\nabc";
-        let singles = [
-            RuleSet::URI_USERINFO,
-            RuleSet::PG_DETAIL_LINES,
-            RuleSet::AUTH_HEADERS,
-            RuleSet::COOKIE_HEADERS,
-            RuleSet::OAUTH_TOKENS,
-            RuleSet::JWT_TOKENS,
-            RuleSet::PRESIGNED_URL_SIGS,
-            RuleSet::URI_QUERY_CREDS,
-            RuleSet::URI_QUERY_CREDS_EXTENDED,
-            RuleSet::LIBPQ_CONNINFO_CREDS,
-            RuleSet::SECRET_TOKENS,
-            RuleSet::PEM_KEY_TRUNCATED,
-            RuleSet::URI_USERINFO_FULL,
-            RuleSet::BARE_BEARER,
-        ];
-        assert_eq!(singles.len(), LogRule::ALL.len());
-        for (index, rule) in singles.iter().enumerate() {
-            let fired = scrub_log_text(text, *rule) != text;
-            let spans = LogRule::ALL[index].spans(text);
+        for rule in LogRule::ALL {
+            let set = rule.rule_set();
+            let fired = scrub_log_text(text, set) != text;
+            let spans = rule.spans(text);
             assert!(fired, "{rule:?} should fire on the fixture");
             assert!(
                 fired == !spans.is_empty(),
@@ -3979,6 +4018,15 @@ mod tests {
             scrub_log_text("plain text", RuleSet::URI_USERINFO_FULL),
             Cow::Borrowed(_)
         ));
+        let both_userinfo = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
+        assert!(matches!(
+            scrub_log_text("a://***@h", both_userinfo),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("plain text", both_userinfo),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -4528,6 +4576,7 @@ mod tests {
             // hyphen is the only tell.
             "Bearer ab12",
             "Bearer ab-cd",
+            "Bearer ab-cdef",
             // Digits and punctuation with no ASCII letter.
             "Bearer 123456",
             "Bearer 12-34-56-78",
@@ -4537,8 +4586,12 @@ mod tests {
             "Basic ab1234",
             // Horizontal whitespace only: a newline is not a separator.
             "Bearer\nab1234",
-            // A non-clean `:` right boundary (a header frame, not a token).
+            // A non-clean `:` right boundary (header/KV frames whose key name
+            // must survive for downstream rules).
             "Bearer Authorization: Bearer short",
+            "Bearer access_token: secret123",
+            "Bearer Set-Cookie: sid=secret123",
+            "Bearer accessToken: secret123",
             // No valid token run at all (the `***` fixed point included).
             "Bearer ***",
             "Bearer ",
@@ -4606,6 +4659,10 @@ mod tests {
             "Authorization: Bearer short Bearer ab1234",
             "Bearer a:b Bearer status-secret",
             "Bearer ab1234 Authorization: Bearer abc.def",
+            "Authorization: Bearer Bearer ab1234",
+            "Authorization: Token Bearer status-secret",
+            "Authorization: Basic Bearer ab1234",
+            "Bearer ab1234)abcdefghijklmnop",
         ] {
             let fused = scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER);
             assert_eq!(
@@ -4619,6 +4676,60 @@ mod tests {
                 "{text:?}: `LogRule::BareBearer` agrees with its own lane"
             );
         }
+        // Doubled-scheme headers and wide overlaps: both grammars scan the
+        // input independently and union overlapping spans, so a framed header
+        // value never hides a following bare-Bearer credential while shared
+        // matches keep `auth_headers`' wider span.
+        for (text, want) in [
+            (
+                "Authorization: Bearer Bearer ab1234",
+                "Authorization: Bearer *** ***",
+            ),
+            (
+                "Authorization: Token Bearer status-secret",
+                "Authorization: Token *** ***",
+            ),
+            (
+                "Authorization: Basic Bearer ab1234",
+                "Authorization: Basic *** ***",
+            ),
+            (
+                "Authorization: Bearer (Bearer ab1234)",
+                "Authorization: Bearer *** ***)",
+            ),
+            ("Bearer ab1234)abcdefghijklmnop", "Bearer ***"),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER),
+                want,
+                "{text:?}"
+            );
+            assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
+        }
+        // Excluding `:` as a bare-Bearer right boundary keeps key/header names
+        // intact so downstream `cookie_headers` and `oauth_tokens` mask their
+        // secrets under `RuleSet::ALL`.
+        for (text, want) in [
+            ("Bearer access_token: secret123", "Bearer access_token: ***"),
+            ("Bearer Set-Cookie: sid=secret123", "Bearer Set-Cookie: ***"),
+            ("Bearer accessToken: secret123", "Bearer accessToken: ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
+        }
+        // `merge_overlapping_spans` unions strict overlaps and keeps adjacent
+        // spans distinct.
+        assert_eq!(
+            merge_overlapping_spans(&[(0, 5), (10, 15)], &[(5, 10)]),
+            vec![(0, 5), (5, 10), (10, 15)]
+        );
+        assert_eq!(
+            merge_overlapping_spans(&[(0, 8)], &[(4, 12)]),
+            vec![(0, 12)]
+        );
+        assert_eq!(
+            merge_overlapping_spans(&[(2, 10)], &[(2, 6), (12, 16)]),
+            vec![(2, 10), (12, 16)]
+        );
     }
 
     #[test]

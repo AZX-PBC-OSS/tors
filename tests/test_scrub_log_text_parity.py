@@ -935,6 +935,22 @@ _CORPUS: list[str] = [
     "curl -H 'Bearer status-secret'",
     "Authorization: Bearer short Bearer ab1234",
     "Authorization: Bearer status-secret",
+    # Doubled-scheme headers and wide overlaps: both grammars scan
+    # independently and union overlapping spans.
+    "Authorization: Bearer Bearer ab1234",
+    "Authorization: Token Bearer status-secret",
+    "Authorization: Basic Bearer ab1234",
+    "Authorization: Bearer Bearer\tab1234",
+    '"Authorization": "Bearer Bearer ab1234"',
+    "'Authorization': 'Bearer Bearer status-secret'",
+    "Authorization: Bearer (Bearer ab1234)",
+    "Authorization: Bearer Bearer Bearer ab1234",
+    "Bearer ab1234)abcdefghijklmnop",
+    # Colon-terminated key/header frames: `:` stays out of `bare_bearer`'s
+    # right boundary so downstream `cookie_headers`/`oauth_tokens` still fire.
+    "Bearer access_token: secret123",
+    "Bearer Set-Cookie: sid=secret123",
+    "Bearer accessToken: secret123",
     # The classification seam at the value's right boundary and the left
     # anchor: Python whitespace (NBSP, U+001C) ends a run cleanly, a
     # zero-width space does not, and a non-ASCII prefix is not an ASCII word
@@ -1277,6 +1293,7 @@ _BARE_BEARER_GRID_TOKEN = [
     "secretword",  # no tell: a plain word
     "status-secret",  # hyphenated
     "api-token",  # hyphenated
+    "ab-cdef",  # 7 bytes: 1 byte below the hyphenated floor
     "ab-cd",  # 5 bytes: below the hyphenated floor
     "-abcdefg",  # unflanked leading hyphen
     "abcdefg-",  # unflanked trailing hyphen
@@ -1305,6 +1322,14 @@ def _bare_bearer_grid() -> list[str]:
             _BARE_BEARER_GRID_SCHEME,
             ["\t", " \t", "\n"],
             ["ab1234", "ab1234=", "Authorization: Bearer ab1234", "ab1234***"],
+        )
+    )
+    out.extend(
+        f"{scheme} {token}{tail}"
+        for scheme, token, tail in itertools.product(
+            _BARE_BEARER_GRID_SCHEME,
+            ["ab1234", "status-secret", "secretword"],
+            [";", "'", '"', ")", "]", "}", ">", "\u00a0", "\x1c", "\x1f", "\u2028"],
         )
     )
     return out
@@ -1346,11 +1371,11 @@ def _needle_chain_cases() -> list[str]:
 
 # --- the userinfo fail-chain lane: K anchors sharing one tail -----------------------
 #
-# `mask_uri_userinfo`'s cursor advances only on match, so without fail-skip K
-# failed anchors each re-walk the same tail (O(K*M), ~486ms at K=2000/M=200k
-# where a linear scan is <1ms). Small-K shapes below join the per-PR
-# differential corpus (parity); the full-K wall cell is timing-lane
-# (nightly/3.12 leg), not per-PR.
+# Each authority scan stops at the next `/` (authority terminator), so repeated
+# `a://u:` anchors tile the input linearly instead of re-walking the shared
+# tail (O(K*M) if the scan crossed `/`, versus <1ms linear here). Small-K
+# shapes below join the per-PR differential corpus (parity); the full-K wall
+# cell is timing-lane (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -1391,8 +1416,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 14_692
-_RULE_LANE_COUNT = 26  # 14,692 x 26 = 381,992 (lane, text) pairs
+_CORPUS_CASE_COUNT = 14_936
+_RULE_LANE_COUNT = 26  # 14,936 x 26 = 388,336 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1567,6 +1592,10 @@ _BARE_BEARER_PIECES = st.lists(
             " ",
             "\t",
             "\n",
+            "\u00a0",
+            "\x1c",
+            "\x1f",
+            "\u2028",
             "\u093e",
         ]
     ),
@@ -1830,9 +1859,9 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
 def test_scrub_userinfo_fail_chain_wall_stays_linear(rules: list[str]) -> None:
     """Linearity contract as a wall band, for both userinfo modes: K=2000
     failed anchors sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@``
-    anywhere) scrub inside 60ms. Without fail-skip, each of the K anchors
-    re-walks the tail (O(K*M)); the fail-skip pass is linear and measures
-    <1ms, so 60ms is a ~60x+ margin only a complexity regression can reach.
+    anywhere) scrub inside 60ms. Each authority scan tiles at the next ``/``
+    so the repeated anchors stay linear (<1ms instead of O(K*M) tail
+    re-walks), giving a ~60x+ margin only a complexity regression can reach.
     Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs deselect
     it."""
     text = _userinfo_fail_chain(2000, 200_000)

@@ -742,11 +742,11 @@ def reference_first_invalid_offender(
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
 # to the bounded fixed point of the reference chain below (compiled regexes
 # plus the ``_cookie_headers_mask`` and ``_secret_tokens_mask`` reference
-# scanners and the fused ``_auth_bearer_mask``'s bare-scheme guards), and the
+# scanners and the combined ``_auth_bearer_mask``'s bare-scheme guards), and the
 # canonical rule order (the userinfo pass first, in its widest mode when
 # uri_userinfo_full is selected, then pg_detail_lines' two segmenters, the
-# five protocol rules — auth_headers (with the opt-in bare_bearer arm fused
-# into its pass), cookie_headers, oauth_tokens, jwt_tokens,
+# five protocol rules — auth_headers (combined with the opt-in bare_bearer
+# scan by overlap union), cookie_headers, oauth_tokens, jwt_tokens,
 # presigned_url_sigs — the conninfo credential pass, and the unified secret
 # pass) is the documented application order of one round;
 # ``reference_scrub_log_text`` repeats that round to the same bounded fixed
@@ -1200,9 +1200,11 @@ _BARE_BEARER_HEAD_RE = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+")
 _BARE_BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+")
 
 #: The structural closers that end a `bare_bearer` token run cleanly besides
-#: whitespace and end of text. `:` is deliberately absent: a run continuing
-#: into a header frame (`Bearer Authorization: ...`) is prose, and a masked
-#: `Bearer ***` must not re-fire.
+#: whitespace and end of text. `:` is deliberately absent: `:` terminates
+#: header and key-value frames such as `Bearer access_token: secret` and
+#: `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the key
+#: or header name and suppress downstream `cookie_headers`, `oauth_tokens`,
+#: and KV scrubbing.
 _BARE_BEARER_RIGHT_BOUNDARY = frozenset(",;'\")]}>")
 
 #: The bare-bearer shape floors. A strong token is >= 6 bytes (below it the
@@ -1298,31 +1300,86 @@ def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
     return m.span("value")
 
 
-def _auth_bearer_mask(text: str, *, auth_headers: bool, bare_bearer: bool) -> str:
-    """The fused `auth_headers` + `bare_bearer` pass: ONE left-to-right scan
-    over the input, each candidate head answering with the first arm that
-    accepts a value there (`auth_headers` first, so its pinned verdict wins
-    any span both would claim). A rejected candidate is NOT consumed — the
-    scan resumes one character past its start, so a scheme inside its value
-    still answers at its own position (`Bearer Authorization: Bearer ab1234`
-    masks the inner token)."""
-    out: list[str] = []
-    cursor = 0
+def _auth_bearer_spans(
+    text: str,
+    span_at: Callable[[str, int], tuple[int, int] | None],
+) -> list[tuple[int, int]]:
+    """Collect sorted, non-overlapping value spans for one auth/Bearer grammar.
+
+    A rejected candidate is NOT consumed — the scan resumes one character past
+    its start, so a scheme inside its value still answers at its own position.
+    """
+    spans: list[tuple[int, int]] = []
     pos = 0
     while (head := _AUTH_BEARER_HEADS_RE.search(text, pos)) is not None:
         start = head.start()
-        span = _auth_headers_value(text, start) if auth_headers else None
-        if span is None and bare_bearer:
-            span = _bare_bearer_value(text, start)
+        span = span_at(text, start)
         if span is None:
             pos = start + 1
             continue
-        out.append(text[cursor : span[0]])
-        out.append("***")
-        cursor = span[1]
+        spans.append(span)
         pos = span[1]
+    return spans
+
+
+def _merge_overlapping_spans(
+    left: list[tuple[int, int]],
+    right: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Merge two start-sorted span lists in O(|left| + |right|), unioning
+    strictly overlapping spans (`span[0] < last[1]`) while keeping adjacent
+    spans distinct."""
+    merged: list[tuple[int, int]] = []
+
+    def push(span: tuple[int, int]) -> None:
+        if merged and span[0] < merged[-1][1]:
+            if span[1] > merged[-1][1]:
+                merged[-1] = (merged[-1][0], span[1])
+            return
+        merged.append(span)
+
+    i = 0
+    j = 0
+    while i < len(left) and j < len(right):
+        if left[i][0] <= right[j][0]:
+            push(left[i])
+            i += 1
+        else:
+            push(right[j])
+            j += 1
+    for span in left[i:]:
+        push(span)
+    for span in right[j:]:
+        push(span)
+    return merged
+
+
+def _splice_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        out.append(text[cursor:start])
+        out.append("***")
+        cursor = end
     out.append(text[cursor:])
     return "".join(out)
+
+
+def _auth_bearer_mask(text: str, *, auth_headers: bool, bare_bearer: bool) -> str:
+    """The combined `auth_headers` + `bare_bearer` pass: when both rules are
+    selected, each grammar scans `text` independently and overlapping value
+    spans are unioned before splicing, keeping `auth_headers`' wider span on
+    shared matches while ensuring a framed header value never hides a following
+    bare-Bearer credential."""
+    auth_spans = _auth_bearer_spans(text, _auth_headers_value) if auth_headers else []
+    bearer_spans = _auth_bearer_spans(text, _bare_bearer_value) if bare_bearer else []
+    if not auth_spans:
+        return _splice_spans(text, bearer_spans)
+    if not bearer_spans:
+        return _splice_spans(text, auth_spans)
+    return _splice_spans(text, _merge_overlapping_spans(auth_spans, bearer_spans))
 
 
 _COOKIE_HEADER_NAMES: tuple[str, ...] = ("set-cookie", "cookie")
@@ -1512,9 +1569,9 @@ def reference_scrub_log_text_once(
     spells); ``[]`` is the identity. Both fused passes run ONCE regardless
     of which of their names are selected: the userinfo pass first and in
     widest mode (``uri_userinfo_full`` when selected, subsuming
-    ``uri_userinfo``), then the ``auth_headers`` scan with the
-    ``bare_bearer`` arm fused into it at its canonical slot (before
-    ``cookie_headers``/``jwt_tokens``), matching the live chain's fused
+    ``uri_userinfo``), then the ``auth_headers`` pass (combined with
+    ``bare_bearer`` by overlap union at its canonical slot before
+    ``cookie_headers``/``jwt_tokens``), matching the live chain's combined
     passes. The conninfo credential pass runs ONCE
     even when several of its names are selected: the pattern each ``=``
     position answers to is the combined alternation of the SELECTED
@@ -1542,10 +1599,10 @@ def reference_scrub_log_text_once(
     if "pg_detail_lines" in selected:
         text = _PG_DETAIL_RE.sub("", text)
         text = _PG_DETAIL_ESCAPED_RE.sub("", text)
-    # One auth-header pass, the opt-in `bare_bearer` arm fused into it: the
-    # ``bare_bearer`` name is appended last in the published tuple but its
-    # PASS rides `auth_headers`', which is why this dispatch is spelled in
-    # application order rather than name order.
+    # One auth-header pass, combined with the opt-in `bare_bearer` scan by
+    # overlap union: the ``bare_bearer`` name is appended last in the published
+    # tuple but its pass shares `auth_headers`' slot, which is why this
+    # dispatch is spelled in application order rather than name order.
     if "auth_headers" in selected or "bare_bearer" in selected:
         text = _auth_bearer_mask(
             text,

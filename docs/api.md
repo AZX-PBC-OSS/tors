@@ -1119,17 +1119,22 @@ Fourteen names, one closed set:
   spares (runs under its 16-byte floor, and digit-free runs) when the shape
   guards below still separate them from prose. `auth_headers` itself stays
   byte-for-byte unchanged and unparameterized; the opt-in shape is a
-  separate named rule, and the two arms fuse into ONE left-to-right pass
-  when both are selected (`auth_headers`' arms answer first at each
-  position, so a span it claims keeps its pinned verdict). The contract:
+  separate named rule, and when both `auth_headers` and `bare_bearer` are
+  selected both grammars scan the input and overlapping value spans are
+  unioned before splicing (keeping `auth_headers`' wider span on shared
+  matches while ensuring a framed header value never hides a following
+  bare-Bearer credential). The contract:
   the `[A-Za-z0-9_]` left word boundary; the ASCII case-insensitive scheme
   `Bearer` ONLY (never `Token` or `Basic`); a horizontal-whitespace
   separator only; and a value run of RFC 6750 §2.1 `b64token` bytes
   (`[A-Za-z0-9._~+/-]+` plus trailing `=*` padding) ending at end of text,
   whitespace under Python's `str.isspace` rule, or a structural closer
-  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`, so
-  `Bearer Authorization: Bearer short` and an already-masked `Bearer ***`
-  never fire. The run must carry an ASCII letter and pass one of two shape
+  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`, because
+  `:` terminates header and key-value frames such as
+  `Bearer access_token: secret` and `Bearer Set-Cookie: sid=secret`, so
+  admitting `:` would overwrite the key or header name and suppress
+  downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run
+  must carry an ASCII letter and pass one of two shape
   guards: the STRONG shape (`len >= 6`, any scheme case: an ASCII digit,
   non-hyphen token punctuation (`_ . + / = ~`), or internal mixed case) or
   the HYPHENATED shape (`len >= 8`, scheme starting with an uppercase `B`,
@@ -1215,8 +1220,8 @@ Fourteen names, one closed set:
 
 `rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
 order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
-lane is selected) → `pg_detail_lines` → `auth_headers` (the opt-in
-`bare_bearer` arm fused into that one pass when selected) →
+lane is selected) → `pg_detail_lines` → `auth_headers` (combined with the
+opt-in `bare_bearer` scan by overlap union when both are selected) →
 `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
 the conninfo credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
@@ -3031,7 +3036,7 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
-**Single-pass execution (`log:*` rules).** `CompiledRedactor` runs a single scan pass and splices all resolved spans once; it does not re-scan its own output. When composing built-in `log:*` rules (`LOG_RULES_DEFAULT`) where one redaction can expose another match (for example, a credential inside a URI query string adjacent to userinfo), use `scrub_log_text` directly — it iterates to a fixed point in one call.
+**Single-pass execution (`log:*` rules).** `CompiledRedactor` runs a single scan pass and splices all resolved spans once; it does not re-scan its own output. Each `log:*` builtin scans the original input independently and `CompiledRedactor` unions overlapping spans in one pass, whereas `scrub_log_text` applies rules in canonical ordered passes over each pass's output (so multi-rule interactions such as overlapping `uri_userinfo_full` and `auth_headers` can resolve differently across the two surfaces). When composing built-in `log:*` rules (`LOG_RULES_DEFAULT`) where one redaction can expose another match (for example, a credential inside a URI query string adjacent to userinfo), use `scrub_log_text` directly — it iterates to a fixed point in one call.
 
 ### The rule mapping
 

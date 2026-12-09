@@ -327,12 +327,14 @@ def scrub_secrets_report(
 # uri_userinfo_full is selected: the WHOLE userinfo segment masks
 # (scheme://***@host), so passwordless scheme://token@host authorities mask
 # too, and selecting uri_userinfo alongside it changes nothing (one fused
-# pass). The auth-header scan runs one left-to-right pass over its own two
-# arms plus, when the opt-in bare_bearer rule is selected, a token-shaped
-# bare Bearer <token> arm (a bare Bearer whose value is not a header frame:
-# RFC 6750 b64token run, clean right boundary, and a strong or hyphenated
-# shape guard) -- so a short or digit-free bearer credential masks as
-# Bearer *** without touching log:auth_headers' pinned contract. LOG_RULES_ALL
+# pass). The auth-header pass combines `auth_headers` with the opt-in
+# bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
+# b64token run, clean right boundary excluding `:`, and a strong or
+# hyphenated shape guard): when both are selected, both grammars scan the
+# input and overlapping value spans are unioned before splicing, keeping
+# `auth_headers`' wider span on shared matches while ensuring a framed header
+# value never hides a following bare-Bearer credential (without touching
+# log:auth_headers' pinned standalone contract). LOG_RULES_ALL
 # adds the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
 # lanes. [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming

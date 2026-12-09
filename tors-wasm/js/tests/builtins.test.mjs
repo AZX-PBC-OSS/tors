@@ -128,6 +128,11 @@ test("scrubLogText converges in one call for a single named rule", () => {
       "Authorization: Bearer *** Bearer ***",
     ],
     [
+      ["auth_headers", "bare_bearer"],
+      "Authorization: Bearer Bearer ab1234",
+      "Authorization: Bearer *** ***",
+    ],
+    [
       ["uri_userinfo", "uri_userinfo_full"],
       "https://token@h postgres://u:pw@db",
       "https://***@h postgres://***@db",

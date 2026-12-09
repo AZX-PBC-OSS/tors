@@ -559,8 +559,16 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "Authorization: Bearer short Bearer ab1234",
             Some(r#"["auth_headers","bare_bearer"]"#),
         )
-        .expect("the fused auth-header pass"),
+        .expect("the combined auth-header pass"),
         "Authorization: Bearer *** Bearer ***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer Bearer ab1234",
+            Some(r#"["auth_headers","bare_bearer"]"#),
+        )
+        .expect("doubled-scheme auth-header pass"),
+        "Authorization: Bearer *** ***"
     );
     assert_eq!(
         core::scrub_log_text("cookie: chocolate chip", None).expect("prose stays untouched"),
