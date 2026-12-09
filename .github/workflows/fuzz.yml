@@ -71,9 +71,10 @@ jobs:
         # page_tables, page_images, page_text_chars, pdf_page_labels,
         # pdf_security), seven of which parse PDF bytes through that same
         # uncapped parser. Both targets stay built and committed as repro
-        # harnesses (documents_markdown also differential-checks both
-        # pdf_impl::page_markdown and pdf_impl::extract against the
-        # whole-document conversion) and join the run lists when pdf_oxide
+        # harnesses (documents_markdown also differential-checks
+        # pdf_impl::page_markdown, pdf_impl::page_text, and
+        # pdf_impl::extract against the whole-document conversion and each
+        # other) and join the run lists when pdf_oxide
         # ships a recursion cap. documents_msg always names its format
         # explicitly, so no sniffed answer can reach that parser.
         #

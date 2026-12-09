@@ -1,10 +1,10 @@
-"""The PDF surface (`pdf_extract`/`pdf_page_count`/`pdf_page_markdown`):
-correctness over real PDF bytes, the structure-preservation properties that
-motivated the surface (headings, links, column separation), error mapping,
-concurrent correctness under real parallelism (the GIL is released, so N
-threads run the native core simultaneously: the property pdfium does not
-have), and the GIL-release band, pinned with the suite's shared heartbeat
-methodology.
+"""The PDF surface (`pdf_extract`/`pdf_page_count`/`pdf_page_markdown`/
+`pdf_page_text`): correctness over real PDF bytes, the structure-preservation
+properties that motivated the surface (headings, links, column separation),
+error mapping, concurrent correctness under real parallelism (the GIL is
+released, so N threads run the native core simultaneously: the property pdfium
+does not have), and the GIL-release band, pinned with the suite's shared
+heartbeat methodology.
 
 Why this surface exists (the caller's history): the knowledge-indexing
 caller routed born-digital PDFs through pypdf (pure Python, GIL-held at
@@ -70,6 +70,7 @@ from tors.documents import (
     pdf_page_count,
     pdf_page_labels,
     pdf_page_markdown,
+    pdf_page_text,
     to_markdown,
 )
 
@@ -583,6 +584,178 @@ class TestPdfPageMarkdown:
         )
 
 
+class TestPdfPageText:
+    """The per-page plain-text surface: one string per physical page from one
+    open, the standalone form of `pdf_extract`'s per-page text, parallel to
+    the page count/labels/layout probes. Blank and scanned pages keep their
+    own empty entry at their own index (never omitted), and `pages=` is the
+    family's selection contract: normalized into document order, so a scanned
+    page can be skipped without shifting later indices."""
+
+    def test_a_rich_multi_page_pdf_matches_the_extracted_text_and_the_page_count(
+        self, tmp_path: Path
+    ) -> None:
+        path = _write(tmp_path, "rich.pdf", _rich_multi_page_pdf())
+        pages = pdf_page_text(path)
+        extracted, _ = pdf_extract(path)
+        assert len(pages) == pdf_page_count(path) == 4
+        assert pages == extracted
+        for index, text in enumerate(pages):
+            assert isinstance(text, str), index
+        # Page 0's text layer survives whole; the contentless blank page is
+        # its own empty entry at its own index; a literal `---` line is just
+        # content here (plain text has no page-boundary marker).
+        assert "Quarterly Torque Report" in pages[0]
+        assert "Revenue grew twelve percent" in pages[0]
+        assert pages[1] == ""
+        assert pages[2].startswith("---")
+        assert "Body text under the rule." in pages[2]
+        assert "Appendix page for label coverage." in pages[3]
+        # Plain text carries the link's label, never its URI.
+        assert "Visit the handbook" in pages[0]
+        assert "handbook.example.com" not in pages[0]
+
+    @pytest.mark.parametrize(
+        "path",
+        sorted((Path(__file__).parent / "engines_corpus").glob("*.pdf")),
+        ids=lambda path: path.name,
+    )
+    def test_committed_pdfs_preserve_page_alignment_and_the_extracted_text(
+        self, path: Path
+    ) -> None:
+        raw = path.read_bytes()
+        pages = pdf_page_text(data=raw)
+
+        assert len(pages) == pdf_page_count(data=raw)
+        assert pages == pdf_extract(data=raw)[0]
+
+    def test_selections_normalize_into_document_order(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, "rich.pdf", _rich_multi_page_pdf())
+        whole = pdf_page_text(path)
+        # Unsorted and duplicated input is the document's own page order, once
+        # each: the output is parallel to sorted(set(pages)).
+        assert pdf_page_text(path, pages=[2, 0, 2]) == [whole[0], whole[2]]
+        assert pdf_page_text(path, pages=1) == [whole[1]]
+        assert pdf_page_text(path, pages=(1, 3)) == whole[1:3]
+
+    def test_selection_refusals_match_the_markdown_pair(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, "two.pdf", _two_page_pdf("first page line", "second page line"))
+        for bad in ([], [99], [-1], 1.5, True):
+            with pytest.raises((TypeError, ValueError)) as raised:
+                pdf_page_text(path, pages=bad)
+            with pytest.raises((TypeError, ValueError)) as reference:
+                pdf_page_markdown(path, pages=bad)
+            assert type(raised.value) is type(reference.value), bad
+            assert str(raised.value) == str(reference.value), bad
+            assert "Invalid PDF" not in str(raised.value), bad
+
+    def test_zero_page_and_blank_documents_keep_the_empty_shape(self, tmp_path: Path) -> None:
+        assert pdf_page_text(path=_write(tmp_path, "zero.pdf", generate_pdf_zero_pages())) == []
+        assert pdf_page_text(data=_blank_pdf()) == [""]
+
+    def test_scanned_pages_are_empty_and_skippable(self) -> None:
+        scanned = generate_pdf_scanned()
+        assert pdf_page_text(data=scanned) == [""]
+        mixed = generate_pdf_mixed()
+        pages = pdf_page_text(data=mixed)
+        assert len(pages) == 2
+        assert "first page line" in pages[0]
+        assert pages[1] == ""
+        assert pages == pdf_extract(data=mixed)[0]
+        assert pdf_page_text(data=mixed, pages=[0]) == [pages[0]]
+
+    def test_path_data_backend_and_async_spellings_agree(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from tors.documents import Backend, aio
+
+        blob = generate_pdf_two_page()
+        path = _write(tmp_path, "two.pdf", blob)
+        expected = pdf_page_text(path)
+        assert pdf_page_text(Path(path)) == expected
+        assert pdf_page_text(data=blob) == expected
+        assert pdf_page_text(path, backend="oxide") == expected
+        assert pdf_page_text(data=blob, backend=Backend.OXIDE) == expected
+        assert "pdf_page_text" in aio.__all__
+        assert asyncio.run(aio.pdf_page_text(path)) == expected
+        assert asyncio.run(aio.pdf_page_text(data=blob)) == expected
+
+    def test_an_explicit_input_budget_is_binding_before_any_read(self, tmp_path: Path) -> None:
+        blob = generate_pdf_two_page()
+        path = _write(tmp_path, "two.pdf", blob)
+        assert pdf_page_text(path, max_bytes=len(blob)) == pdf_page_text(path)
+        with pytest.raises(ValueError, match="input ceiling"):
+            pdf_page_text(path, max_bytes=len(blob) - 1)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            pdf_page_text(path, max_bytes=0)
+
+    def test_anydoc_is_refused_before_the_document_is_read(self, tmp_path: Path) -> None:
+        # A contract failure precedes work: the capability refusal is raised
+        # under the GIL, ahead of the missing-path read and the encrypted
+        # door, so neither a FileNotFoundError nor a door error can win.
+        missing = str(tmp_path / "not-there.pdf")
+        with pytest.raises(ValueError, match="cannot serve per-page plain text"):
+            pdf_page_text(path=missing, backend="anydoc")
+        # The capability refusal precedes the pages= shape refusal too (the
+        # family's refusal order: the lane is checked before the selection).
+        with pytest.raises(ValueError, match="cannot serve") as pages_refusal:
+            pdf_page_text(path=missing, backend="anydoc", pages=[])
+        assert "selected no pages" not in str(pages_refusal.value)
+        with pytest.raises(ValueError, match="cannot serve") as locked:
+            pdf_page_text(data=generate_pdf_encrypted_dct(), backend="anydoc")
+        assert "encrypted" not in str(locked.value).lower()
+
+    def test_encrypted_pdfs_need_their_password(self) -> None:
+        locked = generate_pdf_encrypted_dct()
+        with pytest.raises(ValueError, match="encrypt"):
+            pdf_page_text(data=locked)
+        with pytest.raises(ValueError, match="did not unlock"):
+            pdf_page_text(data=locked, password="wrong")
+        assert pdf_page_text(data=locked, password="user") == [""]
+
+    def test_parallel_per_page_text_extractions_are_byte_identical(self, tmp_path: Path) -> None:
+        """8 threads, one `pdf_page_text` each, GIL released for every native
+        pass: every thread's list must equal the single-threaded one exactly
+        (the non-serialized-parallelism property the extraction cell pins,
+        held for the per-page text surface)."""
+        path = _write(tmp_path, "rich.pdf", _rich_multi_page_pdf())
+        expected = pdf_page_text(path)
+        results: list[list[str]] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(8)
+
+        def worker() -> None:
+            try:
+                barrier.wait()
+                results.append(pdf_page_text(path))
+            except BaseException as exc:  # noqa: BLE001 -- recorded, asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        assert len(results) == 8
+        assert all(result == expected for result in results)
+
+    @pytest.mark.timing
+    def test_per_page_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+        self, tmp_path: Path
+    ) -> None:
+        """The GIL-release claim, on the per-page text surface: the whole
+        open+extract pass (every page) runs under one `py.detach`, so a
+        caller that off-loads to a thread keeps a loop ticking at the
+        suite's shared 10ms heartbeat while a ~470KB document extracts.
+        A timing-lane cell, deselected by the CI matrix legs that run
+        `-m "not timing and not sweep"` (one 3.12 leg runs it)."""
+        import asyncio
+
+        path = _write(tmp_path, "big.pdf", _big_pdf(6000))
+        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_text, path)))
+
+
 class TestConcurrency:
     def test_parallel_extracts_are_byte_identical(self, tmp_path: Path) -> None:
         """8 threads, one pdf_extract each, GIL released for every native pass:
@@ -685,6 +858,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_link_uris,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_security,
             to_markdown,
             to_text,
@@ -696,6 +870,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_classify,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_security,
             page_geometry,
             page_layout,
@@ -756,6 +931,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_extract,
             pdf_classify,
             pdf_page_markdown,
+            pdf_page_text,
         ):
             with pytest.raises(ValueError, match="max_pages"):
                 fn(data=blob)

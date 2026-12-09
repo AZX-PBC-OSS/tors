@@ -56,7 +56,9 @@
 //! reproduces the whole-document conversion byte-for-byte. Its sibling
 //! `page_markdown` serves the same per-page conversions as a list instead of
 //! a join: one open, one parse, and no guessing where a page ends from a
-//! separator a page's own content may contain.
+//! separator a page's own content may contain. Its `page_text` sibling does
+//! the same for (a): the per-page `extract_text` sequence `extract` returns as
+//! its first element, without paying for the whole-document markdown.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
 //!
@@ -166,7 +168,8 @@ pub struct PdfExtract {
     /// `extract_text(page)` per page, page order: the text-layer probe
     /// surface. Empty-string pages (image-only/scanned) are kept so the
     /// per-page average is honest, and a zero-page document yields an empty
-    /// vec, which the caller reads as "no text layer at all".
+    /// vec, which the caller reads as "no text layer at all". [`page_text`]
+    /// serves this same list on its own, without the markdown pass.
     pub pages: Vec<String>,
     /// Whole-document markdown assembled from per-page `to_markdown` joined
     /// with [`PAGE_SEPARATOR`] (byte-identical to `to_markdown_all`):
@@ -4212,9 +4215,9 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
     )
 }
 
-/// Every `pages=`-taking probe's error (markdown_pages, page_markdown, and
-/// the per-page layout/tables/images/chars probes): pdf_oxide's own
-/// parse/conversion failures, or the `pages=` selection validation (an
+/// Every `pages=`-taking probe's error (markdown_pages, page_markdown,
+/// page_text, and the per-page layout/tables/images/chars probes):
+/// pdf_oxide's own parse/conversion failures, or the `pages=` selection validation (an
 /// out-of-range index, an empty selection). The binding layer maps both to
 /// the Python side's taxonomy (`Pages` is a `ValueError`, `Pdf` follows
 /// `pdf_extract`'s mapping).
@@ -4291,8 +4294,8 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
 /// A `pages=` selection resolved against the open document: normalized into
 /// document order ([`normalize_selection`]) and range-checked against the
 /// counted page tree ([`validate_selection_range`]). Shared by both markdown
-/// surfaces so their selection contract cannot drift; the shape half runs
-/// before the count, preserving the byte-pinned refusal precedence.
+/// surfaces and [`page_text`] so their selection contract cannot drift; the
+/// shape half runs before the count, preserving the byte-pinned refusal precedence.
 fn selected_pages(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, PagesError> {
     let selected = normalize_selection(pages)?;
     let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
@@ -4310,6 +4313,30 @@ fn page_markdown_at(
     options: &ConversionOptions,
 ) -> Result<String, PagesError> {
     doc.to_markdown(page, options).map_err(PagesError::Pdf)
+}
+
+/// The selection-and-convert engine both per-page surfaces share
+/// ([`page_markdown`] and [`page_text`]): resolve the caller's `pages=`
+/// against the open document ([`selected_pages`]: normalized into document
+/// order, range-checked against the counted page tree) and convert every
+/// selected page with `convert`, one open and one parse serving them all.
+/// `None` is the whole document, parallel to the page count (`[]` for a
+/// zero-page document); the index list is bounded by [`MAX_PAGES`] (400 KiB
+/// of usize at the cap), a fraction of the per-page output it feeds.
+fn per_page_pass<T>(
+    doc: &PdfDocument,
+    pages: Option<&[usize]>,
+    convert: impl Fn(&PdfDocument, usize) -> Result<T, PagesError>,
+) -> Result<Vec<T>, PagesError> {
+    let selected = match pages {
+        Some(pages) => selected_pages(doc, pages)?,
+        None => (0..checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
+    };
+    let mut out = Vec::with_capacity(selected.len());
+    for page in selected {
+        out.push(convert(doc, page)?);
+    }
+    Ok(out)
 }
 
 /// Convert in-memory PDF bytes to markdown over a page subset. `None` is
@@ -4410,17 +4437,54 @@ fn page_markdown_pass(
 ) -> Result<Vec<String>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let options = ConversionOptions::default();
-    let selected = match pages {
-        Some(pages) => selected_pages(&doc, pages)?,
-        // The whole document: the index list is bounded by MAX_PAGES (400 KiB
-        // of usize at the cap), a fraction of the per-page output it feeds.
-        None => (0..checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
-    };
-    let mut out = Vec::with_capacity(selected.len());
-    for page in selected {
-        out.push(page_markdown_at(&doc, page, &options)?);
-    }
-    Ok(out)
+    per_page_pass(&doc, pages, |doc, page| {
+        page_markdown_at(doc, page, &options)
+    })
+}
+
+/// Extract in-memory PDF bytes to one plain-text string per selected page, in
+/// document order: pdf_oxide's per-page `extract_text` (the glyph-walk
+/// text-layer surface), from one open and one parse. The standalone form of
+/// the per-page text `extract` returns as its first element, for a caller that
+/// wants the text and nothing else: no reopen per page, and no whole-document
+/// markdown paid for alongside it.
+///
+/// `None` is the whole document: the result is parallel to the page count ([]
+/// for a zero-page document), and a blank or image-only page stays `""` at its
+/// own index rather than being omitted. `Some(pages)` is normalized exactly as
+/// [`page_markdown`] normalizes it (sorted, deduped, document order) and the
+/// result is parallel to that normalized selection, so a caller can skip a
+/// page it cannot read (a scan). Every selection refusal is
+/// [`PagesError::Pages`]. The text is byte-identical to the matching entries
+/// of `extract`'s `pages` field: both call `extract_text(page)`.
+///
+/// The whole pass runs under [`with_depth_headroom`], like every entry point.
+pub fn page_text(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let selected = pages.map(<[usize]>::to_vec);
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || page_text_pass(bytes, selected.as_deref(), password.as_deref()),
+        PagesError::Pdf,
+    )
+}
+
+/// The pass [`page_text`] runs under [`with_depth_headroom`], its own fn for
+/// [`page_markdown_pass`]'s reason: the public signature stays
+/// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
+/// selections.
+fn page_text_pass(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+) -> Result<Vec<String>, PagesError> {
+    let doc = open(bytes, password).map_err(PagesError::Pdf)?;
+    per_page_pass(&doc, pages, |doc, page| {
+        doc.extract_text(page).map_err(PagesError::Pdf)
+    })
 }
 
 #[cfg(all(test, feature = "documents"))]
@@ -4692,6 +4756,101 @@ mod tests {
             let joined = markdown_pages(bytes.clone(), Some(&selection), None).unwrap_err();
             assert!(matches!(per_page, PagesError::Pages(_)), "{per_page:?}");
             assert_eq!(per_page.to_string(), joined.to_string());
+        }
+    }
+
+    /// The plain-text surface's differential oracle: whatever the selection
+    /// spelling (whole document, one page, unsorted, duplicated), the list is
+    /// byte-identical to the per-page text `extract` returns over the same
+    /// page range, and the whole document is parallel to the page count: both
+    /// surfaces call `extract_text(page)` over the same pages, so they cannot
+    /// drift.
+    #[test]
+    fn page_text_matches_the_extracted_per_page_text_for_every_selection() {
+        let bytes = two_page_pdf("Alpha page text", "Beta page text");
+        let extracted = extract(bytes.clone(), None).unwrap().pages;
+        assert_eq!(extracted, vec!["Alpha page text", "Beta page text"]);
+        assert_eq!(
+            page_text(bytes.clone(), None, None).unwrap(),
+            extracted,
+            "the whole document"
+        );
+        // Normalized selections map into the same full extraction: page
+        // order, each selected page once, however the caller spelled it.
+        assert_eq!(
+            page_text(bytes.clone(), Some(&[1, 0, 1]), None).unwrap(),
+            vec![extracted[0].clone(), extracted[1].clone()]
+        );
+        assert_eq!(
+            page_text(bytes, Some(&[1]), None).unwrap(),
+            vec![extracted[1].clone()]
+        );
+    }
+
+    /// Contentless blank and image-only XObject pages stay `""` at their own
+    /// index (never omitted), and selecting the born-digital page alone skips
+    /// the scan cleanly: the selection is a page-index set, not a list whose
+    /// positions shift.
+    #[test]
+    fn page_text_preserves_empty_pages_and_can_skip_a_scanned_one() {
+        let blank = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        assert_eq!(page_text(blank, None, None).unwrap(), vec![String::new()]);
+
+        let mixed = text_then_scanned_pdf();
+        let pages = page_text(mixed.clone(), None, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("born-digital line"));
+        assert_eq!(pages[1], "");
+        assert_eq!(
+            page_text(mixed, Some(&[0]), None).unwrap(),
+            vec![pages[0].clone()]
+        );
+    }
+
+    /// A zero-page document has no text to extract: the answer is the empty
+    /// list, not an error.
+    #[test]
+    fn page_text_of_a_zero_page_document_is_empty() {
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert_eq!(page_text(bytes, None, None).unwrap(), Vec::<String>::new());
+    }
+
+    /// The encrypted door governs the plain-text surface unchanged: a locked
+    /// document refuses, a wrong password refuses in its own words, and the
+    /// right password unlocks into the contentless page's empty string.
+    #[test]
+    fn page_text_keeps_the_fail_closed_encryption_door() {
+        let locked = encrypted_pdf("torque", "owner-pw");
+        assert!(matches!(
+            page_text(locked.clone(), None, None),
+            Err(PagesError::Pdf(PdfError::EncryptedPdf))
+        ));
+        let err = page_text(locked.clone(), None, Some("not-the-password")).unwrap_err();
+        assert!(err.to_string().contains("did not unlock"), "{err}");
+        assert_eq!(
+            page_text(locked, None, Some("torque")).unwrap(),
+            vec![String::new()]
+        );
+    }
+
+    /// The selection refusals are the same bytes as `page_markdown`'s: one
+    /// shared normalization owns them, so the plain-text surface cannot drift
+    /// into its own wording or precedence.
+    #[test]
+    fn page_text_reports_the_shared_selection_refusals() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        for selection in [Vec::new(), vec![2]] {
+            let text = page_text(bytes.clone(), Some(&selection), None).unwrap_err();
+            let markdown = page_markdown(bytes.clone(), Some(&selection), None).unwrap_err();
+            assert!(matches!(text, PagesError::Pages(_)), "{text:?}");
+            assert_eq!(text.to_string(), markdown.to_string());
         }
     }
 
@@ -5264,7 +5423,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_matches_two_pass_oracle_across_cache_boundaries() {
+    fn extract_and_page_text_match_two_pass_oracle_across_cache_boundaries() {
         // Exercise 0/1-page edge cases and cross both pdf_oxide's 8-entry
         // `page_spans_cache` and 64-entry `page_content_cache`.
         for count in [0usize, 1, 8, 9, 12, 65] {
@@ -5275,10 +5434,15 @@ mod tests {
             let bytes = multi_page_pdf(&page_refs);
 
             let extracted = extract(bytes.clone(), None).unwrap();
+            let standalone_text = page_text(bytes.clone(), None, None).unwrap();
             let oracle = two_pass_extract_oracle(bytes.clone());
             let whole_md = markdown_pages(bytes, None, None).unwrap();
 
             assert_eq!(extracted.pages.len(), count, "count={count}");
+            assert_eq!(
+                standalone_text, extracted.pages,
+                "standalone text drift at count={count}"
+            );
             assert_eq!(
                 extracted.pages, oracle.pages,
                 "pages drift at count={count}"
@@ -5414,7 +5578,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_fails_closed_on_mid_loop_page_error() {
+    fn per_page_extraction_fails_closed_on_mid_loop_page_error() {
         // Page 0 is a valid text page; page 1's target object is `null` instead
         // of a page dictionary so `open` and page 0 succeed while page 1 errors
         // inside the loop.
@@ -5432,8 +5596,21 @@ mod tests {
             "mid-loop malformed page must fail closed"
         );
         assert!(
-            markdown_pages(bytes, None, None).is_err(),
+            page_text(bytes.clone(), None, None).is_err(),
+            "standalone per-page text must fail on the same malformed page"
+        );
+        assert!(
+            page_markdown(bytes.clone(), None, None).is_err(),
+            "per-page markdown must fail on the same malformed page"
+        );
+        assert!(
+            markdown_pages(bytes.clone(), None, None).is_err(),
             "whole-document markdown must fail on the same malformed page"
+        );
+        assert_eq!(
+            page_text(bytes, Some(&[0]), None).unwrap(),
+            vec!["Page zero succeeds"],
+            "selecting the healthy page must not evaluate the malformed one"
         );
     }
 
@@ -11850,9 +12027,10 @@ mod tests {
                 "{label}: markdown_pages"
             );
             assert!(
-                page_markdown(pdf, None, None).is_err(),
+                page_markdown(pdf.clone(), None, None).is_err(),
                 "{label}: page_markdown"
             );
+            assert!(page_text(pdf, None, None).is_err(), "{label}: page_text");
         }
     }
 

@@ -64,6 +64,9 @@ from tors_documents.aio import (
     pdf_page_markdown as pdf_page_markdown,
 )
 from tors_documents.aio import (
+    pdf_page_text as pdf_page_text,
+)
+from tors_documents.aio import (
     pdf_security as pdf_security,
 )
 from tors_documents.aio import (
@@ -88,6 +91,7 @@ __all__ = [
     "pdf_page_count",
     "pdf_page_labels",
     "pdf_page_markdown",
+    "pdf_page_text",
     "pdf_security",
     "to_markdown",
     "to_text",

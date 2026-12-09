@@ -701,10 +701,10 @@ _KILLED_RCS = (-9, -6, 137, 134)
 
 
 class TestDeclaredPageCountCannotSizeProbeAllocations:
-    """``pdf_link_uris``, ``pdf_page_markdown``, ``page_geometry``, and
-    ``page_layout`` size output vectors from ``doc.page_count()``; an
-    attacker-controlled ``/Count`` in the PDF page tree must be rejected or
-    fall back to tree scanning before any allocation."""
+    """``pdf_link_uris``, ``pdf_page_markdown``, ``pdf_page_text``,
+    ``page_geometry``, and ``page_layout`` size output vectors from
+    ``doc.page_count()``; an attacker-controlled ``/Count`` in the PDF page
+    tree must be rejected or fall back to tree scanning before any allocation."""
 
     def test_declared_billion_pages_cannot_abort_or_bloat_probes(self) -> None:
         pdf = _pdf_with_declared_count(2_000_000_000)
@@ -717,12 +717,14 @@ from tors_documents import (
     pdf_link_uris,
     pdf_page_count,
     pdf_page_markdown,
+    pdf_page_text,
 )
 data = {pdf!r}
 for label, fn in (
     ("PAGE_COUNT", pdf_page_count),
     ("LINK_URIS", pdf_link_uris),
     ("PAGE_MARKDOWN", pdf_page_markdown),
+    ("PAGE_TEXT", pdf_page_text),
     ("PAGE_GEOMETRY", page_geometry),
     ("PAGE_LAYOUT", page_layout),
 ):
@@ -740,7 +742,14 @@ print(f"hwm={{_kib}} kB source={{_src}}")
             f"declared /Count killed child (rc={done.returncode}):\n{done.stdout}\n{done.stderr}"
         )
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
-        for label in ("PAGE_COUNT", "LINK_URIS", "PAGE_MARKDOWN", "PAGE_GEOMETRY", "PAGE_LAYOUT"):
+        for label in (
+            "PAGE_COUNT",
+            "LINK_URIS",
+            "PAGE_MARKDOWN",
+            "PAGE_TEXT",
+            "PAGE_GEOMETRY",
+            "PAGE_LAYOUT",
+        ):
             assert label in done.stdout, done.stdout
         assert _hwm_kb(done.stdout) < 300_000, (
             f"declared /Count inflated child peak RSS:\n{done.stdout}"
@@ -753,11 +762,12 @@ print(f"hwm={{_kib}} kB source={{_src}}")
         code = (
             peak_rss.CHILD_PEAK_KIB
             + f"""\
-from tors_documents import pdf_link_uris, pdf_page_markdown
+from tors_documents import pdf_link_uris, pdf_page_markdown, pdf_page_text
 data = {pdf!r}
 for label, fn in (
     ("LINK_URIS", pdf_link_uris),
     ("PAGE_MARKDOWN", pdf_page_markdown),
+    ("PAGE_TEXT", pdf_page_text),
 ):
     try:
         res = fn(data=data)
@@ -771,7 +781,7 @@ print(f"hwm={{_kib}} kB source={{_src}}")
         done = _run_subprocess(code, timeout=60.0)
         assert done.returncode not in _KILLED_RCS, f"rc={done.returncode}:\n{done.stderr}"
         assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
-        for label in ("LINK_URIS", "PAGE_MARKDOWN"):
+        for label in ("LINK_URIS", "PAGE_MARKDOWN", "PAGE_TEXT"):
             assert label in done.stdout, done.stdout
         assert _hwm_kb(done.stdout) < 300_000, (
             f"/Count just under MAX_PAGES inflated child peak RSS:\n{done.stdout}"

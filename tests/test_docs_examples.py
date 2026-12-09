@@ -1446,8 +1446,8 @@ class TestChunkQualityExamples:
 class TestDocumentsGeometryExamples:
     """docs/api.md's page_geometry / page_layout / page_tables examples, the
     class sections' repr literals, and the PDF-only family's page_labels /
-    page_markdown / security examples, pinned the same way every other docs
-    example here is: re-derived against the built extension, byte-exact
+    page_markdown / page_text / security examples, pinned the same way every
+    other docs example here is: re-derived against the built extension, byte-exact
     (the native classes' reprs included, the F9 Python-shape pins)."""
 
     def test_page_geometry_examples(self) -> None:
@@ -1617,6 +1617,53 @@ class TestDocumentsGeometryExamples:
         assert citations == [
             ("", "first page line\n"),
             ("", "second page line\n"),
+        ]
+
+    def test_pdf_page_text_examples(self) -> None:
+        """docs/api.md's pdf_page_text section examples, re-derived against
+        the built extension: the per-page list, the cross-surface oracle, the
+        normalized selection, and the same-bytes citation loop."""
+        from pathlib import Path
+
+        import tors.documents
+
+        raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+
+        # one entry per physical page, document order (the doc's first example)
+        assert tors.documents.pdf_page_text(data=raw) == [
+            "first page line",
+            "second page line",
+        ]
+
+        # the cross-surface oracle: the list IS `pdf_extract`'s per-page text
+        # (the doc's True literal)
+        assert (
+            tors.documents.pdf_page_text(data=raw)
+            == tors.documents.pdf_extract(data=raw)[0]
+        )
+
+        # a selection normalizes into document order: parallel to
+        # sorted(set(pages)), never the caller's input order
+        assert tors.documents.pdf_page_text(data=raw, pages=[1, 0, 1]) == [
+            "first page line",
+            "second page line",
+        ]
+
+        # the citation loop: labels and per-page text from the SAME bytes
+        # object, so the surfaces can never skew their alignment
+        labels = tors.documents.pdf_page_labels(data=raw)
+        texts = tors.documents.pdf_page_text(data=raw)
+        citations = [
+            (
+                labels[page] if labels[page] is not None else f"page {page}",
+                text,
+            )
+            for page, text in enumerate(texts)
+            if text
+        ]
+        assert citations == [
+            ("page 0", "first page line"),
+            ("page 1", "second page line"),
         ]
 
     def test_pdf_security_examples(self) -> None:
