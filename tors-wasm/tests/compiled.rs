@@ -1410,3 +1410,49 @@ fn key_matcher_rejects_null_for_non_nullable_options() {
     let nullable = matcher(json!({"keys": ["token"], "exact_keys": null}));
     assert!(nullable.is_sensitive("x.token"));
 }
+
+/// The shared cross-surface parity matrix: one canonical JSON document of
+/// portable spec documents, query keys, and expected outcomes, consumed
+/// unchanged by the Rust core tests, the Python tests, and the built
+/// package's JS tests. Each suite maps a document onto its own constructor
+/// and asserts the same observable answer; this crate is not a workspace
+/// member, so the fixture resolves through the repo root above it.
+#[test]
+fn key_matcher_matches_the_cross_surface_parity_matrix() {
+    let matrix: Value = serde_json::from_str(include_str!("../../tests/key_matcher_parity.json"))
+        .expect("the matrix parses");
+    for case in matrix["matches"].as_array().expect("match cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let compiled = KeyMatcher::from_json(&case["spec"].to_string())
+            .unwrap_or_else(|error| panic!("parity case {name} refused: {error}"));
+        for query in case["queries"].as_array().expect("queries") {
+            let key = query["key"].as_str().expect("a query key");
+            // `null` is the fixture's spelling of "no match", so a query that
+            // omits `match` — or carries a non-string one — would otherwise pass
+            // silently as an expectation of no match.
+            let expected = query
+                .get("match")
+                .filter(|value| value.is_null() || value.is_string())
+                .unwrap_or_else(|| {
+                    panic!("parity case {name}: query {key:?} needs a string or null \"match\"")
+                })
+                .as_str();
+            assert_eq!(
+                compiled.matching_key(key),
+                expected.map(str::to_owned),
+                "parity case {name}: matching_key({key:?})"
+            );
+            assert_eq!(
+                compiled.is_sensitive(key),
+                expected.is_some(),
+                "parity case {name}: is_sensitive({key:?})"
+            );
+        }
+    }
+    for case in matrix["refusals"].as_array().expect("refusal cases") {
+        assert_err(
+            KeyMatcher::from_json(&case["spec"].to_string()),
+            ErrorCode::InvalidSpec,
+        );
+    }
+}

@@ -4876,14 +4876,26 @@ impl CompiledKeyMatcher {
         byte == KEY_MATCHER_SEPARATOR_SENTINEL || is_separator_byte(self.separator_mask, byte)
     }
 
+    /// Legacy matching checks boundaries after ASCII-folding the haystack.
+    #[inline]
+    fn is_boundary_separator(&self, byte: u8) -> bool {
+        self.is_separator(if self.case_insensitive {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        })
+    }
+
     fn holds(&self, text: &[u8], start: usize, len: usize, camel: &CamelBoundaries<'_>) -> bool {
         match self.mode {
             KeyMode::Substring => true,
             KeyMode::Exact => start == 0 && len == text.len(),
             KeyMode::Segment => {
                 let end = start + len;
-                let left = start == 0 || self.is_separator(text[start - 1]) || camel.holds(start);
-                let right = end == text.len() || self.is_separator(text[end]) || camel.holds(end);
+                let left =
+                    start == 0 || self.is_boundary_separator(text[start - 1]) || camel.holds(start);
+                let right =
+                    end == text.len() || self.is_boundary_separator(text[end]) || camel.holds(end);
                 left && right
             }
         }
@@ -8229,6 +8241,12 @@ mod tests {
         .expect("compiles");
         assert!(sensitive.is_sensitive("token"));
         assert!(!sensitive.is_sensitive("TOKEN"));
+
+        // Legacy matching folds the haystack before checking segment boundaries.
+        let folded_boundaries = matcher(&["a"], &[], KeyMode::Segment, "z");
+        assert_eq!(folded_boundaries.matching_key("ZaZ"), Some("a"));
+        let uppercase_separator = matcher(&["a"], &[], KeyMode::Segment, "Z");
+        assert_eq!(uppercase_separator.matching_key("zaz"), None);
     }
 
     #[test]
@@ -8560,6 +8578,96 @@ mod tests {
             matcher.automaton.as_ref().expect("automaton").kind(),
             AhoCorasickKind::ContiguousNFA
         );
+    }
+
+    // --- cross-surface parity -----------------------------------------------
+    //
+    // The shared matrix at tests/key_matcher_parity.json is the one document
+    // every surface's hermetic suite consumes: this adapter maps a portable
+    // spec document onto `compile_with_options` (the same defaults the WASM
+    // binding layer applies, mirrored here rather than imported — the core
+    // has no production JSON API), and the assertions pin identical
+    // `is_sensitive` / `matching_key` / refusal outcomes. serde_json is a
+    // `full` dependency, so the lean redaction lane (which shares the file
+    // but not the JSON edge) leaves this cell out.
+    #[cfg(feature = "full")]
+    fn parity_strings(spec: &serde_json::Value, field: &str) -> Vec<String> {
+        match spec[field].as_array() {
+            Some(entries) => entries
+                .iter()
+                .map(|entry| entry.as_str().expect("a string key entry").to_owned())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_options(spec: &serde_json::Value) -> KeyMatcherOptions {
+        KeyMatcherOptions {
+            mode: KeyMode::from_name(spec["match_mode"].as_str().unwrap_or("segment"))
+                .expect("a portable match mode"),
+            separators: spec["separators"].as_str().unwrap_or("._-").to_owned(),
+            case_insensitive: spec["case_insensitive"].as_bool().unwrap_or(true),
+            split_camel_case: spec["split_camel_case"].as_bool().unwrap_or(false),
+            separator_equivalence: spec["separator_equivalence"].as_bool().unwrap_or(false),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn key_matcher_matches_the_cross_surface_parity_matrix() {
+        let matrix: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/key_matcher_parity.json"))
+                .expect("the matrix parses");
+        for case in matrix["matches"].as_array().expect("match cases") {
+            let spec = &case["spec"];
+            let name = case["name"].as_str().expect("a case name");
+            let matcher = CompiledKeyMatcher::compile_with_options(
+                parity_strings(spec, "keys"),
+                parity_strings(spec, "exact_keys"),
+                parity_options(spec),
+            )
+            .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
+            for query in case["queries"].as_array().expect("queries") {
+                let key = query["key"].as_str().expect("a query key");
+                // `null` is the fixture's spelling of "no match", so a query
+                // that omits `match` — or carries a non-string one — would
+                // otherwise pass silently as an expectation of no match.
+                let expected = query
+                    .get("match")
+                    .filter(|value| value.is_null() || value.is_string())
+                    .unwrap_or_else(|| {
+                        panic!("parity case {name}: query {key:?} needs a string or null \"match\"")
+                    })
+                    .as_str();
+                assert_eq!(
+                    matcher.matching_key(key),
+                    expected,
+                    "parity case {name}: matching_key({key:?})"
+                );
+                assert_eq!(
+                    matcher.is_sensitive(key),
+                    expected.is_some(),
+                    "parity case {name}: is_sensitive({key:?})"
+                );
+            }
+        }
+        for case in matrix["refusals"].as_array().expect("refusal cases") {
+            let spec = &case["spec"];
+            let err = CompiledKeyMatcher::compile_with_options(
+                parity_strings(spec, "keys"),
+                parity_strings(spec, "exact_keys"),
+                parity_options(spec),
+            )
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "parity refusal {} was accepted",
+                    case["name"].as_str().expect("a case name")
+                )
+            });
+            assert!(!err.message().is_empty(), "a refusal carried no message");
+        }
     }
 
     // --- fail-closed specs --------------------------------------------------

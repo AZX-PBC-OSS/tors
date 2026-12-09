@@ -14,11 +14,24 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { CompiledKeyMatcher, CompiledRedactor } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused, test, withHandle } from "./support.mjs";
+
+/**
+ * The shared cross-surface parity matrix: one canonical JSON document of
+ * portable spec documents, query keys, and expected outcomes, consumed
+ * unchanged by the Rust core tests, the Python tests, and the WASM Rust
+ * tests. Each suite maps a document onto its own constructor and asserts
+ * the same observable answer.
+ */
+const PARITY_MATRIX = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
+);
 
 /** The whole PEM block the truncated-PEM lane consumes. */
 const PEM_BLOCK = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----";
@@ -1183,6 +1196,24 @@ test("a portable key matcher spec carries both segmentations and fails closed", 
     { separators: "", separatorEquivalence: true },
   ]) {
     refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["api_key"], options));
+  }
+});
+
+test("the key matcher agrees with the cross-surface parity matrix", () => {
+  for (const { name, spec, queries } of PARITY_MATRIX.matches) {
+    withHandle(CompiledKeyMatcher.fromJson(JSON.stringify(spec)), (matcher) => {
+      for (const { key, match } of queries) {
+        assert.equal(matcher.isSensitive(key), match !== null, `${name}: ${key}`);
+        assert.equal(matcher.matchingKey(key) ?? null, match, `${name}: ${key}`);
+      }
+    });
+  }
+  for (const { name, spec } of PARITY_MATRIX.refusals) {
+    try {
+      refused("invalid_spec", () => CompiledKeyMatcher.fromJson(JSON.stringify(spec)));
+    } catch (error) {
+      assert.fail(`${name}: ${error.message}`);
+    }
   }
 });
 

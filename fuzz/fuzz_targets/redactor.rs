@@ -28,8 +28,14 @@
 //!   means `scrub_folded` returned the input unchanged, and for a one-rule
 //!   whole-span `Drop` spec the answer is exactly "the fold threw the text
 //!   away". Both run over every listed fold mode.
-//! * `CompiledKeyMatcher.is_sensitive` is exactly `matching_key(...).is_some()`,
-//!   and a returned key is one of the configured spellings.
+//! * `CompiledKeyMatcher` is driven from fuzzed option combinations
+//!   (`compile_with_options`: arbitrary keys/exact keys/separators/mode/
+//!   `case_insensitive`, both segmentation flags, and query strings including
+//!   over-128-byte and non-ASCII inputs). Every compiled matcher is panic-free
+//!   with `is_sensitive` exactly `matching_key(...).is_some()`, a returned
+//!   key is one of the registered spellings, every refusal carries a
+//!   message, and with both segmentation flags off the `compile` wrapper is
+//!   indistinguishable from `compile_with_options` over the same inputs.
 //!
 //! Two fixed cells run each iteration as well: the checked `max_spans` budget
 //! (the exact count succeeds, one below it errors — never a silent truncation)
@@ -49,7 +55,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
-    KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    KeyMatcherOptions, KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg,
+    Validator,
 };
 
 // --- spec generation -------------------------------------------------------
@@ -553,43 +560,189 @@ fn check_idempotence() {
     }
 }
 
-/// `CompiledKeyMatcher`: the boolean spellings agree, and a matched key is one
-/// of the configured spellings.
-fn check_key_matcher() {
+/// `CompiledKeyMatcher` under fuzzed option combinations: the boolean
+/// spellings agree, a matched key is one of the registered spellings, and
+/// with both segmentation flags off `compile` behaves exactly like
+/// `compile_with_options`.
+fn check_key_matcher(case: &KeyMatcherCase) {
+    let base = seed(&case.key_seed, "password").to_owned();
+    // A registered spelling for every segmentation the flags can open up: a
+    // plain entry, a > 128-byte two-segment entry (the heap scratch path), a
+    // camelCase spelling, and a non-ASCII entry (case folding must leave the
+    // bytes alone). An oversized fuzz seed may legally take the refusal lane
+    // through the spec budget; the derived long entries still exercise the
+    // heap scratch path whenever the spec compiles.
     let keys = vec![
-        "authorization".to_owned(),
-        "session".to_owned(),
-        "api.key".to_owned(),
+        base.clone(),
+        format!("{}_{}", base, "x".repeat(160)),
+        format!("{}Key", capitalize_first(&base)),
+        format!("{}\u{e9}", base),
     ];
-    let matcher = CompiledKeyMatcher::compile(
+    let exact_keys = vec![seed(&case.exact_seed, "allowed").to_owned()];
+    let mode = match case.mode % 3 {
+        0 => KeyMode::Exact,
+        1 => KeyMode::Segment,
+        _ => KeyMode::Substring,
+    };
+    // An empty alphabet is legal in exact and substring modes and in camel-only
+    // segment matching, so it stays fuzzed there. Only `separator_equivalence`
+    // (which folds every separator into its first byte) and plain segment
+    // matching refuse one, and that refusal would skip every matching assertion
+    // below.
+    let requires_a_separator =
+        case.separator_equivalence || (mode == KeyMode::Segment && !case.split_camel_case);
+    let separators = ascii_separators(&case.separator_seed, requires_a_separator);
+    let options = KeyMatcherOptions {
+        mode,
+        separators: separators.clone(),
+        case_insensitive: case.case_insensitive,
+        split_camel_case: case.split_camel_case,
+        separator_equivalence: case.separator_equivalence,
+    };
+
+    // The queries cover the shapes each feature claims to handle: the
+    // registered spellings themselves, case-swapped and separator-swapped
+    // variants, camelCase framings, doubled separators, a > 128-byte query,
+    // and a non-ASCII one. Panic-freedom is the target's base contract: any
+    // panic below fails the run.
+    let capitalized = capitalize_first(&base);
+    let queries = [
+        case.query_seed.clone(),
+        String::new(),
+        base.clone(),
+        base.to_ascii_uppercase(),
+        base.to_ascii_lowercase(),
+        format!("x.{base}.v1"),
+        format!("x-{base}-v1"),
+        format!("x_{base}_v1"),
+        format!("user{capitalized}Key"),
+        format!("{capitalized}Key"),
+        format!("{base}__{base}"),
+        format!("{}\u{e9}", base),
+        format!("{base}_{}", "y".repeat(160)),
+    ];
+
+    let compiled =
+        CompiledKeyMatcher::compile_with_options(keys.clone(), exact_keys.clone(), options.clone());
+
+    // The unsanitized alphabet reaches the validators on every iteration,
+    // including when another option makes the matching lane refuse. A non-ASCII
+    // alphabet, or an empty one where the configuration requires a separator,
+    // is a legal refusal with a non-empty message.
+    if let Err(err) = CompiledKeyMatcher::compile_with_options(
         keys.clone(),
-        Vec::new(),
-        KeyMode::Segment,
-        "._-".to_owned(),
-        true,
-    )
-    .expect("the key set compiles");
-    for key in [
-        "http.request.header.authorization",
-        "gen_ai.session.id",
-        "x.api-key.v1",
-        "tokenizer.version",
-        "SESSION",
-        "",
-    ] {
-        let matched = matcher.matching_key(key);
+        exact_keys.clone(),
+        KeyMatcherOptions {
+            separators: case.separator_seed.clone(),
+            ..options.clone()
+        },
+    ) {
+        assert!(
+            !err.message().is_empty(),
+            "a raw-separator compile refusal carried an empty message"
+        );
+    }
+
+    // With both segmentations off, `compile` is the same constructor spelled
+    // through its wrapper: identical matches, and identical accept/refuse
+    // outcomes even when no matcher is available for the query assertions.
+    if !case.split_camel_case && !case.separator_equivalence {
+        let plain = CompiledKeyMatcher::compile(
+            keys.clone(),
+            exact_keys.clone(),
+            mode,
+            separators.clone(),
+            case.case_insensitive,
+        );
         assert_eq!(
-            matcher.is_sensitive(key),
+            compiled.is_ok(),
+            plain.is_ok(),
+            "compile and compile_with_options disagree on whether the spec compiles"
+        );
+        if let (Ok(compiled), Ok(plain)) = (&compiled, &plain) {
+            for key in &queries {
+                assert_eq!(
+                    plain.matching_key(key),
+                    compiled.matching_key(key),
+                    "compile and compile_with_options disagree on {key:?}"
+                );
+            }
+        }
+    }
+
+    let compiled = match compiled {
+        Ok(matcher) => matcher,
+        Err(err) => {
+            // A refusal must carry a message; a compile that only panics is
+            // the failure this target exists to catch.
+            assert!(
+                !err.message().is_empty(),
+                "a key matcher compile refusal carried an empty message"
+            );
+            return;
+        }
+    };
+    for key in &queries {
+        let matched = compiled.matching_key(key);
+        assert_eq!(
+            compiled.is_sensitive(key),
             matched.is_some(),
             "is_sensitive and matching_key disagree on {key:?}"
         );
         if let Some(pattern) = matched {
             assert!(
-                keys.iter().any(|configured| configured == pattern),
-                "matching_key returned {pattern:?}, which is not a configured spelling"
+                keys.iter().chain(exact_keys.iter()).any(|r| r == pattern),
+                "matching_key returned {pattern:?}, which is not a registered spelling"
             );
         }
     }
+}
+
+/// A usable separator alphabet from the fuzzer's seed. Arbitrary `String`s mix
+/// in non-ASCII characters freely and the engine refuses a non-ASCII alphabet,
+/// and a refused compile would skip every matching assertion in
+/// [`check_key_matcher`]; the raw form still reaches the validators through
+/// that function's refusal lane. `requires_a_separator` names the
+/// configurations that refuse an empty alphabet, and only those fall back to
+/// the documented default.
+fn ascii_separators(raw: &str, requires_a_separator: bool) -> String {
+    let cleaned: String = raw.chars().filter(char::is_ascii_graphic).collect();
+    if cleaned.is_empty() && requires_a_separator {
+        "._-".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The first character ASCII-uppercased; non-ASCII and empty inputs pass through.
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// The key matcher's fuzzed spec: the seeds compile into registered keys,
+/// exact keys, and a separator alphabet, and the flags ride raw. The separator
+/// seed is deliberately unsanitized here — one lane sanitizes it so the
+/// matching assertions stay reachable, and another feeds it raw so an empty or
+/// non-ASCII alphabet reaches the validators as the legal refusal it is.
+#[derive(Debug, Arbitrary)]
+struct KeyMatcherCase {
+    /// Seeds the registered pattern keys.
+    key_seed: String,
+    /// Seeds the registered exact keys.
+    exact_seed: String,
+    /// Seeds the separator alphabet.
+    separator_seed: String,
+    /// Picks the match mode.
+    mode: u8,
+    case_insensitive: bool,
+    split_camel_case: bool,
+    separator_equivalence: bool,
+    /// Seeds the query strings.
+    query_seed: String,
 }
 
 #[derive(Debug, Arbitrary)]
@@ -597,6 +750,7 @@ struct Case {
     text: String,
     first: RuleCase,
     second: RuleCase,
+    keys: KeyMatcherCase,
 }
 
 fuzz_target!(|case: Case| {
@@ -628,5 +782,5 @@ fuzz_target!(|case: Case| {
 
     check_max_spans();
     check_idempotence();
-    check_key_matcher();
+    check_key_matcher(&case.keys);
 });

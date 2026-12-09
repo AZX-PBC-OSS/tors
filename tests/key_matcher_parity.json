@@ -1,0 +1,242 @@
+{
+  "comment": "The canonical cross-surface key-matcher parity matrix: one shared set of portable JSON spec documents, query keys, and expected outcomes that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The spec documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite maps a document onto its own constructor and asserts the same is_sensitive / matching_key / refusal outcome. Refusals are spec-content rejections every surface must refuse with its own error type; per-surface error classes and non-boolean/null flag handling stay in each suite's own tests.",
+  "matches": [
+    {
+      "name": "default-segment-options",
+      "spec": {
+        "keys": ["authorization", "api.key", "api_key", "session"]
+      },
+      "queries": [
+        { "key": "http.request.header.authorization", "match": "authorization" },
+        { "key": "gen_ai.session.id", "match": "session" },
+        { "key": "x.api.key.v1", "match": "api.key" },
+        { "key": "x.api_key", "match": "api_key" },
+        { "key": "tokenizer.version", "match": null },
+        { "key": "x.api", "match": null },
+        { "key": "userApiKey", "match": null },
+        { "key": "x-api-key", "match": null },
+        { "key": "", "match": null }
+      ]
+    },
+    {
+      "name": "split-camel-case",
+      "spec": {
+        "keys": ["api", "token"],
+        "split_camel_case": true
+      },
+      "queries": [
+        { "key": "userApiKey", "match": "api" },
+        { "key": "v2Token", "match": "token" },
+        { "key": "userapikey", "match": null },
+        { "key": "x.api_key", "match": "api" },
+        { "key": "ab1cd", "match": null }
+      ]
+    },
+    {
+      "name": "split-camel-case-respects-case-sensitivity",
+      "spec": {
+        "keys": ["Api"],
+        "split_camel_case": true,
+        "case_insensitive": false
+      },
+      "queries": [
+        { "key": "userApiKey", "match": "Api" },
+        { "key": "userapiKey", "match": null },
+        { "key": "userAPIKey", "match": null }
+      ]
+    },
+    {
+      "name": "camel-only-segmentation",
+      "spec": {
+        "keys": ["api"],
+        "separators": "",
+        "split_camel_case": true
+      },
+      "queries": [
+        { "key": "userApiKey", "match": "api" },
+        { "key": "x.api.key", "match": null },
+        { "key": "user_api_key", "match": null }
+      ]
+    },
+    {
+      "name": "separator-equivalence",
+      "spec": {
+        "keys": ["api_key"],
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "x_api_key", "match": "api_key" },
+        { "key": "x-api-key", "match": "api_key" },
+        { "key": "x.api.key", "match": "api_key" },
+        { "key": "x-api.key", "match": "api_key" },
+        { "key": "apikey", "match": null },
+        { "key": "api__key", "match": null },
+        { "key": "x.api", "match": null },
+        { "key": "a..b", "match": null }
+      ]
+    },
+    {
+      "name": "separator-equivalence-respects-case-sensitivity",
+      "spec": {
+        "keys": ["api_key"],
+        "separator_equivalence": true,
+        "case_insensitive": false
+      },
+      "queries": [
+        { "key": "x_api_key", "match": "api_key" },
+        { "key": "x-API-KEY.v1", "match": null },
+        { "key": "x_Api_Key", "match": null }
+      ]
+    },
+    {
+      "name": "exact-spelling-tie-break",
+      "spec": {
+        "keys": ["api_key", "api-key"],
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "x.api-key.v1", "match": "api-key" },
+        { "key": "x.api_key.v1", "match": "api_key" },
+        { "key": "x.api.key.v1", "match": "api_key" }
+      ]
+    },
+    {
+      "name": "exact-keys-stay-literal",
+      "spec": {
+        "keys": ["other"],
+        "exact_keys": ["api", "api_key"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "api", "match": "api" },
+        { "key": "api_key", "match": "api_key" },
+        { "key": "userApiKey", "match": null },
+        { "key": "x-api-key", "match": null }
+      ]
+    },
+    {
+      "name": "exact-keys-tie-break-over-pattern-keys",
+      "spec": {
+        "keys": ["api", "api_key"],
+        "exact_keys": ["API_KEY"],
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "api_key", "match": "API_KEY" },
+        { "key": "api", "match": "api" },
+        { "key": "x.api_key", "match": "api_key" }
+      ]
+    },
+    {
+      "name": "composed-camel-and-separator-equivalence",
+      "spec": {
+        "keys": ["api_key"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "x_api_key", "match": "api_key" },
+        { "key": "x-api-key", "match": "api_key" },
+        { "key": "x.api.key", "match": "api_key" },
+        { "key": "xApiKey", "match": "api_key" },
+        { "key": "oneTwoApiKey", "match": "api_key" },
+        { "key": "apiKey", "match": "api_key" },
+        { "key": "x-apiKey", "match": "api_key" },
+        { "key": "xapikey", "match": null },
+        { "key": "x.api", "match": null }
+      ]
+    },
+    {
+      "name": "composed-camel-pass-keeps-single-word-patterns",
+      "spec": {
+        "keys": ["apikey", "oauth"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "xApiKey", "match": "apikey" },
+        { "key": "userOAuth", "match": "oauth" },
+        { "key": "x.api.key", "match": null }
+      ]
+    },
+    {
+      "name": "exact-mode",
+      "spec": {
+        "keys": ["token"],
+        "match_mode": "exact"
+      },
+      "queries": [
+        { "key": "token", "match": "token" },
+        { "key": "TOKEN", "match": "token" },
+        { "key": "x.token", "match": null },
+        { "key": "tokens", "match": null }
+      ]
+    },
+    {
+      "name": "substring-mode",
+      "spec": {
+        "keys": ["token"],
+        "match_mode": "substring"
+      },
+      "queries": [
+        { "key": "tokenizer", "match": "token" },
+        { "key": "my-token-here", "match": "token" },
+        { "key": "xapikey", "match": null }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "name": "camel-splitting-outside-segment-mode",
+      "spec": {
+        "keys": ["api"],
+        "match_mode": "exact",
+        "split_camel_case": true
+      }
+    },
+    {
+      "name": "separator-equivalence-outside-segment-mode",
+      "spec": {
+        "keys": ["api"],
+        "match_mode": "substring",
+        "separator_equivalence": true
+      }
+    },
+    {
+      "name": "separator-equivalence-without-separators",
+      "spec": {
+        "keys": ["api"],
+        "separators": "",
+        "separator_equivalence": true
+      }
+    },
+    {
+      "name": "empty-separators-without-camel-splitting",
+      "spec": {
+        "keys": ["api"],
+        "separators": ""
+      }
+    },
+    {
+      "name": "no-registered-keys",
+      "spec": {
+        "keys": [],
+        "exact_keys": []
+      }
+    },
+    {
+      "name": "empty-key-entry",
+      "spec": {
+        "keys": [""]
+      }
+    },
+    {
+      "name": "non-ascii-separators",
+      "spec": {
+        "keys": ["api"],
+        "separators": "é"
+      }
+    }
+  ]
+}

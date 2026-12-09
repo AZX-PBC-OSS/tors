@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from pathlib import Path
 from typing import Literal, get_type_hints
 
 import pytest
@@ -3336,6 +3337,33 @@ def test_key_matcher_refuses_invalid_segmentation_options() -> None:
         tors.CompiledKeyMatcher(["api"], split_camel_case=1)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         tors.CompiledKeyMatcher(["api"], separator_equivalence="yes")  # type: ignore[arg-type]
+
+
+# The shared cross-surface parity matrix: one canonical JSON document of
+# portable spec documents, query keys, and expected outcomes, consumed
+# unchanged by the Rust core tests, the WASM Rust tests, and the built
+# package's JS tests. Each suite maps a document onto its own constructor and
+# asserts the same observable answer.
+KEY_MATCHER_PARITY = json.loads(
+    (Path(__file__).parent / "key_matcher_parity.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", KEY_MATCHER_PARITY["matches"], ids=lambda case: case["name"])
+def test_key_matcher_matches_the_cross_surface_parity_matrix(case: dict) -> None:
+    matcher = tors.CompiledKeyMatcher(**case["spec"])
+    for query in case["queries"]:
+        expected = query["match"]
+        assert matcher.matching_key(query["key"]) == expected, case["name"]
+        sensitive = matcher.is_sensitive(query["key"])
+        assert sensitive is (expected is not None), case["name"]
+
+
+@pytest.mark.parametrize("case", KEY_MATCHER_PARITY["refusals"], ids=lambda case: case["name"])
+def test_key_matcher_refuses_the_cross_surface_parity_matrix(case: dict) -> None:
+    with pytest.raises(ValueError) as exc:
+        tors.CompiledKeyMatcher(**case["spec"])
+    assert getattr(exc.value, "kind", None) == "refused", case["name"]
 
 
 def test_redactor_budgets_and_error_kinds() -> None:
