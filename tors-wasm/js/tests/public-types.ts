@@ -13,6 +13,7 @@ import {
   type ControlMode,
   type FoldMode,
   type FoldedText,
+  type KeyMatcherOptions,
   type RedactorReport,
   type SpanInput,
 } from "../src/index.js";
@@ -86,10 +87,17 @@ const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
  * type-checks because both classes implement `Disposable`.
  */
 export function scrubWithHandles(): readonly string[] {
+  // The two opt-in segmentations are part of the published options type, alone and composed.
+  const camelOnly: KeyMatcherOptions = { splitCamelCase: true, separators: "" };
+  const equivalent: KeyMatcherOptions = { separatorEquivalence: true };
+  const composed: KeyMatcherOptions = { splitCamelCase: true, separatorEquivalence: true };
   using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8, salt: null });
   using defaultRedactor = CompiledRedactor.fromRules([Rule.prefix("q", ["q-"], null)], null);
   using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
   using defaultMatcher = CompiledKeyMatcher.fromKeys(["token"], null);
+  using camelMatcher = CompiledKeyMatcher.fromKeys(["api"], camelOnly);
+  using equivalentMatcher = CompiledKeyMatcher.fromKeys(["api_key"], equivalent);
+  using composedMatcher = CompiledKeyMatcher.fromKeys(["api_key"], composed);
   void defaultRedactor;
   void defaultMatcher;
   void scrubLogText("text", null);
@@ -100,6 +108,9 @@ export function scrubWithHandles(): readonly string[] {
 
   const report: RedactorReport = redactor.scrubReport("text");
   const matched: string | undefined = matcher.matchingKey("x.token");
+  const camelMatched: string | undefined = camelMatcher.matchingKey("userApiKey");
+  const equivalentMatched: string | undefined = equivalentMatcher.matchingKey("x-api-key");
+  const composedMatched: string | undefined = composedMatcher.matchingKey("xApiKey");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
   const foundFolded: boolean = redactor.containsFolded("text", "nfkc_renderless", 64, true);
   const foundDiFolded: boolean = redactor.containsFolded("text", diMode, 64, false);
@@ -111,7 +122,8 @@ export function scrubWithHandles(): readonly string[] {
   return [
     ...report.spans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...spans.map((span) => span.label),
-    `${matched ?? ""}:${count}:${foldedText}`,
+    `${matched ?? ""}:${camelMatched ?? ""}:${equivalentMatched ?? ""}`,
+    `${composedMatched ?? ""}:${count}:${foldedText}`,
     String(foundFolded),
   ];
 }

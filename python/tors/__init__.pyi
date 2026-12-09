@@ -822,10 +822,23 @@ class CompiledRedactor:
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
-    (``http.request.header.authorization``), immutable and shareable. ``key``
+    (``http.request.header.authorization``), immutable and shareable. Keys
+    (and any ASCII letters in ``separators``) are matched
+    ASCII-case-insensitively by default (``case_insensitive=True``). ``key``
     is total over any ``str``: a lone surrogate is neutralized 1:1 to
     ``U+FFFD`` before matching, and it is never a separator, so it cannot
     close a ``token`` segment.
+
+    Two opt-in segmentations widen what a ``segment`` match may cover, and
+    both are refused outside ``segment`` mode: ``split_camel_case`` treats an
+    ASCII camelCase boundary (``L -> U``, ``D -> U``, ``U -> UL``) as a
+    virtual separator, so ``api`` matches inside ``userApiKey``, and it alone
+    lifts the non-empty ``separators`` requirement (``separators=""`` then
+    leaves the camelCase boundaries as the only segmentation);
+    ``separator_equivalence`` treats every ``separators`` byte as the first
+    one, so ``api_key`` matches ``x-api-key`` and ``x.api.key``. With both on,
+    a registered ``api_key`` also matches ``xApiKey``. ``exact_keys`` stay
+    whole-key literals either way.
 
     Compilation enforces budgets of at most 4,096 total keys across ``keys``
     and ``exact_keys`` (``MAX_KEY_MATCHER_KEYS``) and at most 65,536 UTF-8
@@ -844,6 +857,8 @@ class CompiledKeyMatcher:
         separators: str = "._-",
         exact_keys: Sequence[str] | None = None,
         case_insensitive: bool = True,
+        split_camel_case: bool = False,
+        separator_equivalence: bool = False,
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...

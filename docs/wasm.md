@@ -330,9 +330,11 @@ above; absent means `"ascii_printable"`.
 
 `CompiledKeyMatcher` decides whether a metadata key names something sensitive —
 the question a telemetry pipeline answers per attribute before it scrubs the
-value. `matchMode` is `"segment"` by default: a key matches one
-separator-delimited segment of the path, so `tokenizer.version` stays clear
-while `http.request.header.token` fires:
+value. Keys (and any ASCII letters in `separators`) are matched
+ASCII-case-insensitively by default (`caseInsensitive: true`, or
+`case_insensitive: true` in JSON). `matchMode` is `"segment"` by default: a
+key matches one separator-delimited segment of the path, so
+`tokenizer.version` stays clear while `http.request.header.token` fires:
 
 ```ts
 import { CompiledKeyMatcher } from "@azx-pbc/tors";
@@ -343,6 +345,42 @@ matcher.isSensitive("tokenizer.version");         // false
 matcher.matchingKey("http.request.header.token"); // "token" — the entry it matched
 // then `matcher.free()`, or `using`, exactly as in Disposal
 ```
+
+Two opt-in segmentations widen what a `segment` match may cover. On
+`fromKeys` they are `splitCamelCase` and `separatorEquivalence`; their
+portable JSON keys are `split_camel_case` and `separator_equivalence` — the
+same names and `false` defaults as Python's `CompiledKeyMatcher` keywords, with
+the same meaning, so these option fields carry over to Python unchanged.
+
+- `splitCamelCase` treats an ASCII camelCase boundary as a virtual separator,
+  so `"api"` matches the middle of `userApiKey`. Boundaries are read from the
+  key as written, before case folding. With it on, a `segment` matcher may
+  compile with `separators: ""` — the camelCase boundaries are then the only
+  segmentation, where `separators: ""` alone stays refused.
+- `separatorEquivalence` treats every `separators` byte as the first one, so a
+  registered `"api_key"` matches `x-api-key` and `x.api.key`. It is a
+  positional 1-to-1 fold, never a collapse: `apikey` and `api__key` still miss.
+
+Both are `invalid_spec` outside `"segment"` mode, and `separatorEquivalence`
+also needs non-empty `separators`. With both on, the key may be scanned twice —
+as written, and with a virtual separator at every camelCase boundary — so one
+registration covers every spelling in one call:
+
+```ts
+const composed = CompiledKeyMatcher.fromKeys(["api_key"], {
+  splitCamelCase: true,
+  separatorEquivalence: true,
+});
+composed.matchingKey("xApiKey");   // "api_key"
+composed.matchingKey("x-api-key"); // "api_key"
+composed.matchingKey("x.apikey");  // undefined — equivalence never collapses a segment
+```
+
+`CompiledKeyMatcher.fromJson` reads a spec document with the same snake_case
+keys as Python's keywords, and no camelCase translation: `{"keys": ["api_key"],
+"split_camel_case": true, "separator_equivalence": true}`. An absent key takes
+its `false` default, and `null` or any non-boolean for either key is an
+`invalid_spec` refusal rather than a coerced truthiness.
 
 ## Disposal
 

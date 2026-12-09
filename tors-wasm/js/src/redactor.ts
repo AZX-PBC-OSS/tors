@@ -104,6 +104,14 @@ export interface RedactorOptions {
   readonly maxSpans?: number;
 }
 
+/** Keep JSON serialization from dropping or misclassifying a non-boolean JS option. */
+function keyMatcherFlag(value: unknown, name: string): boolean | undefined {
+  if (value === undefined || typeof value === "boolean") {
+    return value;
+  }
+  throw rejection("invalid_spec", `${name} must be a boolean or undefined`);
+}
+
 /** What a compiled key matcher's spec sets besides its keys. */
 export interface KeyMatcherOptions {
   /**
@@ -117,6 +125,20 @@ export interface KeyMatcherOptions {
   readonly exactKeys?: readonly string[];
   /** Whether case is ignored. Absent means `true`. */
   readonly caseInsensitive?: boolean;
+  /**
+   * Whether an ASCII camelCase boundary splits a key into segments, so `"api"` matches
+   * the middle of `userApiKey`. Boundaries are read from the key as written, before
+   * case folding. Absent means `false`; `"segment"` mode only, and it is what lets a
+   * segment matcher compile with `separators: ""`.
+   */
+  readonly splitCamelCase?: boolean;
+  /**
+   * Whether every `separators` byte matches as the same separator, so `"api_key"`
+   * matches `x-api-key` and `x.api.key`. A positional 1-to-1 fold, never a collapse:
+   * `apikey` and `api__key` still miss. Absent means `false`; `"segment"` mode only,
+   * with non-empty `separators`.
+   */
+  readonly separatorEquivalence?: boolean;
 }
 
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
@@ -295,16 +317,24 @@ export class CompiledKeyMatcher implements Disposable {
     options?: KeyMatcherOptions | null,
   ): CompiledKeyMatcher {
     const resolved = optionalOptions(options);
+    const caseInsensitive = keyMatcherFlag(resolved.caseInsensitive, "caseInsensitive");
+    const splitCamelCase = keyMatcherFlag(resolved.splitCamelCase, "splitCamelCase");
+    const separatorEquivalence = keyMatcherFlag(
+      resolved.separatorEquivalence,
+      "separatorEquivalence",
+    );
     const spec = jsonText(
       {
         keys,
         // Every optional field is omitted when unset so the engine's own default
         // applies; the engine accepts `null` for `exact_keys` alone, so a uniform
-        // omission is the one spelling that is right for all four.
+        // omission is the one spelling that is right for all six.
         exact_keys: resolved.exactKeys,
         match_mode: resolved.matchMode,
         separators: resolved.separators,
-        case_insensitive: resolved.caseInsensitive,
+        case_insensitive: caseInsensitive,
+        split_camel_case: splitCamelCase,
+        separator_equivalence: separatorEquivalence,
       },
       "the key matcher spec",
     );
