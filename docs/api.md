@@ -9655,9 +9655,11 @@ say) still converts, because content, not the name, picks the extractor:
    stream names, ZIP package mimetype), then the HTML document marker (after a UTF-8,
    UTF-16LE, or UTF-16BE BOM, whitespace, and an optional `<?xml …?>` declaration, the
    first markup is `<!DOCTYPE html` or `<html`, case-insensitive), then
-   the CSV heuristic, the last resort of content resolution: text, not markup, where
-   the first up-to-64 non-empty lines each carry the same count (≥1) of one delimiter
-   candidate (`,` / `;` / TAB, tried in that order), two lines minimum;
+   the CSV heuristic, the last resort of content resolution: text, not markup, within
+   the first 64 KiB UTF-8 prefix where the first up-to-64 non-empty lines each carry
+   the same count (≥1) of one delimiter candidate (`,` / `;` / TAB, tried in that
+   order), two lines minimum (when the 64 KiB cut splits a trailing row and at least
+   two complete non-empty lines precede it, those complete lines decide alone);
 3. the input name's extension, the `path=` when there was one (`data=` has no
    name; a one-line `.tsv` or an `.xhtml` fragment resolve here, through the same
    name vocabulary `format=` uses);
@@ -10107,7 +10109,8 @@ The standalone content-marker format detector: what a content-sniffed
 `to_markdown`/`to_text` call (without an explicit `format=` override) would
 resolve these bytes to from content alone, with no path and no extension: the
 PDF header, the RTF open group, OLE stream names, the ZIP package mimetype,
-the HTML document marker. `sniff` inspects ZIP packages via a bounded
+the HTML document marker, and the CSV delimiter-agreement heuristic (over the
+first 64 KiB UTF-8 prefix). `sniff` inspects ZIP packages via a bounded
 metadata-only preflight (reading the central directory and capped package
 metadata streams without inflating full document payloads) and walks OLE
 container directory/FAT chains behind a pre-open 50,000-entry directory guard
@@ -10117,8 +10120,8 @@ conversion). It has no async twin: it is a single short, bounded native pass
 where a thread hop would cost more than the work itself, so the sync call is
 the surface.
 
-`None` is not an error: it covers unrecognized content (a signature-less text
-format whose extension or explicit `format=` is needed, a declined shape such
+`None` is not an error: it covers unrecognized content (prose or single-column
+text whose extension or explicit `format=` is needed, a declined shape such
 as JSON-lines, or not a document at all), ZIP packages whose metadata exceeds
 the sniff caps, and OLE containers rejected by the pre-open directory guard.
 The routing caller's mislabeled-download answer: the bytes'

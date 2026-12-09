@@ -6064,10 +6064,11 @@ pub fn pdf_link_uris(
 /// `"epub"`, `"csv"`, `"msg"`, plus container variants like `"docm"`/`"xlsm"`).
 /// `None` (the default) sniffs it from the file's content markers: the
 /// PDF header, the RTF open group, OLE stream names, the ZIP package
-/// mimetype, the HTML document marker: with the path's extension as the
-/// fallback signature-less formats (CSV) need, so a mislabeled file still
-/// converts correctly. The returned `format` is the name the conversion
-/// actually used.
+/// mimetype, the HTML document marker, and the bounded 64 KiB CSV
+/// delimiter heuristic: with the path's extension as the fallback for
+/// inputs content sniffing declines (such as single-column CSV or an HTML
+/// fragment), so a mislabeled file still converts correctly. The returned
+/// `format` is the name the conversion actually used.
 ///
 /// `password` unlocks an encrypted PDF (the PDF kinds only: a password
 /// on any other format is a `ValueError`, never a silently-ignored
@@ -6606,26 +6607,27 @@ pub fn html_extract(
 /// ZIP package mimetype, the HTML document marker (after a UTF-8, UTF-16LE,
 /// or UTF-16BE BOM, whitespace, and optional `<?xml …?>` prologue; UTF-16
 /// marker detection inspects at most the first 2,048 bytes / 1,024 code units
-/// after the BOM). The routing caller's
-/// mislabeled-download answer: the bytes' verdict overrides any label the
-/// download carried.
+/// after the BOM), and the CSV delimiter-agreement heuristic (bounded to the
+/// first 64 KiB UTF-8 prefix). The routing caller's mislabeled-download
+/// answer: the bytes' verdict overrides any label the download carried.
 ///
-/// `None` is not an error: it covers unrecognized content (a signature-less
-/// text format needing an extension or `format=`, a declined shape such as
-/// JSON-lines, or not a document at all), ZIP packages whose metadata
-/// exceeds the sniff caps, and OLE containers rejected by the pre-open
-/// directory guard.
+/// `None` is not an error: it covers unrecognized content (unstructured
+/// prose, single-column text needing an extension or `format=`, a declined
+/// shape such as JSON-lines, or not a document at all), ZIP packages whose
+/// metadata exceeds the sniff caps, and OLE containers rejected by the
+/// pre-open directory guard.
 ///
 /// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
 /// (reading the central directory and capped package metadata streams
-/// without inflating full document payloads) and walks OLE container
+/// without inflating full document payloads), walks OLE container
 /// directory/FAT chains behind a pre-open 50,000-entry directory guard
 /// before opening the container (for an OLE container anydoc cannot name,
 /// the `.msg` check then inspects the root `__properties_version1.0`
-/// directory entry under that same guard). It is a single short, bounded
-/// native pass rather than a full document parse. (A `max_bytes` knob for
-/// `sniff` alone is deliberately out of scope: the convert lane's ceiling is
-/// the convert lane's.)
+/// directory entry under that same guard), and limits the CSV delimiter
+/// heuristic to the first 64 KiB UTF-8 prefix. It is a single short,
+/// bounded native pass rather than a full document parse. (A `max_bytes`
+/// knob for `sniff` alone is deliberately out of scope: the convert lane's
+/// ceiling is the convert lane's.)
 ///
 /// `data=` is strict `bytes`: anything else is a `TypeError` naming the
 /// argument, the house convention (the raw pyo3 cast error the manual
@@ -6737,7 +6739,9 @@ pub(crate) const MAX_INPUT_READ: usize = 512 * 1024 * 1024;
 /// The prefix read before the content-only lane guess: 64 KiB is enough for
 /// every content marker `resolve` consults, and is far under any ceiling the
 /// guess can pick (>= 32 MiB), so the prefix read is never itself "over".
-const SNIFF_PREFIX: usize = 64 * 1024;
+/// Single-sourced from [`documents_impl::SNIFF_PREFIX_BYTES`] so the reader
+/// prefix and the CSV sniff bound cannot drift.
+const SNIFF_PREFIX: usize = documents_impl::SNIFF_PREFIX_BYTES;
 
 impl Source<'_> {
     /// The bytes alone: the PDF family's entry (no name to consult:
