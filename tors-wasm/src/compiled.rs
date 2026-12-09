@@ -47,8 +47,8 @@ use serde_json::{Map, Value};
 use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
-    KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind,
-    Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    KeyMatcherOptions, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError,
+    RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 use crate::core::{
@@ -786,6 +786,13 @@ struct KeyMatcherSpec {
     separators: String,
     #[serde(default = "default_true")]
     case_insensitive: bool,
+    // A non-Option `bool` is what makes `null` (and every non-boolean) an
+    // `invalid_spec` rather than a silent default: serde refuses the type, and
+    // an absent field takes the documented `false`.
+    #[serde(default)]
+    split_camel_case: bool,
+    #[serde(default)]
+    separator_equivalence: bool,
 }
 
 fn default_key_mode() -> String {
@@ -805,7 +812,8 @@ pub struct KeyMatcher(CompiledKeyMatcher);
 
 impl KeyMatcher {
     /// Compile the JSON spec:
-    /// `{ keys, match_mode?, separators?, exact_keys?, case_insensitive? }`.
+    /// `{ keys, match_mode?, separators?, exact_keys?, case_insensitive?,
+    /// split_camel_case?, separator_equivalence? }`.
     pub fn from_json(spec_json: &str) -> Result<Self, CoreError> {
         let value: Value = parse_json("spec_json", spec_json)?;
         let spec: KeyMatcherSpec = serde_json::from_value(value)
@@ -817,12 +825,16 @@ impl KeyMatcher {
             &KeyMode::NAMES,
             ErrorCode::InvalidRule,
         )?;
-        let compiled = CompiledKeyMatcher::compile(
+        let compiled = CompiledKeyMatcher::compile_with_options(
             spec.keys,
             spec.exact_keys.unwrap_or_default(),
-            mode,
-            spec.separators,
-            spec.case_insensitive,
+            KeyMatcherOptions {
+                mode,
+                separators: spec.separators,
+                case_insensitive: spec.case_insensitive,
+                split_camel_case: spec.split_camel_case,
+                separator_equivalence: spec.separator_equivalence,
+            },
         )
         .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
         Ok(Self(compiled))

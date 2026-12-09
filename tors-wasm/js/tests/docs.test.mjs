@@ -117,6 +117,36 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
   refused("handle_disposed", () => redactor.scrub("sk-abc12345"));
 });
 
+test("docs key-matcher segmentation examples match runtime behavior", () => {
+  // The two opt-in segmentations and their one-call composition, as documented.
+  const composed = CompiledKeyMatcher.fromKeys(["api_key"], {
+    splitCamelCase: true,
+    separatorEquivalence: true,
+  });
+  try {
+    assert.equal(composed.matchingKey("xApiKey"), "api_key");
+    assert.equal(composed.matchingKey("x-api-key"), "api_key");
+    assert.equal(composed.matchingKey("x.apikey"), undefined);
+    assert.equal(
+      composed.matchingKey("x.api.key"),
+      "api_key",
+      "separator equivalence folds `.` too",
+    );
+  } finally {
+    composed.free();
+  }
+
+  // The portable document Python stores compiles unchanged, snake_case keys included.
+  const ported = CompiledKeyMatcher.fromJson(
+    JSON.stringify({ keys: ["api_key"], split_camel_case: true, separator_equivalence: true }),
+  );
+  try {
+    assert.equal(ported.matchingKey("x-api-key"), "api_key");
+  } finally {
+    ported.free();
+  }
+});
+
 test("docs lone-surrogate examples match runtime behavior", () => {
   assert.equal(hasVisibleInk("\ud800"), false);
   assert.equal(hasVisibleInk("\ufffd"), true);

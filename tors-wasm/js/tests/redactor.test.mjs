@@ -936,6 +936,20 @@ test("compiled report spans index the caller's string after lone surrogates", ()
     assert.equal(matcher.isSensitive(`token\ud800`), false);
     assert.equal(matcher.matchingKey(`\udc00\ud800`), undefined);
   });
+
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api_key"], { splitCamelCase: true, separatorEquivalence: true }),
+    (composed) => {
+      // With both segmentations on, a neutralized surrogate is no boundary either:
+      // it cannot open or close the camelCase-derived segments, and a real
+      // separator beside them still can.
+      assert.equal(composed.matchingKey(`\ud800.apiKey`), "api_key");
+      assert.equal(composed.matchingKey(`x\ud800.apiKey`), "api_key");
+      assert.equal(composed.isSensitive(`\ud800apiKey`), false);
+      assert.equal(composed.isSensitive(`apiKey\ud800`), false);
+      assert.equal(composed.matchingKey(`\udc00\ud800`), undefined);
+    },
+  );
 });
 
 // --- the key matcher ------------------------------------------------------
@@ -990,6 +1004,9 @@ test("the key matcher honours exact, substring and case sensitivity", () => {
       assert.equal(sensitive.isSensitive("TOKEN"), false);
     },
   );
+  for (const caseInsensitive of [() => false, 1n]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], { caseInsensitive }));
+  }
 
   withHandle(CompiledKeyMatcher.fromKeys(["secret"], { separators: "/" }), (custom) => {
     assert.equal(custom.isSensitive("config/secret"), true);
@@ -1006,6 +1023,167 @@ test("the key matcher honours exact, substring and case sensitivity", () => {
       assert.equal(withExact.isSensitive("tokenizer"), true);
     },
   );
+});
+
+test("the key matcher widens camelCase boundaries when asked", () => {
+  // The default leaves the key as one segment, so a camelCase word is not a segment.
+  withHandle(CompiledKeyMatcher.fromKeys(["key"]), (literal) => {
+    assert.equal(literal.isSensitive("userApiKey"), false);
+  });
+
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api", "token", "http"], { splitCamelCase: true }),
+    (camel) => {
+      assert.equal(camel.matchingKey("userApiKey"), "api");
+      assert.equal(camel.matchingKey("v2Token"), "token");
+      assert.equal(camel.matchingKey("parseHTTPResponse"), "http");
+      // A boundary exists only where a camelCase transition does.
+      assert.equal(camel.matchingKey("userapikey"), undefined);
+    },
+  );
+
+  // Camel boundaries can be the only segmentation: `separators: ""` compiles
+  // with `splitCamelCase` on and stays refused without it.
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api"], { separators: "", splitCamelCase: true }),
+    (camelOnly) => {
+      assert.equal(camelOnly.matchingKey("userApiKey"), "api");
+      assert.equal(camelOnly.matchingKey("user_api_key"), undefined);
+    },
+  );
+  refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["api"], { separators: "" }));
+});
+
+test("the key matcher folds every separator spelling when asked", () => {
+  // The default keeps separator bytes distinct, so `_` never matches `-` or `.`.
+  withHandle(CompiledKeyMatcher.fromKeys(["api_key"]), (literal) => {
+    assert.equal(literal.isSensitive("x-api-key"), false);
+  });
+
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api_key"], { separatorEquivalence: true }),
+    (equivalent) => {
+      for (const key of ["x_api_key", "x-api-key", "x.api.key", "x-api.key"]) {
+        assert.equal(equivalent.matchingKey(key), "api_key", key);
+      }
+      // A positional fold, never a collapse.
+      assert.equal(equivalent.matchingKey("xapikey"), undefined);
+      assert.equal(equivalent.matchingKey("x-api--key"), undefined);
+      assert.equal(equivalent.matchingKey("x.api"), undefined);
+    },
+  );
+
+  // The spelling literally present in the key wins the tie, so `matchingKey`
+  // names the entry the caller wrote there.
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api_key", "api-key"], { separatorEquivalence: true }),
+    (bothSpellings) => {
+      assert.equal(bothSpellings.matchingKey("x.api-key.v1"), "api-key");
+      assert.equal(bothSpellings.matchingKey("x.api_key.v1"), "api_key");
+      // Neither spelling is literally present, so the earliest registration wins.
+      assert.equal(bothSpellings.matchingKey("x.api.key.v1"), "api_key");
+    },
+  );
+});
+
+test("the key matcher composes camel splitting with separator equivalence", () => {
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api_key"], {
+      splitCamelCase: true,
+      separatorEquivalence: true,
+    }),
+    (composed) => {
+      for (const key of [
+        "x_api_key",
+        "x-api-key",
+        "x.api.key",
+        "xApiKey",
+        "apiKey",
+        "x-apiKey",
+      ]) {
+        assert.equal(composed.matchingKey(key), "api_key", key);
+      }
+      assert.equal(composed.matchingKey("x.apikey"), undefined);
+    },
+  );
+
+  // The camel pass adds candidates; it never discards a first-pass match, so
+  // single-word entries keep matching the key as written.
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["apikey", "oauth"], {
+      splitCamelCase: true,
+      separatorEquivalence: true,
+    }),
+    (singleWords) => {
+      assert.equal(singleWords.matchingKey("xApiKey"), "apikey");
+      assert.equal(singleWords.matchingKey("userOAuth"), "oauth");
+    },
+  );
+});
+
+test("a portable key matcher spec carries both segmentations and fails closed", () => {
+  // The JSON keys match Python's keywords 1:1, so one document ports unchanged.
+  withHandle(
+    CompiledKeyMatcher.fromJson(
+      JSON.stringify({
+        keys: ["api_key"],
+        split_camel_case: true,
+        separator_equivalence: true,
+      }),
+    ),
+    (ported) => {
+      assert.equal(ported.matchingKey("xApiKey"), "api_key");
+      assert.equal(ported.matchingKey("x-api-key"), "api_key");
+    },
+  );
+
+  // An absent key takes its `false` default; `null` and every non-boolean are
+  // refused rather than coerced, from the JS options and the JSON document alike.
+  withHandle(
+    CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["api"], split_camel_case: false })),
+    (explicit) => {
+      assert.equal(explicit.isSensitive("userApiKey"), false);
+    },
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["api_key"], {
+      splitCamelCase: undefined,
+      separatorEquivalence: undefined,
+    }),
+    (omitted) => {
+      assert.equal(omitted.matchingKey("x_api_key"), "api_key");
+      assert.equal(omitted.isSensitive("xApiKey"), false);
+      assert.equal(omitted.isSensitive("x-api-key"), false);
+    },
+  );
+  for (const field of ["split_camel_case", "separator_equivalence"]) {
+    for (const value of [null, "yes", 1]) {
+      refused("invalid_spec", () =>
+        CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["token"], [field]: value })),
+      );
+    }
+  }
+  for (const options of [
+    { splitCamelCase: null },
+    { separatorEquivalence: null },
+    { splitCamelCase: "yes" },
+    { separatorEquivalence: 1 },
+    { splitCamelCase: () => true },
+    { separatorEquivalence: 1n },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
+  }
+
+  // Both flags widen `segment` matches only, and equivalence needs separators
+  // to fold every spelling onto.
+  for (const options of [
+    { matchMode: "exact", splitCamelCase: true },
+    { matchMode: "exact", separatorEquivalence: true },
+    { matchMode: "substring", separatorEquivalence: true },
+    { separators: "", separatorEquivalence: true },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["api_key"], options));
+  }
 });
 
 test("exactKeys case-insensitivity and multi-builtin redactor composition", () => {

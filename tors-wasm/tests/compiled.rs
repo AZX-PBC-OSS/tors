@@ -1208,6 +1208,130 @@ fn key_matcher_supports_exact_keys_without_pattern_keys() {
 }
 
 #[test]
+fn key_matcher_segmentations_are_off_unless_the_spec_asks() {
+    let plain = matcher(json!({"keys": ["apikey", "api_key"]}));
+    assert_eq!(plain.matching_key("userApiKey"), None);
+    assert_eq!(plain.matching_key("x.api-key"), None);
+
+    // `false` is the documented default, so spelling it out changes nothing.
+    let explicit = matcher(json!({
+        "keys": ["apikey", "api_key"],
+        "split_camel_case": false,
+        "separator_equivalence": false
+    }));
+    assert_eq!(explicit.matching_key("userApiKey"), None);
+    assert_eq!(explicit.matching_key("x.api-key"), None);
+}
+
+#[test]
+fn key_matcher_splits_camel_case_boundaries_when_asked() {
+    let splitting = matcher(json!({
+        "keys": ["api", "token", "http"], "split_camel_case": true
+    }));
+    assert_eq!(splitting.matching_key("userApiKey"), Some("api".to_owned()));
+    assert_eq!(splitting.matching_key("v2Token"), Some("token".to_owned()));
+    assert_eq!(
+        splitting.matching_key("parseHTTPResponse"),
+        Some("http".to_owned())
+    );
+    // A boundary exists only where a camelCase transition does.
+    assert_eq!(splitting.matching_key("userapikey"), None);
+
+    // Camel boundaries can be the only segmentation, which is what lifts the
+    // non-empty `separators` requirement.
+    let camel_only = matcher(json!({
+        "keys": ["api"], "separators": "", "split_camel_case": true
+    }));
+    assert_eq!(
+        camel_only.matching_key("userApiKey"),
+        Some("api".to_owned())
+    );
+    assert_eq!(camel_only.matching_key("user_api_key"), None);
+}
+
+#[test]
+fn key_matcher_folds_every_separator_spelling_when_asked() {
+    let equivalent = matcher(json!({"keys": ["api_key"], "separator_equivalence": true}));
+    for key in ["x_api_key", "x-api-key", "x.api.key", "x-api.key"] {
+        assert_eq!(
+            equivalent.matching_key(key),
+            Some("api_key".to_owned()),
+            "{key}"
+        );
+    }
+    // Equivalence is a positional fold, never a collapse.
+    assert_eq!(equivalent.matching_key("xapikey"), None);
+    assert_eq!(equivalent.matching_key("x-api--key"), None);
+
+    // A spelling literally present in the key wins the tie, so the answer names
+    // the entry the caller actually wrote there.
+    let both_spellings = matcher(json!({
+        "keys": ["api_key", "api-key"], "separator_equivalence": true
+    }));
+    assert_eq!(
+        both_spellings.matching_key("x.api-key.v1"),
+        Some("api-key".to_owned())
+    );
+    assert_eq!(
+        both_spellings.matching_key("x.api_key.v1"),
+        Some("api_key".to_owned())
+    );
+}
+
+#[test]
+fn key_matcher_composes_camel_splitting_with_separator_equivalence() {
+    let composed = matcher(json!({
+        "keys": ["api_key"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+    }));
+    for key in [
+        "x_api_key",
+        "x-api-key",
+        "x.api.key",
+        "xApiKey",
+        "apiKey",
+        "x-apiKey",
+    ] {
+        assert_eq!(
+            composed.matching_key(key),
+            Some("api_key".to_owned()),
+            "{key}"
+        );
+    }
+    assert_eq!(composed.matching_key("xapikey"), None);
+
+    // The camel pass adds candidates; it never discards a first-pass match, so
+    // single-word entries keep matching the key as written.
+    let single_words = matcher(json!({
+        "keys": ["apikey", "oauth"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+    }));
+    assert_eq!(
+        single_words.matching_key("xApiKey"),
+        Some("apikey".to_owned())
+    );
+    assert_eq!(
+        single_words.matching_key("userOAuth"),
+        Some("oauth".to_owned())
+    );
+
+    // `exact_keys` stay whole-key literals under either flag.
+    let with_exact = matcher(json!({
+        "keys": ["api_key"],
+        "exact_keys": ["Authorization"],
+        "split_camel_case": true,
+        "separator_equivalence": true
+    }));
+    assert_eq!(
+        with_exact.matching_key("AUTHORIZATION"),
+        Some("Authorization".to_owned())
+    );
+    assert_eq!(with_exact.matching_key("userAuthorization"), None);
+}
+
+#[test]
 fn key_matcher_specs_fail_closed() {
     assert_err(KeyMatcher::from_json("not json"), ErrorCode::InvalidJson);
     let cases = [
@@ -1239,6 +1363,28 @@ fn key_matcher_specs_fail_closed() {
             json!({"keys": ["a"], "case_insensitive": "yes"}),
             ErrorCode::InvalidSpec,
         ),
+        (
+            json!({"keys": ["a"], "split_camel_case": "yes"}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            json!({"keys": ["a"], "separator_equivalence": 1}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            // Both segmentations widen `segment` matches only.
+            json!({"keys": ["a"], "match_mode": "exact", "split_camel_case": true}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            json!({"keys": ["a"], "match_mode": "substring", "separator_equivalence": true}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            // Equivalence needs a separator to fold every spelling onto.
+            json!({"keys": ["a"], "separators": "", "separator_equivalence": true}),
+            ErrorCode::InvalidSpec,
+        ),
     ];
     for (spec, expected) in cases {
         assert_err(KeyMatcher::from_json(&spec.to_string()), expected);
@@ -1247,7 +1393,13 @@ fn key_matcher_specs_fail_closed() {
 
 #[test]
 fn key_matcher_rejects_null_for_non_nullable_options() {
-    for field in ["match_mode", "separators", "case_insensitive"] {
+    for field in [
+        "match_mode",
+        "separators",
+        "case_insensitive",
+        "split_camel_case",
+        "separator_equivalence",
+    ] {
         let spec = json!({"keys": ["token"], field: null});
         assert_err(
             KeyMatcher::from_json(&spec.to_string()),
