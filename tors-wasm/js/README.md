@@ -208,7 +208,9 @@ input cap throw `input_limit_exceeded`; `"redact"` answers fail-closed —
 `scrub`/`scrubFolded`
 return `overflowReplacement`, `contains`/`containsFolded` return `true` — while
 every span report still throws. `overflowReplacement` defaults to `"***"` and
-is never taken from a rule's `replace`.
+is never taken from a rule's `replace`; because `"***"` is also the default
+rule replacement, configure a distinct marker (such as `"[too long]"`) if
+callers need to distinguish overflow from a normal redaction.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -230,8 +232,11 @@ try {
 
 `findSpansFolded(text, options?)` returns the spans a folded scan replaces in
 the caller's UTF-16 coordinates. `options.mode` defaults to
-`"ascii_printable"`, and `options.resolveOverlaps` (default `true`) selects
-the resolved unions rather than every surviving candidate:
+`"ascii_printable"`; with `options.resolveOverlaps` true (the default),
+overlap resolution is per stage across the staged splice (so cross-stage spans
+can overlap in input coordinates), while `false` runs an input-only, no-splice
+diagnostic scan over the raw and folded lanes separately (not necessarily a
+superset of resolved mode):
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

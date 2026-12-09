@@ -2815,34 +2815,17 @@ impl CompiledRedactor {
         self.check_input_chars(text)?;
         let (scrubbed, collected) = self.pipeline(text)?;
         let mut counts: Vec<(String, usize)> = Vec::new();
-        let mut spans = Vec::with_capacity(collected.len());
-        for span in collected {
+        for span in &collected {
             let name = &self.rules[span.rule].name;
             match counts.iter_mut().find(|(known, _)| known == name) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((name.clone(), 1)),
             }
-            spans.push(SpanInfo {
-                start: span.start,
-                end: span.end,
-                rule: name.clone(),
-                label: self.rules[span.rule].label.clone(),
-            });
-        }
-        if !spans.windows(2).all(|pair| pair[0].start <= pair[1].start) {
-            // `pipeline` reports spans stage by stage, so only a stage
-            // boundary can break the order; one linear pass restores it.
-            let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
-            let order = order_by_key(&starts);
-            spans = order
-                .into_iter()
-                .map(|index| spans[index].clone())
-                .collect();
         }
         Ok(Report {
             text: scrubbed,
             counts,
-            spans: to_codepoint_spans(text, spans),
+            spans: report_spans(&self.rules, text, &collected),
         })
     }
 
@@ -3060,9 +3043,10 @@ impl CompiledRedactor {
         // Stage 0 always folds, even with no rules: `max_chars` and
         // `fold_fullstop` must fire on a rule-free redactor exactly as they
         // do on a compiled one.
-        let input_fold =
+        let mut current_fold = detach_fold(
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
-                .map_err(RedactorError::from_fold)?;
+                .map_err(RedactorError::from_fold)?,
+        );
         // A rule-free redactor cannot match, so no stage can splice: the fold
         // above is the whole scan, and it already enforced the fold arguments.
         if self.is_empty() {
@@ -3073,32 +3057,35 @@ impl CompiledRedactor {
         } else {
             None
         };
-        // `None` until a stage replaces something: until then every later
-        // stage would fold the very same bytes, so `input_fold` and `carried`
-        // stay current and the refold — the expensive step — is skipped.
+        // `current_fold` caches the latest buffer's mutated fold (`None` for
+        // an identity fold) so a no-op stage never refolds the same text.
         let mut spliced: Option<String> = None;
         let mut carried: Vec<usize> = mask.to_vec();
         let mut fired = 0usize;
         for stage in 0..=3u8 {
-            let refold = match &spliced {
-                None => None,
-                Some(current) => Some(
-                    fold_impl::fold_with_offsets_masked(
-                        current,
-                        mode,
-                        fold_fullstop,
-                        max_chars,
-                        true,
-                        &carried,
-                    )
-                    .map_err(RedactorError::from_fold)?,
-                ),
-            };
             let source = spliced.as_deref().unwrap_or(text);
-            let folded = refold.as_ref().unwrap_or(&input_fold);
-            let spliced_now =
-                self.folded_stage(source, stage, folded, &carried, &mut fired, &mut trail)?;
+            let spliced_now = self.folded_stage(
+                source,
+                stage,
+                current_fold.as_ref(),
+                &carried,
+                &mut fired,
+                &mut trail,
+            )?;
             if let Some((next, next_mask)) = spliced_now {
+                if stage < 3 {
+                    current_fold = detach_fold(
+                        fold_impl::fold_with_offsets_masked(
+                            &next,
+                            mode,
+                            fold_fullstop,
+                            max_chars,
+                            true,
+                            &next_mask,
+                        )
+                        .map_err(RedactorError::from_fold)?,
+                    );
+                }
                 spliced = Some(next);
                 carried = next_mask;
             }
@@ -3118,7 +3105,7 @@ impl CompiledRedactor {
         &self,
         text: &str,
         stage: u8,
-        folded: &fold_impl::Folded<'_>,
+        folded: Option<&fold_impl::Folded<'_>>,
         mask: PrintabilityMask<'_>,
         fired: &mut usize,
         trail: &mut Option<SpanTrail>,
@@ -3189,9 +3176,8 @@ impl CompiledRedactor {
         &self,
         text: &str,
         stage: u8,
-        folded: &fold_impl::Folded<'_>,
+        folded: Option<&fold_impl::Folded<'_>>,
     ) -> Vec<Candidate> {
-        let mutated = folded.origins.is_some();
         // Validators read the ORIGINAL capture. Build the offset tables on
         // the first folded candidate, then map and filter during enumeration
         // so a rejected segment cannot spend a span that hides a valid
@@ -3203,7 +3189,7 @@ impl CompiledRedactor {
             if rule.stage != stage {
                 continue;
             }
-            if mutated {
+            if let Some(folded) = folded {
                 let mapper = &mut mapper;
                 self.collect_lane_survivors(
                     rule,
@@ -3507,6 +3493,17 @@ fn borrowed_if_unchanged<'a>(out: Cow<'a, str>, text: &'a str) -> Cow<'a, str> {
         Cow::Owned(out) if out == text => Cow::Borrowed(text),
         other => other,
     }
+}
+
+/// Detach a mutated fold from its borrowed input lifetime so a later no-op
+/// stage can reuse it without refolding; identity folds return `None`.
+fn detach_fold(folded: fold_impl::Folded<'_>) -> Option<fold_impl::Folded<'static>> {
+    let origins = folded.origins?;
+    Some(fold_impl::Folded {
+        text: Cow::Owned(folded.text.into_owned()),
+        origins: Some(origins),
+        chars: folded.chars,
+    })
 }
 
 fn render_span(
@@ -4906,6 +4903,9 @@ fn to_codepoint_spans(text: &str, mut spans: Vec<SpanInfo>) -> Vec<SpanInfo> {
 /// [`SpanInfo`], ordered by start (a stable pass, so equal starts keep the
 /// order the stages reported them in).
 fn report_spans(rules: &[CompiledRule], text: &str, spans: &[InputSpan]) -> Vec<SpanInfo> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
     let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
     let order = order_by_key(&starts);
     let spans: Vec<SpanInfo> = order
@@ -7489,6 +7489,72 @@ mod tests {
         let accented = compile(vec![rule("acute", literal_segments(&["é"]))]);
         let spans = accented.find_spans("é!", true).expect("runs");
         assert_eq!((spans[0].start, spans[0].end), (0, 1));
+    }
+
+    #[test]
+    fn scrub_report_spans_match_resolved_find_spans() {
+        let mut stage0 = rule("stage0", literal_segments(&["BETA"]));
+        stage0.stage = 0;
+        stage0.replace = Some(Replace::Literal("<S0>".to_owned()));
+        let mut stage1_early = rule("stage1_early", literal_segments(&["ALPHA"]));
+        stage1_early.stage = 1;
+        stage1_early.replace = Some(Replace::Literal("<S1>".to_owned()));
+        let mut stage1_overlap = rule("stage1_overlap", literal_segments(&["<S0>!"]));
+        stage1_overlap.stage = 1;
+        stage1_overlap.replace = Some(Replace::Literal("<BOTH>".to_owned()));
+        let redactor = compile(vec![stage0, stage1_early, stage1_overlap]);
+
+        // Stage 1 matches before stage 0: collected out of start order while
+        // counts keep pipeline first-fire order.
+        let out_of_order = "ALPHA BETA";
+        let report = redactor.scrub_report(out_of_order).expect("runs");
+        assert_eq!(
+            report.spans,
+            redactor.find_spans(out_of_order, true).expect("runs")
+        );
+        assert_eq!(
+            report.counts,
+            vec![("stage0".to_owned(), 1), ("stage1_early".to_owned(), 1)]
+        );
+        assert_eq!(
+            report
+                .spans
+                .iter()
+                .map(|span| (span.start, span.end, span.rule.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, 5, "stage1_early"), (6, 10, "stage0")]
+        );
+
+        // Equal-start cross-stage overlap and multibyte UTF-8 offsets.
+        let cross_stage = "é 🔐 ALPHA BETA!";
+        let report = redactor.scrub_report(cross_stage).expect("runs");
+        assert_eq!(
+            report.spans,
+            redactor.find_spans(cross_stage, true).expect("runs")
+        );
+        assert_eq!(
+            report
+                .spans
+                .iter()
+                .map(|span| (span.start, span.end, span.rule.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (4, 9, "stage1_early"),
+                (10, 14, "stage0"),
+                (10, 15, "stage1_overlap"),
+            ]
+        );
+
+        // Empty and no-match inputs.
+        for clean in ["", "plain é 🔐 text"] {
+            let report = redactor.scrub_report(clean).expect("runs");
+            assert!(report.counts.is_empty());
+            assert!(report.spans.is_empty());
+            assert_eq!(
+                report.spans,
+                redactor.find_spans(clean, true).expect("runs")
+            );
+        }
     }
 
     #[test]

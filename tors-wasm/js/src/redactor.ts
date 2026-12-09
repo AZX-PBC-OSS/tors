@@ -102,8 +102,9 @@ export interface RedactorOptions {
    */
   readonly salt?: string | null;
   /**
-   * The most redactions one scan may make; a scan that needs more is
-   * `span_limit_exceeded` rather than a truncated answer. Absent means unbounded.
+   * The most redactions one scan may make; a scan that needs more follows
+   * `onLimitExceeded` (throwing `span_limit_exceeded` under `"throw"` rather than
+   * returning a truncated answer). Absent means unbounded.
    */
   readonly maxSpans?: number;
   /**
@@ -120,8 +121,10 @@ export interface RedactorOptions {
    */
   readonly onLimitExceeded?: LimitExceededAction;
   /**
-   * The text a `"redact"` overflow answers with. Absent means `"***"`; setting it under
-   * `"throw"` is refused, because that policy has no use for it.
+   * The text a `"redact"` overflow answers with. Absent means `"***"`; because `"***"`
+   * is also the default rule replacement, configure a distinct marker (such as
+   * `"[too long]"`) if callers need to distinguish overflow from a normal redaction.
+   * Setting it under `"throw"` is refused, because that policy has no use for it.
    */
   readonly overflowReplacement?: string | null;
 }
@@ -138,8 +141,10 @@ export interface FoldedFindSpansOptions {
    */
   readonly foldFullstop?: boolean;
   /**
-   * Merge overlapping candidates fail-closed (the default), or report every rule's
-   * surviving candidates separately, which is the diagnostic for seeing an overlap.
+   * Resolve overlapping candidates per stage across the staged splice (the default;
+   * cross-stage spans can still overlap in input coordinates), or set `false` for an
+   * input-only, no-splice diagnostic scan reporting raw and folded lane candidates
+   * separately (not necessarily a superset of resolved mode).
    */
   readonly resolveOverlaps?: boolean;
 }
@@ -390,10 +395,13 @@ export class CompiledRedactor implements Disposable {
   /**
    * The spans a folded {@link scrubFolded} scan redacts, in UTF-16 coordinates.
    *
-   * `options.mode` is a fold mode (absent means `"ascii_printable"`), and
-   * `options.resolveOverlaps` selects between the resolved unions (the default) and
-   * every rule's surviving candidates. A lone surrogate is non-printable exactly as it
-   * is in {@link scrubFolded}.
+   * `options.mode` is a fold mode (absent means `"ascii_printable"`). With the default
+   * `options.resolveOverlaps = true`, overlap resolution is per stage across the staged
+   * splice, so cross-stage spans can overlap in input coordinates; `false` runs an
+   * input-only, no-splice diagnostic scan over the raw and folded lanes separately (not
+   * necessarily a superset of resolved mode). Deletion gaps immediately before or after
+   * a match widen the reported span through the gap, and a lone surrogate is
+   * non-printable exactly as it is in {@link scrubFolded}.
    *
    * The compiled `onLimitExceeded` policy does not apply: a span report can never be
    * fabricated from a text the engine did not scan, so every limit overflow throws.

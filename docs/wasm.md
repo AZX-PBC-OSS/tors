@@ -363,7 +363,8 @@ above; absent means `"ascii_printable"`.
 A spec can bound each scan's input and choose what a scan past a limit does.
 `maxInputChars` caps the Unicode scalar values one scan accepts — a valid
 surrogate pair counts one, a lone surrogate one — and is measured on the
-caller's own string before any copy into the module. `onLimitExceeded`
+caller's own string before any copy into the module. It bounds input size
+independently of `maxSpans` and any replacement expansion. `onLimitExceeded`
 defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 `containsFolded` throw `input_limit_exceeded` when the input is past that cap.
 `"redact"` answers fail-closed, so `scrub` and
@@ -371,7 +372,9 @@ defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 return `true`, while every span report still throws, because a report can
 never be fabricated from a text the engine did not scan. `overflowReplacement`
 defaults to `"***"`, is never taken from a rule's `replace`, and setting it
-under `"throw"` is `invalid_spec`.
+under `"throw"` is `invalid_spec`. Because `"***"` is also the default rule
+replacement, configure a distinct marker (such as `"[too long]"`) if callers
+need to distinguish overflow from a normal redaction.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -421,14 +424,18 @@ portable.free();
 
 ### Folded spans
 
-`findSpansFolded(text, options?)` is `scrubFolded`'s detection without the
-splice: it returns the spans that scan replaces, in UTF-16 code units, so
-`text.slice(span.start, span.end)` is the matched original substring.
-`options.mode` defaults to `"ascii_printable"`, `options.maxChars` and
-`options.foldFullstop` mean what they mean in `scrubFolded`, and
-`options.resolveOverlaps` (default `true`) selects the resolved unions rather
-than every candidate from the raw and folded lanes. The compiled
-`onLimitExceeded` policy does not apply: every limit overflow throws.
+`findSpansFolded(text, options?)` reports the spans `scrubFolded` replaces, in
+UTF-16 code units, so `text.slice(span.start, span.end)` is the matched
+original substring. `options.mode` defaults to `"ascii_printable"`, and
+`options.maxChars` and `options.foldFullstop` mean what they mean in
+`scrubFolded`. With the default `options.resolveOverlaps = true`, overlap
+resolution is per stage across the staged splice, so cross-stage spans can
+overlap in input coordinates; `resolveOverlaps: false` runs an input-only,
+no-splice diagnostic scan over the raw and folded lanes separately (not
+necessarily a superset of resolved mode). A fold that deletes scalars
+immediately before or after a match widens the reported span through that gap
+so deleted bytes cannot survive redaction. The compiled `onLimitExceeded`
+policy does not apply: every limit overflow throws.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

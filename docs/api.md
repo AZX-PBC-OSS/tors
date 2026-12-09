@@ -3045,13 +3045,17 @@ the scan raises `ValueError` rather than silently truncating.
 `max_input_chars` caps the Unicode scalar values one scan accepts, counted
 as a Python character count: a lone surrogate and an astral scalar each count
 one. It is checked before the scan runs, so a rule-free redactor enforces it
-too. `on_limit_exceeded` selects what a scan past a
+too, and it bounds input size independently of `max_spans` and any replacement
+expansion. `on_limit_exceeded` selects what a scan past a
 limit answers. The default `"throw"` raises `ValueError`; `"redact"` answers
 fail-closed: `scrub`/`scrub_folded` return `overflow_replacement`,
 `contains`/`contains_folded` return `True`, while `find_spans`,
 `find_spans_folded`, and `scrub_report` still raise, because a report that
 could not be completed must never look clean. `overflow_replacement`
-defaults to `"***"`, never derived from `default_replace`; configuring it
+defaults to `"***"`, never derived from `default_replace`; because `"***"` is
+also the default rule replacement, configure a distinct marker (for example
+`"[too long]"`) if callers need to distinguish overflow from a normal
+redaction. Configuring `overflow_replacement`
 with `on_limit_exceeded="throw"` is refused, and the policy never swallows a
 bad argument (an unknown `mode`, `fold_fullstop` without an NFKC mode, or a
 bad `max_chars` still refuses first).
@@ -3351,8 +3355,12 @@ tors.CompiledRedactor(
 
 ### Limits and overflow
 
-`max_input_chars` bounds each scan's input in Unicode scalar values, and
-`on_limit_exceeded` chooses between refusing and answering fail-closed. A
+`max_input_chars` bounds each scan's input in Unicode scalar values
+(independent of `max_spans` and replacement expansion), and
+`on_limit_exceeded` chooses between refusing and answering fail-closed. Because
+the default `overflow_replacement` `"***"` is also the default rule
+replacement, configure a distinct marker (such as `"[too long]"`) if callers
+need to distinguish overflow from a normal redaction. A
 report can never be fabricated from a text the scan did not examine, so the
 span reports raise under either policy:
 
@@ -3400,9 +3408,10 @@ returns `{"start", "end", "rule", "label"}` records in **codepoint**
 indices of the input, ordered by start; `resolve_overlaps=False` reports
 every rule's surviving candidates against the input with no stage
 splicing (the diagnostic view), while the default replays the staged
-pipeline and maps each span back to input coordinates. A later-stage match
-inside an earlier replacement reports that replacement's whole source span,
-never an empty range. `scrub_report`
+pipeline and maps each span back to input coordinates. Overlap resolution is
+per stage, so cross-stage spans can overlap in input coordinates, and a
+later-stage match contained in or extending across an earlier replacement maps
+through that replacement's full source span, never an empty range. `scrub_report`
 returns `{"text", "counts", "spans"}`, all three keys present every
 time: `text` is exactly `scrub`'s output, `counts` is the per-rule
 redaction count (absent rules omitted, only winners counted), and
@@ -3601,11 +3610,13 @@ cennan.contains_folded("nothing \u200bhere", mode="ascii_printable")
 `resolve_overlaps`, and returns the spans that scan replaces as
 `find_spans`-shaped records in **codepoint** indices of `text`, so
 `text[span["start"]:span["end"]]` is the matched original substring. With
-the default `resolve_overlaps=True` the report is the same resolved span set
-the splice uses; `resolve_overlaps=False` reports every surviving candidate
-from the raw and folded lanes separately, the diagnostic view of what the
-fold revealed. A fold that deletes scalars immediately before a match widens
-the reported span back through that gap, so the deleted bytes cannot survive
+the default `resolve_overlaps=True`, overlap resolution is per stage and the
+report is the same span set the staged splice uses, so cross-stage spans can
+overlap in input coordinates; `resolve_overlaps=False` is an input-only,
+no-splice diagnostic scan that reports surviving candidates from the raw and
+folded lanes separately (so it is not necessarily a superset of resolved mode).
+A fold that deletes scalars immediately before or after a match widens
+the reported span through that gap, so the deleted bytes cannot survive
 redaction.
 
 ```python

@@ -796,7 +796,10 @@ class CompiledRedactor:
     answers: ``"throw"`` raises, while ``"redact"`` answers fail-closed —
     ``scrub``/``scrub_folded`` return ``overflow_replacement`` (default
     ``"***"``, independent of ``default_replace``) and
-    ``contains``/``contains_folded`` return ``True``. Span reports
+    ``contains``/``contains_folded`` return ``True``. Because ``"***"`` is
+    also the default rule replacement, configure a distinct
+    ``overflow_replacement`` (such as ``"[too long]"``) if callers need to
+    distinguish overflow from a normal redaction. Span reports
     (``find_spans``, ``find_spans_folded``, ``scrub_report``) always raise,
     because a report that could not be completed must never look clean.
 
@@ -857,8 +860,12 @@ class CompiledRedactor:
     ) -> list[RedactorSpan]:
         """The spans ``scrub_folded`` replaces, in character indices of ``text``,
         so ``text[span["start"]:span["end"]]`` is the matched substring. With
-        ``resolve_overlaps=False`` every surviving candidate from the raw and
-        folded lanes is reported instead of the resolved unions."""
+        ``resolve_overlaps=True`` (the default), overlap resolution is per
+        stage across the staged splice, so cross-stage spans can overlap in
+        input coordinates; ``resolve_overlaps=False`` runs an input-only,
+        no-splice diagnostic scan over the raw and folded lanes separately (not
+        necessarily a superset of resolved mode). Deletion gaps immediately
+        before or after a match widen the span through the gap."""
         ...
 
 class CompiledKeyMatcher:
