@@ -337,7 +337,7 @@ class TestDifferentialAgainstReferences:
     @given(q=_word_seqs(), c=_word_seqs())
     def test_core_f1_matches_its_own_documented_recurrence(self, q, c):
         """The core vs an independent re-derivation of the recurrence the
-        docs SAY it implements (max-on-match).  Any disagreement = P0."""
+        docs SAY it implements (max-on-match): any disagreement fails."""
         want = rouge_w_f1_ref(q, c)
         got = _score_sentence(" ".join(c) + ".", " ".join(q))
         assert abs(got - want) <= 1e-9, (q, c, got, want)
@@ -1018,7 +1018,7 @@ class TestCjkFilterCollateral:
         assert _cov("ꆈꌠ", "ꆈꌠ") == 1.0
 
     # The docs' per-character claim and its collateral, pinned as OBSERVED
-    # semantics (see the P1/P2 findings in the module docstring):
+    # semantics:
     @pytest.mark.parametrize(
         ("query", "text"),
         [
@@ -1202,7 +1202,7 @@ class TestDpSecondOrder:
         """Extending the query CAN lower a score (the F1 balance working as
         designed): the added term dilutes recall when absent from the text.
         Pinned -- the docs claim candidate/text monotonicity only, never
-        query monotonicity, but nothing warns the reader either (P2)."""
+        query monotonicity, but nothing warns the reader either."""
         base = _score_sentence("ba.", "ba")
         extended = _score_sentence("ba.", "ba ce")
         assert base == pytest.approx(1.0, abs=1e-12)

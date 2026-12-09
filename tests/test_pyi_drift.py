@@ -16,7 +16,7 @@ against the lie. The name-set pin alone (the original guard) catches only the
 first two; this module's signature pin catches the third by diffing each stub
 ``def`` against the live function via ``inspect``.
 
-What ``inspect`` can and cannot see (pyo3 0.29's ``text_signature`` carries
+What ``inspect`` can and cannot see (pyo3's ``text_signature`` carries
 names, kinds, and defaults (the pyo3 ``#[pyfunction(signature = ...)]``
 declarations in ``src/lib.rs``), but not annotations): names, keyword-only
 markers, and defaults are diffed against the live function directly;

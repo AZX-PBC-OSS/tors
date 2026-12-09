@@ -1012,15 +1012,12 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
                             };
                             // `Bound<PyTuple>::get_item` reads the tuple's
                             // concrete storage slot (`PyTuple_GET_ITEM`
-                            // semantics, pyo3 0.29 -- a tuple-subclass
-                            // override of `__getitem__` is NOT consulted,
-                            // matching the C encoder's direct slot read.
-                            // If pyo3 changes this accessor's semantics,
-                            // this lane must move to explicit FFI):
-                            // a tuple-subclass override of
+                            // semantics): a tuple-subclass override of
                             // `__getitem__` is NOT consulted, matching the
-                            // C encoder's direct slot read. Pinned by the
-                            // `GetItemLiar` differential below.
+                            // C encoder's direct slot read. If pyo3 changes
+                            // this accessor's semantics, this lane must move
+                            // to explicit FFI. Pinned by the `GetItemLiar`
+                            // differential in tests/test_content_hash.py.
                             debug_assert_eq!(pair.len(), 2, "pair length checked above");
                             let key = pair.get_item(0)?;
                             let value = pair.get_item(1)?;

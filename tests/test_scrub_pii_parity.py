@@ -1248,7 +1248,7 @@ def _unsalted_token(prefix: str, matched: str) -> str:
 
 
 class TestEmailTokenAdjacentNumbers:
-    """P0: the email pass emits `@domain~<12hex>`, and the digest tail
+    """The email pass emits `@domain~<12hex>`, and the digest tail
     must not swallow an adjacent domestic number (silent
     under-redaction). The token is a breaker — the number after it
     scrubs exactly — pinned in both directions (the oracle, having no
@@ -1305,7 +1305,7 @@ class TestEmailTokenAdjacentNumbers:
 
 
 class TestBothLaneTrimmedRuns:
-    """P1: the email local removal trims a too-long digit run into exactly
+    """The email local removal trims a too-long digit run into exactly
     10 (or 11-with-1) — the matcher runs on the EMAIL-PASS OUTPUT, so
     the BOTH lanes route there. POSTURE CHANGE (the domestic group
     re-scan): the INPUT guard now fires on these directly — the trimmed

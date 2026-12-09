@@ -5152,7 +5152,7 @@ fungai.chetima@example.comread 4096 bytes in 1200 ms";
 
     #[test]
     fn an_email_token_is_a_breaker_before_an_adjacent_domestic_number() {
-        // P0: the email pass emits `@domain~<12hex>`; the digest tail
+        // The email pass emits `@domain~<12hex>`; the digest tail
         // must not compose with a following domestic number into one
         // spent-whole run (silent under-redaction). The token is a
         // breaker: each number scrubs exactly, and the output converges.

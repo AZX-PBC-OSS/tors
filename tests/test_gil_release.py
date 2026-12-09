@@ -182,9 +182,9 @@ str corpora rendered to UTF-8 bytes):
   cells' sample-1 gaps sit in the same band as samples 2+: the one-time O(input) UTF-8
   materialization that the str-in ``finalize`` cells pay on their first sample
   (13.9-15.6ms at 12 MiB, 37.6-44.1ms at 32 MiB, above) does not exist for bytes-in:
-  pyo3's ``&[u8]`` extraction is a zero-copy borrow of the immutable buffer (verified in
-  pyo3 0.29's source; see src/lib.rs's GIL model). The 12/32 MiB pair proves the residue
-  stays in the marshalling band as the corpus grows.
+  pyo3's ``&[u8]`` extraction is a zero-copy borrow of the immutable buffer (see
+  src/lib.rs's GIL model). The 12/32 MiB pair proves the residue stays in the
+  marshalling band as the corpus grows.
 - ``tors.b64_encode_bytes`` via ``asyncio.to_thread``: the residue is the marshalling
   of the 4/3x-sized ASCII output: 12 MiB worst gaps 10.1-11.2ms against 5-9ms walls
   (wall under the ping floor: the ratio there is the sub-ping artifact, hence a ceiling-only

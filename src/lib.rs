@@ -58,13 +58,13 @@
 //! The v0.2 bytes-in functions (`decode_utf8`, `finalize_utf8`, `b64_encode_bytes`)
 //! have no argument-materialization class at all: pyo3's `&[u8]` extraction is
 //! `cast::<PyBytes>()?.as_bytes()`, a zero-copy borrow of the immutable bytes
-//! buffer, read verbatim in pyo3 0.29's source (src/conversions/std/slice.rs),
-//! for every input, ASCII or not. The only GIL-held residue of a bytes-in call is the
-//! return marshalling (O(output)); the one exception is the strict-decode error
-//! path, which additionally constructs the `UnicodeDecodeError` (its `.object` is
-//! a copy of the input, the same value CPython's own decoder sets there). The
-//! bytes-in cells of `tests/test_gil_release.py` pin this band, including the
-//! decomposed corpus whose str-in twin pays the first-call materialization.
+//! buffer, for every input, ASCII or not. The only GIL-held residue of a
+//! bytes-in call is the return marshalling (O(output)); the one exception is
+//! the strict-decode error path, which additionally constructs the
+//! `UnicodeDecodeError` (its `.object` is a copy of the input, the same value
+//! CPython's own decoder sets there). The bytes-in cells of
+//! `tests/test_gil_release.py` pin this band, including the decomposed corpus
+//! whose str-in twin pays the first-call materialization.
 //!
 //! `utf8_is_valid` (the v0.5 bytes-in addition) is that family's extreme
 //! point: the return is a single `bool`, so there is no marshalling class at
