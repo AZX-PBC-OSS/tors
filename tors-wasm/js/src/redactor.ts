@@ -230,6 +230,16 @@ export class CompiledRedactor implements Disposable {
     assertValidOptionalUtf16(resolved.salt ?? undefined, "salt");
     assertValidOptionalUtf16(resolved.onLimitExceeded, "onLimitExceeded");
     assertValidOptionalUtf16(resolved.overflowReplacement ?? undefined, "overflowReplacement");
+    for (const [field, value] of [
+      ["maxInputChars", resolved.maxInputChars],
+      ["maxSpans", resolved.maxSpans],
+    ] as const) {
+      if (value !== undefined && value !== null && typeof value !== "number") {
+        // Validate before serialization: JSON has no spelling for some JavaScript
+        // values, and an omitted limit would silently become an unbounded scan.
+        throw rejection("invalid_spec", `${field} must be a number`);
+      }
+    }
     const spec = jsonText(
       {
         rules,
@@ -522,6 +532,7 @@ export class CompiledKeyMatcher implements Disposable {
         separator_equivalence: separatorEquivalence,
       },
       "the key matcher spec",
+      "invalid_spec",
     );
     return CompiledKeyMatcher.fromJson(spec);
   }

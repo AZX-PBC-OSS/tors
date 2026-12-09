@@ -1210,6 +1210,32 @@ test("fromRules refuses non-finite numeric fields instead of applying defaults",
   }
 });
 
+test("compiled specs refuse values that JSON would omit", () => {
+  // An invalid value must not silently become a default merely because JSON.stringify
+  // omits symbol- and function-valued object properties, wherever it sits in the spec.
+  for (const options of [
+    { maxInputChars: Symbol("cap") },
+    { maxInputChars: () => 1 },
+    { maxSpans: Symbol("cap") },
+    { maxSpans: () => 1 },
+    { defaultReplace: Symbol("replace") },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], options));
+  }
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([
+      { kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: () => 4 },
+    ]),
+  );
+  for (const options of [
+    { caseInsensitive: Symbol("flag") },
+    { matchMode: () => "exact" },
+    { exactKeys: Symbol("keys") },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
+  }
+});
+
 test("a spec is validated fail-closed before any text is scanned", () => {
   refused("invalid_json", () => CompiledRedactor.fromJson("not json"));
   refused("invalid_spec", () =>

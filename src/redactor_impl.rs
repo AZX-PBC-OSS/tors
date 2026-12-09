@@ -9011,6 +9011,37 @@ mod tests {
     }
 
     #[test]
+    fn folded_span_reports_compose_a_later_fold_across_a_dropped_span() {
+        // Stage 0 drops the middle of what stage 1 matches only after its own
+        // zero-width scalar folds away. The later report must map through both
+        // transformations and cover the source bytes that no longer occupy any
+        // width in the stage-1 text.
+        let mut first = rule("first", literal_segments(&["secret"]));
+        first.replace = Some(Replace::Drop);
+        let mut second = rule("second", literal_segments(&["before  after"]));
+        second.stage = 1;
+        second.replace = Some(Replace::Drop);
+        let redactor = compile(vec![first, second]);
+        let text = "before secret\u{200b} after";
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Minimal);
+
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("folded scan runs");
+        // The stage-0 folded candidate also owns the zero-width scalar at its
+        // end boundary, so its source span ends at 14 rather than 13.
+        assert_eq!(geometry(&spans), vec![(0, text.chars().count()), (7, 14)]);
+        let rules: Vec<&str> = spans.iter().map(|span| span.rule.as_str()).collect();
+        assert_eq!(rules, vec!["second", "first"]);
+        assert_eq!(
+            redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scan runs"),
+            ""
+        );
+    }
+
+    #[test]
     fn folded_span_reports_enforce_the_fold_arguments_on_an_empty_redactor() {
         // A rule-free redactor is still a fold: `max_chars` and the
         // `fold_fullstop` argument must fire exactly as on a compiled one,
