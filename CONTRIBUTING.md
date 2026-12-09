@@ -16,8 +16,18 @@ module level (the same hazard `make install`/`make dev` and CI's sync step avoid
 always carrying the extra). The `--group docs` matters for the same exactness reason:
 the docs group is non-default, and `make lint`'s mkdocs gate needs it installed.
 
-After changing Rust code: `uv sync --locked --extra documents --reinstall-package tors`
-or `maturin develop`.
+The repo pins its Python interpreter with `.python-version` (`3.14.10`), so local
+`uv` commands resolve to that version automatically; set `UV_PYTHON` to override
+it explicitly (CI's matrix legs do exactly that to pin each leg's interpreter).
+
+After changing Rust code, rebuild with `make dev`: it re-syncs both extension
+wheels (`tors` and `tors-documents`) and clears the stale extension shadows a
+bare `uv sync` can leave behind, so pytest never imports a stale `.so`.
+
+The Rust MSRV is `1.90.0` (`rust-version` in the root, `tors-documents`, and
+`tors-wasm` manifests); CI's `msrv` job runs `cargo check` over every shipped
+graph on exactly `1.90.0`, so a toolchain-only stdlib feature fails there even
+when stable builds locally.
 
 ## Before you open a PR
 
@@ -28,7 +38,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full --locked
 uv run --no-sync ruff check .
-cargo deny check licenses advisories bans sources
+make deny
 ```
 
 The pytest line presupposes Setup's `--extra documents`: the payload wheel must still
@@ -41,16 +51,35 @@ version-lockstep check, a compile check of the fuzz crate's binaries (the two
 pdf_oxide-excluded harnesses are in no run list, so this is the only gate that
 keeps them building), the strict docs build, and pyright; `make test` wraps the
 pytest and Rust test lines (cargo-nextest when it is on PATH, `cargo test`
-otherwise) plus the extension rebuild. The pytest suite has a `timing` marker for
-the measurement cells
-(`tests/test_gil_release.py`, `tests/test_performance.py`; slow,
-load-sensitive): local runs execute everything, marker or not, while CI's
-matrix legs run `-m "not timing"` and one dedicated 3.12-leg step runs
-`-m timing`, so those contracts gate every push without running on every matrix
-leg. The final command is the licensing gate: the permissive-only
-dependency allowlist and the advisory/ban policy live in `deny.toml` (`make
-deny` wraps it). It requires `cargo-deny` on PATH: `cargo install cargo-deny
---locked` (~1 minute).
+otherwise) plus the extension rebuild. The pytest suite has two lanes that CI
+does not run on every matrix leg: `timing` (the wall-time and GIL-heartbeat
+measurement cells; slow, load-sensitive) and `sweep` (the exhaustive parity
+batteries; Python-version-independent). Neither lane is confined to one module:
+cells are marked where they sit, right across the suite, so this paragraph
+deliberately does not enumerate them (a hand-copied list drifts) —
+`pytest --collect-only -m timing` (or `-m sweep`) lists them. Local runs
+(`pytest`, `make test`) execute everything, marker or not, while CI's matrix
+legs run `-m "not timing and not sweep"` and one dedicated `test-heavy` job
+runs both lanes once, so those contracts gate every push without paying them
+on every leg.
+
+`make deny` is the licensing gate: the permissive-only dependency allowlist and
+the advisory/ban policy live in `deny.toml`, and `make deny` checks all four
+lockfiles (root, `tors-documents/`, `fuzz/`, `tors-wasm/`). It requires
+`cargo-deny` on PATH: `cargo install cargo-deny --locked` (~1 minute).
+
+`make wasm-test` runs the main local WASM lane from `ci.yml`'s `wasm-node`
+job: the host Rust tests over the pure-Rust cores, the `wasm-pack` release
+build, then the npm package's check/build/test. The npm suite runs on the
+host's Node version locally; CI additionally repeats it on the declared Node
+22 floor. The target requires `wasm-pack` on PATH and the wasm32 target, and
+its `npm ci` step needs the registry, so it is not offline-capable.
+
+Dependency refreshes age first: `.cargo/config.toml`'s
+`global-min-publish-age` (Cargo 1.100+) and `pyproject.toml`'s `[tool.uv]`
+`exclude-newer` both enforce a 3-day cooldown, so routine `uv lock` and
+`cargo update` skip registry releases younger than 3 days in the highest-risk
+supply-chain window. Override only for an urgent security advisory fix.
 
 If a change must regenerate `src/html_table.rs` (a Python release changed the
 HTML entity tables): `make gen-html-table`, and update the pinned counts in
@@ -112,7 +141,10 @@ with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>`.
 
 PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/)
 (`feat:`, `fix:`, `docs:`, etc.): enforced by CI and parsed by release-please to decide the
-next version and CHANGELOG entry. Do not hand-edit `CHANGELOG.md` or bump the version in
+next version and CHANGELOG entry. The allowed types are `feat`, `fix`, `docs`,
+`style`, `refactor`, `perf`, `test`, `chore`, `ci`, and `build`, and the subject
+must start with a lowercase letter (commitlint's `subjectPattern`). Do not
+hand-edit `CHANGELOG.md` or bump the version in
 `pyproject.toml`/`Cargo.toml` yourself; release-please owns all three (see
 `release-please-config.json`'s `extra-files` entry, which keeps Cargo.toml's version in
 step with pyproject.toml's on every release).
@@ -133,9 +165,9 @@ Commits bumps `pyproject.toml`, `Cargo.toml`, `tors-documents/Cargo.toml`,
 `tors-documents/pyproject.toml`, `tors-wasm/Cargo.toml`,
 `tors-wasm/js/package.json`, and `tors-wasm/js/src/constants.ts` together
 (`release-please-config.json`'s `extra-files`), and `release-lock-sync.yml`
-refreshes `uv.lock`, the three `Cargo.lock`s, and
-`tors-wasm/js/package-lock.json` on the PR itself. Never
-hand-bump any of those files.
+refreshes `uv.lock`, the four `Cargo.lock`s (root, `tors-documents/`,
+`tors-wasm/`, and `fuzz/`), and `tors-wasm/js/package-lock.json` on the PR
+itself. Never hand-bump any of those files.
 
 Merging the release PR cuts the tag but does not publish: a tag cut with
 `GITHUB_TOKEN` cannot start a workflow run (see `release-please.yml`'s header,
