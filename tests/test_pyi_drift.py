@@ -34,11 +34,18 @@ default comparison resolves the stub's literal expressions against the
 live default values, so ``True``/``"strict"``/``None`` literals are compared
 by value, and any non-literal default in a future stub fails loudly (the
 guard does not guess).
+
+The closed-set ``Literal`` aliases in ``tors._types`` ride along in the same
+file: each is pinned against the live Rust entry points that take it — every
+value the alias advertises must be accepted, and an invalid value's refusal
+must name exactly that same set — so a typed parameter's alias and its native
+parser cannot drift in either direction.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +54,7 @@ from typing import Any
 import pytest
 
 import tors
+import tors.aio
 
 _PYI = Path(__file__).resolve().parent.parent / "python" / "tors" / "__init__.pyi"
 _TYPES_PY = Path(__file__).resolve().parent.parent / "python" / "tors" / "_types.py"
@@ -228,25 +236,32 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
 
 
 def test_literal_aliases_cover_the_runtime_closed_sets() -> None:
-    """Rule aliases match the exported runtime tuples, the preset alias covers
-    its two spellings, and FoldMode names exactly the seven fold modes. The
-    aliases are defined once in ``tors._types`` and re-exported by both
-    ``tors`` and ``tors/__init__.pyi``."""
+    """Rule aliases match the exported runtime tuples and the preset alias
+    covers its two spellings. The aliases are defined once in ``tors._types``
+    and re-exported by both ``tors`` and ``tors/__init__.pyi``."""
     from typing import get_args
 
     assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
     assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
     assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
     assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
-    assert set(get_args(tors.FoldMode)) == {
-        "nfkc_invisible",
-        "nfkc_default_ignorable",
-        "nfkc_renderless",
-        "renderless",
-        "default_ignorable",
-        "minimal",
-        "ascii_printable",
+
+
+def _advertised_choices(message: str) -> set[str]:
+    """The choice names a ``valid choices are: a, b, c`` refusal advertises."""
+    return {
+        choice.strip()
+        for choice in message.split("valid choices are: ", 1)[1].split(",")
     }
+
+
+def _advertised_one_of(message: str) -> set[str]:
+    """The choice names a ``must be one of ('a', 'b'), not 'x'`` refusal
+    advertises: the single-quoted list inside the parentheses."""
+    prefix = "must be one of ("
+    start = message.index(prefix) + len(prefix)
+    end = message.index("), not ", start)
+    return set(ast.literal_eval(f"({message[start:end]})"))
 
 
 def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:
@@ -271,12 +286,112 @@ def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:
             assert isinstance(call(duplicates=policy), float)
         with pytest.raises(ValueError, match="valid choices are:") as exc_info:
             call(duplicates="__invalid__")
-        reported = {
-            choice.strip()
-            for choice in str(exc_info.value).split("valid choices are: ", 1)[1].split(",")
-        }
+        reported = _advertised_choices(str(exc_info.value))
         assert reported == published, (
             f"{name} reports {sorted(reported)} while DuplicatePolicy advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
+def test_stemmer_language_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `StemmerLanguage` is accepted by `tf_idf`,
+    `bm25_rank`, and `apply_pipeline`, and an invalid stemmer's error reports
+    exactly the advertised set."""
+    from typing import get_args
+
+    published = set(get_args(tors.StemmerLanguage))
+    assert published, "StemmerLanguage advertises no languages"
+
+    stemmers = (
+        ("tf_idf", lambda **kw: tors.tf_idf(["sampling sampled"], **kw)),
+        ("bm25_rank", lambda **kw: tors.bm25_rank("sampled", ["sampling sampled"], **kw)),
+        ("apply_pipeline", lambda **kw: tors.apply_pipeline(["sampling sampled"], **kw)),
+    )
+    for name, call in stemmers:
+        for language in published:
+            assert isinstance(call(stemmer=language), list)
+        with pytest.raises(ValueError, match="valid choices are:") as exc_info:
+            call(stemmer="__invalid__")
+        reported = _advertised_choices(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while StemmerLanguage advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
+def test_redactor_match_mode_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `RedactorMatchMode` compiles through both
+    `CompiledKeyMatcher(match_mode=...)` and `Rule.kv(key_match=...)`, and
+    each path's invalid-mode error reports exactly the advertised set."""
+    from typing import get_args
+
+    published = set(get_args(tors.RedactorMatchMode))
+    assert published, "RedactorMatchMode advertises no modes"
+
+    for mode in published:
+        assert isinstance(
+            tors.CompiledKeyMatcher(["api_key"], match_mode=mode), tors.CompiledKeyMatcher
+        )
+        assert isinstance(
+            tors.CompiledRedactor([tors.Rule.kv("api_key", ["api_key"], key_match=mode)]),
+            tors.CompiledRedactor,
+        )
+
+    refusals = (
+        (
+            "CompiledKeyMatcher",
+            lambda: tors.CompiledKeyMatcher(["api_key"], match_mode="__invalid__"),
+        ),
+        (
+            "CompiledRedactor(Rule.kv(...))",
+            lambda: tors.CompiledRedactor(
+                [tors.Rule.kv("api_key", ["api_key"], key_match="__invalid__")]
+            ),
+        ),
+    )
+    for name, build in refusals:
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            build()
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while RedactorMatchMode advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
+def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `FoldMode` folds through `fold_with_offsets` (sync
+    and `tors.aio` twin), `CompiledRedactor.scrub_folded`, and
+    `CompiledRedactor.contains_folded`, and each entry point's invalid-mode
+    error reports exactly the advertised set."""
+    from typing import get_args
+
+    published = set(get_args(tors.FoldMode))
+    assert published, "FoldMode advertises no modes"
+
+    text = "sk-abcdef"
+    redactor = tors.CompiledRedactor([tors.Rule.prefix("token", ["sk-"], min_tail=4)])
+    for mode in published:
+        assert isinstance(tors.fold_with_offsets(text, mode=mode), tors.FoldedText)
+        assert isinstance(asyncio.run(tors.aio.fold_with_offsets(text, mode=mode)), tors.FoldedText)
+        assert isinstance(redactor.scrub_folded(text, mode=mode), str)
+        assert redactor.contains_folded(text, mode=mode) is True
+
+    folded_entry_points = (
+        ("fold_with_offsets", lambda: tors.fold_with_offsets(text, mode="__invalid__")),
+        (
+            "aio.fold_with_offsets",
+            lambda: asyncio.run(tors.aio.fold_with_offsets(text, mode="__invalid__")),
+        ),
+        ("scrub_folded", lambda: redactor.scrub_folded(text, mode="__invalid__")),
+        ("contains_folded", lambda: redactor.contains_folded(text, mode="__invalid__")),
+    )
+    for name, call in folded_entry_points:
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            call()
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while FoldMode advertises "
             f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
         )
 
