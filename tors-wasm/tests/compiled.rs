@@ -9,6 +9,10 @@ use tors_wasm::error::ErrorCode;
 
 use common::{assert_err, js_slice, json as parse_json};
 
+/// One portable spec and its pinned observations, shared with the Python and
+/// `@azx-pbc/tors` suites so all three real entry points answer the same.
+const PORTABLE_SPEC: &str = include_str!("../../tests/fixtures/redactor-portable-spec.json");
+
 fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
 }
@@ -1250,6 +1254,97 @@ fn limit_options_fail_closed_at_compile_time() {
     }
     let redactor = compiled(json!({"rules": [], "max_input_chars": 4_294_967_295u64}));
     assert_eq!(redactor.max_input_chars(), Some(u32::MAX));
+}
+
+#[test]
+fn portable_spec_observations_hold_on_the_wasm_surface() {
+    let portable = parse_json(PORTABLE_SPEC);
+    let redactor =
+        Redactor::from_json(&portable["spec"].to_string()).expect("a valid portable spec");
+    let mode = portable["fold_mode"].as_str().expect("a fold mode");
+    for case in portable["within_cap"].as_array().expect("within-cap cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a text");
+        let expected = case["scrub"].as_str().expect("the scrubbed text");
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected, "{name}");
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Some(mode), None, None, &[])
+                .expect("a folded scan"),
+            case["scrub_folded"].as_str().expect("the folded text"),
+            "{name}"
+        );
+        assert_eq!(
+            redactor.contains(text).expect("a scan"),
+            case["contains"].as_bool().expect("a boolean"),
+            "{name}"
+        );
+        assert_eq!(
+            redactor
+                .contains_folded(text, Some(mode), None, None, &[])
+                .expect("a folded scan"),
+            case["contains_folded"].as_bool().expect("a boolean"),
+            "{name}"
+        );
+        assert_eq!(
+            parse_json(&redactor.find_spans_json(text, true).expect("a report")),
+            case["spans"],
+            "{name}"
+        );
+        assert_eq!(
+            parse_json(
+                &redactor
+                    .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                    .expect("a report")
+            ),
+            case["folded_spans"],
+            "{name}"
+        );
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"].as_str().expect("a text"), expected, "{name}");
+        assert_eq!(report["spans"], case["spans"], "{name}");
+    }
+
+    // A limit overflow is the compiled policy's answer for scrubs and the fire
+    // predicate, and an unconditional refusal for every report.
+    let replacement = portable["spec"]["overflow_replacement"]
+        .as_str()
+        .expect("a replacement");
+    for case in portable["over_cap"].as_array().expect("over-cap cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a text");
+        assert_eq!(
+            redactor.scrub(text).expect("redacted"),
+            replacement,
+            "{name}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Some(mode), None, None, &[])
+                .expect("redacted"),
+            replacement,
+            "{name}"
+        );
+        assert!(redactor.contains(text).expect("fail closed"), "{name}");
+        assert!(
+            redactor
+                .contains_folded(text, Some(mode), None, None, &[])
+                .expect("fail closed"),
+            "{name}"
+        );
+        assert_err(
+            redactor.find_spans_json(text, true),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.scrub_report_json(text),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.find_spans_folded_json(text, Some(mode), None, None, true, &[]),
+            ErrorCode::InputLimitExceeded,
+        );
+    }
 }
 
 // --- fail-closed specs ----------------------------------------------------

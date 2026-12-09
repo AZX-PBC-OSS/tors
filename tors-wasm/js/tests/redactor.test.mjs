@@ -33,6 +33,13 @@ const PARITY_MATRIX = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
 );
 
+/** One portable spec and its pinned observations, shared with the Python and
+ * tors-wasm suites so all three real entry points answer the same. */
+const PORTABLE_SPEC = new URL(
+  "../../../tests/fixtures/redactor-portable-spec.json",
+  import.meta.url,
+);
+
 /** The whole PEM block the truncated-PEM lane consumes. */
 const PEM_BLOCK = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----";
 
@@ -1002,6 +1009,38 @@ test("a portable spec round-trips the limits and the overflow policy", () => {
     refused("input_limit_exceeded", () => redactor.findSpans(over));
     refused("input_limit_exceeded", () => redactor.findSpansFolded(over));
     assert.equal(redactor.scrub("abcd"), "abcd", "within the cap the scan runs");
+  });
+});
+
+test("the portable limits spec's observations hold on this surface", () => {
+  const portable = JSON.parse(readFileSync(PORTABLE_SPEC, "utf8"));
+  withHandle(CompiledRedactor.fromJson(JSON.stringify(portable.spec)), (redactor) => {
+    const { fold_mode: mode } = portable;
+    for (const observation of portable.within_cap) {
+      const { name, text } = observation;
+      assert.equal(redactor.scrub(text), observation.scrub, name);
+      assert.equal(redactor.scrubFolded(text, mode), observation.scrub_folded, name);
+      assert.equal(redactor.contains(text), observation.contains, name);
+      assert.equal(redactor.containsFolded(text, mode), observation.contains_folded, name);
+      assert.deepEqual(redactor.findSpans(text), observation.spans, name);
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), observation.folded_spans, name);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, observation.scrub, name);
+      assert.deepEqual(report.spans, observation.spans, name);
+    }
+
+    // A limit overflow is the compiled policy's answer for scrubs and the fire
+    // predicate, and an unconditional refusal for every report.
+    const replacement = portable.spec.overflow_replacement;
+    for (const { name, text } of portable.over_cap) {
+      assert.equal(redactor.scrub(text), replacement, name);
+      assert.equal(redactor.scrubFolded(text, mode), replacement, name);
+      assert.equal(redactor.contains(text), true, name);
+      assert.equal(redactor.containsFolded(text, mode), true, name);
+      refused("input_limit_exceeded", () => redactor.findSpans(text));
+      refused("input_limit_exceeded", () => redactor.scrubReport(text));
+      refused("input_limit_exceeded", () => redactor.findSpansFolded(text, { mode }));
+    }
   });
 });
 

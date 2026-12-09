@@ -841,6 +841,50 @@ class TestCompiledRedactorExamples:
         assert cennan.contains_folded(token, mode="ascii_printable") is True
         assert cennan.contains_folded("nothing \u200bhere", mode="ascii_printable") is False
 
+    def test_input_limit_and_overflow_policy_examples(self) -> None:
+        budgeted = tors.CompiledRedactor(
+            [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+            max_input_chars=8,
+        )
+        assert budgeted.scrub("sk-abc12") == "***"
+        for entry_point in (budgeted.scrub, budgeted.contains):
+            with pytest.raises(
+                ValueError, match="max_input_chars exceeded: more than 8 characters"
+            ):
+                entry_point("sk-abc123")
+
+        closed = tors.CompiledRedactor(
+            [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+            max_input_chars=8,
+            on_limit_exceeded="redact",
+            overflow_replacement="[too long]",
+        )
+        assert closed.scrub("sk-abc123") == "[too long]"
+        assert closed.contains("sk-abc123") is True
+        with pytest.raises(ValueError, match="max_input_chars exceeded: more than 8 characters"):
+            closed.find_spans("sk-abc123")
+        assert len(closed.scrub("\U0001f510" * 8)) == 8
+        assert closed.scrub("\U0001f510" * 9) == "[too long]"
+
+    def test_find_spans_folded_example(self) -> None:
+        cennan = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"
+                )
+            ]
+        )
+        token = "w-\u200b" + "a" * 32
+        assert cennan.find_spans(token) == []
+        assert cennan.find_spans_folded(token, mode="ascii_printable") == [
+            {"start": 0, "end": 35, "rule": "cennan_pat", "label": "cennan_pat"}
+        ]
+        assert cennan.scrub_folded(token, mode="ascii_printable") == "***"
+        assert cennan.find_spans_folded("nothing \u200bhere", mode="ascii_printable") == []
+        assert cennan.find_spans_folded("\U0001f510" + token, mode="nfkc_invisible") == [
+            {"start": 1, "end": 36, "rule": "cennan_pat", "label": "cennan_pat"}
+        ]
+
 
 class TestCompiledKeyMatcherExamples:
     """docs/api.md's CompiledKeyMatcher section, pinned literal by literal."""

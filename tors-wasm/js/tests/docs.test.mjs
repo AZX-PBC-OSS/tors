@@ -23,7 +23,7 @@ import {
 } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
-import { refused, test } from "./support.mjs";
+import { refused, test, withHandle } from "./support.mjs";
 
 test("docs built-in scrubbers return their documented outputs", () => {
   assert.equal(scrubLogText("GET /login?password=hunter2"), "GET /login?password=***");
@@ -209,4 +209,61 @@ test("docs error taxonomy examples produce their documented error codes", () => 
   refused("invalid_rule", () => CompiledRedactor.fromRules([{ kind: "prefx", name: "x" }]));
   refused("invalid_json", () => scrubLogText("text", "nope"));
   refused("invalid_mode", () => foldWithOffsets("abc", "nope"));
+});
+
+test("docs limits, overflow, and folded-span examples match runtime behavior", () => {
+  const rules = [Rule.prefix("sk", ["sk-"], { minTail: 4 })];
+  withHandle(CompiledRedactor.fromRules(rules, { maxInputChars: 8 }), (budgeted) => {
+    assert.equal(budgeted.scrub("sk-abc12"), "***");
+    refused("input_limit_exceeded", () => budgeted.scrub("sk-abc123"));
+    refused("input_limit_exceeded", () => budgeted.contains("sk-abc123"));
+  });
+
+  withHandle(
+    CompiledRedactor.fromRules(rules, {
+      maxInputChars: 8,
+      onLimitExceeded: "redact",
+      overflowReplacement: "[too long]",
+    }),
+    (closed) => {
+      assert.equal(closed.scrub("sk-abc123"), "[too long]");
+      assert.equal(closed.contains("sk-abc123"), true);
+      refused("input_limit_exceeded", () => closed.findSpans("sk-abc123"));
+      assert.equal(closed.scrub("\u{1F510}".repeat(8)).length, 16);
+      assert.equal(closed.scrub("\u{1F510}".repeat(9)), "[too long]");
+    },
+  );
+
+  // The same three options travel in the portable document, so `fromJson`
+  // inherits the compiled guard state.
+  withHandle(
+    CompiledRedactor.fromJson(
+      JSON.stringify({
+        rules: [{ kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 }],
+        max_input_chars: 8,
+        on_limit_exceeded: "redact",
+        overflow_replacement: "[too long]",
+      }),
+    ),
+    (portable) => {
+      assert.equal(portable.scrub("sk-abc123"), "[too long]");
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("cennan_pat", ["wa-", "w-"], { minTail: 32, tailCharset: "token_dot" }),
+    ]),
+    (cennan) => {
+      const token = "w-\u200b" + "a".repeat(32);
+      assert.deepEqual(cennan.findSpans(token), []);
+      assert.deepEqual(cennan.findSpansFolded(token, { mode: "ascii_printable" }), [
+        { rule: "cennan_pat", label: "cennan_pat", start: 0, end: 35 },
+      ]);
+      assert.equal(cennan.scrubFolded(token, "ascii_printable"), "***");
+      assert.deepEqual(cennan.findSpansFolded("🔐" + token, { mode: "nfkc_invisible" }), [
+        { rule: "cennan_pat", label: "cennan_pat", start: 2, end: 37 },
+      ]);
+    },
+  );
 });

@@ -3325,6 +3325,55 @@ def test_input_limit_options_are_validated_at_construction() -> None:
     tors.CompiledRedactor(rule, on_limit_exceeded="redact", max_input_chars=0)
 
 
+def test_portable_limits_spec_matches_python_observations() -> None:
+    """The shared portable document's pinned observations hold on this surface.
+
+    ``tests/fixtures/redactor-portable-spec.json`` is one JSON spec plus the
+    answers every surface must reproduce for it: the Python surface compiles
+    it here, and the tors-wasm and ``@azx-pbc/tors`` suites compile the same
+    document through ``from_json``, so a divergence between the three fails
+    on the surface that drifted rather than passing a per-surface golden.
+    """
+    portable = json.loads(
+        (Path(__file__).parent / "fixtures" / "redactor-portable-spec.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    spec = portable["spec"]
+    mode = portable["fold_mode"]
+    redactor = tors.CompiledRedactor(
+        spec["rules"],
+        max_input_chars=spec["max_input_chars"],
+        on_limit_exceeded=spec["on_limit_exceeded"],
+        overflow_replacement=spec["overflow_replacement"],
+    )
+    for case in portable["within_cap"]:
+        text = case["text"]
+        assert redactor.scrub(text) == case["scrub"], case["name"]
+        assert redactor.scrub_folded(text, mode=mode) == case["scrub_folded"], case["name"]
+        assert redactor.contains(text) == case["contains"], case["name"]
+        assert redactor.contains_folded(text, mode=mode) == case["contains_folded"], case["name"]
+        assert redactor.find_spans(text) == case["spans"], case["name"]
+        assert redactor.find_spans_folded(text, mode=mode) == case["folded_spans"], case["name"]
+        report = redactor.scrub_report(text)
+        assert report["text"] == case["scrub"], case["name"]
+        assert report["spans"] == case["spans"], case["name"]
+
+    # A limit overflow is the compiled policy's answer for scrubs and the fire
+    # predicate, and an unconditional refusal for every report.
+    replacement = spec["overflow_replacement"]
+    for case in portable["over_cap"]:
+        text = case["text"]
+        assert redactor.scrub(text) == replacement, case["name"]
+        assert redactor.scrub_folded(text, mode=mode) == replacement, case["name"]
+        assert redactor.contains(text) is True, case["name"]
+        assert redactor.contains_folded(text, mode=mode) is True, case["name"]
+        for report in (redactor.find_spans, redactor.scrub_report, redactor.find_spans_folded):
+            with pytest.raises(ValueError) as error:
+                report(text)
+            assert getattr(error.value, "kind", None) == "input_limit_exceeded", case["name"]
+
+
 # --- fail-closed specs -----------------------------------------------------
 
 

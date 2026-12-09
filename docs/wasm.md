@@ -329,8 +329,8 @@ try {
 ```
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
-`findSpans`, `contains`, `scrubFolded`, and `containsFolded` cover the
-questions short of a full scrub:
+`findSpans`, `contains`, `scrubFolded`, `containsFolded`, and `findSpansFolded`
+cover the questions short of a full scrub:
 
 ```ts
 const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
@@ -357,6 +357,99 @@ does mutate pays both scans. It answers `true` for any rule that fires — even
 one whose replacement reproduces the match — and takes `mode`, `maxChars` and
 `foldFullstop` exactly as `scrubFolded` does. Both take the seven fold modes
 above; absent means `"ascii_printable"`.
+
+### Limits and overflow
+
+A spec can bound each scan's input and choose what a scan past a limit does.
+`maxInputChars` caps the Unicode scalar values one scan accepts — a valid
+surrogate pair counts one, a lone surrogate one — and is measured on the
+caller's own string before any copy into the module. `onLimitExceeded`
+defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
+`containsFolded` throw `input_limit_exceeded` when the input is past that cap.
+`"redact"` answers fail-closed, so `scrub` and
+`scrubFolded` return `overflowReplacement` and `contains`/`containsFolded`
+return `true`, while every span report still throws, because a report can
+never be fabricated from a text the engine did not scan. `overflowReplacement`
+defaults to `"***"`, is never taken from a rule's `replace`, and setting it
+under `"throw"` is `invalid_spec`.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const rules = [Rule.prefix("sk", ["sk-"], { minTail: 4 })];
+const budgeted = CompiledRedactor.fromRules(rules, { maxInputChars: 8 });
+const closed = CompiledRedactor.fromRules(rules, {
+  maxInputChars: 8,
+  onLimitExceeded: "redact",
+  overflowReplacement: "[too long]",
+});
+try {
+  budgeted.scrub("sk-abc12");      // "***"
+  budgeted.scrub("sk-abc123");     // throws input_limit_exceeded
+  budgeted.contains("sk-abc123");  // throws input_limit_exceeded
+
+  closed.scrub("sk-abc123");       // "[too long]"
+  closed.contains("sk-abc123");    // true
+  closed.findSpans("sk-abc123");   // throws input_limit_exceeded
+  closed.scrub("\u{1F510}".repeat(8)).length; // 16 UTF-16 units: the eight scalar values fit
+  closed.scrub("\u{1F510}".repeat(9));        // "[too long]"
+} finally {
+  budgeted.free();
+  closed.free();
+}
+```
+
+The portable document carries the same three options as `max_input_chars`,
+`on_limit_exceeded`, and `overflow_replacement`, so `fromJson` compiles a
+Python service's spec with its limits intact:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+
+const portable = CompiledRedactor.fromJson(
+  JSON.stringify({
+    rules: [{ kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 }],
+    max_input_chars: 8,
+    on_limit_exceeded: "redact",
+    overflow_replacement: "[too long]",
+  }),
+);
+portable.scrub("sk-abc123"); // "[too long]"
+portable.free();
+```
+
+### Folded spans
+
+`findSpansFolded(text, options?)` is `scrubFolded`'s detection without the
+splice: it returns the spans that scan replaces, in UTF-16 code units, so
+`text.slice(span.start, span.end)` is the matched original substring.
+`options.mode` defaults to `"ascii_printable"`, `options.maxChars` and
+`options.foldFullstop` mean what they mean in `scrubFolded`, and
+`options.resolveOverlaps` (default `true`) selects the resolved unions rather
+than every candidate from the raw and folded lanes. The compiled
+`onLimitExceeded` policy does not apply: every limit overflow throws.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const cennan = CompiledRedactor.fromRules([
+  Rule.prefix("cennan_pat", ["wa-", "w-"], { minTail: 32, tailCharset: "token_dot" }),
+]);
+try {
+  const token = "w-\u200b" + "a".repeat(32);
+  cennan.findSpans(token); // []
+  cennan.findSpansFolded(token, { mode: "ascii_printable" });
+  // [{ rule: "cennan_pat", label: "cennan_pat", start: 0, end: 35 }]
+  cennan.scrubFolded(token, "ascii_printable"); // "***"
+  cennan.findSpansFolded("🔐" + token, { mode: "nfkc_invisible" });
+  // [{ rule: "cennan_pat", label: "cennan_pat", start: 2, end: 37 }]
+  // (the emoji is one scalar but two UTF-16 code units)
+} finally {
+  cennan.free();
+}
+```
 
 ## Sensitive keys
 
@@ -470,6 +563,7 @@ the message. The current release emits the closed set of codes below;
 | `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
+| `input_limit_exceeded` | a scan's text holds more Unicode scalar values than the compiled `maxInputChars`; a `scrub`/`contains` call surfaces it only under `"throw"`, while a span report always throws it |
 | `handle_disposed` | a compiled handle was used after `free()` |
 | `internal_error` | the engine refused a state it should never reach |
 | `wasm_unavailable` | the compiled module could not be loaded (a bundled build that inlined it) |
