@@ -1097,6 +1097,13 @@ class TestRankFusionExamples:
         assert tors.recall_at_k(ranked, relevant, 4) == 0.6666666666666666
         assert tors.precision_at_k(ranked, relevant, 2) == 0.5
         assert tors.ndcg_at_k(ranked, relevant, k=2) == 0.6131471927654584
+        assert tors.mrr(["x", "x", "a"], {"a"}, duplicates="preserve_positions") == (
+            0.3333333333333333
+        )
+        assert (
+            tors.precision_at_k(["a", "a", "b"], {"a", "b"}, 2, duplicates="preserve_positions")
+            == 0.5
+        )
 
 
 class TestRecipeIngestExamples:

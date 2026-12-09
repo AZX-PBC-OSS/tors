@@ -158,6 +158,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
 
         for type_name in (
             "CandidatePairs",
+            "DuplicatePolicy",
             "JSONValue",
             "JsonSchemaModel",
             "Span",

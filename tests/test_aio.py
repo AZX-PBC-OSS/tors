@@ -202,6 +202,18 @@ class TestAwaitCorrectness:
             ("chunk_hierarchical", ("One. Two. Three Four Five.", 5), {"separators": ["\n", None]}),
             ("tf_idf", (["the cat sat", "the dog ran"],), {}),
             ("bm25_rank", ("cat", ["the cat sat", "the dog ran"]), {}),
+            ("mrr", (["x", "x", "a"], {"a"}), {"duplicates": "preserve_positions"}),
+            ("recall_at_k", (["x", "x", "a"], {"a"}, 2), {"duplicates": "preserve_positions"}),
+            (
+                "precision_at_k",
+                (["a", "a", "b"], {"a", "b"}, 2),
+                {"duplicates": "preserve_positions"},
+            ),
+            (
+                "ndcg_at_k",
+                (["a", "a", "b"], {"a", "b"}),
+                {"k": 3, "gains": {"a": 2, "b": 1}, "duplicates": "preserve_positions"},
+            ),
             ("apply_pipeline", (["Café", "MUSEUM"],), {"lowercase": True}),
             ("normalize", ("line one  \n\n\nline two\r\n",), {}),
             ("finalize", ("line one  \n\n\nline two\r\n",), {}),

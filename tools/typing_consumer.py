@@ -489,26 +489,53 @@ relevant_ids: set[int] = {1, 3}
 relevant_frozen: frozenset[int] = frozenset({1, 3})
 gains_float: dict[int, float] = {1: 3.0, 3: 1.0}
 gains_int: dict[int, int] = {1: 3, 3: 1}
+dup_policy: tors.DuplicatePolicy = "preserve_positions"
 ndcg_f: float = tors.ndcg_at_k(ranked_ids, relevant_ids, gains=gains_float)
-ndcg_i: float = tors.ndcg_at_k(ranked_ids, relevant_frozen, k=2, gains=gains_int)
+ndcg_i: float = tors.ndcg_at_k(
+    ranked_ids, relevant_frozen, k=2, gains=gains_int, duplicates="deduplicate"
+)
+ndcg_p: float = tors.ndcg_at_k([1, 1, 3], relevant_ids, k=3, duplicates=dup_policy)
 recall_v: float = tors.recall_at_k(ranked_ids, relevant_ids, 2)
+recall_p: float = tors.recall_at_k([9, 9, 1], relevant_ids, 2, duplicates=dup_policy)
 precision_v: float = tors.precision_at_k(ranked_ids, relevant_frozen, 2)
+precision_p: float = tors.precision_at_k([1, 1, 3], relevant_frozen, 2, duplicates=dup_policy)
 mrr_v: float = tors.mrr(ranked_ids, relevant_ids)
+mrr_p: float = tors.mrr([9, 9, 1], relevant_ids, duplicates=dup_policy)
 assert 0.0 < ndcg_f <= 1.0
 assert 0.0 < ndcg_i <= 1.0
+assert 0.0 < ndcg_p <= 1.0
 assert recall_v == 0.5
+assert recall_p == 0.0
 assert precision_v == 0.5
+assert precision_p == 0.5
 assert mrr_v == 1.0
+assert mrr_p == 1.0 / 3.0
 
 
 async def _consume_fusion_aio() -> tuple[list[tuple[int, float]], list[tuple[str, float]], float]:
     aio_ints: list[tuple[int, float]] = await tors.aio.rank_fuse(int_rankings)
     aio_strs: list[tuple[str, float]] = await tors.aio.score_fuse(str_scored)
     aio_ndcg: float = await tors.aio.ndcg_at_k(ranked_ids, relevant_ids, gains=gains_float)
+    aio_ndcg_p: float = await tors.aio.ndcg_at_k(
+        [1, 1, 3], relevant_ids, k=3, duplicates=dup_policy
+    )
     aio_recall: float = await tors.aio.recall_at_k(ranked_ids, relevant_ids, 2)
+    aio_recall_p: float = await tors.aio.recall_at_k(
+        [9, 9, 1], relevant_ids, 2, duplicates=dup_policy
+    )
     aio_precision: float = await tors.aio.precision_at_k(ranked_ids, relevant_frozen, 2)
+    aio_precision_p: float = await tors.aio.precision_at_k(
+        [1, 1, 3], relevant_frozen, 2, duplicates=dup_policy
+    )
     aio_mrr: float = await tors.aio.mrr(ranked_ids, relevant_ids)
+    aio_mrr_p: float = await tors.aio.mrr([9, 9, 1], relevant_ids, duplicates=dup_policy)
     assert aio_recall == recall_v and aio_precision == precision_v and aio_mrr == mrr_v
+    assert (
+        aio_ndcg_p == ndcg_p
+        and aio_recall_p == recall_p
+        and aio_precision_p == precision_p
+        and aio_mrr_p == mrr_p
+    )
     return aio_ints, aio_strs, aio_ndcg
 
 

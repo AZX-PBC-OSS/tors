@@ -16,6 +16,7 @@ from tors import (
     ChunkQuality,
     CompiledLemmaDict,
     DedupResult,
+    DuplicatePolicy,
     FoldedText,
     GroundingReport,
     GroundingResult,
@@ -307,20 +308,27 @@ async def ndcg_at_k[T: Hashable](
     *,
     k: int | None = None,
     gains: dict[T, float] | dict[T, int] | None = None,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 async def mrr[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 async def recall_at_k[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
     k: int,
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 async def precision_at_k[T: Hashable](
     ranked: list[T],
     relevant: set[T] | frozenset[T],
     k: int,
+    *,
+    duplicates: DuplicatePolicy = "deduplicate",
 ) -> float: ...
 async def score_fuse[T: Hashable](
     scored_lists: list[list[tuple[T, float]]],

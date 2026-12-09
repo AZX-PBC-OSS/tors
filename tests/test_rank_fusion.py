@@ -410,8 +410,8 @@ class TestRankFuseWeightsEdgeCases:
         assert all(0.0 < s < 1e-305 for _, s in fused)
 
     def test_a_doc_whose_votes_underflow_still_appears(self) -> None:
-        # The P1 pin, green (the core emits on the vote-existence
-        # signal, not score positivity): a legal weight whose EVERY vote
+        # The core emits on the vote-existence signal, not score
+        # positivity: a legal weight whose EVERY vote
         # underflows to 0.0 (5e-324, the smallest subnormal, at k=60:
         # 5e-324/61 rounds to 0.0) no longer drops the doc -- the
         # documented contract (one (id, score) pair per distinct id
@@ -1154,9 +1154,9 @@ class TestNdcgUnitIntervalHunt:
 
 class TestNdcgArgumentDiscipline:
     def test_non_numeric_gain_raises_type_error(self) -> None:
-        # The IMPL's answer is TypeError (pyo3's extract failure). NOTE:
-        # docs/api.md and the docstring claim ValueError for a
-        # "non-numeric gains value"; a doc/impl drift, reported as P2.
+        # The IMPL's answer is TypeError (pyo3's extract failure), the
+        # docs' own type split (a non-numeric gains value is a wrong
+        # TYPE, not an out-of-range NUMERIC).
         with pytest.raises(TypeError):
             ndcg_at_k(["a"], set(), gains={"a": "high"})  # type: ignore[dict-item]
 
@@ -1196,8 +1196,7 @@ class TestMetricDedupSemantics:
     """The dedup-first contract deliberately diverges from the textbook
     `ranked[:k]` formulas when `ranked` contains repeats, pinned here
     as the DOCUMENTED behavior (docs/api.md: a repeat is a malformed
-    ranking, counted once at its first occurrence), with the divergence
-    reported in the findings as a P2 surprise."""
+    ranking, counted once at its first occurrence)."""
 
     def test_recall_counts_a_duplicate_ranking_more_generously_than_trec(self) -> None:
         # trec_eval's ranked[:2] = [a, a] finds 1 distinct relevant doc:
@@ -1356,6 +1355,30 @@ class TestAioTwins:
             )
             assert await tors.aio.precision_at_k(ranked, relevant, 2) == precision_at_k(
                 ranked, relevant, 2
+            )
+            dup_ranked = ["x", "x", "a", "a", "b"]
+            dup_relevant = {"a", "b"}
+            assert await tors.aio.mrr(
+                dup_ranked, dup_relevant, duplicates="preserve_positions"
+            ) == mrr(dup_ranked, dup_relevant, duplicates="preserve_positions")
+            assert await tors.aio.recall_at_k(
+                dup_ranked, dup_relevant, 3, duplicates="preserve_positions"
+            ) == recall_at_k(dup_ranked, dup_relevant, 3, duplicates="preserve_positions")
+            assert await tors.aio.precision_at_k(
+                dup_ranked, dup_relevant, 4, duplicates="preserve_positions"
+            ) == precision_at_k(dup_ranked, dup_relevant, 4, duplicates="preserve_positions")
+            assert await tors.aio.ndcg_at_k(
+                dup_ranked,
+                dup_relevant,
+                k=5,
+                gains={"a": 2.0, "b": 1.0},
+                duplicates="preserve_positions",
+            ) == ndcg_at_k(
+                dup_ranked,
+                dup_relevant,
+                k=5,
+                gains={"a": 2.0, "b": 1.0},
+                duplicates="preserve_positions",
             )
 
         asyncio.run(run())
@@ -1598,8 +1621,7 @@ class TestSaturationMonotonicity:
         # is NOT bounded near the true value the way the 1.0 branch's
         # "over-report" framing suggests: it spans the whole interval.
         # Pinned as the documented answer (api.md's own branch, and the
-        # crate's own finite-dcg/infinite-ideal unit test); the finding
-        # is the docs' one-sided error framing, not this number.
+        # crate's own finite-dcg/infinite-ideal unit test).
         a = 1.75e308
         # B: the smallest float whose discounted addition to a overflows.
         b_big = float((Fraction(_MAX_F64) - Fraction(a)) * _LOG2_3)
@@ -1690,9 +1712,7 @@ class TestFloatNoiseOracle:
     def test_bool_gains_are_refused_not_laundered(self) -> None:
         # The house bool-reject convention (the extract_signature
         # pattern): True/False are not numbers here, so a bool gain
-        # raises TypeError instead of laundering to 1.0/0.0. The old
-        # laundering was flagged FINDING (P2) as undocumented behavior;
-        # fixed to the convention rather than documented.
+        # raises TypeError instead of laundering to 1.0/0.0.
         with pytest.raises(TypeError, match="gains values must be numbers, not bool"):
             ndcg_at_k(["a", "b"], set(), gains={"a": True, "b": False})
         with pytest.raises(TypeError, match="gains values must be numbers, not bool"):
@@ -1737,8 +1757,7 @@ class TestRankFuseIdEqualityTraps:
 
     def test_bool_k_launders_to_one(self) -> None:
         # k=True is an int subclass and launders to k=1 everywhere k is
-        # accepted. FINDING (P2): undocumented laundering; pinned so it
-        # cannot drift silently either way.
+        # accepted; pinned so it cannot drift silently either way.
         assert rank_fuse([["a", "b"]], k=True) == rank_fuse([["a", "b"]], k=1)
         assert recall_at_k(["a", "b"], {"a"}, k=True) == recall_at_k(["a", "b"], {"a"}, 1)
         assert precision_at_k(["a", "b"], {"a"}, k=True) == precision_at_k(
@@ -2077,3 +2096,269 @@ class TestApiMdNumbersRecomputed:
         ranked = ["cat-a", "dog-b", "bird-c", "fish-d"]
         s = ndcg_at_k(ranked, {"cat-a", "bird-c", "whale-e"}, gains={"cat-a": 3.0, "bird-c": 1.0})
         assert 0.0 <= s <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 7. Duplicate policies: deduplicate vs preserve_positions
+# ---------------------------------------------------------------------------
+
+
+def _replace_repeats_with_sentinels(ranked: list[object]) -> list[object]:
+    """Replace every repeat occurrence in ``ranked`` with a fresh unique
+    sentinel object not equal to any caller id."""
+    seen: set[object] = set()
+    out: list[object] = []
+    for item in ranked:
+        if item in seen:
+            out.append(object())
+        else:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+class TestMetricDuplicatePolicies:
+    def test_exact_preserve_positions_vectors(self) -> None:
+        assert mrr(["x", "x", "a"], {"a"}, duplicates="preserve_positions") == pytest.approx(1 / 3)
+        assert recall_at_k(["x", "x", "a"], {"a"}, 2, duplicates="preserve_positions") == 0.0
+        assert (
+            precision_at_k(["a", "a", "b"], {"a", "b"}, 2, duplicates="preserve_positions") == 0.5
+        )
+        # Short-run denominator is min(k, len(ranked)) = 2, not unique length 1.
+        assert precision_at_k(["a", "a"], {"a"}, 10, duplicates="preserve_positions") == 0.5
+        assert ndcg_at_k(
+            ["a", "a", "b"],
+            {"a", "b"},
+            k=3,
+            gains={"a": 2, "b": 1},
+            duplicates="preserve_positions",
+        ) == pytest.approx(2.5 / (2.0 + 1.0 / math.log2(3)))
+        # Clamps K = min(k, len(ranked)) = 2 using the unique ideal pool.
+        assert ndcg_at_k(
+            ["a", "a"], {"a", "b"}, k=2, duplicates="preserve_positions"
+        ) == pytest.approx(1.0 / (1.0 + 1.0 / math.log2(3)))
+        # Duplicate slot has gain 0, only 1 relevant doc exists.
+        assert ndcg_at_k(["a", "a"], {"a"}, k=2, duplicates="preserve_positions") == 1.0
+
+    def test_ndcg_k_none_equals_k_len_under_preserve_positions(self) -> None:
+        ranked = ["a", "a", "x", "b", "a"]
+        relevant = {"a", "b", "c"}
+        gains = {"a": 3.0, "b": 1.0, "c": 2.0}
+        assert ndcg_at_k(ranked, relevant, duplicates="preserve_positions") == ndcg_at_k(
+            ranked, relevant, k=len(ranked), duplicates="preserve_positions"
+        )
+        assert ndcg_at_k(
+            ranked, relevant, gains=gains, duplicates="preserve_positions"
+        ) == ndcg_at_k(
+            ranked, relevant, k=len(ranked), gains=gains, duplicates="preserve_positions"
+        )
+
+    def test_non_str_hashable_ids_and_numeric_bool_aliasing(self) -> None:
+        # Generic Hashable IDs: ints and tuples.
+        assert mrr([9, 9, 1], {1}, duplicates="preserve_positions") == pytest.approx(1 / 3)
+        assert recall_at_k(
+            [("k", 0), ("k", 0), ("k", 1)], {("k", 1)}, 2, duplicates="preserve_positions"
+        ) == 0.0
+        assert (
+            precision_at_k(
+                [("k", 1), ("k", 1), ("k", 2)],
+                {("k", 1), ("k", 2)},
+                2,
+                duplicates="preserve_positions",
+            )
+            == 0.5
+        )
+        assert ndcg_at_k(
+            [10, 10, 20],
+            {10, 20},
+            k=3,
+            gains={10: 2, 20: 1},
+            duplicates="preserve_positions",
+        ) == pytest.approx(2.5 / (2.0 + 1.0 / math.log2(3)))
+
+        # Python Hashable equality: 1 == True == 1.0 are aliases of one id.
+        assert precision_at_k([1, True, 1.0], {1}, 3, duplicates="preserve_positions") == (
+            pytest.approx(1 / 3)
+        )
+        assert recall_at_k([1, True, 1.0, 2], {1, 2}, 3, duplicates="preserve_positions") == 0.5
+        assert mrr([0, False, 0.0, 1], {True}, duplicates="preserve_positions") == pytest.approx(
+            1 / 4
+        )
+        assert ndcg_at_k(
+            [1, True, 1.0, 2],
+            {1, 2},
+            k=4,
+            gains={1: 2.0, 2: 1.0},
+            duplicates="preserve_positions",
+        ) == pytest.approx((2.0 + 1.0 / math.log2(5)) / (2.0 + 1.0 / math.log2(3)))
+
+    def test_duplicates_validation_precedes_ranking_and_gains_walks(self) -> None:
+        for ranked, relevant in [([], set()), ([{"un": "hashable"}], {"a"})]:
+            with pytest.raises(ValueError, match="deduplicate.*preserve_positions"):
+                mrr(ranked, relevant, duplicates="invalid")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="deduplicate.*preserve_positions"):
+                recall_at_k(ranked, relevant, 1, duplicates="invalid")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="deduplicate.*preserve_positions"):
+                precision_at_k(ranked, relevant, 1, duplicates="invalid")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="deduplicate.*preserve_positions"):
+                ndcg_at_k(
+                    ranked,
+                    relevant,
+                    gains={"a": -1.0},
+                    duplicates="invalid",  # type: ignore[arg-type]
+                )
+
+        for bad_type in (None, 123, True, b"deduplicate"):
+            for ranked, relevant in [([], set()), ([{"un": "hashable"}], {"a"})]:
+                # The extraction message distinguishes policy rejection from the
+                # unhashable ranked id, which would otherwise satisfy TypeError too.
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
+                    mrr(ranked, relevant, duplicates=bad_type)  # type: ignore[arg-type]
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
+                    recall_at_k(ranked, relevant, 1, duplicates=bad_type)  # type: ignore[arg-type]
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
+                    precision_at_k(ranked, relevant, 1, duplicates=bad_type)  # type: ignore[arg-type]
+                with pytest.raises(TypeError, match="not an instance of 'str'"):
+                    ndcg_at_k(ranked, relevant, duplicates=bad_type)  # type: ignore[arg-type]
+
+    def test_duplicates_is_keyword_only_and_absent_from_fusion_functions(self) -> None:
+        with pytest.raises(TypeError):
+            mrr(["a"], {"a"}, "preserve_positions")  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            recall_at_k(["a"], {"a"}, 1, "preserve_positions")  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            precision_at_k(["a"], {"a"}, 1, "preserve_positions")  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            ndcg_at_k(["a"], {"a"}, 1)  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            ndcg_at_k(["a"], {"a"}, 1, None, "preserve_positions")  # type: ignore[misc]
+        # PyO3 rejects every positional call past `relevant` (2 positional
+        # arguments), so neither arity check above isolates `duplicates`
+        # from `k`/`gains`; the signature kind pin does, on all four metrics.
+        for fn in (mrr, recall_at_k, precision_at_k, ndcg_at_k):
+            assert (
+                inspect.signature(fn).parameters["duplicates"].kind
+                is inspect.Parameter.KEYWORD_ONLY
+            )
+        assert "duplicates" not in inspect.signature(rank_fuse).parameters
+        assert "duplicates" not in inspect.signature(tors.score_fuse).parameters
+
+    def test_existing_error_contracts_hold_under_preserve_positions(self) -> None:
+        # k <= 0
+        for bad_k in (0, -1):
+            with pytest.raises(ValueError, match="k must be >= 1"):
+                recall_at_k(["a"], {"a"}, bad_k, duplicates="preserve_positions")
+            with pytest.raises(ValueError, match="k must be >= 1"):
+                precision_at_k(["a"], {"a"}, bad_k, duplicates="preserve_positions")
+            with pytest.raises(ValueError, match="k must be >= 1"):
+                ndcg_at_k(["a"], {"a"}, k=bad_k, duplicates="preserve_positions")
+
+        # Bad gains values
+        for bad_gain in (-0.5, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="gains values must be finite and >= 0"):
+                ndcg_at_k(
+                    ["a", "a"], set(), gains={"a": bad_gain}, duplicates="preserve_positions"
+                )
+        with pytest.raises(TypeError, match="gains values must be numbers, not bool"):
+            ndcg_at_k(["a", "a"], set(), gains={"a": True}, duplicates="preserve_positions")
+
+        # Unhashable ID past k: walk never short-circuits at k.
+        bad_ranked: list[object] = ["a", "a", {"un": "hashable"}]
+        with pytest.raises(TypeError, match="unhashable"):
+            mrr(bad_ranked, {"a"}, duplicates="preserve_positions")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="unhashable"):
+            recall_at_k(bad_ranked, {"a"}, 1, duplicates="preserve_positions")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="unhashable"):
+            precision_at_k(bad_ranked, {"a"}, 1, duplicates="preserve_positions")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="unhashable"):
+            ndcg_at_k(bad_ranked, {"a"}, k=1, duplicates="preserve_positions")  # type: ignore[arg-type]
+
+    @given(
+        ranked=st.lists(st.sampled_from(["a", "b", "c", "d", "e"]), max_size=12),
+        relevant=st.sets(st.sampled_from(["a", "b", "c", "d", "e", "f"]), max_size=6),
+        k=st.integers(1, 15),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_preserve_positions_never_exceeds_deduplicate(
+        self, ranked: list[str], relevant: set[str], k: int
+    ) -> None:
+        gains = {d: float(idx + 1) for idx, d in enumerate(sorted(relevant))}
+        assert mrr(ranked, relevant, duplicates="preserve_positions") <= mrr(
+            ranked, relevant, duplicates="deduplicate"
+        )
+        assert recall_at_k(ranked, relevant, k, duplicates="preserve_positions") <= recall_at_k(
+            ranked, relevant, k, duplicates="deduplicate"
+        )
+        assert precision_at_k(
+            ranked, relevant, k, duplicates="preserve_positions"
+        ) <= precision_at_k(ranked, relevant, k, duplicates="deduplicate")
+        assert ndcg_at_k(ranked, relevant, k=k, duplicates="preserve_positions") <= ndcg_at_k(
+            ranked, relevant, k=k, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(ranked, relevant, duplicates="preserve_positions") <= ndcg_at_k(
+            ranked, relevant, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(
+            ranked, relevant, k=k, gains=gains, duplicates="preserve_positions"
+        ) <= ndcg_at_k(ranked, relevant, k=k, gains=gains, duplicates="deduplicate")
+
+    @given(
+        ranked=st.lists(_IDS, max_size=12, unique=True),
+        relevant=st.sets(_IDS, max_size=6),
+        k=st.integers(1, 15),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_duplicate_free_rankings_are_bitwise_identical_across_policies(
+        self, ranked: list[str], relevant: set[str], k: int
+    ) -> None:
+        rel = relevant | set(ranked[:2])
+        gains = {d: float(idx + 1) for idx, d in enumerate(sorted(rel))}
+        assert mrr(ranked, rel, duplicates="preserve_positions") == mrr(
+            ranked, rel, duplicates="deduplicate"
+        )
+        assert recall_at_k(ranked, rel, k, duplicates="preserve_positions") == recall_at_k(
+            ranked, rel, k, duplicates="deduplicate"
+        )
+        assert precision_at_k(ranked, rel, k, duplicates="preserve_positions") == precision_at_k(
+            ranked, rel, k, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(ranked, rel, k=k, duplicates="preserve_positions") == ndcg_at_k(
+            ranked, rel, k=k, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(ranked, rel, duplicates="preserve_positions") == ndcg_at_k(
+            ranked, rel, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(
+            ranked, rel, k=k, gains=gains, duplicates="preserve_positions"
+        ) == ndcg_at_k(ranked, rel, k=k, gains=gains, duplicates="deduplicate")
+
+    @given(
+        ranked=st.lists(st.sampled_from(["a", "b", "c", "d", "e"]), max_size=12),
+        relevant=st.sets(st.sampled_from(["a", "b", "c", "d", "e", "f"]), max_size=6),
+        k=st.integers(1, 15),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_preserve_positions_equals_sentinel_replacement_under_deduplicate(
+        self, ranked: list[str], relevant: set[str], k: int
+    ) -> None:
+        sentinel_ranked = _replace_repeats_with_sentinels(list(ranked))
+        rel_obj: set[object] = set(relevant)
+        gains: dict[object, float] = {d: float(idx + 1) for idx, d in enumerate(sorted(relevant))}
+        assert mrr(ranked, relevant, duplicates="preserve_positions") == mrr(
+            sentinel_ranked, rel_obj, duplicates="deduplicate"
+        )
+        assert recall_at_k(ranked, relevant, k, duplicates="preserve_positions") == recall_at_k(
+            sentinel_ranked, rel_obj, k, duplicates="deduplicate"
+        )
+        assert precision_at_k(
+            ranked, relevant, k, duplicates="preserve_positions"
+        ) == precision_at_k(sentinel_ranked, rel_obj, k, duplicates="deduplicate")
+        assert ndcg_at_k(ranked, relevant, k=k, duplicates="preserve_positions") == ndcg_at_k(
+            sentinel_ranked, rel_obj, k=k, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(ranked, relevant, duplicates="preserve_positions") == ndcg_at_k(
+            sentinel_ranked, rel_obj, duplicates="deduplicate"
+        )
+        assert ndcg_at_k(
+            ranked, relevant, k=k, gains=gains, duplicates="preserve_positions"
+        ) == ndcg_at_k(sentinel_ranked, rel_obj, k=k, gains=gains, duplicates="deduplicate")
