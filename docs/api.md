@@ -3456,8 +3456,8 @@ class CompiledKeyMatcher:
 ```
 
 The WFA/Cennan shape: given one metadata key path, is it sensitive — and
-which configured rule matched? Keys are matched ASCII-case-insensitively
-by default, in one of three modes:
+which configured rule matched? Keys (and any ASCII letters in `separators`)
+are matched ASCII-case-insensitively by default, in one of three modes:
 
 - `"exact"` — the whole key equals an entry;
 - `"segment"` (default) — an entry occurs bounded by the start/end of the
@@ -3480,7 +3480,8 @@ where `separators=""` alone stays refused.
 
 `separator_equivalence` (default `False`) treats every `separators` byte as
 the first one, so a registered `api_key` matches `x-api-key`, `x.api.key`,
-`x_api_key`, and mixed spellings such as `a.b-c`. It is a positional 1-to-1
+`x_api_key`, and mixed spellings such as `x.api-key` and `x-api.key`. It is a
+positional 1-to-1
 fold, never a collapse: `apikey` and `api__key` still miss, a
 separator-edged entry such as `_api_` does not match `api`, and an empty
 segment (`a..b`) does not satisfy `a_b`. Both flags are refused outside

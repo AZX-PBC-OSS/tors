@@ -796,15 +796,20 @@ struct KeyMatcherSpec {
 }
 
 fn default_key_mode() -> String {
-    "segment".to_owned()
+    match KeyMatcherOptions::default().mode {
+        KeyMode::Exact => "exact",
+        KeyMode::Segment => "segment",
+        KeyMode::Substring => "substring",
+    }
+    .to_owned()
 }
 
 fn default_separators() -> String {
-    "._-".to_owned()
+    KeyMatcherOptions::default().separators
 }
 
 fn default_true() -> bool {
-    true
+    KeyMatcherOptions::default().case_insensitive
 }
 
 /// A compiled sensitive-key matcher over metadata key paths.
@@ -825,16 +830,16 @@ impl KeyMatcher {
             &KeyMode::NAMES,
             ErrorCode::InvalidRule,
         )?;
+        let mut options = KeyMatcherOptions::default();
+        options.mode = mode;
+        options.separators = spec.separators;
+        options.case_insensitive = spec.case_insensitive;
+        options.split_camel_case = spec.split_camel_case;
+        options.separator_equivalence = spec.separator_equivalence;
         let compiled = CompiledKeyMatcher::compile_with_options(
             spec.keys,
             spec.exact_keys.unwrap_or_default(),
-            KeyMatcherOptions {
-                mode,
-                separators: spec.separators,
-                case_insensitive: spec.case_insensitive,
-                split_camel_case: spec.split_camel_case,
-                separator_equivalence: spec.separator_equivalence,
-            },
+            options,
         )
         .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
         Ok(Self(compiled))

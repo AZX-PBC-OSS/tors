@@ -3304,14 +3304,33 @@ def test_key_matcher_composes_camel_and_separator_equivalence() -> None:
 
 
 def test_key_matcher_camel_pass_does_not_match_a_synthetic_separator_as_a_letter() -> None:
-    matcher = tors.CompiledKeyMatcher(
-        ["apizkey", "other_key"],
+    case_sensitive = tors.CompiledKeyMatcher(
+        ["ApizKey", "Other_Key"],
         separators="Z_",
+        case_insensitive=False,
         split_camel_case=True,
         separator_equivalence=True,
     )
-    assert matcher.matching_key("xOtherKey") == "other_key"
-    assert matcher.matching_key("xApiKey") is None
+    assert case_sensitive.matching_key("xOtherKey") == "Other_Key"
+    assert case_sensitive.matching_key("xApiKey") is None
+
+    case_insensitive = tors.CompiledKeyMatcher(
+        ["apizkey"],
+        separators="Z_",
+        case_insensitive=True,
+        split_camel_case=True,
+        separator_equivalence=True,
+    )
+    assert case_insensitive.matching_key("xApiKey") == "apizkey"
+
+    non_separator = tors.CompiledKeyMatcher(
+        ["apiqkey"],
+        separators="Z_",
+        case_insensitive=True,
+        split_camel_case=True,
+        separator_equivalence=True,
+    )
+    assert non_separator.matching_key("xApiKey") is None
 
 
 def test_key_matcher_refuses_invalid_segmentation_options() -> None:

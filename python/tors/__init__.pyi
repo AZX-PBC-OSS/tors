@@ -822,7 +822,9 @@ class CompiledRedactor:
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
-    (``http.request.header.authorization``), immutable and shareable. ``key``
+    (``http.request.header.authorization``), immutable and shareable. Keys
+    (and any ASCII letters in ``separators``) are matched
+    ASCII-case-insensitively by default (``case_insensitive=True``). ``key``
     is total over any ``str``: a lone surrogate is neutralized 1:1 to
     ``U+FFFD`` before matching, and it is never a separator, so it cannot
     close a ``token`` segment.

@@ -31,11 +31,12 @@
 //! * `CompiledKeyMatcher` is driven from fuzzed option combinations
 //!   (`compile_with_options`: arbitrary keys/exact keys/separators/mode/
 //!   `case_insensitive`, both segmentation flags, and query strings including
-//!   over-128-byte and non-ASCII inputs). Every compiled matcher is panic-free
-//!   with `is_sensitive` exactly `matching_key(...).is_some()`, a returned
-//!   key is one of the registered spellings, every refusal carries a
-//!   message, and with both segmentation flags off the `compile` wrapper is
-//!   indistinguishable from `compile_with_options` over the same inputs.
+//!   over-128-byte and non-ASCII inputs). Every compiled matcher is panic-free,
+//!   every refusal carries a message, with both segmentation flags off the
+//!   `compile` wrapper agrees with `compile_with_options`, any returned key is
+//!   one of the registered spellings, every registered entry in `keys` and
+//!   `exact_keys` matches itself, and every entry in `exact_keys` resolves
+//!   specifically to a spelling in `exact_keys` (exact-key precedence).
 //!
 //! Two fixed cells run each iteration as well: the checked `max_spans` budget
 //! (the exact count succeeds, one below it errors — never a silent truncation)
@@ -560,10 +561,10 @@ fn check_idempotence() {
     }
 }
 
-/// `CompiledKeyMatcher` under fuzzed option combinations: the boolean
-/// spellings agree, a matched key is one of the registered spellings, and
-/// with both segmentation flags off `compile` behaves exactly like
-/// `compile_with_options`.
+/// `CompiledKeyMatcher` under fuzzed option combinations: every registered key
+/// matches itself, `exact_keys` take precedence over `keys`, any returned key
+/// is a registered spelling, and with both segmentation flags off `compile`
+/// agrees with `compile_with_options`.
 fn check_key_matcher(case: &KeyMatcherCase) {
     let base = seed(&case.key_seed, "password").to_owned();
     // A registered spelling for every segmentation the flags can open up: a
@@ -592,21 +593,20 @@ fn check_key_matcher(case: &KeyMatcherCase) {
     let requires_a_separator =
         case.separator_equivalence || (mode == KeyMode::Segment && !case.split_camel_case);
     let separators = ascii_separators(&case.separator_seed, requires_a_separator);
-    let options = KeyMatcherOptions {
-        mode,
-        separators: separators.clone(),
-        case_insensitive: case.case_insensitive,
-        split_camel_case: case.split_camel_case,
-        separator_equivalence: case.separator_equivalence,
-    };
+    let mut options = KeyMatcherOptions::default();
+    options.mode = mode;
+    options.separators = separators.clone();
+    options.case_insensitive = case.case_insensitive;
+    options.split_camel_case = case.split_camel_case;
+    options.separator_equivalence = case.separator_equivalence;
 
     // The queries cover the shapes each feature claims to handle: the
-    // registered spellings themselves, case-swapped and separator-swapped
-    // variants, camelCase framings, doubled separators, a > 128-byte query,
-    // and a non-ASCII one. Panic-freedom is the target's base contract: any
-    // panic below fails the run.
+    // registered spellings themselves (including exact_keys), case-swapped and
+    // separator-swapped variants, camelCase framings, doubled separators, a
+    // > 128-byte query, and a non-ASCII one. Panic-freedom is the target's base
+    // contract: any panic below fails the run.
     let capitalized = capitalize_first(&base);
-    let queries = [
+    let mut queries = vec![
         case.query_seed.clone(),
         String::new(),
         base.clone(),
@@ -621,6 +621,10 @@ fn check_key_matcher(case: &KeyMatcherCase) {
         format!("{}\u{e9}", base),
         format!("{base}_{}", "y".repeat(160)),
     ];
+    if let Some(exact) = exact_keys.first() {
+        queries.push(exact.clone());
+        queries.push(exact.to_ascii_uppercase());
+    }
 
     let compiled =
         CompiledKeyMatcher::compile_with_options(keys.clone(), exact_keys.clone(), options.clone());
@@ -629,14 +633,11 @@ fn check_key_matcher(case: &KeyMatcherCase) {
     // including when another option makes the matching lane refuse. A non-ASCII
     // alphabet, or an empty one where the configuration requires a separator,
     // is a legal refusal with a non-empty message.
-    if let Err(err) = CompiledKeyMatcher::compile_with_options(
-        keys.clone(),
-        exact_keys.clone(),
-        KeyMatcherOptions {
-            separators: case.separator_seed.clone(),
-            ..options.clone()
-        },
-    ) {
+    let mut raw_options = options.clone();
+    raw_options.separators = case.separator_seed.clone();
+    if let Err(err) =
+        CompiledKeyMatcher::compile_with_options(keys.clone(), exact_keys.clone(), raw_options)
+    {
         assert!(
             !err.message().is_empty(),
             "a raw-separator compile refusal carried an empty message"
@@ -682,6 +683,28 @@ fn check_key_matcher(case: &KeyMatcherCase) {
             return;
         }
     };
+    for registered in keys.iter().chain(exact_keys.iter()) {
+        let matched = compiled.matching_key(registered);
+        assert!(
+            compiled.is_sensitive(registered),
+            "registered key {registered:?} was not marked sensitive"
+        );
+        let pattern =
+            matched.unwrap_or_else(|| panic!("registered key {registered:?} did not match itself"));
+        assert!(
+            keys.iter().chain(exact_keys.iter()).any(|r| r == pattern),
+            "self-query on {registered:?} returned {pattern:?}, which is not a registered spelling"
+        );
+    }
+    for exact in &exact_keys {
+        let pattern = compiled
+            .matching_key(exact)
+            .unwrap_or_else(|| panic!("registered exact key {exact:?} did not match itself"));
+        assert!(
+            exact_keys.iter().any(|r| r == pattern),
+            "exact key {exact:?} resolved to {pattern:?}, outside exact_keys"
+        );
+    }
     for key in &queries {
         let matched = compiled.matching_key(key);
         assert_eq!(

@@ -1325,24 +1325,32 @@ class TestKeyMatcherScaling:
         )
 
     @pytest.mark.timing
-    def test_key_matcher_matching_does_not_scale_with_the_registered_key_count(self) -> None:
-        """One compiled automaton, so a call walks the key it is given and
-        never the registration list: 64x more registered keys must not cost
-        more per call. This is the cell that pins what the Aho-Corasick build
-        replaced -- a per-key `memmem` walk grew the per-call cost with the key
-        count (64x here), where the automaton measures 1.04-1.07x for 64 ->
-        4,096 keys over a realistic 30-byte metadata key path with both
-        options on (13.0ms -> 13.7ms per 50,000 calls, three samples; the
-        residual is the larger automaton's cache footprint).
+    @pytest.mark.parametrize("axis", ["keys", "exact_keys"])
+    def test_key_matcher_matching_does_not_scale_with_the_registered_key_count(
+        self, axis: str
+    ) -> None:
+        """One compiled automaton plus a sorted exact-key index, so a call
+        walks the key it is given and never linearly scans either registration
+        list: 64x more registered entries in `keys` or `exact_keys` must not
+        cost linearly more per call.
 
-        The gate is 2.0x, ~30x below the rescan class it must fail on. Walls
-        are per 50,000-call batches so the Python call overhead is the same on
-        both sides and the ratio measures the per-call path, not the loop."""
+        The gate is 2.0x, well below the linear-rescan class it must fail on.
+        Walls are per 50,000-call batches so the Python call overhead is the
+        same on both sides and the ratio measures the per-call path, not the
+        loop."""
 
         def build(count: int) -> tors.CompiledKeyMatcher:
-            keys = ["api_key", *[f"filler{index}_value" for index in range(count - 1)]]
+            if axis == "keys":
+                keys = ["api_key", *[f"filler{index}_value" for index in range(count - 1)]]
+                exact_keys: list[str] = []
+            else:
+                keys = ["api_key"]
+                exact_keys = [f"exact{index}_value" for index in range(count - 1)]
             return tors.CompiledKeyMatcher(
-                keys, split_camel_case=True, separator_equivalence=True
+                keys,
+                exact_keys=exact_keys,
+                split_camel_case=True,
+                separator_equivalence=True,
             )
 
         text = "http.request.headers.xApiKey"
@@ -1360,13 +1368,12 @@ class TestKeyMatcherScaling:
         def check(walls: tuple[float, float]) -> None:
             small_ms, large_ms = walls
             assert large_ms < 2.0 * small_ms, (
-                f"64 registered keys cost {small_ms:.2f}ms per 50,000 calls and "
+                f"64 registered {axis} cost {small_ms:.2f}ms per 50,000 calls and "
                 f"4,096 cost {large_ms:.2f}ms ({large_ms / small_ms:.2f}x): the "
-                "per-call path grew with the key count, which is the per-key "
-                "rescan the compiled automaton replaced"
+                "per-call path grew with the key count"
             )
 
-        first_clean(measure, check, samples=3, label="the key-count ratio")
+        first_clean(measure, check, samples=3, label=f"the {axis}-count ratio")
 
     @pytest.mark.timing
     def test_key_matcher_canonical_duplicates_do_not_restore_per_key_rescan(self) -> None:

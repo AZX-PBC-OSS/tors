@@ -330,9 +330,11 @@ above; absent means `"ascii_printable"`.
 
 `CompiledKeyMatcher` decides whether a metadata key names something sensitive —
 the question a telemetry pipeline answers per attribute before it scrubs the
-value. `matchMode` is `"segment"` by default: a key matches one
-separator-delimited segment of the path, so `tokenizer.version` stays clear
-while `http.request.header.token` fires:
+value. Keys (and any ASCII letters in `separators`) are matched
+ASCII-case-insensitively by default (`caseInsensitive: true`, or
+`case_insensitive: true` in JSON). `matchMode` is `"segment"` by default: a
+key matches one separator-delimited segment of the path, so
+`tokenizer.version` stays clear while `http.request.header.token` fires:
 
 ```ts
 import { CompiledKeyMatcher } from "@azx-pbc/tors";
