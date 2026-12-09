@@ -2974,6 +2974,9 @@ class CompiledRedactor:
         default_replace: str | Mapping[str, Any] | None = None,
         salt: str | None = None,
         max_spans: int | None = None,
+        max_input_chars: int | None = None,
+        on_limit_exceeded: Literal["throw", "redact"] = "throw",
+        overflow_replacement: str | None = None,
     ) -> None: ...
     def __len__(self) -> int: ...
     def scrub(self, text: str) -> str: ...
@@ -2998,6 +3001,15 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> bool: ...
+    def find_spans_folded(
+        self,
+        text: str,
+        *,
+        mode: FoldMode = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+        resolve_overlaps: bool = True,
+    ) -> list[dict[str, Any]]: ...
 ```
 
 A declarative redaction spec compiled once, scanned in strict O(n). This
@@ -3027,8 +3039,26 @@ contract (see [Replacements](#replacements)): `None` resolves to the
 frozen domain-separation constant
 `REDACTOR_DEFAULT_SALT = "tors/compiled_redactor/v1"`, `""` selects
 unsalted digests, and any other string is used literally. `max_spans` is
-the runtime redaction budget: past it the scan raises `ValueError`
-rather than silently truncating.
+the runtime redaction budget: under the default `"throw"` policy, past it
+the scan raises `ValueError` rather than silently truncating.
+
+`max_input_chars` caps the Unicode scalar values one scan accepts, counted
+as a Python character count: a lone surrogate and an astral scalar each count
+one. It is checked before the scan runs, so a rule-free redactor enforces it
+too, and it bounds input size independently of `max_spans` and any replacement
+expansion. `on_limit_exceeded` selects what a scan past a
+limit answers. The default `"throw"` raises `ValueError`; `"redact"` answers
+fail-closed: `scrub`/`scrub_folded` return `overflow_replacement`,
+`contains`/`contains_folded` return `True`, while `find_spans`,
+`find_spans_folded`, and `scrub_report` still raise, because a report that
+could not be completed must never look clean. `overflow_replacement`
+defaults to `"***"`, never derived from `default_replace`; because `"***"` is
+also the default rule replacement, configure a distinct marker (for example
+`"[too long]"`) if callers need to distinguish overflow from a normal
+redaction. Configuring `overflow_replacement`
+with `on_limit_exceeded="throw"` is refused, and the policy never swallows a
+bad argument (an unknown `mode`, `fold_fullstop` without an NFKC mode, or a
+bad `max_chars` still refuses first).
 
 Handles are immutable, `Send + Sync`, and hold no data from the text
 they have seen, so one compiled spec is shared across threads and calls;
@@ -3291,18 +3321,21 @@ tors.CompiledRedactor([
 ### Budgets
 
 Compile enforces: at most 256 rules, at most 64 KiB of total rule-spec
-text, at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
+text (counting `overflow_replacement`),
+at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
 at most 32 separator bytes, at most 128 allowlist entries per field, and
 non-empty names, prefixes, phrases, keys, and allowlist entries. Every
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
-`max_spans`. All of these raise `ValueError`/`TypeError`; none truncates.
+`max_spans`, `max_input_chars`, and each folded call's `max_chars`. Invalid
+arguments raise `ValueError`/`TypeError`; an exceeded budget follows
+`on_limit_exceeded`, and no scan silently truncates.
 Every `ValueError` raised by `CompiledRedactor` carries a machine-readable
 `.kind` attribute: `"refused"` for spec/option refusals,
-`"span_limit_exceeded"` when `max_spans` is exceeded, or
-`"char_limit_exceeded"` when `scrub_folded`/`contains_folded` exceeds
-`max_chars`.
+`"span_limit_exceeded"` when `max_spans` is exceeded, `"char_limit_exceeded"`
+when a folded scan exceeds `max_chars`, or `"input_limit_exceeded"` when the
+text reaches past `max_input_chars`.
 
 ```python
 import tors
@@ -3320,32 +3353,80 @@ tors.CompiledRedactor(
 # ValueError: max_spans exceeded: more than 1 redactions
 ```
 
+### Limits and overflow
+
+`max_input_chars` bounds each scan's input in Unicode scalar values
+(independent of `max_spans` and replacement expansion), and
+`on_limit_exceeded` chooses between refusing and answering fail-closed. Because
+the default `overflow_replacement` `"***"` is also the default rule
+replacement, configure a distinct marker (such as `"[too long]"`) if callers
+need to distinguish overflow from a normal redaction. A
+report can never be fabricated from a text the scan did not examine, so the
+span reports raise under either policy:
+
+```python
+import tors
+from tors import Rule
+
+budgeted = tors.CompiledRedactor(
+    [Rule.prefix("sk", ["sk-"], min_tail=4)],
+    max_input_chars=8,
+)
+budgeted.scrub("sk-abc12")
+# '***'
+budgeted.scrub("sk-abc123")
+# ValueError: max_input_chars exceeded: more than 8 characters
+budgeted.contains("sk-abc123")
+# ValueError: max_input_chars exceeded: more than 8 characters
+
+closed = tors.CompiledRedactor(
+    [Rule.prefix("sk", ["sk-"], min_tail=4)],
+    max_input_chars=8,
+    on_limit_exceeded="redact",
+    overflow_replacement="[too long]",
+)
+closed.scrub("sk-abc123")
+# '[too long]'
+closed.contains("sk-abc123")
+# True
+closed.find_spans("sk-abc123")
+# ValueError: max_input_chars exceeded: more than 8 characters
+len(closed.scrub("\U0001f510" * 8))
+# 8   (eight scalar values fit, though they are sixteen UTF-16 code units)
+closed.scrub("\U0001f510" * 9)
+# '[too long]'
+```
+
 ### Methods
 
 `scrub(text)` returns the redacted string (the original object whenever the final output equals the input, whether no rule fired or its replacements reproduced it).
 `contains(text)` is the early-exit boolean: it stops at the first
-surviving span rather than building the output. `find_spans(text)`
+surviving span rather than building the output. It is still fallible: under
+`on_limit_exceeded="throw"` an input past `max_input_chars` raises rather
+than answering `False`. `find_spans(text)`
 returns `{"start", "end", "rule", "label"}` records in **codepoint**
 indices of the input, ordered by start; `resolve_overlaps=False` reports
 every rule's surviving candidates against the input with no stage
 splicing (the diagnostic view), while the default replays the staged
-pipeline and maps each span back to input coordinates. A later-stage match
-inside an earlier replacement reports that replacement's whole source span,
-never an empty range. `scrub_report`
+pipeline and maps each span back to input coordinates. Overlap resolution is
+per stage, so cross-stage spans can overlap in input coordinates, and a
+later-stage match contained in or extending across an earlier replacement maps
+through that replacement's full source span, never an empty range. `scrub_report`
 returns `{"text", "counts", "spans"}`, all three keys present every
 time: `text` is exactly `scrub`'s output, `counts` is the per-rule
 redaction count (absent rules omitted, only winners counted), and
 `spans` is the same list `find_spans` returns. `scrub_folded` is the
 fold-then-detect-then-splice path, below; `contains_folded` is its fire
-predicate, answered without building the output.
+predicate, answered without building the output, and `find_spans_folded`
+reports the spans that scan replaces.
 
 A `str` holding lone surrogates is total input for every method: each
 surrogate is neutralized 1:1 to `U+FFFD` at the argument boundary, so
 `scrub`/`contains`/`find_spans`/`scrub_report` work over the replacement (an
 ordinary printable character to a raw scan — a rule class wide enough to
 contain it redacts it with the rest of its run — and its spans are exact
-argument character indices), while `scrub_folded`/`contains_folded` fold it as
-non-printable so it cannot hide a secret (see
+argument character indices), while `scrub_folded`/`contains_folded`/`find_spans_folded`
+fold it as non-printable so it cannot hide a secret (see
 [Lone surrogates](#lone-surrogates)). Rule specs and `salt=` stay strict.
 
 A span names what a rule MATCHED, which is not always the byte range its
@@ -3521,6 +3602,41 @@ cennan.contains_folded(token, mode="ascii_printable")
 # True   (one fold, no splice: the evasion is revealed and the rule fires)
 cennan.contains_folded("nothing \u200bhere", mode="ascii_printable")
 # False
+```
+
+### `find_spans_folded`
+
+`find_spans_folded` takes `scrub_folded`'s fold arguments plus
+`resolve_overlaps`, and returns the spans that scan replaces as
+`find_spans`-shaped records in **codepoint** indices of `text`, so
+`text[span["start"]:span["end"]]` is the matched original substring. With
+the default `resolve_overlaps=True`, overlap resolution is per stage and the
+report is the same span set the staged splice uses, so cross-stage spans can
+overlap in input coordinates; `resolve_overlaps=False` is an input-only,
+no-splice diagnostic scan that reports surviving candidates from the raw and
+folded lanes separately (so it is not necessarily a superset of resolved mode).
+A fold that deletes scalars immediately before or after a match widens
+the reported span through that gap, so the deleted bytes cannot survive
+redaction.
+
+```python
+import tors
+from tors import Rule
+
+cennan = tors.CompiledRedactor([
+    Rule.prefix("cennan_pat", ["wa-", "w-"], min_tail=32, tail_charset="token_dot"),
+])
+token = "w-\u200b" + "a" * 32
+cennan.find_spans(token)
+# []   (the raw bytes do not match the grammar)
+cennan.find_spans_folded(token, mode="ascii_printable")
+# [{'start': 0, 'end': 35, 'rule': 'cennan_pat', 'label': 'cennan_pat'}]
+cennan.scrub_folded(token, mode="ascii_printable")
+# '***'
+cennan.find_spans_folded("nothing \u200bhere", mode="ascii_printable")
+# []
+cennan.find_spans_folded("\U0001f510" + token, mode="nfkc_invisible")
+# [{'start': 1, 'end': 36, 'rule': 'cennan_pat', 'label': 'cennan_pat'}]
 ```
 
 ## `tors.CompiledKeyMatcher`

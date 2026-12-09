@@ -219,13 +219,28 @@ pub(crate) fn resolve_fold_fullstop(
     mode: Mode,
     fold_fullstop: Option<bool>,
 ) -> Result<bool, CoreError> {
-    match fold_fullstop {
-        None => Ok(mode.folds_fullstop()),
-        Some(true) if !mode.folds_fullstop() => Err(CoreError::invalid_argument(
-            FoldError::FullstopRequiresNfkc.to_string(),
-        )),
-        Some(flag) => Ok(flag),
-    }
+    let flag = fold_fullstop.unwrap_or_else(|| mode.folds_fullstop());
+    fold_impl::check_fold_options(mode, flag)
+        .map_err(|error| CoreError::invalid_argument(error.to_string()))?;
+    Ok(flag)
+}
+
+/// Validate a folded scan's `mode`/`fold_fullstop` pair without scanning text.
+///
+/// A caller that refuses an oversized input before copying it into WASM still
+/// owes the caller every option error the scan would have reported, in the
+/// same order: the shell has already checked `max_chars` and `fold_fullstop`
+/// shapes (see [`crate::validate_fold_options`]), and this resolves the mode
+/// name before the fullstop/mode combination exactly as `scrub_folded` does.
+/// Keeping the fold-mode vocabulary here is what lets the TypeScript boundary
+/// report it without a second copy of the names.
+pub fn validate_fold_options(
+    mode: Option<&str>,
+    fold_fullstop: Option<bool>,
+) -> Result<(), CoreError> {
+    let mode = parse_fold_mode(mode)?;
+    resolve_fold_fullstop(mode, fold_fullstop)?;
+    Ok(())
 }
 
 /// Parse a strip mode for `strip_invisible` (default: `"renderless"`).

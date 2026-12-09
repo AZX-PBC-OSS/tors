@@ -30,6 +30,7 @@
 
 import type { KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
 import {
+  assertBoolean,
   assertString,
   assertValidOptionalUtf16,
   assertValidUtf16,
@@ -37,7 +38,7 @@ import {
   rejection,
 } from "./errors.js";
 import type { FoldMode } from "./functions.js";
-import { loneSurrogateScalarIndices } from "./surrogates.js";
+import { exceedsScalarCap, loneSurrogateScalarIndices } from "./surrogates.js";
 import {
   compiledSpanListOf,
   compiledSpansOf,
@@ -86,6 +87,9 @@ class ManagedHandle<H extends { free(): void }> {
   }
 }
 
+/** What a scan past a compiled limit does: refuse, or answer fail-closed. */
+export type LimitExceededAction = "throw" | "redact";
+
 /** What a compiled redactor's spec sets besides its rules. */
 export interface RedactorOptions {
   /**
@@ -98,10 +102,51 @@ export interface RedactorOptions {
    */
   readonly salt?: string | null;
   /**
-   * The most redactions one scan may make; a scan that needs more is
-   * `span_limit_exceeded` rather than a truncated answer. Absent means unbounded.
+   * The most redactions one scan may make; a scan that needs more follows
+   * `onLimitExceeded` (throwing `span_limit_exceeded` under `"throw"` rather than
+   * returning a truncated answer). Absent means unbounded.
    */
   readonly maxSpans?: number;
+  /**
+   * The most Unicode scalar values one scan may accept, counted as the module counts
+   * them: a valid surrogate pair is one scalar, a lone surrogate is one. A scan past it
+   * follows `onLimitExceeded`. Absent means unbounded.
+   */
+  readonly maxInputChars?: number;
+  /**
+   * What a scan past a compiled limit answers. `"throw"` (the default) refuses with a
+   * `TorsError`; `"redact"` answers fail-closed — the replacement for `scrub`, `true`
+   * for `contains`, and a refusal for every span report, which can never be fabricated
+   * from a text the engine did not scan.
+   */
+  readonly onLimitExceeded?: LimitExceededAction;
+  /**
+   * The text a `"redact"` overflow answers with. Absent means `"***"`; because `"***"`
+   * is also the default rule replacement, configure a distinct marker (such as
+   * `"[too long]"`) if callers need to distinguish overflow from a normal redaction.
+   * Setting it under `"throw"` is refused, because that policy has no use for it.
+   */
+  readonly overflowReplacement?: string | null;
+}
+
+/** What {@link CompiledRedactor.findSpansFolded} folds and reports. */
+export interface FoldedFindSpansOptions {
+  /** A fold mode; absent means `"ascii_printable"`. */
+  readonly mode?: FoldMode;
+  /** Caps the folded text; a valid cap that folding exceeds is `char_limit_exceeded`. */
+  readonly maxChars?: number;
+  /**
+   * Turns `U+3002` into `.`; absent means the mode's default, and `true` with a table
+   * mode is `invalid_argument` rather than a silently ignored argument.
+   */
+  readonly foldFullstop?: boolean;
+  /**
+   * Resolve overlapping candidates per stage across the staged splice (the default;
+   * cross-stage spans can still overlap in input coordinates), or set `false` for an
+   * input-only, no-splice diagnostic scan reporting raw and folded lane candidates
+   * separately (not necessarily a superset of resolved mode).
+   */
+  readonly resolveOverlaps?: boolean;
 }
 
 /** Keep JSON serialization from dropping or misclassifying a non-boolean JS option. */
@@ -144,8 +189,30 @@ export interface KeyMatcherOptions {
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
 export class CompiledRedactor implements Disposable {
   readonly #managed: ManagedHandle<WasmRedactorHandle>;
+  readonly #maxInputChars: number | undefined;
+  readonly #overflowReplacement: string | undefined;
 
   private constructor(handle: WasmRedactorHandle) {
+    let maxInputChars: number | undefined;
+    let overflowReplacement: string | undefined;
+    try {
+      [maxInputChars, overflowReplacement] = translated(() => [
+        handle.max_input_chars(),
+        handle.overflow_replacement(),
+      ] as const);
+    } catch (err) {
+      // The handle is already owned here, so a metadata read that fails must
+      // release it: a construction failure never leaks WASM memory.
+      try {
+        handle.free();
+      } catch {
+        // Best effort only: the failure that aborted the construction is the
+        // one the caller needs to see, not a disposal failure stacked on it.
+      }
+      throw err;
+    }
+    this.#maxInputChars = maxInputChars;
+    this.#overflowReplacement = overflowReplacement;
     this.#managed = new ManagedHandle(
       handle,
       "CompiledRedactor",
@@ -166,12 +233,27 @@ export class CompiledRedactor implements Disposable {
   ): CompiledRedactor {
     const resolved = optionalOptions(options);
     assertValidOptionalUtf16(resolved.salt ?? undefined, "salt");
+    assertValidOptionalUtf16(resolved.onLimitExceeded, "onLimitExceeded");
+    assertValidOptionalUtf16(resolved.overflowReplacement ?? undefined, "overflowReplacement");
+    for (const [field, value] of [
+      ["maxInputChars", resolved.maxInputChars],
+      ["maxSpans", resolved.maxSpans],
+    ] as const) {
+      if (value !== undefined && value !== null && typeof value !== "number") {
+        // Validate before serialization: JSON has no spelling for some JavaScript
+        // values, and an omitted limit would silently become an unbounded scan.
+        throw rejection("invalid_spec", `${field} must be a number`);
+      }
+    }
     const spec = jsonText(
       {
         rules,
         default_replace: resolved.defaultReplace ?? null,
         salt: resolved.salt ?? null,
         max_spans: resolved.maxSpans ?? null,
+        max_input_chars: resolved.maxInputChars ?? null,
+        on_limit_exceeded: resolved.onLimitExceeded ?? null,
+        overflow_replacement: resolved.overflowReplacement ?? null,
       },
       "the redactor spec",
       "invalid_spec",
@@ -194,6 +276,10 @@ export class CompiledRedactor implements Disposable {
   scrub(text: string): string {
     const handle = this.#managed.live("scrub");
     assertString(text, "text");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      return this.#overflowText(max);
+    }
     return translated(() => handle.scrub(text));
   }
 
@@ -201,6 +287,10 @@ export class CompiledRedactor implements Disposable {
   scrubReport(text: string): RedactorReport {
     const handle = this.#managed.live("scrubReport");
     assertString(text, "text");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#refuseInputLimit(max);
+    }
     const operation = "CompiledRedactor.scrubReport";
     const report = documentOf(translated(() => handle.scrub_report_json(text)), operation);
     return {
@@ -221,6 +311,11 @@ export class CompiledRedactor implements Disposable {
   findSpans(text: string, resolveOverlaps = true): readonly CompiledSpan[] {
     const handle = this.#managed.live("findSpans");
     assertString(text, "text");
+    assertBoolean(resolveOverlaps, "resolveOverlaps");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#refuseInputLimit(max);
+    }
     return compiledSpanListOf(
       translated(() => handle.find_spans_json(text, resolveOverlaps)),
       "CompiledRedactor.findSpans",
@@ -231,6 +326,10 @@ export class CompiledRedactor implements Disposable {
   contains(text: string): boolean {
     const handle = this.#managed.live("contains");
     assertString(text, "text");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      return this.#overflowContains(max);
+    }
     return translated(() => handle.contains(text));
   }
 
@@ -252,6 +351,11 @@ export class CompiledRedactor implements Disposable {
     const handle = this.#managed.live("scrubFolded");
     assertString(text, "text");
     assertValidOptionalUtf16(mode, "mode");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#validateFoldOptions(mode, maxChars, foldFullstop);
+      return this.#overflowText(max);
+    }
     const mask = loneSurrogateScalarIndices(text);
     return translated(() =>
       handle.scrub_folded(text, mode ?? null, maxChars ?? null, foldFullstop, mask),
@@ -277,10 +381,109 @@ export class CompiledRedactor implements Disposable {
     const handle = this.#managed.live("containsFolded");
     assertString(text, "text");
     assertValidOptionalUtf16(mode, "mode");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#validateFoldOptions(mode, maxChars, foldFullstop);
+      return this.#overflowContains(max);
+    }
     const mask = loneSurrogateScalarIndices(text);
     return translated(() =>
       handle.contains_folded(text, mode ?? null, maxChars ?? null, foldFullstop, mask),
     );
+  }
+
+  /**
+   * The spans a folded {@link scrubFolded} scan redacts, in UTF-16 coordinates.
+   *
+   * `options.mode` is a fold mode (absent means `"ascii_printable"`). With the default
+   * `options.resolveOverlaps = true`, overlap resolution is per stage across the staged
+   * splice, so cross-stage spans can overlap in input coordinates; `false` runs an
+   * input-only, no-splice diagnostic scan over the raw and folded lanes separately (not
+   * necessarily a superset of resolved mode). Deletion gaps immediately before or after
+   * a match widen the reported span through the gap, and a lone surrogate is
+   * non-printable exactly as it is in {@link scrubFolded}.
+   *
+   * The compiled `onLimitExceeded` policy does not apply: a span report can never be
+   * fabricated from a text the engine did not scan, so every limit overflow throws.
+   */
+  findSpansFolded(
+    text: string,
+    options?: FoldedFindSpansOptions | null,
+  ): readonly CompiledSpan[] {
+    const handle = this.#managed.live("findSpansFolded");
+    assertString(text, "text");
+    const resolved = optionalOptions(options, "options");
+    assertValidOptionalUtf16(resolved.mode, "mode");
+    const resolveOverlaps =
+      resolved.resolveOverlaps === undefined ? true : resolved.resolveOverlaps;
+    assertBoolean(resolveOverlaps, "resolveOverlaps");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#validateFoldOptions(resolved.mode, resolved.maxChars, resolved.foldFullstop);
+      this.#refuseInputLimit(max);
+    }
+    const mask = loneSurrogateScalarIndices(text);
+    return compiledSpanListOf(
+      translated(() =>
+        handle.find_spans_folded(
+          text,
+          resolved.mode ?? null,
+          resolved.maxChars ?? null,
+          resolved.foldFullstop,
+          resolveOverlaps,
+          mask,
+        ),
+      ),
+      "CompiledRedactor.findSpansFolded",
+    );
+  }
+
+  /**
+   * The compiled input cap when `text` holds more Unicode scalars than it allows.
+   *
+   * The count is measured on the caller's own string, before it is copied into the
+   * module's linear memory; `undefined` means the scan may proceed.
+   */
+  #overInputCap(text: string): number | undefined {
+    const max = this.#maxInputChars;
+    return max !== undefined && exceedsScalarCap(text, max) ? max : undefined;
+  }
+
+  /** The refusal a scan past the compiled input cap raises under `"throw"`. */
+  #refuseInputLimit(max: number): never {
+    throw rejection(
+      "input_limit_exceeded",
+      `text is longer than the compiled maxInputChars (${max})`,
+    );
+  }
+
+  /** The answer a scrubbed scan gives an input past `maxInputChars`. */
+  #overflowText(max: number): string {
+    return this.#overflowReplacement ?? this.#refuseInputLimit(max);
+  }
+
+  /** The answer the fire predicate gives an input past `maxInputChars`. */
+  #overflowContains(max: number): boolean {
+    if (this.#overflowReplacement !== undefined) {
+      return true;
+    }
+    return this.#refuseInputLimit(max);
+  }
+
+  /**
+   * Report an incoherent fold option before an input that was refused for its length.
+   *
+   * The scan would have rejected the option first, so the pre-WASM guard owes the
+   * caller that answer instead of hiding it behind the limit.
+   */
+  #validateFoldOptions(
+    mode: FoldMode | undefined,
+    maxChars: number | undefined,
+    foldFullstop: boolean | undefined,
+  ): void {
+    translated(() => {
+      wasmModule().validate_fold_options(mode ?? null, maxChars ?? null, foldFullstop);
+    });
   }
 
   /**
@@ -337,6 +540,7 @@ export class CompiledKeyMatcher implements Disposable {
         separator_equivalence: separatorEquivalence,
       },
       "the key matcher spec",
+      "invalid_spec",
     );
     return CompiledKeyMatcher.fromJson(spec);
   }

@@ -28,6 +28,11 @@
 //!   means `scrub_folded` returned the input unchanged, and for a one-rule
 //!   whole-span `Drop` spec the answer is exactly "the fold threw the text
 //!   away". Both run over every listed fold mode.
+//! * `find_spans_folded` reports the same scan in codepoint input coordinates:
+//!   in-bounds, non-empty and start-ordered; a report is non-empty exactly when
+//!   `contains_folded` fires, for both the resolved and the unresolved mode;
+//!   and on a one-rule whole-span `Drop` spec deleting the reported spans
+//!   rebuilds `scrub_folded`'s output.
 //! * `CompiledKeyMatcher` is driven from fuzzed option combinations
 //!   (`compile_with_options`: arbitrary keys/exact keys/separators/mode/
 //!   `case_insensitive`, both segmentation flags, and query strings including
@@ -38,9 +43,12 @@
 //!   `exact_keys` matches itself, and every entry in `exact_keys` resolves
 //!   specifically to a spelling in `exact_keys` (exact-key precedence).
 //!
-//! Two fixed cells run each iteration as well: the checked `max_spans` budget
-//! (the exact count succeeds, one below it errors — never a silent truncation)
-//! and the **non-retriggering idempotence** lane. The idempotence lane is
+//! Fixed cells run each iteration as well: the **non-retriggering idempotence**
+//! lane, the checked `max_spans` budget (the exact count succeeds, one below it
+//! errors — never a silent truncation), the key-matcher agreement above, and
+//! the **input-cap** lane (the exact scalar count accepts, one fewer refuses
+//! under both policies, `LimitPolicy::Redact` answers only the bounded-work
+//! limits, and every span report refuses). The idempotence lane is
 //! deliberately scoped: a built-in log rule replacing with `***` and a literal
 //! placeholder that cannot contain its own marker are fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
@@ -55,8 +63,9 @@ use std::collections::BTreeMap;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::redactor_impl::{
-    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
-    KeyMatcherOptions, KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg,
+    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
+    CompiledRedactorOptions, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy, QuoteMode,
+    RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg,
     Validator,
 };
 
@@ -386,7 +395,7 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
 
     // `contains` is exactly the fire predicate.
     assert_eq!(
-        redactor.contains(text),
+        redactor.contains(text).expect("no input cap set"),
         !spans.is_empty(),
         "contains() disagrees with find_spans() on {text:?}"
     );
@@ -477,7 +486,263 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
                 "contains_folded disagrees with scrub_folded on {text:?} in {name:?}"
             );
         }
+
+        // The span reports are the same pass: a resolved report is non-empty
+        // exactly when the fire predicate fires, every span is in-bounds,
+        // codepoint-aligned and start-ordered, and on a whole-span Drop spec
+        // deleting the reported spans rebuilds the scrub's output.
+        let resolved = redactor
+            .find_spans_folded(text, mode, fullstop, None, true)
+            .expect("no budget set");
+        let resolved_bytes = check_spans(text, &resolved, single_stage);
+        let unresolved = redactor
+            .find_spans_folded(text, mode, fullstop, None, false)
+            .expect("no budget set");
+        check_spans(text, &unresolved, false);
+        assert_eq!(
+            fires,
+            !resolved.is_empty(),
+            "contains_folded disagrees with the resolved find_spans_folded report on \
+             {text:?} in {name:?}"
+        );
+        assert_eq!(
+            fires,
+            !unresolved.is_empty(),
+            "contains_folded disagrees with the unresolved find_spans_folded report on \
+             {text:?} in {name:?}"
+        );
+        if whole_span_drop {
+            let mut rebuilt = String::with_capacity(text.len());
+            let mut cursor = 0usize;
+            for (start, end) in &resolved_bytes {
+                assert!(
+                    cursor <= *start,
+                    "resolved folded spans overlap on {text:?} in {name:?}"
+                );
+                rebuilt.push_str(&text[cursor..*start]);
+                cursor = *end;
+            }
+            rebuilt.push_str(&text[cursor..]);
+            assert_eq!(
+                rebuilt,
+                folded.as_ref(),
+                "deleting the resolved folded spans did not rebuild scrub_folded's output \
+                 on {text:?} in {name:?}"
+            );
+        }
     }
+}
+
+/// The pre-borrow input cap: the exact scalar count accepts, one fewer refuses,
+/// and the overflow policy answers only the bounded-work limits — while every
+/// span report refuses whatever the policy.
+fn check_input_limits(text: &str, specs: impl Fn() -> Vec<RuleSpec>) {
+    let scalars = text.chars().count();
+    let compile = |max: Option<usize>, policy: LimitPolicy| -> Option<CompiledRedactor> {
+        let mut options = CompiledRedactorOptions::default();
+        options.max_input_chars = max;
+        options.limit_policy = policy;
+        match CompiledRedactor::compile_with_options(specs(), options) {
+            Ok(redactor) => Some(redactor),
+            Err(error) => {
+                // A refusal must carry a message; a compile that only panics is
+                // the failure this target exists to catch.
+                assert!(
+                    !error.message().is_empty(),
+                    "a compile refusal carried an empty message"
+                );
+                None
+            }
+        }
+    };
+    let mode = tors::fold_impl::Mode::AsciiPrintable;
+    let fullstop = mode.folds_fullstop();
+
+    let Some(fit) = compile(Some(scalars), LimitPolicy::Throw) else {
+        return;
+    };
+    assert!(
+        fit.scrub(text).is_ok(),
+        "the exact scalar cap must accept {text:?}"
+    );
+    assert!(
+        fit.contains(text).is_ok(),
+        "the exact scalar cap must accept {text:?}"
+    );
+    assert!(
+        fit.scrub_folded(text, mode, fullstop, None).is_ok(),
+        "the exact scalar cap must accept a folded scrub of {text:?}"
+    );
+    assert!(
+        fit.contains_folded(text, mode, fullstop, None).is_ok(),
+        "the exact scalar cap must accept a folded predicate on {text:?}"
+    );
+    assert!(fit.find_spans(text, true).is_ok());
+    assert!(fit.find_spans(text, false).is_ok());
+    assert!(fit.scrub_report(text).is_ok());
+    assert!(
+        fit.find_spans_folded(text, mode, fullstop, None, true)
+            .is_ok()
+    );
+    assert!(
+        fit.find_spans_folded(text, mode, fullstop, None, false)
+            .is_ok()
+    );
+
+    // The policy cannot change a within-cap answer.
+    let Some(redact_fit) = compile(Some(scalars), LimitPolicy::Redact("[overflow]".to_owned()))
+    else {
+        return;
+    };
+    assert_eq!(
+        fit.scrub(text).expect("within the cap"),
+        redact_fit.scrub(text).expect("within the cap"),
+        "the overflow policy changed a within-cap scrub of {text:?}"
+    );
+    assert_eq!(
+        fit.find_spans_folded(text, mode, fullstop, None, true)
+            .expect("within the cap"),
+        redact_fit
+            .find_spans_folded(text, mode, fullstop, None, true)
+            .expect("within the cap"),
+        "the overflow policy changed a within-cap folded report of {text:?}"
+    );
+
+    let Some(over) = scalars.checked_sub(1) else {
+        return;
+    };
+    let Some(throw_over) = compile(Some(over), LimitPolicy::Throw) else {
+        return;
+    };
+    let refused_by_throw = [
+        ("scrub", throw_over.scrub(text).map(|_| ())),
+        ("contains", throw_over.contains(text).map(|_| ())),
+        ("find_spans", throw_over.find_spans(text, true).map(|_| ())),
+        (
+            "find_spans_unresolved",
+            throw_over.find_spans(text, false).map(|_| ()),
+        ),
+        ("scrub_report", throw_over.scrub_report(text).map(|_| ())),
+        (
+            "scrub_folded",
+            throw_over
+                .scrub_folded(text, mode, fullstop, None)
+                .map(|_| ()),
+        ),
+        (
+            "contains_folded",
+            throw_over
+                .contains_folded(text, mode, fullstop, None)
+                .map(|_| ()),
+        ),
+        (
+            "find_spans_folded",
+            throw_over
+                .find_spans_folded(text, mode, fullstop, None, true)
+                .map(|_| ()),
+        ),
+        (
+            "find_spans_folded_unresolved",
+            throw_over
+                .find_spans_folded(text, mode, fullstop, None, false)
+                .map(|_| ()),
+        ),
+    ];
+    for (label, result) in refused_by_throw {
+        assert_input_limited(result, label, text);
+    }
+
+    let Some(redact_over) = compile(Some(over), LimitPolicy::Redact("[overflow]".to_owned()))
+    else {
+        return;
+    };
+    // A fold argument the mode cannot honour is a bad argument, never an
+    // overflow either policy could answer as a redaction.
+    for (policy, redactor) in [("throw", &throw_over), ("redact", &redact_over)] {
+        let invalid_fold = redactor
+            .scrub_folded(text, mode, true, None)
+            .expect_err("an incoherent fold_fullstop refuses");
+        assert_eq!(
+            invalid_fold.kind(),
+            RedactorErrorKind::Refused,
+            "{policy}: {}",
+            invalid_fold.message()
+        );
+    }
+
+    assert_eq!(
+        redact_over.scrub(text).expect("the policy answers"),
+        "[overflow]",
+        "the redact policy must answer an over-cap scrub of {text:?}"
+    );
+    assert_eq!(
+        redact_over
+            .scrub_folded(text, mode, fullstop, None)
+            .expect("the policy answers"),
+        "[overflow]",
+        "the redact policy must answer an over-cap folded scrub of {text:?}"
+    );
+    assert!(
+        redact_over.contains(text).expect("the policy answers"),
+        "the redact policy must fail closed on {text:?}"
+    );
+    assert!(
+        redact_over
+            .contains_folded(text, mode, fullstop, None)
+            .expect("the policy answers"),
+        "the redact policy must fail closed on {text:?}"
+    );
+    for (label, result) in [
+        ("find_spans", redact_over.find_spans(text, true).map(|_| ())),
+        (
+            "find_spans_unresolved",
+            redact_over.find_spans(text, false).map(|_| ()),
+        ),
+        ("scrub_report", redact_over.scrub_report(text).map(|_| ())),
+        (
+            "find_spans_folded",
+            redact_over
+                .find_spans_folded(text, mode, fullstop, None, true)
+                .map(|_| ()),
+        ),
+        (
+            "find_spans_folded_unresolved",
+            redact_over
+                .find_spans_folded(text, mode, fullstop, None, false)
+                .map(|_| ()),
+        ),
+    ] {
+        assert_input_limited(result, label, text);
+    }
+
+    // An overflow replacement equal to the input keeps the borrowed identity.
+    let Some(identity) = compile(Some(over), LimitPolicy::Redact(text.to_owned())) else {
+        return;
+    };
+    let out = identity.scrub(text).expect("the policy answers");
+    assert!(
+        matches!(out, Cow::Borrowed(borrowed) if borrowed == text),
+        "an equal overflow replacement did not preserve the borrow on {text:?}"
+    );
+    let folded = identity
+        .scrub_folded(text, mode, fullstop, None)
+        .expect("the policy answers");
+    assert!(
+        matches!(folded, Cow::Borrowed(borrowed) if borrowed == text),
+        "an equal overflow replacement did not preserve the folded borrow on {text:?}"
+    );
+}
+
+fn assert_input_limited(result: std::result::Result<(), RedactorError>, label: &str, text: &str) {
+    let error = result.err().unwrap_or_else(|| {
+        panic!("{label} accepted an over-cap input that must be refused: {text:?}")
+    });
+    assert_eq!(
+        error.kind(),
+        RedactorErrorKind::InputLimitExceeded,
+        "{label} reported the wrong refusal for {text:?}: {}",
+        error.message()
+    );
 }
 
 /// The checked `max_spans` budget: the exact redaction count succeeds and one
@@ -826,4 +1091,5 @@ fuzz_target!(|case: Case| {
     check_max_spans();
     check_idempotence();
     check_key_matcher(&case.keys);
+    check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);
 });

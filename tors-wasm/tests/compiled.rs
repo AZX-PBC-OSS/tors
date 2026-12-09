@@ -9,6 +9,10 @@ use tors_wasm::error::ErrorCode;
 
 use common::{assert_err, js_slice, json as parse_json};
 
+/// One portable spec and its pinned observations, shared with the Python and
+/// `@azx-pbc/tors` suites so all three real entry points answer the same.
+const PORTABLE_SPEC: &str = include_str!("../../tests/fixtures/redactor-portable-spec.json");
+
 fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
 }
@@ -430,8 +434,8 @@ fn contains_answers_the_fire_predicate() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
     ]}));
-    assert!(redactor.contains("x sk-abc12345 y"));
-    assert!(!redactor.contains("x y"));
+    assert!(redactor.contains("x sk-abc12345 y").expect("a scan"));
+    assert!(!redactor.contains("x y").expect("a scan"));
 }
 
 #[test]
@@ -678,7 +682,7 @@ fn masked_fold_reveals_a_secret_split_by_a_neutralized_lone_surrogate() {
     }]}));
     let masked = "sk-\u{FFFD}abc12345";
     assert!(
-        !redactor.contains(masked),
+        !redactor.contains(masked).expect("a scan"),
         "the raw scan cannot span the replacement"
     );
     for mode in ["renderless", "nfkc_renderless", "ascii_printable"] {
@@ -825,7 +829,7 @@ fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
             redactor
                 .contains_folded(text, Some("ascii_printable"), None, None, &[])
                 .expect("runs"),
-            redactor.contains(text),
+            redactor.contains(text).expect("a scan"),
             "the identity fold did not answer `contains` for {text:?}"
         );
     }
@@ -851,7 +855,7 @@ fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
             .contains_folded(text, None, None, None, &[])
             .expect("runs")
     );
-    assert!(redactor.contains(text));
+    assert!(redactor.contains(text).expect("a scan"));
 }
 
 #[test]
@@ -919,6 +923,122 @@ fn contains_folded_enforces_the_fold_arguments() {
     );
 }
 
+// --- folded span reports --------------------------------------------------
+
+#[test]
+fn find_spans_folded_reports_the_resolved_and_unresolved_scans_in_utf16() {
+    let redactor = compiled(json!({"rules": [
+        {
+            "kind": "segment", "name": "abc",
+            "segments": [{"kind": "literal", "value": "abcdefghij"}],
+            "left_boundary": "none", "right_boundary": "none"
+        },
+        {
+            "kind": "segment", "name": "bcd",
+            "segments": [{"kind": "literal", "value": "fghijklmno"}],
+            "left_boundary": "none", "right_boundary": "none"
+        }
+    ]}));
+    // The astral prefix is two UTF-16 code units but one scalar: the report is
+    // the caller's coordinate space in both modes.
+    let text = "🔐abcdefghijklmno";
+    let resolved = parse_json(
+        &redactor
+            .find_spans_folded_json(text, Some("nfkc_invisible"), None, None, true, &[])
+            .expect("a folded scan"),
+    );
+    assert_eq!(spans(&resolved), vec![(2, 17, "abc".to_owned())]);
+    let unresolved = parse_json(
+        &redactor
+            .find_spans_folded_json(text, Some("nfkc_invisible"), None, None, false, &[])
+            .expect("an unresolved scan"),
+    );
+    assert_eq!(
+        spans(&unresolved),
+        vec![(2, 12, "abc".to_owned()), (7, 17, "bcd".to_owned())],
+        "the unresolved report keeps the partial overlap"
+    );
+    // An identity fold's report is the plain scan's, so the two entry points
+    // cannot disagree about what the same text redacts.
+    assert_eq!(
+        spans(&parse_json(
+            &redactor.find_spans_json(text, true).expect("a scan")
+        )),
+        spans(&resolved)
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &redactor.find_spans_json(text, false).expect("a scan")
+        )),
+        spans(&unresolved)
+    );
+}
+
+#[test]
+fn find_spans_folded_slices_the_input_where_the_folded_scan_splices() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "prefix",
+        "name": "sk",
+        "prefixes": ["sk-"],
+        "min_tail": 4,
+        "tail_charset": "token_dot"
+    }]}));
+    // The fullwidth hyphen folds to `-`, so only the fold reveals the secret;
+    // the span still names the caller's original text.
+    let text = "🔐 sk－abc12345 tail";
+    let found = parse_json(
+        &redactor
+            .find_spans_folded_json(text, Some("nfkc_invisible"), None, None, true, &[])
+            .expect("a folded scan"),
+    );
+    let reported = spans(&found);
+    assert_eq!(reported.len(), 1);
+    let (start, end, rule) = &reported[0];
+    assert_eq!(rule, "sk");
+    assert_eq!(js_slice(text, *start, *end), "sk－abc12345");
+    assert_eq!(
+        redactor
+            .scrub_folded(text, Some("nfkc_invisible"), None, None, &[])
+            .expect("the same scan"),
+        "🔐 *** tail"
+    );
+
+    // A masked lone surrogate is non-printable in every stage, so the reported
+    // span covers the original (neutralized) character between the halves.
+    let split = "sk-\u{FFFD}abc12345";
+    let masked = parse_json(
+        &redactor
+            .find_spans_folded_json(split, Some("renderless"), None, None, true, &[3])
+            .expect("a masked scan"),
+    );
+    assert_eq!(spans(&masked), vec![(0, 12, "sk".to_owned())]);
+    assert_eq!(
+        redactor
+            .scrub_folded(split, Some("renderless"), None, None, &[3])
+            .expect("the same scan"),
+        "***"
+    );
+}
+
+#[test]
+fn find_spans_folded_enforces_the_fold_arguments() {
+    let redactor = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}
+    ]}));
+    assert_err(
+        redactor.find_spans_folded_json("a\u{200B}b", Some("minimal"), None, Some(1), true, &[]),
+        ErrorCode::CharLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_folded_json("x", Some("nope"), None, None, true, &[]),
+        ErrorCode::InvalidMode,
+    );
+    assert_err(
+        redactor.find_spans_folded_json("x", Some("minimal"), Some(true), None, true, &[]),
+        ErrorCode::InvalidArgument,
+    );
+}
+
 // --- the span budget ------------------------------------------------------
 
 #[test]
@@ -959,7 +1079,7 @@ fn max_spans_refuses_instead_of_truncating() {
     );
     // The fire predicates answer at the first surviving candidate, before any
     // budget applies: they detect, they do not splice.
-    assert!(redactor.contains(two));
+    assert!(redactor.contains(two).expect("a scan"));
     assert!(
         redactor
             .contains_folded(
@@ -971,6 +1091,260 @@ fn max_spans_refuses_instead_of_truncating() {
             )
             .expect("runs")
     );
+}
+
+// --- input limits and overflow policy -------------------------------------
+
+#[test]
+fn max_input_chars_counts_scalar_values_across_every_scan() {
+    let redactor = compiled(json!({
+        "rules": [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}],
+        "max_input_chars": 8
+    }));
+    assert_eq!(redactor.max_input_chars(), Some(8));
+    assert_eq!(
+        redactor.overflow_replacement(),
+        None,
+        "the default policy throws"
+    );
+
+    // `🔐sk-abcd` is eight Unicode scalars in nine UTF-16 code units: the cap
+    // counts the scalar values the engine walks, as `max_chars` does.
+    assert_eq!(
+        redactor.scrub("🔐sk-abcd").expect("within the cap"),
+        "🔐***"
+    );
+    assert_err(redactor.scrub("sk-abcdef"), ErrorCode::InputLimitExceeded);
+    assert_err(
+        redactor.contains("sk-abcdef"),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_json("sk-abcdef", true),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.scrub_report_json("sk-abcdef"),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.scrub_folded("sk-abcdef", Some("ascii_printable"), None, None, &[]),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.contains_folded("sk-abcdef", Some("ascii_printable"), None, None, &[]),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_folded_json(
+            "sk-abcdef",
+            Some("ascii_printable"),
+            None,
+            None,
+            true,
+            &[],
+        ),
+        ErrorCode::InputLimitExceeded,
+    );
+}
+
+#[test]
+fn a_rule_free_redactor_still_enforces_max_input_chars() {
+    let redactor = compiled(json!({"rules": [], "max_input_chars": 3}));
+    assert_eq!(redactor.scrub("abc").expect("the exact cap"), "abc");
+    assert_err(redactor.scrub("abcd"), ErrorCode::InputLimitExceeded);
+    assert_err(redactor.contains("abcd"), ErrorCode::InputLimitExceeded);
+    assert_err(
+        redactor.scrub_folded("abcd", Some("ascii_printable"), None, None, &[]),
+        ErrorCode::InputLimitExceeded,
+    );
+}
+
+#[test]
+fn redact_policy_answers_fail_closed_while_span_reports_refuse() {
+    let spec = json!({
+        "rules": [{"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4}],
+        "max_input_chars": 4,
+        "on_limit_exceeded": "redact"
+    });
+    let redactor = compiled(spec.clone());
+    assert_eq!(redactor.overflow_replacement().as_deref(), Some("***"));
+    let over = "sk-abc12345";
+    assert_eq!(redactor.scrub(over).expect("redacted"), "***");
+    assert!(redactor.contains(over).expect("fail closed"));
+    assert_eq!(
+        redactor
+            .scrub_folded(over, Some("ascii_printable"), None, None, &[])
+            .expect("redacted"),
+        "***"
+    );
+    assert!(
+        redactor
+            .contains_folded(over, Some("ascii_printable"), None, None, &[])
+            .expect("fail closed")
+    );
+
+    // A span report can never be fabricated from an input it did not scan.
+    assert_err(
+        redactor.find_spans_json(over, true),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.scrub_report_json(over),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_folded_json(over, Some("ascii_printable"), None, None, true, &[]),
+        ErrorCode::InputLimitExceeded,
+    );
+
+    // The policy answers limit overflows only: an incoherent option still
+    // reports itself, and the fold arguments win over the input cap exactly as
+    // they do under `"throw"`.
+    assert_err(
+        redactor.scrub_folded(over, Some("nope"), None, None, &[]),
+        ErrorCode::InvalidMode,
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(over, Some("minimal"), None, None, &[])
+            .expect("redacted"),
+        "***"
+    );
+    assert_err(
+        redactor.scrub_folded(over, Some("minimal"), Some(true), None, &[]),
+        ErrorCode::InvalidArgument,
+    );
+
+    // A custom replacement is the redact answer, never a rule's own text.
+    let mut custom = spec;
+    custom["overflow_replacement"] = json!("[too long]");
+    let redactor = compiled(custom);
+    assert_eq!(
+        redactor.overflow_replacement().as_deref(),
+        Some("[too long]")
+    );
+    assert_eq!(redactor.scrub(over).expect("redacted"), "[too long]");
+}
+
+#[test]
+fn limit_options_fail_closed_at_compile_time() {
+    for spec in [
+        json!({"rules": [], "on_limit_exceeded": "ignore"}),
+        json!({"rules": [], "on_limit_exceeded": 1}),
+        json!({"rules": [], "overflow_replacement": "***"}),
+        json!({"rules": [], "on_limit_exceeded": "throw", "overflow_replacement": "***"}),
+        json!({"rules": [], "max_input_chars": -1}),
+        json!({"rules": [], "max_input_chars": 4_294_967_296u64}),
+    ] {
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
+    }
+    // `"throw"` is the default, and an explicit `null` replacement is absent.
+    for spec in [
+        json!({"rules": []}),
+        json!({"rules": [], "on_limit_exceeded": "throw"}),
+        json!({"rules": [], "on_limit_exceeded": null, "overflow_replacement": null}),
+    ] {
+        let redactor = compiled(spec);
+        assert_eq!(redactor.max_input_chars(), None);
+        assert_eq!(redactor.overflow_replacement(), None);
+    }
+    let redactor = compiled(json!({"rules": [], "max_input_chars": 4_294_967_295u64}));
+    assert_eq!(redactor.max_input_chars(), Some(u32::MAX));
+}
+
+#[test]
+fn portable_spec_observations_hold_on_the_wasm_surface() {
+    let portable = parse_json(PORTABLE_SPEC);
+    let redactor =
+        Redactor::from_json(&portable["spec"].to_string()).expect("a valid portable spec");
+    let mode = portable["fold_mode"].as_str().expect("a fold mode");
+    for case in portable["within_cap"].as_array().expect("within-cap cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a text");
+        let expected = case["scrub"].as_str().expect("the scrubbed text");
+        assert_eq!(redactor.scrub(text).expect("a scan"), expected, "{name}");
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Some(mode), None, None, &[])
+                .expect("a folded scan"),
+            case["scrub_folded"].as_str().expect("the folded text"),
+            "{name}"
+        );
+        assert_eq!(
+            redactor.contains(text).expect("a scan"),
+            case["contains"].as_bool().expect("a boolean"),
+            "{name}"
+        );
+        assert_eq!(
+            redactor
+                .contains_folded(text, Some(mode), None, None, &[])
+                .expect("a folded scan"),
+            case["contains_folded"].as_bool().expect("a boolean"),
+            "{name}"
+        );
+        assert_eq!(
+            parse_json(&redactor.find_spans_json(text, true).expect("a report")),
+            case["spans"],
+            "{name}"
+        );
+        assert_eq!(
+            parse_json(
+                &redactor
+                    .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                    .expect("a report")
+            ),
+            case["folded_spans"],
+            "{name}"
+        );
+        let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+        assert_eq!(report["text"].as_str().expect("a text"), expected, "{name}");
+        assert_eq!(report["spans"], case["spans"], "{name}");
+    }
+
+    // A limit overflow is the compiled policy's answer for scrubs and the fire
+    // predicate, and an unconditional refusal for every report.
+    let replacement = portable["spec"]["overflow_replacement"]
+        .as_str()
+        .expect("a replacement");
+    for case in portable["over_cap"].as_array().expect("over-cap cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let text = case["text"].as_str().expect("a text");
+        assert_eq!(
+            redactor.scrub(text).expect("redacted"),
+            replacement,
+            "{name}"
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Some(mode), None, None, &[])
+                .expect("redacted"),
+            replacement,
+            "{name}"
+        );
+        assert!(redactor.contains(text).expect("fail closed"), "{name}");
+        assert!(
+            redactor
+                .contains_folded(text, Some(mode), None, None, &[])
+                .expect("fail closed"),
+            "{name}"
+        );
+        assert_err(
+            redactor.find_spans_json(text, true),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.scrub_report_json(text),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.find_spans_folded_json(text, Some(mode), None, None, true, &[]),
+            ErrorCode::InputLimitExceeded,
+        );
+    }
 }
 
 // --- fail-closed specs ----------------------------------------------------
@@ -1096,7 +1470,7 @@ fn deeply_nested_json_specs_fail_closed_at_parse_limit() {
 fn an_empty_rules_array_is_the_identity() {
     let redactor = compiled(json!({"rules": []}));
     assert_eq!(redactor.scrub("unchanged").expect("a scan"), "unchanged");
-    assert!(!redactor.contains("unchanged"));
+    assert!(!redactor.contains("unchanged").expect("a scan"));
 }
 
 #[test]

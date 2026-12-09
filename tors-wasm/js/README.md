@@ -197,6 +197,64 @@ try {
 }
 ```
 
+## Limits and folded spans
+
+`fromRules` takes the same three limit options the portable document spells
+`max_input_chars`, `on_limit_exceeded`, and `overflow_replacement`.
+`maxInputChars` caps a scan's Unicode scalar values (a valid surrogate pair
+counts one), measured on the caller's own string before any copy into the
+module. `onLimitExceeded` defaults to `"throw"`, which makes a scan past the
+input cap throw `input_limit_exceeded`; `"redact"` answers fail-closed —
+`scrub`/`scrubFolded`
+return `overflowReplacement`, `contains`/`containsFolded` return `true` — while
+every span report still throws. `overflowReplacement` defaults to `"***"` and
+is never taken from a rule's `replace`; because `"***"` is also the default
+rule replacement, configure a distinct marker (such as `"[too long]"`) if
+callers need to distinguish overflow from a normal redaction.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const closed = CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })], {
+  maxInputChars: 8,
+  onLimitExceeded: "redact",
+  overflowReplacement: "[too long]",
+});
+try {
+  closed.scrub("sk-abc123");     // "[too long]"
+  closed.contains("sk-abc123");  // true
+  closed.findSpans("sk-abc123"); // throws input_limit_exceeded
+} finally {
+  closed.free();
+}
+```
+
+`findSpansFolded(text, options?)` returns the spans a folded scan replaces in
+the caller's UTF-16 coordinates. `options.mode` defaults to
+`"ascii_printable"`; with `options.resolveOverlaps` true (the default),
+overlap resolution is per stage across the staged splice (so cross-stage spans
+can overlap in input coordinates), while `false` runs an input-only, no-splice
+diagnostic scan over the raw and folded lanes separately (not necessarily a
+superset of resolved mode):
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const cennan = CompiledRedactor.fromRules([
+  Rule.prefix("cennan_pat", ["wa-", "w-"], { minTail: 32, tailCharset: "token_dot" }),
+]);
+try {
+  const token = "w-\u200b" + "a".repeat(32);
+  cennan.findSpansFolded(token, { mode: "ascii_printable" });
+  // [{ rule: "cennan_pat", label: "cennan_pat", start: 0, end: 35 }]
+  cennan.scrubFolded(token, "ascii_printable"); // "***"
+} finally {
+  cennan.free();
+}
+```
+
 ## Errors
 
 Every failure is a `TorsError` with a stable `code`. Match on the code, not the message:
@@ -219,8 +277,8 @@ foldWithOffsets("abc", "minimal", undefined, true); // invalid_argument
 
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
 `invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
-`handle_disposed`, `internal_error`, plus `wasm_unavailable`, `wasm_error` and
-`unsupported_runtime` for the binding itself. `argument_not_utf8` guards config
+`input_limit_exceeded`, `handle_disposed`, `internal_error`, plus `wasm_unavailable`,
+`wasm_error` and `unsupported_runtime` for the binding itself. `argument_not_utf8` guards config
 arguments alone — `mode`, `salt`, a selected rule or family name, a spec document, `folded.text`;
 text arguments are total over lone surrogates. See
 [`docs/wasm.md`](https://github.com/AZX-PBC-OSS/tors/blob/main/docs/wasm.md) for the

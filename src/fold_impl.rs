@@ -505,6 +505,17 @@ pub fn fold_with_offsets(
     fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, with_offsets, &[])
 }
 
+/// Refuse `fold_fullstop` for a mode that does not fold the ideographic full
+/// stop, without touching any text: the argument check [`fold_with_offsets`]
+/// performs first, exposed so a caller can validate its fold options ahead of
+/// every other refusal.
+pub fn check_fold_options(mode: Mode, fold_fullstop: bool) -> Result<(), FoldError> {
+    if fold_fullstop && !mode.folds_fullstop() {
+        return Err(FoldError::FullstopRequiresNfkc);
+    }
+    Ok(())
+}
+
 /// [`fold_with_offsets`] over text carrying a [`PrintabilityMask`]: the masked
 /// positions (neutralized lone surrogates) fold as non-printable, and the
 /// output is valid UTF-8 (`U+FFFD` where a mode keeps them) with exact 1:1
@@ -517,9 +528,7 @@ pub fn fold_with_offsets_masked<'a>(
     with_offsets: bool,
     mask: PrintabilityMask<'_>,
 ) -> Result<Folded<'a>, FoldError> {
-    if fold_fullstop && !mode.folds_fullstop() {
-        return Err(FoldError::FullstopRequiresNfkc);
-    }
+    check_fold_options(mode, fold_fullstop)?;
     match mode {
         Mode::Strip(strip) => fold_table(
             text,

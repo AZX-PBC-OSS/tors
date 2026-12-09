@@ -17,6 +17,7 @@ export type TorsErrorCode =
   | "argument_not_utf8"
   | "char_limit_exceeded"
   | "handle_disposed"
+  | "input_limit_exceeded"
   | "internal_error"
   | "invalid_argument"
   | "invalid_json"
@@ -135,6 +136,19 @@ export function assertValidUtf16(value: string, argument: string): void {
 export function assertValidOptionalUtf16(value: string | undefined, argument: string): void {
   if (value !== undefined) {
     assertValidUtf16(value, argument);
+  }
+}
+
+/**
+ * Refuses an `argument` that is not a boolean.
+ *
+ * TypeScript types do not constrain JavaScript callers, and `wasm-bindgen`'s own
+ * coercion is not the package's error contract: a flag the caller mistyped is an
+ * `invalid_argument`, not a raw module failure.
+ */
+export function assertBoolean(value: unknown, argument: string): void {
+  if (typeof value !== "boolean") {
+    throw rejection("invalid_argument", `${argument} must be a boolean, not ${kindOf(value)}`);
   }
 }
 

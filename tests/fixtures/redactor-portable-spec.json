@@ -1,0 +1,47 @@
+{
+  "spec": {
+    "rules": [
+      { "kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4 }
+    ],
+    "max_input_chars": 8,
+    "on_limit_exceeded": "redact",
+    "overflow_replacement": "[overflow]"
+  },
+  "fold_mode": "nfkc_invisible",
+  "within_cap": [
+    {
+      "name": "exact_cap_fires",
+      "text": "sk-abc12",
+      "scrub": "***",
+      "scrub_folded": "***",
+      "contains": true,
+      "contains_folded": true,
+      "spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }],
+      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }]
+    },
+    {
+      "name": "hidden_scalar_is_folded",
+      "text": "sk-\u200babcd",
+      "scrub": "sk-\u200babcd",
+      "scrub_folded": "***",
+      "contains": false,
+      "contains_folded": true,
+      "spans": [],
+      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }]
+    },
+    {
+      "name": "astral_scalars_fit_the_cap",
+      "text": "🔐🔐🔐🔐🔐abc",
+      "scrub": "🔐🔐🔐🔐🔐abc",
+      "scrub_folded": "🔐🔐🔐🔐🔐abc",
+      "contains": false,
+      "contains_folded": false,
+      "spans": [],
+      "folded_spans": []
+    }
+  ],
+  "over_cap": [
+    { "name": "ascii_past_the_cap", "text": "sk-abc123" },
+    { "name": "astral_past_the_cap", "text": "🔐🔐🔐🔐🔐abcd" }
+  ]
+}

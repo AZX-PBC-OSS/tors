@@ -790,9 +790,22 @@ class CompiledRedactor:
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
     use ``scrub_log_text`` directly.
 
+    ``max_input_chars`` caps the Unicode scalar values one scan accepts
+    (lone surrogates and astral scalars each count one), checked before the
+    text is scanned. ``on_limit_exceeded`` selects what a scan past a limit
+    answers: ``"throw"`` raises, while ``"redact"`` answers fail-closed —
+    ``scrub``/``scrub_folded`` return ``overflow_replacement`` (default
+    ``"***"``, independent of ``default_replace``) and
+    ``contains``/``contains_folded`` return ``True``. Because ``"***"`` is
+    also the default rule replacement, configure a distinct
+    ``overflow_replacement`` (such as ``"[too long]"``) if callers need to
+    distinguish overflow from a normal redaction. Span reports
+    (``find_spans``, ``find_spans_folded``, ``scrub_report``) always raise,
+    because a report that could not be completed must never look clean.
+
     Every ``ValueError`` raised by ``CompiledRedactor`` carries a ``.kind``
-    attribute: ``"refused"``, ``"span_limit_exceeded"``, or
-    ``"char_limit_exceeded"``.
+    attribute: ``"refused"``, ``"input_limit_exceeded"``,
+    ``"span_limit_exceeded"``, or ``"char_limit_exceeded"``.
     """
 
     def __init__(
@@ -802,6 +815,9 @@ class CompiledRedactor:
         default_replace: str | Mapping[str, Any] | None = None,
         salt: str | None = None,
         max_spans: int | None = None,
+        max_input_chars: int | None = None,
+        on_limit_exceeded: Literal["throw", "redact"] = "throw",
+        overflow_replacement: str | None = None,
     ) -> None: ...
     def __len__(self) -> int: ...
     def scrub(self, text: str) -> str: ...
@@ -833,6 +849,24 @@ class CompiledRedactor:
         """True if any rule matches either the raw or folded lane (monotone over
         ``contains``: folding never turns a raw hit into a miss)."""
         ...
+    def find_spans_folded(
+        self,
+        text: str,
+        *,
+        mode: FoldMode = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+        resolve_overlaps: bool = True,
+    ) -> list[RedactorSpan]:
+        """The spans ``scrub_folded`` replaces, in character indices of ``text``,
+        so ``text[span["start"]:span["end"]]`` is the matched substring. With
+        ``resolve_overlaps=True`` (the default), overlap resolution is per
+        stage across the staged splice, so cross-stage spans can overlap in
+        input coordinates; ``resolve_overlaps=False`` runs an input-only,
+        no-splice diagnostic scan over the raw and folded lanes separately (not
+        necessarily a superset of resolved mode). Deletion gaps immediately
+        before or after a match widen the span through the gap."""
+        ...
 
 class CompiledKeyMatcher:
     """A compiled sensitive-key matcher over metadata key paths
@@ -860,8 +894,8 @@ class CompiledKeyMatcher:
     (``MAX_KEY_MATCHER_BYTES``), raising ``ValueError`` when exceeded. Every
     ``ValueError`` raised by ``CompiledKeyMatcher`` carries a ``.kind``
     attribute (``"refused"``, from the ``"refused"`` /
-    ``"span_limit_exceeded"`` / ``"char_limit_exceeded"`` taxonomy shared
-    with ``CompiledRedactor``)."""
+    ``"input_limit_exceeded"`` / ``"span_limit_exceeded"`` /
+    ``"char_limit_exceeded"`` taxonomy shared with ``CompiledRedactor``)."""
 
     def __init__(
         self,

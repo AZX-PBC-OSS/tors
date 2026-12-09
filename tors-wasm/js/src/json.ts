@@ -50,25 +50,33 @@ function parse(source: string, operation: string): unknown {
  * `value` as the JSON text the module reads, or the failure naming what has no JSON
  * spelling.
  *
- * Spec callers supply `nonFiniteCode`: JSON otherwise writes NaN and infinities as
- * `null`, which the schema reads as an absent field and silently replaces with a default.
+ * Spec callers supply `invalidValueCode`: JSON otherwise writes NaN and infinities as
+ * `null` and omits symbol- and function-valued properties, which the schema could read
+ * as absent fields and silently replace with defaults.
  */
 export function jsonText(
   value: unknown,
   argument: string,
-  nonFiniteCode?: TorsErrorCode,
+  invalidValueCode?: TorsErrorCode,
 ): string {
   let text: string | undefined;
   try {
     text =
-      nonFiniteCode === undefined
+      invalidValueCode === undefined
         ? JSON.stringify(value)
         : JSON.stringify(value, (key, item: unknown): unknown => {
             if (typeof item === "number" && !Number.isFinite(item)) {
               const field = key === "" ? "the root value" : `field ${JSON.stringify(key)}`;
               throw new TorsError(
-                nonFiniteCode,
+                invalidValueCode,
                 `${argument} has a non-finite number at ${field}; numeric spec fields must be finite`,
+              );
+            }
+            if (typeof item === "symbol" || typeof item === "function") {
+              const field = key === "" ? "the root value" : `field ${JSON.stringify(key)}`;
+              throw new TorsError(
+                invalidValueCode,
+                `${argument} has a ${typeof item} at ${field}; spec values must have a JSON spelling`,
               );
             }
             return item;

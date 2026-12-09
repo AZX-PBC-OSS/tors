@@ -939,6 +939,32 @@ fn fold_fullstop_defaults_per_mode_and_is_refused_where_it_cannot_apply() {
 }
 
 #[test]
+fn fold_option_validation_agrees_with_the_fold_that_follows_it() {
+    // The scan-free check the TypeScript boundary runs when it refuses an
+    // oversized input before copying it: it must report exactly the option
+    // refusal the fold itself would, so an incoherent option never hides
+    // behind the input limit.
+    let cases = [
+        (None, None),
+        (Some("nfkc_invisible"), None),
+        (Some("nfkc_invisible"), Some(true)),
+        (Some("ascii_printable"), None),
+        (Some("minimal"), Some(true)),
+        (Some("nope"), None),
+        (Some("nope"), Some(true)),
+    ];
+    for (mode, fold_fullstop) in cases {
+        let checked = core::validate_fold_options(mode, fold_fullstop)
+            .err()
+            .map(|error| error.code());
+        let folded = core::fold_with_offsets_json("text", mode, fold_fullstop, None, &[])
+            .err()
+            .map(|error| error.code());
+        assert_eq!(checked, folded, "{mode:?} with {fold_fullstop:?}");
+    }
+}
+
+#[test]
 fn unfold_rejects_malformed_and_inconsistent_documents() {
     let folded = core::fold_with_offsets_json("a\u{200B}b", Some("minimal"), None, None, &[])
         .expect("a valid mode");

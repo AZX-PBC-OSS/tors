@@ -33,6 +33,13 @@ const PARITY_MATRIX = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
 );
 
+/** One portable spec and its pinned observations, shared with the Python and
+ * tors-wasm suites so all three real entry points answer the same. */
+const PORTABLE_SPEC = new URL(
+  "../../../tests/fixtures/redactor-portable-spec.json",
+  import.meta.url,
+);
+
 /** The whole PEM block the truncated-PEM lane consumes. */
 const PEM_BLOCK = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----";
 
@@ -62,6 +69,11 @@ const TELEMETRY_KEYS = [
 
 /** What the boundary substitutes for each lone UTF-16 surrogate. */
 const REPLACEMENT = "\ufffd";
+
+/** A compiled span as `[start, end, rule]`, the values a report promises. */
+function spanRange(span) {
+  return [span.start, span.end, span.rule];
+}
 
 // --- the builders ---------------------------------------------------------
 
@@ -817,15 +829,410 @@ test("maxSpans refuses the scan instead of truncating the answer", () => {
   );
 });
 
+test("maxInputChars short-circuits oversized text before any WASM copy", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })], {
+      maxInputChars: 8,
+    }),
+    (redactor) => {
+      // `🔐sk-abcd` is eight Unicode scalars in nine UTF-16 code units: the cap
+      // counts scalars, as `maxChars` does.
+      assert.equal(redactor.scrub("🔐sk-abcd"), "🔐***");
+      const over = "sk-abcdef";
+      for (const call of [
+        () => redactor.scrub(over),
+        () => redactor.contains(over),
+        () => redactor.findSpans(over),
+        () => redactor.scrubReport(over),
+        () => redactor.scrubFolded(over),
+        () => redactor.containsFolded(over),
+        () => redactor.findSpansFolded(over),
+      ]) {
+        refused("input_limit_exceeded", call);
+      }
+    },
+  );
+
+  // A rule-free redactor is the identity within its cap and enforces it too.
+  withHandle(CompiledRedactor.fromRules([], { maxInputChars: 2 }), (redactor) => {
+    assert.equal(redactor.scrub(""), "");
+    // The narrow band `cap < length <= cap * 2` walks scalars: a valid pair is
+    // one scalar, a lone surrogate is one, and four ASCII units cannot fit.
+    assert.equal(redactor.scrub("🔐"), "🔐");
+    assert.equal(redactor.scrub("🔐a"), "🔐a");
+    assert.equal(redactor.scrub("\ud800\ud800"), "\ufffd\ufffd");
+    refused("input_limit_exceeded", () => redactor.scrub("🔐ab"));
+    refused("input_limit_exceeded", () => redactor.scrub("\ud800\ud800\ud800"));
+    // Past `2 * cap` code units the answer is O(1) without walking the text.
+    refused("input_limit_exceeded", () => redactor.scrub("abcdef"));
+  });
+
+  // `cap = 0` accepts only the empty string.
+  withHandle(CompiledRedactor.fromRules([], { maxInputChars: 0 }), (redactor) => {
+    assert.equal(redactor.scrub(""), "");
+    refused("input_limit_exceeded", () => redactor.scrub("a"));
+  });
+});
+
+test("the redact policy answers fail-closed while span reports still refuse", () => {
+  const rules = [Rule.prefix("sk", ["sk-"], { minTail: 4 })];
+  withHandle(
+    CompiledRedactor.fromRules(rules, {
+      maxInputChars: 4,
+      onLimitExceeded: "redact",
+    }),
+    (redactor) => {
+      const over = "sk-abc12345";
+      assert.equal(redactor.scrub(over), "***");
+      assert.equal(redactor.scrubFolded(over), "***");
+      assert.equal(redactor.contains(over), true);
+      assert.equal(redactor.containsFolded(over), true);
+      // A report can never be fabricated from an input the engine did not scan.
+      refused("input_limit_exceeded", () => redactor.findSpans(over));
+      refused("input_limit_exceeded", () => redactor.scrubReport(over));
+      refused("input_limit_exceeded", () => redactor.findSpansFolded(over));
+
+      // The policy answers limit overflows only: an incoherent option still
+      // reports itself, and it wins over the overflow.
+      refused("invalid_mode", () => redactor.scrubFolded(over, "nope"));
+      refused("invalid_argument", () => redactor.scrubFolded(over, "minimal", undefined, true));
+      refused("invalid_mode", () => redactor.containsFolded(over, "nope"));
+      refused("invalid_argument", () => redactor.containsFolded(over, "minimal", undefined, true));
+      refused("invalid_mode", () => redactor.findSpansFolded(over, { mode: "nope" }));
+      refused("invalid_argument", () => redactor.findSpansFolded(over, { maxChars: -1 }));
+      refused("invalid_argument", () => redactor.findSpansFolded(over, { resolveOverlaps: null }));
+
+      // The no-text validator keeps the fold's exact order: maxChars shape,
+      // then foldFullstop shape, then the mode name and mode combination.
+      const badMax = refused("invalid_argument", () =>
+        redactor.findSpansFolded(over, { mode: "nope", maxChars: -1, foldFullstop: null }),
+      );
+      assert.match(badMax.message, /max_chars/);
+      const badFullstop = refused("invalid_argument", () =>
+        redactor.findSpansFolded(over, { mode: "nope", foldFullstop: null }),
+      );
+      assert.match(badFullstop.message, /fold_fullstop/);
+    },
+  );
+
+  for (const overflowReplacement of ["[too long]", ""]) {
+    withHandle(
+      CompiledRedactor.fromRules(rules, {
+        maxInputChars: 4,
+        onLimitExceeded: "redact",
+        overflowReplacement,
+      }),
+      (redactor) => {
+        assert.equal(redactor.scrub("sk-abc12345"), overflowReplacement);
+      },
+    );
+  }
+
+  // A folded character cap and the span budget fail closed the same way:
+  // `scrub`/`scrubFolded` answer the replacement, while a report always throws.
+  withHandle(
+    CompiledRedactor.fromRules(rules, { maxSpans: 1, onLimitExceeded: "redact" }),
+    (redactor) => {
+      const two = "sk-abc12345 sk-def67890";
+      assert.equal(redactor.scrub(two), "***");
+      assert.equal(redactor.scrubFolded("abc", "ascii_printable", 2), "***");
+      refused("span_limit_exceeded", () => redactor.findSpans(two));
+      refused("span_limit_exceeded", () => redactor.scrubReport(two));
+      refused("span_limit_exceeded", () => redactor.findSpansFolded(two));
+      refused("char_limit_exceeded", () =>
+        redactor.findSpansFolded("abc", { maxChars: 2 }),
+      );
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules(rules, { maxInputChars: 4, onLimitExceeded: "throw" }),
+    (redactor) => {
+      refused("input_limit_exceeded", () => redactor.scrub("sk-abc12345"));
+      refused("input_limit_exceeded", () => redactor.contains("sk-abc12345"));
+    },
+  );
+});
+
+test("input limits preserve argument and disposal error precedence", () => {
+  withHandle(
+    CompiledRedactor.fromRules([], { maxInputChars: 0, onLimitExceeded: "redact" }),
+    (redactor) => {
+      // A wrong text type is an argument error, never an overflow answer, and
+      // it wins over an invalid option just as it does without a compiled cap.
+      for (const call of [
+        () => redactor.scrub(null),
+        () => redactor.scrubReport(null),
+        () => redactor.findSpans(null, null),
+        () => redactor.contains(null),
+        () => redactor.scrubFolded(null),
+        () => redactor.containsFolded(null),
+        () => redactor.findSpansFolded(null, { resolveOverlaps: null }),
+      ]) {
+        refused("invalid_argument", call);
+      }
+      refused("invalid_argument", () => redactor.findSpans("x", null));
+      refused("invalid_argument", () => redactor.findSpansFolded("x", { resolveOverlaps: null }));
+
+      redactor.free();
+      // Disposal is checked first even when the text would overflow and the
+      // policy would otherwise answer fail-closed.
+      for (const call of [
+        () => redactor.scrub("x"),
+        () => redactor.scrubReport("x"),
+        () => redactor.findSpans("x"),
+        () => redactor.contains("x"),
+        () => redactor.scrubFolded("x"),
+        () => redactor.containsFolded("x"),
+        () => redactor.findSpansFolded("x"),
+      ]) {
+        refused("handle_disposed", call);
+      }
+    },
+  );
+});
+
+test("a portable spec round-trips the limits and the overflow policy", () => {
+  const spec = JSON.stringify({
+    rules: [{ kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: 4 }],
+    max_input_chars: 4,
+    on_limit_exceeded: "redact",
+    overflow_replacement: "[too long]",
+  });
+  withHandle(CompiledRedactor.fromJson(spec), (redactor) => {
+    const over = "sk-abc12345";
+    assert.equal(redactor.scrub(over), "[too long]");
+    assert.equal(redactor.scrubFolded(over), "[too long]");
+    assert.equal(redactor.contains(over), true);
+    assert.equal(redactor.containsFolded(over), true);
+    refused("input_limit_exceeded", () => redactor.scrubReport(over));
+    refused("input_limit_exceeded", () => redactor.findSpans(over));
+    refused("input_limit_exceeded", () => redactor.findSpansFolded(over));
+    assert.equal(redactor.scrub("abcd"), "abcd", "within the cap the scan runs");
+  });
+});
+
+test("the portable limits spec's observations hold on this surface", () => {
+  const portable = JSON.parse(readFileSync(PORTABLE_SPEC, "utf8"));
+  withHandle(CompiledRedactor.fromJson(JSON.stringify(portable.spec)), (redactor) => {
+    const { fold_mode: mode } = portable;
+    for (const observation of portable.within_cap) {
+      const { name, text } = observation;
+      assert.equal(redactor.scrub(text), observation.scrub, name);
+      assert.equal(redactor.scrubFolded(text, mode), observation.scrub_folded, name);
+      assert.equal(redactor.contains(text), observation.contains, name);
+      assert.equal(redactor.containsFolded(text, mode), observation.contains_folded, name);
+      assert.deepEqual(redactor.findSpans(text), observation.spans, name);
+      assert.deepEqual(redactor.findSpansFolded(text, { mode }), observation.folded_spans, name);
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, observation.scrub, name);
+      assert.deepEqual(report.spans, observation.spans, name);
+    }
+
+    // A limit overflow is the compiled policy's answer for scrubs and the fire
+    // predicate, and an unconditional refusal for every report.
+    const replacement = portable.spec.overflow_replacement;
+    for (const { name, text } of portable.over_cap) {
+      assert.equal(redactor.scrub(text), replacement, name);
+      assert.equal(redactor.scrubFolded(text, mode), replacement, name);
+      assert.equal(redactor.contains(text), true, name);
+      assert.equal(redactor.containsFolded(text, mode), true, name);
+      refused("input_limit_exceeded", () => redactor.findSpans(text));
+      refused("input_limit_exceeded", () => redactor.scrubReport(text));
+      refused("input_limit_exceeded", () => redactor.findSpansFolded(text, { mode }));
+    }
+  });
+});
+
+test("the limit options are validated fail-closed at compile time", () => {
+  for (const options of [
+    { onLimitExceeded: "bogus" },
+    { overflowReplacement: "***" },
+    { onLimitExceeded: "throw", overflowReplacement: "***" },
+    { maxInputChars: -1 },
+    { maxInputChars: 1.5 },
+    { maxInputChars: 2 ** 32 },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], options));
+  }
+  for (const options of [
+    { onLimitExceeded: "\ud800" },
+    { onLimitExceeded: "redact", overflowReplacement: "\udc00" },
+  ]) {
+    refused("argument_not_utf8", () => CompiledRedactor.fromRules([], options));
+  }
+
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], on_limit_exceeded: "bogus" })),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], overflow_replacement: "***" })),
+  );
+  refused("argument_not_utf8", () =>
+    CompiledRedactor.fromJson(
+      '{"rules": [], "on_limit_exceeded": "redact", "overflow_replacement": "\ud800"}',
+    ),
+  );
+  // The escaped spelling is well-formed JSON text, so the document reaches the
+  // engine, whose own decoder refuses the unpaired escape.
+  refused("invalid_json", () =>
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [], on_limit_exceeded: "redact", overflow_replacement: "\ud800" }),
+    ),
+  );
+});
+
+test("findSpansFolded reports exact UTF-16 spans in both overlap modes", () => {
+  const rules = [
+    {
+      kind: "segment",
+      name: "abc",
+      segments: [{ kind: "literal", value: "abcdefghij" }],
+      left_boundary: "none",
+      right_boundary: "none",
+    },
+    {
+      kind: "segment",
+      name: "bcd",
+      segments: [{ kind: "literal", value: "fghijklmno" }],
+      left_boundary: "none",
+      right_boundary: "none",
+    },
+  ];
+  withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+    // The astral prefix is two UTF-16 code units but one scalar: the report is
+    // the caller's coordinate space in both modes.
+    const text = "🔐abcdefghijklmno";
+    assert.deepEqual(
+      redactor.findSpansFolded(text, { mode: "nfkc_invisible" }).map(spanRange),
+      redactor.findSpans(text).map(spanRange),
+    );
+    assert.deepEqual(
+      redactor
+        .findSpansFolded(text, { mode: "nfkc_invisible", resolveOverlaps: false })
+        .map(spanRange),
+      redactor.findSpans(text, false).map(spanRange),
+    );
+  });
+
+  // The default mode folds a hiding zero-width space away and reports the
+  // original text the splice replaces.
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("sk", ["sk-"], { minTail: 4, tailCharset: "token_dot" }),
+    ]),
+    (redactor) => {
+      const split = "sk-\u200Babc12345";
+      assert.deepEqual(redactor.findSpansFolded(split, { mode: "minimal" }).map(spanRange), [
+        [0, 12, "sk"],
+      ]);
+      assert.equal(redactor.scrubFolded(split, "minimal"), "***");
+
+      // `ascii_printable` is the default mode, and it drops the zero-width
+      // space too, so the default report is that mode's.
+      assert.deepEqual(
+        redactor.findSpansFolded(split).map(spanRange),
+        redactor.findSpansFolded(split, { mode: "ascii_printable" }).map(spanRange),
+      );
+      assert.deepEqual(redactor.findSpansFolded(split, null), redactor.findSpansFolded(split));
+
+      // A valid foldFullstop value reaches the new report method: NFKC's
+      // default reveals this token, while opting out leaves U+3002 intact.
+      const fullstop = "sk-ab。c12345";
+      assert.deepEqual(
+        redactor.findSpansFolded(fullstop, { mode: "nfkc_invisible" }).map(spanRange),
+        [[0, 12, "sk"]],
+      );
+      assert.deepEqual(
+        redactor
+          .findSpansFolded(fullstop, { mode: "nfkc_invisible", foldFullstop: false })
+          .map(spanRange),
+        [],
+      );
+    },
+  );
+
+  // A lone surrogate is masked and folds as non-printable, exactly as it does
+  // in `scrubFolded`; both report modes still index the caller's string after
+  // an astral prefix, including the unresolved non-identity fold lane.
+  withHandle(
+    CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]),
+    (redactor) => {
+      const split = "🔐sk-\ud800abc12345";
+      for (const resolveOverlaps of [true, false]) {
+        assert.deepEqual(
+          redactor.findSpansFolded(split, { mode: "renderless", resolveOverlaps }).map(spanRange),
+          [[2, 14, "sk"]],
+        );
+      }
+      assert.equal(redactor.scrubFolded(split, "renderless"), "🔐***");
+    },
+  );
+});
+
+test("findSpansFolded validates its fold options and character cap", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]),
+    (redactor) => {
+      refused("char_limit_exceeded", () =>
+        redactor.findSpansFolded("a\u200Bb", { mode: "minimal", maxChars: 1 }),
+      );
+      refused("invalid_mode", () => redactor.findSpansFolded("x", { mode: "nope" }));
+      refused("invalid_argument", () =>
+        redactor.findSpansFolded("x", { mode: "minimal", foldFullstop: true }),
+      );
+      refused("invalid_argument", () => redactor.findSpansFolded("x", { maxChars: Number.NaN }));
+      for (const resolveOverlaps of [null, "yes", 1]) {
+        refused("invalid_argument", () =>
+          redactor.findSpansFolded("x", { resolveOverlaps }),
+        );
+      }
+      refused("argument_not_utf8", () => redactor.findSpansFolded("x", { mode: "\ud800" }));
+      // Argument shape is checked before the scan: a non-string text, a
+      // non-object options bag, and a non-boolean overlap flag each refuse.
+      refused("invalid_argument", () => redactor.findSpansFolded(null));
+      refused("invalid_argument", () => redactor.findSpansFolded("x", "options"));
+      refused("invalid_argument", () => redactor.findSpans("x", null));
+    },
+  );
+});
+
 test("fromRules refuses non-finite numeric fields instead of applying defaults", () => {
   // JSON.stringify writes NaN and infinities as null. In this schema null means
   // "absent", so serialization must not turn a bad limit into an unbounded scan or
   // a bad rule bound into the engine's default before validation can see it.
   for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     refused("invalid_spec", () => CompiledRedactor.fromRules([], { maxSpans: value }));
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], { maxInputChars: value }));
     refused("invalid_spec", () =>
       CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: value })]),
     );
+  }
+});
+
+test("compiled specs refuse values that JSON would omit", () => {
+  // An invalid value must not silently become a default merely because JSON.stringify
+  // omits symbol- and function-valued object properties, wherever it sits in the spec.
+  for (const options of [
+    { maxInputChars: Symbol("cap") },
+    { maxInputChars: () => 1 },
+    { maxSpans: Symbol("cap") },
+    { maxSpans: () => 1 },
+    { defaultReplace: Symbol("replace") },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], options));
+  }
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([
+      { kind: "prefix", name: "sk", prefixes: ["sk-"], min_tail: () => 4 },
+    ]),
+  );
+  for (const options of [
+    { caseInsensitive: Symbol("flag") },
+    { matchMode: () => "exact" },
+    { exactKeys: Symbol("keys") },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
   }
 });
 
@@ -865,6 +1272,7 @@ test("compiled-handle text arguments are total, while spec and mode arguments st
         () => redactor.contains("\ud800"),
         () => redactor.scrubFolded("\ud800"),
         () => redactor.containsFolded("\ud800"),
+        () => redactor.findSpansFolded("\ud800"),
         () => matcher.isSensitive("\ud800"),
         () => matcher.matchingKey("ok \udc00"),
       ]) {
@@ -1354,6 +1762,7 @@ test("a compiled redactor releases its handle once, and every later call refuses
     () => redactor.contains("sk-abc12345"),
     () => redactor.scrubFolded("sk-abc12345"),
     () => redactor.containsFolded("sk-abc12345"),
+    () => redactor.findSpansFolded("sk-abc12345"),
   ]) {
     refused("handle_disposed", call);
   }

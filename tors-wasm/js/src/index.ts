@@ -72,7 +72,9 @@ export type {
 export {
   CompiledKeyMatcher,
   CompiledRedactor,
+  type FoldedFindSpansOptions,
   type KeyMatcherOptions,
+  type LimitExceededAction,
   type RedactorOptions,
 } from "./redactor.js";
 export type {

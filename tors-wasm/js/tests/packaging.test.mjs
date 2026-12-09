@@ -180,7 +180,11 @@ test("compiled handle method and disposal failures stay inside the package error
     const real = require(${JSON.stringify(realModule)});
     class WasmRedactor {
       static from_json() {
-        return { free() { throw new Error("disposal native failure"); } };
+        return {
+          max_input_chars() { return undefined; },
+          overflow_replacement() { return undefined; },
+          free() { throw new Error("disposal native failure"); },
+        };
       }
     }
     class WasmKeyMatcher {
@@ -203,6 +207,93 @@ test("compiled handle method and disposal failures stay inside the package error
     for (const handle of [pkg.CompiledRedactor.fromRules([]), matcher]) {
       const raised = refused("wasm_error", () => handle.free(), pkg.TorsError);
       assert.match(raised.message, /disposal native failure/);
+    }
+  });
+});
+
+test("constructor metadata failures free the handle instead of leaking it", async () => {
+  // A handle whose metadata cannot be read is still owned by the failed
+  // construction: releasing it on the way out is what keeps a rejected
+  // `fromRules`/`fromJson` from leaking WASM memory for the process lifetime.
+  const root = mkdtempSync(join(tmpdir(), "tors-construct-"));
+  try {
+    const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+    for (const failingMethod of ["max_input_chars", "overflow_replacement"]) {
+      const freed = join(root, failingMethod);
+      const maxInputRead =
+        failingMethod === "max_input_chars"
+          ? 'throw new Error("metadata read failure");'
+          : "return undefined;";
+      const overflowRead =
+        failingMethod === "overflow_replacement"
+          ? 'throw new Error("metadata read failure");'
+          : "return undefined;";
+      const source = `
+        const { appendFileSync } = require("node:fs");
+        const real = require(${JSON.stringify(realModule)});
+        class WasmRedactor {
+          static from_json() {
+            return {
+              max_input_chars() { ${maxInputRead} },
+              overflow_replacement() { ${overflowRead} },
+              free() { appendFileSync(${JSON.stringify(freed)}, "freed\\n"); },
+            };
+          }
+        }
+        module.exports = { ...real, WasmRedactor };
+      `;
+      await withModule(source, (pkg) => {
+        const raised = refused(
+          "wasm_error",
+          () => pkg.CompiledRedactor.fromRules([]),
+          pkg.TorsError,
+        );
+        assert.match(raised.message, /metadata read failure/);
+        assert.equal(readFileSync(freed, "utf8"), "freed\n", `${failingMethod} freed once`);
+      });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("oversized input is answered before the compiled handle sees it", async () => {
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    class WasmRedactor {
+      static from_json() {
+        const handle = {
+          max_input_chars() { return 0; },
+          overflow_replacement() { return "***"; },
+          free() {},
+        };
+        for (const method of [
+          "scrub", "scrub_report_json", "find_spans_json", "contains",
+          "scrub_folded", "contains_folded", "find_spans_folded",
+        ]) {
+          handle[method] = () => { throw new Error("oversized text reached " + method); };
+        }
+        return handle;
+      }
+    }
+    module.exports = { ...real, WasmRedactor };
+  `;
+  await withModule(source, (pkg) => {
+    const redactor = pkg.CompiledRedactor.fromRules([], {
+      maxInputChars: 0,
+      onLimitExceeded: "redact",
+    });
+    try {
+      assert.equal(redactor.scrub("x"), "***");
+      assert.equal(redactor.scrubFolded("x"), "***");
+      assert.equal(redactor.contains("x"), true);
+      assert.equal(redactor.containsFolded("x"), true);
+      refused("input_limit_exceeded", () => redactor.scrubReport("x"), pkg.TorsError);
+      refused("input_limit_exceeded", () => redactor.findSpans("x"), pkg.TorsError);
+      refused("input_limit_exceeded", () => redactor.findSpansFolded("x"), pkg.TorsError);
+    } finally {
+      redactor.free();
     }
   });
 });

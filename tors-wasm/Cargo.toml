@@ -44,8 +44,9 @@ wasm-bindgen = "0.2"
 
 # The release module is optimised for size: `-Oz` shrinks the binary at the
 # cost of extra inlining, which is the right trade for code that ships over the
-# network. `--enable-bulk-memory` is required because `wasm32-unknown-unknown`
-# emits `memory.copy`/`memory.fill` by default, and
+# network. `--converge` repeats those passes to a fixed point, since one round
+# leaves size on the table. `--enable-bulk-memory` is required because
+# `wasm32-unknown-unknown` emits `memory.copy`/`memory.fill` by default, and
 # `--enable-nontrapping-float-to-int` because Rust compiles every `as` cast from
 # a float (the JS-number `max_chars` validation) to the saturating
 # `i32.trunc_sat_f64_u`; Binaryen rejects both unless told the module may use
@@ -53,13 +54,16 @@ wasm-bindgen = "0.2"
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = [
     "-Oz",
+    "--converge",
     "--enable-bulk-memory",
     "--enable-nontrapping-float-to-int",
 ]
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
+# Fat LTO lets the size passes see through the `tors-core` boundary too; the
+# module ships over the network, so the extra link time is the right trade.
+lto = "fat"
 codegen-units = 1
 # Leave `strip` unset: stripping symbols in rustc removes the `target_features`
 # custom section before wasm-bindgen reads it, forcing the larger legacy retptr
