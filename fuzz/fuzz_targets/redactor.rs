@@ -146,15 +146,18 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
     let mut spec = match case.kind % 5 {
         0 => {
-            let builtin = [
+            let builtins = [
                 "log:uri_userinfo",
+                "log:uri_userinfo_full",
+                "log:bare_bearer",
                 "log:secret_tokens",
                 "log:jwt_tokens",
                 "secret:stripe_key",
                 "secret:pem_key",
                 "pii:contact_email",
                 "pii:credit_card",
-            ][case.count as usize % 7];
+            ];
+            let builtin = builtins[case.count as usize % builtins.len()];
             rule(
                 &name,
                 RuleSpecKind::Builtin {
@@ -512,21 +515,23 @@ fn check_max_spans() {
     );
 }
 
-/// Non-retriggering configurations are fixed points: one built-in log rule
-/// masked to `***`, and one literal placeholder that cannot contain its own
-/// marker.
+/// Assert one configuration fires on `text` and is a fixed point afterwards.
+fn assert_idempotent(redactor: &CompiledRedactor, text: &str) {
+    let once = redactor.scrub(text).expect("no budget").into_owned();
+    assert_ne!(once, text, "the idempotence lane never fired on {text:?}");
+    let twice = redactor.scrub(&once).expect("no budget");
+    assert!(
+        matches!(twice, Cow::Borrowed(_)) && twice.as_ref() == once,
+        "a non-retriggering config was not idempotent: {once:?} -> {twice:?}"
+    );
+}
+
+/// Non-retriggering configurations are fixed points: a built-in log rule
+/// masked to `***` and one literal placeholder that cannot contain its own
+/// marker. The widest userinfo mode re-matches the `***` userinfo it spliced
+/// (its span is still a candidate) but splices back to the same text, which
+/// [`CompiledRedactor::scrub`] normalizes to the borrow.
 fn check_idempotence() {
-    let userinfo = CompiledRedactor::compile(
-        vec![rule(
-            "userinfo",
-            RuleSpecKind::Builtin {
-                builtin: BuiltinRule::parse("log:uri_userinfo").expect("a known log rule"),
-            },
-        )],
-        None,
-        None,
-    )
-    .expect("compiles");
     let placeholder_spec = {
         let mut spec = rule(
             "sk",
@@ -547,18 +552,30 @@ fn check_idempotence() {
     };
     let placeholder =
         CompiledRedactor::compile(vec![placeholder_spec], None, None).expect("compiles");
-    for (redactor, text) in [
-        (userinfo, "see https://user:pass@host/var/app/file.py now"),
-        (placeholder, "a sk-abc12345 b"),
+    for (builtin, text) in [
+        (
+            "log:uri_userinfo",
+            "see https://user:pass@host/var/app/file.py now",
+        ),
+        (
+            "log:uri_userinfo_full",
+            "see https://token@host/var/app/file.py now",
+        ),
+        (
+            "log:bare_bearer",
+            "curl -H 'Bearer status-secret' https://example.com",
+        ),
     ] {
-        let once = redactor.scrub(text).expect("no budget").into_owned();
-        assert_ne!(once, text, "the idempotence lane never fired on {text:?}");
-        let twice = redactor.scrub(&once).expect("no budget");
-        assert!(
-            matches!(twice, Cow::Borrowed(_)) && twice.as_ref() == once,
-            "a non-retriggering config was not idempotent: {once:?} -> {twice:?}"
+        let spec = rule(
+            "log",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known log rule"),
+            },
         );
+        let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
+        assert_idempotent(&redactor, text);
     }
+    assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
 /// `CompiledKeyMatcher` under fuzzed option combinations: every registered key
@@ -784,12 +801,15 @@ fuzz_target!(|case: Case| {
     // shorter key behind its `-` separator. The two trailing kv shapes plant
     // EMPTY quoted values (escaped-JSON and libpq framings): the kv value
     // grammar must skip them without reporting a span, so the
-    // empty-input-slice assertion has a dedicated trigger.
+    // empty-input-slice assertion has a dedicated trigger. The userinfo pair
+    // carries both the password and the passwordless spelling, and a
+    // token-shaped bare `Bearer` sits beside them, so the opt-in log rules in
+    // the generated builtin pool fire inside the span and identity lanes.
     let first_keys = kv_keys(&case.first);
     let first_long_key = &first_keys[1];
     let first_long_shapes = format!("{first_long_key}=secret123 x{first_long_key}=secret123");
     let augmented = format!(
-        "{} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a dob 42 \\\"password\\\": \\\"\\\" password=''",
+        "{} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a https://token@b/pa Bearer status-secret dob 42 \\\"password\\\": \\\"\\\" password=''",
         case.text,
         seed(&case.first.text, "sk-"),
         seed(&case.second.text, "password"),

@@ -1,0 +1,10 @@
+connect postgresql://worker:hunter2@db:5432/app failed
+GET https://token@contoso.com/api/v1/items 401
+dsn=postgres://user@tenant.example:p@ss@host/db sslmode=require
+redis://:pass@cache:6379/0
+amqp://user:@broker:5672/vhost
+https://@host/path and https://:@host/empty
+redirect https://user@example.com:443
+see https://host/path/alice@example.com and https://host?email=alice@example.com#section@2
+mailto:alice@example.com
+HTTP://U:PW@H

@@ -1,0 +1,8 @@
+curl -H 'Authorization: Bearer abcdefghij0123456789' https://api.example.com
+fetch failed: Bearer ab1234
+retry with Bearer abc.def and BEARER api-token
+curl -H 'Bearer status-secret'
+(Bearer abCdef, next)
+Bearer abcde= trailing padding
+Bearer	tab1234
+user:pass@host Bearer aZ9token

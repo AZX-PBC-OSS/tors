@@ -10,12 +10,26 @@
 //! invariants, over raw fuzzer strings. The DETAIL shape has both
 //! spellings of the segmenter: the real-newline line template and the
 //! repr-flattened escaped-run template (`\nDETAIL:...`), the two passes
-//! the one rule name routes to.
+//! the one rule name routes to. The two opt-in lanes (`uri_userinfo_full`
+//! and `bare_bearer`) are asserted the same way on their own as well as in
+//! the chain: each rule must clear its own shapes without a sibling rule's
+//! help.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tors::scrub_impl::{RuleSet, scrub_log_text};
+use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text};
+
+/// Assert `secret` never survives `rules` in any of the planted `shapes`.
+fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
+    for shape in shapes {
+        let out = scrub_log_text(shape, rules);
+        assert!(
+            !out.contains(secret),
+            "credential value survived the scrub: rules={rules:?} secret={secret:?} shape={shape:?} out={out:?}"
+        );
+    }
+}
 
 fuzz_target!(|s: &str| {
     // One-call fixed point — the public contract on raw inputs, on the full
@@ -31,20 +45,8 @@ fuzz_target!(|s: &str| {
         once.as_ref(),
         "the full chain is not a one-call fixed point: s={s:?} once={once:?} twice={twice:?}"
     );
-    for rule in [
-        RuleSet::PG_DETAIL_LINES,
-        RuleSet::URI_USERINFO,
-        RuleSet::URI_QUERY_CREDS,
-        RuleSet::URI_QUERY_CREDS_EXTENDED,
-        RuleSet::LIBPQ_CONNINFO_CREDS,
-        RuleSet::SECRET_TOKENS,
-        RuleSet::AUTH_HEADERS,
-        RuleSet::COOKIE_HEADERS,
-        RuleSet::OAUTH_TOKENS,
-        RuleSet::JWT_TOKENS,
-        RuleSet::PRESIGNED_URL_SIGS,
-        RuleSet::PEM_KEY_TRUNCATED,
-    ] {
+    for name in LOG_RULES_ALL_NAMES {
+        let rule = RuleSet::from_name(name).expect("a published log rule name");
         let once = scrub_log_text(s, rule);
         let twice = scrub_log_text(once.as_ref(), rule);
         assert_eq!(
@@ -82,128 +84,176 @@ fuzz_target!(|s: &str| {
     // every rule's value/token class accepts it whole, so a surviving
     // secret is unambiguously a miss, and no pass can eat an anchor that
     // is not there.)
-    for planted in [
-        format!("a://u:{secret}@h"),
-        format!("?password={secret}&x=1"),
-        format!("?passphrase={secret}&x=1"),
-        format!("?passwd={secret}&x=1"),
-        format!("?pwd={secret}&x=1"),
-        format!("?sslpassword={secret}&x=1"),
-        // The extended key set's shapes (the default chain runs the
-        // widest key set): an alnum value behind an ops-standard key
-        // never survives either.
-        format!("?sig={secret}&x=1"),
-        format!("?api_key={secret}&x=1"),
-        format!("?apikey={secret}&x=1"),
-        format!("?key={secret}&x=1"),
-        format!("?access_key={secret}&x=1"),
-        format!("?sas_token={secret}&x=1"),
-        format!("?token={secret}&x=1"),
-        format!("?secret={secret}&x=1"),
-        format!("?passkey={secret}&x=1"),
-        format!("?auth={secret}&x=1"),
-        // The evidenced cloud, webhook, OAuth, and signing names (the
-        // closed-set widening): the multi-step suffix chain's longest
-        // name and a prefix-pair member included, plus the rest of the
-        // 14 added names so every widened key is fuzz-covered.
-        format!("?aws_secret_access_key={secret}&x=1"),
-        format!("?client_secret={secret}&x=1"),
-        format!("?client_assertion={secret}&x=1"),
-        format!("?auth_token={secret}&x=1"),
-        format!("?session_token={secret}&x=1"),
-        format!("?aws_session_token={secret}&x=1"),
-        format!("?secret_access_key={secret}&x=1"),
-        format!("?signing_secret={secret}&x=1"),
-        format!("?webhook_secret={secret}&x=1"),
-        format!("?bearer_token={secret}&x=1"),
-        format!("?private_key={secret}&x=1"),
-        format!("?account_key={secret}&x=1"),
-        format!("?secret_key={secret}&x=1"),
-        format!("?shared_key={secret}&x=1"),
-        format!("x\nDETAIL:{secret}\ny"),
-        format!("x\n| | DETAIL:{secret}\ny"),
-        format!("E('x\\nDETAIL:{secret}')"),
-        format!("E('x\\n+ DETAIL:{secret}')"),
-        // Combined userinfo + escaped-DETAIL shapes: neither a password nor a
-        // DETAIL payload may survive under plain, CRLF, double-\r, guttered,
-        // or no-`@` spellings.
-        format!("pg://u:{secret}\\nDETAIL:x@h')"),
-        format!("pg://u:{secret}\\r\\nDETAIL:x@h')"),
-        format!("pg://u:{secret}\\n    +   | DETAIL:x@h')"),
-        format!("pg://u:{secret}\\n\t| DETAIL:x@h')"),
-        format!("pg://u:{secret}\\nDETAIL:no-at')"),
-        format!("pg://u:{secret}\\r\\r\\nDETAIL:x@h')"),
-        format!("pg://u:p@h\\nDETAIL:{secret}')"),
-        format!("pg://u:p\\n    +   | DETAIL:{secret}')"),
-        // The protocol rules' shapes: the value classes all accept an
-        // alnum-only secret whole, so a survivor is unambiguously a miss.
-        format!("Authorization: Bearer {secret}"),
-        format!("Authorization: Basic {secret}"),
-        format!("Cookie: sid={secret}; theme=dark"),
-        format!(
-            "Set-Cookie: sid={secret}; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly"
-        ),
-        format!(r#"{{"Cookie": "sid={secret}; b=2"}}"#),
-        format!(r#"{{"msg":"request had cookie: sid={secret}; theme=dark","level":"INFO"}}"#),
-        format!("'Set-Cookie': 'sid={secret}'"),
-        format!(r#"\"Cookie\": \"sid={secret}\""#),
-        format!("curl -H 'Cookie: sid={secret}; b=2' https://example.com"),
-        format!("AWS_SECRET_ACCESS_KEY={secret}/a+b="),
-        format!("access_token={secret}&x=1"),
-        format!("refreshToken: {secret}"),
-        // Backslash escapes are credential content in every OAuth frame,
-        // not a truncation point that can leave the planted suffix behind:
-        // the four framings (unquoted, quoted, escaped-JSON, repr) over the
-        // escape spellings the value grammar must consume (\uXXXX, \/, \\,
-        // a trailing \\ before the closing quote) and the RFC 6749/7523
-        // names in their snake_case and camelCase JSON spellings.
-        format!(r#""access_token": "\u005a{secret}""#),
-        format!(r#""access_token": "abc\/def\u002f{secret}""#),
-        format!(r#""access_token": "{secret}\\""#),
-        format!(r#""client_secret": "abc\\{secret}""#),
-        format!(r#"\"client_secret\": \"\u005a{secret}\""#),
-        format!(r#"\"client_secret\": \"abc\\def{secret}\""#),
-        format!(r"\'refresh_token\': \'abc\/def{secret}\'"),
-        format!(r"refresh_token=abc\\def{secret}&expires_in=3600"),
-        format!(r#""clientSecret": "{secret}""#),
-        format!(r#"\"clientAssertion\": \"\u005a{secret}\""#),
-        format!(r#""client_assertion": "abc\/def{secret}""#),
-        format!(r"client_assertion=abc\/def{secret}&expires_in=3600"),
-        format!("sig={secret}"),
-        format!("eyJaaaaaaaaaa.eyJbbbbbbbbbb.{secret}{secret}"),
-        format!("-----BEGIN RSA PRIVATE KEY-----\n{secret}"),
-        // The libpq conninfo value grammar's quoted and spaced legs.
-        format!("password = '{secret}'"),
-        format!("password=\"{secret}\""),
-        format!("pwd = '{secret}''tail'"),
-    ] {
-        let out = scrub_log_text(&planted, RuleSet::ALL);
-        assert!(
-            !out.contains(&secret),
-            "credential value survived the scrub: secret={secret:?} shape={planted:?} out={out:?}"
-        );
-    }
+    assert_secret_absent(
+        &secret,
+        RuleSet::ALL,
+        &[
+            format!("a://u:{secret}@h"),
+            format!("?password={secret}&x=1"),
+            format!("?passphrase={secret}&x=1"),
+            format!("?passwd={secret}&x=1"),
+            format!("?pwd={secret}&x=1"),
+            format!("?sslpassword={secret}&x=1"),
+            // The extended key set's shapes (the default chain runs the
+            // widest key set): an alnum value behind an ops-standard key
+            // never survives either.
+            format!("?sig={secret}&x=1"),
+            format!("?api_key={secret}&x=1"),
+            format!("?apikey={secret}&x=1"),
+            format!("?key={secret}&x=1"),
+            format!("?access_key={secret}&x=1"),
+            format!("?sas_token={secret}&x=1"),
+            format!("?token={secret}&x=1"),
+            format!("?secret={secret}&x=1"),
+            format!("?passkey={secret}&x=1"),
+            format!("?auth={secret}&x=1"),
+            // The evidenced cloud, webhook, OAuth, and signing names (the
+            // closed-set widening): the multi-step suffix chain's longest
+            // name and a prefix-pair member included, plus the rest of the
+            // 14 added names so every widened key is fuzz-covered.
+            format!("?aws_secret_access_key={secret}&x=1"),
+            format!("?client_secret={secret}&x=1"),
+            format!("?client_assertion={secret}&x=1"),
+            format!("?auth_token={secret}&x=1"),
+            format!("?session_token={secret}&x=1"),
+            format!("?aws_session_token={secret}&x=1"),
+            format!("?secret_access_key={secret}&x=1"),
+            format!("?signing_secret={secret}&x=1"),
+            format!("?webhook_secret={secret}&x=1"),
+            format!("?bearer_token={secret}&x=1"),
+            format!("?private_key={secret}&x=1"),
+            format!("?account_key={secret}&x=1"),
+            format!("?secret_key={secret}&x=1"),
+            format!("?shared_key={secret}&x=1"),
+            format!("x\nDETAIL:{secret}\ny"),
+            format!("x\n| | DETAIL:{secret}\ny"),
+            format!("E('x\\nDETAIL:{secret}')"),
+            format!("E('x\\n+ DETAIL:{secret}')"),
+            // Combined userinfo + escaped-DETAIL shapes: neither a password nor a
+            // DETAIL payload may survive under plain, CRLF, double-\r, guttered,
+            // or no-`@` spellings.
+            format!("pg://u:{secret}\\nDETAIL:x@h')"),
+            format!("pg://u:{secret}\\r\\nDETAIL:x@h')"),
+            format!("pg://u:{secret}\\n    +   | DETAIL:x@h')"),
+            format!("pg://u:{secret}\\n\t| DETAIL:x@h')"),
+            format!("pg://u:{secret}\\nDETAIL:no-at')"),
+            format!("pg://u:{secret}\\r\\r\\nDETAIL:x@h')"),
+            format!("pg://u:p@h\\nDETAIL:{secret}')"),
+            format!("pg://u:p\\n    +   | DETAIL:{secret}')"),
+            // The protocol rules' shapes: the value classes all accept an
+            // alnum-only secret whole, so a survivor is unambiguously a miss.
+            format!("Authorization: Bearer {secret}"),
+            format!("Authorization: Basic {secret}"),
+            format!("Cookie: sid={secret}; theme=dark"),
+            format!(
+                "Set-Cookie: sid={secret}; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly"
+            ),
+            format!(r#"{{"Cookie": "sid={secret}; b=2"}}"#),
+            format!(r#"{{"msg":"request had cookie: sid={secret}; theme=dark","level":"INFO"}}"#),
+            format!("'Set-Cookie': 'sid={secret}'"),
+            format!(r#"\"Cookie\": \"sid={secret}\""#),
+            format!("curl -H 'Cookie: sid={secret}; b=2' https://example.com"),
+            format!("AWS_SECRET_ACCESS_KEY={secret}/a+b="),
+            format!("access_token={secret}&x=1"),
+            format!("refreshToken: {secret}"),
+            // Backslash escapes are credential content in every OAuth frame,
+            // not a truncation point that can leave the planted suffix behind:
+            // the four framings (unquoted, quoted, escaped-JSON, repr) over the
+            // escape spellings the value grammar must consume (\uXXXX, \/, \\,
+            // a trailing \\ before the closing quote) and the RFC 6749/7523
+            // names in their snake_case and camelCase JSON spellings.
+            format!(r#""access_token": "\u005a{secret}""#),
+            format!(r#""access_token": "abc\/def\u002f{secret}""#),
+            format!(r#""access_token": "{secret}\\""#),
+            format!(r#""client_secret": "abc\\{secret}""#),
+            format!(r#"\"client_secret\": \"\u005a{secret}\""#),
+            format!(r#"\"client_secret\": \"abc\\def{secret}\""#),
+            format!(r"\'refresh_token\': \'abc\/def{secret}\'"),
+            format!(r"refresh_token=abc\\def{secret}&expires_in=3600"),
+            format!(r#""clientSecret": "{secret}""#),
+            format!(r#"\"clientAssertion\": \"\u005a{secret}\""#),
+            format!(r#""client_assertion": "abc\/def{secret}""#),
+            format!(r"client_assertion=abc\/def{secret}&expires_in=3600"),
+            format!("sig={secret}"),
+            format!("eyJaaaaaaaaaa.eyJbbbbbbbbbb.{secret}{secret}"),
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{secret}"),
+            // The libpq conninfo value grammar's quoted and spaced legs.
+            format!("password = '{secret}'"),
+            format!("password=\"{secret}\""),
+            format!("pwd = '{secret}''tail'"),
+            // The opt-in lanes' shapes in the full chain: passwordless and
+            // multi-`@` userinfo, the escaped-DETAIL truncation, and the Bearer
+            // strong/hyphenated shapes including a rejected candidate that must
+            // not consume the valid token behind it.
+            format!("a://{secret}@h"),
+            format!("a://u@contoso.com:{secret}@h"),
+            format!("pg://{secret}@h\\nDETAIL:x@h')"),
+            format!("Bearer {secret}"),
+            format!("Bearer a.b{secret}"),
+            format!("Bearer status-{secret}"),
+            format!("Bearer Authorization: Bearer {secret}"),
+            format!("Bearer short Bearer {secret}"),
+        ],
+    );
+
+    // The two opt-in lanes standalone: each one must clear its own shapes
+    // without a sibling rule's help, so a lane that only works by riding the
+    // chain cannot pass.
+    assert_secret_absent(
+        &secret,
+        RuleSet::URI_USERINFO_FULL,
+        &[
+            format!("a://{secret}@h"),
+            format!("a://u:{secret}@h"),
+            format!("a://u@contoso.com:{secret}@h"),
+            format!("pg://u:{secret}\\nDETAIL:x@h')"),
+            format!("pg://{secret}@h\\nDETAIL:x@h')"),
+            format!("a://u:{secret}\\n    +   | DETAIL:x@h')"),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
+        RuleSet::BARE_BEARER,
+        &[
+            format!("Bearer {secret}"),
+            format!("BEARER {secret}"),
+            format!("curl -H 'Bearer a.b{secret}'"),
+            format!("Bearer status-{secret}"),
+            format!("Bearer Authorization: Bearer {secret}"),
+            format!("Bearer short Bearer {secret}"),
+        ],
+    );
 
     // Fixed convergence regression cases (input-independent):
     // both convergence corners the scrub chain must absorb in ONE call: a
-    // param mask that deletes the `/` capping a userinfo user run (two
-    // value-changing rounds), and the quoted conninfo alternative whose tail
-    // the unquoted alternative then consumes (three).
+    // param mask that deletes the `/` capping the userinfo authority run
+    // (two value-changing rounds; the widest mode then masks the whole
+    // authority), and the quoted conninfo alternative whose tail the
+    // unquoted alternative then consumes (three).
     assert_eq!(
         scrub_log_text("x://u&pwd=a/b&:pw@h", RuleSet::ALL).as_ref(),
-        "x://u&pwd=***&:***@h"
+        "x://***@h"
     );
     assert_eq!(
         scrub_log_text("x://u&pwd='a'/b&:pw@h", RuleSet::ALL).as_ref(),
-        "x://u&pwd=***&:***@h"
+        "x://***@h"
     );
-    // Email-shaped usernames and query/fragment near-misses.
+    // Multi-`@` userinfo: the last `@` before the authority terminator ends
+    // the userinfo, so the widest mode masks the whole span, while a `@` in
+    // the query or fragment stays outside the authority.
     assert_eq!(
         scrub_log_text("postgresql://user@contoso.com:pass@host/db", RuleSet::ALL).as_ref(),
-        "postgresql://user@contoso.com:***@host/db"
+        "postgresql://***@host/db"
     );
+    // A passwordless authority masks under the widest mode and stays
+    // untouched under `uri_userinfo` alone (which needs a `:` password
+    // before the authority terminator).
     assert_eq!(
         scrub_log_text("https://user@example.com:443", RuleSet::ALL).as_ref(),
+        "https://***@example.com:443"
+    );
+    assert_eq!(
+        scrub_log_text("https://user@example.com:443", RuleSet::URI_USERINFO).as_ref(),
         "https://user@example.com:443"
     );
     assert_eq!(
@@ -218,7 +268,7 @@ fuzz_target!(|s: &str| {
     // boundary, so the mask fires (a naive is_alphanumeric check would skip).
     assert_eq!(
         scrub_log_text("\u{093e}https://u:pw@h", RuleSet::ALL).as_ref(),
-        "\u{093e}https://u:***@h"
+        "\u{093e}https://***@h"
     );
     // \x1c..\x1f are Python-\s: they stop the username/password/value
     // classes exactly where the chain stops.
@@ -235,13 +285,14 @@ fuzz_target!(|s: &str| {
         scrub_log_text("E('x\\r\\nDETAIL:secret')", RuleSet::ALL).as_ref(),
         "E('x')"
     );
-    // Escaped-DETAIL boundary & canonical order: `uri_userinfo` runs before
-    // `pg_detail_lines`, and stops unconditionally at the earliest
+    // Escaped-DETAIL boundary & canonical order: the userinfo pass runs
+    // before `pg_detail_lines` (`uri_userinfo_full`'s widest mode under
+    // `RuleSet::ALL`), and stops unconditionally at the earliest
     // authority-inline escaped `DETAIL:` marker (sharing `pg_detail_lines`'
-    // full gutter grammar) so neither the password nor the DETAIL tail leaks.
+    // full gutter grammar) so neither the userinfo nor the DETAIL tail leaks.
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:p\\nDETAIL:x@h')", RuleSet::URI_USERINFO).as_ref(),
@@ -249,31 +300,31 @@ fuzz_target!(|s: &str| {
     );
     assert_eq!(
         scrub_log_text("pg://u:hunter2\\n    +   | DETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:hunter2\\n\t| DETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:hunter2\\nDETAIL:no-at')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:foo\\r\\r\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:pw@h\\nDETAIL:email=a@b,ssn=123')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:p@ss\\nDETAIL:x@h')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text("pg://u:pw@h\\nDETAIL:  Key (email)=(a@b)')", RuleSet::ALL).as_ref(),
-        "pg://u:***')"
+        "pg://***')"
     );
     assert_eq!(
         scrub_log_text(
@@ -281,15 +332,19 @@ fuzz_target!(|s: &str| {
             RuleSet::ALL
         )
         .as_ref(),
-        "pg://u:***@db:5432/app')"
+        "pg://***@db:5432/app')"
     );
+    // A `host:port` authority before an escaped marker is a userinfo
+    // candidate in the widest mode (its span holds non-colon bytes), so it
+    // fails closed whole, while a `/`-terminated authority stops the scan
+    // before the marker and stays untouched.
     assert_eq!(
         scrub_log_text(
             "https://example.com:8080\\nDETAIL:connection refused')",
             RuleSet::ALL
         )
         .as_ref(),
-        "https://example.com:***')"
+        "https://***')"
     );
     assert_eq!(
         scrub_log_text(
@@ -299,13 +354,19 @@ fuzz_target!(|s: &str| {
         .as_ref(),
         "https://example.com:8080/api')"
     );
-    // Empty user is a real shape (masked); empty password is not a mask.
+    // Empty user is a real shape (masked); the widest mode masks the whole
+    // `user:` userinfo, while `uri_userinfo` alone leaves an empty password
+    // alone.
     assert_eq!(
         scrub_log_text("postgresql://:SECRET@host/db", RuleSet::ALL).as_ref(),
-        "postgresql://:***@host/db"
+        "postgresql://***@host/db"
     );
     assert_eq!(
         scrub_log_text("postgresql://user:@host/db", RuleSet::ALL).as_ref(),
+        "postgresql://***@host/db"
+    );
+    assert_eq!(
+        scrub_log_text("postgresql://user:@host/db", RuleSet::URI_USERINFO).as_ref(),
         "postgresql://user:@host/db"
     );
     assert_eq!(
@@ -326,16 +387,29 @@ fuzz_target!(|s: &str| {
     );
     assert_eq!(scrub_log_text("?xkey=v", RuleSet::ALL).as_ref(), "?xkey=v");
     assert_eq!(scrub_log_text("?key=", RuleSet::ALL).as_ref(), "?key=");
-    // Uppercase scheme alphabet.
-    assert_eq!(
-        scrub_log_text("HTTP://U:PW@H", RuleSet::ALL).as_ref(),
-        "HTTP://U:***@H"
-    );
     // Uppercase scheme alphabet carries the fuzzer's shapes too: the
-    // IGNORECASE name/scheme classes are the grammar's own case rule.
+    // IGNORECASE name/scheme classes are the grammar's own case rule, and
+    // the widest userinfo mode masks the whole authority.
     assert_eq!(
         scrub_log_text("HTTP://U:PW@H", RuleSet::ALL).as_ref(),
-        "HTTP://U:***@H"
+        "HTTP://***@H"
+    );
+    // The two opt-in lanes' headline shapes and prose boundaries.
+    assert_eq!(
+        scrub_log_text("https://token@host", RuleSet::URI_USERINFO_FULL).as_ref(),
+        "https://***@host"
+    );
+    assert_eq!(
+        scrub_log_text("Bearer status-secret", RuleSet::BARE_BEARER).as_ref(),
+        "Bearer ***"
+    );
+    assert_eq!(
+        scrub_log_text("bearer status-secret", RuleSet::BARE_BEARER).as_ref(),
+        "bearer status-secret"
+    );
+    assert_eq!(
+        scrub_log_text("Bearer Authorization: Bearer ab1234", RuleSet::BARE_BEARER).as_ref(),
+        "Bearer Authorization: Bearer ***"
     );
     // Cookie headers and promoted AWS_SECRET_ACCESS_KEY= pinned cases.
     assert_eq!(
