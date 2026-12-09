@@ -38,8 +38,13 @@ fn parse_truncate_boundary(boundary: &str) -> PyResult<TruncateBoundary> {
 ///   trailing-whitespace trim), so combining accents, Thai SARA AM, ZWJ emoji
 ///   sequences, and regional-indicator flag pairs are never split mid-cluster.
 ///
-/// All three modes walk only the prefix up to `max_chars` (stopping once the
-/// budget is exceeded) and never exceed `max_chars` codepoints.
+/// All three modes never exceed `max_chars` codepoints. `"grapheme"` and
+/// `"word"` stop once the budget is exceeded (`O(max_chars)` prefix work on
+/// `"grapheme"` and pure-ASCII `"word"`); `"sentence"` skips segmentation on
+/// terminator-free ASCII prefixes and otherwise delegates to
+/// `unicode-segmentation`'s forward UAX #29 sentence iterator (linear on normal
+/// prose, inheriting upstream SB8's quadratic scan on pathological long
+/// space/close runs after `.` / `ATerm`).
 ///
 /// Identity-return contract: `tors.truncate_to_bounds(s, n, boundary) is s`
 /// exactly when `s` already has `<= n` codepoints (no truncation happens).
@@ -80,15 +85,22 @@ pub fn truncate_to_bounds(
 /// `len(text) - max_chars`.
 ///
 /// * `"word"` and `"sentence"` cut at the smallest cluster-safe UAX #29
-///   word/sentence boundary in `[len(text) - max_chars, last_non_ws_end)`
-///   (falling back to the smallest grapheme-cluster boundary
-///   `>= len(text) - max_chars` when none fits), then trim leading
-///   pure-whitespace grapheme clusters so cutting before a separator never
-///   leaves dangling leading whitespace while mixed clusters survive whole.
+///   word/sentence boundary at or after `len(text) - max_chars` and before the
+///   end of the last non-whitespace cluster (falling back to the smallest
+///   grapheme-cluster boundary `>= len(text) - max_chars` when none fits), then
+///   trim leading pure-whitespace grapheme clusters so cutting before a
+///   separator never leaves dangling leading whitespace while mixed clusters
+///   survive whole.
 /// * `"grapheme"` is a positional, cluster-safe hard cut at the smallest
 ///   extended grapheme-cluster boundary `>= len(text) - max_chars` (no marker,
 ///   no leading-whitespace trim), so combining accents, Thai SARA AM, ZWJ emoji
 ///   sequences, and regional-indicator flag runs are never split mid-cluster.
+///
+/// Complexity: `"grapheme"` and `"word"` run in strictly `O(N)` time
+/// (`O(max_chars)` segmentation on pure-ASCII `"word"`), while `"sentence"`
+/// delegates to `unicode-segmentation`'s forward UAX #29 sentence iterator
+/// (linear on normal prose, inheriting upstream SB8's quadratic scan on
+/// pathological long space/close runs after `.` / `ATerm`).
 ///
 /// Identity-return contract: `tors.truncate_suffix_to_bounds(s, n, boundary) is s`
 /// exactly when `s` already has `<= n` codepoints (no truncation happens).

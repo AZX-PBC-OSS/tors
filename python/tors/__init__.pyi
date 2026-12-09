@@ -1283,8 +1283,11 @@ def truncate_to_bounds(
 # whitespace clusters only, keeping mixed clusters such as " \u0301" or
 # "\u0600\u00a0" intact). In "grapheme" mode the cut is positional at the
 # smallest grapheme-cluster boundary >= len(text) - max_chars with no marker
-# and no leading-whitespace trim. Strictly O(N) time (O(max_chars) on pure
-# ASCII "word" after the ASCII check). max_chars < 0 and an unrecognized
+# and no leading-whitespace trim. "grapheme" and "word" run in strictly O(N)
+# time (O(max_chars) segmentation on pure-ASCII "word"); "sentence" delegates
+# to unicode-segmentation's forward UAX #29 sentence iterator (linear on
+# normal prose, inheriting upstream SB8's quadratic scan on pathological long
+# space/close runs after "." / ATerm). max_chars < 0 and an unrecognized
 # boundary both raise ValueError.
 # tors.truncate_suffix_to_bounds(s, n, boundary) is s exactly when s already
 # has <= n codepoints.

@@ -4581,12 +4581,18 @@ def truncate_to_bounds(
 ) -> str: ...
 ```
 
-Truncates `text` to at most `max_chars` codepoints, one GIL-released native pass,
-cutting at the last word (default), sentence (`boundary="sentence"`), or
-extended grapheme-cluster (`boundary="grapheme"`) boundary at or before
-`max_chars`. All three modes scan only an `O(max_chars)` prefix up to the limit
-(stopping once the budget is exceeded rather than walking the tail of a long
-string), and the result never exceeds `max_chars` codepoints:
+Truncates `text` to at most `max_chars` codepoints, releasing the GIL across
+the native work, cutting at the last word (default), sentence
+(`boundary="sentence"`), or extended grapheme-cluster (`boundary="grapheme"`)
+boundary at or before `max_chars`. `"grapheme"` and `"word"` stop once the
+budget is exceeded (`O(max_chars)` prefix work on `"grapheme"` and pure-ASCII
+`"word"`); `"sentence"` skips segmentation on terminator-free ASCII prefixes
+and otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
+iterator stopping past `max_chars` (linear on normal prose, though a
+terminator-bearing prefix or sentence extending past the limit can scan
+further, inheriting upstream SB8's quadratic scan on pathological long
+space/close runs after `.` / `ATerm`). The result never exceeds `max_chars`
+codepoints:
 
 - **`"word"` and `"sentence"`** compose `word_bounds`/`sentence_bounds` (the
   crate's own UAX #29 segmentation) so `text[:max_chars]` never cuts a word or
@@ -4636,13 +4642,15 @@ def truncate_suffix_to_bounds(
 ```
 
 Truncates `text` from the left to keep a suffix of at most `max_chars`
-codepoints, one GIL-released native pass, cutting at the earliest word
-(default), sentence (`boundary="sentence"`), or extended grapheme-cluster
-(`boundary="grapheme"`) boundary at or after `len(text) - max_chars`. Runs in
-strictly `O(N)` time (forward-only segmentation; pure-ASCII `"word"` slices at
-`min_start - 2` after the ASCII check for `O(max_chars)` segmentation work),
-`O(max_chars)` auxiliary memory, and the result never exceeds `max_chars`
-codepoints:
+codepoints, releasing the GIL across the native work, cutting at the earliest
+word (default), sentence (`boundary="sentence"`), or extended grapheme-cluster
+(`boundary="grapheme"`) boundary at or after `len(text) - max_chars`.
+`"grapheme"` and `"word"` run in strictly `O(N)` time (`O(max_chars)`
+segmentation on pure-ASCII `"word"` after the ASCII check), while `"sentence"`
+delegates to `unicode-segmentation`'s forward UAX #29 sentence iterator (linear
+on normal prose, inheriting upstream SB8's quadratic scan on pathological long
+space/close runs after `.` / `ATerm`). Uses `O(max_chars)` auxiliary memory,
+and the result never exceeds `max_chars` codepoints:
 
 - **`"word"` and `"sentence"`** keep whole trailing words or sentences rather
   than cutting mid-word or mid-sentence with `text[-max_chars:]`. Every cut

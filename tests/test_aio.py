@@ -280,6 +280,16 @@ class TestAwaitCorrectness:
             "abcabcabcXdefdefdef", "abcabcabcYdefdefdef", deadline_ms=60_000.0
         )
 
+    def test_awaiting_truncate_suffix_to_bounds_preserves_identity_when_within_budget(self) -> None:
+        s = "cats are cute"
+
+        async def run() -> None:
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s)) is s
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="sentence") is s
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="grapheme") is s
+
+        asyncio.run(run())
+
     def test_awaiting_the_scrub_returns_the_one_call_fixed_point(self) -> None:
         """The async facade inherits the scrub's bounded fixed point as-is:
         the awaited call returns the fully redacted convergence corner (the

@@ -163,6 +163,16 @@ pub(crate) fn cluster_safe_ends(
     ends
 }
 
+/// Allocation-free UTF-8 codepoint count over arbitrary bytes (counts
+/// non-continuation bytes, `(b & 0xC0) != 0x80`).
+#[inline]
+fn count_utf8_chars(text: &str) -> usize {
+    text.as_bytes()
+        .iter()
+        .filter(|&b| (b & 0xC0) != 0x80)
+        .count()
+}
+
 /// A text's codepoint count, ASCII-first: pure-ASCII text answers its
 /// own byte length (every ASCII byte is the one-byte UTF-8 encoding of
 /// exactly one codepoint, so bytes are codepoints there), and
@@ -197,16 +207,6 @@ pub(crate) fn cluster_safe_ends(
 /// correctness pin here is `char_count_matches_chars_count_over_the_corpus`,
 /// whose corpus carries the non-ASCII shapes that would expose a
 /// miscount (Thai SARA AM, CJK, astral emoji, mixed-script soup).
-/// Allocation-free UTF-8 codepoint count over arbitrary bytes (counts
-/// non-continuation bytes, `(b & 0xC0) != 0x80`).
-#[inline]
-fn count_utf8_chars(text: &str) -> usize {
-    text.as_bytes()
-        .iter()
-        .filter(|&b| (b & 0xC0) != 0x80)
-        .count()
-}
-
 pub(crate) fn char_count(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
@@ -590,16 +590,22 @@ fn trim_start_grapheme_safe(text: &str) -> &str {
     &text[start..]
 }
 
+/// Whether byte/codepoint offset `pos` is a grapheme-cluster boundary in pure
+/// ASCII text. GB3 (`\r\n`) is the only multi-codepoint grapheme cluster in
+/// ASCII, so every position is a boundary except between `\r` and `\n`.
+#[inline]
+fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || pos == bytes.len() || !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n')
+}
+
 /// Smallest grapheme-cluster boundary `>= min_start` in pure ASCII text, where
-/// `1 <= min_start < bytes.len()`. GB3 (`\r\n`) is the only multi-codepoint
-/// grapheme cluster in ASCII, so `min_start` is already a boundary unless it
-/// sits between `\r` and `\n`.
+/// `1 <= min_start < bytes.len()`.
 #[inline]
 fn ascii_grapheme_ceil(bytes: &[u8], min_start: usize) -> usize {
-    if bytes[min_start - 1] == b'\r' && bytes[min_start] == b'\n' {
-        min_start + 1
-    } else {
+    if is_ascii_grapheme_boundary(bytes, min_start) {
         min_start
+    } else {
+        min_start + 1
     }
 }
 
@@ -624,13 +630,17 @@ fn ascii_grapheme_ceil(bytes: &[u8], min_start: usize) -> usize {
 ///   never leaves dangling leading whitespace while mixed clusters (e.g.
 ///   `" \u{0301}"`) survive whole.
 ///
-/// Strictly `O(N)` time (forward-only segmentation; never calls
-/// `split_word_bounds().rev()`, whose `next_back()` re-scans Regional Indicator
-/// runs quadratically in `unicode-segmentation`) and `O(max_chars)` auxiliary
-/// memory. Pure-ASCII `Boundary::Word` runs in `O(max_chars)` after the ASCII
-/// check by slicing at `min_start.saturating_sub(2)` (every UAX #29 ASCII word
-/// rule inspects at most two codepoints of left context; `Boundary::Sentence`
-/// always walks full `text` because SB8 has unbounded left context).
+/// Complexity: `Boundary::Word` runs in strictly `O(N)` time (forward-only
+/// segmentation — never calls `split_word_bounds().rev()`, whose `next_back()`
+/// re-scans Regional Indicator runs quadratically in `unicode-segmentation`;
+/// pure-ASCII inputs slice at `min_start.saturating_sub(2)` after the ASCII
+/// check for `O(max_chars)` segmentation work) and `O(max_chars)` auxiliary
+/// memory. `Boundary::Sentence` delegates to `unicode-segmentation`'s forward
+/// UAX #29 sentence iterator from byte 0 (because SB8 has unbounded left
+/// context): linear on normal prose, inheriting upstream SB8's quadratic scan
+/// on pathological long space/close runs after `.` / `ATerm`. (Grapheme-only
+/// suffix truncation lives in [`truncate_suffix_to_grapheme_bounds`] and is
+/// strictly `O(N)` with zero intermediate allocations.)
 pub fn truncate_suffix_to_bounds(text: &str, max_chars: usize, boundary: Boundary) -> Cow<'_, str> {
     if text.len() <= max_chars {
         return Cow::Borrowed(text);
@@ -661,7 +671,7 @@ pub fn truncate_suffix_to_bounds(text: &str, max_chars: usize, boundary: Boundar
                     if pos >= last_non_ws_end {
                         break;
                     }
-                    if pos >= min_start && !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n') {
+                    if pos >= min_start && is_ascii_grapheme_boundary(bytes, pos) {
                         found = Some(pos);
                         break;
                     }
@@ -678,7 +688,7 @@ pub fn truncate_suffix_to_bounds(text: &str, max_chars: usize, boundary: Boundar
                     if pos >= last_non_ws_end {
                         break;
                     }
-                    if pos >= min_start && !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n') {
+                    if pos >= min_start && is_ascii_grapheme_boundary(bytes, pos) {
                         found = Some(pos);
                         break;
                     }
