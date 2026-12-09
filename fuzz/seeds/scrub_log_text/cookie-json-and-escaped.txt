@@ -1,0 +1,4 @@
+{"Cookie": "sid=abc; b=2", "set-cookie": "empty=; sid=secret"}
+\"Cookie\": \"sid=abc; Path=/\"
+\'Set-Cookie\': \'sid=abc\'
+{"msg":"request had cookie: sid=abc; theme=dark","level":"INFO","request_id":"r1"}

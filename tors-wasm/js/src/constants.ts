@@ -21,6 +21,7 @@ export const LOG_RULES_DEFAULT = [
   "uri_userinfo",
   "pg_detail_lines",
   "auth_headers",
+  "cookie_headers",
   "oauth_tokens",
   "jwt_tokens",
   "presigned_url_sigs",

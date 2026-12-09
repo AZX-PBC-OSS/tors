@@ -49,6 +49,16 @@ test("scrubLogText redacts the default rules and only adds the truncated-PEM lan
     scrubLogText("GET /cb?aws_secret_access_key=abc123&ok=1"),
     "GET /cb?aws_secret_access_key=***&ok=1",
   );
+  assert.equal(
+    scrubLogText("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    "AWS_SECRET_ACCESS_KEY=***",
+  );
+  assert.equal(
+    scrubLogText('Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly'),
+    "Set-Cookie: ***",
+  );
+  assert.equal(scrubLogText("Cookie: sid=abc; theme=dark", ["cookie_headers"]), "Cookie: ***");
+  assert.equal(scrubLogText("cookie: chocolate chip"), "cookie: chocolate chip");
 
   const line = `password=hunter2 ${AWS_KEY}\n-----BEGIN RSA PRIVATE KEY-----`;
   const byDefault = scrubLogText(line);
@@ -143,6 +153,8 @@ test("scrubLogText takes exactly the named rules", () => {
 test("the log preset constants select what the module selects", () => {
   const sample = [
     `password=hunter2 ${AWS_KEY}`,
+    "Cookie: sid=abc; theme=dark",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     "-----BEGIN RSA PRIVATE KEY-----",
     "https://user:pw@example.com/callback?token=abc",
   ].join("\n");
@@ -150,6 +162,8 @@ test("the log preset constants select what the module selects", () => {
   assert.equal(scrubLogText(sample, LOG_RULES_DEFAULT), scrubLogText(sample));
   assert.equal(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, "all"));
   assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
+  assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /sid=abc/);
+  assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /wJalrXUtnFEMI/);
 });
 
 test("scrubSecrets replaces a vendor secret with a stable token that keeps its head", () => {

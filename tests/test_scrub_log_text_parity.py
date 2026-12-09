@@ -1,8 +1,11 @@
 """Behavioral differentials for ``tors.scrub_log_text``.
 
 The oracle is this repo's own pure-Python reference
-(``tests/reference.py::reference_scrub_log_text``), and the grammar's
-definition is the compiled regexes quoted below, in this file — the
+(``tests/reference.py::reference_scrub_log_text``): the compiled regexes
+quoted below define the regex-backed rules (paired with ``_auth_headers_mask``'s
+bare-scheme guards), while ``cookie_headers`` (``_cookie_headers_mask``) and
+``secret_tokens`` / ``pem_key_truncated`` (``_secret_tokens_mask``) are
+hand-rolled pure-Python reference scanners in ``tests/reference.py`` — the
 extension is pinned against them exactly (
 
 .. code-block:: python
@@ -17,7 +20,7 @@ extension is pinned against them exactly (
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
         re.IGNORECASE,
     )
@@ -68,23 +71,26 @@ boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
 the protocol rules — ``auth_headers`` (header and scheme preserved, value
-masked), ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
+masked), ``cookie_headers`` (hand-rolled reference scanner in
+``tests/reference.py::_cookie_headers_mask``, preserving header frames and
+enclosing single-line JSON/repr records while masking cookie values whole),
+``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
 the credential-parameter mask (URI-query and libpq keyword anchors,
 IGNORECASE, ``[ \\t]*`` around the ``=``, single-quoted
 (``\\'``/``''``) / double-quoted / unquoted values), each a whole pass over
-the current text. ``auth_headers`` runs BEFORE ``jwt_tokens`` so
-``Authorization: Bearer eyJ...`` keeps its frame and masks whole, and its
-bare arm is the ONE place the quoted pattern is not the whole rule: a
+the current text. ``auth_headers`` runs BEFORE ``cookie_headers`` and
+``jwt_tokens`` so ``Authorization: Bearer eyJ...`` keeps its frame and masks
+whole, and its bare arm pairs the quoted pattern with value guards: a
 standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
 ``reference_scrub_log_text`` applies in ``_auth_headers_mask`` (the same
 pairing discipline ``secret_tokens`` below carries); the
 conninfo pass is ONE pass under THREE names
-(``uri_query_creds`` selects the ``[?&]`` anchor grammar over the five
+(``uri_query_creds`` selects the ``[?&]`` anchor grammar over the six
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
 the extended ops-standard key set (``sig``, ``api_key``, ``sas_token``,
-...; the shared five included — the superset lane), ``libpq_conninfo_creds``
-the libpq keyword lookbehind over the shared five; any combination —
+...; the shared six included — the superset lane), ``libpq_conninfo_creds``
+the libpq keyword lookbehind over the shared six; any combination —
 ``rules=None`` included — runs the combined pattern, never sequential
 substitutions). The last rule, ``secret_tokens``, is not one of the
 consumer's compiled regexes: it is the secret-token redaction grammars
@@ -153,8 +159,6 @@ from reference import (
     _URI_CRED_RE,
     _URI_ESCAPED_DETAIL_RE,
     _URI_PARAM_CRED_RE,
-    _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
-    _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
     SCRUB_RULES,
     reference_scrub_log_text,
     reference_scrub_log_text_once,
@@ -178,7 +182,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
         + r")("
         + _QUOTED_CRED_VALUE
@@ -208,16 +212,14 @@ QUOTED_PATTERNS: dict[str, str] = {
     ),
 }
 QUOTED_CRED_PARAM_NAMES: tuple[str, ...] = (
+    "aws_secret_access_key",
     "password",
     "passphrase",
     "passwd",
     "pwd",
     "sslpassword",
 )
-# The extended rule's key set and its two split patterns, pinned the same
-# way (the reference builds them from the tuple; these are the assembled
-# bytes). The mixed combined pattern's two name lists are quoted as one
-# string each (the reference interpolates both).
+# The extended rule's key set, pinned against reference.py's tuple.
 QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
     "aws_secret_access_key",
     "aws_session_token",
@@ -253,24 +255,6 @@ QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
     "pwd",
     "pw",
 )
-_QUOTED_EXTENDED_NAMES = "|".join(QUOTED_CRED_PARAM_NAMES_EXTENDED)
-QUOTED_EXTENDED_PATTERNS: dict[str, str] = {
-    "_URI_QUERY_ANCHOR_CRED_EXTENDED_RE": (
-        rf"([?&](?:{_QUOTED_EXTENDED_NAMES})"
-        + _QUOTED_CRED_EQ
-        + r")("
-        + _QUOTED_CRED_VALUE
-        + r")"
-    ),
-    "_URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE": (
-        rf"((?:[?&](?:{_QUOTED_EXTENDED_NAMES})"
-        r"|(?<![A-Za-z0-9_])(?:password|passphrase|passwd|pwd|sslpassword))"
-        + _QUOTED_CRED_EQ
-        + r")("
-        + _QUOTED_CRED_VALUE
-        + r")"
-    ),
-}
 _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
@@ -281,9 +265,6 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_OAUTH_TOKEN_RE": _OAUTH_TOKEN_RE,
     "_JWT_RE": _JWT_RE,
     "_PRESIGNED_SIG_RE": _PRESIGNED_SIG_RE,
-} | {
-    "_URI_QUERY_ANCHOR_CRED_EXTENDED_RE": _URI_QUERY_ANCHOR_CRED_EXTENDED_RE,
-    "_URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE": _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE,
 }
 
 # The rule lanes every corpus case runs under: the full chain, each rule
@@ -298,6 +279,7 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("uri_userinfo", ["uri_userinfo"]),
     ("pg_detail_lines", ["pg_detail_lines"]),
     ("auth_headers", ["auth_headers"]),
+    ("cookie_headers", ["cookie_headers"]),
     ("oauth_tokens", ["oauth_tokens"]),
     ("jwt_tokens", ["jwt_tokens"]),
     ("presigned_url_sigs", ["presigned_url_sigs"]),
@@ -313,6 +295,7 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ]),
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
     ("auth+jwt", ["auth_headers", "jwt_tokens"]),
+    ("auth+cookie", ["auth_headers", "cookie_headers"]),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
@@ -392,7 +375,7 @@ class TestQuotedPin:
 
     def test_the_canonical_rule_order_is_pinned(self) -> None:
         # The chain order reference and tors both apply, independent of the
-        # caller's rule order: userinfo, DETAIL's two segmenters, the four
+        # caller's rule order: userinfo, DETAIL's two segmenters, the five
         # protocol rules, the conninfo pass (its anchor grammars and key
         # sets under the three names), the unified secret pass, and the
         # opt-in truncated-PEM lane that joins it.
@@ -400,6 +383,7 @@ class TestQuotedPin:
             "uri_userinfo",
             "pg_detail_lines",
             "auth_headers",
+            "cookie_headers",
             "oauth_tokens",
             "jwt_tokens",
             "presigned_url_sigs",
@@ -890,6 +874,41 @@ _CORPUS: list[str] = [
     "https://user@example.com:443",
     "http://a?b:c@d",
     "http://a#b:c@d",
+    # cookie_headers and promoted AWS_SECRET_ACCESS_KEY= shapes.
+    "Cookie: sid=abc; theme=dark",
+    'Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly',
+    "cookie: __Host-sid=xyz; a=1",
+    "SET-COOKIE: empty=; sid=secret",
+    '{"Cookie": "sid=abc; b=2", "ok": 1}',
+    '{"set-cookie": "sid=abc"}',
+    "{'Cookie': 'sid=abc; b=2', 'ok': 1}",
+    r'\"Cookie\": \"sid=abc; b=2\"',
+    r"\'Set-Cookie\': \'sid=abc; Path=/\'",
+    "curl -H 'Cookie: sid=\"abc\"; b=2' https://example.com",
+    "Error('Cookie: sid=abc')",
+    "Cookie: a=1; b=2\r\nNext-Header: ok",
+    r"'Host: a\r\nCookie: sid=abc\r\nUA: b'",
+    r"Cookie: sid=a\nNext: ok",
+    r"Cookie: sid=a\rNext: ok",
+    '{"msg":"request had cookie: sid=abc","level":"INFO","request_id":"r1"}',
+    (
+        '{"ts":"2026-06-01T00:00:00Z",'
+        '"msg":"inbound headers: Cookie: sid=abc; theme=dark",'
+        '"level":"INFO","request_id":"r1"}'
+    ),
+    r'{"msg":"hdr Cookie: sid=\"abc\"; theme=dark","level":"INFO"}',
+    '["req Cookie: sid=abc", "other"]',
+    "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
+    "Cookie: ***",
+    "Set-Cookie: ***",
+    "cookie: chocolate chip",
+    "No cookie: retrying",
+    '{"cookie": "enabled"}',
+    "accept_cookie: sid=abc",
+    "my-cookie: sid=abc",
+    "X-Cookie: sid=abc",
+    "Cookie2: sid=abc",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 ]
 
 # --- generated grids: the combinatorial neighborhoods of each crux -------------------
@@ -1131,8 +1150,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_512
-_RULE_LANE_COUNT = 18  # 12,512 x 18 = 225,216 (lane, text) pairs
+_CORPUS_CASE_COUNT = 12_542
+_RULE_LANE_COUNT = 20  # 12,542 x 20 = 250,840 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1549,6 +1568,9 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         ("auth_headers", "Bearer "),
         ("auth_headers", "Token "),
         ("auth_headers", "Basic "),
+        ("cookie_headers", "Cookie: "),
+        ("cookie_headers", "Set-Cookie: chocolate "),
+        ("cookie_headers", "Cookie: a"),
         ("oauth_tokens", "access_token:"),
         ("oauth_tokens", "?access_token="),
         ("uri_query_creds_extended", "xkey=v&"),
@@ -1561,6 +1583,9 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         "bearer-flood",
         "token-flood",
         "basic-flood",
+        "cookie-empty-flood",
+        "set-cookie-prose-flood",
+        "cookie-no-eq-flood",
         "oauth-colon-flood",
         "oauth-eq-flood",
         "extended-eq-flood",
@@ -1593,3 +1618,29 @@ def test_protocol_scanners_stay_within_wall_ceiling_on_near_miss_floods(
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, [rule])) < 60.0, rule
     large = text + text
     assert _min_wall_ms(lambda: tors.scrub_log_text(large, [rule])) < 60.0, rule
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize(
+    "unit",
+    [
+        'Cookie: sid="abc"; theme=dark\n',
+        '{"msg":"request had cookie: sid=abc; theme=dark","level":"INFO"}\n',
+        '{"Cookie": "sid=abc; b=2", "ok": 1}\n',
+        r'\"Cookie\": \"sid=abc; Path=/\"' + "\n",
+    ],
+    ids=[
+        "cookie-accepted-bare",
+        "cookie-accepted-json-embedded",
+        "cookie-accepted-quoted",
+        "cookie-accepted-escaped",
+    ],
+)
+def test_cookie_headers_stays_within_wall_ceiling_on_accepted_shapes(unit: str) -> None:
+    """Accepted-shape linearity gate for ``cookie_headers`` across bare,
+    JSON-embedded, quoted, and escaped-quoted streams (200KB and 400KB inside
+    60ms)."""
+    text = unit * (200_000 // len(unit))
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["cookie_headers"])) < 60.0, unit
+    large = text + text
+    assert _min_wall_ms(lambda: tors.scrub_log_text(large, ["cookie_headers"])) < 60.0, unit

@@ -899,6 +899,7 @@ def scrub_log_text(
             "uri_userinfo",
             "pg_detail_lines",
             "auth_headers",
+            "cookie_headers",
             "oauth_tokens",
             "jwt_tokens",
             "presigned_url_sigs",
@@ -912,7 +913,7 @@ def scrub_log_text(
     | None = None,
 ) -> str: ...
 
-#: The `rules=None` default: the ten high-precision rules, in canonical
+#: The `rules=None` default: the eleven high-precision rules, in canonical
 #: pass order.
 tors.LOG_RULES_DEFAULT: tuple[str, ...]
 #: The default plus the opt-in truncated-PEM lane.
@@ -923,13 +924,13 @@ Named-rule log and exception-text scrubbing, linear scans + splice
 under one `py.detach`: the scrub a worker applies to
 `str(exc)`/`repr(exc)`/rendered tracebacks before any of it reaches a log
 line, a span, or an exported attribute, byte-identical to the bounded fixed
-point of the compiled regexes that define its grammar — pinned by a
+point of the reference grammar — pinned by a
 differential
 harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
-Eleven names, one closed set:
+Twelve names, one closed set:
 
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim (including
@@ -966,24 +967,23 @@ Eleven names, one closed set:
   > THROUGH END OF LINE: a delimiter miss deletes MORE text, never less of
   > the secret.
 - `uri_query_creds` — the URI-query anchor of the credential pass over
-  the five shared credential names, the grammar shared with
+  the six shared credential names, the grammar shared with
   `libpq_conninfo_creds` below: `[?&]name=value` → `[?&]name=***`.
 
   > [!NOTE]
   > The default chain (`rules=None`) runs `uri_query_creds_extended`, which
   > masks the extended credential-key set (`?sig=`, `?api_key=`, `?token=`,
-  > `?key=`, and the rest below) in addition to the shared five. Select
-  > `uri_query_creds` explicitly when you want only the five-name contract.
+  > `?key=`, and the rest below) in addition to the shared six. Select
+  > `uri_query_creds` explicitly when you want only the six-name contract.
 - `uri_query_creds_extended` — the SAME `[?&]` anchor over the EXTENDED
-  credential-key set: the shared five plus the ops-standard
+  credential-key set: the shared six plus the ops-standard
   query-parameter names and the evidenced cloud, webhook, OAuth, and
   signing credential names (`access_key`, `access_token`, `account_key`,
-  `api_key`, `apikey`, `auth`, `auth_token`, `aws_secret_access_key`,
-  `aws_session_token`, `bearer_token`, `client_assertion`,
-  `client_secret`, `key`, `oauth_token`, `passkey`, `private_key`, `pw`,
-  `refresh_token`, `sas_token`, `secret`, `secret_access_key`,
-  `secret_key`, `session_token`, `shared_key`, `sig`, `signing_secret`,
-  `token`, `webhook_secret`). The names
+  `api_key`, `apikey`, `auth`, `auth_token`, `aws_session_token`,
+  `bearer_token`, `client_assertion`, `client_secret`, `key`, `oauth_token`,
+  `passkey`, `private_key`, `pw`, `refresh_token`, `sas_token`, `secret`,
+  `secret_access_key`, `secret_key`, `session_token`, `shared_key`, `sig`,
+  `signing_secret`, `token`, `webhook_secret`). The names
   are the published scanner lists, transcribed and closed: ESLint
   `no-credentials-in-query-params` (eslint-plugin-browser-security)'s
   default sensitive terms (`password`, `token`, `secret`, `api_key`/
@@ -1002,16 +1002,21 @@ Eleven names, one closed set:
 - `libpq_conninfo_creds` — the keyword/value anchor of the SAME pass:
   `name=value` where the name is not the tail of a longer word (the
   live chain's `(?<![A-Za-z0-9_])` lookbehind), so libpq conninfo text
-  (`host=db password='hun ter2'` — no `://`, no `?`) masks too, and
-  `cpwd=` is not mistaken for `pwd=`.
+  (`host=db password='hun ter2'` — no `://`, no `?`) and `=`-delimited
+  env/INI/logfmt assignments (`AWS_SECRET_ACCESS_KEY=...`, including `/`,
+  `+`, and trailing `=`) mask too, and `cpwd=` is not mistaken for `pwd=`.
+  JSON/YAML colon-delimited forms (such as `"aws_secret_access_key": "..."`)
+  are intentionally outside this `=`-delimited conninfo grammar; use
+  [`CompiledRedactor`](#torscompiledredactor) with `Rule.kv` when you need
+  colon-delimited key/value redaction for arbitrary field names.
 
   The shared value grammar, all three names: the credential names
-  (`uri_query_creds`/`libpq_conninfo_creds` match the five shared
-  parameters `password`, `passphrase`, `passwd`, `pwd`, `sslpassword`;
-  `uri_query_creds_extended` the extended superset) matched
-  CASE-INSENSITIVELY (libpq names are case-insensitive and operators'
-  DSNs echo back whatever casing was written). `[ \t]*` may surround the
-  `=` (PostgreSQL's own conninfo grammar tolerates
+  (`uri_query_creds`/`libpq_conninfo_creds` match the six shared
+  parameters `aws_secret_access_key`, `password`, `passphrase`, `passwd`,
+  `pwd`, `sslpassword`; `uri_query_creds_extended` the extended superset)
+  matched CASE-INSENSITIVELY (libpq names are case-insensitive and
+  operators' DSNs and env dumps echo back whatever casing was written).
+  `[ \t]*` may surround the `=` (PostgreSQL's own conninfo grammar tolerates
   `password = 'x'`; horizontal whitespace only, so an arm never crosses a
   line), and the value is a libpq single-quoted string — which may carry
   spaces, honors the `\'` and `\\` escapes and SQL's `''` doubling — a
@@ -1020,7 +1025,7 @@ Eleven names, one closed set:
   legally contain an unencoded `@`, and a mask that stops there leaves
   the tail riding after the `***`). Name, delimiter and spacing are
   preserved: `?password=a@b` → `?password=***`, `pwd = 'my''pass'` →
-  `pwd = ***`.
+  `pwd = ***`, `AWS_SECRET_ACCESS_KEY=wJalr...` → `AWS_SECRET_ACCESS_KEY=***`.
 - `auth_headers` — `Authorization` credentials, raw
   (`Authorization: Bearer x`), JSON/repr quoted
   (`"Authorization": "Bearer x"`, `'Authorization': 'Bearer x'`) and
@@ -1033,6 +1038,32 @@ Eleven names, one closed set:
   from prose, so the value must also be at least 16 UTF-8 bytes long and
   contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
   while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
+- `cookie_headers` — HTTP `Cookie` and `Set-Cookie` headers (ASCII
+  case-insensitive, bounded away from identifier words and `-` so
+  `my-cookie:`, `X-Cookie:`, and `accept_cookie:` stay untouched), across
+  raw HTTP (`Cookie: sid=abc; theme=dark`,
+  `Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly`),
+  JSON/repr quoted (`{"Cookie": "sid=abc"}`, `'Cookie': 'sid=abc'`),
+  escaped (`\"Cookie\": \"sid=abc\"`), wrapper-quoted
+  (`curl -H 'Cookie: sid="abc"; b=2' https://...`, `Error('Cookie: sid=abc')`),
+  and JSON/Python-repr structured log records
+  (`{"msg":"request had cookie: sid=abc","level":"INFO"}`) framings. The
+  header frame is preserved verbatim and the entire cookie value masks to
+  `***` (never crossing real `\r`/`\n`, and stopping before literal
+  `\r\n`/`\n`/`\r` in flattened dumps so subsequent headers survive). In bare
+  frames embedded inside a JSON or Python-repr string, the scan consumes
+  backslash escapes (such as `\"` and `\\`) as value content and terminates
+  before an unescaped `"` or `'` followed (with optional horizontal
+  spaces/tabs) by `,`, `}`, `]`, or a real newline so the enclosing record
+  and sibling fields remain valid; unclosed quoted frames and bare headers
+  without such a structural closer — including bare headers inside
+  double-escaped strings or space-separated logfmt fields — fail closed to
+  EOL/EOF. To prevent prose false positives (`cookie: chocolate chip`,
+  `{"cookie": "enabled"}`) and keep masked output a strict 1-round fixed
+  point (`Cookie: ***`), the value must begin with an RFC 6265
+  `<cookie-name>=` token (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after
+  `auth_headers` so cookie values mask whole before `oauth_tokens`,
+  `jwt_tokens`, conninfo, and `secret_tokens`.
 - `oauth_tokens` — RFC 6749's `access_token` and `refresh_token`, OpenID
   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
   `client_assertion`, and the camelCase JSON spellings of each
@@ -1077,8 +1108,8 @@ Eleven names, one closed set:
 
 `rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
 order: `uri_userinfo` → `pg_detail_lines` → `auth_headers` →
-`oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` → the conninfo
-credential pass → the unified secret pass, each
+`cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
+the conninfo credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
 runs before `pg_detail_lines` with an unconditional fail-closed boundary for
 authority-inline escaped `DETAIL:` markers recognizing the same
@@ -1114,9 +1145,9 @@ And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
 answers to THREE names (`uri_query_creds` the `[?&]` anchor over the
-shared five, `uri_query_creds_extended` the same anchor over the extended
-set, `libpq_conninfo_creds` the libpq keyword lookbehind over the shared
-five); any selection of them — including the default chain — runs the
+shared six, `uri_query_creds_extended` the same anchor over the extended
+set, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
+six); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
 adds `pem_key_truncated`; `rules=[]` applies no rules (the original object for
@@ -1188,8 +1219,12 @@ tors.scrub_log_text(
     ["uri_query_creds"],
 )
 # "GET https://api.internal/v1?sig=sha%3Dabc&api_key=kk123"  (the base rule
-# answers only the shared five; the extended names ride with
+# answers only the shared six; the extended names ride with
 # "uri_query_creds_extended")
+tors.scrub_log_text("Cookie: sid=abc; theme=dark")
+# "Cookie: ***"
+tors.scrub_log_text("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+# "AWS_SECRET_ACCESS_KEY=***"
 tors.scrub_log_text("x://u&pwd=a/b&:pw@h")
 # "x://u&pwd=***&:***@h"  (one call: the internal rounds claim the password too)
 ```

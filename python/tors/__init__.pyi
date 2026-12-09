@@ -302,22 +302,22 @@ def scrub_secrets_report(
 
 # Named-rule log and exception-text scrubbing, byte-identical to the
 # bounded fixed point of the grammar definition it ships with (the
-# compiled regexes are quoted
-# in tests/reference.py and differentially enforced by
-# tests/test_scrub_log_text_parity.py). rules=None runs the ten-rule
-# LOG_RULES_DEFAULT in canonical order (caller order is irrelevant):
-# pg_detail_lines, uri_userinfo, auth_headers, oauth_tokens,
-# jwt_tokens, presigned_url_sigs, then the ONE conninfo pass, whose
-# uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds
-# names select the anchor grammars and key sets (uri_query_creds is the
-# [?&] anchor over the five shared credential names,
-# uri_query_creds_extended the SAME anchor over the extended
-# ops-standard key set -- sig, api_key, sas_token, ... the shared five
-# included -- and libpq_conninfo_creds the libpq keyword lookbehind over
-# the shared five, with optional horizontal whitespace around the `=`
-# and single-quoted / double-quoted / unquoted values), then
-# secret_tokens, the secret_impl high-precision grammars, spliced to
-# ***. LOG_RULES_ALL adds the opt-in pem_key_truncated lane. [] is the
+# reference grammar lives in tests/reference.py and is differentially
+# enforced by tests/test_scrub_log_text_parity.py). rules=None runs the
+# eleven-rule LOG_RULES_DEFAULT in canonical order (caller order is
+# irrelevant): uri_userinfo, pg_detail_lines, auth_headers,
+# cookie_headers, oauth_tokens, jwt_tokens, presigned_url_sigs, then the
+# ONE conninfo pass, whose uri_query_creds / uri_query_creds_extended /
+# libpq_conninfo_creds names select the anchor grammars and key sets
+# (uri_query_creds is the [?&] anchor over the six shared credential
+# names -- aws_secret_access_key, password, passphrase, passwd, pwd,
+# sslpassword -- uri_query_creds_extended the SAME anchor over the
+# extended ops-standard key set -- sig, api_key, sas_token, ... the
+# shared six included -- and libpq_conninfo_creds the libpq/env `=`
+# keyword lookbehind over the shared six, with optional horizontal
+# whitespace around the `=` and single-quoted / double-quoted / unquoted
+# values), then secret_tokens, the secret_impl high-precision grammars,
+# spliced to ***. LOG_RULES_ALL adds the opt-in pem_key_truncated lane. [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
 # the accepted set. SECURITY POLICY: the
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an

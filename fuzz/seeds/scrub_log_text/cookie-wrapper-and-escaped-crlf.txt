@@ -1,0 +1,3 @@
+curl -H 'Cookie: sid="abc"; b=2' https://example.com
+Error('Cookie: sid=abc')
+'Host: a\r\nCookie: sid=abc\r\nUA: b'

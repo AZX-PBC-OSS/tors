@@ -186,11 +186,28 @@ class TestApiReferenceExamples:
         for text in ["bearer of bad news", "Basic dXNlcjpwYXNz"]:
             assert tors.scrub_log_text(text, ["auth_headers"]) is text, text
 
+    def test_scrub_log_text_cookie_headers_and_aws_secret_examples(self) -> None:
+        assert tors.scrub_log_text("Cookie: sid=abc; theme=dark") == "Cookie: ***"
+        assert (
+            tors.scrub_log_text(
+                'Set-Cookie: sid="abc"; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly'
+            )
+            == "Set-Cookie: ***"
+        )
+        assert (
+            tors.scrub_log_text(
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            )
+            == "AWS_SECRET_ACCESS_KEY=***"
+        )
+        for text in ["cookie: chocolate chip", '{"cookie": "enabled"}']:
+            assert tors.scrub_log_text(text) is text, text
+
     def test_scrub_log_text_extended_key_set_examples(self) -> None:
         # docs/api.md's extended-key-set examples (uri_query_creds_extended,
         # the default chain's widest key set), pinned byte-exact: the
         # Azure-SAS/api-key shapes mask by default, and the base rule
-        # selected explicitly still answers only the shared five.
+        # selected explicitly still answers only the shared six.
         url = (
             "GET https://api.internal/v1?sv=2020&sig=sha%3Dabc&api_key=kk123"
             "&sas_token=tok&x=1"

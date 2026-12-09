@@ -402,7 +402,7 @@
 //! borrow plus the O(rules) name walk (the standard str-in borrow class)
 //! and the ValueError construction on a bad name
 //! run under the GIL; then the whole call — DETAIL's two
-//! segmenters, userinfo, the four protocol rules, the combined conninfo
+//! segmenters, userinfo, the five protocol rules, the combined conninfo
 //! pass, the unified secret pass, and the splice, repeated over bounded
 //! rounds until the value stops changing (capped, with a value still
 //! changing at the cap failing closed to `***`) — runs under one
