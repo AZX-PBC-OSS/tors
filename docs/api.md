@@ -11063,14 +11063,14 @@ report = tors.documents.pdf_security(data=ENGINES_CORPUS["pdf_two_page"])
 report.encrypted, report.permissions
 # (False, None): no /Encrypt dict, no /P to report
 
-# an RC4-128 user-locked fixture (the helper in tests/test_documents_engines.py,
-# the same bytes the fail-closed door tests pin)
-from test_documents_engines import _encrypted_pdf
+# an RC4-128 user-locked fixture (the helper in tests/documents.py, the
+# same bytes the fail-closed door tests pin)
+from documents import encrypted_pdf
 
-report = tors.documents.pdf_security(data=_encrypted_pdf())
+report = tors.documents.pdf_security(data=encrypted_pdf())
 report.encrypted, report.unlocked_with_supplied_password
 # (True, False): locked, and no password was supplied
-report = tors.documents.pdf_security(data=_encrypted_pdf(), password="torque")
+report = tors.documents.pdf_security(data=encrypted_pdf(), password="torque")
 report.unlocked_with_supplied_password, report.owner_password_only
 # (True, False): the right password unlocks; the empty string does not
 ```

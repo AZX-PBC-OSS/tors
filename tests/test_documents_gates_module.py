@@ -18,11 +18,14 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from documents_gates import (  # noqa: E402
     GateResult,
     align,
+    assert_box_near,
     check_alignment,
     check_markdown_structure,
     check_no_leak,
@@ -221,3 +224,19 @@ def test_html_output_must_not_leak_head_noise_or_script_markup() -> None:
     generic = "Intro\n\n<script>alert(1)</script>\n<style>body{}</style>\n<title>t</title>\n"
     assert check_no_leak(generic), "generic script/style/title markup must be flagged"
     assert check_no_leak("Clean content only.\n") == []
+
+
+# --- the box-tolerance gate ----------------------------------------------------
+
+
+def test_the_box_tolerance_accepts_the_f32_band_and_rejects_beyond_it() -> None:
+    """The layout and table goldens ride ``assert_box_near``'s ±0.01 pt band, and
+    their measured values sit well inside it, so a tolerance loosened past that
+    band would leave every one of them green. Both sides are pinned here: a
+    difference inside the f32 band passes, one clearly beyond it fails naming
+    both boxes."""
+    golden = (72.0, 700.0, 54.67, 24.0)
+    assert_box_near((72.005, 699.995, 54.67, 24.0), golden)
+    assert_box_near((0.01, -0.01, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0))
+    with pytest.raises(AssertionError, match="expected"):
+        assert_box_near((72.011, 700.0, 54.67, 24.0), golden)

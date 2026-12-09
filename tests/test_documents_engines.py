@@ -37,7 +37,13 @@ from pathlib import Path
 import pytest
 from docgen import GENERATORS
 from documents_gates import (
+    BOX_TOL,
+    FORMAT_NAMES,
+    REFUSES_ON_THE_GEOMETRY_LANE,
+    SINGLE_FLOW_KINDS,
+    UNIT_COUNTS,
     align,
+    assert_box_near,
     check_alignment,
     check_markdown_structure,
     check_no_leak,
@@ -54,16 +60,14 @@ from documents import (
     RICH_H1,
     RICH_H2,
     RICH_LINK_LABEL,
-    RICH_LINK_SENTENCE,
     RICH_LINK_URL,
-    RICH_LIST_FLAT,
     RICH_LIST_NESTED,
     RICH_NOTES,
-    RICH_TABLE_HEADER,
-    RICH_TABLE_ROW,
-    SLIDE1_BODY,
     SLIDE1_TITLE,
     SLIDE2_TITLE,
+    encrypted_pdf,
+    engine_format_name,
+    engine_resolved_name,
     generate_docx_margins_only,
     generate_docx_pgsz,
     generate_pdf_big,
@@ -129,6 +133,8 @@ from documents import (
     generate_pptx_empty,
     generate_pptx_sldsz,
     generate_xlsx_chart,
+    materialize_engine,
+    oracle_lines,
 )
 from loop_harness import assert_bounded
 
@@ -186,31 +192,6 @@ SEEDS = (0, 1, 2, 3)
 CORRUPTIONS_PER_FIXTURE = 4
 
 
-def _materialize(tmp_path: Path, kind: str) -> str:
-    path = tmp_path / ENGINES_FILENAMES[kind]
-    path.write_bytes(ENGINES_CORPUS[kind])
-    return str(path)
-
-
-def _format_name(kind: str) -> str:
-    """The format= spelling for a corpus kind: its fixture filename's
-    extension (every kind's extension is a name in the format vocabulary)."""
-    return Path(ENGINES_FILENAMES[kind]).suffix.lstrip(".")
-
-
-def _resolved_name(kind: str) -> str:
-    """The format name a conversion of this corpus kind resolves to. The
-    OOXML alias containers (docm_rich/xlsm/ppsx_rich) resolve onto their
-    base kinds (one OOXML package each, the [Content_Types].xml override
-    names the macro/show variant and the engines read the same parts the
-    base carries) so the resolved (and sniffed) name is the container's
-    own (docx/xlsx/pptx), never the alias; every other kind's is its
-    extension."""
-    return {"docm_rich": "docx", "xlsm": "xlsx", "ppsx_rich": "pptx"}.get(
-        kind, _format_name(kind)
-    )
-
-
 # --- the committed corpus pin -------------------------------------------------
 
 
@@ -236,58 +217,13 @@ def test_auto_backend_converts_every_format_and_aligns(tmp_path: Path, kind: str
     """The routing default must answer every format in the matrix, and its
     markdown must carry every oracle line (alignment) with no head-noise
     leak (the html fixture's title/style/script)."""
-    path = _materialize(tmp_path, kind)
+    path = materialize_engine(tmp_path, kind)
     resolved, markdown = to_markdown(path)
     assert resolved, "the resolved format name must be non-empty"
     failures = check_no_leak(markdown)
     assert not failures, failures
-    for line in _oracle_lines(kind):
+    for line in oracle_lines(kind):
         assert align(line) in align(markdown), f"{kind}: oracle line missing: {line!r}"
-
-
-def _oracle_lines(kind: str) -> list[str]:
-    """The content every conversion of the fixed fixtures must carry: the
-    corpus five carry EXPECTED_TEXT's lines (their own extraction oracle);
-    the shared-vocabulary fixtures (docx_rich/odt_rich/html_rich: built
-    from the RICH_* constants) carry that vocabulary plus their per-fixture
-    extras; the OOXML aliases (docm_rich/xlsm/ppsx_rich) carry their base
-    fixtures' lines (the container is the base's, only the content-type
-    override differs); the remaining variants carry only their own lines
-    (csv is tabular data, the pptx/pdf variants have no shared vocabulary)."""
-    from documents import EXPECTED_TEXT
-
-    if kind in EXPECTED_TEXT:
-        return EXPECTED_TEXT[kind].splitlines()
-    shared = [
-        RICH_H1,
-        RICH_H2,
-        RICH_LINK_SENTENCE,
-        *RICH_LIST_FLAT,
-        RICH_LIST_NESTED,
-        *RICH_TABLE_HEADER,
-        *RICH_TABLE_ROW,
-    ]
-    per_kind = {
-        "pdf_blank": [],
-        "pdf_scanned": [],
-        "pdf_mixed": ["first page line"],
-        "pdf_twocol": ["LEFT-A first line", "RIGHT-B first line"],
-        "pdf_heading": ["Revenue grew twelve percent."],
-        "pdf_link": [PDF_LINK_LABEL],
-        "pdf_two_page": ["first page line", "second page line"],
-        "docx_rich": ["Closing note."],
-        "docm_rich": ["Closing note."],  # generate_docx_rich's container as a docm
-        "pptx_rich": [SLIDE1_TITLE, *SLIDE1_BODY, SLIDE2_TITLE, RICH_NOTES],
-        "ppsx_rich": [SLIDE1_TITLE, *SLIDE1_BODY, SLIDE2_TITLE, RICH_NOTES],
-        "odt_rich": ["Draw oil samples quarterly."],
-        "csv_rich": ["T-101", "healthy", "T-102", "needs review"],
-        "html_rich": [RICH_NOTES],
-        "xlsm": EXPECTED_TEXT["xlsx"].splitlines(),  # generate_xlsx's container as an xlsm
-    }
-    lines = per_kind[kind]
-    if kind in {"docx_rich", "docm_rich", "odt_rich", "html_rich"}:
-        lines = shared + lines
-    return lines
 
 
 @pytest.mark.parametrize(
@@ -309,10 +245,10 @@ def test_the_oxide_forced_backend_converts_the_ooxml_family_and_aligns(
     working overlap (office_oxide reads the macroEnabled main+xml content
     type); ppsx_rich is deliberately absent: office_oxide refuses the
     slideshow content type, a divergence the alias class below pins."""
-    path = _materialize(tmp_path, kind)
+    path = materialize_engine(tmp_path, kind)
     resolved, markdown = to_markdown(path, backend="oxide")
-    assert resolved == _resolved_name(kind)
-    for line in _oracle_lines(kind):
+    assert resolved == engine_resolved_name(kind)
+    for line in oracle_lines(kind):
         assert align(line) in align(markdown), f"{kind}: oracle line missing: {line!r}"
 
 
@@ -324,31 +260,31 @@ class TestStructureGates:
     carries the semantics passes."""
 
     def test_docx_styles_render_as_heading_lines(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "docx_rich"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "docx_rich"))
         lines = markdown.splitlines()
         assert any(line.lstrip().startswith("#") and RICH_H1 in line for line in lines), markdown
         assert any(line.lstrip().startswith("##") and RICH_H2 in line for line in lines), markdown
 
     def test_docx_hyperlink_carries_the_url(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "docx_rich"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "docx_rich"))
         assert RICH_LINK_URL in markdown and RICH_LINK_LABEL in markdown
 
     def test_docx_nested_list_is_indented(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "docx_rich"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "docx_rich"))
         nested = [line for line in markdown.splitlines() if RICH_LIST_NESTED in line]
         assert nested and nested[0][:1] in (" ", "\t"), markdown
 
     def test_tables_carry_the_delimiter_row(self, tmp_path: Path) -> None:
         """GFM tables need the |---| delimiter row to be tables at all."""
         for kind in ("docx_rich", "odt_rich", "csv_rich", "html_rich"):
-            _, markdown = to_markdown(_materialize(tmp_path, kind))
+            _, markdown = to_markdown(materialize_engine(tmp_path, kind))
             assert any(
                 set(line.replace("|", "").replace(" ", "").replace(":", "")) == {"-"}
                 for line in markdown.splitlines()
             ), f"{kind}: no GFM table delimiter row"
 
     def test_pptx_titles_and_speaker_notes_survive(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "pptx_rich"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "pptx_rich"))
         assert SLIDE1_TITLE in markdown and SLIDE2_TITLE in markdown
         assert RICH_NOTES in markdown
 
@@ -593,13 +529,13 @@ class TestStructureGates:
         )
 
     def test_pdf_link_annotation_carries_the_url(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "pdf_link"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "pdf_link"))
         assert PDF_LINK_URL in markdown and PDF_LINK_LABEL in markdown
 
     def test_pdf_two_column_layout_stays_separate_blocks(self, tmp_path: Path) -> None:
         """The measured pdf_oxide property (and the anydoc-pdf failure mode
         this pins against): columns must not interleave line-by-line."""
-        _, markdown = to_markdown(_materialize(tmp_path, "pdf_twocol"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "pdf_twocol"))
         left = markdown.index("LEFT-A first line")
         right = markdown.index("RIGHT-B first line")
         assert left < right
@@ -607,7 +543,7 @@ class TestStructureGates:
             assert not ("LEFT-A" in line and "RIGHT-B" in line), line
 
     def test_pdf_oversize_font_detected_as_heading(self, tmp_path: Path) -> None:
-        _, markdown = to_markdown(_materialize(tmp_path, "pdf_heading"))
+        _, markdown = to_markdown(materialize_engine(tmp_path, "pdf_heading"))
         assert any(
             line.lstrip().startswith("#") and RICH_H1 in line for line in markdown.splitlines()
         )
@@ -617,17 +553,17 @@ class TestStructureGates:
         (neither extract nor OCR: not in the OCR list); an image-only page
         is ``scanned`` (in the OCR list, 0-based); a mixed document names
         both kinds and lists only its image page."""
-        blank = pdf_classify(_materialize(tmp_path, "pdf_blank"))
+        blank = pdf_classify(materialize_engine(tmp_path, "pdf_blank"))
         assert blank.page_kinds == ["empty"]
         assert blank.pages_needing_ocr == []
         assert not blank.has_text
 
-        scanned = pdf_classify(_materialize(tmp_path, "pdf_scanned"))
+        scanned = pdf_classify(materialize_engine(tmp_path, "pdf_scanned"))
         assert scanned.page_kinds == ["scanned"]
         assert scanned.pages_needing_ocr == [0]
         assert scanned.image_only
 
-        mixed = pdf_classify(_materialize(tmp_path, "pdf_mixed"))
+        mixed = pdf_classify(materialize_engine(tmp_path, "pdf_mixed"))
         assert mixed.page_kinds == ["text", "scanned"]
         assert mixed.pages_needing_ocr == [1]
         assert mixed.has_text and not mixed.image_only
@@ -639,13 +575,13 @@ class TestStructureGates:
         whole surface). (A blank/contentless page is the documented
         divergence: pdf_oxide says empty/not-OCR, anydoc says NeedsOcr;
         that difference is pinned in the blank test, not here.)"""
-        scanned_path = _materialize(tmp_path, "pdf_scanned")
+        scanned_path = materialize_engine(tmp_path, "pdf_scanned")
         classification = pdf_classify(scanned_path)
         with pytest.raises(NeedsOcrError) as raised:
             to_markdown(scanned_path, backend="anydoc")
         assert raised.value.pages == classification.pages_needing_ocr
 
-        mixed_path = _materialize(tmp_path, "pdf_mixed")
+        mixed_path = materialize_engine(tmp_path, "pdf_mixed")
         classification = pdf_classify(mixed_path)
         with pytest.raises(NeedsOcrError) as raised:
             to_markdown(mixed_path, backend="anydoc")
@@ -656,7 +592,7 @@ class TestStructureGates:
         empty output (the caller routes: classify says ``empty``, neither
         extract nor OCR); the anydoc backend raises the typed NeedsOcr
         signal (the documented cross-engine divergence, pinned as a fact)."""
-        path = _materialize(tmp_path, "pdf_blank")
+        path = materialize_engine(tmp_path, "pdf_blank")
         pages, markdown = pdf_extract(path)
         assert pages == [""]
         assert markdown.strip() == ""
@@ -666,7 +602,7 @@ class TestStructureGates:
         assert raised.value.page_count == 1
 
     def test_pdf_two_pages_come_back_in_order(self, tmp_path: Path) -> None:
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         assert pdf_page_count(path) == 2
         pages, markdown = pdf_extract(path)
         assert pages == ["first page line", "second page line"]
@@ -676,12 +612,12 @@ class TestStructureGates:
         (the overlap is exactly PDF), and a forced oxide backend on a format
         its lane cannot read must refuse cleanly, never silently fall
         back."""
-        path = _materialize(tmp_path, "pdf")
+        path = materialize_engine(tmp_path, "pdf")
         resolved, markdown = to_markdown(path, backend="anydoc")
         assert resolved
         assert markdown.strip()
         with pytest.raises(ValueError):
-            to_markdown(_materialize(tmp_path, "odt_rich"), backend="oxide")
+            to_markdown(materialize_engine(tmp_path, "odt_rich"), backend="oxide")
 
     def test_tsv_is_supported_when_the_vocabulary_names_it(self, tmp_path: Path) -> None:
         """TSV: the delimiter-separated family's other half. anydoc's csv
@@ -713,10 +649,10 @@ class TestTextMode:
 
     @pytest.mark.parametrize("kind", sorted(ENGINES_CORPUS), ids=lambda kind: kind)
     def test_text_carries_content_without_markdown_syntax(self, tmp_path: Path, kind: str) -> None:
-        path = _materialize(tmp_path, kind)
+        path = materialize_engine(tmp_path, kind)
         resolved, text = to_text(path)
         assert resolved
-        for line in _oracle_lines(kind):
+        for line in oracle_lines(kind):
             assert align(line) in align(text), f"{kind}: oracle line missing from text: {line!r}"
         assert not check_no_leak(text)
         failures = check_text_clean(text)
@@ -924,7 +860,7 @@ def test_an_empty_file_is_a_typed_refusal_or_an_empty_document(tmp_path: Path, k
     gate is where it lands). Both modes, every corpus kind."""
     path = tmp_path / f"empty_{ENGINES_FILENAMES[kind]}"
     path.write_bytes(b"")
-    name = _format_name(kind)
+    name = engine_format_name(kind)
     if name in _EMPTY_READS_AS_A_DOCUMENT:
         for convert in (to_markdown, to_text):
             resolved, output = convert(str(path), format=name)
@@ -957,7 +893,7 @@ def test_a_forced_backend_refuses_a_format_it_cannot_read(
     is also pinned by test_pdf_backend_choice_is_real; the working
     overlaps (anydoc on pdf, oxide on the OOXML family) by the same
     test, the structure gates, and the forced-oxide alignment matrix.)"""
-    path = _materialize(tmp_path, kind)
+    path = materialize_engine(tmp_path, kind)
     with pytest.raises(ValueError, match="cannot read"):
         to_markdown(path, backend=backend)
 
@@ -995,11 +931,11 @@ class TestOoxmlAliasContainers:
         """The alias's whole contract: same parts, same conversion: both
         modes byte-identical to the base fixture's, and the resolved name
         the container's own (docx/xlsx/pptx), never the alias."""
-        alias_path = _materialize(tmp_path, kind)
-        base_path = _materialize(tmp_path, base)
+        alias_path = materialize_engine(tmp_path, kind)
+        base_path = materialize_engine(tmp_path, base)
         assert to_markdown(alias_path) == to_markdown(base_path), f"{kind}: output diverged"
         assert to_text(alias_path) == to_text(base_path), f"{kind}: text diverged"
-        assert to_markdown(alias_path)[0] == _resolved_name(kind)
+        assert to_markdown(alias_path)[0] == engine_resolved_name(kind)
 
     def test_the_alias_names_route_their_base_kinds(self, tmp_path: Path) -> None:
         """format="docm"/"xlsm"/"ppsx" are vocabulary spellings of the base
@@ -1008,10 +944,10 @@ class TestOoxmlAliasContainers:
         a different conversion (the doctrine the explicit-name matrix holds
         for every kind, held here for the alias spellings specifically)."""
         for kind in ("docm_rich", "xlsm", "ppsx_rich"):
-            path = _materialize(tmp_path, kind)
+            path = materialize_engine(tmp_path, kind)
             sniffed = to_markdown(path)
-            resolved, markdown = to_markdown(path, format=_format_name(kind))
-            assert resolved == _resolved_name(kind)
+            resolved, markdown = to_markdown(path, format=engine_format_name(kind))
+            assert resolved == engine_resolved_name(kind)
             assert markdown == sniffed[1], f"{kind}: the alias NAME changed the conversion"
 
     def test_the_oxide_lane_refuses_ppsx_cleanly(self, tmp_path: Path) -> None:
@@ -1020,7 +956,7 @@ class TestOoxmlAliasContainers:
         ValueError naming what the package holds and what was expected,
         never a silent fallback and never a crash. (docm/xlsm are in the
         oxide lane's working overlap: the forced-oxide matrix above.)"""
-        path = _materialize(tmp_path, "ppsx_rich")
+        path = materialize_engine(tmp_path, "ppsx_rich")
         with pytest.raises(ValueError, match="format mismatch") as raised:
             to_markdown(path, backend="oxide")
         message = str(raised.value)
@@ -1071,16 +1007,16 @@ def test_an_explicitly_named_format_matches_the_sniffed_conversion(
     """format= names the format instead of sniffing it: a routing
     instruction, never a different conversion: for every corpus kind the
     output is byte-identical to the sniffed default's. The resolved name
-    is the container's own (_resolved_name): the alias kinds' extensions
+    is the container's own (engine_resolved_name): the alias kinds' extensions
     (docm/xlsm/ppsx) spell names that route their base kinds, and the
     resolved answer names the container (docx/xlsx/pptx), never the alias:
     the same container-honesty the Excel family's xls/xlsx split carries."""
-    path = _materialize(tmp_path, kind)
-    name = _format_name(kind)
+    path = materialize_engine(tmp_path, kind)
+    name = engine_format_name(kind)
     sniffed = to_markdown(path)
-    assert sniffed[0] == _resolved_name(kind)
+    assert sniffed[0] == engine_resolved_name(kind)
     resolved, markdown = to_markdown(path, format=name)
-    assert resolved == _resolved_name(kind)
+    assert resolved == engine_resolved_name(kind)
     assert markdown == sniffed[1]
 
 
@@ -1115,7 +1051,7 @@ def test_page_range_extraction(tmp_path: Path) -> None:
     """API contract: pages= selects 0-based PDF page indices, deduplicated,
     in document order, byte-identical to the whole document when the range
     is every page; non-PDF formats and the anydoc backend refuse it."""
-    path = _materialize(tmp_path, "pdf_two_page")
+    path = materialize_engine(tmp_path, "pdf_two_page")
     _, whole = to_markdown(path)
     _, second_only = to_markdown(path, pages=[1])
     assert "second page line" in second_only
@@ -1123,7 +1059,7 @@ def test_page_range_extraction(tmp_path: Path) -> None:
     _, both = to_markdown(path, pages=[1, 0])
     assert both == whole, "a full range must be byte-identical to pages=None"
     with pytest.raises(ValueError):
-        to_markdown(_materialize(tmp_path, "docx_rich"), pages=[0])
+        to_markdown(materialize_engine(tmp_path, "docx_rich"), pages=[0])
     with pytest.raises(ValueError):
         to_markdown(path, backend="anydoc", pages=[0])
     with pytest.raises(ValueError):
@@ -1136,7 +1072,7 @@ def test_page_selection_is_deduped_into_document_order(tmp_path: Path) -> None:
     is ignored: [1, 0] and [0, 1] both come back as the document's own
     page order, byte-identical to the whole-document conversion, with
     page 0's content first."""
-    path = _materialize(tmp_path, "pdf_two_page")
+    path = materialize_engine(tmp_path, "pdf_two_page")
     _, whole = to_markdown(path)
     for selection in ([1, 0], [0, 1]):
         _, selected = to_markdown(path, pages=selection)
@@ -1152,7 +1088,7 @@ def test_an_empty_or_negative_page_selection_is_a_typed_refusal(tmp_path: Path) 
     0-based contract has no Python-style negative indexing): both are
     typed ValueError refusals. (Out-of-range indices are pinned by
     test_page_range_extraction's [17].)"""
-    path = _materialize(tmp_path, "pdf_two_page")
+    path = materialize_engine(tmp_path, "pdf_two_page")
     with pytest.raises(ValueError):
         to_markdown(path, pages=[])
     with pytest.raises(ValueError):
@@ -1165,7 +1101,7 @@ def test_the_int_and_range_page_spellings_select_the_same_pages(tmp_path: Path) 
     both yield exactly page 1 (the tuple's stop is exclusive, Python
     convention), and the full-range tuple (0, 2) is byte-identical to the
     whole document."""
-    path = _materialize(tmp_path, "pdf_two_page")
+    path = materialize_engine(tmp_path, "pdf_two_page")
     _, whole = to_markdown(path)
     _, page_one = to_markdown(path, pages=[1])
     assert "second page line" in page_one
@@ -1181,7 +1117,7 @@ def test_text_mode_holds_the_same_page_selection_contract(tmp_path: Path) -> Non
     page's text alone, a full range is byte-identical to the
     whole-document text, duplicates dedup away, and the non-PDF and
     anydoc-lane refusals match to_markdown's exactly."""
-    path = _materialize(tmp_path, "pdf_two_page")
+    path = materialize_engine(tmp_path, "pdf_two_page")
     _, whole = to_text(path)
     _, second_only = to_text(path, pages=[1])
     assert "second page line" in second_only
@@ -1189,7 +1125,7 @@ def test_text_mode_holds_the_same_page_selection_contract(tmp_path: Path) -> Non
     assert to_text(path, pages=[1, 0])[1] == whole
     assert to_text(path, pages=[0, 0])[1] == to_text(path, pages=[0])[1]
     with pytest.raises(ValueError):
-        to_text(_materialize(tmp_path, "docx_rich"), pages=[0])
+        to_text(materialize_engine(tmp_path, "docx_rich"), pages=[0])
     with pytest.raises(ValueError):
         to_text(path, backend="anydoc", pages=[0])
 
@@ -1207,13 +1143,15 @@ def test_content_markers_win_over_the_files_extension(tmp_path: Path, kind: str)
     alias kinds resolve to their base names under the wrong extension
     too: the markers name the container (docx/xlsx/pptx), which is the
     true format of the bytes."""
-    name = _format_name(kind)
+    name = engine_format_name(kind)
     wrong_extension = ".docx" if name == "pdf" else ".pdf"
     path = tmp_path / f"mislabeled_{kind}{wrong_extension}"
     path.write_bytes(ENGINES_CORPUS[kind])
     resolved, markdown = to_markdown(str(path))
-    assert resolved == _resolved_name(kind), "the extension must not win over the content markers"
-    for line in _oracle_lines(kind):
+    assert resolved == engine_resolved_name(kind), (
+        "the extension must not win over the content markers"
+    )
+    for line in oracle_lines(kind):
         assert align(line) in align(markdown), f"{kind}: oracle line missing: {line!r}"
 
 
@@ -1256,9 +1194,9 @@ def test_concurrent_conversions_are_identical(tmp_path: Path) -> None:
     exists to be safe for); every thread's answer must equal the
     single-threaded answer byte-for-byte."""
     paths = [
-        _materialize(tmp_path, kind) for kind in ("pdf_two_page", "docx_rich", "html_rich")
+        materialize_engine(tmp_path, kind) for kind in ("pdf_two_page", "docx_rich", "html_rich")
     ] * 2  # 6 workers over 3 documents; plus 2 more below for 8
-    paths += [_materialize(tmp_path, "xlsx"), _materialize(tmp_path, "odt_rich")]
+    paths += [materialize_engine(tmp_path, "xlsx"), materialize_engine(tmp_path, "odt_rich")]
     expected = [to_markdown(path) for path in paths]
     results: list[tuple[str, str]] = []
     errors: list[BaseException] = []
@@ -1393,7 +1331,7 @@ def test_concurrent_text_conversions_are_identical(tmp_path: Path, kind: str) ->
     released these run natively in parallel in the text lane exactly as
     in the markdown lane, and every thread's answer must equal the
     single-threaded answer byte-for-byte."""
-    path = _materialize(tmp_path, kind)
+    path = materialize_engine(tmp_path, kind)
     expected = to_text(path)
     results: list[tuple[str, str]] = []
     errors: list[BaseException] = []
@@ -1438,7 +1376,7 @@ class TestPayloadAdversarialSurface:
         holds): booleans must be a TypeError naming them, in every
         position they can appear (the scalar, a list item, a tuple item)
         and in both conversion modes (one shared parse_pages spine)."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for convert in (to_markdown, to_text):
             for bad in (True, False, [True, 0], [1, False], (True, 2), (0, False)):
                 with pytest.raises(TypeError, match="(?i)booleans are not page indices"):
@@ -1451,7 +1389,7 @@ class TestPayloadAdversarialSurface:
         "'float' object cannot be interpreted as an integer" (list/tuple
         items) left a four-argument call site guessing which argument
         failed, and 1.0 as a scalar raised ValueError instead."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for bad in ([1.5], 1.0, (0.5, 2)):
             with pytest.raises(TypeError, match="(?i)pages"):
                 to_markdown(path, pages=bad)
@@ -1463,7 +1401,7 @@ class TestPayloadAdversarialSurface:
         is a type problem: TypeError naming pages= and repr'ing the value
         (the pre-fix wheel raised ValueError here: the wrong class for a
         type problem, per the convention this class pins)."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for bad in ("1", {0: 1}, {0, 1}):
             with pytest.raises(TypeError, match="(?i)pages must be an int"):
                 to_markdown(path, pages=bad)
@@ -1472,7 +1410,7 @@ class TestPayloadAdversarialSurface:
         """A 1-tuple or 3-tuple is the right type in the wrong shape: the
         tuple lane is exactly the (start, stop) range, and the refusal
         points at the list spelling for an explicit page set."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for bad in ((1,), (0, 1, 2)):
             with pytest.raises(ValueError, match=r"\(start, stop\)"):
                 to_markdown(path, pages=bad)
@@ -1481,7 +1419,7 @@ class TestPayloadAdversarialSurface:
         """(2, 1) and (0, 0) are valid types with a value problem: a
         half-open range that selects nothing, refused with the half-open
         convention spelled out in the message."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for bad in ((2, 1), (0, 0)):
             with pytest.raises(ValueError, match="selects no pages"):
                 to_markdown(path, pages=bad)
@@ -1491,7 +1429,7 @@ class TestPayloadAdversarialSurface:
         type-correct and value-absurd: ValueError, not the TypeError a
         non-int would get: the class distinction the convention draws
         (pinned on both the scalar and the list-item paths)."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for bad in (10**30, [0, 10**30]):
             with pytest.raises(ValueError, match="(?i)too large"):
                 to_markdown(path, pages=bad)
@@ -1501,7 +1439,7 @@ class TestPayloadAdversarialSurface:
         count), so the selection reaches the native pass and comes back
         as a ValueError whose message names the count: the routing
         caller's decision input, not just a bare 'bad index'."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         with pytest.raises(ValueError, match=r"out of range for a 2-page document"):
             to_markdown(path, pages=[0, 999999])
 
@@ -1512,7 +1450,7 @@ class TestPayloadAdversarialSurface:
         """format=123 / backend=123 on the pre-fix wheel raised pyo3's
         bare "'int' object is not an instance of 'str'": naming neither
         the argument nor the vocabulary; the refusal must name both."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         with pytest.raises(TypeError, match="(?i)format must be a format-name string"):
             to_markdown(path, format=123)
         with pytest.raises(TypeError, match="(?i)backend must be one of"):
@@ -1523,7 +1461,7 @@ class TestPayloadAdversarialSurface:
         unknown format name (the core's vocabulary refusal, passed
         through by the binding) and a backend outside the vocabulary,
         both naming the argument."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         with pytest.raises(ValueError, match="(?i)format"):
             to_markdown(path, format="")
         with pytest.raises(ValueError, match="(?i)backend must be one of"):
@@ -1592,7 +1530,7 @@ class TestPayloadAdversarialSurface:
         engine-raised instance, with a message that names the pages and
         says what to do with them."""
         assert issubclass(NeedsOcrError, ValueError)
-        path = _materialize(tmp_path, "pdf_mixed")
+        path = materialize_engine(tmp_path, "pdf_mixed")
         with pytest.raises(NeedsOcrError, match="(?i)need ocr") as raised:
             to_markdown(path, backend="anydoc")
         exc = raised.value
@@ -1618,7 +1556,7 @@ class TestPayloadAdversarialSurface:
         assert payload.Backend.AUTO == "auto"
         assert isinstance(payload.Backend.AUTO, str)
         assert payload.PageKind.TEXT == "text"
-        resolved, _ = to_markdown(_materialize(tmp_path, "pdf_two_page"))
+        resolved, _ = to_markdown(materialize_engine(tmp_path, "pdf_two_page"))
         assert resolved is payload.Format.PDF
         assert isinstance(resolved, str)
         assert resolved == "pdf"
@@ -1666,7 +1604,7 @@ class TestPayloadAdversarialSurface:
 
         from tors.documents import aio as shim_aio
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         expected_page = to_markdown(path, pages=[1])
         for aio_module in (payload_aio, shim_aio):
             resolved, markdown = asyncio.run(aio_module.to_markdown(path))
@@ -1723,7 +1661,7 @@ class TestPdfFamilyBackendAndBudget:
         capability names for the other calls."""
         from tors_documents import Backend, pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         data = ENGINES_CORPUS["pdf_two_page"]
         capabilities = {
             pdf_extract: "the per-page text probe",
@@ -1758,7 +1696,7 @@ class TestPdfFamilyBackendAndBudget:
         convert is encrypted."""
         from tors_documents import page_layout, pdf_link_uris
 
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         for call in (
             pdf_extract,
             pdf_page_count,
@@ -1822,7 +1760,7 @@ class TestPdfFamilyBackendAndBudget:
         holds."""
         from tors_documents import pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         data = ENGINES_CORPUS["pdf_two_page"]
         assert pdf_extract(path, backend="oxide") == pdf_extract(path)
         assert pdf_extract(data=data, backend="oxide") == pdf_extract(data=data)
@@ -1831,7 +1769,7 @@ class TestPdfFamilyBackendAndBudget:
         assert pdf_page_text(path, backend="oxide") == pdf_page_text(path)
         assert pdf_page_text(data=data, backend="oxide") == pdf_page_text(data=data)
         assert pdf_page_count(path, backend="oxide") == pdf_page_count(path) == 2
-        link_path = _materialize(tmp_path, "pdf_link")
+        link_path = materialize_engine(tmp_path, "pdf_link")
         assert pdf_link_uris(link_path, backend="oxide") == pdf_link_uris(link_path) == [
             [PDF_LINK_URL]
         ]
@@ -1851,7 +1789,7 @@ class TestPdfFamilyBackendAndBudget:
         rule."""
         from tors_documents import Backend, pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         for call in (
             pdf_extract,
             pdf_page_count,
@@ -1972,7 +1910,7 @@ class TestPdfFamilyBackendAndBudget:
         byte-identical to None."""
         from tors_documents import pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         data = ENGINES_CORPUS["pdf_two_page"]
         for call in (
             pdf_extract,
@@ -2044,7 +1982,7 @@ class TestPdfFamilyBackendAndBudget:
 
         from tors.documents import aio as shim_aio
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         capabilities = {
             "pdf_extract": "the per-page text probe",
             "pdf_page_count": "the page tree",
@@ -2084,7 +2022,7 @@ class TestBytesInputAndLinkWalk:
         from tors_documents import Format  # noqa: F401 - assertion clarity
 
         for kind in ("docx_rich", "pdf_two_page"):
-            path = _materialize(tmp_path, kind)
+            path = materialize_engine(tmp_path, kind)
             data = Path(path).read_bytes()
             for convert in (to_markdown, to_text):
                 assert convert(path) == convert(data=data), f"{kind}: data= diverged"
@@ -2099,7 +2037,7 @@ class TestBytesInputAndLinkWalk:
         resolution doctrine, pinned end to end."""
         from tors_documents import Format
 
-        rows = Path(_materialize(tmp_path, "csv_rich")).read_text().encode()
+        rows = Path(materialize_engine(tmp_path, "csv_rich")).read_text().encode()
         # consistent delimitation resolves from content alone
         resolved, _ = to_markdown(data=rows)
         assert resolved == Format.CSV
@@ -2120,7 +2058,7 @@ class TestBytesInputAndLinkWalk:
         and the link walk) through one source-resolution spine."""
         from tors_documents import pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_link")
+        path = materialize_engine(tmp_path, "pdf_link")
         data = Path(path).read_bytes()
         assert pdf_page_count(path) == pdf_page_count(data=data)
         _pages_a, markdown_a = pdf_extract(path)
@@ -2137,7 +2075,7 @@ class TestBytesInputAndLinkWalk:
         missing-required-argument convention), a non-bytes ``data=`` a
         TypeError naming the argument: on the convert lane and the PDF
         lane alike, raised under the GIL before any work runs."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         data = Path(path).read_bytes()
         for convert in (to_markdown, to_text):
             with pytest.raises(ValueError, match="either path or data"):
@@ -2169,10 +2107,10 @@ class TestBytesInputAndLinkWalk:
         the honest output; canonicalization is the caller's)."""
         from tors_documents import pdf_link_uris
 
-        path = _materialize(tmp_path, "pdf_link")
+        path = materialize_engine(tmp_path, "pdf_link")
         uris = pdf_link_uris(path)
         assert uris == [[PDF_LINK_URL]]
-        plain = _materialize(tmp_path, "pdf_two_page")
+        plain = materialize_engine(tmp_path, "pdf_two_page")
         plain_uris = pdf_link_uris(plain)
         assert plain_uris == [[], []]
 
@@ -2184,7 +2122,7 @@ class TestBytesInputAndLinkWalk:
         halves agree on what the bytes are."""
         from tors_documents import Format
 
-        data = Path(_materialize(tmp_path, "pdf_link")).read_bytes()
+        data = Path(materialize_engine(tmp_path, "pdf_link")).read_bytes()
         assert sniff(data[:1024]) == Format.PDF
         resolved, markdown = to_markdown(data=data)
         assert resolved == Format.PDF
@@ -2200,7 +2138,7 @@ class TestBytesInputAndLinkWalk:
 
         from tors.documents import aio as shim_aio
 
-        data = Path(_materialize(tmp_path, "pdf_link")).read_bytes()
+        data = Path(materialize_engine(tmp_path, "pdf_link")).read_bytes()
         expected = pdf_link_uris(data=data)
         for aio_module in (payload_aio, shim_aio):
             assert asyncio.run(aio_module.pdf_link_uris(data=data)) == expected
@@ -2209,35 +2147,6 @@ class TestBytesInputAndLinkWalk:
 
 
 # --- encrypted PDFs: the password door (fail-closed lane) ------------------------
-
-
-def _encrypted_pdf(user_password: str = "torque", owner_password: str | None = None) -> bytes:
-    """A one-page RC4-128-encrypted PDF carrying exactly one line of text:
-    fpdf2 writes the page, pypdf rewrites it encrypted: RC4-128 because
-    it is pure-python in pypdf (AES would drag in the cryptography
-    package, which the dev group does not carry). pypdf salts the
-    encryption randomly per call, so no test may assert on these bytes:
-    only on behavior. ``user_password=""`` with an ``owner_password=``
-    spells the owner-password-only shape (the empty user password
-    authenticates at open and reads fine)."""
-    import io
-
-    from fpdf import FPDF
-    from pypdf import PdfWriter
-
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("Helvetica", size=11)
-    pdf.cell(0, 8, text="Confidential torque figures", new_x="LMARGIN", new_y="NEXT")
-    writer = PdfWriter()
-    writer.append(io.BytesIO(bytes(pdf.output())))
-    encrypt = {"user_password": user_password, "algorithm": "RC4-128"}
-    if owner_password is not None:
-        encrypt["owner_password"] = owner_password
-    writer.encrypt(**encrypt)
-    locked = io.BytesIO()
-    writer.write(locked)
-    return locked.getvalue()
 
 
 class TestEncryptedPdfs:
@@ -2266,7 +2175,7 @@ class TestEncryptedPdfs:
         returns at all."""
         from tors_documents import page_geometry, page_layout, page_tables, pdf_link_uris
 
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         entries = (
             to_markdown,
             to_text,
@@ -2293,7 +2202,7 @@ class TestEncryptedPdfs:
         convert lane and the probe lanes alike (a wrong password laundered
         into the generic no-access error would send the caller hunting
         the wrong knob)."""
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown, pdf_page_text):
             with pytest.raises(ValueError, match="did not unlock"):
                 entry(data=locked, password="not-the-password")
@@ -2306,7 +2215,7 @@ class TestEncryptedPdfs:
         unlocked."""
         from tors_documents import Format, PageKind, pdf_link_uris
 
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         resolved, markdown = to_markdown(data=locked, password="torque")
         assert resolved is Format.PDF
         assert "Confidential torque figures" in markdown
@@ -2325,7 +2234,7 @@ class TestEncryptedPdfs:
         document is protected, and the docx lane is not the lane that
         would know: the refusal names the parameter and the format the
         password does not apply to, in both convert modes."""
-        path = _materialize(tmp_path, "docx_rich")
+        path = materialize_engine(tmp_path, "docx_rich")
         for convert in (to_markdown, to_text):
             with pytest.raises(
                 ValueError, match=r'password= applies to PDF documents only, not "docx"'
@@ -2349,7 +2258,7 @@ class TestEncryptedPdfs:
         silently-ignored-argument shape. The refusal names the lane the
         password needs instead (the guard fires before any parsing, so an
         ordinary PDF carries the pin)."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         from tors_documents import Format  # noqa: F401 - resolved-member assert
 
         for convert in (to_markdown, to_text):
@@ -2368,7 +2277,7 @@ class TestEncryptedPdfs:
 
         from tors.documents import aio as shim_aio
 
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         for aio_module in (payload_aio, shim_aio):
             with pytest.raises(ValueError, match="encrypted and requires a password"):
                 asyncio.run(aio_module.to_markdown(data=locked))
@@ -2429,8 +2338,8 @@ class TestPdfSecurity:
         from tors_documents import PdfPermissions
 
         unlocked_pdf = ENGINES_CORPUS["pdf_two_page"]
-        user_locked = _encrypted_pdf()
-        owner_locked = _encrypted_pdf(user_password="", owner_password="owner")
+        user_locked = encrypted_pdf()
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
 
         report = pdf_security(data=unlocked_pdf)
         assert report.encrypted is False
@@ -2471,7 +2380,7 @@ class TestPdfSecurity:
         engine's within-i32 view). The pypdf fixture's /P reports
         ``-4``-shaped (all named bits true: every bit of value 4 and up
         is set in the two's-complement ``-4``)."""
-        report = pdf_security(data=_encrypted_pdf())
+        report = pdf_security(data=encrypted_pdf())
         permissions = report.permissions
         assert permissions is not None
         assert permissions.raw_p == -4
@@ -2515,8 +2424,8 @@ class TestPdfSecurity:
         is a claim about these fixtures, not a law (a malformed page
         tree breaks the converse)."""
         unlocked_pdf = ENGINES_CORPUS["pdf_two_page"]
-        user_locked = _encrypted_pdf()
-        owner_locked = _encrypted_pdf(user_password="", owner_password="owner")
+        user_locked = encrypted_pdf()
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
         malformed = _malformed_encrypt_pdf(b"<< >>")
         paths: dict[str, str] = {}
         for name, blob in (
@@ -2557,7 +2466,7 @@ class TestPdfSecurity:
 
         from tors.documents import aio as shim_aio
 
-        owner_locked = _encrypted_pdf(user_password="", owner_password="owner")
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
         path = tmp_path / "owner.pdf"
         path.write_bytes(owner_locked)
         by_data = pdf_security(data=owner_locked)
@@ -2625,7 +2534,7 @@ class TestPdfPageLabels:
 
         from documents import generate_pdf_page_labels
 
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         with pytest.raises(ValueError, match="encrypted and requires a password"):
             pdf_page_labels(data=locked)
         with pytest.raises(ValueError, match="did not unlock"):
@@ -2674,55 +2583,6 @@ class TestPdfPageLabels:
 # --- the page-geometry probe (the geometry lane's contract) -----------------------
 
 
-# The §6 length rule per engines-corpus kind: PDF kinds align with
-# pdf_page_count (asserted, not tabled); docx/docm are one converter
-# section; xlsx/xlsm one worksheet; the pptx pair two slides; every
-# single-flow kind exactly one. No committed-corpus fixture declares a
-# page size, so every entry is None — the Some pins live on the dedicated
-# fixtures below.
-_SINGLE_FLOW_KINDS = (
-    "rtf",
-    "odt_rich",
-    "ods_rich",
-    "odp_rich",
-    "epub_rich",
-    "csv_rich",
-    "html_rich",
-)
-_UNIT_COUNTS = {
-    "docx": 1,
-    "docx_rich": 1,
-    "docm_rich": 1,
-    "xlsx": 1,
-    "xlsm": 1,
-    "pptx_rich": 2,
-    "ppsx_rich": 2,
-    **{kind: 1 for kind in _SINGLE_FLOW_KINDS},
-}
-# The format provenance marker's expected value per corpus kind: the
-# RESOLVED format's vocabulary name (the to_markdown spelling), not the
-# file extension — the alias containers resolve onto their base kind
-# (docm → docx, xlsm → xlsx, ppsx → pptx) and the Excel kind's
-# container-aware case reports by container. (ppsx is absent: its
-# geometry-lane answer is the refusal, pinned separately.)
-_FORMAT_NAMES = {
-    "docx": "docx",
-    "docx_rich": "docx",
-    "docm_rich": "docx",
-    "xlsx": "xlsx",
-    "xlsm": "xlsx",
-    "pptx_rich": "pptx",
-    **{kind: kind.removesuffix("_rich").removesuffix("_pages") for kind in _SINGLE_FLOW_KINDS},
-    **{kind: "pdf" for kind in ENGINES_CORPUS if kind.startswith("pdf")},
-}
-# The one alias the geometry lane cannot read: ppsx_rich resolves as the
-# pptx kind, whose §6 lane is office_oxide — and office_oxide refuses the
-# slideshow content type (the conversion lane's auto route answers with
-# anydoc, a lane geometry has no answer on; never a silent fallback). The
-# refusal is the typed ValueError, pinned below.
-_REFUSES_ON_THE_GEOMETRY_LANE = {"ppsx_rich"}
-
-
 class TestPageGeometry:
     """The geometry probe's contract, held over the fixture corpus and
     the dedicated geometry fixtures: the length law (§9 item 10's
@@ -2742,8 +2602,8 @@ class TestPageGeometry:
         worksheet count; single-flow: exactly one). PDF pages declare
         their MediaBox, so their entries are Some; no committed office or
         single-flow fixture declares a page size, so theirs are None."""
-        path = _materialize(tmp_path, kind)
-        if kind in _REFUSES_ON_THE_GEOMETRY_LANE:
+        path = materialize_engine(tmp_path, kind)
+        if kind in REFUSES_ON_THE_GEOMETRY_LANE:
             # The alias's length law IS the refusal: the ppsx container
             # resolves as the pptx kind, office_oxide refuses the
             # slideshow content type, and the typed ValueError is the
@@ -2763,7 +2623,7 @@ class TestPageGeometry:
                 assert entry.rotation == 0, kind
                 assert entry.crop is None, kind
         else:
-            assert len(entries) == _UNIT_COUNTS[kind], kind
+            assert len(entries) == UNIT_COUNTS[kind], kind
             assert all(entry is None for entry in entries), kind
 
     def test_the_ppsx_alias_refuses_cleanly_on_the_geometry_lane(
@@ -2776,7 +2636,7 @@ class TestPageGeometry:
         ValueError, never a silent fallback and never a crash. Under
         backend='anydoc' the capability refusal fires first (the pinned
         order)."""
-        path = _materialize(tmp_path, "ppsx_rich")
+        path = materialize_engine(tmp_path, "ppsx_rich")
         with pytest.raises(ValueError, match="(?i)format mismatch") as raised:
             page_geometry(path)
         assert "expected a PresentationML presentation" in str(raised.value)
@@ -2787,7 +2647,7 @@ class TestPageGeometry:
         """The length law's PDF half, explicit: one entry per page of the
         page-count probe, index == page number (the content-id contract
         the full-length surface keeps)."""
-        path = _materialize(tmp_path, "pdf_mixed")
+        path = materialize_engine(tmp_path, "pdf_mixed")
         entries = page_geometry(path)
         assert len(entries) == pdf_page_count(path) == 2
         for entry in entries:
@@ -2957,9 +2817,9 @@ class TestPageGeometry:
         [None] — one entry, unit = whole document, for auto, oxide, AND
         anydoc (no refusal: nothing runs, nothing is fallen back) — the
         same by content-marker sniff and by explicit format= name."""
-        for kind in _SINGLE_FLOW_KINDS:
-            path = _materialize(tmp_path, kind)
-            name = _format_name(kind)
+        for kind in SINGLE_FLOW_KINDS:
+            path = materialize_engine(tmp_path, kind)
+            name = engine_format_name(kind)
             for backend in ("auto", "oxide", "anydoc"):
                 entries = page_geometry(path, backend=backend)
                 assert entries == [None], f"{kind} x {backend}"
@@ -2974,7 +2834,7 @@ class TestPageGeometry:
         equality is the native pyclass's structural __eq__ (list ==
         compares entries with ==)."""
         for kind in ("pdf_two_page", "docx_rich", "pptx_rich", "xlsx"):
-            path = _materialize(tmp_path, kind)
+            path = materialize_engine(tmp_path, kind)
             assert page_geometry(path) == page_geometry(path, backend="oxide"), kind
             assert page_geometry(path, backend="auto") == page_geometry(
                 path, backend="auto"
@@ -2995,7 +2855,7 @@ class TestPageGeometry:
         refusal precedes the encrypted door (a locked PDF under anydoc
         surfaces the refusal), precedes the password-kind refusal, and
         never fires on the no-geometry row (the test above)."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         with pytest.raises(ValueError) as raised:
             page_geometry(path, backend="anydoc")
         pdf_message = str(raised.value)
@@ -3003,7 +2863,7 @@ class TestPageGeometry:
         assert 'to_markdown/to_text with backend="anydoc"' in pdf_message
         assert "backend='auto' or 'oxide'" in pdf_message
 
-        office_path = _materialize(tmp_path, "docx_rich")
+        office_path = materialize_engine(tmp_path, "docx_rich")
         with pytest.raises(ValueError) as raised:
             page_geometry(office_path, backend="anydoc")
         assert str(raised.value) == (
@@ -3020,7 +2880,7 @@ class TestPageGeometry:
         ):
             page_geometry(data=ole_workbook, format="xlsx", backend="anydoc")
         # the refusal precedes the door: an encrypted PDF under anydoc
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         with pytest.raises(ValueError, match="cannot serve the declared page-box geometry"):
             page_geometry(data=locked, backend="anydoc")
         # ...and precedes the password-kind refusal
@@ -3031,12 +2891,12 @@ class TestPageGeometry:
         """A password on a non-PDF is refused on this surface too (never a
         silently-ignored argument), naming the parameter and the format —
         on the office row and the no-geometry row alike."""
-        office_path = _materialize(tmp_path, "docx_rich")
+        office_path = materialize_engine(tmp_path, "docx_rich")
         with pytest.raises(
             ValueError, match=r'password= applies to PDF documents only, not "docx"'
         ):
             page_geometry(office_path, password="torque")
-        csv_path = _materialize(tmp_path, "csv_rich")
+        csv_path = materialize_engine(tmp_path, "csv_rich")
         with pytest.raises(
             ValueError, match=r'password= applies to PDF documents only, not "csv"'
         ):
@@ -3049,7 +2909,7 @@ class TestPageGeometry:
         ValueError (never empty output, never a partial list); the right
         password unlocks (the page's geometry comes through); a wrong one
         is its own error."""
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         with pytest.raises(ValueError, match="encrypted and requires a password"):
             page_geometry(data=locked)
         with pytest.raises(ValueError, match="did not unlock"):
@@ -3087,7 +2947,7 @@ class TestPageGeometry:
             page_geometry(data=b"not a document at all")
         with pytest.raises(ValueError, match="(?i)backend"):
             page_geometry(
-                _materialize(tmp_path, "pdf_two_page"), backend="turbo"
+                materialize_engine(tmp_path, "pdf_two_page"), backend="turbo"
             )
         with pytest.raises(TypeError, match="(?i)backend"):
             page_geometry(data=b"junk", backend=123)
@@ -3100,10 +2960,10 @@ class TestPageGeometry:
         rows are the refusal's parity: both lanes, the same typed
         ValueError."""
         for kind in sorted(ENGINES_CORPUS):
-            path = _materialize(tmp_path, kind)
+            path = materialize_engine(tmp_path, kind)
             data = Path(path).read_bytes()
-            name = _format_name(kind)
-            if kind in _REFUSES_ON_THE_GEOMETRY_LANE:
+            name = engine_format_name(kind)
+            if kind in REFUSES_ON_THE_GEOMETRY_LANE:
                 with pytest.raises(ValueError):
                     page_geometry(path)
                 with pytest.raises(ValueError):
@@ -3121,7 +2981,7 @@ class TestPageGeometry:
         None keeps the 32 MiB default as the OFFICE leg's post-read check
         — a 33 MiB docx refuses by default, converts with a raised
         budget — while the pdf lane stays unmolested by it."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         data = Path(path).read_bytes()
         with pytest.raises(ValueError, match="(?i)positive"):
             page_geometry(data=data, max_bytes=0)
@@ -3253,7 +3113,7 @@ class TestPageGeometry:
         # the door stays last: an encrypted PDF under a zero budget
         # surfaces the zero refusal, never the encrypted door
         with pytest.raises(ValueError, match="max_bytes must be positive"):
-            page_geometry(data=_encrypted_pdf(), max_bytes=0)
+            page_geometry(data=encrypted_pdf(), max_bytes=0)
 
     def test_aio_carries_the_geometry_lane(self, tmp_path: Path) -> None:
         """The awaitable spellings (both aio modules) wrap the typed
@@ -3263,7 +3123,7 @@ class TestPageGeometry:
 
         from tors.documents import aio as shim_aio
 
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         expected = page_geometry(path)
         for aio_module in (payload_aio, shim_aio):
             assert asyncio.run(aio_module.page_geometry(path)) == expected
@@ -3279,10 +3139,10 @@ class TestPageGeometry:
         each over three formats — every thread's answer equals the
         single-threaded one."""
         paths = [
-            _materialize(tmp_path, kind)
+            materialize_engine(tmp_path, kind)
             for kind in ("pdf_two_page", "docx_rich", "pptx_rich")
         ] * 2
-        paths += [_materialize(tmp_path, "xlsx"), _materialize(tmp_path, "csv_rich")]
+        paths += [materialize_engine(tmp_path, "xlsx"), materialize_engine(tmp_path, "csv_rich")]
         expected = [page_geometry(path) for path in paths]
         results: list[object] = []
         errors: list[BaseException] = []
@@ -3304,20 +3164,6 @@ class TestPageGeometry:
         assert sorted(map(repr, results)) == sorted(map(repr, expected))
 
 
-# Tolerance for f32-borne box goldens on the Python surface (the engine's
-# advance widths are f32; ±0.01 pt).
-_LAYOUT_TOL = 0.01
-
-
-def _box_near(
-    box: tuple[float, float, float, float],
-    expected: tuple[float, float, float, float],
-) -> None:
-    assert all(
-        abs(a - b) <= _LAYOUT_TOL for a, b in zip(box, expected, strict=True)
-    ), f"expected {expected}, got {box}"
-
-
 class TestPageLayout:
     """``page_layout`` contract (spec §5, ruling D1–D4/D6): every box in
     the page's declared render space (bottom-left origin, y-up, /Rotate
@@ -3335,15 +3181,15 @@ class TestPageLayout:
         assert page.geometry.rotation == 0 and page.geometry.crop is None
         (span, world) = (page.spans[0], page.spans[1])
         assert span.text == "Hello" and world.text == "World"
-        _box_near(span.bbox, (72.0, 700.0, 54.67, 24.0))
-        _box_near(world.bbox, (72.0, 100.0, 31.33, 12.0))
+        assert_box_near(span.bbox, (72.0, 700.0, 54.67, 24.0))
+        assert_box_near(world.bbox, (72.0, 100.0, 31.33, 12.0))
         assert (span.font_size, span.font_name) == (24.0, "Helvetica")
         assert not (span.is_bold or span.is_italic or span.is_artifact)
         assert span.rotation_degrees == 0.0
         (line,) = (line for line in page.lines if line.text == "Hello")
-        _box_near(line.bbox, (72.0, 700.0, 54.67, 24.0))
+        assert_box_near(line.bbox, (72.0, 700.0, 54.67, 24.0))
         assert line.words[0].text == "Hello"
-        _box_near(line.words[0].bbox, (72.0, 700.0, 54.67, 24.0))
+        assert_box_near(line.words[0].bbox, (72.0, 700.0, 54.67, 24.0))
 
     def test_the_quarter_turn_goldens(self) -> None:
         """§9 item 3's forward-rule goldens through Python: at 90 the
@@ -3354,16 +3200,16 @@ class TestPageLayout:
         (rotated,) = page_layout(data=generate_pdf_layout_rotated(90))
         assert (rotated.geometry.width_pt, rotated.geometry.height_pt) == (792.0, 612.0)
         assert rotated.geometry.rotation == 90
-        _box_near(rotated.spans[0].bbox, (700.0, 485.33, 24.0, 54.67))
-        _box_near(rotated.lines[0].bbox, (700.0, 485.33, 24.0, 54.67))
-        _box_near(rotated.lines[0].words[0].bbox, (700.0, 485.33, 24.0, 54.67))
+        assert_box_near(rotated.spans[0].bbox, (700.0, 485.33, 24.0, 54.67))
+        assert_box_near(rotated.lines[0].bbox, (700.0, 485.33, 24.0, 54.67))
+        assert_box_near(rotated.lines[0].words[0].bbox, (700.0, 485.33, 24.0, 54.67))
         (upside_down,) = page_layout(data=generate_pdf_layout_rotated(180))
         assert upside_down.geometry.rotation == 180
-        _box_near(upside_down.spans[0].bbox, (485.33, 68.0, 54.67, 24.0))
+        assert_box_near(upside_down.spans[0].bbox, (485.33, 68.0, 54.67, 24.0))
         (askew,) = page_layout(data=generate_pdf_layout_rotated(45))
         assert askew.geometry.rotation == 0
         assert (askew.geometry.width_pt, askew.geometry.height_pt) == (612.0, 792.0)
-        _box_near(askew.spans[0].bbox, (72.0, 700.0, 54.67, 24.0))
+        assert_box_near(askew.spans[0].bbox, (72.0, 700.0, 54.67, 24.0))
 
     def test_the_crop_goldens(self) -> None:
         """§9 item 1 + item 2's layout pins: on the [100 100 500 700] crop
@@ -3378,12 +3224,12 @@ class TestPageLayout:
         assert cropped.geometry.crop == (100.0, 100.0, 500.0, 700.0)
         assert len(cropped.spans) == 1, "the fully-outside span is dropped"
         assert cropped.spans[0].text == "Inside"
-        _box_near(cropped.spans[0].bbox, (50.0, 500.0, 64.03, 24.0))
+        assert_box_near(cropped.spans[0].bbox, (50.0, 500.0, 64.03, 24.0))
 
         (hanging,) = page_layout(data=generate_pdf_layout_crop_partial_span())
         assert len(hanging.spans) == 1, "the partial overlap is kept"
         box = hanging.spans[0].bbox
-        _box_near(box, (380.0, 500.0, 57.36, 24.0))
+        assert_box_near(box, (380.0, 500.0, 57.36, 24.0))
         assert box[0] + box[2] > 400.0, "the box extends past the 400pt page, unclipped"
 
         # the origin law: a run at the MediaBox's own origin → (0, 0)
@@ -3393,7 +3239,7 @@ class TestPageLayout:
             )
         )
         box = origin.spans[0].bbox
-        assert abs(box[0]) <= _LAYOUT_TOL and abs(box[1]) <= _LAYOUT_TOL, (
+        assert abs(box[0]) <= BOX_TOL and abs(box[1]) <= BOX_TOL, (
             f"the source origin is translated away, never re-added: {box}"
         )
 
@@ -3427,11 +3273,11 @@ class TestPageLayout:
         (mixed,) = page_layout(data=generate_pdf_layout_rotated_run())
         hello = next(span for span in mixed.spans if span.text == "Hello")
         side = next(span for span in mixed.spans if span.text == "Side")
-        _box_near(hello.bbox, (700.0, 485.33, 24.0, 54.67))
-        _box_near(side.bbox, (300.0, 263.98, 24.0, 48.02))
+        assert_box_near(hello.bbox, (700.0, 485.33, 24.0, 54.67))
+        assert_box_near(side.bbox, (300.0, 263.98, 24.0, 48.02))
         assert side.rotation_degrees == 90.0 and hello.rotation_degrees == 0.0
         side_line = next(line for line in mixed.lines if line.text == "Side")
-        _box_near(side_line.bbox, (300.0, 263.98, 48.02, 48.02))
+        assert_box_near(side_line.bbox, (300.0, 263.98, 48.02, 48.02))
 
         # the decisive case: the same content, cropped — the engine's
         # verbatim number would be (350, 313.98, ...); tors's frame
@@ -3445,8 +3291,8 @@ class TestPageLayout:
         (mixed,) = page_layout(data=cropped)
         hello = next(span for span in mixed.spans if span.text == "Hello")
         side = next(span for span in mixed.spans if span.text == "Side")
-        _box_near(hello.bbox, (300.0, 245.33, 24.0, 54.67))
-        _box_near(side.bbox, (250.0, 201.98, 24.0, 48.02))
+        assert_box_near(hello.bbox, (300.0, 245.33, 24.0, 54.67))
+        assert_box_near(side.bbox, (250.0, 201.98, 24.0, 48.02))
         assert side.rotation_degrees == 90.0
 
     def test_images_come_from_handles(self) -> None:
@@ -3459,20 +3305,20 @@ class TestPageLayout:
         (plain,) = page_layout(data=generate_pdf_layout_image())
         assert len(plain.images) == 1
         image = plain.images[0]
-        _box_near(image.bbox, (200.0, 200.0, 100.0, 100.0))
+        assert_box_near(image.bbox, (200.0, 200.0, 100.0, 100.0))
         assert (image.width_px, image.height_px) == (1, 1)
         assert (image.rotation_degrees, image.paint_order) == (0.0, 0)
 
         (turned,) = page_layout(data=generate_pdf_layout_image(rotate=90))
-        _box_near(turned.images[0].bbox, (200.0, 312.0, 100.0, 100.0))
+        assert_box_near(turned.images[0].bbox, (200.0, 312.0, 100.0, 100.0))
         assert turned.images[0].rotation_degrees == 0.0, (
             "the handle's CTM rotation, never the page's"
         )
 
         (two,) = page_layout(data=generate_pdf_layout_two_images())
         assert [image.paint_order for image in two.images] == [0, 1]
-        _box_near(two.images[0].bbox, (100.0, 100.0, 50.0, 50.0))
-        _box_near(two.images[1].bbox, (300.0, 400.0, 60.0, 60.0))
+        assert_box_near(two.images[0].bbox, (100.0, 100.0, 50.0, 50.0))
+        assert_box_near(two.images[1].bbox, (300.0, 400.0, 60.0, 60.0))
 
     def test_the_join_and_union_laws(self) -> None:
         """The grounding law (§5's join contract), pinned per line: the
@@ -3490,10 +3336,10 @@ class TestPageLayout:
                 # forming a word) — so the join separator is always exactly
                 # one U+0020 and the offset arithmetic above stays sound
                 assert not any(ch.isspace() for ch in word.text), word.text
-                assert word.bbox[0] >= line.bbox[0] - _LAYOUT_TOL
-                assert word.bbox[1] >= line.bbox[1] - _LAYOUT_TOL
-                assert word.bbox[0] + word.bbox[2] <= line.bbox[0] + line.bbox[2] + _LAYOUT_TOL
-                assert word.bbox[1] + word.bbox[3] <= line.bbox[1] + line.bbox[3] + _LAYOUT_TOL
+                assert word.bbox[0] >= line.bbox[0] - BOX_TOL
+                assert word.bbox[1] >= line.bbox[1] - BOX_TOL
+                assert word.bbox[0] + word.bbox[2] <= line.bbox[0] + line.bbox[2] + BOX_TOL
+                assert word.bbox[1] + word.bbox[3] <= line.bbox[1] + line.bbox[3] + BOX_TOL
 
     def test_bold_mid_line_spans_split_where_lines_merge(self) -> None:
         """D3's bold-mid-line pin: two runs on one baseline — one bold —
@@ -3571,12 +3417,12 @@ class TestPageLayout:
         about the visible box)."""
         side = b"BT /F1 24 Tf 0 1 -1 0 300 300 Tm (Side) Tj ET"
         (plain,) = page_layout(data=generate_pdf_layout(side, rotate=270))
-        _box_near(plain.spans[0].bbox, (468.0, 300.0, 24.0, 48.02))
+        assert_box_near(plain.spans[0].bbox, (468.0, 300.0, 24.0, 48.02))
         assert plain.spans[0].rotation_degrees == 90.0
         (cropped,) = page_layout(
             data=generate_pdf_layout(side, rotate=270, cropbox="[100 100 500 700]")
         )
-        _box_near(cropped.spans[0].bbox, (376.0, 200.0, 24.0, 48.02))
+        assert_box_near(cropped.spans[0].bbox, (376.0, 200.0, 24.0, 48.02))
         (flipped,) = page_layout(
             data=generate_pdf_layout(
                 b"BT /F1 24 Tf 150 600 Td (Inside) Tj ET",
@@ -3584,7 +3430,7 @@ class TestPageLayout:
                 cropbox="[100 100 500 700]",
             )
         )
-        _box_near(flipped.spans[0].bbox, (285.97, 76.0, 64.03, 24.0))
+        assert_box_near(flipped.spans[0].bbox, (285.97, 76.0, 64.03, 24.0))
 
     def test_image_boxes_are_never_visibility_filtered(self) -> None:
         """T12's no-drop law, Python side: the engine's 2 pt
@@ -3603,7 +3449,7 @@ class TestPageLayout:
         )
         assert page.spans == [], "a text run at (30, 30) is dropped"
         assert len(page.images) == 1, "the same-position image is returned"
-        _box_near(page.images[0].bbox, (-70.0, -70.0, 100.0, 100.0))
+        assert_box_near(page.images[0].bbox, (-70.0, -70.0, 100.0, 100.0))
         assert page.images[0].bbox[0] < 0 and page.images[0].bbox[1] < 0, (
             "out-of-range coordinates: never clipped, never dropped"
         )
@@ -3756,10 +3602,10 @@ class TestPageLayout:
         span = page.spans[0]
         assert span.text == "AB"
         assert span.rotation_degrees == 0.0, "the T9 gap: the flag does not fire"
-        _box_near(span.bbox, (300.0, 700.0, -48.0, 24.0))
+        assert_box_near(span.bbox, (300.0, 700.0, -48.0, 24.0))
         assert len(page.lines) == 1
         assert page.lines[0].text == "BA", "the line's re-lay reverses the run"
-        _box_near(page.lines[0].bbox, (252.0, 700.0, 48.0, 24.0))
+        assert_box_near(page.lines[0].bbox, (252.0, 700.0, 48.0, 24.0))
         # and the format marker is on the entry (the fixture's own lane)
         assert page.format == "pdf"
 
@@ -3860,8 +3706,8 @@ class TestPageLayout:
         normalized pages= selection's length); office → the §6 matrix's
         unit counts with EMPTY layout lists; single-flow → exactly one
         entry with geometry None. The shared corpus sweeps it."""
-        path = _materialize(tmp_path, kind)
-        if kind in _REFUSES_ON_THE_GEOMETRY_LANE:
+        path = materialize_engine(tmp_path, kind)
+        if kind in REFUSES_ON_THE_GEOMETRY_LANE:
             with pytest.raises(ValueError, match="(?i)format mismatch"):
                 page_layout(path)
             return
@@ -3871,11 +3717,11 @@ class TestPageLayout:
             for entry in entries:
                 assert entry.geometry is not None, kind
         else:
-            assert len(entries) == _UNIT_COUNTS[kind], kind
+            assert len(entries) == UNIT_COUNTS[kind], kind
         # the format provenance marker: every entry names the RESOLVED
         # format's vocabulary name (the to_markdown spelling — the
         # container-aware Excel case included: xlsm bytes report "xlsx")
-        assert {entry.format for entry in entries} == {_FORMAT_NAMES[kind]}, kind
+        assert {entry.format for entry in entries} == {FORMAT_NAMES[kind]}, kind
         # and pages= parallels the normalized selection (the pdf half)
         if kind.startswith("pdf"):
             subset = page_layout(path, pages=[0])
@@ -3913,7 +3759,7 @@ class TestPageLayout:
         # and the door stays last: an encrypted PDF under a zero budget
         # surfaces the zero refusal
         with pytest.raises(ValueError, match="max_bytes must be positive"):
-            page_layout(data=_encrypted_pdf(), max_bytes=0)
+            page_layout(data=encrypted_pdf(), max_bytes=0)
 
     def test_aio_carries_the_layout_lane(self, tmp_path: Path) -> None:
         """The awaitable spellings (both aio modules) wrap the typed
@@ -4019,7 +3865,7 @@ class TestPageTables:
         assert len(entry.tables) == 1
         table = entry.tables[0]
         assert (table.col_count, table.has_header) == (2, False)
-        _box_near(table.bbox, (100.0, 600.0, 400.0, 200.0))
+        assert_box_near(table.bbox, (100.0, 600.0, 400.0, 200.0))
         assert [len(row.cells) for row in table.rows] == [2, 2]
         assert not any(row.is_header for row in table.rows), (
             "the intersection branch's has_header limitation, pinned"
@@ -4032,7 +3878,7 @@ class TestPageTables:
         ]
         got = [(cell.text, cell.bbox) for row in table.rows for cell in row.cells]
         assert got == [
-            (text, pytest.approx(box, abs=_LAYOUT_TOL)) for (text, box) in expected
+            (text, pytest.approx(box, abs=BOX_TOL)) for (text, box) in expected
         ]
         # the merge-span pass-through (the flagged pin: the measured
         # engine never merges in these fixtures)
@@ -4088,18 +3934,18 @@ class TestPageTables:
         assert not ruled.tables_refused
         assert ruled.geometry.rotation == 90
         assert (ruled.geometry.width_pt, ruled.geometry.height_pt) == (792.0, 612.0)
-        _box_near(ruled.tables[0].bbox, (600.0, 112.0, 200.0, 400.0))
-        _box_near(ruled.tables[0].rows[0].cells[0].bbox, (700.0, 312.0, 100.0, 200.0))
+        assert_box_near(ruled.tables[0].bbox, (600.0, 112.0, 200.0, 400.0))
+        assert_box_near(ruled.tables[0].rows[0].cells[0].bbox, (700.0, 312.0, 100.0, 200.0))
 
         (text_only,) = page_tables(data=generate_pdf_table_text_only(rotate=90))
         assert not text_only.tables_refused
-        _box_near(text_only.tables[0].bbox, (550.0, 281.32, 162.0, 230.684))
-        _box_near(text_only.tables[0].rows[0].cells[0].bbox, (700.0, 473.98, 12.0, 38.016))
+        assert_box_near(text_only.tables[0].bbox, (550.0, 281.32, 162.0, 230.684))
+        assert_box_near(text_only.tables[0].rows[0].cells[0].bbox, (700.0, 473.98, 12.0, 38.016))
 
         (flipped,) = page_tables(data=generate_pdf_table_text_only(rotate=270))
         assert not flipped.tables_refused
-        _box_near(flipped.tables[0].bbox, (80.0, 100.0, 162.0, 230.684))
-        _box_near(flipped.tables[0].rows[0].cells[0].bbox, (80.0, 100.0, 12.0, 38.016))
+        assert_box_near(flipped.tables[0].bbox, (80.0, 100.0, 162.0, 230.684))
+        assert_box_near(flipped.tables[0].rows[0].cells[0].bbox, (80.0, 100.0, 12.0, 38.016))
 
     def test_the_sideways_text_only_class_serves_via_unmap_then_forward(self) -> None:
         """The A12 served class: a pathless page whose every span is
@@ -4116,7 +3962,7 @@ class TestPageTables:
         assert len(entry.tables) == 1
         table = entry.tables[0]
         assert (table.col_count, table.has_header) == (4, False)
-        _box_near(table.bbox, (80.0, 100.0, 174.012, 230.684))
+        assert_box_near(table.bbox, (80.0, 100.0, 174.012, 230.684))
         r0 = table.rows[0].cells
         assert [(c.text, c.bbox is None) for c in r0] == [
             ("Value", False),
@@ -4124,14 +3970,14 @@ class TestPageTables:
             ("", True),
             ("", True),
         ]
-        _box_near(r0[0].bbox, (80.0, 300.0, 30.684, 30.684))
+        assert_box_near(r0[0].bbox, (80.0, 300.0, 30.684, 30.684))
         r1 = table.rows[1].cells
         assert r1[0].text == "" and r1[0].bbox is None
-        _box_near(r1[1].bbox, (130.0, 300.0, 20.016, 20.016))
-        _box_near(r1[3].bbox, (230.0, 300.0, 20.016, 20.016))
+        assert_box_near(r1[1].bbox, (130.0, 300.0, 20.016, 20.016))
+        assert_box_near(r1[3].bbox, (230.0, 300.0, 20.016, 20.016))
         # the pads' shape: the None cells INSIDE the detected table (A2)
         assert table.rows[2].cells[0].text == "Region"
-        _box_near(table.rows[2].cells[0].bbox, (80.0, 100.0, 38.016, 38.016))
+        assert_box_near(table.rows[2].cells[0].bbox, (80.0, 100.0, 38.016, 38.016))
 
         # the 90 arm: coherent, served, the detector declines
         (empty,) = page_tables(data=generate_pdf_table_sideways_text_only(90))
@@ -4151,7 +3997,7 @@ class TestPageTables:
         assert len(entry.tables) == 1
         table = entry.tables[0]
         assert (table.col_count, table.has_header) == (2, False)
-        _box_near(table.bbox, (281.316, 80.0, 230.684, 162.0))
+        assert_box_near(table.bbox, (281.316, 80.0, 230.684, 162.0))
         # the measured grid (out.txt, mapped verbatim): the rows are the
         # MAPPED frame's y-bands — 560/East on top (the raw bottom row,
         # mapped), the Region/Value column heads last; every cell's bbox
@@ -4167,7 +4013,7 @@ class TestPageTables:
             assert len(row.cells) == 2
             for cell, (want_text, want_box) in zip(row.cells, want_row, strict=True):
                 assert cell.text == want_text
-                _box_near(cell.bbox, want_box)
+                assert_box_near(cell.bbox, want_box)
 
     def test_the_crop_laws(self) -> None:
         """The unclipped law and the text-side asymmetry (both measured
@@ -4182,7 +4028,7 @@ class TestPageTables:
         assert not survivor.tables_refused
         assert len(survivor.tables) == 1
         assert (survivor.geometry.width_pt, survivor.geometry.height_pt) == (440.0, 242.0)
-        _box_near(survivor.tables[0].rows[0].cells[0].bbox, (-10.0, 150.0, 200.0, 100.0))
+        assert_box_near(survivor.tables[0].rows[0].cells[0].bbox, (-10.0, 150.0, 200.0, 100.0))
         assert survivor.tables[0].rows[0].cells[0].bbox[0] < 0.0, (
             "the box lies outside the page box: the consumer clips"
         )
@@ -4220,9 +4066,9 @@ class TestPageTables:
         assert not entry.tables_refused
         assert len(entry.tables) == 2
         assert [cell.text for cell in entry.tables[0].rows[0].cells] == ["B1", "B2"]
-        _box_near(entry.tables[0].bbox, (350.0, 300.0, 200.0, 200.0))
+        assert_box_near(entry.tables[0].bbox, (350.0, 300.0, 200.0, 200.0))
         assert [cell.text for cell in entry.tables[1].rows[0].cells] == ["T1", "T2"]
-        _box_near(entry.tables[1].bbox, (100.0, 600.0, 200.0, 200.0))
+        assert_box_near(entry.tables[1].bbox, (100.0, 600.0, 200.0, 200.0))
 
     def test_the_disjoint_x_vertical_merge_is_bottom_group_first(self) -> None:
         """A11's merge-path pin (measured out2): two disjoint-x ruled
@@ -4236,7 +4082,7 @@ class TestPageTables:
         assert len(entry.tables) == 1
         table = entry.tables[0]
         assert table.col_count == 2
-        _box_near(table.bbox, (100.0, 380.0, 450.0, 420.0))
+        assert_box_near(table.bbox, (100.0, 380.0, 450.0, 420.0))
         assert [len(row.cells) for row in table.rows] == [2, 2, 2, 2]
         assert [
             [cell.text for cell in row.cells] for row in table.rows
@@ -4246,8 +4092,8 @@ class TestPageTables:
             ["T1", "T2"],
             ["T3", "T4"],
         ], "bottom group first, measured"
-        _box_near(table.rows[0].cells[0].bbox, (350.0, 480.0, 100.0, 100.0))
-        _box_near(table.rows[2].cells[0].bbox, (100.0, 700.0, 100.0, 100.0))
+        assert_box_near(table.rows[0].cells[0].bbox, (350.0, 480.0, 100.0, 100.0))
+        assert_box_near(table.rows[2].cells[0].bbox, (100.0, 700.0, 100.0, 100.0))
 
     def test_the_shared_x_cluster_path_is_top_first_with_none_pads(self) -> None:
         """A11's cluster-path pin + A13's cluster goldens (measured out2):
@@ -4264,14 +4110,14 @@ class TestPageTables:
         table = entry.tables[0]
         assert table.col_count == 3
         assert table.has_header is True
-        _box_near(table.bbox, (99.75, 380.0, 400.5, 333.0))
+        assert_box_near(table.bbox, (99.75, 380.0, 400.5, 333.0))
         assert [[cell.text for cell in row.cells] for row in table.rows] == [
             ["T1", "T2", ""],
             ["B1", "B2", "B3"],
         ], "top group first, measured"
         assert table.rows[0].cells[2].bbox is None, "the None pad, measured"
         assert table.rows[0].is_header is True
-        _box_near(table.rows[1].cells[1].bbox, (250.0, 480.0, 14.676, 12.0))
+        assert_box_near(table.rows[1].cells[1].bbox, (250.0, 480.0, 14.676, 12.0))
 
     def test_the_shape_invariants_hold_on_every_served_fixture(self) -> None:
         """A2's shape invariants, swept over the served fixtures:
@@ -4359,7 +4205,7 @@ class TestPageTables:
         MALFORMED selection answers the encryption refusal first; the
         right password lets the range error through; unlocked, the entry
         serves."""
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         with pytest.raises(ValueError, match="encrypted and requires a password"):
             page_tables(data=locked, pages=[99])
         with pytest.raises(ValueError, match="did not unlock"):
@@ -4408,7 +4254,7 @@ class TestPageTables:
         identical to page_geometry's/page_layout's — on the pdf row and
         the office row, and it precedes the pages=/password-kind/zero
         refusals."""
-        path = _materialize(tmp_path, "pdf_two_page")
+        path = materialize_engine(tmp_path, "pdf_two_page")
         with pytest.raises(ValueError) as raised:
             page_tables(path, backend="anydoc")
         assert (
@@ -4418,7 +4264,7 @@ class TestPageTables:
             "to_markdown/to_text with backend=\"anydoc\" (NeedsOcrError is that lane's "
             "scanned-page signal); use backend='auto' or 'oxide' here"
         )
-        docx = _materialize(tmp_path, "docx_rich")
+        docx = materialize_engine(tmp_path, "docx_rich")
         with pytest.raises(ValueError) as raised:
             page_tables(docx, backend="anydoc")
         assert str(raised.value) == (
@@ -4515,12 +4361,12 @@ class TestPageTables:
         surfaces."""
         for kind in ("docx_rich", "docm_rich", "pptx_rich", "xlsx", "xlsm", "csv_rich", "rtf"):
             data = ENGINES_CORPUS[kind]
-            if kind in _REFUSES_ON_THE_GEOMETRY_LANE:
+            if kind in REFUSES_ON_THE_GEOMETRY_LANE:
                 continue
             tables_entries = page_tables(data=data)
             assert len(tables_entries) == len(page_geometry(data=data)), kind
             assert len(tables_entries) == len(page_layout(data=data)), kind
-            assert {entry.format for entry in tables_entries} == {_FORMAT_NAMES[kind]}, kind
+            assert {entry.format for entry in tables_entries} == {FORMAT_NAMES[kind]}, kind
 
     @pytest.mark.timing
     def test_page_tables_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
@@ -4679,7 +4525,7 @@ class TestLayoutClassContracts:
         page = page_layout(data=generate_pdf_layout_baseline())[0]
         image_page = page_layout(data=generate_pdf_layout_image())[0]
         tabled = page_tables(data=generate_pdf_table_ruled())[0]
-        security = pdf_security(data=_encrypted_pdf())
+        security = pdf_security(data=encrypted_pdf())
         # Image and character-box classes' live samples: the image entry
         # from a decoded gradient page (the data arm's raw), the char from
         # the baseline page's span parse
@@ -4770,7 +4616,7 @@ class TestLayoutClassContracts:
         # same encrypted bytes — pypdf salts per call, so the reports can
         # differ in NO field; the same call twice is the same answer) and
         # the repr naming the class and the fields
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         report = pdf_security(data=locked)
         same = pdf_security(data=locked)
         assert report == same
@@ -5104,7 +4950,7 @@ class TestPageImages:
         with pytest.raises(ValueError, match="out of range"):
             page_images(data=generate_pdf_layout_baseline(), pages=[9])
         with pytest.raises(ValueError, match="encrypted and requires a password"):
-            page_images(data=_encrypted_pdf())
+            page_images(data=encrypted_pdf())
         with pytest.raises(ValueError, match="(?i)decode must be one of"):
             page_images(data=generate_pdf_layout_image(), decode="junk")
         with pytest.raises(TypeError, match="(?i)decode must be one of"):
@@ -5115,7 +4961,7 @@ class TestPageImages:
         refusals (``pages=[]``, negatives, non-index types) run before the
         encrypted-PDF door, whereas core range validation (out-of-range page
         indices) runs after the door."""
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         with pytest.raises(ValueError, match="pages= selected no pages"):
             page_images(data=locked, pages=[])
         with pytest.raises(ValueError, match="pages= selected no pages"):
@@ -5716,7 +5562,7 @@ class TestImportLaziness:
         assert shim.__all__ == payload.__all__
         for name in shim.__all__:
             assert getattr(shim, name) is getattr(payload, name), name
-        resolved, markdown = shim.to_markdown(_materialize(tmp_path, "pdf_two_page"))
+        resolved, markdown = shim.to_markdown(materialize_engine(tmp_path, "pdf_two_page"))
         assert resolved is payload.Format.PDF
         assert "first page line" in markdown and "second page line" in markdown
 

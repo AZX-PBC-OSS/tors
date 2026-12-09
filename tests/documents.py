@@ -610,7 +610,7 @@ CORPUS: dict[str, bytes] = {
 # cross-pinned by extract()). The engines matrix's own kinds join this table
 # further down (see the registry section) as content oracles: no stdlib
 # reader exists for them, but the same table is where the matrix's
-# _oracle_lines looks first.
+# oracle_lines looks first.
 EXPECTED_TEXT: dict[str, str] = {
     "md": MARKDOWN_TEXT,
     "rtf": RTF_TEXT,
@@ -3589,10 +3589,9 @@ def generate_xlsx_chart() -> bytes:
 # The engines kinds' content oracle: EXPECTED_TEXT began as the five-document
 # corpus's extraction oracle; the matrix's own kinds (no stdlib reader, no
 # extract()) join it here as pure content oracles: the lines every
-# conversion must carry. tests/test_documents_engines.py's _oracle_lines
-# reads EXPECTED_TEXT first, so these entries gate the kinds through the
-# existing matrix with no test-file edits. The update sits here, after the
-# RICH_* vocabulary the lines cite.
+# conversion must carry. oracle_lines reads EXPECTED_TEXT first, so these
+# entries gate the kinds through the existing matrix with no test-file
+# edits. The update sits here, after the RICH_* vocabulary the lines cite.
 
 EXPECTED_TEXT.update(
     {
@@ -4186,3 +4185,110 @@ def write_engines_corpus(directory: Path = ENGINES_DIR) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for kind, raw in ENGINES_CORPUS.items():
         (directory / ENGINES_FILENAMES[kind]).write_bytes(raw)
+
+
+# --- the engines suite's shared helpers ---------------------------------------------
+#
+# The support surface the engine test modules and the report runner
+# (tools/eval_documents.py) share: the fixture materialiser, the format-name
+# derivations the routing and geometry matrices assert against, the content
+# oracle, and the encrypted-PDF fixture. Pytest-free on purpose: the report
+# runner and the pytest-free support modules import this file outside a test
+# session, so helpers that only a test would need live in the test modules.
+
+
+def materialize_engine(tmp_path: Path, kind: str) -> str:
+    """Write one engines-corpus fixture into ``tmp_path`` under its committed
+    filename and return the path."""
+    path = tmp_path / ENGINES_FILENAMES[kind]
+    path.write_bytes(ENGINES_CORPUS[kind])
+    return str(path)
+
+
+def engine_format_name(kind: str) -> str:
+    """The format= spelling for a corpus kind: its fixture filename's
+    extension (every kind's extension is a name in the format vocabulary)."""
+    return Path(ENGINES_FILENAMES[kind]).suffix.lstrip(".")
+
+
+def engine_resolved_name(kind: str) -> str:
+    """The format name a conversion of this corpus kind resolves to. The
+    OOXML alias containers (docm_rich/xlsm/ppsx_rich) resolve onto their
+    base kinds (one OOXML package each, the [Content_Types].xml override
+    names the macro/show variant and the engines read the same parts the
+    base carries) so the resolved (and sniffed) name is the container's
+    own (docx/xlsx/pptx), never the alias; every other kind's is its
+    extension."""
+    return {"docm_rich": "docx", "xlsm": "xlsx", "ppsx_rich": "pptx"}.get(
+        kind, engine_format_name(kind)
+    )
+
+
+def oracle_lines(kind: str) -> list[str]:
+    """The content every conversion of the fixed fixtures must carry: the
+    corpus five carry EXPECTED_TEXT's lines (their own extraction oracle);
+    the shared-vocabulary fixtures (docx_rich/odt_rich/html_rich: built
+    from the RICH_* constants) carry that vocabulary plus their per-fixture
+    extras; the OOXML aliases (docm_rich/xlsm/ppsx_rich) carry their base
+    fixtures' lines (the container is the base's, only the content-type
+    override differs); the remaining variants carry only their own lines
+    (csv is tabular data, the pptx/pdf variants have no shared vocabulary)."""
+    if kind in EXPECTED_TEXT:
+        return EXPECTED_TEXT[kind].splitlines()
+    shared = [
+        RICH_H1,
+        RICH_H2,
+        RICH_LINK_SENTENCE,
+        *RICH_LIST_FLAT,
+        RICH_LIST_NESTED,
+        *RICH_TABLE_HEADER,
+        *RICH_TABLE_ROW,
+    ]
+    per_kind = {
+        "pdf_blank": [],
+        "pdf_scanned": [],
+        "pdf_mixed": ["first page line"],
+        "pdf_twocol": ["LEFT-A first line", "RIGHT-B first line"],
+        "pdf_heading": ["Revenue grew twelve percent."],
+        "pdf_link": [PDF_LINK_LABEL],
+        "pdf_two_page": ["first page line", "second page line"],
+        "docx_rich": ["Closing note."],
+        "docm_rich": ["Closing note."],  # generate_docx_rich's container as a docm
+        "pptx_rich": [SLIDE1_TITLE, *SLIDE1_BODY, SLIDE2_TITLE, RICH_NOTES],
+        "ppsx_rich": [SLIDE1_TITLE, *SLIDE1_BODY, SLIDE2_TITLE, RICH_NOTES],
+        "odt_rich": ["Draw oil samples quarterly."],
+        "csv_rich": ["T-101", "healthy", "T-102", "needs review"],
+        "html_rich": [RICH_NOTES],
+        "xlsm": EXPECTED_TEXT["xlsx"].splitlines(),  # generate_xlsx's container as an xlsm
+    }
+    lines = per_kind[kind]
+    if kind in {"docx_rich", "docm_rich", "odt_rich", "html_rich"}:
+        lines = shared + lines
+    return lines
+
+
+def encrypted_pdf(user_password: str = "torque", owner_password: str | None = None) -> bytes:
+    """A one-page RC4-128-encrypted PDF carrying exactly one line of text:
+    fpdf2 writes the page, pypdf rewrites it encrypted: RC4-128 because
+    it is pure-python in pypdf (AES would drag in the cryptography
+    package, which the dev group does not carry). pypdf salts the
+    encryption randomly per call, so no test may assert on these bytes:
+    only on behavior. ``user_password=""`` with an ``owner_password=``
+    spells the owner-password-only shape (the empty user password
+    authenticates at open and reads fine)."""
+    from fpdf import FPDF
+    from pypdf import PdfWriter
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=11)
+    pdf.cell(0, 8, text="Confidential torque figures", new_x="LMARGIN", new_y="NEXT")
+    writer = PdfWriter()
+    writer.append(io.BytesIO(bytes(pdf.output())))
+    encrypt = {"user_password": user_password, "algorithm": "RC4-128"}
+    if owner_password is not None:
+        encrypt["owner_password"] = owner_password
+    writer.encrypt(**encrypt)
+    locked = io.BytesIO()
+    writer.write(locked)
+    return locked.getvalue()

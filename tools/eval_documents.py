@@ -37,7 +37,7 @@ from documents_gates import (  # noqa: E402
     check_text_clean,
 )
 
-from documents import ENGINES_CORPUS, ENGINES_FILENAMES  # noqa: E402
+from documents import ENGINES_CORPUS, ENGINES_FILENAMES, oracle_lines  # noqa: E402
 
 try:
     from tors_documents import NeedsOcrError, to_markdown, to_text
@@ -103,9 +103,8 @@ def _gate_cell(kind: str, backend: str, mode: str, path: str, truth=None) -> dic
 
 
 def _oracle_truth(kind: str):
-    """A GroundTruth-shaped oracle for the fixed fixtures, from the suite's
+    """A GroundTruth-shaped oracle for the fixed fixtures, from the shared
     oracle lines (alignment score for the report)."""
-    from test_documents_engines import _oracle_lines
 
     class _Truth:
         def __init__(self, lines: list[str]) -> None:
@@ -117,7 +116,7 @@ def _oracle_truth(kind: str):
             self.code_lines, self.notes = [], []
             self.pages, self.blank_pages = 0, ()
 
-    return _Truth(_oracle_lines(kind))
+    return _Truth(oracle_lines(kind))
 
 
 def run(
