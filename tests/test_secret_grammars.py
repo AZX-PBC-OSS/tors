@@ -81,12 +81,12 @@ import tors
 # prefixless legacy class's 40-hex shape). The lookbehind is the
 # scanner's shared boundary gate; a SHORTER run is the near-miss
 # refusal the {16,}/{36,} minimum spells.
-AWS_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16,}")
+AWS_RE = re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16,}")
 # detect-secrets' SlackDetector denylist[0], verbatim (IGNORECASE).
 SLACK_RE = re.compile(r"xox(?:a|b|p|o|s|r)-(?:\d+-)+[a-z0-9]+", re.IGNORECASE)
-STRIPE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{24,}")
+STRIPE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{24,}")
 GITHUB_MODERN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}"
+    r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}"
 )
 # The legacy class: a maximal exactly-40 hex run at a word boundary (the
 # extension classes are word chars; the shared glue class's dash/
@@ -361,11 +361,12 @@ class TestGithubToken:
             f"x{_LEGACY40}", f"{_LEGACY40}x", f"_{_LEGACY40}", f"{_LEGACY40}a", f"-{_LEGACY40}"
         ]:
             assert tors.scrub_secrets(attacked, ["github_token"]) == attacked, attacked
+            assert tors.scrub_secrets(attacked, ["github_legacy_token"]) == attacked, attacked
         # 39 and 41 hex chars: not the shape. The prefixless class keeps
         # the exact-width refusal under the glued posture change (no
         # prefix to anchor a width cut on; a 41-hex run is a longer word).
-        assert tors.scrub_secrets(_LEGACY40[1:], ["github_token"]) == _LEGACY40[1:]
-        assert tors.scrub_secrets(f"{_LEGACY40}f", ["github_token"]) == f"{_LEGACY40}f"
+        assert tors.scrub_secrets(_LEGACY40[1:], ["github_legacy_token"]) == _LEGACY40[1:]
+        assert tors.scrub_secrets(f"{_LEGACY40}f", ["github_legacy_token"]) == f"{_LEGACY40}f"
 
 
 # --- the glued-credential posture (the width cut) ------------------------
@@ -524,8 +525,10 @@ def _slack_divergences(text: str) -> bool:
     if "\\" in text or "%" in text:
         return True
     for m in SLACK_RE.finditer(text):
-        if m.start() and text[m.start() - 1] in "A-Za-z0-9_-":
-            return True
+        if m.start():
+            prev = text[m.start() - 1]
+            if prev.isascii() and (prev.isalnum() or prev == "_"):
+                return True
         if m.end() < len(text) and text[m.end()] == "-":
             return True
     return False
@@ -906,8 +909,9 @@ class TestSecretBoundaryLeakGuards:
             assert self._secret(rule, token) not in out, (rule, text)
 
     def test_head_suffix_of_a_longer_word_never_fires(self, rule: str, token: str) -> None:
-        # The head glued to a preceding key-charset char is mid-token:
-        # `MYAKIA...` (AKIA as the suffix of a longer word), `xxoxb-...`.
+        # The head glued to a preceding word char (`[A-Za-z0-9_]`) is
+        # mid-token: `MYAKIA...` (AKIA as the suffix of a longer word),
+        # `xxoxb-...`.
         for glued in ["M" + token, "x" + token, "_" + token]:
             assert tors.scrub_secrets(glued, [rule]) == glued, glued
 
@@ -1689,19 +1693,23 @@ class TestMultiRuleComposition:
 # (`0` for the multi-head rows, whose head is read off the match).
 _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = {
     "github_pat": (
-        re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_-]{22,}"),
+        re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_-]{22,}"),
         (
             "github_pat_" + _alnum(22),
+            "-github_pat_" + _alnum(22),
             "github_pat_" + _alnum(21),
             "xgithub_pat_" + _alnum(22),
+            "_github_pat_" + _alnum(22),
             "pat " + _alnum(30) + " github_pat_" + _alnum(40) + " tail",
         ),
         11,
     ),
     "airtable_token": (
-        re.compile(r"(?<![A-Za-z0-9_-])pat[A-Za-z0-9]{14}\.[0-9a-fA-F]{64,}"),
+        re.compile(r"(?<![A-Za-z0-9_])pat[A-Za-z0-9]{14}\.[0-9a-fA-F]{64,}"),
         (
             "pat" + _alnum(14) + "." + ("0123456789abcdef" * 4),
+            "-pat" + _alnum(14) + "." + ("0123456789abcdef" * 4),
+            "_pat" + _alnum(14) + "." + ("0123456789abcdef" * 4),
             "pat" + _alnum(13) + "." + ("abcdef" * 11),
             "pat" + _alnum(14) + "." + ("abcdef" * 8),
             "id pat" + _alnum(14) + "." + ("0123456789abcdef" * 5) + " end",
@@ -1709,9 +1717,11 @@ _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = 
         3,
     ),
     "sendgrid_key": (
-        re.compile(r"(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}"),
+        re.compile(r"(?<![A-Za-z0-9_])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}"),
         (
             "SG." + _alnum(22) + "." + _alnum(43),
+            "-SG." + _alnum(22) + "." + _alnum(43),
+            "_SG." + _alnum(22) + "." + _alnum(43),
             "SG." + _alnum(21) + "." + _alnum(43),
             "SG." + _alnum(22) + "." + _alnum(42),
             "key SG." + _alnum(22) + "." + _alnum(60) + " ok",
@@ -1720,11 +1730,14 @@ _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = 
     ),
     "webhook_secret": (
         re.compile(
-            r"(?<![A-Za-z0-9_-])(?:whsec_[A-Za-z0-9+/=_-]{24,}|whsk_[A-Za-z0-9+/=]{24,})"
+            r"(?<![A-Za-z0-9_])(?:whsec_[A-Za-z0-9+/=_-]{24,}|whsk_[A-Za-z0-9+/=]{24,})"
         ),
         (
             "whsec_" + _alnum(24),
+            "-whsec_" + _alnum(24),
             "whsk_" + _alnum(24),
+            "-whsk_" + _alnum(24),
+            "_whsec_" + _alnum(24),
             "whsec_" + _alnum(23),
             "whsk_" + _alnum(23),
             "a whsec_" + _alnum(24) + " b whsk_" + _alnum(30) + " c",
@@ -1732,9 +1745,11 @@ _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = 
         0,
     ),
     "huggingface_token": (
-        re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}"),
+        re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}"),
         (
             "hf_" + _alnum(20),
+            "build-hf_" + _alnum(20),
+            "env_hf_" + _alnum(20),
             "hf_" + _alnum(19),
             "hf_model_checkpoint_dir",
             "tok hf_" + _alnum(34) + " end",
@@ -1742,9 +1757,11 @@ _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = 
         3,
     ),
     "groq_key": (
-        re.compile(r"(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{20,}"),
+        re.compile(r"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9]{20,}"),
         (
             "gsk_" + _alnum(20),
+            "build-gsk_" + _alnum(20),
+            "env_gsk_" + _alnum(20),
             "gsk_" + _alnum(19),
             "gsk_config_var",
             "key gsk_" + _alnum(52) + " ok",
@@ -1752,18 +1769,22 @@ _VENDOR_DIFFERENTIAL: dict[str, tuple[re.Pattern[str], tuple[str, ...], int]] = 
         4,
     ),
     "npm_token": (
-        re.compile(r"(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{36,}"),
+        re.compile(r"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36,}"),
         (
             "npm_" + _alnum(36),
+            "ci-npm_" + _alnum(36),
+            "ci_npm_" + _alnum(36),
             "npm_" + _alnum(35),
             "key npm_" + _alnum(36) + " more",
         ),
         4,
     ),
     "pypi_token": (
-        re.compile(r"(?<![A-Za-z0-9_-])pypi-AgE[A-Za-z0-9_-]{50,}"),
+        re.compile(r"(?<![A-Za-z0-9_])pypi-AgE[A-Za-z0-9_-]{50,}"),
         (
             "pypi-AgE" + _alnum(50),
+            "-pypi-AgE" + _alnum(50),
+            "_pypi-AgE" + _alnum(50),
             "pypi-AgE" + _alnum(49),
             "pypi-AgE" + _alnum(50) + "." + _alnum(20),
         ),
@@ -1803,3 +1824,54 @@ def _token_head_len(head_len: int, matched: str) -> int:
         if matched.startswith(head):
             return len(head)
     raise AssertionError(f"no head in {matched!r}")
+
+
+class TestHyphenLeftBoundary:
+    """Unambiguous vendor prefixes and Slack accept a literal ASCII hyphen on
+    the left while short lowercase hyphenated heads, Bearer JWTs, bare 40-hex
+    tokens, and word/underscore-glued heads remain anchored."""
+
+    @pytest.mark.parametrize(
+        ("lead", "token", "head"),
+        [
+            ("-", f"AKIA{_AWS_TAIL}", "AKIA"),
+            ("build-", "hf_" + _alnum(20), "hf_"),
+            ("build-", "gsk_" + _alnum(20), "gsk_"),
+            ("-", f"ghp_{_GH_BODY36}", "ghp_"),
+            ("-", "sk-proj-" + _alnum(20), "sk-proj-"),
+            ("-", "sk-ant-" + _alnum(20), "sk-ant-"),
+            ("my-app-", f"sk_live_{_STRIPE_TAIL24}", "sk_live_"),
+            ("prefix-", "xoxb-1-2-abcdefabcdef", "xoxb"),
+        ],
+    )
+    def test_unambiguous_prefixes_scrub_after_hyphen_and_converge_in_one_round(
+        self, lead: str, token: str, head: str
+    ) -> None:
+        text = f"{lead}{token}"
+        rep = tors.scrub_secrets_report(text, "all", salt="")
+        assert rep["text"] == f"{lead}{head}~{_digest('', token)}"
+        assert len(rep["spans"]) == 1
+        assert (rep["spans"][0]["start"], rep["spans"][0]["end"]) == (len(lead), len(text))
+        assert tors.scrub_secrets(rep["text"], "all", salt="") is rep["text"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"my_AKIA{_AWS_TAIL}",
+            "env_hf_" + _alnum(20),
+            "deploy-cn-north-1-production-service-v2",
+            "project-xai-explainability-pipeline",
+            "region-ak-anchorage-production-cluster",
+            "report-wk-2026-12-weekly-summary-final",
+            "edge-fw-production-ingress-policy-v3",
+            "locale-sk-slovakia-translations-bundle",
+            "prefix-wd-" + _alnum(43),
+            "prefix-w-" + _alnum(43),
+            "prefix-cn-" + _alnum(12) + "." + _alnum(43),
+            "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+            f"-{_LEGACY40}",
+            f"sha1-{_LEGACY40}",
+        ],
+    )
+    def test_underscore_kebab_jwt_and_legacy_hex_stay_identity(self, text: str) -> None:
+        assert tors.scrub_secrets(text, "all", salt="") is text

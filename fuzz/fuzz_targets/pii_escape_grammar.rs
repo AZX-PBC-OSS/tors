@@ -4,17 +4,24 @@
 //! backslash runs of every parity and length 0-6, and every accepted
 //! spellings `\xHH` and octal among them), so the existing `pii` target's byte-drain
 //! generator starves exactly the region where the boundary rule lives.
-//! This target assembles inputs from a grammar: escape spellings glued
-//! directly to key-shaped tokens (`sk-` + a key-charset tail whose
-//! length brackets the openai family's 20-char minimum), with
-//! key-tail-byte fillers between them, so nearly every input lands on a
-//! boundary-rule question.
+//! This target assembles inputs from a grammar: escape spellings and
+//! standalone `'-'` fillers glued directly to key-shaped tokens, with
+//! boundary-shaping fillers (` `, `:`, `_`, `-`) between them, so nearly
+//! every input lands on a boundary-rule question. The token pieces cover
+//! hyphen-permitted and
+//! hyphen-denied heads and all three segmented rows, with tails one byte
+//! short of, at, and one byte over each pinned width — so the hyphen arm
+//! of the left boundary, the clean-only fall-through asymmetry and the
+//! bounded first-segment walk are all reachable on short fuzz runs.
 //!
 //! The oracle is a full-output differential against a hand-synced twin
 //! of the keys pass, the `pii` target's discipline narrowed to one
-//! pipeline stage: the prefix-boundary rule (a prefix glued to a
-//! preceding key-charset char is mid-token UNLESS a recognized escape
-//! sequence ends right before it), the family table with fall-through,
+//! pipeline stage: the three-state prefix-boundary rule (`Clean` /
+//! `Hyphen` / `Blocked` — a prefix glued to a preceding word char is
+//! mid-token, a literal `'-'` admits only the hyphen-permitted heads,
+//! UNLESS a recognized escape sequence, an ANSI CSI sequence or a PEM
+//! BEGIN head ends right before it), the family table with fall-through
+//! to the heads the boundary permits,
 //! the span families, the mask lanes, and the token digests (sha2 +
 //! const-hex, spelled independently). The keys-only lane isolates the
 //! stage: no email/phone interaction is possible in either machine.
@@ -193,55 +200,85 @@ fn tail_run_until(chars: &[char], at: usize, keep: impl Fn(char) -> bool) -> usi
     end
 }
 
-/// The SEGMENTED rows, checked before the run table: `(head, exact
-/// first-run width, delimiter, minimum second run, first class, second
-/// class, family)`.
-const KEY_SPLITS: &[(&str, usize, char, usize, TailClass, TailClass, usize)] = &[
-    (
-        "cn-",
-        12,
-        '.',
-        43,
-        TailClass::Key,
-        TailClass::Key,
-        FAM_MINTED,
-    ),
-    (
-        "pat",
-        14,
-        '.',
-        64,
-        TailClass::Alnum,
-        TailClass::Hex,
-        FAM_AIRTABLE,
-    ),
-    (
-        "SG.",
-        22,
-        '.',
-        43,
-        TailClass::Key,
-        TailClass::Key,
-        FAM_SENDGRID,
-    ),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftBoundary {
+    Clean,
+    Hyphen,
+    Blocked,
+}
+
+fn left_boundary_at(chars: &[char], i: usize) -> LeftBoundary {
+    if i == 0
+        || !is_key_tail_char(chars[i - 1])
+        || escape_ends_before_at(chars, i)
+        || ansi_csi_ends_before_at(chars, i)
+        || pem_begin_head_at(chars, i)
+    {
+        LeftBoundary::Clean
+    } else if chars[i - 1] == '-' {
+        LeftBoundary::Hyphen
+    } else {
+        LeftBoundary::Blocked
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplitRow {
+    head: &'static str,
+    width: usize,
+    delim: char,
+    min_second: usize,
+    first_class: TailClass,
+    second_class: TailClass,
+    fam: usize,
+    allows_hyphen_left: bool,
+}
+
+/// The SEGMENTED rows, checked before the run table.
+const KEY_SPLITS: &[SplitRow] = &[
+    SplitRow {
+        head: "cn-",
+        width: 12,
+        delim: '.',
+        min_second: 43,
+        first_class: TailClass::Key,
+        second_class: TailClass::Key,
+        fam: FAM_MINTED,
+        allows_hyphen_left: false,
+    },
+    SplitRow {
+        head: "pat",
+        width: 14,
+        delim: '.',
+        min_second: 64,
+        first_class: TailClass::Alnum,
+        second_class: TailClass::Hex,
+        fam: FAM_AIRTABLE,
+        allows_hyphen_left: true,
+    },
+    SplitRow {
+        head: "SG.",
+        width: 22,
+        delim: '.',
+        min_second: 43,
+        first_class: TailClass::Key,
+        second_class: TailClass::Key,
+        fam: FAM_SENDGRID,
+        allows_hyphen_left: true,
+    },
 ];
 
-fn split_end(
-    chars: &[char],
-    start: usize,
-    row: &(&str, usize, char, usize, TailClass, TailClass, usize),
-) -> Option<usize> {
-    let (head, width, delim, min_second, first_class, second_class, _) = *row;
-    if !starts_with_at(chars, start, head) {
+fn split_end(chars: &[char], start: usize, row: &SplitRow) -> Option<usize> {
+    if !starts_with_at(chars, start, row.head) {
         return None;
     }
-    let at = start + head.chars().count();
-    let first_end = tail_run_end(chars, at, first_class);
-    if first_end - at != width || chars.get(first_end) != Some(&delim) {
+    let at = start + row.head.chars().count();
+    let first_end = tail_run_end(chars, at, row.first_class);
+    if first_end - at != row.width || chars.get(first_end) != Some(&row.delim) {
         return None;
     }
-    let second_end = tail_run_end(chars, first_end + 1, second_class);
-    (second_end - (first_end + 1) >= min_second).then_some(second_end)
+    let second_end = tail_run_end(chars, first_end + 1, row.second_class);
+    (second_end - (first_end + 1) >= row.min_second).then_some(second_end)
 }
 
 fn slack_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
@@ -285,64 +322,64 @@ fn slack_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
     (i > final_start).then_some(i)
 }
 
-const KEY_FAMILIES: &[(&str, usize, usize, TailClass)] = &[
-    ("_gitlab_session=", 40, FAM_GITLAB, TailClass::Azure),
-    ("github_pat_", 22, FAM_GITHUB, TailClass::Key),
-    ("sk-svcacct-", 20, FAM_OPENAI, TailClass::Key),
-    ("AccountKey=", 40, FAM_AZURE, TailClass::Azure),
-    ("sk-proj-", 20, FAM_OPENAI, TailClass::Key),
-    ("sk-ant-", 20, FAM_ANTHROPIC, TailClass::Key),
-    ("azxdev_", 20, FAM_MINTED, TailClass::Key),
-    ("glpat-", 20, FAM_GITLAB, TailClass::Key),
-    ("glagent-", 20, FAM_GITLAB, TailClass::Key),
-    ("glsoat-", 20, FAM_GITLAB, TailClass::Key),
-    ("glrtr-", 20, FAM_GITLAB, TailClass::Key),
-    ("glcbt-", 20, FAM_GITLAB, TailClass::Key),
-    ("glptt-", 20, FAM_GITLAB, TailClass::Key),
-    ("glimt-", 20, FAM_GITLAB, TailClass::Key),
-    ("gloas-", 20, FAM_GITLAB, TailClass::Key),
-    ("glft-", 20, FAM_GITLAB, TailClass::Key),
-    ("gldt-", 20, FAM_GITLAB, TailClass::Key),
-    ("glrt-", 20, FAM_GITLAB, TailClass::Key),
-    ("glwt-", 20, FAM_GITLAB, TailClass::Key),
-    ("glffct-", 20, FAM_GITLAB, TailClass::Key),
-    ("ya29.", 20, FAM_GCP_OAUTH, TailClass::Key),
-    ("ghp_", 36, FAM_GITHUB, TailClass::Key),
-    ("gho_", 36, FAM_GITHUB, TailClass::Key),
-    ("ghu_", 36, FAM_GITHUB, TailClass::Key),
-    ("ghs_", 36, FAM_GITHUB, TailClass::Key),
-    ("ghr_", 36, FAM_GITHUB, TailClass::Key),
-    ("AIza", 35, FAM_GOOGLE, TailClass::Key),
-    ("AKIA", 16, FAM_AWS, TailClass::Aws),
-    ("ASIA", 16, FAM_AWS, TailClass::Aws),
-    ("A3T", 17, FAM_AWS, TailClass::Aws),
-    ("AGPA", 16, FAM_AWS, TailClass::Aws),
-    ("AIDA", 16, FAM_AWS, TailClass::Aws),
-    ("AIPA", 16, FAM_AWS, TailClass::Aws),
-    ("ANPA", 16, FAM_AWS, TailClass::Aws),
-    ("ANVA", 16, FAM_AWS, TailClass::Aws),
-    ("AROA", 16, FAM_AWS, TailClass::Aws),
-    ("xai-", 20, FAM_XAI, TailClass::Key),
-    ("fw-", 20, FAM_FIREWORKS, TailClass::Key),
-    ("fw_", 20, FAM_FIREWORKS, TailClass::Key),
-    ("whsec_", 24, FAM_WEBHOOK_SECRET, TailClass::Whsec),
-    ("whsk_", 24, FAM_WEBHOOK_SECRET, TailClass::Azure),
-    ("ak-", 20, FAM_MODAL, TailClass::Key),
-    ("wk-", 20, FAM_MODAL, TailClass::Key),
-    ("wd-", 43, FAM_MINTED, TailClass::Key),
-    ("w-", 43, FAM_MINTED, TailClass::Key),
-    ("cn-", 20, FAM_MINTED, TailClass::Key),
-    ("sk_live_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("sk_test_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("sk-", 20, FAM_OPENAI, TailClass::Key),
-    ("pypi-AgE", 50, FAM_PYPI, TailClass::Key),
-    ("pk_live_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("pk_test_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("rk_live_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("rk_test_", 24, FAM_STRIPE, TailClass::Alnum),
-    ("npm_", 36, FAM_NPM, TailClass::Alnum),
-    ("hf_", 20, FAM_HUGGINGFACE, TailClass::Alnum),
-    ("gsk_", 20, FAM_GROQ, TailClass::Alnum),
+const KEY_FAMILIES: &[(&str, usize, usize, TailClass, bool)] = &[
+    ("_gitlab_session=", 40, FAM_GITLAB, TailClass::Azure, true),
+    ("github_pat_", 22, FAM_GITHUB, TailClass::Key, true),
+    ("sk-svcacct-", 20, FAM_OPENAI, TailClass::Key, true),
+    ("AccountKey=", 40, FAM_AZURE, TailClass::Azure, true),
+    ("sk-proj-", 20, FAM_OPENAI, TailClass::Key, true),
+    ("sk-ant-", 20, FAM_ANTHROPIC, TailClass::Key, true),
+    ("azxdev_", 20, FAM_MINTED, TailClass::Key, true),
+    ("glpat-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glagent-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glsoat-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glrtr-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glcbt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glptt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glimt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("gloas-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glft-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("gldt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glrt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glwt-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("glffct-", 20, FAM_GITLAB, TailClass::Key, true),
+    ("ya29.", 20, FAM_GCP_OAUTH, TailClass::Key, true),
+    ("ghp_", 36, FAM_GITHUB, TailClass::Key, true),
+    ("gho_", 36, FAM_GITHUB, TailClass::Key, true),
+    ("ghu_", 36, FAM_GITHUB, TailClass::Key, true),
+    ("ghs_", 36, FAM_GITHUB, TailClass::Key, true),
+    ("ghr_", 36, FAM_GITHUB, TailClass::Key, true),
+    ("AIza", 35, FAM_GOOGLE, TailClass::Key, true),
+    ("AKIA", 16, FAM_AWS, TailClass::Aws, true),
+    ("ASIA", 16, FAM_AWS, TailClass::Aws, true),
+    ("A3T", 17, FAM_AWS, TailClass::Aws, true),
+    ("AGPA", 16, FAM_AWS, TailClass::Aws, true),
+    ("AIDA", 16, FAM_AWS, TailClass::Aws, true),
+    ("AIPA", 16, FAM_AWS, TailClass::Aws, true),
+    ("ANPA", 16, FAM_AWS, TailClass::Aws, true),
+    ("ANVA", 16, FAM_AWS, TailClass::Aws, true),
+    ("AROA", 16, FAM_AWS, TailClass::Aws, true),
+    ("xai-", 20, FAM_XAI, TailClass::Key, false),
+    ("fw-", 20, FAM_FIREWORKS, TailClass::Key, false),
+    ("fw_", 20, FAM_FIREWORKS, TailClass::Key, true),
+    ("whsec_", 24, FAM_WEBHOOK_SECRET, TailClass::Whsec, true),
+    ("whsk_", 24, FAM_WEBHOOK_SECRET, TailClass::Azure, true),
+    ("ak-", 20, FAM_MODAL, TailClass::Key, false),
+    ("wk-", 20, FAM_MODAL, TailClass::Key, false),
+    ("wd-", 43, FAM_MINTED, TailClass::Key, false),
+    ("w-", 43, FAM_MINTED, TailClass::Key, false),
+    ("cn-", 20, FAM_MINTED, TailClass::Key, false),
+    ("sk_live_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("sk_test_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("sk-", 20, FAM_OPENAI, TailClass::Key, false),
+    ("pypi-AgE", 50, FAM_PYPI, TailClass::Key, true),
+    ("pk_live_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("pk_test_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("rk_live_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("rk_test_", 24, FAM_STRIPE, TailClass::Alnum, true),
+    ("npm_", 36, FAM_NPM, TailClass::Alnum, true),
+    ("hf_", 20, FAM_HUGGINGFACE, TailClass::Alnum, true),
+    ("gsk_", 20, FAM_GROQ, TailClass::Alnum, true),
 ];
 
 fn starts_with_at(chars: &[char], at: usize, prefix: &str) -> bool {
@@ -356,11 +393,26 @@ fn starts_with_at(chars: &[char], at: usize, prefix: &str) -> bool {
 /// an accidentally-spelled `Bearer eyJ…` in glued material is scored the
 /// same way the impl scores it, not skipped by the twin).
 fn jwt_match_at_chars(chars: &[char], start: usize) -> Option<usize> {
-    const MARKER: &str = "Bearer eyJ";
-    if !starts_with_at(chars, start, MARKER) {
+    const SCHEME: &str = "bearer";
+    const HEADER: &str = "eyJ";
+    if start + SCHEME.len() > chars.len() {
         return None;
     }
-    let mut i = start + MARKER.len();
+    if !SCHEME
+        .chars()
+        .enumerate()
+        .all(|(k, sc)| chars[start + k].to_ascii_lowercase() == sc)
+    {
+        return None;
+    }
+    let mut i = start + SCHEME.len();
+    while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\n') {
+        i += 1;
+    }
+    if i == start + SCHEME.len() || !starts_with_at(chars, i, HEADER) {
+        return None;
+    }
+    i += HEADER.len();
     for seg in 0..3 {
         let run_start = i;
         i = tail_run_until(chars, i, is_key_tail_char);
@@ -449,24 +501,26 @@ fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
     let mut found = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if i > 0
-            && is_key_tail_char(chars[i - 1])
-            && !escape_ends_before_at(&chars, i)
-            && !ansi_csi_ends_before_at(&chars, i)
-            && !pem_begin_head_at(&chars, i)
-        {
+        let boundary = left_boundary_at(&chars, i);
+        if boundary == LeftBoundary::Blocked {
             i += 1;
             continue;
         }
         let mut hit = None;
         for row in KEY_SPLITS {
+            if boundary == LeftBoundary::Hyphen && !row.allows_hyphen_left {
+                continue;
+            }
             if let Some(end) = split_end(&chars, i, row) {
-                hit = Some((end, row.0.chars().count(), row.6));
+                hit = Some((end, row.head.chars().count(), row.fam));
                 break;
             }
         }
         if hit.is_none() {
-            for &(prefix, min_tail, fam, class) in KEY_FAMILIES {
+            for &(prefix, min_tail, fam, class, allows_hyphen_left) in KEY_FAMILIES {
+                if boundary == LeftBoundary::Hyphen && !allows_hyphen_left {
+                    continue;
+                }
                 if !starts_with_at(&chars, i, prefix) {
                     continue;
                 }
@@ -481,10 +535,10 @@ fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
         if hit.is_none() {
             hit = slack_match_at_chars(&chars, i).map(|end| (end, "xoxb".len(), FAM_SLACK));
         }
-        if hit.is_none() {
+        if hit.is_none() && boundary == LeftBoundary::Clean {
             hit = pem_match_at_chars(&chars, i).map(|end| (end, "PEM".len(), FAM_PEM));
         }
-        if hit.is_none() {
+        if hit.is_none() && boundary == LeftBoundary::Clean {
             hit = jwt_match_at_chars(&chars, i).map(|end| (end, "Bearer".len(), FAM_JWT));
         }
         match hit {
@@ -539,15 +593,74 @@ fn substitute_keys(chars: &[char], hits: &[KeyHit], salt: &str) -> String {
 
 // --- the grammar-aware generator ---------------------------------------
 
+/// A canonical run-row head with its pinned tail width and class:
+/// hyphen-permitted and hyphen-denied rows both, so the boundary gate
+/// always gets a real question.
+const KEY_RUN_HEADS: &[(&str, usize, TailClass)] = &[
+    ("github_pat_", 22, TailClass::Key),
+    ("AIza", 35, TailClass::Key),
+    ("AKIA", 16, TailClass::Aws),
+    ("sk-ant-", 20, TailClass::Key),
+    ("sk-", 20, TailClass::Key),
+    ("whsec_", 24, TailClass::Whsec),
+    ("hf_", 20, TailClass::Alnum),
+    ("ak-", 20, TailClass::Key),
+];
+
+/// A canonical segmented row: the literal head, its pinned first-segment
+/// width, and the second segment's minimum and class.
+const KEY_SPLIT_HEADS: &[(&str, usize, TailClass, usize, TailClass)] = &[
+    ("SG.", 22, TailClass::Key, 43, TailClass::Key),
+    ("pat", 14, TailClass::Alnum, 64, TailClass::Hex),
+    ("cn-", 12, TailClass::Key, 43, TailClass::Key),
+];
+
+/// The base62 alphabet every vendor tail class admits a subset of.
+const B62_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// The shared key charset: base62 plus the two separators.
+const KEY_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+/// The Azure class: base64 plus the padding `=`.
+const AZURE_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/=";
+/// The Standard Webhooks `whsec_` class: the Azure set plus the two
+/// separators Stripe's non-base64 secrets carry.
+const WHSEC_ALPHABET: &[u8] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/_-=";
+
+/// The alphabet one tail class admits, so a generated run is a valid run
+/// of its row's own class rather than a near-miss of the wrong shape.
+fn class_alphabet(class: TailClass) -> &'static [u8] {
+    match class {
+        TailClass::Key => KEY_ALPHABET,
+        TailClass::Aws => b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        TailClass::Azure => AZURE_ALPHABET,
+        TailClass::Whsec => WHSEC_ALPHABET,
+        TailClass::Alnum => B62_ALPHABET,
+        TailClass::Hex => b"0123456789abcdefABCDEF",
+    }
+}
+
+/// Append `len` chars of `class` from the tail entropy's low bits (cycling
+/// the alphabet when it runs dry).
+fn push_run(out: &mut String, class: TailClass, len: usize, seed: u8) {
+    let alphabet = class_alphabet(class);
+    for k in 0..len {
+        out.push(alphabet[(seed as usize + k) % alphabet.len()] as char);
+    }
+}
+
 /// One input piece. The set is chosen so the byte-drain economy of the
 /// raw `pii` generator is inverted: every piece either IS a boundary-rule
 /// question or supplies the key-tail byte that makes the next key one.
 #[derive(arbitrary::Arbitrary, Debug)]
 enum Piece {
-    /// `sk-` + a key-charset tail whose length brackets the openai
-    /// family's 20-char minimum (19 = one short, 20 = exact, 21 = one
-    /// over; the length rides the tail byte's low bits).
-    Key,
+    /// A hyphen-permitted or hyphen-denied run row ([`KEY_RUN_HEADS`] by
+    /// low bits) with a tail one byte short, at, or one byte over its
+    /// pinned minimum — so both the match and the fall-through fire.
+    Key(u8),
+    /// A segmented row ([`KEY_SPLIT_HEADS`]) whose first segment is one
+    /// byte short of, at, or one byte over its pinned width, so the
+    /// bounded first-segment walk and the width refusal are reachable.
+    SplitKey(u8),
     /// `%XY` with hex X/Y (a recognized escape), or `%zq` with the low
     /// bit choosing non-hex letters (NOT an escape: `%` itself is not a
     /// key-tail char, but the trailing letter is, so the glued key after
@@ -566,8 +679,9 @@ enum Piece {
     /// A raw ESC control byte (U+001B): not a key-tail char, so the
     /// glued key after it is a clean boundary through the plain arm.
     RawEsc,
-    /// ` ` / `:` / `_` fillers (space is a clean non-tail boundary; `:`
-    /// and `_` are key-tail bytes that force the mid-token arm).
+    /// ` ` / `:` / `_` / `-` fillers, one per left-boundary state: ` ` and
+    /// `:` are non-tail chars (a clean boundary), `_` is a word char (the
+    /// blocked mid-token arm), and `-` is the hyphen arm.
     Filler(u8),
 }
 
@@ -575,12 +689,20 @@ impl Piece {
     fn push(&self, out: &mut String, tail_byte: u8) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         match self {
-            Piece::Key => {
-                let tail_len = 18 + (tail_byte as usize % 5); // 18..=22 around the 20 minimum
-                out.push_str("sk-");
-                for k in 0..tail_len {
-                    out.push(HEX[(tail_byte as usize + k) % 16] as char);
-                }
+            Piece::Key(k) => {
+                let (head, min, class) = KEY_RUN_HEADS[*k as usize % KEY_RUN_HEADS.len()];
+                let tail_len = min - 1 + (tail_byte as usize % 3);
+                out.push_str(head);
+                push_run(out, class, tail_len, tail_byte);
+            }
+            Piece::SplitKey(k) => {
+                let (head, width, first, second_min, second) =
+                    KEY_SPLIT_HEADS[*k as usize % KEY_SPLIT_HEADS.len()];
+                let first_len = width - 1 + (tail_byte as usize % 3);
+                out.push_str(head);
+                push_run(out, first, first_len, tail_byte);
+                out.push('.');
+                push_run(out, second, second_min, tail_byte);
             }
             Piece::Pct(hex) => {
                 out.push('%');
@@ -619,10 +741,11 @@ impl Piece {
                 }
             }
             Piece::RawEsc => out.push('\u{1b}'),
-            Piece::Filler(k) => out.push(match k % 3 {
+            Piece::Filler(k) => out.push(match k % 4 {
                 0 => ' ',
                 1 => ':',
-                _ => '_',
+                2 => '_',
+                _ => '-',
             }),
         }
     }

@@ -55,13 +55,18 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   ``eyJ`` never
   matches: one consumer's API legitimately carries eyJ-shaped non-secret
   cursors) — each a literal prefix plus a minimal ``[A-Za-z0-9_-]`` tail
-  consumed maximally, tried longest-prefix-first with fall-through, and
-  never firing mid-token (a prefix glued to a preceding key-charset char
-  is that token's fragment, the ``xak-...`` cut), UNLESS that char ends
-  a complete escape sequence (``%XX``, ``\\uXXXX``, ``\\xHH``, ``\\NNN``
-  octal, ``\\X``): logs carry keys inside JSON strings, .NET spellings,
-  URL encodings, C byte-repr and octal spellings, and the escape's tail
-  byte is formatting material, not a word.
+  consumed maximally and tried longest-prefix-first with fall-through to
+  the shorter heads the left boundary permits. The left boundary is
+  three-state: a prefix glued to a preceding word char (``[A-Za-z0-9_]``)
+  is that token's fragment and never fires (the ``xak-...`` cut), UNLESS
+  that char ends a complete escape sequence (``%XX``, ``\\uXXXX``,
+  ``\\xHH``, ``\\NNN`` octal, ``\\X``), an ANSI CSI sequence, or opens a
+  ``-----BEGIN `` PEM head; a literal ``-`` admits the unambiguous vendor
+  prefixes only, so hyphen-joined labels (``-AKIA...``) scrub while
+  kebab-case prose (``locale-sk-...``) does not; anything else is a clean
+  boundary. Logs carry keys inside JSON strings, .NET spellings, URL
+  encodings, C byte-repr and octal spellings, and the escape's tail byte
+  is formatting material, not a word.
 - the rules contract: ``None`` = ``PII_RULES_DEFAULT`` in the canonical
   pipeline order
   (api_keys FIRST — a key's tail can spell a dash-separated domestic
@@ -1480,6 +1485,43 @@ class TestApiKeyZoo:
             first + " " + _key_token("ghp_", second)
         )
 
+    def test_hyphen_left_boundary_distinguishes_unambiguous_prefixes_from_kebab_heads(
+        self,
+    ) -> None:
+        aws = "AKIA" + "B2C4E6G8H1J3K5M9"
+        hf = "hf_" + _key_tail(20)
+        gsk = "gsk_" + _key_tail(20)
+        sk_proj = "sk-proj-" + _key_tail(20)
+        sk_ant = "sk-ant-" + _key_tail(20)
+        stripe = "sk_live_" + _key_tail(24)
+        slack = "xoxb-1-2-abcdefabcdef"
+        for lead, token, head in [
+            ("-", aws, "AKIA"),
+            ("build-", hf, "hf_"),
+            ("build-", gsk, "gsk_"),
+            ("-", sk_proj, "sk-proj-"),
+            ("-", sk_ant, "sk-ant-"),
+            ("my-app-", stripe, "sk_live_"),
+            ("prefix-", slack, "xoxb"),
+        ]:
+            text = f"{lead}{token}"
+            once = scrub_pii(text, ["api_keys"], salt="")
+            assert once == f"{lead}{_key_token(head, token)}", text
+            assert scrub_pii(once, ["api_keys"], salt="") is once
+
+        for untouched in [
+            f"my_{aws}",
+            f"env_{hf}",
+            "deploy-cn-north-1-production-service-v2",
+            "project-xai-explainability-pipeline",
+            "region-ak-anchorage-production-cluster",
+            "report-wk-2026-12-weekly-summary-final",
+            "edge-fw-production-ingress-policy-v3",
+            "locale-sk-slovakia-translations-bundle",
+            "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        ]:
+            assert scrub_pii(untouched, ["api_keys"], salt="") is untouched
+
     def test_a_key_glued_to_contact_material_is_mid_token(self) -> None:
         # Boundary rule past word boundaries: a key glued with zero
         # separator to a phone number's last digit, an email domain's last
@@ -1903,21 +1945,32 @@ class TestGitlabDocumentedPrefixSet:
         key = self._key(prefix)
         assert scrub_pii(key + glue, salt="") == _key_token(prefix, key + glue)
 
-    @pytest.mark.parametrize("glue", ["-", "__", "-------"])
+    @pytest.mark.parametrize("glue", ["-", "-------"])
     @pytest.mark.parametrize(
         "prefix",
         ["glrt-", "glrtr-", "glcbt-", "gldt-", "glsoat-", "glft-", "glagent-"],
     )
-    def test_a_gitlab_head_glued_to_a_run_is_mid_token(
+    def test_a_gitlab_head_after_hyphen_runs_redacts(
         self, prefix: str, glue: str
     ) -> None:
-        # Head-side glue: a prefix glued to a preceding `-`/`_` run is
-        # that token's fragment (the `xak-` cut) — preserved whole,
-        # identity object. The cut is why the set hid: the same rule
-        # that keeps `xak-` quiet kept every `gl…` sibling quiet behind
-        # a dash it was glued to.
+        # Unambiguous GitLab prefixes accept a literal ASCII hyphen on the left
+        # (preserving the leading hyphen run) and converge in one round.
         key = self._key(prefix)
         text = glue + key
+        scrubbed = scrub_pii(text, salt="")
+        assert scrubbed == glue + _key_token(prefix, key)
+        assert scrub_pii(scrubbed, salt="") is scrubbed
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["glrt-", "glrtr-", "glcbt-", "gldt-", "glsoat-", "glft-", "glagent-"],
+    )
+    def test_a_gitlab_head_glued_to_an_underscore_run_is_mid_token(
+        self, prefix: str
+    ) -> None:
+        # Underscore glue remains mid-token (identity object).
+        key = self._key(prefix)
+        text = "__" + key
         assert scrub_pii(text, salt="") is text
 
 

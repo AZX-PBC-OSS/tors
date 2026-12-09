@@ -1564,6 +1564,28 @@ class TestProtocolComposition:
         )
         assert scrub_log_text(once, LOG_RULES_ALL) == once
 
+    def test_secret_tokens_hyphen_left_boundary_positives_and_negatives(self) -> None:
+        aws = "AKIA" "B2C4E6G8H1J3K5M9"
+        hf = "hf_" + "a" * 20
+        gsk = "gsk_" + "a" * 20
+        assert scrub_log_text(f"-{aws}", ["secret_tokens"]) == "-***"
+        assert scrub_log_text(f"build-{hf}", ["secret_tokens"]) == "build-***"
+        assert scrub_log_text(f"build-{gsk}", ["secret_tokens"]) == "build-***"
+        assert scrub_log_text(f"{aws}-{aws}", ["secret_tokens"]) == "***-***"
+        for untouched in [
+            f"my_{aws}",
+            f"env_{hf}",
+            "deploy-cn-north-1-production-service-v2",
+            "project-xai-explainability-pipeline",
+            "region-ak-anchorage-production-cluster",
+            "report-wk-2026-12-weekly-summary-final",
+            "edge-fw-production-ingress-policy-v3",
+            "locale-sk-slovakia-translations-bundle",
+            "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+            "-0123456789abcdef0123456789abcdef01234567",
+        ]:
+            assert scrub_log_text(untouched, ["secret_tokens"]) is untouched
+
 
 @st.composite
 def _cookie_framing_texts(draw: st.DrawFn) -> str:

@@ -127,8 +127,8 @@
 //!
 //! ## Composition
 //!
-//! One left-to-right scan. At each clean boundary the enabled
-//! prefixed/marker grammars are tried in deterministic
+//! One left-to-right scan. At each non-blocked boundary, the enabled
+//! grammars eligible for that boundary are tried in deterministic
 //! longest-prefix-first order over the shared table (`github_pat_`
 //! before any `gh[posur]_` head, so the fine-grained kind is reported),
 //! the first holding grammar winning the span. `github_legacy_token`
@@ -141,41 +141,47 @@
 //! ## Boundary discipline
 //!
 //! Anchored boundaries everywhere, no mid-token matches. The shared
-//! glue class is the keys rule's own key charset `[A-Za-z0-9_-]`
-//! (`pii_impl::is_key_tail_byte`): a head glued to a preceding class
-//! char is MID-TOKEN and never fires (`XAKIA…`), except that the
-//! prefix grammars fire when that char ends a complete escape sequence
-//! (`%XX`, `\uXXXX`, …) or an ANSI CSI sequence, whose tail byte is
-//! formatting material (the keys rule's own carve-outs, reused
-//! verbatim), or the position opens a PEM BEGIN head (the same armor
-//! carve: a head is never a word's fragment). The carve-outs do NOT
-//! start the legacy hex
-//! class's head fresh: that class adds its own word-boundary rule
-//! (before- and after-chars outside `[A-Za-z0-9_]`), and an escape or
-//! CSI tail byte can itself be a word char (`%4D`, a CSI final letter),
-//! so a hex run behind such a tail stays glued and refused even where
-//! a prefix grammar fires — pinned by
-//! `test_legacy_hex_after_a_json_escape_stays_glued`. The tail runs
-//! are maximal over their own alphabets. The prefixless legacy hex class
-//! is exact-width: a candidate inside a LONGER run of its own alphabet is
-//! a near-miss and does not match (the run's interior cannot anchor again:
-//! every interior byte is class-glued to its predecessor). It adds the
-//! word-boundary form the prefix grammars cannot use:
-//! its after-char must not be `[A-Za-z0-9_]`, because a prefixless
-//! class's match is extended by any word char on either side.
+//! left-boundary gate (`pii_impl::key_left_boundary`) classifies the byte
+//! before `pos` into three states while keeping `'-'` inside the shared
+//! tail class `[A-Za-z0-9_-]` (`pii_impl::is_key_tail_byte`):
+//!
+//! * `Clean`: start of input, non-tail byte, complete escape sequence
+//!   (`%XX`, `\uXXXX`, …), ANSI CSI sequence, or PEM BEGIN head — every
+//!   grammar may fire.
+//! * `Hyphen`: literal ASCII `'-'` (not ending an escape/CSI or opening
+//!   PEM) — allowed for unambiguous vendor prefixes (`allows_hyphen_left`,
+//!   plus the modern `gh?_` and Slack lanes) so hyphen-joined labels and
+//!   flags (`-AKIA…`, `build-hf_…`, `prefix-xoxb-…`) scrub cleanly, while
+//!   short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`, `wk-`,
+//!   `fw-`, `cn-`, `wd-`, `w-`), `Bearer` JWTs, and bare 40-hex legacy
+//!   tokens require `Clean`.
+//! * `Blocked`: word byte (`[A-Za-z0-9_]`) without escape/CSI/PEM
+//!   carve-out — mid-token for every grammar (`XAKIA…`, `my_AKIA…`,
+//!   `env_hf_…`).
+//!
+//! The escape/CSI carve-outs do NOT start the legacy hex class's head
+//! fresh: that class adds its own word-boundary rule (before- and
+//! after-chars outside `[A-Za-z0-9_]`), and an escape or CSI tail byte
+//! can itself be a word char (`%4D`, a CSI final letter), so a hex run
+//! behind such a tail stays glued and refused even where a prefix grammar
+//! fires — pinned by `test_legacy_hex_after_a_json_escape_stays_glued`.
+//! The tail runs are maximal over their own alphabets. The prefixless
+//! legacy hex class is exact-width: a candidate inside a LONGER run of
+//! its own alphabet is a near-miss and does not match.
 //!
 //! ## Linearity
 //!
 //! One pass over the input, linear in it, the contract every pass here
-//! owes the scrub API. The invariant that keeps it linear: every anchor
-//! requires the previous byte to sit OUTSIDE the shared glue class
-//! (plus the escape/CSI/armor carve-outs), and every alphabet a failed
-//! candidate walks is a subset of that glue class, so a failed
-//! candidate's walk contains no later anchor: failed walks are disjoint,
-//! each byte is class-walked O(1) times, and no shape composes a
-//! quadratic rescan. Exact-width grammars add one run walk per run
-//! start (the anchor is always a run start: the glue class contains the
-//! run's alphabet).
+//! owes the scrub API. Every failed `KeyTail::Run` walk is bounded by
+//! `min - 1` bytes (`O(1)`), and a matching run advances `pos = end`
+//! without rescanning its interior; every `KeyTail::Split` bounds its
+//! exact-width first segment to `first_width + 1` bytes (`O(1)`) and
+//! fails its second segment only below `second_min` (`O(1)`); Slack
+//! walks only digit-dash runs disjoint from any later `xox?` head; and
+//! `jwt_match_at` plus `github_legacy_match_at` require `Clean` so failed
+//! JWT segment walks and 40-hex scans cannot re-anchor on hyphens inside
+//! a single run. Every byte is class-walked O(1) times, and no shape
+//! composes a quadratic rescan.
 //!
 //! ## Tokens and the report
 //!
@@ -207,9 +213,9 @@
 //! intentionally recall-biased; the docs say so, docs/api.md carries the
 //! same table):
 //!
-//! * `aws_access_key`: FP only on 20-char `[0-9A-Z]` strings with an
-//!   `AKIA`/`ASIA` head at a clean boundary; no checksum exists to
-//!   check.
+//! * `aws_access_key`: FP only on `[0-9A-Z]` strings of at least 20 chars
+//!   with an `AKIA`/`ASIA` head at a clean or hyphen boundary; no checksum
+//!   exists to check.
 //! * `slack_token`: FP on any `xox?-digit-dash-alnum` shape; the
 //!   digit-section structure is Slack-specific enough that FP shows up
 //!   almost only in token-shaped test fixtures.
@@ -237,9 +243,8 @@
 use std::borrow::Cow;
 
 use crate::pii_impl::{
-    KeyFamily, KeyGrammar, PemEndIndex, ansi_csi_ends_before, escape_ends_before, grammar_match_at,
-    grammars_for_anchor, is_key_tail_byte, jwt_match_at, pem_begin_head_at, pem_match_at,
-    slack_match_at, token_digest,
+    KeyFamily, KeyGrammar, KeyLeftBoundary, PemEndIndex, grammar_match_at, grammars_for_anchor,
+    jwt_match_at, key_left_boundary, pem_match_at, slack_match_at, token_digest,
 };
 
 /// The secrets surface's own documented default digest salt: the same
@@ -855,33 +860,28 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let b = bytes[pos];
-        // The shared boundary gate: a prefix (or hex-run head) glued to
-        // a preceding key-charset char is MID-TOKEN and never fires,
-        // unless that char ends a complete escape sequence or an ANSI
-        // CSI sequence (the keys rule's carve-outs, reused), or the
-        // position opens a PEM BEGIN head (armor and glued key material
-        // are not a word). One table load plus, on a hex-class tail, one
-        // backward walk, for every byte of prose: the cheap arm ahead
-        // of the grammar tries.
-        let clean = if pos == 0 || !is_key_tail_byte(bytes[pos - 1]) {
-            true
-        } else {
-            escape_ends_before(bytes, pos)
-                || ansi_csi_ends_before(bytes, pos)
-                || pem_begin_head_at(bytes, pos)
-        };
+        // The shared boundary gate:
+        // - `Clean`: every grammar may fire.
+        // - `Hyphen`: only unambiguous vendor prefixes (`allows_hyphen_left`),
+        //   modern `gh?_` heads, and Slack may fire.
+        // - `Blocked`: mid-token word byte without carve-out, skipped for all.
+        let boundary = key_left_boundary(bytes, pos);
         let mut hit: Option<(usize, SecretKind, SpanHead)> = None;
-        if clean {
+        if boundary != KeyLeftBoundary::Blocked {
             // The canonical head-plus-tail grammars, in the shared
             // table's deterministic longest-prefix-first order: the
             // first HOLDING ENABLED grammar wins the position (a
-            // too-short tail falls through to the shorter heads). An
-            // unselected or keys-rule-only grammar is skipped BEFORE its
-            // tail walk: some tail classes admit a later clean anchor,
+            // too-short tail falls through to the shorter heads this
+            // boundary permits). An unselected or keys-rule-only grammar is
+            // skipped BEFORE its tail walk: some tail classes admit a later
+            // clean anchor,
             // so matching and then discarding it would rescan the suffix
             // at every marker instead of preserving the linear-pass
             // invariant.
             for grammar in grammars_for_anchor(b) {
+                if !boundary.permits_table_grammar(grammar) {
+                    continue;
+                }
                 if is_github_prefix_head(grammar.head) {
                     continue;
                 }
@@ -894,13 +894,18 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                 }
             }
             // The `gh?_` heads keep this module's own base62 tail class
-            // (see `github_modern_match_at`); they share no head with
-            // any table row, so this is still longest-prefix-first.
+            // (see `github_modern_match_at`); their table rows are skipped
+            // above, so this is still longest-prefix-first. All five
+            // prefixes are unambiguous vendor heads (`Clean | Hyphen`).
             if hit.is_none() && b == b'g' && rules.github_token() {
                 hit = github_modern_match_at(bytes, pos)
                     .map(|end| (end, SecretKind::GitHubToken, SpanHead::Verbatim(4)));
             }
-            if hit.is_none() && matches!(b, b'B' | b'b') && rules.jwt_token() {
+            if hit.is_none()
+                && boundary == KeyLeftBoundary::Clean
+                && matches!(b, b'B' | b'b')
+                && rules.jwt_token()
+            {
                 hit = jwt_match_at(bytes, pos).map(|end| {
                     (
                         end,
@@ -915,8 +920,11 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                 });
             }
             // The bare 40-hex class is tried ONLY when no prefixed or
-            // marker grammar matched at this position.
+            // marker grammar matched at this position and the left
+            // boundary is `Clean` (hyphens stay blocked so `-<commit-sha>`
+            // never fires).
             if hit.is_none()
+                && boundary == KeyLeftBoundary::Clean
                 && legacy_hex_enabled
                 && is_hex_byte(b)
                 // The legacy class's own boundary: a hex run behind a
@@ -937,7 +945,7 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
                     )
                 });
             }
-            if hit.is_none() && pem_enabled && b == b'-' {
+            if hit.is_none() && boundary == KeyLeftBoundary::Clean && pem_enabled && b == b'-' {
                 hit = pem_match_at(bytes, pos, &mut pem_ends, truncate)
                     .map(|end| (end, SecretKind::PemPrivateKey, SpanHead::Constant("PEM")));
             }
@@ -1189,8 +1197,8 @@ mod tests {
         );
         assert_eq!(
             scrub(&format!("-{key}"), SecretRules::AWS_ACCESS_KEY),
-            // A dash is key-charset glue (the shared mid-token class).
-            format!("-{key}")
+            // Unambiguous vendor prefixes accept a literal hyphen on the left.
+            format!("-AKIA~{}", digest(&key))
         );
     }
 
@@ -1426,7 +1434,7 @@ mod tests {
             scrub(&format!("_{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("_{token}")
         );
-        // A dash-glued head is mid-token by the shared glue class.
+        // The legacy hex class is Clean-only, so a dash-glued head stays out.
         assert_eq!(
             scrub(&format!("-{token}"), SecretRules::GITHUB_LEGACY_TOKEN),
             format!("-{token}")
@@ -2013,6 +2021,214 @@ mod tests {
                 digest(&ghp),
                 digest(legacy)
             )
+        );
+    }
+
+    #[test]
+    fn hyphen_left_boundary_allows_unambiguous_prefixes_and_blocks_short_kebab_heads() {
+        let aws = format!("AKIA{}", aws_tail());
+        let hf = format!("hf_{}", alnum(20));
+        let gsk = format!("gsk_{}", alnum(20));
+        let ghp = format!("ghp_{}", alnum(36));
+        let sk_proj = format!("sk-proj-{}", alnum(20));
+        let sk_ant = format!("sk-ant-{}", alnum(20));
+        let stripe = concat!("sk_live_", "4eC39HqLyjWDarjtT1zdp7dc");
+        let slack = concat!("xox", "b-123456789012-1234567890123-abcdefghijklmnop");
+
+        // Unambiguous prefixes and Slack fire immediately after a literal hyphen,
+        // with spans starting at the prefix head (never including the hyphen).
+        for (lead, token, head) in [
+            ("-", aws.as_str(), "AKIA"),
+            ("build-", hf.as_str(), "hf_"),
+            ("build-", gsk.as_str(), "gsk_"),
+            ("-", ghp.as_str(), "ghp_"),
+            ("-", sk_proj.as_str(), "sk-proj-"),
+            ("-", sk_ant.as_str(), "sk-ant-"),
+            ("my-app-", stripe, "sk_live_"),
+            ("prefix-", slack, "xoxb"),
+        ] {
+            let input = format!("{lead}{token}");
+            let expected = format!("{lead}{head}~{}", digest(token));
+            let rep = scrub_secrets_report(&input, SecretRules::ALL, "");
+            assert_eq!(rep.text, expected, "{input}");
+            assert_eq!(rep.spans.len(), 1, "{input}");
+            assert_eq!(rep.spans[0].start, lead.len(), "{input}");
+            assert_eq!(rep.spans[0].end, input.len(), "{input}");
+            // 1-round idempotence on every hyphen-preceded token.
+            assert!(
+                matches!(
+                    scrub_secrets(&rep.text, SecretRules::ALL, ""),
+                    Cow::Borrowed(_)
+                ),
+                "not idempotent on {}",
+                rep.text
+            );
+        }
+
+        // Hyphen-joined pair of non-hyphen-tail tokens: both redact, hyphen preserved.
+        let pair = format!("{aws}-{aws}");
+        let expected_pair = format!("AKIA~{}-AKIA~{}", digest(&aws), digest(&aws));
+        let pair_rep = scrub_secrets_report(&pair, SecretRules::ALL, "");
+        assert_eq!(pair_rep.text, expected_pair);
+        assert_eq!(pair_rep.spans.len(), 2);
+        assert_eq!(
+            (pair_rep.spans[0].start, pair_rep.spans[0].end),
+            (0, aws.len())
+        );
+        assert_eq!(
+            (pair_rep.spans[1].start, pair_rep.spans[1].end),
+            (aws.len() + 1, pair.len())
+        );
+        assert!(matches!(
+            scrub_secrets(&pair_rep.text, SecretRules::ALL, ""),
+            Cow::Borrowed(_)
+        ));
+
+        // Direct underscore and word-byte prefixes remain blocked for every grammar.
+        for blocked in [
+            format!("my_{aws}"),
+            format!("env_{hf}"),
+            format!("my_{gsk}"),
+            format!("my_{ghp}"),
+            format!("my_{sk_proj}"),
+            format!("my_{sk_ant}"),
+            format!("my_{stripe}"),
+            format!("my_{slack}"),
+        ] {
+            assert!(
+                matches!(
+                    scrub_secrets(&blocked, SecretRules::ALL, ""),
+                    Cow::Borrowed(_)
+                ),
+                "{blocked}"
+            );
+        }
+
+        // Kebab-case identifiers carrying short 1–3 lowercase hyphenated heads,
+        // hyphen-preceded Bearer JWTs, and hyphen-preceded 40-hex SHAs stay unchanged.
+        let legacy40 = "0123456789abcdef0123456789abcdef01234567";
+        for benign in [
+            "deploy-cn-north-1-production-service-v2".to_owned(),
+            "project-xai-explainability-pipeline".to_owned(),
+            "region-ak-anchorage-production-cluster".to_owned(),
+            "report-wk-2026-12-weekly-summary-final".to_owned(),
+            "edge-fw-production-ingress-policy-v3".to_owned(),
+            "locale-sk-slovakia-translations-bundle".to_owned(),
+            format!("prefix-wd-{}", alnum(43)),
+            format!("prefix-w-{}", alnum(43)),
+            format!("prefix-cn-{}.{}", alnum(12), alnum(43)),
+            "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc".to_owned(),
+            format!("-{legacy40}"),
+            format!("sha1-{legacy40}"),
+        ] {
+            assert!(
+                matches!(
+                    scrub_secrets(&benign, SecretRules::ALL, ""),
+                    Cow::Borrowed(_)
+                ),
+                "{benign}"
+            );
+        }
+
+        // Composition cases across hyphen boundaries.
+        let slack_with_aws = format!("xoxb-123-{aws}");
+        let out_slack_aws = scrub_secrets(&slack_with_aws, SecretRules::ALL, "");
+        assert_eq!(out_slack_aws, format!("xoxb~{}", digest(&slack_with_aws)));
+        assert!(matches!(
+            scrub_secrets(&out_slack_aws, SecretRules::ALL, ""),
+            Cow::Borrowed(_)
+        ));
+
+        let slack_then_aws = format!("xoxb-123-abc-{aws}");
+        let out_two = scrub_secrets_report(&slack_then_aws, SecretRules::ALL, "");
+        assert_eq!(
+            out_two.text,
+            format!("xoxb~{}-AKIA~{}", digest("xoxb-123-abc"), digest(&aws))
+        );
+        assert_eq!(out_two.spans.len(), 2);
+        assert!(matches!(
+            scrub_secrets(&out_two.text, SecretRules::ALL, ""),
+            Cow::Borrowed(_)
+        ));
+
+        let gh_pat_hf = format!("github_pat_abc-{hf}");
+        let out_pat_hf = scrub_secrets(&gh_pat_hf, SecretRules::ALL, "");
+        assert_eq!(out_pat_hf, format!("github_pat_~{}", digest(&gh_pat_hf)));
+        assert!(matches!(
+            scrub_secrets(&out_pat_hf, SecretRules::ALL, ""),
+            Cow::Borrowed(_)
+        ));
+        let out_hf_only = scrub_secrets(&gh_pat_hf, SecretRules::HUGGINGFACE_TOKEN, "");
+        assert_eq!(out_hf_only, format!("github_pat_abc-hf_~{}", digest(&hf)));
+        assert!(matches!(
+            scrub_secrets(&out_hf_only, SecretRules::HUGGINGFACE_TOKEN, ""),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn every_secret_table_row_gates_the_hyphen_left_boundary_independently() {
+        // The secret surface's own exhaustive pin: every `KEY_GRAMMARS` row
+        // this scanner carries, one minimal token each, through the public
+        // `scrub_secrets_report` at all four left boundaries against the keys
+        // rule's independent `HYPHEN_DENIED_HEADS` — so a mistyped flag or a
+        // lost gate fails in BOTH scanners, and neither can drift from the
+        // other's boundary contract.
+        let mut scanned = 0usize;
+        for grammar in crate::pii_impl::KEY_GRAMMARS {
+            let Some(kind) = secret_grammar_for(grammar, SecretRules::ALL) else {
+                continue;
+            };
+            scanned += 1;
+            let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
+            let token = crate::pii_impl::minimal_key_token(grammar);
+            let token_digest = digest(&token);
+            let denied = crate::pii_impl::HYPHEN_DENIED_HEADS.contains(&grammar.head);
+
+            for (lead, fires) in [("", true), ("-", !denied), ("_", false), ("x", false)] {
+                let input = format!("{lead}{token}");
+                let rep = scrub_secrets_report(&input, SecretRules::ALL, "");
+                if !fires {
+                    // The row's own head is mid-token at this boundary. A
+                    // later lane may legitimately anchor after the token's
+                    // own punctuation (`AccountKey=` / `_gitlab_session=`
+                    // leave a bare 40-hex run the opt-in legacy lane reads),
+                    // so the invariant is that nothing starts AT the head.
+                    assert!(
+                        rep.spans.iter().all(|span| span.start != lead.len()),
+                        "{lead:?} lead fired at head {head:?}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    rep.text,
+                    format!("{lead}{head}~{token_digest}"),
+                    "{lead:?} lead for head {head:?}"
+                );
+                assert_eq!(rep.spans.len(), 1, "{lead:?} lead for head {head:?}");
+                assert_eq!(rep.spans[0].start, lead.len(), "{head:?}");
+                assert_eq!(rep.spans[0].end, input.len(), "{head:?}");
+                assert_eq!(rep.spans[0].kind, kind, "{head:?}");
+                // 1-round idempotence on the tokens that fired.
+                assert!(
+                    matches!(
+                        scrub_secrets(&rep.text, SecretRules::ALL, ""),
+                        Cow::Borrowed(_)
+                    ),
+                    "not idempotent after {head:?}: {:?}",
+                    rep.text
+                );
+            }
+        }
+        // The seven keys-rule-only AWS resource-ID rows (`AGPA`, `AIDA`,
+        // `AIPA`, `ANPA`, `ANVA`, `AROA`, `A3T`) are the only table rows
+        // `secret_grammar_for` rejects; every other row must have been driven
+        // above (the five `gh?_` rows included, though they match through
+        // `github_modern_match_at` rather than the table loop).
+        assert_eq!(
+            scanned,
+            crate::pii_impl::KEY_GRAMMARS.len() - 7,
+            "secret-surface row count"
         );
     }
 }

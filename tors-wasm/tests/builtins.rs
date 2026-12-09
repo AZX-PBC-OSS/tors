@@ -76,6 +76,42 @@ fn secret_presets_and_selection_are_the_documented_sets() {
 }
 
 #[test]
+fn secret_hyphen_left_boundary_reports_spans_after_the_hyphen_and_blocks_underscores() {
+    let aws = "AKIAIOSFODNN7EXAMPLE";
+    let hf = format!("hf_{}", "a".repeat(20));
+
+    for (lead, token, kind, head) in [
+        ("-", aws, "aws_access_key", "AKIA"),
+        ("build-", hf.as_str(), "huggingface_token", "hf_"),
+    ] {
+        let text = format!("{lead}{token}");
+        let scrubbed = core::scrub_secrets(&text, None, Some("")).expect("default rules");
+        assert!(
+            scrubbed.starts_with(&format!("{lead}{head}~")),
+            "{scrubbed}"
+        );
+        let report =
+            json(&core::scrub_secrets_report_json(&text, None, Some("")).expect("default rules"));
+        assert_eq!(report["text"], scrubbed);
+        assert_eq!(report["spans"].as_array().expect("spans").len(), 1);
+        assert_eq!(report["spans"][0]["type"], kind);
+        let (start, end) = span(&report, 0);
+        assert_eq!(start, lead.encode_utf16().count());
+        assert_eq!(js_slice(&text, start, end), token);
+    }
+
+    let blocked = format!("my_{aws}");
+    assert_eq!(
+        core::scrub_secrets(&blocked, None, Some("")).expect("default rules"),
+        blocked
+    );
+    let blocked_report =
+        json(&core::scrub_secrets_report_json(&blocked, None, Some("")).expect("default rules"));
+    assert_eq!(blocked_report["text"], blocked);
+    assert_eq!(blocked_report["spans"].as_array().expect("spans").len(), 0);
+}
+
+#[test]
 fn secret_rule_errors_are_coded() {
     for (rules, expected) in [
         (r#"["no_such_rule"]"#, ErrorCode::InvalidRule),

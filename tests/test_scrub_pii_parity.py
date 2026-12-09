@@ -508,17 +508,20 @@ def _both_lane_has_domestic_shape(text: str, salt: str | None) -> bool:
 # table longest-prefix-first with fall-through, the maximal tail run in
 # the family's own charset (the shared [A-Za-z0-9_-] for most, [0-9A-Z]
 # for the AWS pair, [A-Za-z0-9+/=] for the Azure marker), the
-# prefix-boundary rule (a prefix glued to a preceding key-charset char is
-# mid-token, the `xak-` cut — the escape arms (%XX, \uXXXX, \xHH, \NNN
-# octal, \X) and the PEM carve-out aside: a complete escape sequence or a
-# `-----BEGIN ` head after a dash run or shared close IS a clean
-# boundary, the formatting material being armor, not a word), the JWT
+# prefix-boundary rule, three-state (`blocked`: a prefix glued to a
+# preceding word char is mid-token, the `xak-` cut; `hyphen`: a literal
+# `-` admits only the rows flagged hyphen-permitted; `clean`: everything
+# else — the escape arms (%XX, \uXXXX, \xHH, \NNN octal, \X) and the PEM
+# carve-out aside: a complete escape sequence or a `-----BEGIN ` head
+# after a dash run or shared close IS a clean boundary, the formatting
+# material being armor, not a word), the JWT
 # marker scoping, and the PEM span (both markers, same words) —
 # used only to route inputs between the lanes, the same posture as
 # `has_domestic_shape`. The scanner's first-byte dispatch is a pure
 # optimization and is deliberately NOT mirrored: every family prefix is
-# tried at every clean position, which is behaviorally identical and one
-# less thing to drift. Each row is `(head, tail)` where `tail` is the
+# tried at every non-blocked position, which is behaviorally identical and
+# one less thing to drift. Each row is `(head, tail, allows_hyphen_left)`
+# where `tail` is the
 # table's two shapes: `_R(min, charset)` is one maximal run,
 # `_S(width, delim, min, charset)` is an exact-width run, one delimiter
 # byte, then a minimum-width run. The row set is
@@ -554,67 +557,67 @@ _KEY_TAIL_ALNUM = frozenset(
 )
 _KEY_TAIL_HEX = frozenset("0123456789abcdefABCDEF")
 _KEY_TAIL_WHSEC = _KEY_TAIL_AZURE | {"_", "-"}
-_KEY_FAMILIES: tuple[tuple[str, tuple], ...] = (
-    ("_gitlab_session=", _R(40, _KEY_TAIL_AZURE)),
-    ("github_pat_", _R(22, _KEY_TAIL)),
-    ("sk-svcacct-", _R(20, _KEY_TAIL)),
-    ("AccountKey=", _R(40, _KEY_TAIL_AZURE)),
-    ("sk-proj-", _R(20, _KEY_TAIL)),
-    ("sk_live_", _R(24, _KEY_TAIL_ALNUM)),
-    ("sk_test_", _R(24, _KEY_TAIL_ALNUM)),
-    ("sk-ant-", _R(20, _KEY_TAIL)),
-    ("azxdev_", _R(20, _KEY_TAIL)),
-    ("glpat-", _R(20, _KEY_TAIL)),
-    ("glagent-", _R(20, _KEY_TAIL)),
-    ("glsoat-", _R(20, _KEY_TAIL)),
-    ("glrtr-", _R(20, _KEY_TAIL)),
-    ("glcbt-", _R(20, _KEY_TAIL)),
-    ("glptt-", _R(20, _KEY_TAIL)),
-    ("glimt-", _R(20, _KEY_TAIL)),
-    ("gloas-", _R(20, _KEY_TAIL)),
-    ("glft-", _R(20, _KEY_TAIL)),
-    ("gldt-", _R(20, _KEY_TAIL)),
-    ("glrt-", _R(20, _KEY_TAIL)),
-    ("glwt-", _R(20, _KEY_TAIL)),
-    ("glffct-", _R(20, _KEY_TAIL)),
-    ("ya29.", _R(20, _KEY_TAIL)),
-    ("ghp_", _R(36, _KEY_TAIL)),
-    ("gho_", _R(36, _KEY_TAIL)),
-    ("ghu_", _R(36, _KEY_TAIL)),
-    ("ghs_", _R(36, _KEY_TAIL)),
-    ("ghr_", _R(36, _KEY_TAIL)),
-    ("gsk_", _R(20, _KEY_TAIL_ALNUM)),
-    ("AIza", _R(35, _KEY_TAIL)),
-    ("AKIA", _R(16, _KEY_TAIL_AWS)),
-    ("ASIA", _R(16, _KEY_TAIL_AWS)),
-    ("A3T", _R(17, _KEY_TAIL_AWS)),
-    ("AGPA", _R(16, _KEY_TAIL_AWS)),
-    ("AIDA", _R(16, _KEY_TAIL_AWS)),
-    ("AIPA", _R(16, _KEY_TAIL_AWS)),
-    ("ANPA", _R(16, _KEY_TAIL_AWS)),
-    ("ANVA", _R(16, _KEY_TAIL_AWS)),
-    ("AROA", _R(16, _KEY_TAIL_AWS)),
-    ("xai-", _R(20, _KEY_TAIL)),
-    ("fw-", _R(20, _KEY_TAIL)),
-    ("fw_", _R(20, _KEY_TAIL)),
-    ("ak-", _R(20, _KEY_TAIL)),
-    ("wk-", _R(20, _KEY_TAIL)),
-    ("wd-", _R(43, _KEY_TAIL)),
-    ("w-", _R(43, _KEY_TAIL)),
-    ("whsec_", _R(24, _KEY_TAIL_WHSEC)),
-    ("whsk_", _R(24, _KEY_TAIL_AZURE)),
-    ("cn-", _S(12, ".", 43, _KEY_TAIL, _KEY_TAIL)),
-    ("cn-", _R(20, _KEY_TAIL)),
-    ("npm_", _R(36, _KEY_TAIL_ALNUM)),
-    ("hf_", _R(20, _KEY_TAIL_ALNUM)),
-    ("SG.", _S(22, ".", 43, _KEY_TAIL, _KEY_TAIL)),
-    ("pypi-AgE", _R(50, _KEY_TAIL)),
-    ("pat", _S(14, ".", 64, _KEY_TAIL_ALNUM, _KEY_TAIL_HEX)),
-    ("pk_live_", _R(24, _KEY_TAIL_ALNUM)),
-    ("pk_test_", _R(24, _KEY_TAIL_ALNUM)),
-    ("rk_live_", _R(24, _KEY_TAIL_ALNUM)),
-    ("rk_test_", _R(24, _KEY_TAIL_ALNUM)),
-    ("sk-", _R(20, _KEY_TAIL)),
+_KEY_FAMILIES: tuple[tuple[str, tuple, bool], ...] = (
+    ("_gitlab_session=", _R(40, _KEY_TAIL_AZURE), True),
+    ("github_pat_", _R(22, _KEY_TAIL), True),
+    ("sk-svcacct-", _R(20, _KEY_TAIL), True),
+    ("AccountKey=", _R(40, _KEY_TAIL_AZURE), True),
+    ("sk-proj-", _R(20, _KEY_TAIL), True),
+    ("sk_live_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("sk_test_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("sk-ant-", _R(20, _KEY_TAIL), True),
+    ("azxdev_", _R(20, _KEY_TAIL), True),
+    ("glpat-", _R(20, _KEY_TAIL), True),
+    ("glagent-", _R(20, _KEY_TAIL), True),
+    ("glsoat-", _R(20, _KEY_TAIL), True),
+    ("glrtr-", _R(20, _KEY_TAIL), True),
+    ("glcbt-", _R(20, _KEY_TAIL), True),
+    ("glptt-", _R(20, _KEY_TAIL), True),
+    ("glimt-", _R(20, _KEY_TAIL), True),
+    ("gloas-", _R(20, _KEY_TAIL), True),
+    ("glft-", _R(20, _KEY_TAIL), True),
+    ("gldt-", _R(20, _KEY_TAIL), True),
+    ("glrt-", _R(20, _KEY_TAIL), True),
+    ("glwt-", _R(20, _KEY_TAIL), True),
+    ("glffct-", _R(20, _KEY_TAIL), True),
+    ("ya29.", _R(20, _KEY_TAIL), True),
+    ("ghp_", _R(36, _KEY_TAIL), True),
+    ("gho_", _R(36, _KEY_TAIL), True),
+    ("ghu_", _R(36, _KEY_TAIL), True),
+    ("ghs_", _R(36, _KEY_TAIL), True),
+    ("ghr_", _R(36, _KEY_TAIL), True),
+    ("gsk_", _R(20, _KEY_TAIL_ALNUM), True),
+    ("AIza", _R(35, _KEY_TAIL), True),
+    ("AKIA", _R(16, _KEY_TAIL_AWS), True),
+    ("ASIA", _R(16, _KEY_TAIL_AWS), True),
+    ("A3T", _R(17, _KEY_TAIL_AWS), True),
+    ("AGPA", _R(16, _KEY_TAIL_AWS), True),
+    ("AIDA", _R(16, _KEY_TAIL_AWS), True),
+    ("AIPA", _R(16, _KEY_TAIL_AWS), True),
+    ("ANPA", _R(16, _KEY_TAIL_AWS), True),
+    ("ANVA", _R(16, _KEY_TAIL_AWS), True),
+    ("AROA", _R(16, _KEY_TAIL_AWS), True),
+    ("xai-", _R(20, _KEY_TAIL), False),
+    ("fw-", _R(20, _KEY_TAIL), False),
+    ("fw_", _R(20, _KEY_TAIL), True),
+    ("ak-", _R(20, _KEY_TAIL), False),
+    ("wk-", _R(20, _KEY_TAIL), False),
+    ("wd-", _R(43, _KEY_TAIL), False),
+    ("w-", _R(43, _KEY_TAIL), False),
+    ("whsec_", _R(24, _KEY_TAIL_WHSEC), True),
+    ("whsk_", _R(24, _KEY_TAIL_AZURE), True),
+    ("cn-", _S(12, ".", 43, _KEY_TAIL, _KEY_TAIL), False),
+    ("cn-", _R(20, _KEY_TAIL), False),
+    ("npm_", _R(36, _KEY_TAIL_ALNUM), True),
+    ("hf_", _R(20, _KEY_TAIL_ALNUM), True),
+    ("SG.", _S(22, ".", 43, _KEY_TAIL, _KEY_TAIL), True),
+    ("pypi-AgE", _R(50, _KEY_TAIL), True),
+    ("pat", _S(14, ".", 64, _KEY_TAIL_ALNUM, _KEY_TAIL_HEX), True),
+    ("pk_live_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("pk_test_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("rk_live_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("rk_test_", _R(24, _KEY_TAIL_ALNUM), True),
+    ("sk-", _R(20, _KEY_TAIL), False),
 )
 _PEM_WORD_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -850,32 +853,39 @@ def _ansi_csi_ends_before(text: str, pos: int) -> bool:
     return j >= 2 and text[j - 1] == "[" and text[j - 2] == "\u001b"
 
 
+def _key_left_boundary(text: str, i: int) -> str:
+    """Mirror of `pii_impl::key_left_boundary`."""
+    if i == 0 or text[i - 1] not in _KEY_TAIL:
+        return "clean"
+    if (
+        _escape_ends_before(text, i)
+        or _ansi_csi_ends_before(text, i)
+        or _pem_head_carve(text, i)
+    ):
+        return "clean"
+    return "hyphen" if text[i - 1] == "-" else "blocked"
+
+
 def has_api_key_shape(text: str) -> bool:
     n = len(text)
     for i in range(n):
-        if i > 0 and text[i - 1] in _KEY_TAIL and not (
-            # a complete escape sequence ending directly before the head
-            # is a clean boundary (the mirror of escape_ends_before; the
-            # ANSI CSI arm rides _escape_ends_before's lane separately),
-            # and a `-----BEGIN ` head is another whatever precedes it:
-            # armor and a glued vendor tail are not words (the twin of
-            # pem_begin_head_at)
-            _escape_ends_before(text, i)
-            or _ansi_csi_ends_before(text, i)
-            or _pem_head_carve(text, i)
-        ):
+        boundary = _key_left_boundary(text, i)
+        if boundary == "blocked":
             continue  # a mid-token prefix: the boundary rule
-        for prefix, tail in _KEY_FAMILIES:
+        for prefix, tail, allows_hyphen_left in _KEY_FAMILIES:
+            if boundary == "hyphen" and not allows_hyphen_left:
+                continue
             if not text.startswith(prefix, i):
                 continue
             if _tail_end(text, i + len(prefix), tail) is not None:
                 return True
-            # a too-short tail falls through to the shorter heads
+            # a too-short tail falls through to the shorter heads this
+            # boundary admits
         if _slack_span_at(text, i) is not None:
             return True
-        if _jwt_span_at(text, i) is not None:
+        if boundary == "clean" and _jwt_span_at(text, i) is not None:
             return True
-        if _pem_span_at(text, i) is not None:
+        if boundary == "clean" and _pem_span_at(text, i) is not None:
             return True
     return False
 
@@ -1694,6 +1704,27 @@ _KEYS_CASES: list[tuple[str, str, str]] = [
         f"gho_{_key_tail(36)}",
         "gho_",
     ),
+    # Hyphen-preceded unambiguous vendor prefixes scrub (span starts after `-`).
+    (
+        "build-hf_" + _key_tail(20),
+        "hf_" + _key_tail(20),
+        "hf_",
+    ),
+    (
+        "-AKIA" + _key_aws_tail(16),
+        "AKIA" + _key_aws_tail(16),
+        "AKIA",
+    ),
+    (
+        "-sk-proj-" + _key_tail(20),
+        "sk-proj-" + _key_tail(20),
+        "sk-proj-",
+    ),
+    (
+        "-sk-ant-" + _key_tail(20),
+        "sk-ant-" + _key_tail(20),
+        "sk-ant-",
+    ),
 ]
 
 _KEYS_NON_MATCHES: list[str] = [
@@ -1778,6 +1809,18 @@ _KEYS_NON_MATCHES: list[str] = [
     "x%3sk-" + _key_tail(48),
     "x\\1234sk-" + _key_tail(48),
     "x[31msk-" + _key_tail(48),
+    # Hyphen left boundary negatives: short lowercase hyphenated heads in
+    # kebab-case identifiers, hyphen-preceded Bearer JWTs, and underscore-glued
+    # unambiguous prefixes all stay untouched.
+    "my_AKIA" + _key_aws_tail(16),
+    "env_hf_" + _key_tail(20),
+    "deploy-cn-north-1-production-service-v2",
+    "project-xai-explainability-pipeline",
+    "region-ak-anchorage-production-cluster",
+    "report-wk-2026-12-weekly-summary-final",
+    "edge-fw-production-ingress-policy-v3",
+    "locale-sk-slovakia-translations-bundle",
+    "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
 ]
 
 
