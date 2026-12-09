@@ -1290,3 +1290,114 @@ class TestTruncateSuffixScaling:
             _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
         first_clean(measure, check, samples=3, label="the truncate_suffix_to_bounds RI scaling pin")
+
+
+class TestKeyMatcherScaling:
+    @pytest.mark.timing
+    def test_key_matcher_camel_and_separator_matching_stays_linear_in_the_key_length(self) -> None:
+        """`CompiledKeyMatcher.matching_key` with `split_camel_case=True` and
+        `separator_equivalence=True` over a large registration set (1,024 keys)
+        and a match-dense haystack: every
+        `xApiKey.api-key.` unit hits in both the raw and the camel-canonicalized
+        pass, so a per-candidate rescan, a re-canonicalization per match, or an
+        insertion map scanned per match would all grow superlinearly here.
+
+        Sweeps 64 KiB/128 KiB/256 KiB/512 KiB (3 doublings): measured 1.10 ->
+        2.25 -> 4.71 -> 10.23ms (2.04x, 2.10x, 2.17x per doubling). The sweep
+        stops at 512 KiB to keep this adversarial, allocation-heavy shape
+        quick: the camel pass allocates a `usize` per camelCase boundary in
+        addition to the canonicalized input bytes.
+
+        The key length here is the adversarial shape, not a realistic metadata
+        key: real keys are short (see the key-count cell below, which measures
+        the per-call path at that size)."""
+        keys = ["api_key", *[f"filler{index}_value" for index in range(1023)]]
+        matcher = tors.CompiledKeyMatcher(
+            keys, split_camel_case=True, separator_equivalence=True
+        )
+        unit = "xApiKey.api-key."
+        assert matcher.matching_key(unit) == "api_key"
+
+        _assert_linear_sweep(
+            lambda size: _sized(unit, size),
+            matcher.matching_key,
+            sizes=(0.0625, 0.125, 0.25, 0.5),
+        )
+
+    @pytest.mark.timing
+    def test_key_matcher_matching_does_not_scale_with_the_registered_key_count(self) -> None:
+        """One compiled automaton, so a call walks the key it is given and
+        never the registration list: 64x more registered keys must not cost
+        more per call. This is the cell that pins what the Aho-Corasick build
+        replaced -- a per-key `memmem` walk grew the per-call cost with the key
+        count (64x here), where the automaton measures 1.04-1.07x for 64 ->
+        4,096 keys over a realistic 30-byte metadata key path with both
+        options on (13.0ms -> 13.7ms per 50,000 calls, three samples; the
+        residual is the larger automaton's cache footprint).
+
+        The gate is 2.0x, ~30x below the rescan class it must fail on. Walls
+        are per 50,000-call batches so the Python call overhead is the same on
+        both sides and the ratio measures the per-call path, not the loop."""
+
+        def build(count: int) -> tors.CompiledKeyMatcher:
+            keys = ["api_key", *[f"filler{index}_value" for index in range(count - 1)]]
+            return tors.CompiledKeyMatcher(
+                keys, split_camel_case=True, separator_equivalence=True
+            )
+
+        text = "http.request.headers.xApiKey"
+        small, large = build(64), build(4096)
+        assert small.matching_key(text) == "api_key"
+        assert large.matching_key(text) == "api_key"
+
+        def calls(matcher: tors.CompiledKeyMatcher) -> None:
+            for _ in range(50_000):
+                matcher.matching_key(text)
+
+        def measure() -> tuple[float, float]:
+            return _min_wall_ms(lambda: calls(small)), _min_wall_ms(lambda: calls(large))
+
+        def check(walls: tuple[float, float]) -> None:
+            small_ms, large_ms = walls
+            assert large_ms < 2.0 * small_ms, (
+                f"64 registered keys cost {small_ms:.2f}ms per 50,000 calls and "
+                f"4,096 cost {large_ms:.2f}ms ({large_ms / small_ms:.2f}x): the "
+                "per-call path grew with the key count, which is the per-key "
+                "rescan the compiled automaton replaced"
+            )
+
+        first_clean(measure, check, samples=3, label="the key-count ratio")
+
+    @pytest.mark.timing
+    def test_key_matcher_canonical_duplicates_do_not_restore_per_key_rescan(self) -> None:
+        """Equivalent registrations share one automaton pattern, but resolving
+        a non-literal spelling must not walk the whole duplicate group."""
+
+        def build(count: int) -> tors.CompiledKeyMatcher:
+            return tors.CompiledKeyMatcher(
+                ["api_key"] * count,
+                split_camel_case=True,
+                separator_equivalence=True,
+            )
+
+        text = "http.request.headers.x-api-key"
+        small, large = build(64), build(4096)
+        assert small.matching_key(text) == "api_key"
+        assert large.matching_key(text) == "api_key"
+
+        def calls(matcher: tors.CompiledKeyMatcher) -> None:
+            for _ in range(10_000):
+                matcher.matching_key(text)
+
+        def measure() -> tuple[float, float]:
+            return _min_wall_ms(lambda: calls(small)), _min_wall_ms(lambda: calls(large))
+
+        def check(walls: tuple[float, float]) -> None:
+            small_ms, large_ms = walls
+            assert large_ms < 2.0 * small_ms, (
+                f"64 equivalent registrations cost {small_ms:.2f}ms and 4,096 cost "
+                f"{large_ms:.2f}ms ({large_ms / small_ms:.2f}x): resolving one "
+                "canonical hit is walking the registration group"
+            )
+
+        first_clean(measure, check, samples=3, label="the canonical-group ratio")

@@ -39,9 +39,9 @@ use crate::py::_borrow::{
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
-    CompiledRedactor as CoreRedactor, KeyMatch, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode,
-    RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg,
-    Validator,
+    CompiledRedactor as CoreRedactor, KeyMatch, KeyMatcherOptions, KeyMode, MAX_RULES,
+    MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec,
+    RuleSpecKind, Seg, Validator,
 };
 
 fn value_error(py: Python<'_>, err: RedactorError) -> PyErr {
@@ -820,17 +820,20 @@ pub struct CompiledKeyMatcher {
 #[pymethods]
 impl CompiledKeyMatcher {
     /// `tors.CompiledKeyMatcher(keys, *, match_mode="segment",
-    /// separators="._-", exact_keys=None, case_insensitive=True)`.
+    /// separators="._-", exact_keys=None, case_insensitive=True,
+    /// split_camel_case=False, separator_equivalence=False)`.
     #[new]
-    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true))]
+    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true, split_camel_case = false, separator_equivalence = false))]
     fn new(
-        py: Python<'_>,
         keys: &Bound<'_, PyAny>,
         match_mode: &str,
         separators: &str,
         exact_keys: Option<Bound<'_, PyAny>>,
         case_insensitive: bool,
+        split_camel_case: bool,
+        separator_equivalence: bool,
     ) -> PyResult<Self> {
+        let py = keys.py();
         let mode = KeyMode::from_name(match_mode).ok_or_else(|| {
             with_refused_kind(
                 py,
@@ -847,12 +850,16 @@ impl CompiledKeyMatcher {
             Some(items) => str_sequence("CompiledKeyMatcher", "exact_keys", &items)
                 .map_err(|err| with_refused_kind(py, err))?,
         };
-        let core = CoreKeyMatcher::compile(
+        let core = CoreKeyMatcher::compile_with_options(
             keys,
             exact_keys,
-            mode,
-            separators.to_owned(),
-            case_insensitive,
+            KeyMatcherOptions {
+                mode,
+                separators: separators.to_owned(),
+                case_insensitive,
+                split_camel_case,
+                separator_equivalence,
+            },
         )
         .map_err(|err| value_error(py, err))?;
         Ok(Self { core })

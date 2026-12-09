@@ -805,6 +805,33 @@ class TestCompiledKeyMatcherExamples:
         with pytest.raises(ValueError, match="keys and exact_keys cannot both be empty"):
             tors.CompiledKeyMatcher([])
 
+    def test_segmentation_option_examples(self) -> None:
+        camel = tors.CompiledKeyMatcher(["api", "token"], split_camel_case=True)
+        assert (camel.matching_key("userApiKey"), camel.matching_key("v2Token")) == (
+            "api",
+            "token",
+        )
+        assert camel.matching_key("userapikey") is None
+        camel_only = tors.CompiledKeyMatcher(["api"], separators="", split_camel_case=True)
+        assert camel_only.matching_key("userApiKey") == "api"
+        equivalent = tors.CompiledKeyMatcher(["api_key"], separator_equivalence=True)
+        assert (
+            equivalent.matching_key("x-api-key"),
+            equivalent.matching_key("x.api.key"),
+        ) == ("api_key", "api_key")
+        assert equivalent.matching_key("apikey") is None
+        composed = tors.CompiledKeyMatcher(
+            ["api_key"], split_camel_case=True, separator_equivalence=True
+        )
+        assert (
+            composed.matching_key("xApiKey"),
+            composed.matching_key("x-api-key.v1"),
+        ) == ("api_key", "api_key")
+        with pytest.raises(ValueError, match="separator_equivalence requires segment"):
+            tors.CompiledKeyMatcher(
+                ["api_key"], match_mode="exact", separator_equivalence=True
+            )
+
 
 class TestRedactorBuilderExamples:
     """docs/api.md's Rule/Seg/Replace section, pinned literal by literal."""

@@ -394,6 +394,41 @@ class TestKeyMatcher:
             assert matcher.is_sensitive("token" + surrogate) is False
             assert matcher.matching_key("token" + surrogate) is None
 
+    @pytest.mark.parametrize(
+        ("entry", "options", "bounded", "unbounded"),
+        [
+            ("api", {"split_camel_case": True}, ".apiKey", "api"),
+            ("api_key", {"separator_equivalence": True}, ".api-key", "api-key"),
+        ],
+        ids=["camel-splitting", "separator-equivalence"],
+    )
+    def test_matching_key_stays_total_with_each_segmentation(
+        self,
+        entry: str,
+        options: dict[str, bool],
+        bounded: str,
+        unbounded: str,
+    ) -> None:
+        matcher = tors.CompiledKeyMatcher([entry], **options)
+        for surrogate in (_HIGH, _LOW, _PAIR):
+            assert matcher.matching_key(surrogate + bounded) == entry
+            assert matcher.is_sensitive(surrogate + bounded) is True
+            assert matcher.matching_key(unbounded + surrogate) is None
+            assert matcher.is_sensitive(unbounded + surrogate) is False
+
+    def test_matching_key_stays_total_with_both_segmentations(self) -> None:
+        matcher = tors.CompiledKeyMatcher(
+            ["api_key"], split_camel_case=True, separator_equivalence=True
+        )
+        for surrogate in (_HIGH, _LOW, _PAIR):
+            # The neutralized surrogate is not a separator, so it cannot close
+            # the `.apiKey` segment the match starts at.
+            assert matcher.matching_key(surrogate + ".apiKey") == "api_key"
+            assert matcher.is_sensitive(surrogate + ".apiKey") is True
+            # ... and it cannot bound the camelCase segment on the right.
+            assert matcher.matching_key("apiKey" + surrogate) is None
+            assert matcher.is_sensitive("apiKey" + surrogate) is False
+
 
 class TestFoldAndControlTotality:
     """The folding and control surfaces (the boundary's first consumers)."""

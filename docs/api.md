@@ -3448,6 +3448,8 @@ class CompiledKeyMatcher:
         separators: str = "._-",
         exact_keys: Sequence[str] | None = None,
         case_insensitive: bool = True,
+        split_camel_case: bool = False,
+        separator_equivalence: bool = False,
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
@@ -3464,11 +3466,40 @@ by default, in one of three modes:
   `tokenizer.version` stay insensitive;
 - `"substring"` — an entry occurs at any offset.
 
+Two opt-in segmentations widen what a `segment` match may cover.
+`split_camel_case` (default `False`) treats an ASCII camelCase boundary as a
+virtual separator, so `"api"` matches the middle of `userApiKey`, `"token"`
+the middle of `v2Token`, and `"http"` the middle of `parseHTTPResponse`.
+Boundaries are read from the key as written, before case folding: a
+lower-to-upper transition, a digit-to-upper transition, and the end of an
+acronym run before a capitalized word each split, while lower-to-digit,
+upper-to-digit, digit-to-lower, and non-ASCII transitions never do. With
+`split_camel_case=True` a `segment` matcher may compile with
+`separators=""` — the camelCase boundaries are then the only segmentation —
+where `separators=""` alone stays refused.
+
+`separator_equivalence` (default `False`) treats every `separators` byte as
+the first one, so a registered `api_key` matches `x-api-key`, `x.api.key`,
+`x_api_key`, and mixed spellings such as `a.b-c`. It is a positional 1-to-1
+fold, never a collapse: `apikey` and `api__key` still miss, a
+separator-edged entry such as `_api_` does not match `api`, and an empty
+segment (`a..b`) does not satisfy `a_b`. Both flags are refused outside
+`segment` mode, and `separator_equivalence` also needs non-empty
+`separators`, raising `ValueError`.
+
+With both flags on, the key may be scanned twice — once as written and once
+with a virtual separator at every camelCase boundary — so registering `api_key`
+matches `x_api_key`, `x-api-key`, `x.api.key`, `xApiKey`, `apiKey`, and
+`x-apiKey` in one call, while a single-word entry such as `apikey` or
+`oauth` still matches `xApiKey` or `userOAuth`. `exact_keys` stay whole-key
+literals either way: neither flag splits them or folds their separators.
+
 `exact_keys` is additive and highest precedence: an entry there matches
 by whole-key equality first, whatever `match_mode` says. The constructor
 refuses both lists empty, any empty-string entry, a bare `str` where a
-sequence is expected, empty `separators` in `segment` mode, and non-ASCII
-`separators` in every mode. Compilation also enforces two resource budgets —
+sequence is expected, empty `separators` in `segment` mode (unless
+`split_camel_case=True`), and non-ASCII `separators` in every mode.
+Compilation also enforces two resource budgets —
 at most 4,096 total keys across `keys` and `exact_keys`
 (`MAX_KEY_MATCHER_KEYS`) and at most 65,536 UTF-8 bytes across `keys`,
 `exact_keys`, and `separators` (`MAX_KEY_MATCHER_BYTES`) — raising
@@ -3482,7 +3513,10 @@ registration spelling** (`"api_key"` comes back as `"api_key"`, not the
 folded form), or `None`. Ties break deterministically: an `exact_keys`
 hit wins over any `keys` hit, with the earliest registration winning inside
 `exact_keys`; among `keys` hits the earliest start in the key wins, then the
-longest entry in bytes, then the earliest registration index.
+longest cover, then a spelling literally present in the key over one that
+only matches after canonicalization, then the longest registered entry in
+bytes, then the earliest registration index. So with `api-key`
+and `api_key` both registered, `x.api-key.v1` reports `api-key`.
 `is_sensitive(key)` is exactly `matching_key(key) is not None`. A lone
 surrogate in `key` is neutralized 1:1 to `U+FFFD` before matching, and it is
 never a separator, so it cannot close a `token` segment (see
@@ -3510,6 +3544,31 @@ tors.CompiledKeyMatcher(["token"], match_mode="substring").matching_key("x.token
 # 'token'
 tors.CompiledKeyMatcher([])
 # ValueError: keys and exact_keys cannot both be empty
+```
+
+The two opt-in segmentations, and the one-call composition of both:
+
+```python
+camel = tors.CompiledKeyMatcher(["api", "token"], split_camel_case=True)
+camel.matching_key("userApiKey"), camel.matching_key("v2Token")
+# ('api', 'token')
+camel.matching_key("userapikey")
+# None  (no camelCase boundary, and separators are still literal)
+camel_only = tors.CompiledKeyMatcher(["api"], separators="", split_camel_case=True)
+camel_only.matching_key("userApiKey")
+# 'api'
+equivalent = tors.CompiledKeyMatcher(["api_key"], separator_equivalence=True)
+equivalent.matching_key("x-api-key"), equivalent.matching_key("x.api.key")
+# ('api_key', 'api_key')
+equivalent.matching_key("apikey")
+# None  (equivalence never collapses a segment)
+composed = tors.CompiledKeyMatcher(
+    ["api_key"], split_camel_case=True, separator_equivalence=True
+)
+composed.matching_key("xApiKey"), composed.matching_key("x-api-key.v1")
+# ('api_key', 'api_key')
+tors.CompiledKeyMatcher(["api_key"], match_mode="exact", separator_equivalence=True)
+# ValueError: separator_equivalence requires segment matching
 ```
 
 ## `tors.Rule` / `tors.Seg` / `tors.Replace`

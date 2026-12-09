@@ -107,6 +107,7 @@
 //! instead of silently truncating a report.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -4455,6 +4456,10 @@ fn to_codepoint_spans(text: &str, mut spans: Vec<SpanInfo>) -> Vec<SpanInfo> {
 
 // --- the key matcher -------------------------------------------------------
 
+/// Internal canonical separator: `0xFF` cannot occur in valid UTF-8, so ASCII
+/// case folding cannot confuse a synthetic separator with a literal letter.
+const KEY_MATCHER_SEPARATOR_SENTINEL: u8 = 0xFF;
+
 /// A compiled sensitive-key matcher: the WFA/Cennan shape, where the
 /// question is "is this metadata key sensitive?" over dotted paths.
 pub struct CompiledKeyMatcher {
@@ -4462,9 +4467,9 @@ pub struct CompiledKeyMatcher {
     /// [`Self::matching_key`].
     keys: Vec<String>,
     /// The registered `keys` index behind each automaton pattern id:
-    /// canonically identical spellings share one pattern and list every
-    /// registration, earliest first.
-    groups: Vec<Vec<usize>>,
+    /// canonically identical spellings share one pattern and retain every
+    /// registration for literal-spelling resolution.
+    groups: Vec<KeyGroup>,
     /// One automaton over the canonicalized `keys`; `None` for an
     /// `exact_keys`-only matcher.
     automaton: Option<AhoCorasick>,
@@ -4474,9 +4479,8 @@ pub struct CompiledKeyMatcher {
     mode: KeyMode,
     /// Bitmask over ASCII bytes (`0..128`) for O(1) separator lookup.
     separator_mask: u128,
-    /// The separator byte `separator_equivalence` folds every separator into;
-    /// `None` when separator equivalence is off, so no byte is ever
-    /// synthesized into a haystack.
+    /// The internal separator sentinel when `separator_equivalence` is on;
+    /// `None` when it is off, so no byte is ever synthesized into a haystack.
     canonical_separator: Option<u8>,
     case_insensitive: bool,
     split_camel_case: bool,
@@ -4625,10 +4629,9 @@ impl CompiledKeyMatcher {
         let separator_mask = separators
             .bytes()
             .fold(0u128, |mask, byte| mask | (1u128 << byte));
-        // Validated non-empty above whenever equivalence is on.
-        let canonical_separator = separator_equivalence.then(|| separators.as_bytes()[0]);
+        let canonical_separator = separator_equivalence.then_some(KEY_MATCHER_SEPARATOR_SENTINEL);
         let mut patterns: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        let mut groups: Vec<Vec<usize>> = Vec::with_capacity(keys.len());
+        let mut groups: Vec<KeyGroup> = Vec::with_capacity(keys.len());
         let mut pattern_ids: HashMap<Vec<u8>, usize> = HashMap::with_capacity(keys.len());
         let mut has_multi_segment_keys = false;
         for (index, key) in keys.iter().enumerate() {
@@ -4639,7 +4642,8 @@ impl CompiledKeyMatcher {
                         *byte = separator;
                     }
                 }
-                // Case folding can change an uppercase canonical separator.
+                // Only a real separator in the registered spelling may
+                // consume a synthetic separator in the camel pass.
                 has_multi_segment_keys |= pattern.contains(&separator);
             }
             if case_insensitive {
@@ -4649,13 +4653,26 @@ impl CompiledKeyMatcher {
             // no pattern id has an ambiguous owner and a match resolves to the
             // spelling actually present (see `resolve`).
             match pattern_ids.get(&pattern) {
-                Some(&known) => groups[known].push(index),
+                Some(&known) => groups[known].by_spelling.push(index),
                 None => {
                     pattern_ids.insert(pattern.clone(), patterns.len());
                     patterns.push(pattern);
-                    groups.push(vec![index]);
+                    groups.push(KeyGroup {
+                        by_spelling: vec![index],
+                        first: index,
+                    });
                 }
             }
+        }
+        for group in &mut groups {
+            group.by_spelling.sort_by(|&left, &right| {
+                compare_spellings(
+                    keys[left].as_bytes(),
+                    keys[right].as_bytes(),
+                    case_insensitive,
+                )
+                .then(left.cmp(&right))
+            });
         }
         let automaton = if patterns.is_empty() {
             None
@@ -4703,7 +4720,7 @@ impl CompiledKeyMatcher {
     /// literally present in the input over one that only matches after
     /// canonicalization, then the longer registered pattern, then the earliest
     /// registration. With both `split_camel_case` and `separator_equivalence`
-    /// on, the input is scanned twice: once as written (with separators
+    /// on, the input may be scanned twice: once as written (with separators
     /// canonicalized) and once with a virtual canonical separator at every
     /// camelCase boundary, so neither spelling can hide the other.
     pub fn matching_key(&self, key: &str) -> Option<&str> {
@@ -4822,18 +4839,17 @@ impl CompiledKeyMatcher {
     /// matcher's case folding), else the earliest registration.
     fn resolve(&self, pattern: usize, covered: &[u8]) -> (usize, bool) {
         let group = &self.groups[pattern];
-        for &index in group {
-            let spelling = self.keys[index].as_bytes();
-            let literal = if self.case_insensitive {
-                covered.eq_ignore_ascii_case(spelling)
-            } else {
-                covered == spelling
-            };
-            if literal {
-                return (index, true);
-            }
+        let position = group.by_spelling.partition_point(|&index| {
+            compare_spellings(self.keys[index].as_bytes(), covered, self.case_insensitive)
+                == Ordering::Less
+        });
+        if let Some(&index) = group.by_spelling.get(position)
+            && compare_spellings(self.keys[index].as_bytes(), covered, self.case_insensitive)
+                == Ordering::Equal
+        {
+            return (index, true);
         }
-        (group[0], false)
+        (group.first, false)
     }
 
     /// The camelCase boundaries of this input: none at all unless the matcher
@@ -4857,7 +4873,7 @@ impl CompiledKeyMatcher {
 
     #[inline]
     fn is_separator(&self, byte: u8) -> bool {
-        is_separator_byte(self.separator_mask, byte)
+        byte == KEY_MATCHER_SEPARATOR_SENTINEL || is_separator_byte(self.separator_mask, byte)
     }
 
     fn holds(&self, text: &[u8], start: usize, len: usize, camel: &CamelBoundaries<'_>) -> bool {
@@ -4871,6 +4887,27 @@ impl CompiledKeyMatcher {
                 left && right
             }
         }
+    }
+}
+
+/// The registrations behind one canonical automaton pattern.
+struct KeyGroup {
+    /// Registrations ordered by literal spelling under the configured ASCII
+    /// case folding, then registration index, for allocation-free lookup.
+    by_spelling: Vec<usize>,
+    /// The earliest registration, used when no literal spelling is present.
+    first: usize,
+}
+
+/// Compare registered spellings in the same ASCII-folded order used by
+/// literal-spelling resolution, without allocating a folded query copy.
+fn compare_spellings(left: &[u8], right: &[u8], case_insensitive: bool) -> Ordering {
+    if case_insensitive {
+        left.iter()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(right.iter().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        left.cmp(right)
     }
 }
 
@@ -8419,6 +8456,16 @@ mod tests {
             },
         );
         assert_eq!(uppercase_separator.matching_key("xApiKey"), Some("api_key"));
+
+        let literal_letter = matcher_with(
+            &["apizkey", "other_key"],
+            &[],
+            KeyMatcherOptions {
+                separators: "Z_".to_owned(),
+                ..both()
+            },
+        );
+        assert_eq!(literal_letter.matching_key("xApiKey"), None);
     }
 
     #[test]

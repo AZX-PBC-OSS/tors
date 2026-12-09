@@ -483,6 +483,22 @@ assert matcher.is_sensitive("http.request.header.authorization") is True
 assert matcher.matching_key("tokenizer.version") is None
 matched_key: str | None = matcher.matching_key("api.key")
 assert matched_key == "api.key"
+camel_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["api"], split_camel_case=True
+)
+assert camel_matcher.matching_key("userApiKey") == "api"
+camel_only_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["api"], separators="", split_camel_case=True
+)
+assert camel_only_matcher.is_sensitive("userApiKey") is True
+equivalent_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["api_key"], separator_equivalence=True
+)
+assert equivalent_matcher.matching_key("x-api-key") == "api_key"
+composed_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["api_key"], split_camel_case=True, separator_equivalence=True
+)
+assert composed_matcher.matching_key("xApiKey") == "api_key"
 
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.

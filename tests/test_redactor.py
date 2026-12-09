@@ -3147,6 +3147,197 @@ def test_key_matcher_enforces_spec_budgets() -> None:
     assert getattr(exc_bytes.value, "kind", None) == "refused"
 
 
+def test_key_matcher_segmentation_options_are_off_by_default() -> None:
+    # Both segmentations are opt-in: the default matcher keeps distinguishing
+    # a separator spelling and does not see camelCase boundaries.
+    matcher = tors.CompiledKeyMatcher(["api_key"])
+    assert matcher.matching_key("x_api_key") == "api_key"
+    assert matcher.matching_key("x-api-key") is None
+    assert matcher.matching_key("xApiKey") is None
+
+
+@pytest.mark.parametrize(
+    ("key", "entry"),
+    [
+        ("userApiKey", "api"),  # L -> U
+        ("v2Token", "token"),  # D -> U
+        ("parseHTTPResponse", "http"),  # U -> UL
+        ("userOAuthToken", "oauth"),  # U -> UL inside an acronym run
+        ("HTTPAuthorization", "authorization"),
+        ("oauth2Token", "token"),
+    ],
+    ids=[
+        "lower-upper",
+        "digit-upper",
+        "upper-upper-lower",
+        "acronym-tail",
+        "acronym-prefix",
+        "digit-run",
+    ],
+)
+def test_key_matcher_splits_camel_case_boundaries(key: str, entry: str) -> None:
+    matcher = tors.CompiledKeyMatcher([entry], split_camel_case=True)
+    assert matcher.matching_key(key) == entry
+    assert matcher.is_sensitive(key) is True
+
+
+@pytest.mark.parametrize(
+    ("key", "entry"),
+    [
+        ("ab1cd", "ab"),  # L -> D
+        ("AB1cd", "ab"),  # U -> D
+        ("123abc", "abc"),  # D -> L
+        ("user\u00dcser", "user"),  # non-ASCII
+    ],
+    ids=["lower-digit", "upper-digit", "digit-lower", "non-ascii"],
+)
+def test_key_matcher_leaves_other_transitions_whole(key: str, entry: str) -> None:
+    assert tors.CompiledKeyMatcher([entry], split_camel_case=True).matching_key(key) is None
+
+
+def test_key_matcher_camel_splitting_can_be_the_only_segmentation() -> None:
+    matcher = tors.CompiledKeyMatcher(["api"], split_camel_case=True, separators="")
+    assert matcher.matching_key("userApiKey") == "api"
+    assert matcher.is_sensitive("user_api_key") is False
+    # The empty-separator refusal survives while camel splitting stays off.
+    with pytest.raises(ValueError, match="separators"):
+        tors.CompiledKeyMatcher(["api"], separators="")
+
+
+def test_key_matcher_camel_splitting_honours_case_sensitivity() -> None:
+    matcher = tors.CompiledKeyMatcher(["Api"], split_camel_case=True, case_insensitive=False)
+    assert matcher.matching_key("userApiKey") == "Api"
+    assert matcher.matching_key("userapiKey") is None
+
+
+def test_key_matcher_segmentation_options_leave_exact_keys_literal() -> None:
+    matcher = tors.CompiledKeyMatcher(
+        ["other"],
+        exact_keys=["api", "api_key"],
+        split_camel_case=True,
+        separator_equivalence=True,
+    )
+    assert matcher.matching_key("api") == "api"
+    assert matcher.matching_key("api_key") == "api_key"
+    assert matcher.matching_key("userApiKey") is None
+    assert matcher.matching_key("x-api-key") is None
+
+
+def test_key_matcher_registered_camel_case_patterns_stay_literal() -> None:
+    matcher = tors.CompiledKeyMatcher(
+        ["apiKey"], split_camel_case=True, separator_equivalence=True
+    )
+    assert matcher.matching_key("my-apiKey-v1") == "apiKey"
+    assert matcher.matching_key("my-api-key") is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "key"),
+    [
+        ("api_key", "x-api-key"),
+        ("api_key", "x.api.key"),
+        ("api_key", "x_api_key"),
+        ("api_key", "x-api.key"),
+        ("api_key", "x.api-key"),
+        ("b_c", "xa.b-c"),
+    ],
+    ids=["dash", "dot", "underscore", "dot-dash", "dot-dash-mixed", "mixed-segments"],
+)
+def test_key_matcher_separator_equivalence_matches_every_spelling(entry: str, key: str) -> None:
+    matcher = tors.CompiledKeyMatcher([entry], separator_equivalence=True)
+    assert matcher.matching_key(key) == entry
+    assert matcher.is_sensitive(key) is True
+
+
+def test_key_matcher_separator_equivalence_never_collapses_empty_segments() -> None:
+    matcher = tors.CompiledKeyMatcher(["api_key"], separator_equivalence=True)
+    assert matcher.matching_key("apikey") is None
+    assert matcher.matching_key("api__key") is None
+    assert (
+        tors.CompiledKeyMatcher(["_api_"], separator_equivalence=True).matching_key("api") is None
+    )
+    assert tors.CompiledKeyMatcher(["."], separator_equivalence=True).matching_key("a.b") is None
+    pair = tors.CompiledKeyMatcher(["a_b"], separator_equivalence=True)
+    assert pair.matching_key("a-b") == "a_b"
+    assert pair.matching_key("a..b") is None
+
+
+def test_key_matcher_separator_equivalence_reports_the_spelling_present() -> None:
+    matcher = tors.CompiledKeyMatcher(["api_key", "api-key"], separator_equivalence=True)
+    assert matcher.matching_key("x.api-key.v1") == "api-key"
+    assert matcher.matching_key("x_api_key.v1") == "api_key"
+    # A literal spelling outranks registration order, in either order.
+    reversed_registration = tors.CompiledKeyMatcher(
+        ["api-key", "api_key"], separator_equivalence=True
+    )
+    assert reversed_registration.matching_key("x_api_key.v1") == "api_key"
+    # With no equivalent spelling present, the earliest registration wins.
+    canonical = tors.CompiledKeyMatcher(["api.key", "api_key"], separator_equivalence=True)
+    assert canonical.matching_key("x-api-key.v1") == "api.key"
+    earliest = tors.CompiledKeyMatcher(["api_key", "api.key"], separator_equivalence=True)
+    assert earliest.matching_key("x-api-key.v1") == "api_key"
+    sensitive = tors.CompiledKeyMatcher(
+        ["api_key", "api-key"], separator_equivalence=True, case_insensitive=False
+    )
+    assert sensitive.matching_key("x-api-key.v1") == "api-key"
+    assert sensitive.matching_key("x_api_key.v1") == "api_key"
+    assert sensitive.matching_key("x-API-KEY.v1") is None
+
+
+def test_key_matcher_composes_camel_and_separator_equivalence() -> None:
+    matcher = tors.CompiledKeyMatcher(
+        ["api_key"], split_camel_case=True, separator_equivalence=True
+    )
+    for key in ["x_api_key", "x-api-key", "x.api.key", "xApiKey", "apiKey", "x-apiKey"]:
+        assert matcher.matching_key(key) == "api_key", key
+    assert matcher.matching_key("xapikey") is None
+    assert matcher.matching_key("x.api") is None
+
+    # Pass 1 keeps matching the input as written: single-word patterns that
+    # the camel pass would otherwise hide still fire.
+    single = tors.CompiledKeyMatcher(
+        ["apikey", "oauth"], split_camel_case=True, separator_equivalence=True
+    )
+    assert single.matching_key("xApiKey") == "apikey"
+    assert single.matching_key("userOAuth") == "oauth"
+
+
+def test_key_matcher_camel_pass_does_not_match_a_synthetic_separator_as_a_letter() -> None:
+    matcher = tors.CompiledKeyMatcher(
+        ["apizkey", "other_key"],
+        separators="Z_",
+        split_camel_case=True,
+        separator_equivalence=True,
+    )
+    assert matcher.matching_key("xOtherKey") == "other_key"
+    assert matcher.matching_key("xApiKey") is None
+
+
+def test_key_matcher_refuses_invalid_segmentation_options() -> None:
+    with pytest.raises(ValueError, match="split_camel_case") as split_exc:
+        tors.CompiledKeyMatcher(["api"], match_mode="exact", split_camel_case=True)
+    assert getattr(split_exc.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="separator_equivalence") as mode_exc:
+        tors.CompiledKeyMatcher(["api_key"], match_mode="substring", separator_equivalence=True)
+    assert getattr(mode_exc.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="separator_equivalence") as sep_exc:
+        tors.CompiledKeyMatcher(["api_key"], separator_equivalence=True, separators="")
+    assert getattr(sep_exc.value, "kind", None) == "refused"
+
+    with pytest.raises(TypeError):
+        # None is refused, never coerced to a boolean.
+        tors.CompiledKeyMatcher(["api"], split_camel_case=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        tors.CompiledKeyMatcher(["api"], separator_equivalence=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        # Neither an int nor a str coerce to a boolean.
+        tors.CompiledKeyMatcher(["api"], split_camel_case=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        tors.CompiledKeyMatcher(["api"], separator_equivalence="yes")  # type: ignore[arg-type]
+
+
 def test_redactor_budgets_and_error_kinds() -> None:
     with pytest.raises(ValueError, match="max_spans") as exc_neg:
         tors.CompiledRedactor([], max_spans=-1)
