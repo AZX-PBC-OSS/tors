@@ -91,9 +91,11 @@
 //! NFKC sequences, any of which can be the boundary, separator, or
 //! validator-clean span the raw text relied on. The folded scans are
 //! therefore monotonic over the raw ones — a fold can reveal a match, never
-//! hide one. An identity fold skips the offset tables and the second lane,
-//! but later stages still refold: an earlier replacement can introduce a
-//! scalar the argument did not carry.
+//! hide one. An identity fold skips the offset tables and the second lane.
+//! Only a stage after a splice refolds: a stage that replaces nothing leaves
+//! the text unchanged, so every later stage would fold the same bytes.
+//! Resolved `find_spans_folded` reports that very pass, mapped back to the
+//! input, so its spans and the redaction cannot disagree.
 //! `contains_folded` is the same fold-then-detect union answering only the
 //! fire predicate: one fold serves every stage, because a stage that fires
 //! nothing splices nothing.
@@ -110,14 +112,14 @@
 //! [`LimitPolicy::Redact`] turns exactly the three bounded-work refusals
 //! (input, character, and span limits) into a fail-closed answer: `scrub`
 //! returns the configured replacement and `contains` answers `true`, while
-//! `find_spans` and `scrub_report` still refuse, because a span report that
-//! cannot be completed must never look clean. Every other refusal — a
-//! `Refused`, such as `fold_fullstop` without an NFKC mode — is a bad
-//! argument and always propagates.
+//! `find_spans`, `find_spans_folded` and `scrub_report` still refuse, because
+//! a span report that cannot be completed must never look clean. Every other
+//! refusal — a `Refused`, such as `fold_fullstop` without an NFKC mode — is a
+//! bad argument and always propagates.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 
@@ -2470,6 +2472,78 @@ struct Resolved {
     winner: Candidate,
 }
 
+/// Where a folded scan records what each stage replaced, in the input text's
+/// byte coordinates. Only a span report builds one: `scrub_folded` has none,
+/// so it never pays for the provenance walk or the span buffer.
+struct SpanTrail {
+    /// The current stage text → input text map, re-anchored per splice.
+    map: OriginMap,
+    spans: Vec<InputSpan>,
+}
+
+impl SpanTrail {
+    fn new(input_len: usize) -> Self {
+        Self {
+            map: OriginMap::identity(input_len),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Record one stage's resolved spans, in that stage text's coordinates,
+    /// with each span's rendered byte length in the stage output.
+    fn record(&mut self, resolved: &[Resolved], rendered_lens: &[usize]) {
+        let (mapped, next) = self.map.splice(resolved, rendered_lens);
+        self.spans.extend(mapped);
+        self.map = next;
+    }
+}
+
+/// The unresolved folded report's accumulator. It charges the span budget as
+/// each unique span is reported, so a flood aborts at `max_spans + 1` instead
+/// of after its lane, and deduplicates only exact projected
+/// `(start, end, rule)` ties — the one repeat two lanes can produce.
+struct UnresolvedSpans<'a> {
+    redactor: &'a CompiledRedactor,
+    /// Whether a second lane was scanned, and so whether a repeat is possible.
+    dedupe: bool,
+    reported: HashSet<(usize, usize, usize)>,
+    spans: Vec<InputSpan>,
+    overflow: Option<RedactorError>,
+}
+
+impl<'a> UnresolvedSpans<'a> {
+    fn new(redactor: &'a CompiledRedactor, dedupe: bool) -> Self {
+        Self {
+            redactor,
+            dedupe,
+            reported: HashSet::new(),
+            spans: Vec::new(),
+            overflow: None,
+        }
+    }
+
+    /// Record one surviving candidate; `Stop` ends the lane at the first span
+    /// past the budget.
+    fn keep(&mut self, candidate: Candidate) -> Verdict {
+        let tie = (candidate.start, candidate.end, candidate.rule);
+        if self.dedupe && !self.reported.insert(tie) {
+            return Verdict::Keep;
+        }
+        self.spans.push(InputSpan {
+            start: candidate.start,
+            end: candidate.end,
+            rule: candidate.rule,
+        });
+        match self.redactor.check_spans(self.spans.len()) {
+            Ok(()) => Verdict::Keep,
+            Err(error) => {
+                self.overflow = Some(error);
+                Verdict::Stop
+            }
+        }
+    }
+}
+
 /// One reported span, in codepoint indices of the input text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanInfo {
@@ -2651,10 +2725,7 @@ impl CompiledRedactor {
             out.push_str(&current[cursor..]);
             current = Cow::Owned(out);
         }
-        match current {
-            Cow::Owned(out) if out == text => Ok(Cow::Borrowed(text)),
-            other => Ok(other),
-        }
+        Ok(borrowed_if_unchanged(current, text))
     }
 
     /// Does at least one rule fire? Stops at the first surviving candidate,
@@ -2724,38 +2795,12 @@ impl CompiledRedactor {
                 self.check_spans(spans.len())?;
             }
             self.check_list(&spans)?;
-            let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
-            let order = order_by_key(&starts);
-            let spans: Vec<SpanInfo> = order
-                .into_iter()
-                .map(|index| &spans[index])
-                .map(|span| SpanInfo {
-                    start: span.start,
-                    end: span.end,
-                    rule: self.rules[span.rule].name.clone(),
-                    label: self.rules[span.rule].label.clone(),
-                })
-                .collect();
-            return Ok(to_codepoint_spans(text, spans));
+            return Ok(report_spans(&self.rules, text, &spans));
         }
-        // `pipeline` reports each stage's spans in start order and stages
-        // run in order, so one extra pass puts the whole report in order
-        // without a comparison sort (a later stage's spans can start before
-        // an earlier stage's because a replacement changed the text).
-        let (_, mut collected) = self.pipeline(text)?;
-        let starts: Vec<usize> = collected.iter().map(|span| span.start).collect();
-        let order = order_by_key(&starts);
-        collected = order.into_iter().map(|index| collected[index]).collect();
-        let spans: Vec<SpanInfo> = collected
-            .iter()
-            .map(|span| SpanInfo {
-                start: span.start,
-                end: span.end,
-                rule: self.rules[span.rule].name.clone(),
-                label: self.rules[span.rule].label.clone(),
-            })
-            .collect();
-        Ok(to_codepoint_spans(text, spans))
+        // `pipeline` reports each stage's spans in start order, so one extra
+        // pass puts the whole report in order without a comparison sort.
+        let (_, collected) = self.pipeline(text)?;
+        Ok(report_spans(&self.rules, text, &collected))
     }
 
     /// Redact `text` and account for every redaction. The text and the
@@ -2871,84 +2916,240 @@ impl CompiledRedactor {
         mask: PrintabilityMask<'_>,
     ) -> Result<Cow<'a, str>> {
         self.limit_answer(
-            self.scrub_folded_body(text, mode, fold_fullstop, max_chars, mask),
+            self.folded_pipeline::<false>(text, mode, fold_fullstop, max_chars, mask)
+                .map(|(out, _)| borrowed_if_unchanged(out, text)),
             |replacement| overflow_cow(replacement, text),
         )
     }
 
-    fn scrub_folded_body<'a>(
+    /// The candidate spans [`Self::scrub_folded`] replaces, in codepoint
+    /// indices of `text`. With `resolve_overlaps`, they are exactly the spans
+    /// that pass replaced, mapped back to the input; without it, every lane's
+    /// surviving candidates are reported against the input text. The fold
+    /// arguments mean what they mean in [`Self::scrub_folded`].
+    ///
+    /// A limit overflow always refuses, whatever the [`LimitPolicy`]: a
+    /// report that cannot be completed must never look clean.
+    pub fn find_spans_folded(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        resolve_overlaps: bool,
+    ) -> Result<Vec<SpanInfo>> {
+        self.find_spans_folded_masked(text, mode, fold_fullstop, max_chars, resolve_overlaps, &[])
+    }
+
+    /// [`Self::find_spans_folded`] over text carrying a [`PrintabilityMask`],
+    /// the span report of [`Self::scrub_folded_masked`]. Masked positions are
+    /// scanned as non-printable in every stage and follow the splice, so a
+    /// secret behind a neutralized surrogate is reported where it sits in the
+    /// input.
+    pub fn find_spans_folded_masked(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        resolve_overlaps: bool,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<Vec<SpanInfo>> {
+        if !resolve_overlaps {
+            return self.find_spans_folded_unresolved(text, mode, fold_fullstop, max_chars, mask);
+        }
+        let (_, spans) =
+            self.folded_pipeline::<true>(text, mode, fold_fullstop, max_chars, mask)?;
+        Ok(report_spans(&self.rules, text, &spans))
+    }
+
+    /// The unresolved fold report: the input folded ONCE, then both lanes
+    /// scanned rule by rule with their own contained-candidate cursors. Each
+    /// lane keeps its allowlist, validator, and containment verdicts, so an
+    /// overlapping candidate in the other lane survives instead of merging
+    /// into a fail-closed union the way the resolved report does.
+    fn find_spans_folded_unresolved(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<Vec<SpanInfo>> {
+        // See `folded_pipeline`: the fold arguments win over the input cap.
+        fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
+        self.check_input_chars(text)?;
+        let folded =
+            fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
+                .map_err(RedactorError::from_fold)?;
+        // A rule-free redactor has nothing to report; the fold above already
+        // enforced the fold arguments, exactly as in `folded_pipeline`.
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        // An identity fold's own bytes are the raw bytes, so only a mutated
+        // fold has a second lane to scan — and only two lanes can project the
+        // same candidate twice.
+        let mutated = folded.origins.is_some();
+        let mut mapper = None;
+        let mut scan = ValidatorScan::default();
+        let mut report = UnresolvedSpans::new(self, mutated);
+        for (index, rule) in self.rules.iter().enumerate() {
+            if mutated {
+                let mapper = &mut mapper;
+                self.collect_lane_survivors(
+                    rule,
+                    index,
+                    folded.text.as_ref(),
+                    |candidate| {
+                        mapper
+                            .get_or_insert_with(|| FoldedMapper::new(text, &folded))
+                            .map(candidate)
+                    },
+                    text,
+                    &mut scan,
+                    |candidate| report.keep(candidate),
+                );
+            }
+            if report.overflow.is_none() {
+                self.collect_lane_survivors(
+                    rule,
+                    index,
+                    text,
+                    |candidate| *candidate,
+                    text,
+                    &mut scan,
+                    |candidate| report.keep(candidate),
+                );
+            }
+            if report.overflow.is_some() {
+                break;
+            }
+        }
+        match report.overflow {
+            Some(error) => Err(error),
+            None => Ok(report_spans(&self.rules, text, &report.spans)),
+        }
+    }
+
+    /// Run the folded stages once over `text`, returning the stitched result
+    /// and, when `COLLECT`, every resolved span mapped back to INPUT byte
+    /// coordinates.
+    ///
+    /// `COLLECT = false` is [`Self::scrub_folded_masked`], which needs only
+    /// the text: its provenance walk and span buffer are monomorphized away
+    /// rather than merely left empty. `COLLECT = true` is the resolved
+    /// [`Self::find_spans_folded_masked`], so the report and the redaction
+    /// come out of ONE pass and cannot disagree.
+    fn folded_pipeline<'a, const COLLECT: bool>(
         &self,
         text: &'a str,
         mode: fold_impl::Mode,
         fold_fullstop: bool,
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
-    ) -> Result<Cow<'a, str>> {
+    ) -> Result<(Cow<'a, str>, Vec<InputSpan>)> {
         // The fold arguments are checked BEFORE the input cap so an
         // incoherent `fold_fullstop` is always `Refused`, never reported as
         // (or swallowed by the policy as) a limit overflow.
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        let folded =
+        // Stage 0 always folds, even with no rules: `max_chars` and
+        // `fold_fullstop` must fire on a rule-free redactor exactly as they
+        // do on a compiled one.
+        let input_fold =
             fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
                 .map_err(RedactorError::from_fold)?;
+        // A rule-free redactor cannot match, so no stage can splice: the fold
+        // above is the whole scan, and it already enforced the fold arguments.
+        if self.is_empty() {
+            return Ok((Cow::Borrowed(text), Vec::new()));
+        }
+        let mut trail = if COLLECT {
+            Some(SpanTrail::new(text.len()))
+        } else {
+            None
+        };
+        // `None` until a stage replaces something: until then every later
+        // stage would fold the very same bytes, so `input_fold` and `carried`
+        // stay current and the refold — the expensive step — is skipped.
+        let mut spliced: Option<String> = None;
+        let mut carried: Vec<usize> = mask.to_vec();
         let mut fired = 0usize;
-        let (first, mut carried) = self.folded_stage(text, 0, folded, &mut fired, mask)?;
-        let mut current = first.map_or(Cow::Borrowed(text), Cow::Owned);
-        for stage in 1..=3u8 {
-            let (next, next_mask) = {
-                let folded = fold_impl::fold_with_offsets_masked(
-                    current.as_ref(),
-                    mode,
-                    fold_fullstop,
-                    max_chars,
-                    true,
-                    &carried,
-                )
-                .map_err(RedactorError::from_fold)?;
-                self.folded_stage(current.as_ref(), stage, folded, &mut fired, &carried)?
+        for stage in 0..=3u8 {
+            let refold = match &spliced {
+                None => None,
+                Some(current) => Some(
+                    fold_impl::fold_with_offsets_masked(
+                        current,
+                        mode,
+                        fold_fullstop,
+                        max_chars,
+                        true,
+                        &carried,
+                    )
+                    .map_err(RedactorError::from_fold)?,
+                ),
             };
-            if let Some(next) = next {
-                current = Cow::Owned(next);
+            let source = spliced.as_deref().unwrap_or(text);
+            let folded = refold.as_ref().unwrap_or(&input_fold);
+            let spliced_now =
+                self.folded_stage(source, stage, folded, &carried, &mut fired, &mut trail)?;
+            if let Some((next, next_mask)) = spliced_now {
+                spliced = Some(next);
                 carried = next_mask;
             }
         }
-        match current {
-            Cow::Owned(out) if out == text => Ok(Cow::Borrowed(text)),
-            other => Ok(other),
-        }
+        let out = match spliced {
+            Some(out) => Cow::Owned(out),
+            None => Cow::Borrowed(text),
+        };
+        Ok((out, trail.map_or_else(Vec::new, |trail| trail.spans)))
     }
 
-    /// One folded stage. `None` means no surviving candidate, so the caller
-    /// can retain its current borrow; `Some` is the single stage splice. The
-    /// second element is that splice's [`PrintabilityMask`], non-empty only
-    /// when the stage input carried one.
+    /// One folded stage: detect over the folded and raw lanes, resolve, then
+    /// splice. `None` means no surviving candidate, so the caller keeps its
+    /// current text and mask; `Some` is the stage's one splice, with the
+    /// [`PrintabilityMask`] that follows it into the next stage.
     fn folded_stage(
         &self,
         text: &str,
         stage: u8,
-        folded: fold_impl::Folded<'_>,
-        fired: &mut usize,
+        folded: &fold_impl::Folded<'_>,
         mask: PrintabilityMask<'_>,
-    ) -> Result<(Option<String>, Vec<usize>)> {
-        let surviving = self.stage_candidates(text, stage, &folded);
+        fired: &mut usize,
+        trail: &mut Option<SpanTrail>,
+    ) -> Result<Option<(String, Vec<usize>)>> {
+        let surviving = self.stage_candidates(text, stage, folded);
         if surviving.is_empty() {
-            // No splice means the next stage sees the same text AND the same
-            // mask; dropping it here would make a later-stage secret visible
-            // to contains_folded but invisible to this splice.
-            return Ok((None, mask.to_vec()));
+            return Ok(None);
         }
         let resolved = resolve(surviving, &self.rules);
         *fired += resolved.len();
         self.check_spans(*fired)?;
+        // Two different measures per span, never interchangeable: `rendered`
+        // feeds the provenance walk the byte length of the WHOLE resolved
+        // span, while `replaced_windows`/`replacement_chars` feed the carried
+        // mask only the scalar counts of the narrow window `render` replaced.
+        // A frame-preserving replacement (`kv` value-only, `context` target,
+        // `mask_capture`) makes the two differ, and mixing them corrupts every
+        // offset after it.
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
+        let mut rendered_lens: Vec<usize> = if trail.is_some() {
+            Vec::with_capacity(resolved.len())
+        } else {
+            Vec::new()
+        };
         let mut replaced_windows = Vec::new();
         let mut replacement_chars = Vec::new();
         for span in &resolved {
             out.push_str(&text[cursor..span.start]);
             let rendered = out.len();
             let window = self.render(span, text, &mut out);
+            if trail.is_some() {
+                rendered_lens.push(out.len() - rendered);
+            }
             if !mask.is_empty() {
                 replaced_windows.push(window);
                 let rendered_chars = out[rendered..].chars().count();
@@ -2959,12 +3160,15 @@ impl CompiledRedactor {
             cursor = span.end;
         }
         out.push_str(&text[cursor..]);
+        if let Some(trail) = trail {
+            trail.record(&resolved, &rendered_lens);
+        }
         let carried = if mask.is_empty() {
             Vec::new()
         } else {
             carried_mask(text, &replaced_windows, &replacement_chars, mask)
         };
-        Ok((Some(out), carried))
+        Ok(Some((out, carried)))
     }
 
     /// One stage's surviving candidates, in ORIGINAL `text` byte coordinates:
@@ -3009,7 +3213,10 @@ impl CompiledRedactor {
                     },
                     text,
                     &mut scan,
-                    &mut surviving,
+                    |candidate| {
+                        surviving.push(candidate);
+                        Verdict::Keep
+                    },
                 );
             }
             // Raw lane with its own contained-candidate cursor: a later-offset
@@ -3023,20 +3230,24 @@ impl CompiledRedactor {
                 |candidate| *candidate,
                 text,
                 &mut scan,
-                &mut surviving,
+                |candidate| {
+                    surviving.push(candidate);
+                    Verdict::Keep
+                },
             );
         }
         surviving
     }
 
-    /// Collect one rule's survivors from one lane into `out`. `source` is the
-    /// lane's text and `map` translates its candidate spans into `text`'s byte
+    /// Collect one rule's survivors from one lane. `source` is the lane's
+    /// text and `map` translates its candidate spans into `text`'s byte
     /// coordinates, so the allowlist and validator filters read the ORIGINAL
     /// bytes in either lane — the raw lane's candidates are already in those
-    /// coordinates, which is why its map is the identity.
+    /// coordinates, which is why its map is the identity. `survivor` decides
+    /// what to do with each filtered candidate, in source order.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper threading borrowed lane text, coordinate map, validator state, and output buffer"
+        reason = "internal helper threading borrowed lane text, coordinate map, validator state, and output sink"
     )]
     fn collect_lane_survivors(
         &self,
@@ -3046,16 +3257,15 @@ impl CompiledRedactor {
         mut map: impl FnMut(&Candidate) -> Candidate,
         text: &str,
         scan: &mut ValidatorScan,
-        out: &mut Vec<Candidate>,
+        mut survivor: impl FnMut(Candidate) -> Verdict,
     ) {
         let mut covered = 0usize;
         let mut keep = |candidate: &Candidate| {
             let mapped = map(candidate);
-            let verdict = self.filter_uncontained(&mapped, text, scan, &mut covered);
-            if verdict == Verdict::Keep {
-                out.push(mapped);
+            match self.filter_uncontained(&mapped, text, scan, &mut covered) {
+                Verdict::Keep => survivor(mapped),
+                verdict => verdict,
             }
-            verdict
         };
         let _ = rule_candidates(rule, index, source, &self.salt, &mut keep);
     }
@@ -3109,7 +3319,7 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
     ) -> Result<bool> {
-        // See `scrub_folded_body`: the fold arguments win over the input cap.
+        // See `folded_pipeline`: the fold arguments win over the input cap.
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
         let folded =
@@ -3284,6 +3494,15 @@ fn overflow_cow<'a>(replacement: &str, text: &'a str) -> Cow<'a, str> {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(replacement.to_owned())
+    }
+}
+
+/// Keep the `Cow::Borrowed` identity invariant: a scan that reproduced its
+/// input borrows it again instead of owning an equal copy.
+fn borrowed_if_unchanged<'a>(out: Cow<'a, str>, text: &'a str) -> Cow<'a, str> {
+    match out {
+        Cow::Owned(out) if out == text => Cow::Borrowed(text),
+        other => other,
     }
 }
 
@@ -4678,6 +4897,25 @@ fn to_codepoint_spans(text: &str, mut spans: Vec<SpanInfo>) -> Vec<SpanInfo> {
         span.end = chars[index * 2 + 1];
     }
     spans
+}
+
+/// A span report's answer: every INPUT-coordinate span as a codepoint
+/// [`SpanInfo`], ordered by start (a stable pass, so equal starts keep the
+/// order the stages reported them in).
+fn report_spans(rules: &[CompiledRule], text: &str, spans: &[InputSpan]) -> Vec<SpanInfo> {
+    let starts: Vec<usize> = spans.iter().map(|span| span.start).collect();
+    let order = order_by_key(&starts);
+    let spans: Vec<SpanInfo> = order
+        .into_iter()
+        .map(|index| &spans[index])
+        .map(|span| SpanInfo {
+            start: span.start,
+            end: span.end,
+            rule: rules[span.rule].name.clone(),
+            label: rules[span.rule].label.clone(),
+        })
+        .collect();
+    to_codepoint_spans(text, spans)
 }
 
 // --- the key matcher -------------------------------------------------------
@@ -6788,6 +7026,19 @@ mod tests {
                 .expect("folded scan runs"),
             "/v1/ok\n***"
         );
+        // The unresolved report keeps the raw lane's live match even though
+        // the folded lane exempts the fused region.
+        let spans = redactor
+            .find_spans_folded(
+                "/v1/ok\n/var/secret",
+                fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                false,
+                None,
+                false,
+            )
+            .expect("folded scan runs");
+        assert_eq!(geometry(&spans), vec![(7, 18)]);
+        assert_eq!(spans[0].rule, "fs_path");
         #[cfg(feature = "fold")]
         assert_eq!(
             redactor
@@ -7131,6 +7382,13 @@ mod tests {
                 .expect("folded scan runs"),
             "password=x:password＝***"
         );
+        // The rejected outer candidate does not spend the folded value and
+        // hide the valid nested candidate from the unresolved report.
+        let spans = redactor
+            .find_spans_folded(text, fold_impl::Mode::NfkcInvisible, true, None, false)
+            .expect("folded scan runs");
+        assert_eq!(geometry(&spans), vec![(11, 35)]);
+        assert_eq!(spans[0].rule, "card");
     }
 
     #[test]
@@ -7344,6 +7602,16 @@ mod tests {
                 .contains_folded_masked(over, fold_impl::Mode::AsciiPrintable, false, None, &[])
                 .expect_err("over the cap"),
         );
+        expect_limit(
+            redactor
+                .find_spans_folded(over, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect_err("over the cap"),
+        );
+        expect_limit(
+            redactor
+                .find_spans_folded(over, fold_impl::Mode::AsciiPrintable, false, None, false)
+                .expect_err("over the cap"),
+        );
         // The cap is a bound, not a rewrite: the identity holds at the cap.
         assert_eq!(redactor.scrub("abc").expect("within the cap"), "abc");
         assert!(!redactor.contains("abc").expect("within the cap"));
@@ -7422,6 +7690,10 @@ mod tests {
         for error in [
             over.find_spans(text, true).expect_err("spans refuse"),
             over.find_spans(text, false).expect_err("spans refuse"),
+            over.find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect_err("spans refuse"),
+            over.find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, false)
+                .expect_err("spans refuse"),
             over.scrub_report(text).expect_err("reports refuse"),
         ] {
             assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
@@ -7442,9 +7714,34 @@ mod tests {
         for error in [
             budget.find_spans(two, true).expect_err("spans refuse"),
             budget.find_spans(two, false).expect_err("spans refuse"),
+            budget
+                .find_spans_folded(two, fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect_err("spans refuse"),
+            budget
+                .find_spans_folded(two, fold_impl::Mode::AsciiPrintable, false, None, false)
+                .expect_err("spans refuse"),
             budget.scrub_report(two).expect_err("reports refuse"),
         ] {
             assert_eq!(error.kind(), RedactorErrorKind::SpanLimitExceeded);
+        }
+        // The fold budget is the third limit overflow a report must never
+        // turn into a successful fallback, including on a rule-free redactor.
+        let char_budget = CompiledRedactor::compile_with_options(
+            Vec::new(),
+            options(None, LimitPolicy::Redact("***".to_owned())),
+        )
+        .expect("compiles");
+        for resolve_overlaps in [true, false] {
+            let error = char_budget
+                .find_spans_folded(
+                    "abc",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    Some(1),
+                    resolve_overlaps,
+                )
+                .expect_err("char limit refuses");
+            assert_eq!(error.kind(), RedactorErrorKind::CharLimitExceeded);
         }
     }
 
@@ -7541,6 +7838,18 @@ mod tests {
                 .contains_folded(over, fold_impl::Mode::AsciiPrintable, true, None)
                 .expect_err("the refusal is not a limit overflow"),
         ] {
+            assert_eq!(error.kind(), RedactorErrorKind::Refused);
+        }
+        for resolve_overlaps in [true, false] {
+            let error = redacting_over
+                .find_spans_folded(
+                    over,
+                    fold_impl::Mode::AsciiPrintable,
+                    true,
+                    None,
+                    resolve_overlaps,
+                )
+                .expect_err("fold arguments precede the input cap");
             assert_eq!(error.kind(), RedactorErrorKind::Refused);
         }
     }
@@ -7962,6 +8271,13 @@ mod tests {
                 "a lane's own hit hid the other lane's match in {mode:?}"
             );
         }
+        // Each lane also needs its own containment cursor in the unresolved
+        // report: the folded lane's later hit must not contain away the raw
+        // lane's earlier one.
+        let spans = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, false)
+            .expect("folded scan runs");
+        assert_eq!(geometry(&spans), vec![(2, 13), (14, 26)]);
         // The same union where the fold is what reveals the second secret: the
         // renderless mode drops the tab that split it, and the raw lane keeps
         // the first secret that the same drop glued to `x`.
@@ -8251,6 +8567,540 @@ mod tests {
             .expect("runs");
         assert_eq!(out, harmless);
         assert!(matches!(out, Cow::Borrowed(_)));
+    }
+
+    /// A report's codepoint geometry, as `(start, end)` pairs.
+    fn geometry(spans: &[SpanInfo]) -> Vec<(usize, usize)> {
+        spans.iter().map(|span| (span.start, span.end)).collect()
+    }
+
+    /// `text` with every reported codepoint range deleted.
+    fn delete_spans(text: &str, spans: &[SpanInfo]) -> String {
+        text.chars()
+            .enumerate()
+            .filter(|(index, _)| {
+                !spans
+                    .iter()
+                    .any(|span| span.start <= *index && *index < span.end)
+            })
+            .map(|(_, ch)| ch)
+            .collect()
+    }
+
+    #[test]
+    fn folded_span_reports_map_back_to_the_input_geometry_in_every_mode() {
+        // `Drop` so "the rule fired" and "the text changed" coincide.
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk]);
+
+        // Each mode with a scalar only it removes, so the fold is what
+        // reveals the secret. The `ascii_printable` case keeps the tab in the
+        // report because that lane still matches the raw text; every other
+        // case exists only in the folded lane, mapped back over the scalar
+        // the fold dropped. The NFKC rows add fullwidth `ｓｋ－abc12345`, which
+        // is `sk-abc12345` only after NFKC, and whose three-byte scalars make
+        // any byte-for-codepoint confusion visible.
+        #[cfg(feature = "fold")]
+        const NFKC: &[(&str, fold_impl::Mode, (usize, usize))] = &[
+            (
+                "ｓｋ\u{ff0d}abc12345",
+                fold_impl::Mode::NfkcInvisible,
+                (0, 11),
+            ),
+            (
+                "ｓｋ\u{ff0d}abc12345",
+                fold_impl::Mode::NfkcDefaultIgnorable,
+                (0, 11),
+            ),
+            (
+                "ｓｋ\u{ff0d}abc12345",
+                fold_impl::Mode::NfkcRenderless,
+                (0, 11),
+            ),
+        ];
+        #[cfg(not(feature = "fold"))]
+        const NFKC: &[(&str, fold_impl::Mode, (usize, usize))] = &[];
+        let cases: Vec<(&str, fold_impl::Mode, (usize, usize))> = [
+            &[
+                ("x\tsk-abc12345", fold_impl::Mode::AsciiPrintable, (2, 13)),
+                (
+                    "sk-\u{200b}abc12345",
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+                    (0, 12),
+                ),
+                (
+                    "sk-\u{200b}abc12345",
+                    fold_impl::Mode::Strip(fold_impl::StripMode::DefaultIgnorable),
+                    (0, 12),
+                ),
+                (
+                    "sk-\u{00ad}abc12345",
+                    fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+                    (0, 12),
+                ),
+            ][..],
+            NFKC,
+        ]
+        .concat();
+
+        for (text, mode, expected) in cases {
+            for resolve_overlaps in [true, false] {
+                let spans = redactor
+                    .find_spans_folded(text, mode, false, None, resolve_overlaps)
+                    .expect("scan runs");
+                assert_eq!(
+                    geometry(&spans),
+                    vec![expected],
+                    "{text:?} in {mode:?} (resolve_overlaps={resolve_overlaps})"
+                );
+                assert_eq!(spans[0].rule, "sk");
+                // The report IS the redaction: dropping the reported range
+                // reproduces `scrub_folded` byte for byte.
+                assert_eq!(
+                    delete_spans(text, &spans),
+                    redactor
+                        .scrub_folded(text, mode, false, None)
+                        .expect("scan runs")
+                );
+            }
+            assert!(
+                redactor
+                    .contains_folded(text, mode, false, None)
+                    .expect("scan runs"),
+                "{text:?} in {mode:?} must fire"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_folded_spans_keep_overlapping_candidates_and_drop_lane_ties() {
+        // Two rules over the same 15-scalar run, plus a trailing dropped
+        // scalar so both lanes scan. `outer` and `inner` overlap by five
+        // scalars.
+        let mut outer = rule("outer", literal_segments(&["abcdefghij"]));
+        outer.priority = 10;
+        let mut inner = rule("inner", literal_segments(&["fghijklmno"]));
+        inner.priority = 0;
+        let redactor = compile(vec![outer, inner]);
+        let text = "abcdefghijklmno\u{200b}!";
+
+        // Resolved: one fail-closed union, reported once.
+        let resolved = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+            .expect("scan runs");
+        assert_eq!(geometry(&resolved), vec![(0, 16)]);
+
+        // Unresolved: every lane's surviving candidate, in input coordinates.
+        // `(0, 10)` is reported ONCE even though both lanes project it, while
+        // the two `inner` spellings both survive: the folded lane's end covers
+        // the scalar its fold dropped (to the next kept scalar) and the raw
+        // lane's stops at the match, so neither is a duplicate and neither
+        // contains the other away.
+        let unresolved = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, false)
+            .expect("scan runs");
+        assert_eq!(geometry(&unresolved), vec![(0, 10), (5, 16), (5, 15)]);
+        let rules: Vec<&str> = unresolved.iter().map(|span| span.rule.as_str()).collect();
+        assert_eq!(rules, vec!["outer", "inner", "inner"]);
+    }
+
+    #[test]
+    fn unresolved_folded_spans_deduplicate_exact_lane_ties() {
+        // The dropped scalar sits after the match, so both lanes project the
+        // same `(start, end, rule)`: the unresolved report must list the
+        // redaction once, exactly as the resolved one does.
+        // A budget of one also proves the tie is deduplicated BEFORE the
+        // span is charged, rather than merely hidden from the final vector.
+        let redactor = CompiledRedactor::compile(vec![prefix("sk", &["sk-"], 4)], None, Some(1))
+            .expect("specs compile");
+        let text = "sk-abc12345 \u{200b}";
+        for resolve_overlaps in [true, false] {
+            assert_eq!(
+                geometry(
+                    &redactor
+                        .find_spans_folded(
+                            text,
+                            fold_impl::Mode::AsciiPrintable,
+                            false,
+                            None,
+                            resolve_overlaps
+                        )
+                        .expect("scan runs")
+                ),
+                vec![(0, 11)],
+                "resolve_overlaps={resolve_overlaps}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_span_reports_delegate_to_the_raw_report_on_an_identity_fold() {
+        // Printable ASCII folds to itself, so the folded report must agree
+        // with the direct one instead of inventing a second lane.
+        let redactor = compile(vec![
+            prefix("sk", &["sk-"], 4),
+            rule("inner", literal_segments(&["fghijklmno"])),
+        ]);
+        for text in ["x sk-abc12345", "abcdefghijklmno!", "nothing here", ""] {
+            for resolve_overlaps in [true, false] {
+                assert_eq!(
+                    redactor
+                        .find_spans_folded(
+                            text,
+                            fold_impl::Mode::AsciiPrintable,
+                            false,
+                            None,
+                            resolve_overlaps
+                        )
+                        .expect("scan runs"),
+                    redactor
+                        .find_spans(text, resolve_overlaps)
+                        .expect("scan runs"),
+                    "{text:?} (resolve_overlaps={resolve_overlaps})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folded_spans_follow_a_frame_preserving_match_back_to_its_whole_span() {
+        // `context` and `kv` replace only their capture, so the reported span
+        // must still be the whole frame in INPUT coordinates: a map built from
+        // the rendered capture would end the span inside the value (or, for a
+        // longer replacement, past the input).
+        let ctx = compile(vec![context(
+            "pw",
+            &["password"],
+            vec![run(Charset::Token, 1, None)],
+        )]);
+        let text = "password \u{200b}secret1234!";
+        for resolve_overlaps in [true, false] {
+            assert_eq!(
+                geometry(
+                    &ctx.find_spans_folded(
+                        text,
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        None,
+                        resolve_overlaps
+                    )
+                    .expect("scan runs")
+                ),
+                vec![(0, 20)],
+                "resolve_overlaps={resolve_overlaps}"
+            );
+        }
+        assert_eq!(
+            ctx.scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("scan runs"),
+            "password ***!"
+        );
+
+        let kv = compile(vec![quoted_kv(vec![QuoteMode::Single])]);
+        let text = "password='sec\u{200b}ret'";
+        assert_eq!(
+            geometry(
+                &kv.find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                    .expect("scan runs")
+            ),
+            vec![(0, 18)]
+        );
+        assert_eq!(
+            kv.scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("scan runs"),
+            "password='***'"
+        );
+
+        // `mask_capture` replaces only its captured tail, so the report still
+        // covers the `sk-` frame around the replaced window.
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let masked = compile(vec![sk]);
+        let text = "sk-\u{200b}abc12345";
+        assert_eq!(
+            geometry(
+                &masked
+                    .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                    .expect("scan runs")
+            ),
+            vec![(0, 12)]
+        );
+        assert_eq!(
+            masked
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("scan runs"),
+            "sk-***"
+        );
+    }
+
+    #[test]
+    fn folded_spans_stay_exact_when_a_growing_frame_preserving_splice_precedes_a_masked_surrogate()
+    {
+        // Both bookkeeping walks run over the same input: the provenance map
+        // tracks each stage splice in BYTES, and the carried mask tracks the
+        // neutralized surrogate in SCALARS. The stage-0 replacement is longer
+        // than the value it replaces, so the surrogate's index moves, and the
+        // frame (`password=`) around the replaced window survives.
+        let mut password = kv_rule("password", &["password"]);
+        password.replace = Some(Replace::Literal("XXXXXXXXXXXXXXXX".to_owned()));
+        let mut ak = prefix("ak", &["ak-"], 4);
+        ak.stage = 1;
+        let redactor = compile(vec![password, ak]);
+        let text = "password=zzz ak-\u{fffd}abc12345";
+        let mask = [16];
+
+        for resolve_overlaps in [true, false] {
+            assert_eq!(
+                geometry(
+                    &redactor
+                        .find_spans_folded_masked(
+                            text,
+                            RENDERLESS,
+                            false,
+                            None,
+                            resolve_overlaps,
+                            &mask
+                        )
+                        .expect("scan runs")
+                ),
+                vec![(0, 12), (13, 25)],
+                "resolve_overlaps={resolve_overlaps}"
+            );
+        }
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &mask)
+                .expect("scan runs"),
+            "password=XXXXXXXXXXXXXXXX ***"
+        );
+        // Without the mask the surrogate renders as a printable `U+FFFD`, so
+        // the stage-1 rule cannot span it and only the pair is reported.
+        assert_eq!(
+            geometry(
+                &redactor
+                    .find_spans_folded(text, RENDERLESS, false, None, true)
+                    .expect("scan runs")
+            ),
+            vec![(0, 12)]
+        );
+    }
+
+    #[test]
+    fn masked_fold_spans_follow_a_shrinking_stage_splice() {
+        // The stage-0 `Drop` shrinks the text and shifts the surviving
+        // surrogate, so both the stage-1 rule and its report depend on the
+        // carried mask following the splice.
+        let mut zz = prefix("zz", &["zz-"], 4);
+        zz.replace = Some(Replace::Drop);
+        let mut ak = prefix("ak", &["ak-"], 4);
+        ak.stage = 1;
+        let redactor = compile(vec![zz, ak]);
+        let text = "zz-0000 ak-\u{fffd}abc12345";
+        let mask = [11];
+
+        let spans = redactor
+            .find_spans_folded_masked(text, RENDERLESS, false, None, true, &mask)
+            .expect("scan runs");
+        assert_eq!(geometry(&spans), vec![(0, 7), (8, 20)]);
+        let rules: Vec<&str> = spans.iter().map(|span| span.rule.as_str()).collect();
+        assert_eq!(rules, vec!["zz", "ak"]);
+        assert_eq!(
+            redactor
+                .scrub_folded_masked(text, RENDERLESS, false, None, &mask)
+                .expect("scan runs"),
+            " ***"
+        );
+        // The mask is what reveals the stage-1 match, so the unmasked report
+        // stops at the pair the stage-0 rule redacted.
+        assert_eq!(
+            geometry(
+                &redactor
+                    .find_spans_folded(text, RENDERLESS, false, None, true)
+                    .expect("scan runs")
+            ),
+            vec![(0, 7)]
+        );
+    }
+
+    #[test]
+    fn multi_stage_folded_reports_agree_with_the_fire_predicate() {
+        // Stage 0's shorter replacement moves the stage-1 secret, so neither
+        // the report nor the predicate can be answered from the input alone.
+        let mut zz = prefix("zz", &["zz-"], 4);
+        zz.replace = Some(Replace::Literal("<zz>".to_owned()));
+        let mut ak = prefix("ak", &["ak-"], 4);
+        ak.stage = 1;
+        let redactor = compile(vec![zz, ak]);
+        let mode = fold_impl::Mode::AsciiPrintable;
+
+        let found = "zz-0000 ak-abc12345";
+        let spans = redactor
+            .find_spans_folded(found, mode, false, None, true)
+            .expect("scan runs");
+        assert_eq!(geometry(&spans), vec![(0, 7), (8, 19)]);
+        let rules: Vec<&str> = spans.iter().map(|span| span.rule.as_str()).collect();
+        assert_eq!(rules, vec!["zz", "ak"]);
+        assert_eq!(
+            redactor
+                .scrub_folded(found, mode, false, None)
+                .expect("scan runs"),
+            "<zz> ***"
+        );
+        assert!(
+            redactor
+                .contains_folded(found, mode, false, None)
+                .expect("scan runs")
+        );
+
+        // Text the stage-1 rule cannot reach answers an empty report and no
+        // fire, so the agreement above is not vacuous.
+        for quiet in ["ak-ab", "nothing here", ""] {
+            assert!(
+                redactor
+                    .find_spans_folded(quiet, mode, false, None, true)
+                    .expect("scan runs")
+                    .is_empty(),
+                "{quiet:?}"
+            );
+            assert!(
+                !redactor
+                    .contains_folded(quiet, mode, false, None)
+                    .expect("scan runs"),
+                "{quiet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_span_reports_survive_a_later_match_across_a_replacement_boundary() {
+        // Stage 0 is visible only after dropping the zero-width scalar. Its
+        // growing replacement is then part of a larger stage-1 match, so the
+        // second report must compose the fold map with the splice map rather
+        // than returning stage-text coordinates.
+        let mut first = rule("first", literal_segments(&["secret"]));
+        first.replace = Some(Replace::Literal("<redacted>".to_owned()));
+        let mut second = rule("second", literal_segments(&["<redacted> after"]));
+        second.stage = 1;
+        second.replace = Some(Replace::Drop);
+        let redactor = compile(vec![first, second]);
+        let text = "before se\u{200b}cret after tail";
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Minimal);
+
+        assert!(
+            redactor
+                .find_spans(text, true)
+                .expect("raw scan runs")
+                .is_empty()
+        );
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("folded scan runs");
+        assert_eq!(geometry(&spans), vec![(7, 14), (7, 20)]);
+        let rules: Vec<&str> = spans.iter().map(|span| span.rule.as_str()).collect();
+        assert_eq!(rules, vec!["first", "second"]);
+        assert_eq!(
+            redactor
+                .scrub_folded(text, mode, false, None)
+                .expect("folded scan runs"),
+            "before  tail"
+        );
+    }
+
+    #[test]
+    fn folded_span_reports_enforce_the_fold_arguments_on_an_empty_redactor() {
+        // A rule-free redactor is still a fold: `max_chars` and the
+        // `fold_fullstop` argument must fire exactly as on a compiled one,
+        // and the argument refusal wins over every limit.
+        let empty = compile(Vec::new());
+        for resolve_overlaps in [true, false] {
+            let tight = empty
+                .find_spans_folded(
+                    "abc",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    Some(1),
+                    resolve_overlaps,
+                )
+                .expect_err("max_chars refuses");
+            assert_eq!(tight.kind(), RedactorErrorKind::CharLimitExceeded);
+            let fullstop = empty
+                .find_spans_folded(
+                    "abc",
+                    fold_impl::Mode::AsciiPrintable,
+                    true,
+                    Some(1),
+                    resolve_overlaps,
+                )
+                .expect_err("fold_fullstop refuses");
+            assert_eq!(fullstop.kind(), RedactorErrorKind::Refused);
+        }
+        // No limit at all, and no rule to fire: an empty report.
+        assert!(
+            empty
+                .find_spans_folded("abc", fold_impl::Mode::AsciiPrintable, false, None, true)
+                .expect("scan runs")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_growing_stage_splice_past_max_chars_refuses_the_resolved_report() {
+        // The stage-0 replacement is longer than the input, so the next
+        // stage's fold runs past `max_chars`. The unresolved report folds the
+        // input ONCE and replays no splice, so its budget still fits.
+        let mut zz = prefix("zz", &["zz-"], 4);
+        zz.replace = Some(Replace::Literal("XXXXXXXXXXXXXXXX".to_owned()));
+        let redactor = compile(vec![zz]);
+        let over = redactor
+            .find_spans_folded(
+                "zz-abcd",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                Some(14),
+                true,
+            )
+            .expect_err("the spliced buffer is past max_chars");
+        assert_eq!(over.kind(), RedactorErrorKind::CharLimitExceeded);
+        assert_eq!(
+            geometry(
+                &redactor
+                    .find_spans_folded(
+                        "zz-abcd",
+                        fold_impl::Mode::AsciiPrintable,
+                        false,
+                        Some(14),
+                        false
+                    )
+                    .expect("one fold fits")
+            ),
+            vec![(0, 7)]
+        );
+    }
+
+    #[test]
+    fn the_span_budget_charges_resolved_unions_once_and_aborts_unresolved_floods() {
+        let mut outer = rule("outer", literal_segments(&["abcdefghij"]));
+        outer.priority = 10;
+        let mut inner = rule("inner", literal_segments(&["fghijklmno"]));
+        inner.priority = 0;
+        let redactor =
+            CompiledRedactor::compile(vec![outer, inner], None, Some(1)).expect("specs compile");
+        let text = "abcdefghijklmno\u{200b}!";
+        // One resolved union fits the budget of one.
+        assert_eq!(
+            geometry(
+                &redactor
+                    .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, true)
+                    .expect("one span fits")
+            ),
+            vec![(0, 16)]
+        );
+        // The unresolved flood is past it before the second rule is done.
+        let over = redactor
+            .find_spans_folded(text, fold_impl::Mode::AsciiPrintable, false, None, false)
+            .expect_err("three spans exceed the budget");
+        assert_eq!(over.kind(), RedactorErrorKind::SpanLimitExceeded);
     }
 
     /// Naive unmemoized reference for `Seg::Delimited::match_end`, used to
