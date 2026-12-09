@@ -3257,6 +3257,16 @@ def _consumer_redactor() -> tors.CompiledRedactor:
     )
 
 
+def _folded_span_report(redactor: tors.CompiledRedactor, corpus: str) -> object:
+    """A fire-free folded span report: the GIL-held residue is the argument
+    borrow alone, so the cells' bands isolate the detached fold and scan.
+    Asserting emptiness keeps a future corpus that starts matching from
+    silently turning this cell into a marshalling-band cell."""
+    spans = redactor.find_spans_folded(corpus, mode="ascii_printable")
+    assert spans == []
+    return spans
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_compiled_redactor_scrub_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
@@ -3308,6 +3318,30 @@ def test_compiled_redactor_scrub_folded_in_a_thread_keeps_the_event_loop_at_hear
             lambda: asyncio.to_thread(
                 redactor.scrub_folded, corpus, mode="ascii_printable"
             )
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The span report of that same fold-then-detect pass: ``find_spans_folded``
+    folds the whole text, scans both lanes, maps folded candidates back, and
+    resolves the overlaps -- all inside its single ``py.detach``. The corpus
+    is the non-identity fold shape with nothing for the consumer rules to
+    match, so the O(spans) dict marshalling that a span report otherwise pays
+    with the GIL held is absent here and the detached pass dominates.
+
+    Measured on the dev box (ambient load ~4, 6 samples): worst gaps 12.1ms of
+    65-67ms walls (ratio 0.18-0.19), the shared ratio budget holds with ~1.6x
+    margin and the 100ms ceiling ~8x over the worst gap. A lost detach pins
+    the whole ~66ms fold and scan as one gap at ratio ~1.0."""
+    redactor = _consumer_redactor()
+    corpus = _fold_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(_folded_span_report, redactor, corpus)
         )
     )
 

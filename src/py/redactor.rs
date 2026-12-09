@@ -8,9 +8,18 @@
 //! method releases the GIL for the whole pass: `scrub`'s residue is the
 //! argument borrow plus the O(output) marshalling (and the original
 //! `PyString` back on the identity lane), `contains`'s is a single `bool`,
-//! `find_spans`/`scrub_report` marshal O(spans) small dicts, and
-//! `scrub_folded` marshals one string (the fold itself runs detached,
-//! `fold_impl`) while `contains_folded`'s answer is a single `bool`.
+//! `find_spans`/`find_spans_folded`/`scrub_report` marshal O(spans) small
+//! dicts, and `scrub_folded` marshals one string (the fold itself runs
+//! detached, `fold_impl`) while `contains_folded`'s answer is a single
+//! `bool`.
+//!
+//! Every scan method answers an input past the compiled `max_input_chars`
+//! from the `str`'s code-point length alone, before the surrogate-safe borrow
+//! could allocate a neutralized UTF-8 copy of it; only a replacement long
+//! enough to reproduce the input falls through to the core, whose cap then
+//! bounds that borrow to the replacement's own length. Folded methods parse
+//! their fold options first, so an incoherent option is refused rather than
+//! answered as an overflow.
 //!
 //! Text arguments route through the shared surrogate-safe boundary
 //! (`src/py/_borrow.rs`), so every method is total over Python `str` values
@@ -39,9 +48,9 @@ use crate::py::_borrow::{
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
-    CompiledRedactor as CoreRedactor, KeyMatch, KeyMatcherOptions, KeyMode, MAX_RULES,
-    MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec,
-    RuleSpecKind, Seg, Validator,
+    CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyMatch, KeyMatcherOptions,
+    KeyMode, LimitPolicy, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError,
+    RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 fn value_error(py: Python<'_>, err: RedactorError) -> PyErr {
@@ -619,21 +628,51 @@ pub struct CompiledRedactor {
 #[pymethods]
 impl CompiledRedactor {
     /// `tors.CompiledRedactor(rules, *, default_replace=None, salt=None,
-    /// max_spans=None)`: compile the rule sequence once. `default_replace`
-    /// is the replacement for rules that carry no `replace` field (`None`
-    /// means the `"***"` literal). `salt=None` salts every `Token`
-    /// replacement with `tors.CompiledRedactor`'s frozen default tag;
-    /// `salt=""` selects unsalted digests.
+    /// max_spans=None, max_input_chars=None, on_limit_exceeded="throw",
+    /// overflow_replacement=None)`: compile the rule sequence once.
+    /// `default_replace` is the replacement for rules that carry no `replace`
+    /// field (`None` means the `"***"` literal). `salt=None` salts every
+    /// `Token` replacement with `tors.CompiledRedactor`'s frozen default tag;
+    /// `salt=""` selects unsalted digests. `max_input_chars` caps the Unicode
+    /// scalar values one scan accepts, and `on_limit_exceeded` selects what a
+    /// scan past a limit answers: `"throw"` refuses, `"redact"` answers
+    /// fail-closed with `overflow_replacement` (default `"***"`, never
+    /// derived from `default_replace`). A replacement configured under
+    /// `"throw"` is refused: the combination has no meaning, so it neither
+    /// silently throws away the replacement nor silently switches policy.
     #[new]
-    #[pyo3(signature = (rules, *, default_replace = None, salt = None, max_spans = None))]
+    #[pyo3(signature = (rules, *, default_replace = None, salt = None, max_spans = None, max_input_chars = None, on_limit_exceeded = "throw", overflow_replacement = None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pyo3 constructor requires flat Rust parameters matching the Python signature"
+    )]
     fn new(
         py: Python<'_>,
         rules: &Bound<'_, PyAny>,
         default_replace: Option<Bound<'_, PyAny>>,
         salt: Option<&str>,
         max_spans: Option<Bound<'_, PyAny>>,
+        max_input_chars: Option<Bound<'_, PyAny>>,
+        on_limit_exceeded: &str,
+        overflow_replacement: Option<&str>,
     ) -> PyResult<Self> {
         let max_spans = extract_optional_usize(max_spans, "max_spans", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
+        // This option's contract classifies `bool` as a refused value, unlike
+        // the shared integer extractor's ordinary wrong-type `TypeError`.
+        if max_input_chars
+            .as_ref()
+            .is_some_and(|value| value.is_instance_of::<PyBool>())
+        {
+            return Err(with_refused_kind(
+                py,
+                PyValueError::new_err("max_input_chars must be an int, not bool"),
+            ));
+        }
+        let max_input_chars =
+            extract_optional_usize(max_input_chars, "max_input_chars", UsizeFloor::NonNegative)
+                .map_err(|err| with_refused_kind(py, err))?;
+        let limit_policy = parse_limit_policy(on_limit_exceeded, overflow_replacement)
             .map_err(|err| with_refused_kind(py, err))?;
         let default_replace = match default_replace {
             None => Replace::Literal("***".to_owned()),
@@ -641,9 +680,14 @@ impl CompiledRedactor {
         };
         let specs =
             parse_rules(rules, &default_replace).map_err(|err| with_refused_kind(py, err))?;
-        let salt = salt.map(str::to_owned);
+        let options = CompiledRedactorOptions {
+            salt: salt.map(str::to_owned),
+            max_spans,
+            max_input_chars,
+            limit_policy,
+        };
         let core = py
-            .detach(|| CoreRedactor::compile(specs, salt, max_spans))
+            .detach(|| CoreRedactor::compile_with_options(specs, options))
             .map_err(|err| value_error(py, err))?;
         Ok(Self {
             core: Arc::new(core),
@@ -666,6 +710,9 @@ impl CompiledRedactor {
     /// boundary, so the scan is total over every Python `str` and the output
     /// is always valid UTF-8 (never the surrogate-bearing argument).
     fn scrub(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
+        if let Some(out) = self.scrub_overflow(py, &text)? {
+            return Ok(out);
+        }
         detached_try_transform_surrogate_safe(
             py,
             text,
@@ -676,6 +723,9 @@ impl CompiledRedactor {
 
     /// `contains(text)`: does any rule fire?
     fn contains(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<bool> {
+        if let Some(answer) = self.contains_overflow(py, &text)? {
+            return Ok(answer);
+        }
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| self.core.contains(view.text()))
             .map_err(|err| value_error(py, err))
@@ -692,19 +742,18 @@ impl CompiledRedactor {
         text: Bound<'_, PyString>,
         resolve_overlaps: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        self.refuse_overflow(py, &text)?;
         let view = borrow_str_surrogate_safe(&text)?;
         let spans = py
             .detach(|| self.core.find_spans(view.text(), resolve_overlaps))
             .map_err(|err| value_error(py, err))?;
-        spans
-            .into_iter()
-            .map(|span| render_span(py, span))
-            .collect()
+        render_spans(py, spans)
     }
 
     /// `scrub_report(text)`: `{"text", "counts", "spans"}`, byte-identical
     /// to `scrub(text)` plus the per-rule counts and the spans.
     fn scrub_report(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
+        self.refuse_overflow(py, &text)?;
         let view = borrow_str_surrogate_safe(&text)?;
         let report = py
             .detach(|| self.core.scrub_report(view.text()))
@@ -716,12 +765,7 @@ impl CompiledRedactor {
             counts.set_item(name, count)?;
         }
         out.set_item("counts", counts)?;
-        let spans: Vec<Py<PyAny>> = report
-            .spans
-            .into_iter()
-            .map(|span| render_span(py, span))
-            .collect::<PyResult<Vec<_>>>()?;
-        out.set_item("spans", PyList::new(py, spans)?)?;
+        out.set_item("spans", PyList::new(py, render_spans(py, report.spans)?)?)?;
         Ok(out.into_any().unbind())
     }
 
@@ -744,6 +788,9 @@ impl CompiledRedactor {
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
         let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
+        if let Some(out) = self.scrub_overflow(py, &text)? {
+            return Ok(out);
+        }
         detached_try_transform_surrogate_safe(
             py,
             text,
@@ -772,6 +819,9 @@ impl CompiledRedactor {
             fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
         let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
+        if let Some(answer) = self.contains_overflow(py, &text)? {
+            return Ok(answer);
+        }
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| {
             self.core.contains_folded_masked(
@@ -784,12 +834,122 @@ impl CompiledRedactor {
         })
         .map_err(|err| value_error(py, err))
     }
+
+    /// `find_spans_folded(text, *, mode="nfkc_invisible", fold_fullstop=None,
+    /// max_chars=None, resolve_overlaps=True)`: the spans `scrub_folded`
+    /// replaces, as `find_spans`-shaped dicts in argument character indices.
+    /// With `resolve_overlaps=False` every lane's surviving candidates are
+    /// reported instead of the resolved unions.
+    #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None, resolve_overlaps = true))]
+    fn find_spans_folded(
+        &self,
+        py: Python<'_>,
+        text: Bound<'_, PyString>,
+        mode: &str,
+        fold_fullstop: Option<bool>,
+        max_chars: Option<Bound<'_, PyAny>>,
+        resolve_overlaps: bool,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let (mode, fold_fullstop) =
+            fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
+        self.refuse_overflow(py, &text)?;
+        let view = borrow_str_surrogate_safe(&text)?;
+        let spans = py
+            .detach(|| {
+                self.core.find_spans_folded_masked(
+                    view.text(),
+                    mode,
+                    fold_fullstop,
+                    max_chars,
+                    resolve_overlaps,
+                    view.nonprintable(),
+                )
+            })
+            .map_err(|err| value_error(py, err))?;
+        render_spans(py, spans)
+    }
+}
+
+/// The pre-borrow input cap, and the fail-closed answer to it, shared by
+/// every scan method: an oversized text is answered from its code-point count
+/// alone, so no UTF-8 copy of it is ever materialized.
+impl CompiledRedactor {
+    /// The compiled `max_input_chars` when `text` reaches past it.
+    ///
+    /// `code_point_len` is the `str`'s own code-point count — the Unicode
+    /// scalar values the core counts, with lone surrogates 1:1 and astral
+    /// scalars 1 — read without touching the UTF-8 buffer and without
+    /// dispatching a `str` subclass's `__len__`.
+    fn over_input_cap(&self, text: &Bound<'_, PyString>) -> PyResult<Option<usize>> {
+        let Some(max) = self.core.max_input_chars() else {
+            return Ok(None);
+        };
+        Ok((text.code_point_len()? > max).then_some(max))
+    }
+
+    /// What a scrubbed scan answers for an input past `max_input_chars`:
+    /// `None` when the core must still scan, the output object otherwise.
+    ///
+    /// Under the redact policy the answer is the compiled replacement. When
+    /// that replacement's scalar count ties the input's it could reproduce
+    /// the input, and only the core can see the text, so the scan falls
+    /// through to it — a bounded borrow, because the compiled spec caps the
+    /// replacement at 64 KiB, and a surrogate-bearing input still never comes
+    /// back as the argument.
+    fn scrub_overflow(
+        &self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let Some(max) = self.over_input_cap(text)? else {
+            return Ok(None);
+        };
+        let Some(replacement) = self.core.overflow_replacement() else {
+            return Err(value_error(py, RedactorError::input_limit_exceeded(max)));
+        };
+        if replacement.chars().count() == text.code_point_len()? {
+            return Ok(None);
+        }
+        Ok(Some(replacement.into_pyobject(py)?.into_any().unbind()))
+    }
+
+    /// What the fire predicate answers for an input past `max_input_chars`:
+    /// `None` when the core must still scan. Under the redact policy an input
+    /// the scan cannot examine answers `true` (fail closed, exactly as the
+    /// core's policy does); under the throw policy it refuses.
+    fn contains_overflow(
+        &self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> PyResult<Option<bool>> {
+        let Some(max) = self.over_input_cap(text)? else {
+            return Ok(None);
+        };
+        if self.core.overflow_replacement().is_some() {
+            return Ok(Some(true));
+        }
+        Err(value_error(py, RedactorError::input_limit_exceeded(max)))
+    }
+
+    /// Refuse an input past `max_input_chars` for a span report: a report can
+    /// never be fabricated from a text it did not scan, so it refuses
+    /// whatever the overflow policy.
+    fn refuse_overflow(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<()> {
+        match self.over_input_cap(text)? {
+            Some(max) => Err(value_error(py, RedactorError::input_limit_exceeded(max))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The `mode`/`fold_fullstop` pair a folded scan runs under: `None`
-/// `fold_fullstop` means the mode's own default, and an unknown mode refuses
-/// with the fold surface's name list. Both folded entry points parse through
-/// here so their signatures and refusals cannot drift apart.
+/// `fold_fullstop` means the mode's own default, and an unknown mode or a
+/// `fold_fullstop` the mode cannot honour refuses with the fold surface's own
+/// vocabulary. Every folded entry point parses through here before its input
+/// cap, so an incoherent option is never answered as (or swallowed by the
+/// policy as) an overflow.
 fn fold_options(mode: &str, fold_fullstop: Option<bool>) -> PyResult<(fold_impl::Mode, bool)> {
     let parsed = fold_impl::Mode::from_name(mode).ok_or_else(|| {
         PyValueError::new_err(format!(
@@ -797,10 +957,46 @@ fn fold_options(mode: &str, fold_fullstop: Option<bool>) -> PyResult<(fold_impl:
             quoted_names(fold_impl::MODE_NAMES)
         ))
     })?;
-    Ok((
-        parsed,
-        fold_fullstop.unwrap_or_else(|| parsed.folds_fullstop()),
-    ))
+    let fold_fullstop = fold_fullstop.unwrap_or_else(|| parsed.folds_fullstop());
+    fold_impl::check_fold_options(parsed, fold_fullstop)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok((parsed, fold_fullstop))
+}
+
+/// The `on_limit_exceeded`/`overflow_replacement` pair as the core's
+/// fail-closed policy. The core's `LimitPolicy` makes "throw, but with a
+/// replacement configured" unrepresentable, so that combination is refused
+/// here rather than silently dropping either half; `"redact"` defaults to the
+/// `"***"` literal, never to a rule's own replacement, because an unread
+/// input says nothing about which rules would have matched.
+fn parse_limit_policy(
+    on_limit_exceeded: &str,
+    overflow_replacement: Option<&str>,
+) -> PyResult<LimitPolicy> {
+    match on_limit_exceeded {
+        "throw" => match overflow_replacement {
+            None => Ok(LimitPolicy::Throw),
+            Some(_) => Err(PyValueError::new_err(
+                "overflow_replacement requires on_limit_exceeded='redact'",
+            )),
+        },
+        "redact" => Ok(LimitPolicy::Redact(
+            overflow_replacement.unwrap_or("***").to_owned(),
+        )),
+        other => Err(PyValueError::new_err(format!(
+            "on_limit_exceeded must be 'throw' or 'redact', not {other:?}"
+        ))),
+    }
+}
+
+fn render_spans(
+    py: Python<'_>,
+    spans: impl IntoIterator<Item = redactor_impl::SpanInfo>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    spans
+        .into_iter()
+        .map(|span| render_span(py, span))
+        .collect()
 }
 
 fn render_span(py: Python<'_>, span: redactor_impl::SpanInfo) -> PyResult<Py<PyAny>> {

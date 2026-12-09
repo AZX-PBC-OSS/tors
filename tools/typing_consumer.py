@@ -489,6 +489,39 @@ di_folded: tors.FoldedText = tors.fold_with_offsets("sk-\u206312345678\n", mode=
 assert di_folded.text == "sk-12345678\n"
 assert redactor.scrub_folded("sk-\u206312345678", mode=di_mode) == "***"
 assert redactor.contains_folded("sk-\u206312345678", mode=di_mode) is True
+folded_spans: list[tors.RedactorSpan] = redactor.find_spans_folded(
+    "sk-123\u200b45678", mode="ascii_printable", fold_fullstop=None, max_chars=None
+)
+assert [span["rule"] for span in folded_spans] == ["hold_token"]
+folded_span: tors.RedactorSpan = folded_spans[0]
+assert "sk-123\u200b45678"[folded_span["start"] : folded_span["end"]] == "sk-123\u200b45678"
+unresolved_folded_spans: list[tors.RedactorSpan] = redactor.find_spans_folded(
+    "sk-123\u200b45678",
+    mode="ascii_printable",
+    max_chars=None,
+    resolve_overlaps=False,
+)
+assert len(unresolved_folded_spans) == 1
+
+# The bounded, fail-closed configuration: an input past `max_input_chars`
+# scans nothing, so a scrubbed output is the overflow replacement while the
+# fire predicate answers closed and the span reports still refuse.
+limited_redactor: tors.CompiledRedactor = tors.CompiledRedactor(
+    [tors.Rule.prefix("hold_token", ["sk-"], min_tail=4)],
+    max_input_chars=12,
+    on_limit_exceeded="redact",
+    overflow_replacement="[overflow]",
+)
+assert limited_redactor.scrub("sk-" + "a" * 16) == "[overflow]"
+assert limited_redactor.scrub_folded("sk-" + "a" * 16) == "[overflow]"
+assert limited_redactor.contains("sk-" + "a" * 16) is True
+assert limited_redactor.contains_folded("sk-" + "a" * 16) is True
+try:
+    limited_redactor.find_spans_folded("sk-" + "a" * 16)
+except ValueError as overflow_error:
+    assert getattr(overflow_error, "kind", None) == "input_limit_exceeded"
+else:
+    raise AssertionError("a span report past max_input_chars must refuse")
 
 
 async def _consume_fold_aio() -> str:

@@ -207,7 +207,10 @@ impl RedactorError {
         }
     }
 
-    fn input_limit_exceeded(max: usize) -> Self {
+    /// The refusal for a text past `max_input_chars`. The Python boundary's
+    /// pre-borrow guard builds the same one from a `str`'s code-point length,
+    /// so both paths report one kind and one message.
+    pub(crate) fn input_limit_exceeded(max: usize) -> Self {
         Self {
             kind: RedactorErrorKind::InputLimitExceeded,
             message: format!("max_input_chars exceeded: more than {max} characters"),

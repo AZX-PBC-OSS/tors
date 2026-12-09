@@ -233,6 +233,19 @@ class TestFoldedRedaction:
         assert redactor.scrub_folded(text, mode=mode) == "***"
 
     @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_folded_span_reports_index_the_argument(self, mode: str, surrogate: str) -> None:
+        # The match exists only in the folded lane, over the 1:1-neutralized
+        # copy, so the report must land it on the argument's own span.
+        redactor = _redactor()
+        text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
+        (span,) = redactor.find_spans_folded(text, mode=mode)
+        assert text[span["start"] : span["end"]] == text
+        assert redactor.scrub_folded(text, mode=mode) == "***"
+        (unresolved,) = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
+        assert (unresolved["start"], unresolved["end"]) == (span["start"], span["end"])
+
+    @pytest.mark.parametrize("mode", _MODES)
     def test_a_free_standing_secret_survives_the_surrogates_removal(self, mode: str) -> None:
         # Dropping the neutralized surrogate glues `x` onto the key, which is
         # exactly the boundary the raw scan still sees. Folding must not hide a

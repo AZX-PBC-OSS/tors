@@ -2262,20 +2262,27 @@ def test_contains_folded_answers_the_folded_fire_predicate() -> None:
     assert redactor.contains_folded("x y") is False
 
 
-def test_contains_folded_refuses_bad_fold_arguments() -> None:
+def test_folded_scan_entry_points_share_the_fold_argument_contract() -> None:
     redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=4)])
-    # The refusal type and text are `scrub_folded`'s, not merely the same
-    # exception family: both public entry points share one argument contract.
-    for text, kwargs in [
-        ("x", {"mode": "nope"}),
-        ("x", {"mode": "ascii_printable", "fold_fullstop": True}),
-        ("sk-abc12345", {"max_chars": 4}),
+    entry_points = [
+        redactor.scrub_folded,
+        redactor.contains_folded,
+        redactor.find_spans_folded,
+    ]
+    # The refusal type and text are shared, not merely the same exception
+    # family: every public folded entry point observes one argument contract.
+    for text, kwargs, kind in [
+        ("x", {"mode": "nope"}, "refused"),
+        ("x", {"mode": "ascii_printable", "fold_fullstop": True}, "refused"),
+        ("sk-abc12345", {"max_chars": 4}, "char_limit_exceeded"),
     ]:
-        with pytest.raises(ValueError) as scrub_error:
-            redactor.scrub_folded(text, **kwargs)
-        with pytest.raises(ValueError) as contains_error:
-            redactor.contains_folded(text, **kwargs)
-        assert str(contains_error.value) == str(scrub_error.value)
+        messages = []
+        for entry_point in entry_points:
+            with pytest.raises(ValueError) as error:
+                entry_point(text, **kwargs)
+            messages.append(str(error.value))
+            assert getattr(error.value, "kind", None) == kind, (kwargs, kind)
+        assert len(set(messages)) == 1, (text, kwargs, messages)
 
 
 def test_contains_folded_nfkc_renderless_reveals_renderless_and_turkish_evasions() -> None:
@@ -2656,6 +2663,111 @@ def test_folded_kv_capture_preserves_the_original_quoted_frame() -> None:
     assert redactor.scrub_folded(text, mode="ascii_printable") == "password='***'"
 
 
+def _splice(text: str, spans: list[tors.RedactorSpan], replacement: str = "***") -> str:
+    """An independent reference splice: every span replaced in place."""
+    out: list[str] = []
+    cursor = 0
+    for span in spans:
+        out.append(text[cursor : span["start"]])
+        out.append(replacement)
+        cursor = span["end"]
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def test_find_spans_folded_reports_the_spans_scrub_folded_replaces() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=4)])
+    # The raw lane cannot span the zero-width space; the folded lane can, and
+    # its span covers the evasive source scalar the fold dropped.
+    evasive = "sk-\u200babc12345"
+    assert redactor.contains(evasive) is False
+    assert redactor.find_spans_folded(evasive, mode="ascii_printable") == [
+        {"start": 0, "end": len(evasive), "rule": "sk", "label": "sk"}
+    ]
+    assert redactor.scrub_folded(evasive, mode="ascii_printable") == "***"
+    # An identity fold reports exactly what the raw report does.
+    raw = "x sk-abc12345"
+    assert redactor.find_spans_folded(raw, mode="ascii_printable") == redactor.find_spans(raw)
+    assert redactor.find_spans_folded(raw, mode="ascii_printable") == [
+        {"start": 2, "end": 13, "rule": "sk", "label": "sk"}
+    ]
+
+
+def test_find_spans_folded_reports_resolved_unions_and_unresolved_candidates() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.segment(
+                "outer",
+                [tors.Seg.literal("abcdefghij")],
+                left_boundary="none",
+                right_boundary="none",
+                priority=10,
+            ),
+            tors.Rule.segment(
+                "inner",
+                [tors.Seg.literal("fghijklmno")],
+                left_boundary="none",
+                right_boundary="none",
+            ),
+        ]
+    )
+    text = "abcdefghijklmno\u200b!"
+    # Resolved: the fail-closed union, reported once under the winning rule.
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 16, "rule": "outer", "label": "outer"}
+    ]
+    # Unresolved: every lane's surviving candidate, in input coordinates. The
+    # shared `(0, 10)` is reported once (both lanes project it), while the
+    # two `inner` spellings both survive: the folded lane's span covers the
+    # scalar its fold dropped, so neither is a duplicate of the raw one.
+    assert redactor.find_spans_folded(text, mode="ascii_printable", resolve_overlaps=False) == [
+        {"start": 0, "end": 10, "rule": "outer", "label": "outer"},
+        {"start": 5, "end": 16, "rule": "inner", "label": "inner"},
+        {"start": 5, "end": 15, "rule": "inner", "label": "inner"},
+    ]
+
+
+@pytest.mark.parametrize("mode", _FOLD_MODES)
+def test_find_spans_folded_agrees_with_scrub_folded(mode: str) -> None:
+    """The report is the splice's own spans: replacing every reported span
+    with the rule's replacement reproduces ``scrub_folded``'s output, and a
+    report is non-empty exactly when the folded scans fire."""
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, replace=tors.Replace.literal("***"))]
+    )
+    for text in [
+        "sk-abc12345 and sk-def67890",
+        "sk-\u200babc12345 tail",
+        "ｓｋ－abc12345",
+        "sk-ab\u0130cdef",
+        "nothing \u200bhere",
+        "",
+    ]:
+        spans = redactor.find_spans_folded(text, mode=mode)
+        assert bool(spans) is redactor.contains_folded(text, mode=mode), (mode, text)
+        assert _splice(text, spans) == redactor.scrub_folded(text, mode=mode), (mode, text)
+        for span in spans:
+            assert 0 <= span["start"] < span["end"] <= len(text), (mode, text)
+            assert (span["rule"], span["label"]) == ("sk", "sk"), (mode, text)
+
+
+def test_find_spans_folded_defaults_to_the_nfkc_invisible_mode() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4, tail_charset="token_dot")]
+    )
+    fullwidth = "ｓｋ－abc12345"
+    assert redactor.find_spans_folded(fullwidth) == [
+        {"start": 0, "end": len(fullwidth), "rule": "sk", "label": "sk"}
+    ]
+    assert redactor.find_spans_folded(fullwidth, mode="ascii_printable") == []
+    # `fold_fullstop` follows the mode's own default unless it is given.
+    fullstop = "sk-ab。cdef"
+    assert redactor.find_spans_folded(fullstop) == [
+        {"start": 0, "end": len(fullstop), "rule": "sk", "label": "sk"}
+    ]
+    assert redactor.find_spans_folded(fullstop, fold_fullstop=False) == []
+
+
 # --- fail-closed invariants ------------------------------------------------
 
 
@@ -2979,12 +3091,238 @@ def test_max_spans_raises_instead_of_truncating() -> None:
     folded_two = "sk-ab\u200bc12345 and sk-de\u200bf67890"
     with pytest.raises(ValueError, match="max_spans"):
         redactor.scrub_folded(folded_two, mode="ascii_printable")
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.find_spans_folded(folded_two, mode="ascii_printable")
+    with pytest.raises(ValueError, match="max_spans"):
+        redactor.find_spans_folded(folded_two, mode="ascii_printable", resolve_overlaps=False)
     # A raw-only secret and a fold-only one are two resolved spans, so the
     # budget refuses rather than silently dropping the one the union exposed.
     with pytest.raises(ValueError, match="max_spans"):
         redactor.scrub_folded("sk-abc12345 sk-\u200bdef67890", mode="ascii_printable")
     # The one secret both scans find is one span, charged once.
     assert redactor.scrub_folded("sk-abc12345\u200b", mode="ascii_printable") == "***"
+
+
+# --- input limits and the overflow policy ----------------------------------
+
+
+def test_max_input_chars_counts_unicode_scalars() -> None:
+    # A rule-free redactor is still an input: the cap cannot depend on rules.
+    redactor = tors.CompiledRedactor([], max_input_chars=3)
+    for text in ["abc", "ééé", "\U0001f600\U0001f600\U0001f600", "\ud800\ud800\ud800"]:
+        assert redactor.contains(text) is False, text
+        assert len(redactor.scrub(text)) == len(text), text
+    for text in ["abcd", "éééé", "\U0001f600" * 4, "\ud800" * 4]:
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            redactor.scrub(text)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded", text
+    # Zero is a real cap: the empty text fits, one scalar does not.
+    zero = tors.CompiledRedactor([], max_input_chars=0)
+    assert zero.scrub("") == ""
+    with pytest.raises(ValueError) as zero_error:
+        zero.contains("a")
+    assert getattr(zero_error.value, "kind", None) == "input_limit_exceeded"
+
+
+def test_every_scan_method_enforces_max_input_chars() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)], max_input_chars=7
+    )
+    text = "sk-abc12345"
+    assert redactor.scrub("sk-abcd") == "***"
+    for entry_point in [
+        redactor.scrub,
+        redactor.contains,
+        redactor.find_spans,
+        redactor.scrub_report,
+        redactor.scrub_folded,
+        redactor.contains_folded,
+        redactor.find_spans_folded,
+    ]:
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            entry_point(text)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+    # The guard reads the `str`'s own length, so an oversized input holding
+    # lone surrogates or astral scalars is refused the same way — never by the
+    # surrogate-safe boundary's `UnicodeEncodeError`, and never after the
+    # neutralized copy of it was built.
+    for oversized in ["\ud800" * 10, "\U0001f600" * 10]:
+        for entry_point in (redactor.scrub, redactor.find_spans):
+            with pytest.raises(ValueError) as error:
+                entry_point(oversized)
+            assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+
+
+def test_rule_free_redactor_applies_overflow_policy_to_every_scan_shape() -> None:
+    redactor = tors.CompiledRedactor(
+        [],
+        max_input_chars=1,
+        on_limit_exceeded="redact",
+        overflow_replacement="[overflow]",
+    )
+    oversized = "\ud800\ud800"
+    assert redactor.scrub(oversized) == "[overflow]"
+    assert redactor.scrub_folded(oversized) == "[overflow]"
+    assert redactor.contains(oversized) is True
+    assert redactor.contains_folded(oversized) is True
+    for entry_point in (redactor.find_spans, redactor.scrub_report, redactor.find_spans_folded):
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            entry_point(oversized)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+
+
+def test_overflow_policy_answers_fail_closed() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+        default_replace="[redacted]",
+        max_input_chars=7,
+        on_limit_exceeded="redact",
+        overflow_replacement="[overflow]",
+    )
+    over = "sk-abc12345"
+    # The unread text answers the configured overflow replacement, which is
+    # never a rule's own replacement.
+    assert redactor.scrub(over) == "[overflow]"
+    assert redactor.scrub_folded(over) == "[overflow]"
+    assert redactor.contains(over) is True
+    assert redactor.contains_folded(over) is True
+    for entry_point in (redactor.find_spans, redactor.scrub_report, redactor.find_spans_folded):
+        with pytest.raises(ValueError) as error:
+            entry_point(over)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+    # Within the cap the compiled policy changes nothing.
+    assert redactor.scrub("sk-abcd") == "[redacted]"
+    assert redactor.contains("sk-abcd") is True
+    # Omitted, the overflow replacement is the "***" literal, even when the
+    # rule replacement is customized.
+    defaulted = tors.CompiledRedactor(
+        [], default_replace="[default]", max_input_chars=1, on_limit_exceeded="redact"
+    )
+    assert defaulted.scrub("ab") == "***"
+    assert defaulted.scrub_folded("ab") == "***"
+
+
+def test_span_limit_uses_overflow_policy_without_fabricating_reports() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+        max_spans=1,
+        on_limit_exceeded="redact",
+        overflow_replacement="[overflow]",
+    )
+    text = "sk-abc12345 and sk-def67890"
+    assert redactor.scrub(text) == "[overflow]"
+    assert redactor.scrub_folded(text) == "[overflow]"
+    with pytest.raises(ValueError, match="max_spans") as report_error:
+        redactor.scrub_report(text)
+    assert getattr(report_error.value, "kind", None) == "span_limit_exceeded"
+    for resolve_overlaps in (True, False):
+        for entry_point in (redactor.find_spans, redactor.find_spans_folded):
+            with pytest.raises(ValueError, match="max_spans") as error:
+                entry_point(text, resolve_overlaps=resolve_overlaps)
+            assert getattr(error.value, "kind", None) == "span_limit_exceeded"
+
+
+def test_overflow_policy_does_not_swallow_argument_refusals() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)],
+        max_input_chars=7,
+        on_limit_exceeded="redact",
+    )
+    over = "sk-abc12345"
+    # An incoherent fold option is a bad argument, never an overflow: it
+    # refuses even though the text is oversized and the policy answers.
+    for entry_point in (
+        redactor.scrub_folded,
+        redactor.contains_folded,
+        redactor.find_spans_folded,
+    ):
+        with pytest.raises(ValueError, match="fold_fullstop") as error:
+            entry_point(over, mode="ascii_printable", fold_fullstop=True)
+        assert getattr(error.value, "kind", None) == "refused"
+        with pytest.raises(ValueError, match="mode") as mode_error:
+            entry_point(over, mode="nope")
+        assert getattr(mode_error.value, "kind", None) == "refused"
+        with pytest.raises(ValueError, match="max_chars") as max_chars_error:
+            entry_point(over, max_chars=-1)
+        assert getattr(max_chars_error.value, "kind", None) == "refused"
+    # The input cap is checked before any fold runs, so an oversized input
+    # answers the policy rather than a `max_chars` the fold never reached.
+    assert redactor.scrub_folded(over, max_chars=2) == "***"
+    # A valid `max_chars` on an oversized REPORT still refuses: reports are
+    # never fabricated, whatever the policy.
+    with pytest.raises(ValueError) as report_error:
+        redactor.find_spans_folded(over, max_chars=2)
+    assert getattr(report_error.value, "kind", None) == "input_limit_exceeded"
+    # Within the cap, a fold that cannot complete is a limit overflow too:
+    # the scrub answers the policy's replacement, while the report refuses.
+    assert redactor.scrub_folded("sk-abcd", max_chars=2) == "***"
+    with pytest.raises(ValueError, match="max_chars") as char_error:
+        redactor.find_spans_folded("sk-abcd", max_chars=2)
+    assert getattr(char_error.value, "kind", None) == "char_limit_exceeded"
+
+
+def test_overflow_replacement_keeps_object_identity_for_an_equal_input() -> None:
+    redactor = tors.CompiledRedactor(
+        [],
+        max_input_chars=2,
+        on_limit_exceeded="redact",
+        overflow_replacement="abcd",
+    )
+    text = "abcd"
+    assert redactor.scrub(text) is text
+    assert redactor.scrub_folded(text) is text
+    # A surrogate-bearing input never comes back as the argument, even when
+    # its 1:1-neutralized form is exactly the replacement.
+    surrogate_bearing = "\ud800" * 4
+    neutralized_redactor = tors.CompiledRedactor(
+        [],
+        max_input_chars=2,
+        on_limit_exceeded="redact",
+        overflow_replacement="\ufffd" * 4,
+    )
+    neutralized = neutralized_redactor.scrub(surrogate_bearing)
+    assert neutralized == "\ufffd" * 4
+    assert neutralized is not surrogate_bearing
+    neutralized_folded = neutralized_redactor.scrub_folded(surrogate_bearing)
+    assert neutralized_folded == "\ufffd" * 4
+    assert neutralized_folded is not surrogate_bearing
+
+
+def test_input_limit_options_are_validated_at_construction() -> None:
+    rule = [tors.Rule.prefix("sk", ["sk-"], min_tail=4)]
+    for value in (-1, 2**100):
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            tors.CompiledRedactor(rule, max_input_chars=value)
+        assert getattr(error.value, "kind", None) == "refused"
+    with pytest.raises(ValueError, match="max_input_chars") as bool_error:
+        tors.CompiledRedactor(rule, max_input_chars=True)
+    assert getattr(bool_error.value, "kind", None) == "refused"
+
+    with pytest.raises(ValueError, match="on_limit_exceeded") as unknown:
+        # Deliberately outside the Literal alias: the refusal is the behaviour.
+        tors.CompiledRedactor(rule, on_limit_exceeded="nope")  # type: ignore[arg-type]
+    assert getattr(unknown.value, "kind", None) == "refused"
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor(rule, on_limit_exceeded=1)  # type: ignore[arg-type]
+
+    # A replacement under the throw policy has no meaning, so it refuses
+    # rather than silently dropping either half of the configuration.
+    with pytest.raises(ValueError, match="overflow_replacement") as orphan:
+        tors.CompiledRedactor(rule, overflow_replacement="[overflow]")
+    assert getattr(orphan.value, "kind", None) == "refused"
+
+    # Config text stays strict: a lone surrogate is the boundary's own
+    # UnicodeEncodeError, exactly as every other config string here.
+    for kwargs in [
+        {"on_limit_exceeded": "\ud800"},
+        {"on_limit_exceeded": "redact", "overflow_replacement": "\ud800"},
+    ]:
+        with pytest.raises(UnicodeEncodeError):
+            tors.CompiledRedactor(rule, **kwargs)
+
+    # The accepted spellings, including an explicit throw plus no replacement.
+    tors.CompiledRedactor(rule, on_limit_exceeded="throw", overflow_replacement=None)
+    tors.CompiledRedactor(rule, on_limit_exceeded="redact", max_input_chars=0)
 
 
 # --- fail-closed specs -----------------------------------------------------
