@@ -4,15 +4,16 @@
 //! tracebacks before any of it reaches a log line, a span, or an
 //! exported attribute.
 //!
-//! Twelve rules, one name each. Eleven are pinned to the documented grammar
-//! (the reference implementation this module implements lives in
+//! Fourteen rules, one name each. Thirteen are pinned to the documented
+//! grammar (the reference implementation this module implements lives in
 //! `tests/reference.py` and is differentially enforced by
-//! `tests/test_scrub_log_text_parity.py`); the twelfth, `pem_key_truncated`,
-//! is the opt-in lane of the unified secret pass, which delegates to
+//! `tests/test_scrub_log_text_parity.py`); `pem_key_truncated` is the opt-in
+//! lane of the unified secret pass, which delegates to
 //! `secret_impl`'s cited vendor grammars and splices each span to `***`.
 //! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
 //! the eleven high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
-//! truncated-PEM lane:
+//! three opt-in lanes, `pem_key_truncated`, `uri_userinfo_full`, and
+//! `bare_bearer`:
 //!
 //! * `uri_userinfo`: `scheme://user:password@host` →
 //!   `scheme://user:***@host`. Scheme and username preserved verbatim,
@@ -27,6 +28,28 @@
 //!   earliest start acts as an unconditional fail-closed boundary — the span
 //!   from `:` up to the marker masks to `***`, leaving the escaped `DETAIL:`
 //!   segment intact for `pg_detail_lines` to drop.
+//! * `uri_userinfo_full` (opt-in): the widest mode of the SAME pass —
+//!   `scheme://user:password@host` and the passwordless
+//!   `scheme://token@host` both become `scheme://***@host`. The whole
+//!   userinfo segment is credential material once a passwordless authority
+//!   is possible: a bare token in the authority is a credential, and a
+//!   username alone is personal data, so a caller that opts in masks it
+//!   whole rather than stopping at the password. Fused with `uri_userinfo`
+//!   into ONE pass, widest mode winning, so a selection naming both can
+//!   never mask twice or disagree. The authority scan and the escaped
+//!   `DETAIL:` boundary are `uri_userinfo`'s (shared helpers, one gutter
+//!   grammar), and in this mode `detail_start` is never an independent match
+//!   anchor: the marker truncates fail-closed only after a real userinfo
+//!   candidate, so `https://u:p@ss\nDETAIL:`,
+//!   `postgres://user:secret\nDETAIL:` and `https://token@h\nDETAIL:` mask
+//!   through the marker while `https://example.com\nDETAIL:` (a host),
+//!   `https://@host\nDETAIL:` (empty userinfo) and
+//!   `https://:\nDETAIL:` (empty username and password) stay untouched.
+//!   Without an escaped `DETAIL:` marker, text with no `@` in its authority
+//!   (`https://example.com:8080/api`), colon-only userinfo
+//!   (`https://:@host`), `mailto:a@b`, and an `@` in a path, query, or
+//!   fragment stay untouched too, so `host:port` is never mistaken for
+//!   userinfo.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
 //!   name — real-newline lines (`^[ \t|+]*DETAIL:.*$`
@@ -72,6 +95,38 @@
 //!   standalone it must also carry at least 16 bytes of value with an ASCII
 //!   digit, so ordinary prose survives. Runs BEFORE
 //!   `jwt_tokens`, so `Authorization: Bearer <jwt>` keeps its frame.
+//! * `bare_bearer` (opt-in): a token-shaped bare `Bearer` credential span
+//!   masks to `Bearer ***`, covering the short and digit-free credentials
+//!   `auth_headers`' conservative bare-scheme guard deliberately spares
+//!   (`Bearer status-secret`, `Bearer ab1234`). That guard is byte-for-byte
+//!   pinned and this rule is never a parameter of it: the wider shape is a
+//!   separate named rule, and when both `auth_headers` and `bare_bearer` are
+//!   selected both grammars scan the input and overlapping value spans are
+//!   unioned before splicing (keeping `auth_headers`' wider span on shared
+//!   matches while ensuring a framed header value never hides a following
+//!   bare-Bearer credential). The exact matching contract: the protocol
+//!   rules' `[A-Za-z0-9_]` left boundary; an ASCII case-insensitive `Bearer`
+//!   scheme only (never `Token`/`Basic`); a horizontal-whitespace separator
+//!   only; and a value run of RFC 6750 §2.1 `b64token` bytes
+//!   (`[A-Za-z0-9._~+/-]+` plus its trailing `=*` padding) ending at end of
+//!   text, Python whitespace, or a structural closer
+//!   (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`,
+//!   because `:` terminates header and key-value frames such as
+//!   `Bearer access_token: secret` and `Bearer Set-Cookie: sid=secret`, so
+//!   admitting `:` would overwrite the key or header name and suppress
+//!   downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run
+//!   must carry an ASCII letter and clear
+//!   one of two shape guards: the STRONG shape (`len >= 6`, any scheme
+//!   case: an ASCII digit, non-hyphen token punctuation (`_ . + / = ~`), or
+//!   internal mixed case) or the HYPHENATED shape (`len >= 8`, scheme
+//!   starting with an uppercase `B`, a `-` flanked by ASCII alphanumerics on
+//!   both sides). A rejected candidate is non-consuming (the scan resumes
+//!   one byte later), so it can never swallow a later credential. The
+//!   guards' disclosed tradeoffs: a sentence-initial `Bearer
+//!   non-transferable` masks, while lowercase prose (`bearer status-secret`,
+//!   `bearer of bad news`) and a plain single word (`Bearer secretword`) do
+//!   not — the opt-in surface buys coverage of the token shapes downstream
+//!   telemetry scrubbers see at the price of some prose specificity.
 //! * `cookie_headers`: HTTP `Cookie` and `Set-Cookie` headers — raw,
 //!   JSON/repr quoted, escaped, or wrapper-quoted (`curl -H 'Cookie: …'`,
 //!   `Error('Cookie: …')`). Header name, optional quotes, and `[ \t]*:[ \t]*`
@@ -201,8 +256,10 @@
 //!   the `***`.
 //!
 //! Canonical order (the chain's own application order, not a caller
-//! choice): `uri_userinfo`, then `pg_detail_lines` (real pass, then escaped
-//! pass), then the protocol rules — `auth_headers`, `cookie_headers`,
+//! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
+//! `uri_userinfo_full`), then `pg_detail_lines` (real pass, then escaped
+//! pass), then the protocol rules — `auth_headers` (combined with the opt-in
+//! `bare_bearer` scan by overlap union when both are selected), `cookie_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
 //! grammars and key sets under their three names), then the unified secret
@@ -632,6 +689,10 @@ impl RuleSet {
     pub const PG_DETAIL_LINES: Self = Self(1);
     /// Mask `scheme://user:password@host` userinfo passwords.
     pub const URI_USERINFO: Self = Self(2);
+    /// Mask the whole userinfo segment of `scheme://userinfo@host`
+    /// (`uri_userinfo`'s widest mode, covering passwordless authorities
+    /// too).
+    pub const URI_USERINFO_FULL: Self = Self(4096);
     /// Mask shared credential query parameters (`[?&]`-anchored, the six
     /// shared credential names).
     pub const URI_QUERY_CREDS: Self = Self(4);
@@ -653,6 +714,9 @@ impl RuleSet {
     /// escaped) and guarded standalone `Bearer`/`Token`/`Basic`
     /// credentials.
     pub const AUTH_HEADERS: Self = Self(64);
+    /// Mask token-shaped bare `Bearer <token>` spans (opt-in: the wider
+    /// shape `auth_headers`' bare-scheme guard deliberately spares).
+    pub const BARE_BEARER: Self = Self(8192);
     /// Mask the OAuth credential parameters (`access_token`,
     /// `refresh_token`, `id_token`, `client_secret`, `client_assertion` and
     /// their camelCase spellings), backslash escapes included.
@@ -684,8 +748,14 @@ impl RuleSet {
             | Self::JWT_TOKENS.0
             | Self::PRESIGNED_URL_SIGS.0,
     );
-    /// `LOG_RULES_ALL`: the default plus the opt-in truncated-PEM lane.
-    pub const ALL: Self = Self(Self::DEFAULT.0 | Self::PEM_KEY_TRUNCATED.0);
+    /// `LOG_RULES_ALL`: the default plus the three opt-in lanes, the
+    /// truncated-PEM, full-userinfo, and bare-bearer passes.
+    pub const ALL: Self = Self(
+        Self::DEFAULT.0
+            | Self::PEM_KEY_TRUNCATED.0
+            | Self::URI_USERINFO_FULL.0
+            | Self::BARE_BEARER.0,
+    );
 
     fn pg_detail_lines(self) -> bool {
         self.0 & Self::PG_DETAIL_LINES.0 != 0
@@ -693,6 +763,10 @@ impl RuleSet {
 
     fn uri_userinfo(self) -> bool {
         self.0 & Self::URI_USERINFO.0 != 0
+    }
+
+    fn uri_userinfo_full(self) -> bool {
+        self.0 & Self::URI_USERINFO_FULL.0 != 0
     }
 
     fn uri_query_creds(self) -> bool {
@@ -715,6 +789,10 @@ impl RuleSet {
         self.0 & Self::AUTH_HEADERS.0 != 0
     }
 
+    fn bare_bearer(self) -> bool {
+        self.0 & Self::BARE_BEARER.0 != 0
+    }
+
     fn cookie_headers(self) -> bool {
         self.0 & Self::COOKIE_HEADERS.0 != 0
     }
@@ -734,13 +812,22 @@ impl RuleSet {
     fn pem_key_truncated(self) -> bool {
         self.0 & Self::PEM_KEY_TRUNCATED.0 != 0
     }
+
+    /// The rule set one of [`LOG_RULES_ALL_NAMES`] names, `None` for an
+    /// unknown spelling. The name table lives on [`LogRule`], so the
+    /// bindings' `rules=` parsers and the error message's accepted set read
+    /// the same table as `LogRule::from_name`, and a new rule is one entry
+    /// there.
+    pub fn from_name(name: &str) -> Option<Self> {
+        LogRule::from_name(name).map(LogRule::rule_set)
+    }
 }
 
 /// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
 /// canonical pass order (the extended query key set rides in the single
 /// conninfo pass after the protocol rules). The `rules=` error message
 /// prints [`LOG_RULES_ALL_NAMES`], which is this tuple plus the opt-in
-/// lane, so the accepted set a caller sees is the same order the docs use.
+/// lanes, so the accepted set a caller sees is the same order the docs use.
 pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "uri_userinfo",
     "pg_detail_lines",
@@ -755,9 +842,12 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "secret_tokens",
 ];
 
-/// The `LOG_RULES_ALL` tuple: the default plus the opt-in truncated-PEM
-/// lane.
-pub const LOG_RULES_ALL_NAMES: [&str; 12] = [
+/// The `LOG_RULES_ALL` tuple: the default rules plus the opt-in
+/// `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer` lanes,
+/// appended after them so
+/// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
+/// tuple.
+pub const LOG_RULES_ALL_NAMES: [&str; 14] = [
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
@@ -770,6 +860,8 @@ pub const LOG_RULES_ALL_NAMES: [&str; 12] = [
     "libpq_conninfo_creds",
     "secret_tokens",
     "pem_key_truncated",
+    "uri_userinfo_full",
+    "bare_bearer",
 ];
 
 impl std::ops::BitOrAssign for RuleSet {
@@ -1078,6 +1170,44 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
     splice_edits(text, &drop_detail_escaped_edits(text), "")
 }
 
+/// The index of the scheme run's first letter for a `://` anchor at `anchor`,
+/// when that letter sits behind a Python `\b` word boundary: the backward
+/// scheme run, the letter candidates inside it, and the boundary rule are
+/// documented on [`mask_uri_userinfo_edits`]. Shared by both userinfo
+/// scanners, so the password and full-userinfo modes cannot disagree about
+/// which `://` is a scheme.
+fn scheme_start(text: &str, bytes: &[u8], anchor: usize) -> Option<usize> {
+    let mut run_start = anchor;
+    while run_start > 0 && is_scheme_byte(bytes[run_start - 1]) {
+        run_start -= 1;
+    }
+    (run_start..anchor).find(|&cand| {
+        bytes[cand].is_ascii_alphabetic()
+            && if cand == run_start {
+                run_start == 0
+                    || !text[..run_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_python_word)
+            } else {
+                matches!(bytes[cand - 1], b'+' | b'-' | b'.')
+            }
+    })
+}
+
+/// The start of an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
+/// at `pos`, or `None`: the marker [`escaped_detail_prefix_end`] recognizes
+/// (`(?:\\r)?\\n[ \t|+]*DETAIL:`), reached from a blank authority scan. Shared
+/// by both userinfo scanners and the escaped `pg_detail_lines` segmenter so
+/// the three recognize one gutter grammar. The `\r\n` leg is tested first, so
+/// the `\n` half of a `\r\n` pair is never taken for a second marker start.
+fn escaped_detail_start(bytes: &[u8], pos: usize, authority_start: usize) -> Option<usize> {
+    let starts_marker = bytes[pos..].starts_with(b"\\r\\n")
+        || (bytes[pos..].starts_with(b"\\n")
+            && !(pos >= authority_start + 2 && &bytes[pos - 2..pos] == b"\\r"));
+    (starts_marker && escaped_detail_prefix_end(bytes, pos).is_some()).then_some(pos)
+}
+
 /// Mask the password of `scheme://user:password@host` shapes: the scheme
 /// run ending at a `://` (its first char a letter behind a word boundary —
 /// a boundary the run's own `+`/`-`/`.` chars also create), the username
@@ -1100,48 +1230,17 @@ fn drop_detail_escaped(text: &str) -> Cow<'_, str> {
 /// terminates both the backward scheme scan and the forward username scan),
 /// and [`escaped_detail_prefix_end`] inspects each `[ \t|+]*` run at most once
 /// (`\` is not in `[ \t|+]`, and a `\n` immediately preceded by `\r` inside
-/// `[auth_start..]` was already tested from that `\r`). Therefore the backward
-/// scheme scans, forward username scans, and forward authority scans across
-/// distinct anchors occupy pairwise disjoint slices of `text`, and each byte
-/// is visited a constant number of times even on adversarial inputs such as
+/// `[auth_start..]` was already tested from that `\r`). Walks at adjacent
+/// anchors can re-read the intervening scheme run, but that overlap is only a
+/// constant factor; the walks otherwise tile `text`. Each byte is therefore
+/// visited a constant number of times even on adversarial inputs such as
 /// `"a://u:" * K + "p" * M`, `"a://u:" + "@" * N`, or `"a://u:\\n" + "|" * N`.
 fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     for anchor in memmem::find_iter(bytes, b"://") {
-        if anchor < cursor {
-            continue;
-        }
-        // The scheme char run ending at the anchor; the match can only
-        // start at a letter inside it that sits behind a word boundary —
-        // at the run's start that boundary depends on the preceding char
-        // (Python `\w`), inside the run only on `+`/`-`/`.` (the run's
-        // letters and digits are word chars, so no boundary).
-        let mut run_start = anchor;
-        while run_start > 0 && is_scheme_byte(bytes[run_start - 1]) {
-            run_start -= 1;
-        }
-        let mut p = None;
-        for cand in run_start..anchor {
-            if !bytes[cand].is_ascii_alphabetic() {
-                continue;
-            }
-            let boundary = if cand == run_start {
-                run_start == 0
-                    || !text[..run_start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(is_python_word)
-            } else {
-                matches!(bytes[cand - 1], b'+' | b'-' | b'.')
-            };
-            if boundary {
-                p = Some(cand);
-                break;
-            }
-        }
-        if p.is_none() {
+        if anchor < cursor || scheme_start(text, bytes, anchor).is_none() {
             continue;
         }
         // Username: up to the first `:` (the separator the mask needs),
@@ -1180,16 +1279,10 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
             let pos = auth_start + idx;
-            // Skip `\n` only when immediately preceded by `\r` inside this
-            // authority scan (already checked from that `\r`); a `\r\n` after
-            // a lone `\r` (`\r\r\nDETAIL:`) still starts a valid marker.
             if c == '\\'
-                && (bytes[pos..].starts_with(b"\\r\\n")
-                    || (bytes[pos..].starts_with(b"\\n")
-                        && !(pos >= auth_start + 2 && &bytes[pos - 2..pos] == b"\\r")))
-                && escaped_detail_prefix_end(bytes, pos).is_some()
+                && let Some(start) = escaped_detail_start(bytes, pos, auth_start)
             {
-                detail_start = Some(pos);
+                detail_start = Some(start);
                 break;
             }
             if c == '@' {
@@ -1210,6 +1303,101 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
 
 fn mask_uri_userinfo(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_uri_userinfo_edits(text), "***")
+}
+
+/// True when `[start, end)` holds a userinfo byte that is not the `:`
+/// separator: a non-empty username or password. A colon-only userinfo
+/// (`https://:@host`) carries no credential bytes. Byte-safe on UTF-8: `:`
+/// (0x3A) never appears inside a multi-byte sequence.
+fn has_credential_byte(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end].iter().any(|&b| b != b':')
+}
+
+/// Mask the WHOLE userinfo of `scheme://userinfo@host` shapes to
+/// `scheme://***@host` — `uri_userinfo`'s widest mode, covering the
+/// passwordless `scheme://token@host` authority `uri_userinfo` leaves alone.
+///
+/// One authority scan per `://` anchor (sharing [`scheme_start`] and
+/// [`escaped_detail_start`] with [`mask_uri_userinfo_edits`]) tracks the last
+/// `@` (RFC 3986 §3.2.1: the userinfo ends at the last `@` before `/`, `?`,
+/// `#`, whitespace, or EOF), the first `:`, and the earliest authority-inline
+/// escaped `DETAIL:` marker. Without a marker the edit covers
+/// `[authority_start, last_at)` and fires only when that span holds a real
+/// userinfo byte — not an empty (`https://@host`) or colon-only
+/// (`https://:@host`) one — so a `host:port` authority with no `@` is never
+/// mistaken for userinfo.
+///
+/// `detail_start` is NOT an independent match anchor: it exists to fail
+/// closed, so it truncates the edit there only when a real candidate was
+/// already seen — an `@` with a non-empty userinfo, or (with no `@`) a `:`
+/// whose username or password has bytes. `https://u:p@ss\nDETAIL:`,
+/// `postgres://user:secret\nDETAIL:` and `https://token@h\nDETAIL:` therefore
+/// mask through the marker, while `https://example.com\nDETAIL:`,
+/// `https://@host\nDETAIL:` and `https://:\nDETAIL:` stay untouched.
+/// Truncating at the marker (not at `last_at`) is the fail-closed direction:
+/// text after an `@` may be the tail of a password carrying an unencoded `@`,
+/// so a marker never leaves less masked than the plain mask would.
+///
+/// Strictly linear in the input, by [`mask_uri_userinfo_edits`]'s argument:
+/// every forward authority scan stops at the next `/`, `?`, `#`, whitespace,
+/// or EOF, and [`escaped_detail_prefix_end`] inspects each gutter run at most
+/// once. The credential-byte check re-reads only the matched userinfo span,
+/// adding one bounded walk rather than a new complexity class.
+fn mask_uri_userinfo_full_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for anchor in memmem::find_iter(bytes, b"://") {
+        if anchor < cursor || scheme_start(text, bytes, anchor).is_none() {
+            continue;
+        }
+        let authority_start = anchor + 3;
+        let mut last_at = None;
+        let mut first_colon = None;
+        let mut detail_start = None;
+        for (idx, c) in text[authority_start..].char_indices() {
+            if is_python_space(c) || matches!(c, '/' | '?' | '#') {
+                break;
+            }
+            let pos = authority_start + idx;
+            if c == '\\'
+                && let Some(start) = escaped_detail_start(bytes, pos, authority_start)
+            {
+                detail_start = Some(start);
+                break;
+            }
+            match c {
+                '@' => last_at = Some(pos),
+                ':' if first_colon.is_none() => first_colon = Some(pos),
+                _ => {}
+            }
+        }
+        let (end, eligible) = match (detail_start, last_at) {
+            (Some(detail), Some(at)) => (
+                detail,
+                at > authority_start && has_credential_byte(bytes, authority_start, at),
+            ),
+            (Some(detail), None) => (
+                detail,
+                first_colon.is_some() && has_credential_byte(bytes, authority_start, detail),
+            ),
+            (None, Some(at)) => (
+                at,
+                at > authority_start && has_credential_byte(bytes, authority_start, at),
+            ),
+            (None, None) => continue,
+        };
+        if !eligible {
+            continue;
+        }
+        edits.push((authority_start, end));
+        cursor = end;
+    }
+    edits
+}
+
+fn mask_uri_userinfo_full(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_uri_userinfo_full_edits(text), "***")
 }
 
 // --- the protocol rules ---------------------------------------------------
@@ -1351,30 +1539,205 @@ fn bare_scheme_value(text: &str, pos: usize) -> Option<(usize, usize)> {
     guarded.then_some((start, end))
 }
 
+/// One left-to-right walk collecting the value spans `span_at` accepts, in
+/// order: shared by the `auth_headers` and `bare_bearer` scanners so both
+/// enforce the same cursor rules — a rejected candidate is non-consuming (the
+/// scan resumes one byte later, never swallowing a later credential), and an
+/// accepted span resumes at its end (no pass rescans a span it already
+/// reported).
+fn value_spans(
+    text: &str,
+    span_at: impl Fn(usize) -> Option<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let Some((start, end)) = span_at(pos) else {
+            pos += 1;
+            continue;
+        };
+        spans.push((start, end));
+        pos = end;
+    }
+    spans
+}
+
 /// Mask `Authorization` header credentials and standalone
 /// `Bearer`/`Token`/`Basic` credentials. One pass; only the value is
 /// replaced, so `Authorization: Bearer <jwt>` becomes
 /// `Authorization: Bearer ***` (which is also why this rule must run
 /// BEFORE `jwt_tokens`).
 fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut edits: Vec<(usize, usize)> = Vec::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some((start, end)) =
-            auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
-        else {
-            pos += 1;
-            continue;
-        };
-        edits.push((start, end));
-        pos = end;
-    }
-    edits
+    value_spans(text, |pos| {
+        auth_header_value(text, pos).or_else(|| bare_scheme_value(text, pos))
+    })
 }
 
 fn mask_auth_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_auth_headers_edits(text), "***")
+}
+
+/// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
+/// `ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`.
+fn is_b64token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+}
+
+/// The clean right boundary a `bare_bearer` token run must end at: end of
+/// text, Python whitespace, or a structural closer. Deliberately NOT `:` — `:`
+/// terminates header and key-value frames such as `Bearer access_token: secret`
+/// and `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the
+/// key/header name and suppress downstream `cookie_headers` / `oauth_tokens` /
+/// KV scrubbing.
+/// `end` is a char boundary by construction: the caller's byte walk only ever
+/// steps over ASCII `b64token` bytes, so it stops on an ASCII byte, on the
+/// lead byte of a multi-byte char, or at end of text.
+fn is_bare_bearer_right_boundary(text: &str, end: usize) -> bool {
+    match text[end..].chars().next() {
+        None => true,
+        Some(c) => {
+            is_python_space(c) || matches!(c, ',' | ';' | '\'' | '"' | ')' | ']' | '}' | '>')
+        }
+    }
+}
+
+/// The shortest token the `bare_bearer` STRONG shape accepts: below it the
+/// rule would mask ordinary words.
+const BARE_BEARER_MIN_STRONG_BYTES: usize = 6;
+
+/// The shortest token the `bare_bearer` HYPHENATED shape accepts. Longer
+/// than the strong floor because `a-b`-shaped prose ("co-signer",
+/// "non-transferable") is common, so the hyphen only earns its keep on
+/// longer hyphenated identifiers.
+const BARE_BEARER_MIN_HYPHENATED_BYTES: usize = 8;
+
+/// Whether the token carries both cases past its first byte: a capitalised
+/// opening letter is ordinary prose ("Bearer Non-transferable"), while a
+/// case switch inside the token is the base64/identifier tell.
+fn has_internal_mixed_case(token: &[u8]) -> bool {
+    let tail = &token[1..];
+    tail.iter().any(u8::is_ascii_lowercase) && tail.iter().any(u8::is_ascii_uppercase)
+}
+
+/// Whether a `bare_bearer` token candidate is credential-shaped: it must
+/// carry an ASCII letter and clear one of the two shape guards. See the
+/// module docs for the exact grammar and the prose tradeoffs each guard
+/// makes.
+fn is_bare_bearer_token(token: &[u8], upper_b_scheme: bool) -> bool {
+    if !token.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let strong = token.len() >= BARE_BEARER_MIN_STRONG_BYTES
+        && (token.iter().any(u8::is_ascii_digit)
+            || token
+                .iter()
+                .any(|b| matches!(b, b'_' | b'.' | b'+' | b'/' | b'=' | b'~'))
+            || has_internal_mixed_case(token));
+    let hyphenated = upper_b_scheme
+        && token.len() >= BARE_BEARER_MIN_HYPHENATED_BYTES
+        && token
+            .windows(3)
+            .any(|w| w[1] == b'-' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric());
+    strong || hyphenated
+}
+
+/// The `bare_bearer` value span at `pos`, or `None`: a token-shaped bare
+/// `Bearer <token>` run (the exact matching contract is in the module docs).
+fn bare_bearer_value(text: &str, pos: usize) -> Option<(usize, usize)> {
+    const SCHEME: &[u8] = b"Bearer";
+    let bytes = text.as_bytes();
+    if pos > 0 && is_ascii_word_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let scheme_end = starts_with_re_ci(text, pos, SCHEME)?;
+    if !matches!(bytes.get(scheme_end), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let start = skip_hspace(bytes, scheme_end);
+    let mut end = start;
+    while bytes.get(end).is_some_and(|b| is_b64token_byte(*b)) {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    while bytes.get(end) == Some(&b'=') {
+        end += 1;
+    }
+    if !is_bare_bearer_right_boundary(text, end) {
+        return None;
+    }
+    is_bare_bearer_token(&bytes[start..end], bytes[pos] == b'B').then_some((start, end))
+}
+
+fn mask_bare_bearer_edits(text: &str) -> Vec<(usize, usize)> {
+    value_spans(text, |pos| bare_bearer_value(text, pos))
+}
+
+fn mask_bare_bearer(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_bare_bearer_edits(text), "***")
+}
+
+/// Merge two start-sorted, non-overlapping span slices in O(|left| + |right|),
+/// unioning strictly overlapping spans (`span.0 < last.1`) while keeping
+/// adjacent spans (`span.0 == last.1`) distinct.
+fn merge_overlapping_spans(
+    left: &[(usize, usize)],
+    right: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    debug_assert!(
+        left.iter().all(|&(s, e)| s <= e) && left.windows(2).all(|w| w[0].1 <= w[1].0),
+        "left spans must be valid, start-sorted, and non-overlapping"
+    );
+    debug_assert!(
+        right.iter().all(|&(s, e)| s <= e) && right.windows(2).all(|w| w[0].1 <= w[1].0),
+        "right spans must be valid, start-sorted, and non-overlapping"
+    );
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(left.len() + right.len());
+    let mut push = |span: (usize, usize)| {
+        if let Some(last) = merged.last_mut()
+            && span.0 < last.1
+        {
+            last.1 = last.1.max(span.1);
+            return;
+        }
+        merged.push(span);
+    };
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        if left[i].0 <= right[j].0 {
+            push(left[i]);
+            i += 1;
+        } else {
+            push(right[j]);
+            j += 1;
+        }
+    }
+    for &span in &left[i..] {
+        push(span);
+    }
+    for &span in &right[j..] {
+        push(span);
+    }
+    merged
+}
+
+/// The combined `auth_headers` + `bare_bearer` pass: both grammars scan the
+/// input independently and overlapping value spans are unioned before splicing,
+/// keeping `auth_headers`' wider span on shared matches while ensuring a
+/// framed header value never hides a following bare-Bearer credential.
+fn mask_auth_bearer(text: &str) -> Cow<'_, str> {
+    let auth = mask_auth_headers_edits(text);
+    let bearer = mask_bare_bearer_edits(text);
+    match (auth.is_empty(), bearer.is_empty()) {
+        (true, true) => Cow::Borrowed(text),
+        (false, true) => splice_edits(text, &auth, "***"),
+        (true, false) => splice_edits(text, &bearer, "***"),
+        (false, false) => {
+            let merged = merge_overlapping_spans(&auth, &bearer);
+            splice_edits(text, &merged, "***")
+        }
+    }
 }
 
 /// The HTTP cookie header names, longest first (matched ASCII
@@ -2183,6 +2546,10 @@ fn splice_edits<'a>(text: &'a str, edits: &[(usize, usize)], replacement: &str) 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for &(start, end) in edits {
+        debug_assert!(
+            start >= cursor && start <= end && end <= text.len(),
+            "edits must be in-bounds, valid, sorted, and non-overlapping"
+        );
         out.push_str(&text[cursor..start]);
         out.push_str(replacement);
         cursor = end;
@@ -2228,12 +2595,21 @@ const FAIL_CLOSED_SCRUB: &str = "***";
 /// its replacement is value-equal, so a `***` fixed point returns a fresh,
 /// equal string.
 pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    // `uri_userinfo` alone is a proven one-round value fixed point (the mask
-    // re-matches its own `***` password to itself), so this lane skips the
-    // confirming second round. No other single rule qualifies: the conninfo
-    // value grammar's quoted alternative can leave a tail that the unquoted
-    // alternative consumes on the next round.
-    if rules == RuleSet::URI_USERINFO {
+    // The userinfo pass alone (either mode, or both together since the widest
+    // mode subsumes the password-only mode) is a proven one-round value fixed
+    // point: the password mask re-matches its own `***` password to itself,
+    // and the full-userinfo mask re-matches the `***` userinfo it splices (its
+    // `scheme_start`/authority scan removes no `://` anchor and arms no new
+    // one, and the `***` carries no `@`, `:`, or escaped `DETAIL:` marker to
+    // change the scan's verdict). No other single rule qualifies: the
+    // conninfo value grammar's quoted alternative can leave a tail that the
+    // unquoted alternative consumes on the next round.
+    const URI_USERINFO_BOTH: RuleSet =
+        RuleSet(RuleSet::URI_USERINFO.0 | RuleSet::URI_USERINFO_FULL.0);
+    if matches!(
+        rules,
+        RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL | URI_USERINFO_BOTH
+    ) {
         return scrub_log_text_once(text, rules);
     }
     scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS)
@@ -2265,11 +2641,14 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 }
 
 /// One whole-chain round, in canonical order (caller selection order is
-/// irrelevant): the userinfo mask, the DETAIL rule's two passes, then the
-/// protocol rules (`auth_headers` before `jwt_tokens`, so an
+/// irrelevant): the userinfo mask (`uri_userinfo_full`'s widest mode when
+/// selected, since it subsumes `uri_userinfo`), the DETAIL rule's two
+/// passes, then the protocol rules (`auth_headers` before `jwt_tokens`, so an
 /// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
-/// whole; `oauth_tokens` before the conninfo/signature passes, whose
-/// anchors it would otherwise compete with), the signature rule, the
+/// whole, combined with the opt-in `bare_bearer` scan by overlap union when
+/// both are selected; `oauth_tokens`
+/// before the conninfo/signature passes, whose anchors it would otherwise
+/// compete with), the signature rule, the
 /// combined conninfo pass, and LAST the unified secret-token pass (the
 /// `secret_impl` high-precision grammars plus, when selected, the fused
 /// truncated-PEM lane — one scan over the union). Each pass runs over the
@@ -2283,15 +2662,26 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// bounded rounds over this function.
 fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     let mut owned: Option<String> = None;
-    if rules.uri_userinfo() {
+    // One userinfo pass, widest mode winning: the full mask subsumes the
+    // password-only mask, so selecting both cannot mask the same authority
+    // twice and the two modes cannot disagree about which text is userinfo.
+    if rules.uri_userinfo_full() {
+        run_pass(&mut owned, text, mask_uri_userinfo_full);
+    } else if rules.uri_userinfo() {
         run_pass(&mut owned, text, mask_uri_userinfo);
     }
     if rules.pg_detail_lines() {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
-    if rules.auth_headers() {
-        run_pass(&mut owned, text, mask_auth_headers);
+    // One auth-header pass: when both `auth_headers` and the opt-in
+    // `bare_bearer` rule are selected, both grammars scan the input and
+    // overlapping value spans are unioned before splicing.
+    match (rules.auth_headers(), rules.bare_bearer()) {
+        (true, true) => run_pass(&mut owned, text, mask_auth_bearer),
+        (true, false) => run_pass(&mut owned, text, mask_auth_headers),
+        (false, true) => run_pass(&mut owned, text, mask_bare_bearer),
+        (false, false) => {}
     }
     if rules.cookie_headers() {
         run_pass(&mut owned, text, mask_cookie_headers);
@@ -2356,13 +2746,15 @@ pub enum LogRule {
     LibpqConninfoCreds,
     SecretTokens,
     PemKeyTruncated,
+    UriUserinfoFull,
+    BareBearer,
 }
 
 impl LogRule {
-    /// Every rule, in canonical pass order: the index-aligned twin of
+    /// Every rule, in name order: the index-aligned twin of
     /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
     /// published tuple.
-    pub const ALL: [LogRule; 12] = [
+    pub const ALL: [LogRule; 14] = [
         LogRule::UriUserinfo,
         LogRule::PgDetailLines,
         LogRule::AuthHeaders,
@@ -2375,6 +2767,8 @@ impl LogRule {
         LogRule::LibpqConninfoCreds,
         LogRule::SecretTokens,
         LogRule::PemKeyTruncated,
+        LogRule::UriUserinfoFull,
+        LogRule::BareBearer,
     ];
 
     /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
@@ -2383,6 +2777,27 @@ impl LogRule {
             .iter()
             .position(|known| *known == name)
             .map(|index| Self::ALL[index])
+    }
+
+    /// The [`RuleSet`] bit this rule selects on its own: the mapping behind
+    /// [`RuleSet::from_name`], which both bindings' `rules=` parsers read.
+    fn rule_set(self) -> RuleSet {
+        match self {
+            Self::UriUserinfo => RuleSet::URI_USERINFO,
+            Self::UriUserinfoFull => RuleSet::URI_USERINFO_FULL,
+            Self::PgDetailLines => RuleSet::PG_DETAIL_LINES,
+            Self::AuthHeaders => RuleSet::AUTH_HEADERS,
+            Self::CookieHeaders => RuleSet::COOKIE_HEADERS,
+            Self::OauthTokens => RuleSet::OAUTH_TOKENS,
+            Self::JwtTokens => RuleSet::JWT_TOKENS,
+            Self::PresignedUrlSigs => RuleSet::PRESIGNED_URL_SIGS,
+            Self::UriQueryCreds => RuleSet::URI_QUERY_CREDS,
+            Self::UriQueryCredsExtended => RuleSet::URI_QUERY_CREDS_EXTENDED,
+            Self::LibpqConninfoCreds => RuleSet::LIBPQ_CONNINFO_CREDS,
+            Self::SecretTokens => RuleSet::SECRET_TOKENS,
+            Self::PemKeyTruncated => RuleSet::PEM_KEY_TRUNCATED,
+            Self::BareBearer => RuleSet::BARE_BEARER,
+        }
     }
 
     /// The input byte spans this rule alone redacts, ordered by start.
@@ -2415,7 +2830,9 @@ impl LogRule {
                 spans
             }
             Self::UriUserinfo => mask_uri_userinfo_edits(text),
+            Self::UriUserinfoFull => mask_uri_userinfo_full_edits(text),
             Self::AuthHeaders => mask_auth_headers_edits(text),
+            Self::BareBearer => mask_bare_bearer_edits(text),
             Self::CookieHeaders => mask_cookie_headers_edits(text),
             Self::OauthTokens => mask_oauth_tokens_edits(text),
             Self::JwtTokens => mask_jwt_tokens_edits(text),
@@ -2502,24 +2919,10 @@ mod tests {
                     ?X-Amz-Signature=abcdef&password=p1\n\
                     host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
                     -----BEGIN PRIVATE KEY-----\nabc";
-        let singles = [
-            RuleSet::URI_USERINFO,
-            RuleSet::PG_DETAIL_LINES,
-            RuleSet::AUTH_HEADERS,
-            RuleSet::COOKIE_HEADERS,
-            RuleSet::OAUTH_TOKENS,
-            RuleSet::JWT_TOKENS,
-            RuleSet::PRESIGNED_URL_SIGS,
-            RuleSet::URI_QUERY_CREDS,
-            RuleSet::URI_QUERY_CREDS_EXTENDED,
-            RuleSet::LIBPQ_CONNINFO_CREDS,
-            RuleSet::SECRET_TOKENS,
-            RuleSet::PEM_KEY_TRUNCATED,
-        ];
-        assert_eq!(singles.len(), LogRule::ALL.len());
-        for (index, rule) in singles.iter().enumerate() {
-            let fired = scrub_log_text(text, *rule) != text;
-            let spans = LogRule::ALL[index].spans(text);
+        for rule in LogRule::ALL {
+            let set = rule.rule_set();
+            let fired = scrub_log_text(text, set) != text;
+            let spans = rule.spans(text);
             assert!(fired, "{rule:?} should fire on the fixture");
             assert!(
                 fired == !spans.is_empty(),
@@ -2730,30 +3133,199 @@ mod tests {
     }
 
     #[test]
+    fn userinfo_full_masks_the_whole_userinfo_segment() {
+        // The widest mode: every userinfo shape masks whole, `@host` kept.
+        for (text, want) in [
+            // Passwordless: the token `uri_userinfo` leaves alone.
+            ("https://token@host", "https://***@host"),
+            ("postgres://user:pass@host", "postgres://***@host"),
+            ("https://user:@host", "https://***@host"),
+            ("https://:pass@host", "https://***@host"),
+            // The last `@` in the authority ends the userinfo (RFC 3986
+            // §3.2.1), so an unencoded `@` inside a password masks whole.
+            ("https://user@contoso.com:p@ss@host", "https://***@host"),
+            (
+                "postgresql://worker:hunter2@db/prod",
+                "postgresql://***@db/prod",
+            ),
+            (
+                "http://u:p@192.168.1.1:8080/x",
+                "http://***@192.168.1.1:8080/x",
+            ),
+            // The scheme grammar and the `\b` before it are `uri_userinfo`'s.
+            ("-st://u:pw@h", "-st://***@h"),
+            ("DB+sql-x.9://u:pw@h", "DB+sql-x.9://***@h"),
+        ] {
+            let masked = scrub(text, RuleSet::URI_USERINFO_FULL);
+            assert_eq!(masked, want, "{text:?}");
+            assert_eq!(
+                scrub(&masked, RuleSet::URI_USERINFO_FULL),
+                masked,
+                "{text:?} is a fixed point"
+            );
+        }
+    }
+
+    #[test]
+    fn userinfo_full_leaves_authorities_without_userinfo_bytes_alone() {
+        // Empty and colon-only userinfo carry no credential bytes; a text
+        // with no `@` in its authority is a host (or `host:port`), never
+        // userinfo; `@` in a path, query, or fragment is not authority text.
+        for text in [
+            "https://@host",
+            "https://:@host",
+            "https://example.com",
+            "https://example.com:8080/api",
+            "mailto:a@b",
+            "https://host/path/alice@example.com",
+            "https://host?email=alice@example.com",
+            "https://host#section@2",
+            "a://u/v:pw@h",
+            "http://a?b:c@d",
+            "http://a#b:c@d",
+            "a://u:pw host",
+            "a://u:p/q@h",
+            "1st://u:pw@h",
+            "0https://u:pw@h",
+            "_https://u:pw@h",
+            "plain text",
+        ] {
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::URI_USERINFO_FULL),
+                    Cow::Borrowed(_)
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn userinfo_full_fails_closed_on_authority_inline_escaped_detail() {
+        // The marker is never an independent match anchor: it truncates the
+        // mask only after a real candidate, and the mask then runs THROUGH
+        // it (fail-closed: text after an `@` may be a password tail).
+        for (text, want) in [
+            (
+                "postgres://user:secret\\nDETAIL:connection refused",
+                "postgres://***\\nDETAIL:connection refused",
+            ),
+            ("https://u:p@ss\\nDETAIL:x@h", "https://***\\nDETAIL:x@h"),
+            ("https://token@h\\nDETAIL:x@h", "https://***\\nDETAIL:x@h"),
+            ("https://:pass\\r\\nDETAIL:x", "https://***\\r\\nDETAIL:x"),
+            (
+                "https://u:p\\n    +   | DETAIL:x",
+                "https://***\\n    +   | DETAIL:x",
+            ),
+        ] {
+            let masked = scrub(text, RuleSet::URI_USERINFO_FULL);
+            assert_eq!(masked, want, "{text:?}");
+            assert_eq!(
+                scrub(&masked, RuleSet::URI_USERINFO_FULL),
+                masked,
+                "{text:?}"
+            );
+        }
+        // No candidate before the marker: a host, an empty userinfo, and an
+        // empty username plus password are not credentials, so the marker
+        // cannot create a mask out of them.
+        for text in [
+            "https://example.com\\nDETAIL:x",
+            "https://@host\\nDETAIL:x",
+            "https://:\\nDETAIL:x",
+            "https://::\\nDETAIL:x",
+            "https://:@host\\nDETAIL:x",
+            "https://example.com:8080/api\\nDETAIL:x",
+        ] {
+            assert_eq!(scrub(text, RuleSet::URI_USERINFO_FULL), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn userinfo_full_and_userinfo_fuse_into_one_widest_mode_pass() {
+        let text = "https://token@h postgres://u:pw@db/x";
+        let widest = scrub(text, RuleSet::URI_USERINFO_FULL);
+        assert_eq!(widest, "https://***@h postgres://***@db/x");
+        assert_eq!(
+            scrub(text, RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL),
+            widest,
+            "the password-only rule does not narrow the widest mode"
+        );
+        assert_eq!(
+            LogRule::UriUserinfoFull.spans(text),
+            vec![(8, 13), (27, 31)],
+            "the per-rule spans agree with the chain"
+        );
+        // Order-independent, and byte-identical to the file's own output.
+        for rules in [
+            RuleSet::URI_USERINFO_FULL | RuleSet::URI_USERINFO,
+            RuleSet::URI_USERINFO_FULL | RuleSet::ALL,
+        ] {
+            assert_eq!(scrub(text, rules), widest);
+        }
+    }
+
+    #[test]
+    fn userinfo_full_pinned_edges() {
+        assert_eq!(
+            scrub(
+                "redact https://user:hunter2@db/app now",
+                RuleSet::URI_USERINFO_FULL
+            ),
+            "redact https://***@db/app now"
+        );
+        assert_eq!(
+            scrub("a://u:p@h://u2:p2@h2", RuleSet::URI_USERINFO_FULL),
+            "a://***@h://***@h2"
+        );
+        assert_eq!(
+            scrub("a://u:abc://u2:p2@h2", RuleSet::URI_USERINFO_FULL),
+            "a://u:abc://***@h2"
+        );
+        // A nested `scheme://userinfo@host` inside the first authority is
+        // its own scheme: the full mode masks its userinfo too, where the
+        // password-only mode needs a `:` before the terminator.
+        assert_eq!(
+            scrub("a://u:p://q@h", RuleSet::URI_USERINFO_FULL),
+            "a://u:p://***@h"
+        );
+        assert_eq!(
+            scrub("\u{093e}https://u:pw@h", RuleSet::URI_USERINFO_FULL),
+            "\u{093e}https://***@h"
+        );
+        // The `@` flood stays linear and converges in one round.
+        let flood = format!("postgresql://{}@host/db", "@".repeat(4_000));
+        assert_eq!(
+            scrub(&flood, RuleSet::URI_USERINFO_FULL),
+            "postgresql://***@host/db"
+        );
+    }
+
+    #[test]
     fn userinfo_pinned_edges() {
         assert_eq!(
-            scrub("postgresql://worker:hunter2@db/prod", RuleSet::ALL),
+            scrub("postgresql://worker:hunter2@db/prod", RuleSet::URI_USERINFO),
             "postgresql://worker:***@db/prod"
         );
         assert_eq!(
-            scrub("postgresql://:SECRET@host/db", RuleSet::ALL),
+            scrub("postgresql://:SECRET@host/db", RuleSet::URI_USERINFO),
             "postgresql://:***@host/db"
         );
-        assert_eq!(scrub("a://u:p@ss@h", RuleSet::ALL), "a://u:***@h");
+        assert_eq!(scrub("a://u:p@ss@h", RuleSet::URI_USERINFO), "a://u:***@h");
         assert_eq!(
-            scrub("postgresql://user:p@ss@host/db", RuleSet::ALL),
+            scrub("postgresql://user:p@ss@host/db", RuleSet::URI_USERINFO),
             "postgresql://user:***@host/db"
         );
         assert_eq!(
-            scrub("postgresql://user:@hunter2@host/db", RuleSet::ALL),
+            scrub("postgresql://user:@hunter2@host/db", RuleSet::URI_USERINFO),
             "postgresql://user:***@host/db"
         );
         assert_eq!(
-            scrub("postgresql://user:@@host/db", RuleSet::ALL),
+            scrub("postgresql://user:@@host/db", RuleSet::URI_USERINFO),
             "postgresql://user:***@host/db"
         );
         assert_eq!(
-            scrub("postgresql://:@SECRET@host/db", RuleSet::ALL),
+            scrub("postgresql://:@SECRET@host/db", RuleSet::URI_USERINFO),
             "postgresql://:***@host/db"
         );
         // Authority terminators (`/`, `?`, `#`, whitespace) keep path/query/
@@ -2761,44 +3333,56 @@ mod tests {
         assert_eq!(
             scrub(
                 "postgresql://user:pass@host/path/alice@example.com",
-                RuleSet::ALL
+                RuleSet::URI_USERINFO
             ),
             "postgresql://user:***@host/path/alice@example.com"
         );
         assert_eq!(
             scrub(
                 "postgresql://user:pass@host?email=alice@example.com",
-                RuleSet::ALL
+                RuleSet::URI_USERINFO
             ),
             "postgresql://user:***@host?email=alice@example.com"
         );
         assert_eq!(
-            scrub("postgresql://user:pass@host#section@2", RuleSet::ALL),
+            scrub(
+                "postgresql://user:pass@host#section@2",
+                RuleSet::URI_USERINFO
+            ),
             "postgresql://user:***@host#section@2"
         );
         assert_eq!(
-            scrub("a://u:p@h://u2:p2@h2", RuleSet::ALL),
+            scrub("a://u:p@h://u2:p2@h2", RuleSet::URI_USERINFO),
             "a://u:***@h://u2:***@h2"
         );
         assert_eq!(
-            scrub("a://u:abc://u2:p2@h2", RuleSet::ALL),
+            scrub("a://u:abc://u2:p2@h2", RuleSet::URI_USERINFO),
             "a://u:abc://u2:***@h2"
         );
-        assert_eq!(scrub("a://u:p:q@h", RuleSet::ALL), "a://u:***@h");
+        assert_eq!(scrub("a://u:p:q@h", RuleSet::URI_USERINFO), "a://u:***@h");
         assert_eq!(
-            scrub("postgresql://user:p@ss:word@host", RuleSet::ALL),
+            scrub("postgresql://user:p@ss:word@host", RuleSet::URI_USERINFO),
             "postgresql://user:***@host"
         );
         // Email-shaped usernames (`@` inside the username before `:`).
         assert_eq!(
-            scrub("postgresql://user@contoso.com:pass@host/db", RuleSet::ALL),
+            scrub(
+                "postgresql://user@contoso.com:pass@host/db",
+                RuleSet::URI_USERINFO
+            ),
             "postgresql://user@contoso.com:***@host/db"
         );
         assert_eq!(
-            scrub("postgresql://user@tenant:p@ss@host/db", RuleSet::ALL),
+            scrub(
+                "postgresql://user@tenant:p@ss@host/db",
+                RuleSet::URI_USERINFO
+            ),
             "postgresql://user@tenant:***@host/db"
         );
-        assert_eq!(scrub("-st://u:pw@h", RuleSet::ALL), "-st://u:***@h");
+        assert_eq!(
+            scrub("-st://u:pw@h", RuleSet::URI_USERINFO),
+            "-st://u:***@h"
+        );
         // No matches: empty password, digit-led run, word char before,
         // email-shaped user without password (`user@host:port`), or authority
         // terminator (`/`, `?`, `#`) before `:` or `@`.
@@ -2820,16 +3404,16 @@ mod tests {
             "a://u:p?q@h",
             "a://u:p#q@h",
         ] {
-            assert_eq!(scrub(text, RuleSet::ALL), text, "{text:?}");
+            assert_eq!(scrub(text, RuleSet::URI_USERINFO), text, "{text:?}");
         }
         // The demote seam: a mark before the scheme IS a boundary.
         assert_eq!(
-            scrub("\u{093e}https://u:pw@h", RuleSet::ALL),
+            scrub("\u{093e}https://u:pw@h", RuleSet::URI_USERINFO),
             "\u{093e}https://u:***@h"
         );
         // Uppercase/IP/port shape: host grammar is untouched by the mask.
         assert_eq!(
-            scrub("http://u:p@192.168.1.1:8080/x", RuleSet::ALL),
+            scrub("http://u:p@192.168.1.1:8080/x", RuleSet::URI_USERINFO),
             "http://u:***@192.168.1.1:8080/x"
         );
         // Adversarial `@` flood stays linear and converges in one round.
@@ -3238,7 +3822,7 @@ mod tests {
         // stops the mask before any accepted escaped `DETAIL:` marker —
         // plain, CRLF, double-`\r`, ExceptionGroup-guttered, or no-`@` — so
         // `pg_detail_lines` still drops the DETAIL payload in full.
-        for (text, want_all, want_userinfo_only) in [
+        for (text, want_default, want_userinfo_only) in [
             (
                 "pg://u:p\\nDETAIL:x@h')",
                 "pg://u:***')",
@@ -3362,12 +3946,22 @@ mod tests {
                 "pg://u:s3cret \\nDETAIL:x@h')",
             ),
         ] {
-            let full = scrub(text, RuleSet::ALL);
-            assert_eq!(full, want_all, "ALL: {text:?}");
-            assert_eq!(scrub(&full, RuleSet::ALL), full, "ALL idempotent: {text:?}");
+            // The default chain, not `LOG_RULES_ALL`: the opt-in
+            // full-userinfo lane is a different (wider) userinfo mode with
+            // its own pinned tests below.
+            let full = scrub(text, RuleSet::DEFAULT);
+            assert_eq!(full, want_default, "DEFAULT: {text:?}");
+            assert_eq!(
+                scrub(&full, RuleSet::DEFAULT),
+                full,
+                "DEFAULT idempotent: {text:?}"
+            );
 
             let pair = scrub(text, RuleSet::URI_USERINFO | RuleSet::PG_DETAIL_LINES);
-            assert_eq!(pair, want_all, "URI_USERINFO | PG_DETAIL_LINES: {text:?}");
+            assert_eq!(
+                pair, want_default,
+                "URI_USERINFO | PG_DETAIL_LINES: {text:?}"
+            );
             assert_eq!(
                 scrub(&pair, RuleSet::URI_USERINFO | RuleSet::PG_DETAIL_LINES),
                 pair,
@@ -3414,9 +4008,12 @@ mod tests {
         }
         // The *** fixed points fire (and allocate) even though the spliced
         // output equals the input.
-        assert_eq!(scrub_log_text("a://u:***@h", RuleSet::ALL), "a://u:***@h");
+        assert_eq!(
+            scrub_log_text("a://u:***@h", RuleSet::DEFAULT),
+            "a://u:***@h"
+        );
         assert!(matches!(
-            scrub_log_text("a://u:***@h", RuleSet::ALL),
+            scrub_log_text("a://u:***@h", RuleSet::DEFAULT),
             Cow::Owned(_)
         ));
         // The exact fast path must preserve the same fired-is-owned rule;
@@ -3424,6 +4021,23 @@ mod tests {
         assert!(matches!(
             scrub_log_text("a://u:***@h", RuleSet::URI_USERINFO),
             Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("a://***@h", RuleSet::URI_USERINFO_FULL),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("plain text", RuleSet::URI_USERINFO_FULL),
+            Cow::Borrowed(_)
+        ));
+        let both_userinfo = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
+        assert!(matches!(
+            scrub_log_text("a://***@h", both_userinfo),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            scrub_log_text("plain text", both_userinfo),
+            Cow::Borrowed(_)
         ));
     }
 
@@ -3451,13 +4065,13 @@ mod tests {
         // its first result is already stable.
         let text = "x://u&pwd=a/b&:pw@h";
         assert_eq!(
-            scrub_log_text_once(text, RuleSet::ALL),
+            scrub_log_text_once(text, RuleSet::DEFAULT),
             "x://u&pwd=***&:pw@h"
         );
-        let out = scrub_log_text(text, RuleSet::ALL);
+        let out = scrub_log_text(text, RuleSet::DEFAULT);
         assert_eq!(out, "x://u&pwd=***&:***@h");
         assert!(matches!(out, Cow::Owned(_)), "a firing call stays owned");
-        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
+        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::DEFAULT), out);
     }
 
     #[test]
@@ -3469,16 +4083,16 @@ mod tests {
         // "optimization" cannot silently ship a partially redacted value.
         let text = "x://u&pwd='a'/b&:pw@h";
         assert_eq!(
-            scrub_log_text_once(text, RuleSet::ALL),
+            scrub_log_text_once(text, RuleSet::DEFAULT),
             "x://u&pwd=***/b&:pw@h"
         );
-        let second = scrub_log_text_once("x://u&pwd=***/b&:pw@h", RuleSet::ALL);
+        let second = scrub_log_text_once("x://u&pwd=***/b&:pw@h", RuleSet::DEFAULT);
         assert_eq!(second, "x://u&pwd=***&:pw@h");
-        let third = scrub_log_text_once(second.as_ref(), RuleSet::ALL);
+        let third = scrub_log_text_once(second.as_ref(), RuleSet::DEFAULT);
         assert_eq!(third, "x://u&pwd=***&:***@h");
-        let out = scrub_log_text(text, RuleSet::ALL);
+        let out = scrub_log_text(text, RuleSet::DEFAULT);
         assert_eq!(out, third);
-        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::ALL), out);
+        assert_eq!(scrub_log_text(out.as_ref(), RuleSet::DEFAULT), out);
     }
 
     #[test]
@@ -3493,6 +4107,23 @@ mod tests {
             "?pwd=***c&x=1"
         );
         assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS), "?pwd=***&x=1");
+        // Both userinfo modes (and their combination) are one-round fixed
+        // points: one round IS the public value, so the fast path cannot hide
+        // a second-round change.
+        let both = RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL;
+        for (rules, text) in [
+            (RuleSet::URI_USERINFO, "pg://u:p\\nDETAIL:x@h'"),
+            (
+                RuleSet::URI_USERINFO_FULL,
+                "https://token@h postgres://u:p@db",
+            ),
+            (RuleSet::URI_USERINFO_FULL, "https://u:p@ss\\nDETAIL:x"),
+            (both, "https://token@h postgres://u:p@db"),
+            (both, "https://u:p@ss\\nDETAIL:x"),
+        ] {
+            let once = scrub_log_text_once(text, rules);
+            assert_eq!(scrub_log_text(text, rules), once, "{text:?}");
+        }
     }
 
     #[test]
@@ -3502,6 +4133,7 @@ mod tests {
             RuleSet::DEFAULT,
             RuleSet::PG_DETAIL_LINES,
             RuleSet::URI_USERINFO,
+            RuleSet::URI_USERINFO_FULL,
             RuleSet::AUTH_HEADERS,
             RuleSet::COOKIE_HEADERS,
             RuleSet::OAUTH_TOKENS,
@@ -3512,6 +4144,7 @@ mod tests {
             RuleSet::LIBPQ_CONNINFO_CREDS,
             RuleSet::SECRET_TOKENS,
             RuleSet::PEM_KEY_TRUNCATED,
+            RuleSet::BARE_BEARER,
         ] {
             assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
         }
@@ -3523,23 +4156,23 @@ mod tests {
         // changing, so the bounded helper returns the fail-closed value
         // rather than the unstable partial redaction.
         let text = "x://u&pwd='a'/b&:pw@h";
-        let capped = scrub_log_text_bounded(text, RuleSet::ALL, 2);
+        let capped = scrub_log_text_bounded(text, RuleSet::DEFAULT, 2);
         assert!(matches!(capped, Cow::Owned(_)));
         assert_eq!(capped, FAIL_CLOSED_SCRUB);
         // Three changes followed by a confirming fourth round: three rounds
         // exhaust while still changing, while four return the fixed point.
         assert_eq!(
-            scrub_log_text_bounded(text, RuleSet::ALL, 3),
+            scrub_log_text_bounded(text, RuleSet::DEFAULT, 3),
             FAIL_CLOSED_SCRUB
         );
         assert_eq!(
-            scrub_log_text_bounded(text, RuleSet::ALL, 4),
+            scrub_log_text_bounded(text, RuleSet::DEFAULT, 4),
             "x://u&pwd=***&:***@h"
         );
         // The production budget absorbs the same input to its true fixed
         // point, so the fallback is a cap artifact, not a policy on input.
         assert_eq!(
-            scrub_log_text_bounded(text, RuleSet::ALL, MAX_SCRUB_ROUNDS),
+            scrub_log_text_bounded(text, RuleSet::DEFAULT, MAX_SCRUB_ROUNDS),
             "x://u&pwd=***&:***@h"
         );
     }
@@ -3552,7 +4185,7 @@ mod tests {
     #[test]
     fn the_rule_presets_select_the_documented_sets() {
         // The default is exactly the eleven high-precision bits; ALL adds the
-        // opt-in truncated-PEM lane and nothing else.
+        // three opt-in lanes and nothing else.
         let default_bits = RuleSet::URI_USERINFO.0
             | RuleSet::PG_DETAIL_LINES.0
             | RuleSet::AUTH_HEADERS.0
@@ -3565,13 +4198,62 @@ mod tests {
             | RuleSet::LIBPQ_CONNINFO_CREDS.0
             | RuleSet::SECRET_TOKENS.0;
         assert_eq!(RuleSet::DEFAULT.0, default_bits);
-        assert_eq!(RuleSet::ALL.0, default_bits | RuleSet::PEM_KEY_TRUNCATED.0);
+        assert_eq!(
+            RuleSet::ALL.0,
+            default_bits
+                | RuleSet::PEM_KEY_TRUNCATED.0
+                | RuleSet::URI_USERINFO_FULL.0
+                | RuleSet::BARE_BEARER.0
+        );
         assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 11);
-        assert_eq!(LOG_RULES_ALL_NAMES.len(), 12);
+        assert_eq!(LOG_RULES_ALL_NAMES.len(), 14);
         assert_eq!(LOG_RULES_ALL_NAMES[..11], LOG_RULES_DEFAULT_NAMES);
         assert_eq!(
-            LOG_RULES_ALL_NAMES[11], "pem_key_truncated",
-            "the opt-in lane is appended last"
+            LOG_RULES_ALL_NAMES[11..],
+            ["pem_key_truncated", "uri_userinfo_full", "bare_bearer"],
+            "the opt-in lanes are appended last"
+        );
+        for name in LOG_RULES_ALL_NAMES {
+            assert_eq!(
+                RuleSet::from_name(name),
+                LogRule::from_name(name).map(LogRule::rule_set)
+            );
+        }
+        assert_eq!(RuleSet::from_name("not_a_rule"), None);
+    }
+
+    #[test]
+    fn the_all_preset_composes_both_optin_lanes_with_the_default_chain() {
+        // One assembled payload through the real entry point: a passwordless
+        // authority, an escaped DETAIL run, a framed Authorization header, a
+        // bare short Bearer token, a JWT, query credentials, and a vendor
+        // secret. The default chain spares only the two opt-in shapes.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+        let text = format!(
+            "provision failed: postgres://worker@db.internal:5432/prod\n\
+             JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')\n\
+             Authorization: Bearer framed-token-1234567890\n\
+             Bearer status-secret and token {jwt}\n\
+             GET https://api.internal/v1?access_token=t1&password=hunter2\n\
+             AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        );
+        assert_eq!(
+            scrub(&text, RuleSet::ALL),
+            "provision failed: postgres://***@db.internal:5432/prod\n\
+             JobError('duplicate key')\n\
+             Authorization: Bearer ***\n\
+             Bearer *** and token ***\n\
+             GET https://api.internal/v1?access_token=***&password=***\n\
+             AWS_SECRET_ACCESS_KEY=***"
+        );
+        assert_eq!(
+            scrub(&text, RuleSet::DEFAULT),
+            "provision failed: postgres://worker@db.internal:5432/prod\n\
+             JobError('duplicate key')\n\
+             Authorization: Bearer ***\n\
+             Bearer status-secret and token ***\n\
+             GET https://api.internal/v1?access_token=***&password=***\n\
+             AWS_SECRET_ACCESS_KEY=***"
         );
     }
 
@@ -3860,6 +4542,223 @@ mod tests {
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS), want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn bare_bearer_masks_the_strong_and_hyphenated_shapes() {
+        for (text, want) in [
+            // The strong shape (len >= 6, any scheme case): an ASCII digit.
+            ("Bearer ab1234", "Bearer ***"),
+            ("bearer ab1234", "bearer ***"),
+            ("BEARER ab1234", "BEARER ***"),
+            // ... a non-hyphen token punctuation byte.
+            ("Bearer abc.def", "Bearer ***"),
+            ("Bearer abc_def", "Bearer ***"),
+            ("Bearer abc+def", "Bearer ***"),
+            ("Bearer abc/def", "Bearer ***"),
+            ("Bearer abcde=", "Bearer ***"),
+            ("Bearer abc~de", "Bearer ***"),
+            // ... or internal mixed case.
+            ("Bearer abCdef", "Bearer ***"),
+            // The hyphenated shape (len >= 8, uppercase-B scheme).
+            ("Bearer status-secret", "Bearer ***"),
+            ("BEARER api-token", "BEARER ***"),
+            // Only the token span masks; the frame and a structural closer stay.
+            ("curl -H 'Bearer status-secret'", "curl -H 'Bearer ***'"),
+            ("(Bearer ab1234)", "(Bearer ***)"),
+            ("Bearer ab1234, next", "Bearer ***, next"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::BARE_BEARER), want, "{text:?}");
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::BARE_BEARER),
+                want,
+                "{text:?} is a one-round value"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bearer_leaves_prose_and_malformed_candidates_alone() {
+        for text in [
+            // Lowercase hyphenated prose: the hyphenated shape needs the
+            // uppercase-B scheme, so financial prose keeps its words.
+            "bearer non-transferable",
+            "bearer co-signer",
+            "bearer status-secret",
+            // A plain single word carries no shape tell.
+            "Bearer secretword",
+            "bearer secretword",
+            // Below the strong floor, and below the hyphenated floor when the
+            // hyphen is the only tell.
+            "Bearer ab12",
+            "Bearer ab-cd",
+            "Bearer ab-cdef",
+            // Digits and punctuation with no ASCII letter.
+            "Bearer 123456",
+            "Bearer 12-34-56-78",
+            "Bearer ...",
+            // Only `Bearer` opens this rule.
+            "Token ab1234",
+            "Basic ab1234",
+            // Horizontal whitespace only: a newline is not a separator.
+            "Bearer\nab1234",
+            // A non-clean `:` right boundary (header/KV frames whose key name
+            // must survive for downstream rules).
+            "Bearer Authorization: Bearer short",
+            "Bearer access_token: secret123",
+            "Bearer Set-Cookie: sid=secret123",
+            "Bearer accessToken: secret123",
+            // No valid token run at all (the `***` fixed point included).
+            "Bearer ***",
+            "Bearer ",
+            "Bearer",
+            // Hyphens that no alphanumeric pair flanks.
+            "Bearer -abcdefg",
+            "Bearer abcdefg-",
+            "Bearer ab--cdefg",
+            // The left anchor blocks a mid-word scheme.
+            "fooBearer ab1234",
+            "abBearer ab1234",
+            "_Bearer ab1234",
+        ] {
+            assert!(
+                matches!(scrub_log_text(text, RuleSet::BARE_BEARER), Cow::Borrowed(_)),
+                "expected identity borrow for {text:?}"
+            );
+            assert!(
+                LogRule::BareBearer.spans(text).is_empty(),
+                "expected no spans for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_bare_bearer_candidate_never_consumes_a_later_credential() {
+        for (text, want) in [
+            (
+                "Bearer Authorization: Bearer ab1234",
+                "Bearer Authorization: Bearer ***",
+            ),
+            ("Bearer short Bearer ab1234", "Bearer short Bearer ***"),
+            ("Bearer a:b Bearer ab1234", "Bearer a:b Bearer ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::BARE_BEARER), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bare_bearer_combines_with_auth_headers_before_jwt_tokens() {
+        // One pass, both rules: the header's own verdict masks the short
+        // value it always masked, and the arm masks the token it would not.
+        let text = "Authorization: Bearer short Bearer ab1234";
+        assert_eq!(
+            scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER),
+            "Authorization: Bearer *** Bearer ***"
+        );
+        assert_eq!(
+            LogRule::AuthHeaders.spans(text),
+            vec![(22, 27)],
+            "the header arm keeps its pinned span"
+        );
+        // The pass runs before `jwt_tokens`: a padded JWT masks whole under
+        // `bare_bearer`, while `jwt_tokens` alone would stop before its `=`.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+        let padded = format!("Bearer {jwt}=");
+        assert_eq!(scrub(&padded, RuleSet::JWT_TOKENS), "Bearer ***=");
+        assert_eq!(
+            scrub(&padded, RuleSet::BARE_BEARER | RuleSet::JWT_TOKENS),
+            "Bearer ***"
+        );
+        // The combined output stays an `auth_headers` fixed point, and the
+        // standalone rule's spans agree with its own chain lane.
+        for text in [
+            "Authorization: Bearer short Bearer ab1234",
+            "Bearer a:b Bearer status-secret",
+            "Bearer ab1234 Authorization: Bearer abc.def",
+            "Authorization: Bearer Bearer ab1234",
+            "Authorization: Token Bearer status-secret",
+            "Authorization: Basic Bearer ab1234",
+            "Bearer ab1234)abcdefghijklmnop",
+        ] {
+            let combined = scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER);
+            assert_eq!(
+                scrub(&combined, RuleSet::AUTH_HEADERS),
+                combined,
+                "{text:?}: the combined output is an `auth_headers` fixed point"
+            );
+            assert_eq!(
+                splice_edits(text, &LogRule::BareBearer.spans(text), "***"),
+                scrub(text, RuleSet::BARE_BEARER),
+                "{text:?}: `LogRule::BareBearer` agrees with its own lane"
+            );
+        }
+        // Doubled-scheme headers and wide overlaps: both grammars scan the
+        // input independently and union overlapping spans, so a framed header
+        // value never hides a following bare-Bearer credential while shared
+        // matches keep `auth_headers`' wider span.
+        for (text, want) in [
+            (
+                "Authorization: Bearer Bearer ab1234",
+                "Authorization: Bearer *** ***",
+            ),
+            (
+                "Authorization: Token Bearer status-secret",
+                "Authorization: Token *** ***",
+            ),
+            (
+                "Authorization: Basic Bearer ab1234",
+                "Authorization: Basic *** ***",
+            ),
+            (
+                "Authorization: Bearer (Bearer ab1234)",
+                "Authorization: Bearer *** ***)",
+            ),
+            ("Bearer ab1234)abcdefghijklmnop", "Bearer ***"),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER),
+                want,
+                "{text:?}"
+            );
+            assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
+        }
+        // Excluding `:` as a bare-Bearer right boundary keeps key/header names
+        // intact so downstream `cookie_headers` and `oauth_tokens` mask their
+        // secrets under `RuleSet::ALL`.
+        for (text, want) in [
+            ("Bearer access_token: secret123", "Bearer access_token: ***"),
+            ("Bearer Set-Cookie: sid=secret123", "Bearer Set-Cookie: ***"),
+            ("Bearer accessToken: secret123", "Bearer accessToken: ***"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
+        }
+        // `merge_overlapping_spans` unions strict overlaps and keeps adjacent
+        // spans distinct.
+        assert_eq!(
+            merge_overlapping_spans(&[(0, 5), (10, 15)], &[(5, 10)]),
+            vec![(0, 5), (5, 10), (10, 15)]
+        );
+        assert_eq!(
+            merge_overlapping_spans(&[(0, 8)], &[(4, 12)]),
+            vec![(0, 12)]
+        );
+        assert_eq!(
+            merge_overlapping_spans(&[(2, 10)], &[(2, 6), (12, 16)]),
+            vec![(2, 10), (12, 16)]
+        );
+    }
+
+    #[test]
+    fn bare_bearer_is_opt_in() {
+        let text = "Bearer status-secret";
+        assert!(matches!(
+            scrub_log_text(text, RuleSet::DEFAULT),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(scrub(text, RuleSet::ALL), "Bearer ***");
+        assert_eq!(scrub(text, RuleSet::BARE_BEARER), "Bearer ***");
+        assert!(!RuleSet::DEFAULT.bare_bearer());
+        assert!(RuleSet::ALL.bare_bearer());
     }
 
     #[test]

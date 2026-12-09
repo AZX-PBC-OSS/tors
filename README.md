@@ -165,7 +165,7 @@ edge cases are in the [API reference](docs/api.md).
 | Text segmentation (UAX #29) | `grapheme_count`, `word_bounds`(+`_iter`), `word_count`, `sentence_bounds`(+`_iter`), `sentence_count` |
 | Diffing (`difflib`-compatible) | `diff_opcodes`, `diff_opcodes_lines` |
 | Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
-| Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (twelve named rules, including `cookie_headers` and the extended credential-key set), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`, `CompiledPatterns` |
+| Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (fourteen named rules: the eleven high-precision defaults plus the opt-in `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer` lanes), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`, `CompiledPatterns` |
 | Escape-parity byte scan | `contains_unescaped`, `find_unescaped` |
 | JSON validity gate (parse-and-discard) | `json_is_valid` |
 | Byte lengths without the encode copy | `utf8_byte_len`, `utf16_byte_len` |

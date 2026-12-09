@@ -77,9 +77,22 @@ selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
 import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");        // the default preset
-scrubLogText(line, "all");            // adds the truncated-PEM lane
+scrubLogText(line, "all");            // adds the truncated-PEM, full-userinfo, and bare-Bearer lanes
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4
+```
+
+The three opt-in log lanes stay off by default and are selected by name,
+`"all"`, or `LOG_RULES_ALL`. `uri_userinfo_full` masks the whole userinfo
+segment, passwordless authorities included; `bare_bearer` masks a
+token-shaped standalone `Bearer <token>` that `auth_headers`' conservative
+bare-scheme guard spares:
+
+```ts
+scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
+// "connect postgres://***@db.internal:5432/prod"
+scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
+// "retry with Bearer ***"
 ```
 
 The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `SECRET_RULES_DEFAULT`,
@@ -294,7 +307,26 @@ The engine validates the spec at compile time — an unknown field, a value it
 cannot accept, or a mistyped enum is a `TorsError` before any text is scanned,
 never silently ignored. `fromJson` compiles the raw JSON document, the shape a
 Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
-and the preset constants without loading WebAssembly at all.
+and the preset constants without loading WebAssembly at all. A `log:` builtin
+stages one of `scrubLogText`'s named rules in the compiled pass, opt-in lanes
+included:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const worker = CompiledRedactor.fromRules([
+  Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+  Rule.builtin("bearer", "log:bare_bearer"),
+]);
+
+try {
+  worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret");
+  // "connect postgres://***@db.internal:5432/prod with Bearer ***"
+} finally {
+  worker.free();
+}
+```
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
 `findSpans`, `contains`, `scrubFolded`, and `containsFolded` cover the

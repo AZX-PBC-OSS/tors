@@ -42,6 +42,33 @@ test("docs built-in scrubbers return their documented outputs", () => {
   );
 });
 
+test("docs log-text opt-in lanes and their compiled builtins match runtime behavior", () => {
+  assert.equal(
+    scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]),
+    "connect postgres://***@db.internal:5432/prod",
+  );
+  assert.equal(
+    scrubLogText("retry with Bearer status-secret", ["bare_bearer"]),
+    "retry with Bearer ***",
+  );
+
+  // Uses `try / finally` rather than `using` so the suite runs on the declared Node 22 floor.
+  const worker = CompiledRedactor.fromRules([
+    Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+    Rule.builtin("bearer", "log:bare_bearer"),
+  ]);
+  try {
+    assert.equal(
+      worker.scrub(
+        "connect postgres://worker@db.internal:5432/prod with Bearer status-secret",
+      ),
+      "connect postgres://***@db.internal:5432/prod with Bearer ***",
+    );
+  } finally {
+    worker.free();
+  }
+});
+
 test("docs fold-then-detect and stripInvisible examples match runtime behavior", () => {
   const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
   const folded = foldWithOffsets(source, "renderless");

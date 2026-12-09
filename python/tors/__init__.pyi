@@ -323,7 +323,20 @@ def scrub_secrets_report(
 # keyword lookbehind over the shared six, with optional horizontal
 # whitespace around the `=` and single-quoted / double-quoted / unquoted
 # values), then secret_tokens, the secret_impl high-precision grammars,
-# spliced to ***. LOG_RULES_ALL adds the opt-in pem_key_truncated lane. [] is the
+# spliced to ***. The userinfo pass runs in its widest mode when the opt-in
+# uri_userinfo_full is selected: the WHOLE userinfo segment masks
+# (scheme://***@host), so passwordless scheme://token@host authorities mask
+# too, and selecting uri_userinfo alongside it changes nothing (widest mode
+# wins). The auth-header pass combines `auth_headers` with the opt-in
+# bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
+# b64token run, clean right boundary excluding `:`, and a strong or
+# hyphenated shape guard): when both are selected, both grammars scan the
+# input and overlapping value spans are unioned before splicing, keeping
+# `auth_headers`' wider span on shared matches while ensuring a framed header
+# value never hides a following bare-Bearer credential (without touching
+# log:auth_headers' pinned standalone contract). LOG_RULES_ALL
+# adds the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
+# lanes. [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
 # the accepted set. SECURITY POLICY: the
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
@@ -349,10 +362,11 @@ def scrub_log_text(
     rules: Sequence[LogRuleName] | None = None,
 ) -> str: ...
 
-# The `scrub_log_text` rule presets, in canonical pass order: the exact
+# The `scrub_log_text` rule presets, in published name order: the exact
 # membership `rules=None` (= LOG_RULES_DEFAULT) and the opt-in
-# `pem_key_truncated` lane (= LOG_RULES_ALL) select. Passing a preset
-# tuple back as `rules=` selects the same set.
+# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` lanes
+# (= LOG_RULES_ALL) select.
+# Passing a preset tuple back as `rules=` selects the same set.
 LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 LOG_RULES_ALL: tuple[LogRuleName, ...]
 

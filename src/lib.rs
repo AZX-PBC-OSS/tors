@@ -877,9 +877,10 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "SECRET_RULES_ALL",
         pyo3::types::PyTuple::new(m.py(), secret_impl::SECRET_RULES_ALL_NAMES)?,
     )?;
-    // The `scrub_log_text` rule presets, same discipline: the canonical
-    // pass-order names, so `rules=LOG_RULES_DEFAULT` selects the default
-    // set and `LOG_RULES_ALL` adds the opt-in truncated-PEM lane.
+    // The `scrub_log_text` rule presets, same discipline: the published
+    // names, so `rules=LOG_RULES_DEFAULT` selects the default set and
+    // `LOG_RULES_ALL` adds the truncated-PEM, full-userinfo, and
+    // bare-bearer lanes.
     m.add(
         "LOG_RULES_DEFAULT",
         pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_DEFAULT_NAMES)?,

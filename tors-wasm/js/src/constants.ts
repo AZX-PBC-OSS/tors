@@ -31,8 +31,14 @@ export const LOG_RULES_DEFAULT = [
   "secret_tokens",
 ] as const;
 
-/** Every log rule: the default set plus the opt-in truncated-PEM lane. */
-export const LOG_RULES_ALL = [...LOG_RULES_DEFAULT, "pem_key_truncated"] as const;
+/** Every log rule: the default set plus the opt-in truncated-PEM, full-userinfo,
+ * and bare-bearer lanes. */
+export const LOG_RULES_ALL = [
+  ...LOG_RULES_DEFAULT,
+  "pem_key_truncated",
+  "uri_userinfo_full",
+  "bare_bearer",
+] as const;
 
 /** A log rule name. */
 export type LogRuleName = (typeof LOG_RULES_ALL)[number];

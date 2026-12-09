@@ -1,0 +1,19 @@
+bearer non-transferable
+bearer co-signer
+bearer status-secret
+Bearer secretword
+Bearer ab12
+Bearer abCde
+Bearer ab-cd
+Bearer -alphabet
+Bearer alphabet-
+Bearer alpha--beta
+Bearer ***
+Token ab1234
+Basic ab1234
+Bearer Authorization: Bearer short
+Bearer short Bearer ab1234
+Bearer a:b Bearer ab1234
+fooBearer ab1234
+Bearer
+ab1234

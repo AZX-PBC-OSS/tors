@@ -173,6 +173,74 @@ class TestApiReferenceExamples:
             == "pg://u:s3cret ')"
         )
 
+    def test_scrub_log_text_optin_lanes_examples(self) -> None:
+        # docs/api.md's two opt-in lane examples, pinned byte-exact: the
+        # widest userinfo mode masks a passwordless authority whole, and the
+        # bare-token lane masks the short credential `auth_headers` spares.
+        assert (
+            tors.scrub_log_text(
+                "connect postgres://worker@db.internal:5432/prod",
+                ["uri_userinfo_full"],
+            )
+            == "connect postgres://***@db.internal:5432/prod"
+        )
+        assert (
+            tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
+            == "retry with Bearer ***"
+        )
+
+    def test_scrub_log_text_uri_userinfo_full_boundaries(self) -> None:
+        # docs/api.md's `uri_userinfo_full` bullet: the widest mode masks the
+        # whole userinfo, truncates fail-closed only after a real candidate,
+        # leaves empty authorities and non-URI userinfo alone, and leaves a
+        # `host:port` authority alone unless a pathless one is glued to the
+        # escaped `DETAIL:` marker that makes it indistinguishable from
+        # `user:password`.
+        for text, expected in [
+            ("https://token@host", "https://***@host"),
+            ("postgres://user:pass@host", "postgres://***@host"),
+            ("https://u:p@ss\\nDETAIL:", "https://***\\nDETAIL:"),
+            ("postgres://user:secret\\nDETAIL:", "postgres://***\\nDETAIL:"),
+            ("https://token@h\\nDETAIL:", "https://***\\nDETAIL:"),
+            (
+                "https://example.com:8080\\nDETAIL:connection refused",
+                "https://***\\nDETAIL:connection refused",
+            ),
+        ]:
+            assert tors.scrub_log_text(text, ["uri_userinfo_full"]) == expected, text
+        for text in (
+            "https://example.com\\nDETAIL:",
+            "https://@host\\nDETAIL:",
+            "https://:\\nDETAIL:",
+            "https://@host",
+            "https://:@host",
+            "mailto:a@b",
+            "https://example.com:8080",
+            "https://example.com:8080/api",
+        ):
+            assert tors.scrub_log_text(text, ["uri_userinfo_full"]) is text, text
+
+    def test_scrub_log_text_bare_bearer_examples(self) -> None:
+        # docs/api.md's `bare_bearer` bullet and its disclosed tradeoffs: a
+        # hyphenated word after a capitalized scheme matches, lowercase prose
+        # and a plain single word stay, and a header frame or an existing mask
+        # never fires.
+        assert (
+            tors.scrub_log_text(
+                "Bearer non-transferable under the license", ["bare_bearer"]
+            )
+            == "Bearer *** under the license"
+        )
+        for text in (
+            "bearer status-secret",
+            "bearer of bad news",
+            "Bearer secretword",
+            "Bearer Authorization: Bearer short",
+            "Bearer ***",
+            "Basic dXNlcjpwYXNz",
+        ):
+            assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
+
     def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
         # docs/api.md's one-call fixed-point contract: the corner needs
         # several internal rounds, but the first returned value is already
@@ -682,6 +750,18 @@ class TestCompiledRedactorExamples:
         assert warden.scrub("https://user:pass@host/v1/file.py") == (
             "https://user:***@host/v1/file.py"
         )
+
+    def test_optin_log_builtin_examples(self) -> None:
+        # docs/api.md's `log:` builtin examples for the two opt-in lanes.
+        worker = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+                tors.Rule.builtin("bearer", "log:bare_bearer"),
+            ]
+        )
+        assert worker.scrub(
+            "connect postgres://worker@db.internal:5432/prod with Bearer status-secret"
+        ) == "connect postgres://***@db.internal:5432/prod with Bearer ***"
 
     def test_token_salt_goldens(self) -> None:
         def build(salt: str | None) -> str:

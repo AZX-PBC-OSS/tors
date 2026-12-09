@@ -1,0 +1,9 @@
+psycopg.OperationalError: pg://u:p\nDETAIL:x@h')
+psycopg.OperationalError: pg://token@h\nDETAIL:  Key (email)=(a@b)')
+psycopg.OperationalError: pg://u:secret\r\nDETAIL:x@h')
+ExceptionGroup: pg://u:hunter2\n    +   | DETAIL:x@h')
+pg://u:foo\r\r\nDETAIL:x@h')
+https://example.com\nDETAIL:connection refused
+https://example.com:8080/api\nDETAIL:connection refused
+https://@host\nDETAIL:x
+https://:@host\nDETAIL:x

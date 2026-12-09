@@ -138,6 +138,8 @@ LogRuleName = Literal[
     "libpq_conninfo_creds",
     "secret_tokens",
     "pem_key_truncated",
+    "uri_userinfo_full",
+    "bare_bearer",
 ]
 
 # The `scrub_pii` `rules=` closed set: the two contact rules, the keys rule,

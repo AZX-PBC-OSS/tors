@@ -336,6 +336,26 @@ fn log_scrub_defaults_presets_and_selection_agree() {
         core::scrub_log_text(truncated, Some("all")).expect("the all preset"),
         "***"
     );
+    // The full-userinfo opt-in lane: a passwordless authority masks only under the
+    // default-plus-opt-in preset (`all`), never the default set, and the
+    // widest mode subsumes the password-only rule.
+    let passwordless = "https://token@host";
+    assert_eq!(
+        core::scrub_log_text(passwordless, None).expect("the default set"),
+        passwordless
+    );
+    assert_eq!(
+        core::scrub_log_text(passwordless, Some("all")).expect("the all preset"),
+        "https://***@host"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "postgres://u:pw@h",
+            Some(r#"["uri_userinfo","uri_userinfo_full"]"#)
+        )
+        .expect("a combined userinfo selection"),
+        "postgres://***@h"
+    );
 }
 
 #[test]
@@ -363,8 +383,8 @@ fn log_scrub_returns_the_one_call_fixed_point() {
 #[test]
 fn log_scrub_converges_for_a_single_rule_selection() {
     // The binding parses the names into the rule set, so both a one-round lane
-    // and a lane that needs the loop are observable here: `uri_userinfo` alone
-    // is a proven one-round fixed point, while the conninfo value grammar's
+    // and a lane that needs the loop are observable here: each userinfo mode
+    // alone is a proven one-round fixed point, while the conninfo value grammar's
     // quoted alternative leaves a tail the unquoted one consumes next round.
     for (rules, text, expected) in [
         (
@@ -494,7 +514,23 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "-----BEGIN RSA PRIVATE KEY-----\nMII",
             "***",
         ),
+        (
+            "uri_userinfo_full",
+            "https://token@host",
+            "https://***@host",
+        ),
+        ("bare_bearer", "Bearer status-secret", "Bearer ***"),
     ];
+    assert_eq!(
+        cases.len(),
+        tors::scrub_impl::LOG_RULES_ALL_NAMES.len(),
+        "every published log rule must have a case in this table"
+    );
+    let case_names: std::collections::BTreeSet<&str> =
+        cases.iter().map(|&(name, _, _)| name).collect();
+    let expected_names: std::collections::BTreeSet<&str> =
+        tors::scrub_impl::LOG_RULES_ALL_NAMES.into_iter().collect();
+    assert_eq!(case_names, expected_names);
     for (name, text, expected) in cases {
         let selection = format!(r#"["{name}"]"#);
         assert_eq!(
@@ -518,6 +554,31 @@ fn every_log_rule_name_selects_the_canonical_rule() {
         )
         .expect("default rules include cookie_headers"),
         "Set-Cookie: ***"
+    );
+    assert_eq!(
+        core::scrub_log_text("Bearer status-secret", None).expect("default rules"),
+        "Bearer status-secret",
+        "bare_bearer is opt-in"
+    );
+    assert_eq!(
+        core::scrub_log_text("Bearer status-secret", Some("all")).expect("all rules"),
+        "Bearer ***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer short Bearer ab1234",
+            Some(r#"["auth_headers","bare_bearer"]"#),
+        )
+        .expect("the combined auth-header pass"),
+        "Authorization: Bearer *** Bearer ***"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer Bearer ab1234",
+            Some(r#"["auth_headers","bare_bearer"]"#),
+        )
+        .expect("doubled-scheme auth-header pass"),
+        "Authorization: Bearer *** ***"
     );
     assert_eq!(
         core::scrub_log_text("cookie: chocolate chip", None).expect("prose stays untouched"),

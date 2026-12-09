@@ -41,6 +41,16 @@ assert "***" in scrubbed
 # Exported presets are valid `rules=` sequences, not merely runtime tuples.
 default_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_DEFAULT)
 all_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_ALL)
+all_log_rules: tuple[tors.LogRuleName, ...] = tors.LOG_RULES_ALL
+assert {"uri_userinfo_full", "bare_bearer"} <= set(all_log_rules)
+optin_log_rules: tuple[tors.LogRuleName, ...] = ("uri_userinfo_full", "bare_bearer")
+assert_together: str = tors.scrub_log_text(
+    "connect postgres://worker@db.internal:5432/prod with Bearer status-secret",
+    optin_log_rules,
+)
+assert assert_together == (
+    "connect postgres://***@db.internal:5432/prod with Bearer ***"
+)
 default_secret: str = tors.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
 all_secrets: str = tors.scrub_secrets_report("plain", tors.SECRET_RULES_ALL)["text"]
 
@@ -449,6 +459,21 @@ raw_spans: list[tors.RedactorSpan] = redactor.find_spans(
 assert len(raw_spans) == 1
 redactor_report: tors.RedactorReport = redactor.scrub_report("account=sk-12345678")
 assert redactor_report["counts"] == {"hold_token": 1}
+
+# The opt-in log lanes are `log:` builtins: the same span scanners the named
+# rules run, staged beside a consumer's own rules.
+log_worker: tors.CompiledRedactor = tors.CompiledRedactor(
+    [
+        tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+        tors.Rule.builtin("bearer", "log:bare_bearer"),
+    ]
+)
+log_worker_text: str = log_worker.scrub(
+    "connect postgres://worker@db.internal:5432/prod with Bearer status-secret"
+)
+assert log_worker_text == (
+    "connect postgres://***@db.internal:5432/prod with Bearer ***"
+)
 report_span: tors.RedactorSpan = redactor_report["spans"][0]
 assert (report_span["rule"], report_span["label"]) == ("hold_token", "hold_token")
 folded_scrub: str = redactor.scrub_folded(

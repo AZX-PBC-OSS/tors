@@ -927,6 +927,211 @@ def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None
         assert redactor.scrub(text) is text, text
 
 
+def test_builtin_uri_userinfo_full_masks_the_whole_userinfo_with_redactor_spans() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")]
+    )
+
+    # The opt-in widest mode subsumes the password rule: a passwordless
+    # authority masks too, and the spans are the whole userinfo segment.
+    text = "https://token@h postgres://u:pw@db/x"
+    assert redactor.scrub(text) == "https://***@h postgres://***@db/x"
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["uri_userinfo_full"])
+    report = redactor.scrub_report(text)
+    assert report["text"] == "https://***@h postgres://***@db/x"
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [(8, 13), (27, 31)]
+    # Empty and colon-only userinfo, and a host-only authority, stay as they are.
+    for untouched in [
+        "https://@host",
+        "https://:@host",
+        "https://::\\nDETAIL:x",
+        "https://example.com:8080/api",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    # The password-only rule keeps its own narrower span on the same text.
+    narrow = tors.CompiledRedactor([tors.Rule.builtin("userinfo", "log:uri_userinfo")])
+    assert narrow.scrub(text) == "https://token@h postgres://u:***@db/x"
+
+
+def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("bearer", "log:bare_bearer")])
+
+    text = "Bearer status-secret and Bearer ab1234"
+    masked = "Bearer *** and Bearer ***"
+    assert redactor.scrub(text) == masked
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["bare_bearer"])
+    report = redactor.scrub_report(text)
+    assert report["text"] == masked
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [
+        (7, 20),
+        (32, 38),
+    ]
+    # The prose the conservative `auth_headers` guard protects stays as it is,
+    # and so does an already-masked value.
+    for untouched in [
+        "bearer status-secret",
+        "Bearer secretword",
+        "Bearer Authorization: Bearer short",
+        "Bearer ***",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    # Both grammars scan independently and union overlapping spans, so the
+    # composed builtins match `scrub_log_text(..., ["auth_headers", "bare_bearer"])`
+    # across mixed and doubled-scheme inputs.
+    combined = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    mixed = "Authorization: Bearer short Bearer ab1234"
+    assert combined.scrub(mixed) == "Authorization: Bearer *** Bearer ***"
+    assert combined.scrub(mixed) == tors.scrub_log_text(
+        mixed, ["auth_headers", "bare_bearer"]
+    )
+    for doubled, expected in (
+        ("Authorization: Bearer Bearer ab1234", "Authorization: Bearer *** ***"),
+        (
+            "Authorization: Token Bearer status-secret",
+            "Authorization: Token *** ***",
+        ),
+        ("Authorization: Bearer (Bearer ab1234)", "Authorization: Bearer *** ***)"),
+    ):
+        assert combined.scrub(doubled) == expected, doubled
+        assert (
+            tors.scrub_log_text(doubled, ["auth_headers", "bare_bearer"]) == expected
+        ), doubled
+    # `log:auth_headers` keeps its own pinned verdict on the same text.
+    narrow = tors.CompiledRedactor([tors.Rule.builtin("auth", "log:auth_headers")])
+    assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
+
+
+_COMPOSITE_LOG_TEXT = st.lists(
+    st.sampled_from(
+        [
+            "Authorization: Bearer ",
+            "Bearer ",
+            "bearer ",
+            "BEARER ",
+            "Basic ",
+            "Token ",
+            "ab1234",
+            "ab123",
+            "abc.def",
+            "abCdef",
+            "secretword",
+            "status-secret",
+            "a123456789012345",
+            "***",
+            "https://token@h",
+            "postgres://u:pw@h",
+            " ",
+            "\t",
+            "\n",
+            ":",
+            "=",
+            ",",
+            "'",
+            "é",
+            "\u093e",
+        ]
+    ),
+    max_size=16,
+)
+
+
+@given(_COMPOSITE_LOG_TEXT)
+@settings(max_examples=100, deadline=None)
+def test_log_builtins_match_the_scrub_chain_on_composite_text(
+    pieces: list[str],
+) -> None:
+    # Nested schemes and rejected prefixes exercise the redactor's overlap
+    # resolution, not just the scanners' isolated headline shapes.
+    text = "".join(pieces)
+    bearer_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("bearer", "log:bare_bearer")]
+    )
+    userinfo_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full")]
+    )
+    auth_redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers")]
+    )
+    auth_bearer_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    for rules, redactor in (
+        (["bare_bearer"], bearer_redactor),
+        (["uri_userinfo_full"], userinfo_redactor),
+        (["auth_headers", "bare_bearer"], auth_bearer_redactor),
+    ):
+        assert redactor.scrub(text) == tors.scrub_log_text(text, rules), rules
+
+    # Across this generated agreement class, the three-rule composite redactor
+    # matches `scrub_log_text`, stays idempotent on both surfaces, and covers
+    # every single-rule span monotonically.
+    composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
+    composite_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    redactor_out = composite_redactor.scrub(text)
+    chain_out = tors.scrub_log_text(text, composite_rules)
+    assert redactor_out == chain_out, text
+    assert composite_redactor.scrub(redactor_out) == redactor_out
+    assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+
+    composite_spans = [
+        (span["start"], span["end"]) for span in composite_redactor.find_spans(text)
+    ]
+    for single_name, single_redactor in (
+        ("bare_bearer", bearer_redactor),
+        ("uri_userinfo_full", userinfo_redactor),
+        ("auth_headers", auth_redactor),
+    ):
+        for span in single_redactor.find_spans(text):
+            s, e = span["start"], span["end"]
+            assert any(rs <= s and e <= re for rs, re in composite_spans), (
+                single_name,
+                (s, e),
+                composite_spans,
+                text,
+            )
+
+
+def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
+    # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
+    # `CompiledRedactor` scans the original text independently per builtin and
+    # splices adjacent/non-overlapping spans in one pass, whereas `scrub_log_text`
+    # runs canonical ordered passes (`uri_userinfo_full` replaces `'` with `***`
+    # first, so `auth_headers` then consumes the whole `https://***@h` token).
+    composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
+    composite_redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
+            tors.Rule.builtin("auth", "log:auth_headers"),
+            tors.Rule.builtin("bearer", "log:bare_bearer"),
+        ]
+    )
+    divergent = "Authorization: Bearer https://'@h"
+    redactor_out = composite_redactor.scrub(divergent)
+    chain_out = tors.scrub_log_text(divergent, composite_rules)
+    assert redactor_out == "Authorization: Bearer ******@h"
+    assert chain_out == "Authorization: Bearer ***"
+    # Single-pass `CompiledRedactor` only collapses `******@h` on a second pass,
+    # whereas `scrub_log_text` reaches the fixed point in one call.
+    assert composite_redactor.scrub(redactor_out) == chain_out
+    assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+
+
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "cookie", "builtin": "log:cookie_headers"}]

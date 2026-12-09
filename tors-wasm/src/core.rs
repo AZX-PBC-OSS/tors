@@ -94,26 +94,12 @@ fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
     }
     let mut set = RuleSet::EMPTY;
     for name in parse_json::<Vec<String>>("rules_json", raw)? {
-        let rule = match name.as_str() {
-            "pg_detail_lines" => RuleSet::PG_DETAIL_LINES,
-            "uri_userinfo" => RuleSet::URI_USERINFO,
-            "uri_query_creds" => RuleSet::URI_QUERY_CREDS,
-            "uri_query_creds_extended" => RuleSet::URI_QUERY_CREDS_EXTENDED,
-            "libpq_conninfo_creds" => RuleSet::LIBPQ_CONNINFO_CREDS,
-            "secret_tokens" => RuleSet::SECRET_TOKENS,
-            "auth_headers" => RuleSet::AUTH_HEADERS,
-            "cookie_headers" => RuleSet::COOKIE_HEADERS,
-            "oauth_tokens" => RuleSet::OAUTH_TOKENS,
-            "jwt_tokens" => RuleSet::JWT_TOKENS,
-            "presigned_url_sigs" => RuleSet::PRESIGNED_URL_SIGS,
-            "pem_key_truncated" => RuleSet::PEM_KEY_TRUNCATED,
-            other => {
-                return Err(CoreError::invalid_rule(format!(
-                    "rules_json: unknown log rule {other:?}; expected one of ({})",
-                    accepted(&scrub_impl::LOG_RULES_ALL_NAMES)
-                )));
-            }
-        };
+        let rule = RuleSet::from_name(&name).ok_or_else(|| {
+            CoreError::invalid_rule(format!(
+                "rules_json: unknown log rule {name:?}; expected one of ({})",
+                accepted(&scrub_impl::LOG_RULES_ALL_NAMES)
+            ))
+        })?;
         set |= rule;
     }
     Ok(set)

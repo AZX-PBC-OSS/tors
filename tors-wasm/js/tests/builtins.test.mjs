@@ -39,7 +39,7 @@ import { refused, test } from "./support.mjs";
 /** A well-formed AWS access key: the shape the secret rules match. */
 const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
 
-test("scrubLogText redacts the default rules and only adds the truncated-PEM lane under all", () => {
+test("scrubLogText redacts the default rules and adds the opt-in lanes under all", () => {
   assert.equal(scrubLogText("password=hunter2"), "password=***");
   assert.equal(
     scrubLogText('{"access_token": "\\u005asecret\\/123", "client_secret": "s3cr3t"}'),
@@ -93,8 +93,9 @@ test("scrubLogText returns the one-call fixed point", () => {
 
 test("scrubLogText converges in one call for a single named rule", () => {
   // The package parses the names into the rule set, so both a one-round lane and a lane
-  // that needs the loop are observable: `uri_userinfo` alone is a one-round fixed point,
-  // while a quoted conninfo value leaves a tail the unquoted one consumes next round.
+  // that needs the loop are observable: the userinfo lanes (`uri_userinfo` and the
+  // opt-in widest mode `uri_userinfo_full`) are one-round fixed points, while a quoted
+  // conninfo value leaves a tail the unquoted one consumes next round.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
     [
@@ -113,6 +114,29 @@ test("scrubLogText converges in one call for a single named rule", () => {
       "pg://u:***\\n    +   | DETAIL:x@h')",
     ],
     [["uri_userinfo"], "pg://u:hunter2\\nDETAIL:no-at')", "pg://u:***\\nDETAIL:no-at')"],
+    [["uri_userinfo_full"], "https://token@host", "https://***@host"],
+    [["uri_userinfo_full"], "postgres://user:pass@host/db", "postgres://***@host/db"],
+    [["uri_userinfo_full"], "https://@host", "https://@host"],
+    [["uri_userinfo_full"], "https://:@host", "https://:@host"],
+    [["bare_bearer"], "Bearer status-secret", "Bearer ***"],
+    [["bare_bearer"], "BEARER api-token", "BEARER ***"],
+    [["bare_bearer"], "bearer status-secret", "bearer status-secret"],
+    [["bare_bearer"], "Bearer secretword", "Bearer secretword"],
+    [
+      ["auth_headers", "bare_bearer"],
+      "Authorization: Bearer short Bearer ab1234",
+      "Authorization: Bearer *** Bearer ***",
+    ],
+    [
+      ["auth_headers", "bare_bearer"],
+      "Authorization: Bearer Bearer ab1234",
+      "Authorization: Bearer *** ***",
+    ],
+    [
+      ["uri_userinfo", "uri_userinfo_full"],
+      "https://token@h postgres://u:pw@db",
+      "https://***@h postgres://***@db",
+    ],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
@@ -164,6 +188,57 @@ test("the log preset constants select what the module selects", () => {
   assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /sid=abc/);
   assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /wJalrXUtnFEMI/);
+  // The opt-in lanes are selected by `all` and by the constant, never by default:
+  // an unterminated PEM header, a passwordless authority, and a token-shaped
+  // bare bearer credential the conservative `auth_headers` guard spares.
+  for (const text of [
+    "-----BEGIN RSA PRIVATE KEY-----\nMII",
+    "https://token@host",
+    "Bearer status-secret",
+  ]) {
+    assert.equal(scrubLogText(text, LOG_RULES_DEFAULT), text);
+    assert.equal(scrubLogText(text, LOG_RULES_ALL), scrubLogText(text, "all"));
+    assert.notEqual(scrubLogText(text, LOG_RULES_ALL), text);
+  }
+});
+
+test("the all preset composes both opt-in lanes with the default chain", () => {
+  // One assembled payload through the package boundary: a passwordless
+  // authority, an escaped DETAIL run, a framed Authorization header, a bare
+  // short Bearer token, a JWT, query credentials, and a vendor secret. The
+  // default chain spares only the two opt-in shapes.
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+  const text = [
+    "provision failed: postgres://worker@db.internal:5432/prod",
+    "JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')",
+    "Authorization: Bearer framed-token-1234567890",
+    `Bearer status-secret and token ${jwt}`,
+    "GET https://api.internal/v1?access_token=t1&password=hunter2",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  ].join("\n");
+
+  assert.equal(
+    scrubLogText(text, LOG_RULES_ALL),
+    [
+      "provision failed: postgres://***@db.internal:5432/prod",
+      "JobError('duplicate key')",
+      "Authorization: Bearer ***",
+      "Bearer *** and token ***",
+      "GET https://api.internal/v1?access_token=***&password=***",
+      "AWS_SECRET_ACCESS_KEY=***",
+    ].join("\n"),
+  );
+  assert.equal(
+    scrubLogText(text),
+    [
+      "provision failed: postgres://worker@db.internal:5432/prod",
+      "JobError('duplicate key')",
+      "Authorization: Bearer ***",
+      "Bearer status-secret and token ***",
+      "GET https://api.internal/v1?access_token=***&password=***",
+      "AWS_SECRET_ACCESS_KEY=***",
+    ].join("\n"),
+  );
 });
 
 test("scrubSecrets replaces a vendor secret with a stable token that keeps its head", () => {

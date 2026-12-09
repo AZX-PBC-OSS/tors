@@ -742,9 +742,11 @@ def reference_first_invalid_offender(
 # ``tors.scrub_log_text`` is a named-rule scrubber, pinned byte-identical
 # to the bounded fixed point of the reference chain below (compiled regexes
 # plus the ``_cookie_headers_mask`` and ``_secret_tokens_mask`` reference
-# scanners and ``_auth_headers_mask``'s bare-scheme guards), and the canonical
-# rule order (uri_userinfo first, then pg_detail_lines' two segmenters, the
-# five protocol rules — auth_headers, cookie_headers, oauth_tokens, jwt_tokens,
+# scanners and the combined ``_auth_bearer_mask``'s bare-scheme guards), and the
+# canonical rule order (the userinfo pass first, in its widest mode when
+# uri_userinfo_full is selected, then pg_detail_lines' two segmenters, the
+# five protocol rules — auth_headers (combined with the opt-in bare_bearer
+# scan by overlap union), cookie_headers, oauth_tokens, jwt_tokens,
 # presigned_url_sigs — the conninfo credential pass, and the unified secret
 # pass) is the documented application order of one round;
 # ``reference_scrub_log_text`` repeats that round to the same bounded fixed
@@ -765,6 +767,11 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
 )
 _URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
 _URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
+#: The `uri_userinfo_full` anchor: a scheme run behind a Python `\b` word
+#: boundary, ending at `://`. Same scheme grammar as `_URI_CRED_RE`, with no
+#: username/password tail, so the widest mode sees the passwordless
+#: authorities the password rule cannot.
+_URI_FULL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 #: The shared credential parameter names (``aws_secret_access_key`` plus the
 #: password-family names; ``sslpassword`` is the client-TLS key's passphrase).
@@ -814,9 +821,12 @@ _OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 #: standalone credential whose scheme is its own head. The two arms are
 #: named because they do not share a value contract: the frame names the
 #: credential, while a bare scheme is only one word away from ordinary
-#: prose, so `_auth_headers_mask` applies the bare-scheme guards there.
+#: prose, so `_auth_bearer_mask` applies the bare-scheme guards there.
+#: Only the left-boundary lookbehind is ASCII-scoped (`(?a:...)`) so
+#: `IGNORECASE` does not pull `ſ`/`İ`/`ı`/`K` into `[A-Za-z0-9_]` while
+#: keeping Unicode case folds on the head (`Baſic`, `ToKen`, `Basİc`).
 _AUTH_HEADER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?a:(?<![A-Za-z0-9_]))"
     r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
     r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
     r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
@@ -846,7 +856,7 @@ _OAUTH_KEY_NAMES = (
     "idToken",
 )
 _OAUTH_TOKEN_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
+    r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_OAUTH_KEY_NAMES) + r")"
     r"[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
     r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
     r"((?(quoted)"
@@ -874,7 +884,7 @@ _PRESIGNED_SIG_NAMES = (
     "sig",
 )
 _PRESIGNED_SIG_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
+    r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
     r"([0-9A-Za-z_%\-]+)",
     re.IGNORECASE,
 )
@@ -933,7 +943,7 @@ _CRED_PARAM_NAMES_EXTENDED = (
 #: (deliberately NOT stopping at ``@`` — a password may legally contain an
 #: unencoded ``@``), names are IGNORECASE.
 _URI_PARAM_CRED_RE = re.compile(
-    r"((?:[?&]|(?<![A-Za-z0-9_]))(?:"
+    r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -957,7 +967,7 @@ _URI_QUERY_ANCHOR_CRED_RE = re.compile(
     re.IGNORECASE,
 )
 _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
-    r"((?<![A-Za-z0-9_])(?:"
+    r"((?a:(?<![A-Za-z0-9_]))(?:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -987,7 +997,7 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
 #: the lookbehind always the shared six.
 _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     r"((?:[?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
-    r"|(?<![A-Za-z0-9_])(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
+    r"|(?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
     + _CRED_EQ
     + r")("
     + _CRED_VALUE
@@ -995,8 +1005,11 @@ _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: The accepted rule names, in canonical application order (the
-#: accepted set the binding's `rules=` error names).
+#: The accepted rule names, in canonical name order (the accepted set the
+#: binding's `rules=` error names). The three opt-in lanes are appended after
+#: the default tuple, the same order `src/scrub_impl.rs`'s
+#: `LOG_RULES_ALL_NAMES` publishes; pass order is separate (see
+#: `reference_scrub_log_text_once`).
 SCRUB_RULES: tuple[str, ...] = (
     "uri_userinfo",
     "pg_detail_lines",
@@ -1010,33 +1023,26 @@ SCRUB_RULES: tuple[str, ...] = (
     "libpq_conninfo_creds",
     "secret_tokens",
     "pem_key_truncated",
+    "uri_userinfo_full",
+    "bare_bearer",
+)
+
+#: The opt-in lanes: never part of `rules=None`.
+_OPT_IN_RULES: tuple[str, ...] = (
+    "pem_key_truncated",
+    "uri_userinfo_full",
+    "bare_bearer",
 )
 
 #: The `LOG_RULES_DEFAULT` preset: every high-precision rule (no
-#: truncated-PEM lane). `rules=None` selects exactly this set.
+#: truncated-PEM, full-userinfo, or bare-bearer lane). `rules=None` selects
+#: exactly this set.
 LOG_RULES_DEFAULT: tuple[str, ...] = tuple(
-    name for name in SCRUB_RULES if name != "pem_key_truncated"
+    name for name in SCRUB_RULES if name not in _OPT_IN_RULES
 )
 
-#: The `LOG_RULES_ALL` preset: the default plus the opt-in truncated-PEM
-#: lane.
+#: The `LOG_RULES_ALL` preset: the default plus the opt-in lanes.
 LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
-
-#: Each rule's passes, in order: the DETAIL rule is one name over two
-#: segmenters (real-newline lines, then repr()-flattened escaped runs); the
-#: protocol rules are one pass each; the three conninfo names share ONE pass
-#: (see the anchor split above), so none appears in this table, and the
-#: secret pass is one unified scan (see `_secret_tokens_mask`). Three passes
-#: are not plain substitutions and do not appear here either: `uri_userinfo`
-#: (which enforces the fail-closed escaped-DETAIL boundary, see
-#: `_uri_userinfo_mask`), `auth_headers` (its bare arm carries the guards, see
-#: `_auth_headers_mask`), and the secret pass.
-_SCRUB_RULE_PASSES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
-    "pg_detail_lines": ((_PG_DETAIL_RE, ""), (_PG_DETAIL_ESCAPED_RE, "")),
-    "oauth_tokens": ((_OAUTH_TOKEN_RE, r"\1***"),),
-    "jwt_tokens": ((_JWT_RE, "***"),),
-    "presigned_url_sigs": ((_PRESIGNED_SIG_RE, r"\1***"),),
-}
 
 
 def _uri_userinfo_mask(text: str) -> str:
@@ -1079,30 +1085,305 @@ def _uri_userinfo_mask(text: str) -> str:
     return "".join(out)
 
 
-def _auth_headers_mask(text: str) -> str:
-    """The `auth_headers` pass: the framed `Authorization:` arm masks its
-    value unconditionally (the header name identifies the credential); the
-    bare arm masks only a value that clears `_BARE_AUTH_MIN_VALUE_BYTES`
-    UTF-8 bytes and carries an ASCII digit. A rejected bare candidate is
-    NOT consumed — the scan resumes one character past its start, so a
-    scheme inside its value still answers at its own position
-    (`Bearer Basic <cred>` masks the `Basic` value)."""
+def _escaped_detail_starts_at(text: str, pos: int, authority_start: int) -> bool:
+    """True when `text[pos:]` opens the repr-escaped `DETAIL:` marker
+    (`(?:\\r)?\\n[ \\t|+]*DETAIL:`, the gutter grammar
+    `_PG_DETAIL_ESCAPED_PREFIX` spells), bottoming out at a marker whose `\n`
+    is not the second half of a `\r\n` pair already tested from its `\r`."""
+    if text.startswith("\\r\\n", pos):
+        i = pos + 4
+    elif text.startswith("\\n", pos) and not (
+        pos >= authority_start + 2 and text[pos - 2 : pos] == "\\r"
+    ):
+        i = pos + 2
+    else:
+        return False
+    while i < len(text) and text[i] in " \t|+":
+        i += 1
+    return text.startswith("DETAIL:", i)
+
+
+def _has_credential_char(text: str, start: int, end: int) -> bool:
+    """True when `text[start:end]` holds a userinfo char other than the `:`
+    separator: a non-empty username or password. A colon-only userinfo
+    (`https://:@host`) carries no credential bytes."""
+    return any(ch != ":" for ch in text[start:end])
+
+
+def _uri_userinfo_full_mask(text: str) -> str:
+    """The `uri_userinfo_full` pass: mask the WHOLE userinfo segment —
+    `scheme://***@host` for both `user:password` and passwordless `token`
+    userinfo. One authority scan per `://` anchor tracks the last `@` (RFC
+    3986 §3.2.1: the userinfo ends at the last `@` before `/`, `?`, `#`,
+    whitespace, or EOF), the first `:`, and the earliest authority-inline
+    repr-escaped `DETAIL:` marker.
+
+    `detail_start` is never an independent match anchor: it truncates the
+    mask there only after a real candidate — an `@` with a non-empty
+    userinfo, or (with no `@`) a `:` whose username or password has bytes —
+    and the mask then runs THROUGH the marker, the fail-closed direction
+    (`https://u:p@ss\\nDETAIL:` and `postgres://user:secret\\nDETAIL:` mask
+    through it; `https://example.com\\nDETAIL:`, `https://@host\\nDETAIL:`
+    and `https://:\\nDETAIL:` stay untouched). Empty and colon-only userinfo
+    (`https://@host`, `https://:@host`) and, without a marker, authorities
+    with no `@` mask nothing, so `host:port` is never mistaken for
+    userinfo."""
     out: list[str] = []
     pos = 0
-    while (m := _AUTH_HEADER_RE.search(text, pos)) is not None:
-        value = m.group("value")
-        if m.group("bare") is not None and not (
-            len(value.encode("utf-8")) >= _BARE_AUTH_MIN_VALUE_BYTES
-            and any("0" <= c <= "9" for c in value)
-        ):
-            out.append(text[pos : m.start() + 1])
-            pos = m.start() + 1
+    n = len(text)
+    while (m := _URI_FULL_RE.search(text, pos)) is not None:
+        authority_start = m.end()
+        last_at: int | None = None
+        first_colon: int | None = None
+        detail_start: int | None = None
+        i = authority_start
+        while i < n:
+            ch = text[i]
+            if ch.isspace() or ch in "/?#":
+                break
+            if ch == "\\" and _escaped_detail_starts_at(text, i, authority_start):
+                detail_start = i
+                break
+            if ch == "@":
+                last_at = i
+            elif ch == ":" and first_colon is None:
+                first_colon = i
+            i += 1
+        end: int | None = None
+        if detail_start is not None:
+            end = detail_start
+            if last_at is not None:
+                eligible = last_at > authority_start and _has_credential_char(
+                    text, authority_start, last_at
+                )
+            else:
+                eligible = first_colon is not None and _has_credential_char(
+                    text, authority_start, detail_start
+                )
+        elif last_at is not None:
+            end = last_at
+            eligible = last_at > authority_start and _has_credential_char(
+                text, authority_start, last_at
+            )
+        else:
+            eligible = False
+        if not eligible or end is None:
+            out.append(text[pos:authority_start])
+            pos = authority_start
             continue
-        out.append(text[pos : m.start("value")])
+        out.append(text[pos:authority_start])
         out.append("***")
-        pos = m.end()
+        pos = end
     out.append(text[pos:])
     return "".join(out)
+
+
+#: The candidate heads the `auth_headers` and `bare_bearer` scanners can
+#: start a match with: the header name and the three scheme words, each
+#: behind the protocol rules' ASCII `[A-Za-z0-9_]` left anchor (`(?a:...)`
+#: keeps `ſ`/`İ`/`ı`/`K` out of the lookbehind while preserving Unicode case
+#: folds on the head). The scan walks candidate heads rather than characters,
+#: so the arm checks only run where a match is possible (a long log line costs
+#: one regex scan plus constant work per head). `IGNORECASE` here is an
+#: accelerator only: it can never miss a head the arms below accept.
+_AUTH_BEARER_HEADS_RE = re.compile(
+    r"(?a:(?<![A-Za-z0-9_]))(?:Authorization|Bearer|Token|Basic)",
+    re.IGNORECASE,
+)
+
+#: The `bare_bearer` scheme: ASCII case-insensitive `Bearer` ONLY, then the
+#: horizontal-whitespace separator (never a newline, so no mask crosses a
+#: line). Spelled as explicit character classes so the reference folds
+#: exactly the letters the live scanner folds — no `IGNORECASE` extension to
+#: the non-ASCII simple folds (`ſ`, `K`, `İ`, `ı`).
+_BARE_BEARER_HEAD_RE = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+")
+
+#: RFC 6750 §2.1 `b64token`'s run body (`[A-Za-z0-9._~+/-]+`); the scanner
+#: consumes the trailing `=*` padding separately so the right boundary is
+#: checked after it.
+_BARE_BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+")
+
+#: The structural closers that end a `bare_bearer` token run cleanly besides
+#: whitespace and end of text. `:` is deliberately absent: `:` terminates
+#: header and key-value frames such as `Bearer access_token: secret` and
+#: `Bearer Set-Cookie: sid=secret`, so admitting `:` would overwrite the key
+#: or header name and suppress downstream `cookie_headers`, `oauth_tokens`,
+#: and KV scrubbing.
+_BARE_BEARER_RIGHT_BOUNDARY = frozenset(",;'\")]}>")
+
+#: The bare-bearer shape floors. A strong token is >= 6 bytes (below it the
+#: rule would mask ordinary words); the hyphenated shape is >= 8 and needs
+#: the uppercase-`B` scheme, because short `a-b` prose ("co-signer",
+#: "non-transferable") is common.
+_BARE_BEARER_MIN_STRONG_BYTES = 6
+_BARE_BEARER_MIN_HYPHENATED_BYTES = 8
+
+#: The token punctuation that counts as a strong-shape tell. The hyphen is
+#: excluded: it has its own shape guard.
+_BARE_BEARER_STRONG_PUNCT = frozenset("_.+/=~")
+
+
+def _is_ascii_digit(c: str) -> bool:
+    return "0" <= c <= "9"
+
+
+def _is_ascii_letter(c: str) -> bool:
+    return "a" <= c <= "z" or "A" <= c <= "Z"
+
+
+def _is_ascii_alnum(c: str) -> bool:
+    return _is_ascii_letter(c) or _is_ascii_digit(c)
+
+
+def _bare_bearer_value(text: str, pos: int) -> tuple[int, int] | None:
+    """The value span of a token-shaped bare `Bearer <token>` at `pos`, or
+    `None`.
+
+    `auth_headers` spares short and digit-free bare values on purpose, so
+    prose survives there; this opt-in rule trades some of that specificity
+    back for the token shapes downstream telemetry scrubbers see, and the
+    trade is disclosed: a sentence-initial `Bearer non-transferable` masks,
+    while lowercase prose (`bearer status-secret`) and a plain single word
+    (`Bearer secretword`) do not.
+    """
+    if pos > 0 and text[pos - 1] in _ASCII_WORD_CHARS:
+        return None
+    head = _BARE_BEARER_HEAD_RE.match(text, pos)
+    if head is None:
+        return None
+    start = head.end()
+    run = _BARE_BEARER_TOKEN_RE.match(text, start)
+    if run is None:
+        return None
+    end = run.end()
+    while end < len(text) and text[end] == "=":
+        end += 1
+    if end < len(text) and not (
+        text[end] in _BARE_BEARER_RIGHT_BOUNDARY or text[end].isspace()
+    ):
+        return None
+    token = text[start:end]
+    if not any(_is_ascii_letter(c) for c in token):
+        return None
+    tail = token[1:]
+    strong = len(token) >= _BARE_BEARER_MIN_STRONG_BYTES and (
+        any(_is_ascii_digit(c) for c in token)
+        or any(c in _BARE_BEARER_STRONG_PUNCT for c in token)
+        or (
+            any("a" <= c <= "z" for c in tail)
+            and any("A" <= c <= "Z" for c in tail)
+        )
+    )
+    hyphenated = (
+        len(token) >= _BARE_BEARER_MIN_HYPHENATED_BYTES
+        and text[pos] == "B"
+        and any(
+            token[i] == "-"
+            and _is_ascii_alnum(token[i - 1])
+            and _is_ascii_alnum(token[i + 1])
+            for i in range(1, len(token) - 1)
+        )
+    )
+    return (start, end) if strong or hyphenated else None
+
+
+def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
+    """The value span of the `auth_headers` arms at `pos`, or `None`: the
+    framed `Authorization:` arm masks unconditionally (the header name
+    identifies the credential); the bare arm masks only a value that clears
+    `_BARE_AUTH_MIN_VALUE_BYTES` UTF-8 bytes and carries an ASCII digit."""
+    m = _AUTH_HEADER_RE.match(text, pos)
+    if m is None:
+        return None
+    value = m.group("value")
+    if m.group("bare") is not None and not (
+        len(value.encode("utf-8")) >= _BARE_AUTH_MIN_VALUE_BYTES
+        and any(_is_ascii_digit(c) for c in value)
+    ):
+        return None
+    return m.span("value")
+
+
+def _auth_bearer_spans(
+    text: str,
+    span_at: Callable[[str, int], tuple[int, int] | None],
+) -> list[tuple[int, int]]:
+    """Collect sorted, non-overlapping value spans for one auth/Bearer grammar.
+
+    A rejected candidate is NOT consumed — the scan resumes one character past
+    its start, so a scheme inside its value still answers at its own position.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (head := _AUTH_BEARER_HEADS_RE.search(text, pos)) is not None:
+        start = head.start()
+        span = span_at(text, start)
+        if span is None:
+            pos = start + 1
+            continue
+        spans.append(span)
+        pos = span[1]
+    return spans
+
+
+def _merge_overlapping_spans(
+    left: list[tuple[int, int]],
+    right: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Merge two start-sorted span lists in O(|left| + |right|), unioning
+    strictly overlapping spans (`span[0] < last[1]`) while keeping adjacent
+    spans distinct."""
+    merged: list[tuple[int, int]] = []
+
+    def push(span: tuple[int, int]) -> None:
+        if merged and span[0] < merged[-1][1]:
+            if span[1] > merged[-1][1]:
+                merged[-1] = (merged[-1][0], span[1])
+            return
+        merged.append(span)
+
+    i = 0
+    j = 0
+    while i < len(left) and j < len(right):
+        if left[i][0] <= right[j][0]:
+            push(left[i])
+            i += 1
+        else:
+            push(right[j])
+            j += 1
+    for span in left[i:]:
+        push(span)
+    for span in right[j:]:
+        push(span)
+    return merged
+
+
+def _splice_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        out.append(text[cursor:start])
+        out.append("***")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _auth_bearer_mask(text: str, *, auth_headers: bool, bare_bearer: bool) -> str:
+    """The combined `auth_headers` + `bare_bearer` pass: when both rules are
+    selected, each grammar scans `text` independently and overlapping value
+    spans are unioned before splicing, keeping `auth_headers`' wider span on
+    shared matches while ensuring a framed header value never hides a following
+    bare-Bearer credential."""
+    auth_spans = _auth_bearer_spans(text, _auth_headers_value) if auth_headers else []
+    bearer_spans = _auth_bearer_spans(text, _bare_bearer_value) if bare_bearer else []
+    if not auth_spans:
+        return _splice_spans(text, bearer_spans)
+    if not bearer_spans:
+        return _splice_spans(text, auth_spans)
+    return _splice_spans(text, _merge_overlapping_spans(auth_spans, bearer_spans))
 
 
 _COOKIE_HEADER_NAMES: tuple[str, ...] = ("set-cookie", "cookie")
@@ -1269,8 +1550,8 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
     tail the unquoted alternative consumes), so this runs whole-chain rounds
     until a round leaves the value unchanged, at most ``MAX_SCRUB_ROUNDS``
     of them, then fails closed to ``FAIL_CLOSED_SCRUB``. The live
-    implementation's ``uri_userinfo``-only one-round fast path is a pure
-    optimization of the same result, so the oracle does not mirror it.
+    implementation's userinfo-only one-round fast paths are pure
+    optimizations of the same result, so the oracle does not mirror them.
     """
     current = text
     for _ in range(MAX_SCRUB_ROUNDS):
@@ -1286,10 +1567,16 @@ def reference_scrub_log_text_once(
 ) -> str:
     """One whole-chain round: the grammar applied per rule selection.
 
-    ``rules is None`` runs ``LOG_RULES_DEFAULT`` in canonical order; a
-    list/tuple
-    selects a sub-chain (deduped, canonical order — the same contract tors
-    spells); ``[]`` is the identity. The conninfo credential pass runs ONCE
+    ``rules is None`` runs ``LOG_RULES_DEFAULT``; a list/tuple selects a
+    sub-chain (deduped; caller order is irrelevant because the passes below
+    are spelled in the chain's canonical order — the same contract tors
+    spells); ``[]`` is the identity. Both combined passes run ONCE regardless
+    of which of their names are selected: the userinfo pass first and in
+    widest mode (``uri_userinfo_full`` when selected, subsuming
+    ``uri_userinfo``), then the ``auth_headers`` pass (combined with
+    ``bare_bearer`` by overlap union at its canonical slot before
+    ``cookie_headers``/``jwt_tokens``), matching the live chain's combined
+    passes. The conninfo credential pass runs ONCE
     even when several of its names are selected: the pattern each ``=``
     position answers to is the combined alternation of the SELECTED
     anchor/key-set pairs — the query anchor matches the widest selected key
@@ -1298,61 +1585,71 @@ def reference_scrub_log_text_once(
     never sequential per-anchor substitutions. The secret pass is ONE scan
     over the union of `secret_tokens` (the high-precision grammar set) and
     `pem_key_truncated`. The auth-header pass pairs its pinned pattern with
-    the bare arm's value guards (`_auth_headers_mask`), and `cookie_headers`
+    the bare arm's value guards (`_auth_headers_value`), `bare_bearer` adds
+    its token-shape arm (`_bare_bearer_value`), and `cookie_headers`
     runs its linear colon-driven reference scanner (`_cookie_headers_mask`).
 
     This is one round, not the public contract: the live
     ``reference_scrub_log_text`` repeats it to the bounded fixed point.
     """
     selected = frozenset(LOG_RULES_DEFAULT if rules is None else rules)
-    names = [name for name in SCRUB_RULES if name in selected]
-    ran_conninfo = False
-    ran_secrets = False
-    for name in names:
-        if name == "uri_userinfo":
-            text = _uri_userinfo_mask(text)
-            continue
-        if name in (
-            "uri_query_creds",
-            "uri_query_creds_extended",
-            "libpq_conninfo_creds",
-        ):
-            if ran_conninfo:
-                continue  # the three names share one pass; already ran
-            ran_conninfo = True
-            query_shared = "uri_query_creds" in selected
-            query_extended = "uri_query_creds_extended" in selected
-            lookbehind = "libpq_conninfo_creds" in selected
-            if query_extended and lookbehind:
-                pattern = _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE
-            elif query_extended:
-                pattern = _URI_QUERY_ANCHOR_CRED_EXTENDED_RE
-            elif query_shared and lookbehind:
-                pattern = _URI_PARAM_CRED_RE
-            elif query_shared:
-                pattern = _URI_QUERY_ANCHOR_CRED_RE
-            else:
-                pattern = _LIBPQ_KEYWORD_ANCHOR_CRED_RE
-            text = pattern.sub(r"\1***", text)
-            continue
-        if name == "auth_headers":
-            text = _auth_headers_mask(text)
-            continue
-        if name == "cookie_headers":
-            text = _cookie_headers_mask(text)
-            continue
-        if name in ("secret_tokens", "pem_key_truncated"):
-            if ran_secrets:
-                continue  # one unified scan over the selected union
-            ran_secrets = True
-            text = _secret_tokens_mask(
-                text,
-                defaults="secret_tokens" in selected,
-                truncated="pem_key_truncated" in selected,
-            )
-            continue
-        for pattern, repl in _SCRUB_RULE_PASSES[name]:
-            text = pattern.sub(repl, text)
+    # The userinfo pass runs FIRST and in widest mode: `uri_userinfo_full`
+    # subsumes the password-only mask, so a selection naming both runs the
+    # full scanner once (widest mode wins), never a second mask.
+    if "uri_userinfo_full" in selected:
+        text = _uri_userinfo_full_mask(text)
+    elif "uri_userinfo" in selected:
+        text = _uri_userinfo_mask(text)
+    if "pg_detail_lines" in selected:
+        text = _PG_DETAIL_RE.sub("", text)
+        text = _PG_DETAIL_ESCAPED_RE.sub("", text)
+    # One auth-header pass, combined with the opt-in `bare_bearer` scan by
+    # overlap union: the ``bare_bearer`` name is appended last in the published
+    # tuple but its pass shares `auth_headers`' slot, which is why this
+    # dispatch is spelled in application order rather than name order.
+    if "auth_headers" in selected or "bare_bearer" in selected:
+        text = _auth_bearer_mask(
+            text,
+            auth_headers="auth_headers" in selected,
+            bare_bearer="bare_bearer" in selected,
+        )
+    if "cookie_headers" in selected:
+        text = _cookie_headers_mask(text)
+    if "oauth_tokens" in selected:
+        text = _OAUTH_TOKEN_RE.sub(r"\1***", text)
+    if "jwt_tokens" in selected:
+        text = _JWT_RE.sub("***", text)
+    if "presigned_url_sigs" in selected:
+        text = _PRESIGNED_SIG_RE.sub(r"\1***", text)
+    if selected & {
+        "uri_query_creds",
+        "uri_query_creds_extended",
+        "libpq_conninfo_creds",
+    }:
+        # The three names' anchor grammars and key sets are ONE pass: the
+        # combined pattern of the selected pairs, never sequential
+        # substitutions.
+        query_shared = "uri_query_creds" in selected
+        query_extended = "uri_query_creds_extended" in selected
+        lookbehind = "libpq_conninfo_creds" in selected
+        if query_extended and lookbehind:
+            pattern = _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE
+        elif query_extended:
+            pattern = _URI_QUERY_ANCHOR_CRED_EXTENDED_RE
+        elif query_shared and lookbehind:
+            pattern = _URI_PARAM_CRED_RE
+        elif query_shared:
+            pattern = _URI_QUERY_ANCHOR_CRED_RE
+        else:
+            pattern = _LIBPQ_KEYWORD_ANCHOR_CRED_RE
+        text = pattern.sub(r"\1***", text)
+    if "secret_tokens" in selected or "pem_key_truncated" in selected:
+        # One unified scan over the selected union.
+        text = _secret_tokens_mask(
+            text,
+            defaults="secret_tokens" in selected,
+            truncated="pem_key_truncated" in selected,
+        )
     return text
 
 

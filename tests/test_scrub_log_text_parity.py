@@ -2,9 +2,10 @@
 
 The oracle is this repo's own pure-Python reference
 (``tests/reference.py::reference_scrub_log_text``): the compiled regexes
-quoted below define the regex-backed rules (paired with ``_auth_headers_mask``'s
-bare-scheme guards), while ``cookie_headers`` (``_cookie_headers_mask``) and
-``secret_tokens`` / ``pem_key_truncated`` (``_secret_tokens_mask``) are
+quoted below define the regex-backed rules (paired with
+``_auth_bearer_mask``'s independent-scan/overlap-union bare-scheme guards), while ``cookie_headers``
+(``_cookie_headers_mask``) and ``secret_tokens`` / ``pem_key_truncated``
+(``_secret_tokens_mask``) are
 hand-rolled pure-Python reference scanners in ``tests/reference.py`` — the
 extension is pinned against them exactly (
 
@@ -17,15 +18,16 @@ extension is pinned against them exactly (
         re.MULTILINE,
     )
     _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
+    _URI_FULL_RE = re.compile(r"\\b[a-zA-Z][a-zA-Z0-9+.-]*://")
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
         re.IGNORECASE,
     )
     _AUTH_HEADER_RE = re.compile(
-        r"(?<![A-Za-z0-9_])"
+        r"(?a:(?<![A-Za-z0-9_]))"
         r"(?:(?P<framed>(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
         r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+)"
         r"|(?P<bare>(?:Bearer|Token|Basic)[ \\t]+))"
@@ -33,7 +35,7 @@ extension is pinned against them exactly (
         re.IGNORECASE,
     )
     _OAUTH_TOKEN_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
         r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
         r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*"
         r"(?:(?P<quoted>[\\"'])|(?P<escaped>\\\\[\\"']))?)"
@@ -47,7 +49,7 @@ extension is pinned against them exactly (
         r"\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"
     )
     _PRESIGNED_SIG_RE = re.compile(
-        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
         r"|signature|sig)=)([0-9A-Za-z_%\\-]+)",
         re.IGNORECASE,
     )
@@ -66,8 +68,9 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: the userinfo mask (with its fail-closed escaped-DETAIL
-boundary), then DETAIL lines (real
+caller's rule order: the userinfo mask (password mode, or widest-mode-wins
+when ``uri_userinfo_full`` is selected; both carry the fail-closed
+escaped-DETAIL boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
 the protocol rules — ``auth_headers`` (header and scheme preserved, value
@@ -83,8 +86,15 @@ the current text. ``auth_headers`` runs BEFORE ``cookie_headers`` and
 whole, and its bare arm pairs the quoted pattern with value guards: a
 standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
-``reference_scrub_log_text`` applies in ``_auth_headers_mask`` (the same
-pairing discipline ``secret_tokens`` below carries); the
+``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
+pairing discipline ``secret_tokens`` below carries). The opt-in
+``bare_bearer`` name combines with ``auth_headers`` in that same pass: each
+grammar scans the input independently (``bare_bearer`` matching a token-shaped
+``Bearer <token>`` run — RFC 6750 §2.1 ``b64token``, clean right boundary
+excluding ``:``, and the strong ``len >= 6`` or uppercase-``B`` hyphenated
+``len >= 8`` shape guard) and overlapping value spans are unioned before
+splicing, so ``auth_headers`` keeps its wider span on shared matches while a
+framed header value never hides a following bare-Bearer credential; the
 conninfo pass is ONE pass under THREE names
 (``uri_query_creds`` selects the ``[?&]`` anchor grammar over the six
 shared credential names, ``uri_query_creds_extended`` the SAME anchor over
@@ -158,7 +168,10 @@ from reference import (
     _PRESIGNED_SIG_RE,
     _URI_CRED_RE,
     _URI_ESCAPED_DETAIL_RE,
+    _URI_FULL_RE,
     _URI_PARAM_CRED_RE,
+    LOG_RULES_ALL,
+    LOG_RULES_DEFAULT,
     SCRUB_RULES,
     reference_scrub_log_text,
     reference_scrub_log_text_once,
@@ -180,23 +193,24 @@ QUOTED_PATTERNS: dict[str, str] = {
         r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
     "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
+    "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?<![A-Za-z0-9_]))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
         + r")("
         + _QUOTED_CRED_VALUE
         + r")"
     ),
     "_AUTH_HEADER_RE": (
-        r"(?<![A-Za-z0-9_])"
+        r"(?a:(?<![A-Za-z0-9_]))"
         r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
         r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
         r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
         r"(?P<value>[^\s,;\"'\\]+)"
     ),
     "_OAUTH_TOKEN_RE": (
-        r"((?<![A-Za-z0-9_])(?:client_assertion|clientAssertion|refresh_token"
+        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
         r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
         r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
         r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
@@ -207,7 +221,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     ),
     "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
     "_PRESIGNED_SIG_RE": (
-        r"((?<![A-Za-z0-9_])(?:x-amz-security-token|x-goog-signature|x-amz-signature"
+        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
         r"|signature|sig)=)([0-9A-Za-z_%\-]+)"
     ),
 }
@@ -259,6 +273,7 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
     "_URI_CRED_RE": _URI_CRED_RE,
+    "_URI_FULL_RE": _URI_FULL_RE,
     "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
     "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
@@ -296,9 +311,18 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
     ("auth+jwt", ["auth_headers", "jwt_tokens"]),
     ("auth+cookie", ["auth_headers", "cookie_headers"]),
+    # Combined auth-header + bare-Bearer pass: independent scans with overlap union.
+    ("auth+bare_bearer", ["auth_headers", "bare_bearer"]),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
+    ("uri_userinfo_full", ["uri_userinfo_full"]),
+    ("userinfo+userinfo_full", ["uri_userinfo", "uri_userinfo_full"]),
+    ("pg+userinfo_full", ["pg_detail_lines", "uri_userinfo_full"]),
+    ("bare_bearer", ["bare_bearer"]),
+    # The published `tors.LOG_RULES_ALL` preset (every name, the three opt-in
+    # lanes included): the selection that ships as `"all"` in both bindings.
+    ("all-preset", list(tors.LOG_RULES_ALL)),
 ]
 
 #: The single-rule selections, DERIVED from the lane table above so a lane
@@ -373,12 +397,11 @@ class TestQuotedPin:
         lengths = [len(n) for n in QUOTED_CRED_PARAM_NAMES_EXTENDED]
         assert lengths == sorted(lengths, reverse=True)
 
-    def test_the_canonical_rule_order_is_pinned(self) -> None:
-        # The chain order reference and tors both apply, independent of the
-        # caller's rule order: userinfo, DETAIL's two segmenters, the five
-        # protocol rules, the conninfo pass (its anchor grammars and key
-        # sets under the three names), the unified secret pass, and the
-        # opt-in truncated-PEM lane that joins it.
+    def test_the_canonical_rule_name_order_is_pinned(self) -> None:
+        # The published name order, independent of the caller's selection
+        # order. Application order is separate: the userinfo pass
+        # (widest-mode-wins) runs first even though its opt-in widest-mode name
+        # is appended last.
         assert SCRUB_RULES == (
             "uri_userinfo",
             "pg_detail_lines",
@@ -392,7 +415,17 @@ class TestQuotedPin:
             "libpq_conninfo_creds",
             "secret_tokens",
             "pem_key_truncated",
+            "uri_userinfo_full",
+            "bare_bearer",
         )
+
+    def test_the_published_preset_is_the_reference_tuple(self) -> None:
+        # Two spellings of the same published set: the binding's preset tuple
+        # and the oracle's canonical name tuple. A rule added to one alone
+        # would leave the differential corpus running a different chain than
+        # `rules="all"` does.
+        assert tuple(tors.LOG_RULES_ALL) == LOG_RULES_ALL
+        assert tuple(tors.LOG_RULES_DEFAULT) == LOG_RULES_DEFAULT
 
     def test_every_rule_has_a_single_rule_differential_lane(self) -> None:
         # `_SINGLE_RULE_LANES` is derived from RULE_LANES, so a rule added to
@@ -881,6 +914,72 @@ _CORPUS: list[str] = [
     "Bearer a123456789012345",
     "Token ghp_0123456789abcdef",
     "Basic dXNlcjpwYXNzMTIzNDU2",
+    # The opt-in bare-Bearer rule: the strong and hyphenated shapes, the
+    # prose it deliberately spares, the non-clean `:` boundary, the
+    # non-consuming rejection, and the combined pass with `auth_headers`.
+    "Bearer status-secret",
+    "BEARER api-token",
+    "Bearer ab1234",
+    "bearer ab1234",
+    "Bearer abc.def",
+    "Bearer abCdef",
+    "Bearer abCdef=",
+    "Bearer secretword",
+    "bearer non-transferable",
+    "bearer co-signer",
+    "bearer status-secret",
+    "Bearer Authorization: Bearer ab1234",
+    "Bearer short Bearer ab1234",
+    "Bearer a:b Bearer ab1234",
+    "Bearer ***",
+    "fooBearer ab1234",
+    "Bearer abcdefg-",
+    "curl -H 'Bearer status-secret'",
+    "Authorization: Bearer short Bearer ab1234",
+    "Authorization: Bearer status-secret",
+    # Doubled-scheme headers and wide overlaps: both grammars scan
+    # independently and union overlapping spans.
+    "Authorization: Bearer Bearer ab1234",
+    "Authorization: Token Bearer status-secret",
+    "Authorization: Basic Bearer ab1234",
+    "Authorization: Bearer Bearer\tab1234",
+    '"Authorization": "Bearer Bearer ab1234"',
+    "'Authorization': 'Bearer Bearer status-secret'",
+    "Authorization: Bearer (Bearer ab1234)",
+    "Authorization: Bearer Bearer Bearer ab1234",
+    "Bearer ab1234)abcdefghijklmnop",
+    # Colon-terminated key/header frames: `:` stays out of `bare_bearer`'s
+    # right boundary so downstream `cookie_headers`/`oauth_tokens` still fire.
+    "Bearer access_token: secret123",
+    "Bearer Set-Cookie: sid=secret123",
+    "Bearer accessToken: secret123",
+    # The classification seam at the value's right boundary and the left
+    # anchor: Python whitespace (NBSP, U+001C) ends a run cleanly, a
+    # zero-width space does not, and a non-ASCII prefix is not an ASCII word
+    # byte on either side.
+    "Bearer ab1234\u00a0",
+    "Bearer ab1234\u001c",
+    "Bearer ab1234\u200b",
+    "Bearer ab1234\u093e",
+    "\u24b6Bearer ab1234",
+    "éBearer ab1234",
+    # Unicode case-fold neighbors of ASCII letters (`ſ`, `İ`, `ı`, `K`): none
+    # is an ASCII word byte, so the left boundary admits them while the head
+    # still folds Unicode case (`Baſic`, `ToKen`, `Basİc` below).
+    "\u017fBearer ab1234",
+    "\u0130Bearer ab1234",
+    "\u0131Bearer ab1234",
+    "\u212aBearer ab1234",
+    "\u017fAuthorization: Bearer x1",
+    "\u0130Authorization: Bearer x1",
+    "\u0131Authorization: Bearer x1",
+    "\u212aAuthorization: Bearer x1",
+    "\u017faccess_token=x1",
+    "\u017fsig=abc123",
+    "\u017fpassword=secret",
+    # The separator is `[ \t]+` only: a Unicode space there is not the rule's
+    # grammar, while it does end a token run on the value side.
+    "Bearer\u00a0ab1234",
     "basic\tdXNlcjpwYXNzMTIzNDU2",
     "Bearer " + "é" * 8 + "0",
     "Bearer " + "é" * 7 + "0",
@@ -991,6 +1090,60 @@ def _userinfo_grid() -> list[str]:
         _USERINFO_GRID_PREFIX, _USERINFO_GRID_SCHEME, _USERINFO_GRID_USER
     ):
         out.append(f"{prefix}{scheme}://{user}:pw@h")
+    return out
+
+
+# The full-userinfo mode's neighborhoods: the same prefix/scheme seams as the
+# password grid, crossed with every authority shape the widest mode decides
+# differently — passwordless userinfo, empty and colon-only userinfo, an
+# authority with no `@` (a host, `host:port` included), multi-`@` userinfo,
+# and an authority-inline escaped `DETAIL:` marker both with and without a
+# candidate before it.
+_USERINFO_FULL_GRID_USERINFO = [
+    "token@h",
+    "u:pw@h",
+    "u:@h",
+    ":pw@h",
+    "@h",
+    ":@h",
+    "::@h",
+    "u:p@ss@h",
+    "user@contoso.com:p@h",
+    "example.com:8080",
+    "example.com",
+    "token@h\\nDETAIL:x",
+    "u:p@ss\\nDETAIL:x",
+    "u:pw\\n    +   | DETAIL:x",
+    "@h\\nDETAIL:x",
+    ":\\nDETAIL:x",
+    "example.com\\nDETAIL:x",
+]
+
+
+def _userinfo_full_grid() -> list[str]:
+    # The boundary seams the scheme check shares with the password grid (`""`
+    # at text start, a non-word space, a word char, and an Other_Alphabetic
+    # mark CPython's `\w` rejects) over the full scheme alphabet, crossed with
+    # every authority shape above.
+    out = []
+    for prefix, scheme, authority in itertools.product(
+        ["", " ", "_", "\u093e"], _USERINFO_GRID_SCHEME, _USERINFO_FULL_GRID_USERINFO
+    ):
+        out.append(f"{prefix}{scheme}://{authority}")
+    # The widest mode's authority terminators: an `@` in a path, query, or
+    # fragment is never userinfo, and a second authority still masks.
+    out.extend(
+        [
+            "https://host/path/alice@example.com",
+            "https://host?email=alice@example.com",
+            "https://host#section@2",
+            "mailto:a@b",
+            "https://token@h postgres://u:pw@db/x",
+            "a://u:p://q@h",
+            "a://u:abc://u2:p2@h2",
+            "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
+        ]
+    )
     return out
 
 
@@ -1138,6 +1291,66 @@ def _bare_auth_grid() -> list[str]:
     ]
 
 
+# The bare-Bearer neighborhoods: the left-anchor seams, every scheme case the
+# two shape lanes distinguish, the strong and hyphenated shapes with their
+# near misses, and the right-boundary candidates. The shape guards are the one
+# place the rule's pattern alone is not the whole rule, so they are crossed
+# here rather than left to the hypothesis alphabets, which cannot spell a
+# scheme.
+_BARE_BEARER_GRID_PREFIX = ["", " ", "-", "0", "\u093e"]
+_BARE_BEARER_GRID_SCHEME = ["Bearer", "bearer", "BEARER", "bEaReR"]
+_BARE_BEARER_GRID_TOKEN = [
+    "ab1234",  # strong: a digit, at the 6-byte floor
+    "ab123",  # 5 bytes: below the strong floor
+    "abc.def",  # strong: token punctuation
+    "abCdef",  # strong: internal mixed case
+    "ABcdef",  # strong: internal mixed case, uppercase opening
+    "Abcdef",  # no tell: a capitalised word
+    "secretword",  # no tell: a plain word
+    "status-secret",  # hyphenated
+    "api-token",  # hyphenated
+    "ab-cdef",  # 7 bytes: 1 byte below the hyphenated floor
+    "ab-cd",  # 5 bytes: below the hyphenated floor
+    "-abcdefg",  # unflanked leading hyphen
+    "abcdefg-",  # unflanked trailing hyphen
+    "123456",  # letterless digits
+    "====",  # letterless padding
+]
+_BARE_BEARER_GRID_TAIL = ["", " ", ":", ",", "."]
+
+
+def _bare_bearer_grid() -> list[str]:
+    out = [
+        f"{prefix}{scheme} {token}{tail}"
+        for prefix, scheme, token, tail in itertools.product(
+            _BARE_BEARER_GRID_PREFIX,
+            _BARE_BEARER_GRID_SCHEME,
+            _BARE_BEARER_GRID_TOKEN,
+            _BARE_BEARER_GRID_TAIL,
+        )
+    ]
+    # The separator seam and the value-run edges the single-space grid cannot
+    # spell: tabs (a separator), a newline (not one), `=` padding, and a
+    # value run that continues into a header frame.
+    out.extend(
+        f"{scheme}{sep}{token}"
+        for scheme, sep, token in itertools.product(
+            _BARE_BEARER_GRID_SCHEME,
+            ["\t", " \t", "\n"],
+            ["ab1234", "ab1234=", "Authorization: Bearer ab1234", "ab1234***"],
+        )
+    )
+    out.extend(
+        f"{scheme} {token}{tail}"
+        for scheme, token, tail in itertools.product(
+            _BARE_BEARER_GRID_SCHEME,
+            ["ab1234", "status-secret", "secretword"],
+            [";", "'", '"', ")", "]", "}", ">", "\u00a0", "\x1c", "\x1f", "\u2028"],
+        )
+    )
+    return out
+
+
 # --- the needle-chain lane: K escaped DETAIL needles sharing one line ------------------
 #
 # The escaped pass's line state (line end, line start, trailing-ws start) is
@@ -1174,11 +1387,11 @@ def _needle_chain_cases() -> list[str]:
 
 # --- the userinfo fail-chain lane: K anchors sharing one tail -----------------------
 #
-# `mask_uri_userinfo`'s cursor advances only on match, so without fail-skip K
-# failed anchors each re-walk the same tail (O(K*M), ~486ms at K=2000/M=200k
-# where a linear scan is <1ms). Small-K shapes below join the per-PR
-# differential corpus (parity); the full-K wall cell is timing-lane
-# (nightly/3.12 leg), not per-PR.
+# Each authority scan stops at the next `/` (authority terminator), so repeated
+# `a://u:` anchors tile the input linearly instead of re-walking the shared
+# tail (O(K*M) if the scan crossed `/`, versus <1ms linear here). Small-K
+# shapes below join the per-PR differential corpus (parity); the full-K wall
+# cell is timing-lane (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -1204,9 +1417,11 @@ def _userinfo_fail_cases() -> list[str]:
 _CORPUS_CASES: list[str] = (
     _CORPUS
     + _userinfo_grid()
+    + _userinfo_full_grid()
     + _escaped_grid()
     + _param_grid()
     + _bare_auth_grid()
+    + _bare_bearer_grid()
     + _needle_chain_cases()
     + _userinfo_fail_cases()
     + [scrub_corpus(1024), scrub_corpus(100 * 1024), scrub_corpus(1024 * 1024)]
@@ -1217,8 +1432,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 12_597
-_RULE_LANE_COUNT = 20  # 12,597 x 20 = 251,940 (lane, text) pairs
+_CORPUS_CASE_COUNT = 14_947
+_RULE_LANE_COUNT = 26  # 14,947 x 26 = 388,622 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1362,6 +1577,54 @@ _DETAIL_PIECES = st.lists(
     min_size=0,
     max_size=24,
 )
+_BARE_BEARER_PIECES = st.lists(
+    st.sampled_from(
+        [
+            "Authorization: ",
+            '"Authorization": "',
+            "Bearer",
+            "bearer",
+            "BEARER",
+            "Bearer ",
+            "Bearer\t",
+            "Bearer\n",
+            "baby",
+            "ab1234",
+            "ab123",
+            "abc.def",
+            "abcde=",
+            "abCdef",
+            "secretword",
+            "status-secret",
+            "co-signer",
+            "-abcdefg",
+            "abcdefg-",
+            "ab--cdefg",
+            "123456",
+            "***",
+            "=",
+            ":",
+            ",",
+            "'",
+            '"',
+            ")",
+            " ",
+            "\t",
+            "\n",
+            "\u017f",
+            "\u0130",
+            "\u0131",
+            "\u212a",
+            "\u00a0",
+            "\x1c",
+            "\x1f",
+            "\u2028",
+            "\u093e",
+        ]
+    ),
+    min_size=0,
+    max_size=16,
+)
 _FULL_UNICODE = st.text(
     alphabet=st.characters(max_codepoint=0x10FFFF, exclude_categories=("Cs",)),
     max_size=48,
@@ -1376,6 +1639,7 @@ class TestHypothesisDifferential:
         for rules in (
             ["pg_detail_lines"],
             ["uri_userinfo"],
+            ["uri_userinfo_full"],
             ["uri_query_creds"],
             ["uri_query_creds_extended"],
         ):
@@ -1395,6 +1659,7 @@ class TestHypothesisDifferential:
         for rules in (
             ["pg_detail_lines"],
             ["uri_userinfo"],
+            ["uri_userinfo_full"],
             ["uri_query_creds"],
             ["uri_query_creds_extended"],
         ):
@@ -1411,9 +1676,33 @@ class TestHypothesisDifferential:
         # newlines, HINT lines, DSNs).
         text = "".join(pieces)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
-        for rules in (["pg_detail_lines"], ["uri_userinfo"], ["uri_userinfo", "pg_detail_lines"]):
+        for rules in (
+            ["pg_detail_lines"],
+            ["uri_userinfo"],
+            ["uri_userinfo_full"],
+            ["uri_userinfo", "pg_detail_lines"],
+            ["uri_userinfo_full", "pg_detail_lines"],
+        ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
+
+    @given(_BARE_BEARER_PIECES)
+    @settings(max_examples=250, deadline=None)
+    def test_bare_bearer_piece_composite_alphabet(self, pieces: list[str]) -> None:
+        # Pieces, not chars: the bare-Bearer grammar needs a scheme, a
+        # separator, and a token run in sequence, and the divergence class is
+        # the shape/boundary decision at each candidate, so the inputs are
+        # assembled from the real shapes (both shape lanes, their near misses,
+        # the boundary candidates, and the non-consuming rejection runs).
+        text = "".join(pieces)
+        for rules in (
+            ["bare_bearer"],
+            ["auth_headers", "bare_bearer"],
+            ["bare_bearer", "jwt_tokens"],
+        ):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
+        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)
@@ -1585,18 +1874,22 @@ def test_scrub_escaped_needle_chain_wall_stays_linear_on_the_ws_run_shape() -> N
 
 
 @pytest.mark.timing
-def test_scrub_userinfo_fail_chain_wall_stays_linear() -> None:
-    """Linearity contract as a wall band: K=2000 failed userinfo anchors
-    sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@`` anywhere) scrubs
-    inside 60ms. Without fail-skip, each of the K anchors re-walks the tail
-    (O(K*M)); the fail-skip pass is linear and measures <1ms, so 60ms is a
-    ~60x+ margin only a complexity regression can reach. Timing-lane
-    (``-m timing``): the 3.12 leg runs it, per-PR legs deselect it."""
+@pytest.mark.parametrize(
+    "rules",
+    [["uri_userinfo"], ["uri_userinfo_full"]],
+    ids=["password-mode", "full-mode"],
+)
+def test_scrub_userinfo_fail_chain_wall_stays_linear(rules: list[str]) -> None:
+    """Linearity contract as a wall band, for both userinfo modes: K=2000
+    failed anchors sharing one 200k tail (``"a://u:"*K + "p"*M``, no ``@``
+    anywhere) scrub inside 60ms. Each authority scan tiles at the next ``/``
+    so the repeated anchors stay linear (<1ms instead of O(K*M) tail
+    re-walks), giving a ~60x+ margin only a complexity regression can reach.
+    Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs deselect
+    it."""
     text = _userinfo_fail_chain(2000, 200_000)
-    assert tors.scrub_log_text(text, ["uri_userinfo"]) == reference_scrub_log_text(
-        text, ["uri_userinfo"]
-    )
-    assert _min_wall_ms(lambda: tors.scrub_log_text(text, ["uri_userinfo"])) < 60.0
+    assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+    assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0
 
 
 @pytest.mark.timing
@@ -1636,6 +1929,8 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         ("auth_headers", "Bearer "),
         ("auth_headers", "Token "),
         ("auth_headers", "Basic "),
+        ("bare_bearer", "Bearer a:b "),
+        ("bare_bearer", "bearer _ "),
         ("cookie_headers", "Cookie: "),
         ("cookie_headers", "Set-Cookie: chocolate "),
         ("cookie_headers", "Cookie: a"),
@@ -1651,6 +1946,8 @@ def test_scrub_userinfo_escaped_detail_gutter_flood_stays_linear() -> None:
         "bearer-flood",
         "token-flood",
         "basic-flood",
+        "bare-bearer-boundary-flood",
+        "bare-bearer-shape-flood",
         "cookie-empty-flood",
         "set-cookie-prose-flood",
         "cookie-no-eq-flood",
