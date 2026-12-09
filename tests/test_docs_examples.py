@@ -41,6 +41,14 @@ class TestReadmeExamples:
 
 
 class TestApiReferenceExamples:
+    def test_truncate_suffix_to_bounds_examples(self) -> None:
+        assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
+        assert (
+            tors.truncate_suffix_to_bounds("One. Two. Three.", 12, boundary="sentence")
+            == "Two. Three."
+        )
+        assert tors.truncate_suffix_to_bounds("cats are cute", 6, boundary="grapheme") == "e cute"
+
     def test_chunk_text_and_chunk_text_iter_overlap_examples(self) -> None:
         # docs/api.md's chunk_text section, both output literals pinned
         # byte-exact: the lossless default and the overlap=3 shape whose

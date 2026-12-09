@@ -83,6 +83,7 @@ class TestCoverage:
             "simhash128",
             "simhash64",
             "similarity_ratio",
+            "truncate_suffix_to_bounds",
             "truncate_to_bounds",
             "word_count",
             "grapheme_count",
@@ -223,6 +224,9 @@ class TestAwaitCorrectness:
             ("b64_encode_bytes", (b"hello world",), {}),
             ("b64_decode", ("aGVsbG8gd29ybGQ=",), {}),
             ("truncate_ellipsis", ("hello world", 6), {}),
+            ("truncate_suffix_to_bounds", ("cats are cute", 9), {}),
+            ("truncate_suffix_to_bounds", ("One. Two. Three.", 12), {"boundary": "sentence"}),
+            ("truncate_suffix_to_bounds", ("cats are cute", 6), {"boundary": "grapheme"}),
             ("truncate_to_bounds", ("cats are cute", 9), {}),
             ("levenshtein", ("kitten", "sitting"), {}),
             ("jaro", ("dixon", "dicksonx"), {}),
@@ -275,6 +279,16 @@ class TestAwaitCorrectness:
         assert asyncio.run(run()) == tors.diff_opcodes(
             "abcabcabcXdefdefdef", "abcabcabcYdefdefdef", deadline_ms=60_000.0
         )
+
+    def test_awaiting_truncate_suffix_to_bounds_preserves_identity_when_within_budget(self) -> None:
+        s = "cats are cute"
+
+        async def run() -> None:
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s)) is s
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="sentence") is s
+            assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="grapheme") is s
+
+        asyncio.run(run())
 
     def test_awaiting_the_scrub_returns_the_one_call_fixed_point(self) -> None:
         """The async facade inherits the scrub's bounded fixed point as-is:

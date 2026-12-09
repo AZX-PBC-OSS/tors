@@ -1,4 +1,5 @@
-//! Boundary-safe truncation, the pure-Rust core of `tors.truncate_to_bounds`.
+//! Boundary-safe truncation, the pure-Rust core of `tors.truncate_to_bounds`
+//! and `tors.truncate_suffix_to_bounds`.
 //!
 //! Composes the crate's own segmentation tables (`segmentation_impl::word_bounds`/
 //! `sentence_bounds`, the UAX #29 machinery already shipped) rather than
@@ -162,6 +163,16 @@ pub(crate) fn cluster_safe_ends(
     ends
 }
 
+/// Allocation-free UTF-8 codepoint count over arbitrary bytes (counts
+/// non-continuation bytes, `(b & 0xC0) != 0x80`).
+#[inline]
+fn count_utf8_chars(text: &str) -> usize {
+    text.as_bytes()
+        .iter()
+        .filter(|&b| (b & 0xC0) != 0x80)
+        .count()
+}
+
 /// A text's codepoint count, ASCII-first: pure-ASCII text answers its
 /// own byte length (every ASCII byte is the one-byte UTF-8 encoding of
 /// exactly one codepoint, so bytes are codepoints there), and
@@ -200,10 +211,7 @@ pub(crate) fn char_count(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.as_bytes()
-            .iter()
-            .filter(|&b| (b & 0xC0) != 0x80)
-            .count()
+        count_utf8_chars(text)
     }
 }
 
@@ -564,6 +572,256 @@ fn trim_end_grapheme_safe(text: &str) -> &str {
         end -= cluster.len();
     }
     &text[..end]
+}
+
+/// The leading-whitespace mirror of [`trim_end_grapheme_safe`]: strips whole
+/// leading grapheme clusters whose every scalar is `char::is_whitespace`, and
+/// stops at the first cluster containing any non-whitespace scalar (keeping
+/// `" \u{0301}"` or `"\u{0600}\u{00a0}"` whole rather than splitting them as
+/// `str::trim_start` would).
+fn trim_start_grapheme_safe(text: &str) -> &str {
+    let mut start = 0usize;
+    for cluster in text.graphemes(true) {
+        if !cluster.chars().all(char::is_whitespace) {
+            break;
+        }
+        start += cluster.len();
+    }
+    &text[start..]
+}
+
+/// Whether byte/codepoint offset `pos` is a grapheme-cluster boundary in pure
+/// ASCII text. GB3 (`\r\n`) is the only multi-codepoint grapheme cluster in
+/// ASCII, so every position is a boundary except between `\r` and `\n`.
+#[inline]
+fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || pos == bytes.len() || !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n')
+}
+
+/// Smallest grapheme-cluster boundary `>= min_start` in pure ASCII text, where
+/// `1 <= min_start < bytes.len()`.
+#[inline]
+fn ascii_grapheme_ceil(bytes: &[u8], min_start: usize) -> usize {
+    if is_ascii_grapheme_boundary(bytes, min_start) {
+        min_start
+    } else {
+        min_start + 1
+    }
+}
+
+/// Truncate `text` from the left to a suffix of at most `max_chars` codepoints,
+/// cutting at the earliest cluster-safe `boundary` at or after
+/// `total - max_chars` rather than mid-word/mid-sentence, and never
+/// mid-grapheme-cluster.
+///
+/// * If `text` already has `<= max_chars` codepoints, returns
+///   `Cow::Borrowed(text)` (`tors.truncate_suffix_to_bounds(s, n) is s`).
+/// * Otherwise the cut point is the smallest `word_bounds`/`sentence_bounds`
+///   segment start `cp_start` in `[total - max_chars, last_non_ws_end)` that is
+///   also a grapheme-cluster boundary. Requiring `cp_start < last_non_ws_end`
+///   ensures a trailing whitespace segment (such as a final `"\n"` after an
+///   oversized word) is not accepted only to trim down to `""` when a hard cut
+///   preserves non-whitespace characters within budget.
+/// * If no such boundary exists, falls back to the smallest grapheme-cluster
+///   boundary `>= total - max_chars` (still cluster-safe; an oversized final
+///   cluster that cannot fit yields `""`).
+/// * Leading pure-whitespace grapheme clusters at the cut point are then
+///   trimmed via `trim_start_grapheme_safe` so cutting before a separator
+///   never leaves dangling leading whitespace while mixed clusters (e.g.
+///   `" \u{0301}"`) survive whole.
+///
+/// Complexity: `Boundary::Word` runs in strictly `O(N)` time (forward-only
+/// segmentation — never calls `split_word_bounds().rev()`, whose `next_back()`
+/// re-scans Regional Indicator runs quadratically in `unicode-segmentation`;
+/// pure-ASCII inputs slice at `min_start.saturating_sub(2)` after the ASCII
+/// check for `O(max_chars)` segmentation work) and `O(max_chars)` auxiliary
+/// memory. `Boundary::Sentence` delegates to `unicode-segmentation`'s forward
+/// UAX #29 sentence iterator from byte 0 (because SB8 has unbounded left
+/// context): linear on normal prose, inheriting upstream SB8's quadratic scan
+/// on pathological long space/close runs after `.` / `ATerm`. (Grapheme-only
+/// suffix truncation lives in [`truncate_suffix_to_grapheme_bounds`] and is
+/// strictly `O(N)` with zero intermediate allocations.)
+pub fn truncate_suffix_to_bounds(text: &str, max_chars: usize, boundary: Boundary) -> Cow<'_, str> {
+    if text.len() <= max_chars {
+        return Cow::Borrowed(text);
+    }
+    if text.is_ascii() {
+        if max_chars == 0 {
+            return Cow::Owned(String::new());
+        }
+        let bytes = text.as_bytes();
+        let total = bytes.len();
+        let min_start = total - max_chars;
+        let Some(rel_last) = bytes[min_start..]
+            .iter()
+            .rposition(|&b| !char::from(b).is_whitespace())
+        else {
+            return Cow::Owned(String::new());
+        };
+        let last_non_ws_end = min_start + rel_last + 1;
+        let chosen = match boundary {
+            Boundary::Word => {
+                // UAX #29 ASCII word rules (WB3/WB7/WB11) look at most 2 bytes
+                // left and never carry unbounded state (no WB4 or Regional
+                // Indicators in ASCII).
+                let slice_start = min_start.saturating_sub(2);
+                let mut pos = slice_start;
+                let mut found = None;
+                for segment in text[slice_start..].split_word_bounds() {
+                    if pos >= last_non_ws_end {
+                        break;
+                    }
+                    if pos >= min_start && is_ascii_grapheme_boundary(bytes, pos) {
+                        found = Some(pos);
+                        break;
+                    }
+                    pos += segment.len();
+                }
+                found.unwrap_or_else(|| ascii_grapheme_ceil(bytes, min_start))
+            }
+            Boundary::Sentence => {
+                // SB8 has unbounded left context, so sentence segmentation
+                // walks forward from byte 0.
+                let mut pos = 0usize;
+                let mut found = None;
+                for segment in text.split_sentence_bounds() {
+                    if pos >= last_non_ws_end {
+                        break;
+                    }
+                    if pos >= min_start && is_ascii_grapheme_boundary(bytes, pos) {
+                        found = Some(pos);
+                        break;
+                    }
+                    pos += segment.len();
+                }
+                found.unwrap_or_else(|| ascii_grapheme_ceil(bytes, min_start))
+            }
+        };
+        return Cow::Owned(trim_start_grapheme_safe(&text[chosen..]).to_string());
+    }
+
+    let total = count_utf8_chars(text);
+    if total <= max_chars {
+        return Cow::Borrowed(text);
+    }
+    if max_chars == 0 {
+        return Cow::Owned(String::new());
+    }
+    let min_start = total - max_chars;
+
+    // Pass 1: one forward grapheme pass recording only tail boundaries
+    // (`char_idx >= min_start`) plus the end-of-text sentinel, and the end
+    // index of the last non-whitespace cluster in that tail.
+    let cap = max_chars
+        .saturating_add(1)
+        .min(text.len().saturating_add(1));
+    let mut tail_chars = Vec::with_capacity(cap);
+    let mut tail_bytes = Vec::with_capacity(cap);
+    let mut last_non_ws_end = 0usize;
+    let mut char_idx = 0usize;
+    let mut byte_idx = 0usize;
+    for cluster in text.graphemes(true) {
+        let next_chars = char_idx + char_count(cluster);
+        if char_idx >= min_start {
+            tail_chars.push(char_idx);
+            tail_bytes.push(byte_idx);
+            if !cluster.chars().all(char::is_whitespace) {
+                last_non_ws_end = next_chars;
+            }
+        }
+        char_idx = next_chars;
+        byte_idx += cluster.len();
+    }
+    if last_non_ws_end == 0 {
+        return Cow::Owned(String::new());
+    }
+    tail_chars.push(total);
+    tail_bytes.push(text.len());
+
+    // Pass 2: one forward word/sentence pass merged monotonically against
+    // `tail_chars` to find the first cluster-safe segment start in
+    // `[min_start, last_non_ws_end)`. Fallback is `tail_bytes[0]`, the
+    // smallest grapheme-cluster boundary >= min_start.
+    let mut cp_start = 0usize;
+    let mut gi = 0usize;
+    let mut chosen_byte = tail_bytes[0];
+    let mut consider = |segment: &str| -> bool {
+        if cp_start >= last_non_ws_end {
+            return false;
+        }
+        if cp_start >= min_start {
+            while gi < tail_chars.len() && tail_chars[gi] < cp_start {
+                gi += 1;
+            }
+            if gi < tail_chars.len() && tail_chars[gi] == cp_start {
+                chosen_byte = tail_bytes[gi];
+                return false;
+            }
+        }
+        cp_start += char_count(segment);
+        true
+    };
+    match boundary {
+        Boundary::Word => {
+            for segment in text.split_word_bounds() {
+                if !consider(segment) {
+                    break;
+                }
+            }
+        }
+        Boundary::Sentence => {
+            for segment in text.split_sentence_bounds() {
+                if !consider(segment) {
+                    break;
+                }
+            }
+        }
+    }
+
+    Cow::Owned(trim_start_grapheme_safe(&text[chosen_byte..]).to_string())
+}
+
+/// Truncate `text` from the left to a suffix of at most `max_chars` codepoints
+/// at the smallest extended grapheme-cluster boundary `>= total - max_chars`
+/// (UAX #29 GB1-GB999): a positional, cluster-safe hard cut with no marker and
+/// no leading-whitespace trim.
+///
+/// * If `text` already has `<= max_chars` codepoints, returns
+///   `Cow::Borrowed(text)` (`tors.truncate_suffix_to_bounds(s, n, "grapheme") is s`).
+/// * Pure ASCII uses an `O(1)` GB3 (`\r\n`) check; non-ASCII runs a single
+///   forward `text.graphemes(true)` pass (zero intermediate allocations) so
+///   combining marks, Thai SARA AM, ZWJ emoji chains, and regional-indicator
+///   flag runs (including odd vs even lengths) are never split mid-cluster.
+pub fn truncate_suffix_to_grapheme_bounds(text: &str, max_chars: usize) -> Cow<'_, str> {
+    if text.len() <= max_chars {
+        return Cow::Borrowed(text);
+    }
+    if text.is_ascii() {
+        if max_chars == 0 {
+            return Cow::Owned(String::new());
+        }
+        let min_start = text.len() - max_chars;
+        let cut = ascii_grapheme_ceil(text.as_bytes(), min_start);
+        return Cow::Owned(text[cut..].to_string());
+    }
+    let total = count_utf8_chars(text);
+    if total <= max_chars {
+        return Cow::Borrowed(text);
+    }
+    if max_chars == 0 {
+        return Cow::Owned(String::new());
+    }
+    let min_start = total - max_chars;
+    let mut char_idx = 0usize;
+    let mut byte_idx = 0usize;
+    for cluster in text.graphemes(true) {
+        if char_idx >= min_start {
+            return Cow::Owned(text[byte_idx..].to_string());
+        }
+        char_idx += char_count(cluster);
+        byte_idx += cluster.len();
+    }
+    Cow::Owned(String::new())
 }
 
 /// The marker `truncate_ellipsis` appends to a cut value: U+2026 HORIZONTAL
@@ -1227,6 +1485,264 @@ mod tests {
                 got.contains('\u{1f1f8}'),
                 "flag split at max_chars={max_chars}: {got:?}"
             );
+        }
+    }
+
+    #[test]
+    fn suffix_truncate_edge_vectors() {
+        let word = |t: &str, n: usize| truncate_suffix_to_bounds(t, n, Boundary::Word).into_owned();
+        let sent =
+            |t: &str, n: usize| truncate_suffix_to_bounds(t, n, Boundary::Sentence).into_owned();
+        let graph = |t: &str, n: usize| truncate_suffix_to_grapheme_bounds(t, n).into_owned();
+
+        // Identity & zero budget.
+        assert!(matches!(
+            truncate_suffix_to_bounds("", 0, Boundary::Word),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            truncate_suffix_to_bounds("", 5, Boundary::Word),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            truncate_suffix_to_grapheme_bounds("", 0),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            truncate_suffix_to_bounds("short", 5, Boundary::Word),
+            Cow::Borrowed("short")
+        ));
+        assert!(matches!(
+            truncate_suffix_to_bounds("short", 100, Boundary::Sentence),
+            Cow::Borrowed("short")
+        ));
+        assert!(matches!(
+            truncate_suffix_to_grapheme_bounds("caf\u{00e9}", 4),
+            Cow::Borrowed("caf\u{00e9}")
+        ));
+        assert_eq!(word("hello", 0), "");
+        assert_eq!(sent("hello", 0), "");
+        assert_eq!(graph("hello", 0), "");
+
+        // Core word-boundary vectors.
+        assert_eq!(word("cats are cute", 3), "ute");
+        assert_eq!(word("cats are cute", 4), "cute");
+        assert_eq!(word("cats are cute", 5), "cute");
+        assert_eq!(word("cats are cute", 9), "are cute");
+        assert_eq!(word("Supercalifragilistic\n", 10), "agilistic\n");
+        assert_eq!(word("hello, world!", 5), "!");
+        assert_eq!(word("don't stop", 8), "stop");
+
+        // Combining marks, Thai SARA AM, GB9b Prepend, space+combining.
+        assert_eq!(word("a \u{0301}hi", 4), " \u{0301}hi");
+        assert_eq!(word("ab\u{0301}cd", 3), "cd");
+        assert_eq!(word("ab\u{0301}cd", 4), "b\u{0301}cd");
+        assert_eq!(graph("ab\u{0301}cd", 3), "cd");
+        assert_eq!(graph("ab\u{0301}cd", 4), "b\u{0301}cd");
+        assert_eq!(word("0\u{0E33}x", 2), "x");
+        assert_eq!(graph("0\u{0E33}x", 2), "x");
+        assert_eq!(word("x\u{0600}\u{00A0}", 2), "\u{0600}\u{00A0}");
+
+        // Regional indicators (including odd vs even runs).
+        let us = "\u{1F1FA}\u{1F1F8}";
+        assert_eq!(word(us, 1), "");
+        assert_eq!(graph(us, 1), "");
+        let odd_ri = "\u{1F1FA}".repeat(101);
+        let even_ri = "\u{1F1FA}".repeat(102);
+        assert_eq!(word(&odd_ri, 2), "\u{1F1FA}");
+        assert_eq!(graph(&odd_ri, 2), "\u{1F1FA}");
+        assert_eq!(word(&even_ri, 2), "\u{1F1FA}\u{1F1FA}");
+        assert_eq!(graph(&even_ri, 2), "\u{1F1FA}\u{1F1FA}");
+
+        // ZWJ emoji sequence.
+        let zwj = "a \u{1F469}\u{200D}\u{1F52C}";
+        assert_eq!(word(zwj, 2), "");
+        assert_eq!(graph(zwj, 2), "");
+        assert_eq!(word(zwj, 3), "\u{1F469}\u{200D}\u{1F52C}");
+        assert_eq!(graph(zwj, 3), "\u{1F469}\u{200D}\u{1F52C}");
+
+        // CJK & Katakana.
+        assert_eq!(
+            word("\u{4E2D}\u{6587}\u{6D4B}\u{8BD5}", 2),
+            "\u{6D4B}\u{8BD5}"
+        );
+        assert_eq!(
+            word(
+                "\u{30AB}\u{30BF}\u{30AB}\u{30CA} \u{30C6}\u{30B9}\u{30C8}",
+                4
+            ),
+            "\u{30C6}\u{30B9}\u{30C8}"
+        );
+
+        // All-whitespace: trimmed in word/sentence, preserved in grapheme.
+        assert_eq!(word("     ", 3), "");
+        assert_eq!(sent("     ", 3), "");
+        assert_eq!(graph("     ", 3), "   ");
+
+        // CRLF (GB3).
+        assert_eq!(graph("a\r\n", 1), "");
+        assert_eq!(graph("a\r\n", 2), "\r\n");
+        assert_eq!(graph("a\r\nb", 2), "b");
+        assert_eq!(word("a\r\nb", 2), "b");
+        assert_eq!(word("foo\r\n", 1), "");
+        assert_eq!(word("foo\r\n", 3), "o\r\n");
+
+        // Sentence mode.
+        assert_eq!(sent("One. Two. Three.", 12), "Two. Three.");
+        assert_eq!(sent("One. Two. Three.", 10), "Three.");
+        assert_eq!(sent("One. Two. Three.", 5), "hree.");
+    }
+
+    #[test]
+    fn suffix_truncate_matches_full_segmentation_oracle() {
+        // Independent naive full-text reference oracle for suffix truncation:
+        // computes all grapheme boundaries `(char_idx, byte_idx)`, full-text
+        // word/sentence bounds, and the last non-whitespace cluster end.
+        fn oracle(text: &str, max_chars: usize, boundary: Boundary) -> String {
+            let total = text.chars().count();
+            if total <= max_chars {
+                return text.to_string();
+            }
+            if max_chars == 0 {
+                return String::new();
+            }
+            let min_start = total - max_chars;
+            let mut grapheme_starts = Vec::new();
+            let mut byte_starts = Vec::new();
+            let mut last_non_ws_end = 0usize;
+            let mut char_idx = 0usize;
+            let mut byte_idx = 0usize;
+            for cluster in text.graphemes(true) {
+                let next_chars = char_idx + cluster.chars().count();
+                grapheme_starts.push(char_idx);
+                byte_starts.push(byte_idx);
+                if !cluster.chars().all(char::is_whitespace) {
+                    last_non_ws_end = next_chars;
+                }
+                char_idx = next_chars;
+                byte_idx += cluster.len();
+            }
+            grapheme_starts.push(total);
+            byte_starts.push(text.len());
+
+            let bounds = match boundary {
+                Boundary::Word => segmentation_impl::word_bounds(text),
+                Boundary::Sentence => segmentation_impl::sentence_bounds(text),
+            };
+            let cut_chars = bounds
+                .iter()
+                .map(|&(start, _)| start)
+                .find(|&start| {
+                    start >= min_start
+                        && start < last_non_ws_end
+                        && grapheme_starts.binary_search(&start).is_ok()
+                })
+                .unwrap_or_else(|| {
+                    let idx = grapheme_starts.partition_point(|&g| g < min_start);
+                    grapheme_starts[idx]
+                });
+            let cut_idx = grapheme_starts.binary_search(&cut_chars).unwrap();
+            trim_start_grapheme_safe(&text[byte_starts[cut_idx]..]).to_string()
+        }
+
+        fn grapheme_oracle(text: &str, max_chars: usize) -> String {
+            let total = text.chars().count();
+            if total <= max_chars {
+                return text.to_string();
+            }
+            if max_chars == 0 {
+                return String::new();
+            }
+            let min_start = total - max_chars;
+            let mut char_idx = 0usize;
+            let mut byte_idx = 0usize;
+            for cluster in text.graphemes(true) {
+                if char_idx >= min_start {
+                    return text[byte_idx..].to_string();
+                }
+                char_idx += cluster.chars().count();
+                byte_idx += cluster.len();
+            }
+            String::new()
+        }
+
+        let mut cases = boundary_corpus();
+        cases.extend([
+            String::new(),
+            "can't stop won't stop".to_string(),
+            "don't stop".to_string(),
+            "3.14 and 1,234.56; foo:bar_baz".to_string(),
+            "etc. and so on. Next!".to_string(),
+            "e.g.       lowercase still same sentence. Next.".to_string(),
+            "a.  \" (  b. Next.".to_string(),
+            "Supercalifragilistic\n".to_string(),
+            "hello, world!".to_string(),
+            "a \u{0301}hi".to_string(),
+            "a'\u{0301}b c'\u{0301}d".to_string(),
+            "a\u{00AD}b c".to_string(),
+            "He said \"stop.\" Now go.".to_string(),
+            "a ".repeat(40),
+            " ".repeat(10),
+            "a\x0b\x0c\t\r\n b".to_string(),
+            "foo   ".to_string(),
+            "   bar".to_string(),
+            "x\u{0600}\u{00A0}bbbb".to_string(),
+            "x\u{0600}\u{00A0}".to_string(),
+            "x\u{00A0}\u{0301}hi".to_string(),
+            "hi \u{1f469}\u{200d}\u{1f52c} there".to_string(),
+            "a \u{1f469}\u{200d}\u{1f52c}".to_string(),
+            "\u{1F1FA}".repeat(15),
+            "\u{1F1FA}".repeat(16),
+            "\u{30AB}\u{30BF}\u{30AB}\u{30CA} \u{30C6}\u{30B9}\u{30C8}".to_string(),
+        ]);
+
+        for text in &cases {
+            let total = text.chars().count();
+            let total_graphemes = text.graphemes(true).count();
+            for max_chars in 0..=total + 2 {
+                for boundary in [Boundary::Word, Boundary::Sentence] {
+                    let res = truncate_suffix_to_bounds(text, max_chars, boundary);
+                    let got = res.as_ref();
+                    assert_eq!(
+                        matches!(res, Cow::Borrowed(_)),
+                        total <= max_chars,
+                        "Borrowed invariant for {text:?} max_chars={max_chars} boundary={boundary:?}"
+                    );
+                    assert_eq!(
+                        got,
+                        oracle(text, max_chars, boundary),
+                        "oracle mismatch for {text:?} max_chars={max_chars} boundary={boundary:?}"
+                    );
+                    assert!(got.chars().count() <= max_chars);
+                    assert!(text.ends_with(got));
+                    if !got.is_empty() {
+                        let prefix = &text[..text.len() - got.len()];
+                        assert_eq!(
+                            prefix.graphemes(true).count() + got.graphemes(true).count(),
+                            total_graphemes,
+                            "cluster additivity failed for {text:?} max_chars={max_chars} boundary={boundary:?}: {got:?}"
+                        );
+                    }
+                }
+                let gres = truncate_suffix_to_grapheme_bounds(text, max_chars);
+                let ggot = gres.as_ref();
+                assert_eq!(matches!(gres, Cow::Borrowed(_)), total <= max_chars);
+                assert_eq!(
+                    ggot,
+                    grapheme_oracle(text, max_chars),
+                    "grapheme oracle mismatch for {text:?} max_chars={max_chars}"
+                );
+                assert!(ggot.chars().count() <= max_chars);
+                assert!(text.ends_with(ggot));
+                if !ggot.is_empty() {
+                    let prefix = &text[..text.len() - ggot.len()];
+                    assert_eq!(
+                        prefix.graphemes(true).count() + ggot.graphemes(true).count(),
+                        total_graphemes,
+                        "grapheme cluster additivity failed for {text:?} max_chars={max_chars}: {ggot:?}"
+                    );
+                }
+            }
         }
     }
 }

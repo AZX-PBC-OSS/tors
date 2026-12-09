@@ -161,6 +161,11 @@ async def truncate_to_bounds(
     max_chars: int,
     boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
+async def truncate_suffix_to_bounds(
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
+) -> str: ...
 async def truncate_ellipsis(text: str, max_chars: int) -> str: ...
 async def is_grounded(
     claim: str,

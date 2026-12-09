@@ -4581,12 +4581,18 @@ def truncate_to_bounds(
 ) -> str: ...
 ```
 
-Truncates `text` to at most `max_chars` codepoints, one GIL-released native pass,
-cutting at the last word (default), sentence (`boundary="sentence"`), or
-extended grapheme-cluster (`boundary="grapheme"`) boundary at or before
-`max_chars`. All three modes scan only an `O(max_chars)` prefix up to the limit
-(stopping once the budget is exceeded rather than walking the tail of a long
-string), and the result never exceeds `max_chars` codepoints:
+Truncates `text` to at most `max_chars` codepoints, releasing the GIL across
+the native work, cutting at the last word (default), sentence
+(`boundary="sentence"`), or extended grapheme-cluster (`boundary="grapheme"`)
+boundary at or before `max_chars`. `"grapheme"` and `"word"` stop once the
+budget is exceeded (`O(max_chars)` prefix work on `"grapheme"` and pure-ASCII
+`"word"`); `"sentence"` skips segmentation on terminator-free ASCII prefixes
+and otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
+iterator stopping past `max_chars` (linear on normal prose, though a
+terminator-bearing prefix or sentence extending past the limit can scan
+further, inheriting upstream SB8's quadratic scan on pathological long
+space/close runs after `.` / `ATerm`). The result never exceeds `max_chars`
+codepoints:
 
 - **`"word"` and `"sentence"`** compose `word_bounds`/`sentence_bounds` (the
   crate's own UAX #29 segmentation) so `text[:max_chars]` never cuts a word or
@@ -4624,6 +4630,59 @@ tors.truncate_to_bounds("cats are cute", 6, boundary="grapheme")
 ```
 
 **Async**: `await tors.aio.truncate_to_bounds(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.truncate_suffix_to_bounds`
+
+```python
+def truncate_suffix_to_bounds(
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
+) -> str: ...
+```
+
+Truncates `text` from the left to keep a suffix of at most `max_chars`
+codepoints, releasing the GIL across the native work, cutting at the earliest
+word (default), sentence (`boundary="sentence"`), or extended grapheme-cluster
+(`boundary="grapheme"`) boundary at or after `len(text) - max_chars`.
+`"grapheme"` and `"word"` run in strictly `O(N)` time (`O(max_chars)`
+segmentation on pure-ASCII `"word"` after the ASCII check), while `"sentence"`
+delegates to `unicode-segmentation`'s forward UAX #29 sentence iterator (linear
+on normal prose, inheriting upstream SB8's quadratic scan on pathological long
+space/close runs after `.` / `ATerm`). Uses `O(max_chars)` auxiliary memory,
+and the result never exceeds `max_chars` codepoints:
+
+- **`"word"` and `"sentence"`** keep whole trailing words or sentences rather
+  than cutting mid-word or mid-sentence with `text[-max_chars:]`. Every cut
+  point is intersected with extended grapheme-cluster boundaries (combining
+  marks, Thai SARA AM, ZWJ emoji chains, and regional-indicator flag runs are
+  never split) and must sit before the end of the last non-whitespace cluster
+  (so a trailing newline or space segment after an oversized word falls back to
+  a cluster-safe hard cut instead of trimming to `""`). If no boundary fits,
+  the fallback is the smallest grapheme-cluster boundary
+  `>= len(text) - max_chars` (an oversized final cluster that cannot fit yields
+  `""`). Leading pure-whitespace grapheme clusters at the cut point are then
+  trimmed — whole whitespace clusters only, so mixed clusters such as
+  `" \u0301"` or `"\u0600\u00a0"` stay intact.
+- **`"grapheme"`** is a positional, cluster-safe suffix hard cut at the
+  smallest extended grapheme-cluster boundary `>= len(text) - max_chars` with
+  **no ellipsis marker** and **no leading-whitespace trim**.
+
+`tors.truncate_suffix_to_bounds(s, n, boundary) is s` exactly when `s` already
+has `<= n` codepoints (the `Cow` identity convention: zero allocation, zero
+marshalling). `max_chars < 0` and an unrecognized `boundary` both raise
+`ValueError` before any work runs.
+
+```python
+tors.truncate_suffix_to_bounds("cats are cute", 9)
+# "are cute"
+tors.truncate_suffix_to_bounds("One. Two. Three.", 12, boundary="sentence")
+# "Two. Three."
+tors.truncate_suffix_to_bounds("cats are cute", 6, boundary="grapheme")
+# "e cute"
+```
+
+**Async**: `await tors.aio.truncate_suffix_to_bounds(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## `tors.truncate_ellipsis`
 

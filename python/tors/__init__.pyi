@@ -1269,6 +1269,38 @@ def truncate_to_bounds(
     boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
 
+# Truncate text from the left to a suffix of at most max_chars codepoints,
+# cutting at the earliest word (default), sentence (boundary="sentence"), or
+# extended grapheme-cluster (boundary="grapheme") boundary at or after
+# len(text) - max_chars rather than mid-word/mid-sentence, and never
+# mid-grapheme-cluster. In "word" and "sentence" modes every cut point is
+# intersected with extended grapheme-cluster boundaries and must sit before
+# the last non-whitespace cluster so trailing whitespace segments do not
+# collapse an oversized word to empty; if no such boundary fits, the fallback
+# is the smallest grapheme-cluster boundary >= len(text) - max_chars (still
+# cluster-safe; an oversized final cluster that cannot fit yields ""). Leading
+# pure-whitespace grapheme clusters at the cut point are then trimmed (whole
+# whitespace clusters only, keeping mixed clusters such as " \u0301" or
+# "\u0600\u00a0" intact). In "grapheme" mode the cut is positional at the
+# smallest grapheme-cluster boundary >= len(text) - max_chars with no marker
+# and no leading-whitespace trim. "grapheme" and "word" run in strictly O(N)
+# time (O(max_chars) segmentation on pure-ASCII "word"); "sentence" delegates
+# to unicode-segmentation's forward UAX #29 sentence iterator (linear on
+# normal prose, inheriting upstream SB8's quadratic scan on pathological long
+# space/close runs after "." / ATerm). max_chars < 0 and an unrecognized
+# boundary both raise ValueError.
+# tors.truncate_suffix_to_bounds(s, n, boundary) is s exactly when s already
+# has <= n codepoints.
+#
+# GIL note: detached_transform's shape: the segmentation scan and cut run with
+# the GIL released, then either the original object back (zero marshalling) or
+# the O(output) truncated string.
+def truncate_suffix_to_bounds(
+    text: str,
+    max_chars: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "word",
+) -> str: ...
+
 # The DB-column truncation shape: hard cut to at most max_chars codepoints
 # plus a U+2026 ellipsis marker, never mid-grapheme-cluster (combining
 # accents, ZWJ sequences, flag pairs snap back past the whole cluster). No

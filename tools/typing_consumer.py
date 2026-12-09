@@ -553,3 +553,22 @@ assert (_sample_rule, _sample_span["type"], _sample_dedup["kept"]) == (
     "contact_email",
     [0],
 )
+
+# Suffix truncation (sync and async) across all three boundary modes.
+suffix_default: str = tors.truncate_suffix_to_bounds("cats are cute", 9)
+suffix_word: str = tors.truncate_suffix_to_bounds("cats are cute", 9, boundary="word")
+suffix_sentence: str = tors.truncate_suffix_to_bounds("One. Two. Three.", 12, boundary="sentence")
+suffix_grapheme: str = tors.truncate_suffix_to_bounds("cats are cute", 6, boundary="grapheme")
+assert (suffix_default, suffix_word, suffix_sentence, suffix_grapheme) == (
+    "are cute",
+    "are cute",
+    "Two. Three.",
+    "e cute",
+)
+
+
+async def _consume_truncate_suffix_aio() -> str:
+    return await tors.aio.truncate_suffix_to_bounds("cats are cute", 9, boundary="word")
+
+
+assert asyncio.run(_consume_truncate_suffix_aio()) == "are cute"

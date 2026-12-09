@@ -1,10 +1,10 @@
-"""Contract gate for ``tors.truncate_to_bounds``: cut at the last word/sentence
-boundary at or before ``max_chars`` rather than mid-word/mid-sentence: a
-composition of the crate's own ``word_bounds``/``sentence_bounds``
-segmentation, no new algorithm and no stdlib equivalent to parity-pin
-against. The one invariant every property below exists to pin: the result
-never exceeds ``max_chars`` codepoints, whichever boundary mode or fallback
-path produced it.
+"""Contract gate for ``tors.truncate_to_bounds`` and
+``tors.truncate_suffix_to_bounds``: cut at the last (prefix) or earliest
+(suffix) word/sentence/grapheme boundary within ``max_chars`` rather than
+mid-word, mid-sentence, or mid-grapheme-cluster. The one invariant every
+property below exists to pin: the result never exceeds ``max_chars`` codepoints
+and never splits an extended grapheme cluster, whichever boundary mode or
+fallback path produced it.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from tors import truncate_to_bounds
+from tors import grapheme_count, truncate_suffix_to_bounds, truncate_to_bounds
 
 _TEXT = st.text(
     alphabet=st.characters(
@@ -215,3 +215,138 @@ class TestArgumentContract:
     def test_unrecognized_boundary_raises_value_error(self) -> None:
         with pytest.raises(ValueError, match="boundary"):
             truncate_to_bounds("x", 1, "paragraph")  # type: ignore[arg-type]
+
+
+class TestSuffixProperties:
+    @given(
+        text=_TEXT,
+        max_chars=st.integers(min_value=0, max_value=320),
+        boundary=st.sampled_from(["word", "sentence", "grapheme"]),
+    )
+    @settings(max_examples=300)
+    def test_suffix_universal_invariants(self, text: str, max_chars: int, boundary: str) -> None:
+        got = truncate_suffix_to_bounds(text, max_chars, boundary)  # type: ignore[arg-type]
+        assert len(got) <= max_chars
+        assert text.endswith(got)
+        assert (got is text) == (len(text) <= max_chars)
+        if got:
+            prefix = text[: len(text) - len(got)]
+            assert grapheme_count(prefix) + grapheme_count(got) == grapheme_count(text)
+
+
+class TestSuffixWordBoundary:
+    def test_identity_and_zero_budget(self) -> None:
+        empty = ""
+        assert truncate_suffix_to_bounds(empty, 0) is empty
+        assert truncate_suffix_to_bounds(empty, 5) is empty
+        short = "short"
+        assert truncate_suffix_to_bounds(short, len(short)) is short
+        assert truncate_suffix_to_bounds(short, len(short) + 50) is short
+        assert truncate_suffix_to_bounds("hello", 0) == ""
+
+    def test_word_boundary_cuts_and_default_mode(self) -> None:
+        assert truncate_suffix_to_bounds("cats are cute", 3) == "ute"
+        assert truncate_suffix_to_bounds("cats are cute", 4) == "cute"
+        assert truncate_suffix_to_bounds("cats are cute", 5) == "cute"
+        assert truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
+        assert truncate_suffix_to_bounds("cats are cute", 9) == truncate_suffix_to_bounds(
+            "cats are cute", 9, "word"
+        )
+        assert truncate_suffix_to_bounds("hello, world!", 5) == "!"
+        assert truncate_suffix_to_bounds("don't stop", 8) == "stop"
+
+    def test_trailing_newline_after_oversized_word_falls_back_to_hard_cut(self) -> None:
+        assert truncate_suffix_to_bounds("Supercalifragilistic\n", 10) == "agilistic\n"
+
+    def test_all_whitespace_trims_to_empty_in_word_mode(self) -> None:
+        assert truncate_suffix_to_bounds("     ", 3, "word") == ""
+        assert truncate_suffix_to_bounds("     ", 3, "sentence") == ""
+
+    def test_crlf_is_never_split_in_word_or_grapheme_mode(self) -> None:
+        assert truncate_suffix_to_bounds("a\r\n", 1, "grapheme") == ""
+        assert truncate_suffix_to_bounds("a\r\n", 2, "grapheme") == "\r\n"
+        assert truncate_suffix_to_bounds("a\r\nb", 2, "grapheme") == "b"
+        assert truncate_suffix_to_bounds("a\r\nb", 2, "word") == "b"
+        assert truncate_suffix_to_bounds("foo\r\n", 1, "word") == ""
+        assert truncate_suffix_to_bounds("foo\r\n", 3, "word") == "o\r\n"
+
+    def test_cjk_and_katakana(self) -> None:
+        assert truncate_suffix_to_bounds("中文测试", 2, "word") == "测试"
+        assert truncate_suffix_to_bounds("カタカナ テスト", 4, "word") == "テスト"
+
+
+class TestSuffixSentenceAndGraphemeBoundary:
+    def test_sentence_mode_cuts_whole_trailing_sentences(self) -> None:
+        text = "One. Two. Three."
+        assert truncate_suffix_to_bounds(text, 12, "sentence") == "Two. Three."
+        assert truncate_suffix_to_bounds(text, 10, "sentence") == "Three."
+        assert truncate_suffix_to_bounds(text, 5, "sentence") == "hree."
+        assert truncate_suffix_to_bounds("hello", 0, "sentence") == ""
+
+    def test_grapheme_mode_preserves_whitespace_and_clusters(self) -> None:
+        assert truncate_suffix_to_bounds("cats are cute", 6, "grapheme") == "e cute"
+        assert truncate_suffix_to_bounds("     ", 3, "grapheme") == "   "
+        assert truncate_suffix_to_bounds("hello", 0, "grapheme") == ""
+        assert truncate_suffix_to_bounds("ab\u0301cd", 3, "grapheme") == "cd"
+        assert truncate_suffix_to_bounds("ab\u0301cd", 4, "grapheme") == "b\u0301cd"
+        assert truncate_suffix_to_bounds("0\u0e33x", 2, "grapheme") == "x"
+
+
+class TestSuffixGraphemeSafety:
+    def test_leading_trim_never_splits_space_plus_combining_mark_or_prepend(self) -> None:
+        assert truncate_suffix_to_bounds("a \u0301hi", 4, "word") == " \u0301hi"
+        assert truncate_suffix_to_bounds("x\u0600\u00a0", 2, "word") == "\u0600\u00a0"
+
+    def test_combining_accent_and_thai_sara_am(self) -> None:
+        assert truncate_suffix_to_bounds("ab\u0301cd", 3, "word") == "cd"
+        assert truncate_suffix_to_bounds("ab\u0301cd", 4, "word") == "b\u0301cd"
+        assert truncate_suffix_to_bounds("0\u0e33x", 2, "word") == "x"
+
+    def test_regional_indicators_flag_and_odd_vs_even_runs(self) -> None:
+        us = "\U0001f1fa\U0001f1f8"
+        assert truncate_suffix_to_bounds(us, 1, "word") == ""
+        assert truncate_suffix_to_bounds(us, 1, "grapheme") == ""
+        odd_ri = "\U0001f1fa" * 101
+        even_ri = "\U0001f1fa" * 102
+        assert truncate_suffix_to_bounds(odd_ri, 2, "word") == "\U0001f1fa"
+        assert truncate_suffix_to_bounds(odd_ri, 2, "grapheme") == "\U0001f1fa"
+        assert truncate_suffix_to_bounds(even_ri, 2, "word") == "\U0001f1fa\U0001f1fa"
+        assert truncate_suffix_to_bounds(even_ri, 2, "grapheme") == "\U0001f1fa\U0001f1fa"
+
+    def test_zwj_emoji_sequence_never_split(self) -> None:
+        zwj = "a \U0001f469\u200d\U0001f52c"
+        assert truncate_suffix_to_bounds(zwj, 2, "word") == ""
+        assert truncate_suffix_to_bounds(zwj, 2, "grapheme") == ""
+        assert truncate_suffix_to_bounds(zwj, 3, "word") == "\U0001f469\u200d\U0001f52c"
+        assert truncate_suffix_to_bounds(zwj, 3, "grapheme") == "\U0001f469\u200d\U0001f52c"
+
+    @pytest.mark.parametrize("boundary", ["word", "sentence", "grapheme"])
+    def test_every_result_is_a_concatenation_of_whole_trailing_clusters(
+        self, boundary: str
+    ) -> None:
+        battery = [
+            ("x\u0600\u00a0bbbb", ["x", "\u0600\u00a0", "b", "b", "b", "b"]),
+            ("0\u0e33abc", ["0\u0e33", "a", "b", "c"]),
+            ("a \u0301hi", ["a", " \u0301", "h", "i"]),
+            ("x\U0001f1fa\U0001f1f8", ["x", "\U0001f1fa\U0001f1f8"]),
+            ("a \U0001f469\u200d\U0001f52c", ["a", " ", "\U0001f469\u200d\U0001f52c"]),
+        ]
+        for text, clusters in battery:
+            whole_suffixes = {"".join(clusters[k:]) for k in range(len(clusters) + 1)}
+            for max_chars in range(len(text) + 1):
+                got = truncate_suffix_to_bounds(text, max_chars, boundary)  # type: ignore[arg-type]
+                assert got in whole_suffixes, (boundary, max_chars, got)
+
+
+class TestSuffixArgumentContract:
+    def test_negative_max_chars_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match="max_chars"):
+            truncate_suffix_to_bounds("x", -1)
+
+    def test_unrecognized_boundary_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match="boundary"):
+            truncate_suffix_to_bounds("x", 1, "paragraph")  # type: ignore[arg-type]
+
+    def test_lone_surrogate_is_refused(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            truncate_suffix_to_bounds("\ud800abc", 2)
