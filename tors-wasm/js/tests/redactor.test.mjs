@@ -655,6 +655,18 @@ const FOLDED_AGREEMENT = [
     },
   ],
   [
+    "sk-\x00abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_default_ignorable: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
     "sk-ab\u0130cdef12",
     {
       minimal: false,
@@ -709,7 +721,7 @@ test("containsFolded and scrubFolded agree in all seven fold modes", () => {
   });
 });
 
-test("containsFolded answers a validator rejection the same way in all six fold modes", () => {
+test("containsFolded answers a validator rejection the same way in all seven fold modes", () => {
   withHandle(
     CompiledRedactor.fromRules(
       [Rule.prefix("sk", ["sk-"], { minTail: 6, validator: "has_digit" })],

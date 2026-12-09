@@ -1706,9 +1706,13 @@ both, and `unfold_spans` walks a folded hit back to the original.
 Seven modes, each a fixed table or transformation, no configuration:
 
 - `nfkc_invisible` (the default) — drop the `minimal` set, then apply
-  per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
-  ideographic full stop `U+3002` to `.`. This is the mode that folds
-  widths and compatibility forms onto their canonical spellings.
+  per-scalar Unicode 17.0.0 NFKC (the `unicode-normalization` crate's
+  tables), then (with `fold_fullstop`) map the ideographic full stop
+  `U+3002` to `.`. This is the mode that folds widths and compatibility
+  forms onto their canonical spellings. (The `nfkc_*` modes' NFKC is UCD
+  17.0.0; the printable and `Default_Ignorable_Code_Point` sets below are
+  `tors`'s own Unicode 16.0.0 tables, the printable one matching CPython
+  3.14's `str.isprintable()`.)
 - `nfkc_default_ignorable` — drop the 17 Unicode 16.0.0
   `Default_Ignorable_Code_Point` ranges (and any default-ignorable scalar an
   expansion produces), then apply per-scalar NFKC and (with `fold_fullstop`)
@@ -1861,11 +1865,12 @@ standalone normalization forms without normalize's folding/collapsing/strip
 stages. Compatibility decompositions fire under the K-forms and only under them
 (`"\ufb01"` stays `"\ufb01"` for nfc/nfd, becomes `"fi"` for nfkc/nfkd). Same
 identity-return contract as `normalize` (`tors.nfc(s) is s` whenever `tors.nfc(s) ==
-s`). tors ships its own Unicode tables (Unicode 16.0.0, the same UCD CPython 3.14
-ships), so the same input produces the same output on every supported Python: on older
-interpreters the only divergences from that interpreter's own `unicodedata` are on
-codepoints it leaves unassigned; no assigned codepoint diverges in any form (pinned
-exhaustively per interpreter by `tests/test_parity.py`).
+s`). tors ships its own Unicode tables (normalization forms at Unicode 17.0.0,
+`unicode-normalization` 0.1.25), so the same input produces the same output on
+every supported Python: on older interpreters (including CPython 3.14 at UCD
+16.0.0) the only divergences from that interpreter's own `unicodedata` are on
+codepoints it leaves unassigned; no assigned codepoint diverges in any form
+(pinned exhaustively per interpreter by `tests/test_parity.py`).
 
 ## `tors.html_unescape`
 
@@ -3343,6 +3348,17 @@ before it and break the word boundary the rule needs. So `scrub_folded` is
 **monotonic** over `scrub`: everything `scrub` redacts, `scrub_folded`
 redacts too, and the fold can only reveal more. Identity folds have no second
 lane to run — their bytes are the raw bytes.
+
+For multiline prose where the whitespace boundaries matter, prefer
+`nfkc_default_ignorable`: it preserves `\t`, `\n`, and other non-DI controls
+while still folding the hidden format characters and compatibility lookalikes.
+Its trade-off is detection scope — non-DI scalars that `nfkc_renderless`
+removes as renderless (the `NUL` control, the `U+FFF9`
+interlinear-annotation format character, the `U+2800` braille blank-width
+filler) stay intact, so a secret split by one of them stays split
+under `nfkc_default_ignorable` where `nfkc_renderless` would drop it and glue
+the halves back together. Reserve `nfkc_renderless` for single-line,
+hostile-input lanes where the widest fold is worth more than the boundaries.
 
 The allowlist and validator run against each candidate's mapped **original**
 text during enumeration, with the same consumption rules as a direct scan:

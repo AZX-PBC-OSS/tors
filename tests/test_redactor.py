@@ -2193,6 +2193,19 @@ _FOLDED_AGREEMENT = [
         id="blank-filler",
     ),
     pytest.param(
+        "sk-\x00abc12345",
+        {
+            "minimal": False,
+            "default_ignorable": False,
+            "renderless": True,
+            "ascii_printable": True,
+            "nfkc_invisible": False,
+            "nfkc_default_ignorable": False,
+            "nfkc_renderless": True,
+        },
+        id="nul-control",
+    ),
+    pytest.param(
         "sk-ab\u0130cdef12",
         {
             "minimal": False,

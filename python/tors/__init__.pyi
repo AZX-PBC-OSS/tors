@@ -357,7 +357,9 @@ LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 LOG_RULES_ALL: tuple[LogRuleName, ...]
 
 # Evasion-resistant character folding. The modes are closed sets, each a
-# fixed Unicode 16.0.0 table or transformation (no configuration):
+# fixed table or transformation (no configuration). The table rules use
+# tors's pinned Unicode 16.0.0 sets; the NFKC stages apply Unicode 17.0.0
+# NFKC (`unicode-normalization` 0.1.25):
 #   "minimal"           exactly U+200B..=U+200F, U+2060, U+FEFF, U+00AD.
 #   "default_ignorable" exactly the 17 Default_Ignorable_Code_Point ranges.
 #   "renderless"        everything that renders nothing: non-printable

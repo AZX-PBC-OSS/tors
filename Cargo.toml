@@ -27,16 +27,18 @@ crate-type = ["cdylib", "rlib"]
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
 # HELD pin (=`0.1.25`, via --precise in all four locks — root,
 # tors-documents/, fuzz/, tors-wasm/): a
-# deliberate hold point, NOT a build constraint. 0.1.26 ships UCD 17.0.0's
-# tables, and the
+# deliberate hold point, NOT a build constraint. 0.1.25 ships UCD 17.0.0's
+# tables (0.1.26 ships UCD 18.0.0), and the
 # jump breaks tests/test_parity.py's residual budget: the test's
-# _TORS_UCD_MAJOR (currently 16, this crate's tables' UCD major) calibrates
-# the per-leg residual bound against the running interpreter's UCD, so a
-# 17.0 crate moves the tables without moving the constant and every leg's
+# _TORS_UCD_MAJOR (currently 17, the normalization crate's UCD major) calibrates
+# the per-leg residual bound against the running interpreter's UCD, so an
+# 18.0 crate moves the tables without moving the constant and every leg's
 # residual exceeds its bound. LIFT condition: raise _TORS_UCD_MAJOR to the
-# new UCD major in the same commit as the crate bump, and re-measure the
-# per-leg residuals its docstring records. .github/dependabot.yml ignores
-# unicode-normalization on every cargo lane for the same reason.
+# new UCD major in the same commit as the crate bump, move the
+# `normalization_tables_are_pinned_at_ucd_17_0_0` pin in src/fold_impl.rs,
+# and re-measure the per-leg residuals its docstring records.
+# .github/dependabot.yml ignores unicode-normalization on every cargo lane
+# for the same reason.
 unicode-normalization = { version = "0.1", optional = true }
 # finalize's content hash: sha256 over the normalize result's UTF-8 bytes, lowercase hex:
 # byte-identical to hashlib.sha256(...).hexdigest(), the expression a normalize-then-hash

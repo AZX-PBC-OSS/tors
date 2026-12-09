@@ -11,9 +11,12 @@ What this gate pins:
   combining joiners that UCD calls printable (C0/C1 controls stripped, ASCII
   space kept), ``ascii_printable`` keeps only ``0x20..=0x7E``,
   ``nfkc_invisible`` drops ``minimal`` then applies per-scalar NFKC with the
-  ideographic full stop optionally folded to ``.``, and ``nfkc_renderless``
-  drops ``renderless``'s whole set plus literal ``U+FFFD`` before the same
-  per-scalar NFKC, folding the Turkish dotted/dotless I to ``i`` as well.
+  ideographic full stop optionally folded to ``.``,
+  ``nfkc_default_ignorable`` drops the DI ranges (and any DI expansion
+  product) before the same per-scalar NFKC while keeping ASCII whitespace
+  and other non-DI controls, and ``nfkc_renderless`` drops ``renderless``'s
+  whole set plus literal ``U+FFFD`` before the same per-scalar NFKC,
+  folding the Turkish dotted/dotless I to ``i`` as well.
 - ``renderless``'s printable half differentially against CPython's
   ``str.isprintable()`` across the BMP and astral samples: the crate's table
   is pinned at Unicode 16.0.0, so on an interpreter at that UCD the agreement
@@ -36,7 +39,8 @@ What this gate pins:
   ``str.isprintable()`` is ``False``; a literal ``U+FFFD`` stays printable in
   ``renderless``, ``nfkc_invisible``, ``has_visible_ink``, and
   ``strip_invisible``, while ``nfkc_renderless`` drops literal ``U+FFFD``
-  intentionally as part of its evasion fold).
+  intentionally as part of its evasion fold; ``nfkc_default_ignorable``
+  keeps literal ``U+FFFD`` like ``renderless`` does).
 """
 
 from __future__ import annotations
@@ -89,7 +93,10 @@ STRIPPED_BEYOND_PRINTABILITY = frozenset(
     + NON_DI_JOINERS
 )
 
-# The crate's pinned UCD (unicode-normalization 0.1.25).
+# The UCD of `src/fold_table.rs`'s pinned printable-scalar table (tors's own
+# Unicode 16.0.0 table, matching CPython 3.14's `str.isprintable()` — distinct
+# from `unicode-normalization` 0.1.25, whose NFKC tables are UCD 17.0.0 and
+# pinned by the Rust test `normalization_tables_are_pinned_at_ucd_17_0_0`).
 TORS_UCD = (16, 0)
 
 
@@ -351,7 +358,15 @@ class TestNfkcDefaultIgnorableMode:
         assert mixed.text == "a\n\x00A"
         assert mixed.origins == [0, 1, 2, 3]
 
-        for kept in ("a\x85b", "a\ufffdb", "a\u2800b", "adm\u0130n", "adm\u0131n"):
+        # U+FFF9 is the first non-DI scalar after the U+FFF0..=U+FFF8 range.
+        for kept in (
+            "a\x85b",
+            "a\ufffdb",
+            "a\u2800b",
+            "a\ufff9b",
+            "adm\u0130n",
+            "adm\u0131n",
+        ):
             folded = tors.fold_with_offsets(kept, mode="nfkc_default_ignorable")
             assert folded.text is kept, repr(kept)
             assert folded.origins is None, repr(kept)
@@ -359,6 +374,14 @@ class TestNfkcDefaultIgnorableMode:
         assert tors.fold_with_offsets("pass\u00a0word", mode="nfkc_default_ignorable").text == (
             "pass word"
         )
+
+    def test_mixed_ucd_tables_produce_the_documented_mode_split(self) -> None:
+        # U+A7F1 is non-DI and has a UCD 17.0.0 compatibility mapping to S,
+        # but tors's own UCD 16.0.0 printability table still marks it Cn.
+        ch = chr(0xA7F1)
+        assert tors.fold_with_offsets(ch, mode="nfkc_invisible").text == "S"
+        assert tors.fold_with_offsets(ch, mode="nfkc_default_ignorable").text == "S"
+        assert tors.fold_with_offsets(ch, mode="nfkc_renderless").text == ""
 
     def test_fullstop_variants_fold_after_nfkc_and_opt_out_keeps_u3002(self) -> None:
         for ch in ("\u3002", "\ufe12", "\uff61"):
@@ -377,9 +400,7 @@ class TestNfkcDefaultIgnorableMode:
         with pytest.raises(ValueError, match=r"max_chars \(17\)"):
             tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable", max_chars=17)
         assert (
-            len(
-                tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable", max_chars=18).text
-            )
+            len(tors.fold_with_offsets("\ufdfa", mode="nfkc_default_ignorable", max_chars=18).text)
             == 18
         )
         no_offsets = tors.fold_with_offsets(
@@ -388,9 +409,7 @@ class TestNfkcDefaultIgnorableMode:
         assert no_offsets.text == "aB"
         assert no_offsets.origins is None
 
-        folded = tors.fold_with_offsets(
-            "4111\u20631111\n\uff21", mode="nfkc_default_ignorable"
-        )
+        folded = tors.fold_with_offsets("4111\u20631111\n\uff21", mode="nfkc_default_ignorable")
         assert folded.text == "41111111\nA"
         assert tors.unfold_spans(folded, [(0, 8), (9, 10)]) == [(0, 9), (10, 11)]
 
@@ -420,9 +439,7 @@ class TestNfkcRenderlessMode:
             "\u2029",  # Zl / Zp
         ]:
             assert tors.fold_with_offsets(ch, mode="nfkc_renderless").text == "", hex(ord(ch))
-        assert (
-            tors.fold_with_offsets("a\u3164\u2800b\u200bc", mode="nfkc_renderless").text == "abc"
-        )
+        assert tors.fold_with_offsets("a\u3164\u2800b\u200bc", mode="nfkc_renderless").text == "abc"
 
     def test_keeps_printable_nfkc_expansions_and_drops_non_printable_input(self) -> None:
         # `ﬁ` compatibility-decomposes to the printable "fi".
@@ -985,8 +1002,8 @@ class TestLoneSurrogates:
         assert source[0:14] == "pass\ufffdword_hash"
         assert source[0:9] == "pass\ufffdword"
         assert source[5:14] == "word_hash"
-        # Table-only `renderless`, `nfkc_invisible`, and `nfkc_default_ignorable`
-        # keep literal U+FFFD.
+        # `renderless`, `nfkc_invisible`, and `nfkc_default_ignorable` keep
+        # literal U+FFFD.
         assert tors.fold_with_offsets(source, mode="renderless").text is source
         assert tors.fold_with_offsets(source, mode="nfkc_invisible").text is source
         assert tors.fold_with_offsets(source, mode="nfkc_default_ignorable").text is source
@@ -1198,9 +1215,7 @@ class TestFoldConsistency:
 
     @given(text=_TEXT)
     @settings(max_examples=300)
-    def test_nfkc_renderless_offsets_match_an_independent_per_scalar_fold(
-        self, text: str
-    ) -> None:
+    def test_nfkc_renderless_offsets_match_an_independent_per_scalar_fold(self, text: str) -> None:
         """The combined mode drops ``renderless``'s whole set plus literal
         ``U+FFFD``, then applies ``nfkc_invisible``'s per-scalar NFKC and folds
         the Turkish I outliers. ``renderless`` is the crate's separately pinned

@@ -149,10 +149,12 @@ _DOMESTIC_SEPARATORS = "-. ()"
 def _tors_is_nd_codepoint(cp: int) -> bool:
     """Whether tors's phone grammar treats `chr(cp)` as a digit,
     observed through tors itself (`+`-anchored probe) rather than the
-    running interpreter's `unicodedata`: the crate pins Unicode 16.0.0
-    while the interpreter may run an older UCD (80 codepoints of skew on
-    3.12/13, 110 on 3.10), and the guard must follow the crate, not the
-    interpreter. ASCII answers directly (the crate's fast path)."""
+    running interpreter's `unicodedata`: the crate's own `Nd` table pins
+    Unicode 16.0.0 (distinct from `unicode-normalization`'s UCD 17.0.0
+    normalization tables) while the interpreter may run an older UCD (80
+    codepoints of skew on 3.12/13, 110 on 3.10), and the guard must follow
+    the crate, not the interpreter. ASCII answers directly (the crate's fast
+    path)."""
     if cp < 128:
         return chr(cp).isdigit()
     if 0xD800 <= cp <= 0xDFFF:
@@ -1136,9 +1138,11 @@ class TestDomesticExtension:
 
     def test_guard_nd_follows_tors_across_scripts(self) -> None:
         """P2d: the guard's digit predicate is tors-observed, not the
-        interpreter's `unicodedata` (the crate pins Unicode 16.0.0 while
-        older interpreters run older UCDs) — spot-pinned per script,
-        with the non-Nd numerics and the surrogate boundary."""
+        interpreter's `unicodedata` (the crate's own `Nd` table pins
+        Unicode 16.0.0, distinct from `unicode-normalization`'s UCD 17.0.0
+        normalization tables, while older interpreters run older UCDs) —
+        spot-pinned per script, with the non-Nd numerics and the surrogate
+        boundary."""
         for ch in ["0", "9", chr(0x0661), chr(0xFF19), chr(0x0968), chr(0x1D7CE), chr(0x1FBF7)]:
             assert _is_nd(ch), f"U+{ord(ch):04X}"
         for ch in ["a", "~", "+", " ", chr(0x00B2), chr(0x2169), chr(0xFF0B)]:

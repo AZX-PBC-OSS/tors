@@ -245,9 +245,11 @@ class TestFoldedRedaction:
         assert redactor.contains_folded(text, mode=mode) is True
         assert redactor.scrub_folded(text, mode=mode) == "x\ufffd***"
 
-    def test_a_literal_replacement_stays_printable_under_renderless(self) -> None:
-        # Table-only `renderless` and `nfkc_default_ignorable` treat a literal
-        # U+FFFD as the UCD-printable scalar it is; only the neutralized
+    def test_a_literal_replacement_stays_printable_under_renderless_and_nfkc_default_ignorable(
+        self,
+    ) -> None:
+        # `renderless` and `nfkc_default_ignorable` treat a literal U+FFFD
+        # as the UCD-printable scalar it is; only the neutralized
         # surrogate position is masked (and `nfkc_default_ignorable` does not
         # drop non-DI neutralized surrogates either).
         redactor = _redactor()

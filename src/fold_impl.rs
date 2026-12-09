@@ -35,9 +35,10 @@
 //!   identifiers wrapped in decoration (a token with zero-width characters or
 //!   fullwidth lookalikes spliced in).
 //! - `nfkc_invisible` (behind the `fold` feature) drops the `minimal` set,
-//!   then applies per-scalar Unicode 16.0.0 NFKC, optionally mapping the
-//!   ideographic full stop `U+3002` to `.` so a fullwidth sentence end folds
-//!   to the ASCII one a regex-shaped detector expects.
+//!   then applies per-scalar Unicode 17.0.0 NFKC (`unicode-normalization`
+//!   0.1.25), optionally mapping the ideographic full stop `U+3002` to `.`
+//!   so a fullwidth sentence end folds to the ASCII one a regex-shaped
+//!   detector expects.
 //! - `nfkc_default_ignorable` (behind the `fold` feature) drops the 17
 //!   Unicode 16.0.0 `Default_Ignorable_Code_Point` ranges (and filters any
 //!   default-ignorable expansion product), then applies per-scalar NFKC and
@@ -63,12 +64,15 @@
 //! # Tables
 //!
 //! The printable-scalar table is generated (`src/fold_table.rs`,
-//! `tools/gen_fold_table.py`) from Unicode 16.0.0 general categories, the
-//! crate's held UCD pin; `tests/test_fold.py` differentially pins it against
-//! CPython's `str.isprintable()` across BMP and astral samples. The
+//! `tools/gen_fold_table.py`) from Unicode 16.0.0 general categories;
+//! `tests/test_fold.py` differentially pins it against CPython's
+//! `str.isprintable()` across BMP and astral samples. The
 //! `Default_Ignorable_Code_Point` ranges, the blank-width fillers, and the
 //! non-DI joiners are the pinned Unicode 16.0.0 sets, spelled literally here
-//! so a table edit is visible in review.
+//! so a table edit is visible in review. These are `tors`'s own tables,
+//! distinct from the `unicode-normalization` crate's Unicode 17.0.0 NFKC
+//! tables (`0.1.25`, held by `tors`, asserted by
+//! `normalization_tables_are_pinned_at_ucd_17_0_0` below).
 //!
 //! # Offsets
 //!
@@ -746,7 +750,7 @@ fn fold_nfkc<'a>(
     let mut out = String::new();
     let mut origins = with_offsets.then(Vec::new);
     // One reused buffer holds each scalar's expansion (at most 18 scalars in
-    // UCD 16.0.0): no per-character allocation in the loop.
+    // UCD 17.0.0, at `U+FDFA`): no per-character allocation in the loop.
     let mut expansion = String::new();
     let mut cursor = MaskCursor::new(mask);
     // One place enforces the cap and records the origin, so the ASCII fast
@@ -816,12 +820,12 @@ fn fold_nfkc<'a>(
         // A true identity, not a rewrite that happens to compare equal: NFKC
         // expansions are never empty, `out` holds only scalars the rule set
         // keeps, and no expansion can reintroduce a dropped scalar (the
-        // renderless lane filters expansion products; the invisible lane's
-        // NFKC output is pinned to contain no minimal scalar). The full stop
-        // and Turkish I rewrites change the text, so equality means neither
-        // fired. Hand back the input rather than an equal owned copy: folded
-        // indices are then source indices and the offset vector would carry
-        // no information.
+        // renderless and default-ignorable lanes filter expansion products;
+        // the invisible lane's NFKC output is pinned to contain no minimal
+        // scalar). The full stop and Turkish I rewrites change the text, so
+        // equality means neither fired. Hand back the input rather than an
+        // equal owned copy: folded indices are then source indices and the
+        // offset vector would carry no information.
         return Ok(Folded {
             text: Cow::Borrowed(text),
             origins: None,
@@ -1129,6 +1133,18 @@ mod tests {
     mod nfkc {
         use super::*;
 
+        /// The NFKC lanes' normalization tables are `unicode-normalization`
+        /// 0.1.25's, i.e. Unicode 17.0.0 — deliberately not the same UCD as
+        /// `tors`'s own printable/DI tables (16.0.0, matching CPython 3.14)
+        /// and deliberately pinned exactly, so any crate bump that changes
+        /// the UCD version fails here until the parity tests' calibration
+        /// (`tests/test_parity.py::_TORS_UCD_MAJOR`) and the UCD claims in
+        /// the docs are reviewed and moved with it.
+        #[test]
+        fn normalization_tables_are_pinned_at_ucd_17_0_0() {
+            assert_eq!(unicode_normalization::UNICODE_VERSION, (17, 0, 0));
+        }
+
         #[test]
         fn folds_compatibility_forms_and_strips_the_minimal_set() {
             assert_eq!(fold("\u{FF21}\u{FF22}\u{FF23}", Mode::NfkcInvisible), "ABC");
@@ -1296,11 +1312,13 @@ mod tests {
 
         #[test]
         fn nfkc_never_reintroduces_default_ignorable_scalars_after_they_are_dropped() {
-            // Exhaustively pin the UCD 16.0.0 closure property: no non-DI
-            // scalar's NFKC expansion produces a Default_Ignorable_Code_Point.
-            // `NfkcRules::DefaultIgnorable` also filters expansion products as
-            // defense in depth so identity and idempotence hold across UCD
-            // upgrades.
+            // Exhaustively pin the closure property at the shipped UCD pair:
+            // no non-DI scalar's NFKC expansion (UCD 17.0.0,
+            // `unicode-normalization` 0.1.25) produces a
+            // Default_Ignorable_Code_Point in `tors`'s own Unicode 16.0.0 DI
+            // table. `NfkcRules::DefaultIgnorable` also filters expansion
+            // products as defense in depth so identity and idempotence hold
+            // across UCD upgrades.
             let mut normalized = String::new();
             for cp in 0..=char::MAX as u32 {
                 let Some(c) = char::from_u32(cp) else {

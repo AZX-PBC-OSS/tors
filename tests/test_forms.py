@@ -69,24 +69,26 @@ class TestHypothesisParity:
         this guards table entries the pathological strategy never draws.
 
         The unassigned codepoints are intentionally out of this property's
-        domain, and that is a measured finding, not a dodge: tors's tables
-        (the ``unicode-normalization`` crate, 0.1.25) are Unicode 16.0.0,
-        the same ucd CPython 3.14 ships, while this suite also runs on legs
-        whose interpreters are behind (3.12 = ucd 15.0). Measured on the 3.12
-        leg, the only divergences between tors and the interpreter, over every
-        non-surrogate codepoint, are on codepoints that leg leaves unassigned
-        (i.e. tors normalizes characters the interpreter does not know exist
-        yet): 20 new canonical decompositions (NFD: Todhri U+105C9/U+105E4,
-        whose compositions pair a new base with the ancient U+0307, plus
-        Tulu-Tigalari, Gurung Khema, and Kirat Rai precomposed marks), and 37
-        new compatibility mappings (NFKC/NFKD: the Outlined Latin capital
-        letters and digits, U+1CCD6-U+1CCF9, ``<font>``-decomposing to ASCII,
-        plus U+A7F1), 57 total under NFKD, 0 under NFC for single characters.
+        domain, and that is a measured finding, not a dodge: tors's
+        normalization tables (the ``unicode-normalization`` crate, 0.1.25)
+        are Unicode 17.0.0, while this suite also runs on legs whose
+        interpreters are behind (3.12 = ucd 15.0, 3.14 = ucd 16.0.0).
+        Measured on the 3.12 leg, the only divergences between tors and the
+        interpreter, over every non-surrogate codepoint, are on codepoints
+        that leg leaves unassigned (i.e. tors normalizes characters the
+        interpreter does not know exist yet): 20 new canonical decompositions
+        (NFD: Todhri U+105C9/U+105E4, whose compositions pair a new base
+        with the ancient U+0307, plus Tulu-Tigalari, Gurung Khema, and Kirat
+        Rai precomposed marks), 36 compatibility mappings new in 16.0
+        (NFKC/NFKD: the Outlined Latin capital letters and digits,
+        U+1CCD6-U+1CCF9, ``<font>``-decomposing to ASCII), and the 1
+        new-in-17.0 compatibility mapping (U+A7F1, mapped to ``"S"``), 57
+        total under NFKD, 0 under NFC for single characters.
         No codepoint the interpreter assigns diverges in any form (pinned
         exhaustively by the confinement sweep in tests/test_parity.py), which
         is the load-bearing parity guarantee; a future crate or interpreter
-        change that breaks it fails these tests loudly. On ucd-16.0 legs
-        (CPython 3.14) the residual is empty and this property's domain is the
+        change that breaks it fails these tests loudly. On a ucd-17.0 leg
+        (CPython 3.15) the residual is empty and this property's domain is the
         full range."""
         for form in _FORMS:
             assert _TORS_FORMS[form](text) == unicodedata.normalize(form, text), form
@@ -114,6 +116,19 @@ class TestFormBehavior:
         # example; NFC must leave it fullwidth.
         assert tors.nfkc(chr(0xFF01)) == "!"
         assert tors.nfc(chr(0xFF01)) == chr(0xFF01)
+
+    def test_unicode_17_compatibility_mapping_is_deterministic_on_older_interpreters(
+        self,
+    ) -> None:
+        # U+A7F1 is unassigned in CPython 3.14's UCD 16.0.0 but has the
+        # compatibility mapping <super> 0053 in tors's pinned UCD 17.0.0.
+        # Pin the actual public outputs, not only the dependency's version
+        # constant or a divergence budget that any wrong mapping would satisfy.
+        ch = chr(0xA7F1)
+        for form in ("NFC", "NFD"):
+            assert _TORS_FORMS[form](ch) == ch, form
+        for form in ("NFKC", "NFKD"):
+            assert _TORS_FORMS[form](ch) == "S", form
 
     def test_the_empty_string_is_the_identity_in_every_form(self) -> None:
         for form in _FORMS:

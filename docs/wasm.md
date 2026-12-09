@@ -323,7 +323,7 @@ splice and the offset tables (an identity fold runs only the raw scan, and a
 raw match answers before the folded lane runs), though a clean input the fold
 does mutate pays both scans. It answers `true` for any rule that fires — even
 one whose replacement reproduces the match — and takes `mode`, `maxChars` and
-`foldFullstop` exactly as `scrubFolded` does. Both take the six fold modes
+`foldFullstop` exactly as `scrubFolded` does. Both take the seven fold modes
 above; absent means `"ascii_printable"`.
 
 ## Sensitive keys
@@ -422,7 +422,7 @@ resolves the manifest's `browser` condition, which throws
 The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
 build over `tors-core`'s `redaction,fold,utf16` feature graph: four direct
 dependencies (tors-core, serde, serde_json, wasm-bindgen), plus the held
-`unicode-normalization` 0.1.25 (UCD 16.0.0) that `fold` elects, and zero other
+`unicode-normalization` 0.1.25 (UCD 17.0.0) that `fold` elects, and zero other
 forbidden crates in the active normal dependency graph (`cargo tree
 --manifest-path tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
 same `cargo deny` license, advisory, ban, and source gate as the rest of the
