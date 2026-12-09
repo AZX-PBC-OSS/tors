@@ -9731,6 +9731,7 @@ probe serves the office/html/msg families' parse trees — the structure surface
 docx/xlsx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
+[`pdf_page_text`](#torsdocumentspdf_page_text),
 [`page_images`](#torsdocumentspage_images), and
 [`page_text_chars`](#torsdocumentspage_text_chars). For web pages, the
 [`html_title`](#torsdocumentshtml_title) / [`html_extract`](#torsdocumentshtml_extract)
@@ -10348,7 +10349,7 @@ images off, Tagged-PDF structure-tree reading order falling back to XY-Cut on
 untagged documents, `/Link` annotations rendered as `[text](uri)`.
 
 **The PDF family's engine lanes and input budget**: `backend=` and `max_bytes=`
-on all seven PDF-only functions, the same vocabulary the conversion pair takes.
+on all eight PDF-only functions, the same vocabulary the conversion pair takes.
 `backend="auto"` (the default) and `backend="oxide"` both run pdf_oxide, the same
 mapping the routing table makes for PDF ("oxide" is the oxide-family engine for
 this format), byte-identical output either way. `backend="anydoc"` is refused
@@ -10356,12 +10357,13 @@ before any work runs with a named `ValueError`: a capability refusal, not the
 format-level one (PDF+anydoc converts on `to_markdown`/`to_text`), because
 anydoc's entire PDF surface is whole-document markdown (`to_markdown(bytes)` is
 the one function its PDF module exposes, ~anydoc-0.2.5/src/formats/pdf.rs), and
-its only per-page knowledge is the `NeedsOcr` refusal, while these seven calls
+its only per-page knowledge is the `NeedsOcr` refusal, while these eight calls
 are the probe-rich ones: `pdf_extract`'s per-page plain text is the OCR-routing
 signal (an image-only page comes back as an empty string, the caller's
 route-to-OCR witness), `pdf_page_count` walks the page tree (a count its
 reader never returns on success), `pdf_page_labels` reads the numbering tree,
-`pdf_page_markdown` converts each selected page separately, `pdf_security`
+`pdf_page_markdown` converts each selected page separately,
+`pdf_page_text` extracts each selected page's text separately, `pdf_security`
 inspects `/Encrypt` and `/P` permissions, `pdf_classify` classifies per page,
 and `pdf_link_uris` walks `/Annots` (anydoc has no annotation surface at all).
 Whole-document markdown from anydoc is one `to_markdown(path, backend="anydoc")`
@@ -10620,6 +10622,109 @@ citations = [
 ```
 
 **Async**: `await tors.documents.aio.pdf_page_markdown(...)` runs this under
+`asyncio.to_thread` so the event loop stays responsive across the call.
+
+## `tors.documents.pdf_page_text`
+
+```python
+def pdf_page_text(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = Backend.AUTO,
+    pages: int | list[int] | tuple[int, int] | None = None,
+    max_bytes: int | None = None,
+) -> list[str]: ...
+```
+
+One plain-text string per selected page: the standalone form of
+[`pdf_extract`](#torsdocumentspdf_extract)'s per-page text, from **one open and
+one parse**. It is the surface for a caller that wants only the text layer (the
+OCR-routing signal): `pdf_extract` returns that list *and* the whole-document
+markdown, and this one pays for the text alone, still opening and parsing the
+document once instead of reopening it per page.
+
+The cross-surface oracle: for the same selection, the list is byte-identical to
+`pdf_extract(...)[0]` (the whole document) or to its entries at the normalized
+physical indices (a `pages=` subset) — both are the same `extract_text(page)`
+sequence.
+
+`pages=None` (the default) returns one entry per physical page in document
+order, parallel 1:1 with [`pdf_page_count`](#torsdocumentspdf_page_count),
+[`pdf_page_labels`](#torsdocumentspdf_page_labels),
+[`pdf_page_markdown`](#torsdocumentspdf_page_markdown), and the full
+[`page_layout`](#torsdocumentspage_layout); a zero-page PDF returns `[]`. A
+blank, empty, or image-only (scanned) page stays `""` at its own index — never
+omitted, never an error: "no such page" (a refusal) and "an empty page" (an
+entry) never share a value.
+
+`pages=` selects 0-based page indices exactly as
+[`pdf_page_markdown`'s](#torsdocumentspdf_page_markdown) does (an `int`, a list,
+or a half-open `(start, stop)` tuple; the same `TypeError`/`ValueError`
+refusals, bounds validated against the real page count), and it normalizes the
+same way: **for an explicit list, the output is parallel to
+`sorted(set(pages))` — document order, each selected page once — not to the
+caller's input order.** An integer is a singleton selection; a tuple expands to
+its half-open range before the same rule applies. Selecting a scanned page
+returns its own `""`; skipping it omits that entry. Carry the normalized
+physical indices alongside a subset when mapping its entries back to the full
+document.
+
+`backend=`/`password=`/`max_bytes=` follow the family's shared lane note in the
+[`pdf_extract`](#torsdocumentspdf_extract) section above: auto/oxide run
+pdf_oxide byte-identically, `backend="anydoc"` the capability refusal raised
+under the GIL before any work runs (its PDF surface is the whole-document
+conversion pair), the encrypted door governs unchanged (a locked document
+raises the family's `ValueError`, never empty page strings), and an explicit
+budget binds pre-read. The whole open+parse+extract pass runs GIL-free: one
+`py.detach`, the family's shape.
+
+Citing across surfaces: the per-page lists line up only when they describe the
+same bytes. When zipping `pdf_page_text` with `pdf_page_labels` or
+`page_layout`, hand **the same `bytes` object to every call** (`data=raw`, not
+`path=` re-read per call) — then a concurrent rewrite of the file on disk (an
+atomic replace, a new revision landing between calls) cannot skew the page
+indices the surfaces align on. For a `pages=` subset, also align through the
+normalized physical indices.
+
+```python
+from pathlib import Path
+
+import tors.documents
+
+raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+
+tors.documents.pdf_page_text(data=raw)
+# ['first page line', 'second page line']
+
+# the cross-surface oracle: the list IS `pdf_extract`'s per-page text
+tors.documents.pdf_page_text(data=raw) == tors.documents.pdf_extract(data=raw)[0]
+# True
+
+# a selection normalizes into document order: parallel to sorted(set(pages)),
+# never the caller's input order — [1, 0, 1] is pages 0 and 1, once each
+tors.documents.pdf_page_text(data=raw, pages=[1, 0, 1])
+# ['first page line', 'second page line']
+
+# the citation loop: labels and per-page text from the SAME bytes object,
+# so a concurrent rewrite of the file on disk can never skew the alignment
+labels = tors.documents.pdf_page_labels(data=raw)
+texts = tors.documents.pdf_page_text(data=raw)
+citations = [
+    (
+        labels[page] if labels[page] is not None else f"page {page}",
+        text,
+    )
+    for page, text in enumerate(texts)
+    if text
+]
+# [('page 0', 'first page line'), ('page 1', 'second page line')]
+#  both labels are None here (no /PageLabels tree): the ordinal fallback is
+#  the caller's call, never fabricated on the labels surface. Test explicitly
+#  for None: "" is a declared empty label, not a fallback signal.
+```
+
+**Async**: `await tors.documents.aio.pdf_page_text(...)` runs this under
 `asyncio.to_thread` so the event loop stays responsive across the call.
 
 ## `tors.documents.pdf_security`
@@ -12099,9 +12204,10 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the seventeen path functions (`to_markdown`, `to_text`,
+The awaitable spellings of the eighteen path functions (`to_markdown`, `to_text`,
 `html_extract`, `html_title`, `pdf_classify`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
+`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`,
+`pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
 `document_structure`), each an
 unconditional `asyncio.to_thread` dispatch, signatures identical to the sync

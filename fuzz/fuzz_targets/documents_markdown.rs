@@ -9,17 +9,19 @@
 //! single call.
 //!
 //! The PDF lane is also checked differentially: whenever the conversion
-//! resolves to `pdf`, both the per-page surface (`pdf_impl::page_markdown`)
-//! and the interleaved combined surface (`pdf_impl::extract`) must convert
-//! the same bytes, agree on page count, and match `converted.output`
-//! byte-for-byte. That pins both `pdf_page_markdown`'s join contract and
-//! `pdf_extract`'s single-pass interleaving against `to_markdown_all`.
+//! resolves to `pdf`, the per-page surfaces (`pdf_impl::page_markdown` and
+//! `pdf_impl::page_text`) and the interleaved combined surface
+//! (`pdf_impl::extract`) must convert the same bytes, agree on page count,
+//! and match `converted.output` / each other byte-for-byte. That pins
+//! `pdf_page_markdown`'s join contract, `pdf_page_text`'s equality with
+//! `pdf_extract`'s per-page text, and `pdf_extract`'s single-pass
+//! interleaving against `to_markdown_all`.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{Backend, ConvertOptions, to_markdown_with};
-use tors::pdf_impl::{PAGE_SEPARATOR, extract, page_markdown};
+use tors::pdf_impl::{PAGE_SEPARATOR, extract, page_markdown, page_text};
 
 fuzz_target!(|data: &[u8]| {
     // Err is fine (see the header): there is no output to inspect. On Ok the
@@ -55,5 +57,16 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(
         extracted.markdown, converted.output,
         "pdf_extract markdown drifted from the whole-document conversion"
+    );
+    let text = page_text(data.to_vec(), None, None)
+        .expect("pdf_page_text must convert what the whole-document surface converted");
+    assert_eq!(
+        text, extracted.pages,
+        "pdf_page_text drifted from pdf_extract's per-page text"
+    );
+    assert_eq!(
+        text.len(),
+        pages.len(),
+        "pdf_page_text page count drifted from page_markdown"
     );
 });

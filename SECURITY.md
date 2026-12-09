@@ -94,8 +94,9 @@ When reporting, include:
    stay as defense-in-depth once it publishes. The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
-   both `pdf_impl::page_markdown`'s per-page join and `pdf_impl::extract`
-   when run) but deliberately kept out of every run list (the
+   `pdf_impl::page_markdown`'s per-page join and `pdf_impl::extract`'s
+   markdown, and its per-page text against `pdf_impl::page_text`, when
+   run) but deliberately kept out of every run list (the
    Makefile's `FUZZ_TARGETS`, ci.yml's smoke loop, fuzz.yml's weekly
    matrix): a target aimed at a known-uncapped parser is a time bomb until
    0.3.79 ships, and the measured bombs are covered by the pin suite

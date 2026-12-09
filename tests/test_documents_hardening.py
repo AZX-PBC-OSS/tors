@@ -49,6 +49,7 @@ from tors_documents import (
     pdf_page_count,
     pdf_page_labels,
     pdf_page_markdown,
+    pdf_page_text,
     pdf_security,
     to_markdown,
     to_text,
@@ -168,6 +169,7 @@ class TestNonRegularPathsAreTypedRefusals:
             pdf_page_count,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_security,
             pdf_link_uris,
         ):
@@ -219,7 +221,7 @@ except BaseException as exc:
         lanes raised "the document is 40 bytes and the input ceiling is 1
         bytes": the tmpdir's stat size beat the budget, and the read's own
         EISDIR never got to run."""
-        for call in (pdf_extract, pdf_page_markdown, to_markdown):
+        for call in (pdf_extract, pdf_page_markdown, pdf_page_text, to_markdown):
             if sys.platform == "linux":
                 with pytest.raises(IsADirectoryError):
                     call(str(tmp_path), max_bytes=1)
@@ -366,7 +368,7 @@ class TestDataRefusalNamesTheTypeOnly:
         assert "0x" not in message, message
 
     def test_the_pdf_family_shares_the_small_refusal(self) -> None:
-        for call in (pdf_extract, pdf_page_markdown):
+        for call in (pdf_extract, pdf_page_markdown, pdf_page_text):
             with pytest.raises(TypeError, match="data must be bytes") as raised:
                 call(data=bytearray(1024 * 1024))
             assert len(str(raised.value)) < 300
@@ -399,6 +401,7 @@ class TestNulInPathIsAValueError:
             pdf_classify,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_security,
         ):
             with pytest.raises(ValueError, match="(?i)null") as raised:
@@ -438,6 +441,7 @@ class TestPathCoercionNamesTheArgument:
             pdf_page_count,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_security,
             pdf_link_uris,
         ],

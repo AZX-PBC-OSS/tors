@@ -224,6 +224,35 @@ assert (
     == page_strings
 )
 
+# The per-page PDF plain-text surface (sync and async): the standalone form of
+# `pdf_extract(...)[0]`, with the same `pages=` union arms.
+page_texts: list[str] = tors.documents.pdf_page_text(data=pdf_page)
+assert page_texts == tors.documents.pdf_extract(data=pdf_page)[0]
+page_text_by_int: list[str] = tors.documents.pdf_page_text(data=pdf_page, pages=0)
+page_text_by_list: list[str] = tors.documents.pdf_page_text(data=pdf_page, pages=[0])
+page_text_by_range: list[str] = tors.documents.pdf_page_text(data=pdf_page, pages=(0, 1))
+page_text_all_kwargs: list[str] = tors.documents.pdf_page_text(
+    data=pdf_page,
+    password=None,
+    backend="oxide",
+    max_bytes=len(pdf_page) + 1,
+)
+page_text_oxide_enum: list[str] = tors.documents.pdf_page_text(
+    data=pdf_page, backend=tors.documents.Backend.OXIDE
+)
+page_text_none_kwargs: list[str] = tors.documents.pdf_page_text(
+    data=pdf_page, pages=None, password=None, max_bytes=None
+)
+assert (
+    page_text_by_int
+    == page_text_by_list
+    == page_text_by_range
+    == page_text_all_kwargs
+    == page_text_oxide_enum
+    == page_text_none_kwargs
+    == page_texts
+)
+
 # The structure surface's xlsx cell-text knobs and markers, typed through
 # the shim's stubs: the per-cell cap rides the call and the flags narrow
 # through the same isinstance one-of. This call's own payload is html, so
@@ -306,6 +335,36 @@ async def _consume_aio() -> None:
         == aio_pages_by_range
         == aio_pages_none_kwargs
         == page_strings
+    )
+
+    aio_page_texts: list[str] = await tors.documents.aio.pdf_page_text(data=pdf_page)
+    assert aio_page_texts == page_texts
+    aio_page_text_by_int: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page, pages=0
+    )
+    aio_page_text_by_list: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page, pages=[0]
+    )
+    aio_page_text_by_range: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page,
+        pages=(0, 1),
+        password=None,
+        backend="oxide",
+        max_bytes=len(pdf_page) + 1,
+    )
+    aio_page_text_none_kwargs: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page,
+        pages=None,
+        password=None,
+        backend=tors.documents.Backend.OXIDE,
+        max_bytes=None,
+    )
+    assert (
+        aio_page_text_by_int
+        == aio_page_text_by_list
+        == aio_page_text_by_range
+        == aio_page_text_none_kwargs
+        == page_texts
     )
 
 

@@ -61,6 +61,7 @@ _WRAPPED = (
     "pdf_page_count",
     "pdf_page_labels",
     "pdf_page_markdown",
+    "pdf_page_text",
     "pdf_security",
     "to_markdown",
     "to_text",

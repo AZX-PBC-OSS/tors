@@ -90,6 +90,8 @@ pdf_page_labels(path=None, data=None, password=None, backend="auto",
                 max_bytes=None) -> list[str | None]
 pdf_page_markdown(path=None, data=None, password=None, backend="auto",
                   pages=None, max_bytes=None) -> list[str]
+pdf_page_text(path=None, data=None, password=None, backend="auto",
+              pages=None, max_bytes=None) -> list[str]
 pdf_security(path=None, data=None, password=None, backend="auto",
              max_bytes=None) -> PdfSecurity
 pdf_classify(path=None, data=None, password=None, backend="auto",
@@ -207,6 +209,19 @@ The rules in brief:
   `data=raw` bytes object, so
   `pdf_page_labels`/`page_layout` align with the markdown no matter what a
   concurrent rewrite of the file on disk does.
+- `pdf_page_text` is the standalone form of `pdf_extract`'s per-page plain
+  text: one string per selected page from one open and one parse, for a
+  caller that wants the text layer and not the whole-document markdown.
+  `pages=None` is every physical page in document order (blank and scanned
+  pages stay `""` at their own index; a zero-page PDF is `[]`), parallel 1:1
+  with `pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`. `pages=`
+  normalizes exactly as `pdf_page_markdown`'s does: for an explicit list, the
+  output is parallel to `sorted(set(pages))` — document order, deduplicated —
+  never the caller's input order. For the same selection the list is
+  byte-identical to `pdf_extract(...)[0]` or its entries at the normalized
+  physical indices. Citing across surfaces: hand every call the same
+  `data=raw` bytes object, so `pdf_page_labels`/`page_layout` align with the
+  text no matter what a concurrent rewrite of the file on disk does.
 - `pdf_security` is the typed encryption/permissions probe — the door's one
   documented carve-out: it REPORTS the locked state (`ValueError`-free) instead
   of failing closed. `PdfSecurity` carries `.encrypted`,
@@ -302,7 +317,7 @@ silent fallback:
 | format family | `backend="auto"` | `backend="oxide"` | `backend="anydoc"` |
 |---|---|---|---|
 | pdf | pdf_oxide 0.3.78 | pdf_oxide | anydoc (pdf-inspector) |
-| the PDF-only family (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_security`/`pdf_classify`/`pdf_link_uris`) | pdf_oxide | pdf_oxide | `ValueError`: a capability refusal, not a format one (see below) |
+| the PDF-only family (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`) | pdf_oxide | pdf_oxide | `ValueError`: a capability refusal, not a format one (see below) |
 | html / htm | html-to-markdown-rs 3.19.1 | `ValueError` | `ValueError` |
 | doc / docx (incl. `docm`) | anydoc 0.2.5 | office_oxide 0.1.17 | anydoc |
 | xls / xlsx (incl. `xlsm`) | anydoc | office_oxide | anydoc |
@@ -324,11 +339,12 @@ PDF+anydoc converts (`to_markdown`/`to_text` with `backend="anydoc"`), but
 anydoc's entire PDF surface is whole-document markdown:
 `to_markdown(bytes)` is the one function its PDF module exposes
 (~anydoc-0.2.5/src/formats/pdf.rs), and its only per-page knowledge is the
-NeedsOcr refusal. The seven probe calls need exactly the surfaces it lacks:
+NeedsOcr refusal. The eight probe calls need exactly the surfaces it lacks:
 the per-page text probe (the OCR-routing signal), the page tree, page labels,
-per-page markdown, security/permissions inspection, per-page classification,
-and the `/Annots` walk. `backend="anydoc"` on any of the seven is a named
-`ValueError` raised before any work runs, pointing at the conversion pair.
+per-page markdown, standalone per-page plain text, security/permissions
+inspection, per-page classification, and the `/Annots` walk.
+`backend="anydoc"` on any of the eight is a named `ValueError` raised before
+any work runs, pointing at the conversion pair.
 
 Why this routing: pdf_oxide reads two-column layouts as separate
 reading-order blocks, renders `/Link` annotations as `[text](uri)`, and
@@ -1189,10 +1205,10 @@ loop's turn.
 
 ## Async and the GIL
 
-`tors.documents.aio` gives the seventeen input-scaling functions (`to_markdown`,
+`tors.documents.aio` gives the eighteen input-scaling functions (`to_markdown`,
 `to_text`, `html_extract`, `html_title`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_security`, `pdf_classify`,
-`pdf_link_uris`,
+`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`,
+`pdf_classify`, `pdf_link_uris`,
 `page_geometry`, `page_layout`, `page_tables`, `page_images`,
 `page_text_chars`, `document_structure`)
 their `asyncio.to_thread` twins: same signatures, same discipline as

@@ -1110,6 +1110,33 @@ def pdf_page_markdown(
     (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
     (docs/documents.md, SECURITY.md)."""
 
+def pdf_page_text(
+    path: str | os.PathLike[str] | None = None,
+    data: bytes | None = None,
+    password: str | None = None,
+    backend: Backend | str = ...,
+    pages: int | list[int] | tuple[int, int] | None = None,
+    max_bytes: int | None = None,
+) -> list[str]:
+    """One plain-text string per selected page, from one open and one
+    parse: the standalone form of ``pdf_extract``'s per-page text.
+    ``pages=None`` is every physical page in document order (blank and
+    scanned pages stay ``""`` at their own index; a zero-page PDF is
+    ``[]``); ``pages=`` normalizes exactly as ``to_markdown``'s does
+    (sorted, deduped into document order), and the result is parallel to
+    that normalized selection; carry the normalized physical indices when
+    mapping a subset back to the full document. For the same selection the
+    list is byte-identical to ``pdf_extract(...)[0]`` or its entries at the
+    normalized indices.
+    ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
+    is a capability refusal: its PDF surface is the ``to_markdown``/
+    ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
+    (the fail-closed door governs unchanged); an explicit ``max_bytes=``
+    binds before the read, ``None`` retains the finite 512 MiB read
+    backstop. Runs GIL-free. ⚠ A malformed PDF can crash the process
+    (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox
+    untrusted PDFs (docs/documents.md, SECURITY.md)."""
+
 def pdf_security(
     path: str | os.PathLike[str] | None = None,
     data: bytes | None = None,

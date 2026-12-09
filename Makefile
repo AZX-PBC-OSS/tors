@@ -368,7 +368,8 @@ gen-html-table:
 # outright and is parked alongside the rest). Both targets stay built
 # and committed as repro harnesses (documents_markdown also
 # differential-checks the per-page markdown join against the
-# whole-document conversion) and join the run lists when pdf_oxide ships
+# whole-document conversion, and the per-page text against
+# `extract`'s) and join the run lists when pdf_oxide ships
 # a recursion cap.
 #
 # The nine never-wired targets joined the run lists 2026-10-29:

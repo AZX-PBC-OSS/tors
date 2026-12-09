@@ -174,6 +174,7 @@ else:
         pdf_page_count,
         pdf_page_labels,
         pdf_page_markdown,
+        pdf_page_text,
         pdf_security,
         sniff,
         to_markdown,
@@ -1555,6 +1556,7 @@ class TestPayloadAdversarialSurface:
             pdf_classify,
             pdf_page_count,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_link_uris,
         ):
             with pytest.raises(OSError):
@@ -1728,6 +1730,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_page_count: "the page tree",
             pdf_page_labels: "the /PageLabels numbering tree",
             pdf_page_markdown: "per-page GFM markdown",
+            pdf_page_text: "per-page plain text",
             pdf_security: "the /Encrypt security state",
             pdf_classify: "per-page classification",
             pdf_link_uris: "the /Annots link walk",
@@ -1762,6 +1765,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_page_markdown,
+            pdf_page_text,
             page_layout,
         ):
             with pytest.raises(ValueError, match="cannot serve") as raised:
@@ -1779,6 +1783,7 @@ class TestPdfFamilyBackendAndBudget:
         capabilities = {
             pdf_extract: "the per-page text probe",
             pdf_page_markdown: "per-page GFM markdown",
+            pdf_page_text: "per-page plain text",
         }
         for call, capability in capabilities.items():
             with pytest.raises(ValueError, match=f"cannot serve {capability}"):
@@ -1823,6 +1828,8 @@ class TestPdfFamilyBackendAndBudget:
         assert pdf_extract(data=data, backend="oxide") == pdf_extract(data=data)
         assert pdf_page_markdown(path, backend="oxide") == pdf_page_markdown(path)
         assert pdf_page_markdown(data=data, backend="oxide") == pdf_page_markdown(data=data)
+        assert pdf_page_text(path, backend="oxide") == pdf_page_text(path)
+        assert pdf_page_text(data=data, backend="oxide") == pdf_page_text(data=data)
         assert pdf_page_count(path, backend="oxide") == pdf_page_count(path) == 2
         link_path = _materialize(tmp_path, "pdf_link")
         assert pdf_link_uris(link_path, backend="oxide") == pdf_link_uris(link_path) == [
@@ -1845,7 +1852,14 @@ class TestPdfFamilyBackendAndBudget:
         from tors_documents import Backend, pdf_link_uris
 
         path = _materialize(tmp_path, "pdf_two_page")
-        for call in (pdf_extract, pdf_page_count, pdf_link_uris, pdf_page_markdown, page_layout):
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+        ):
             for lane in ("auto", Backend.AUTO, Backend.OXIDE):
                 assert call(path, backend=lane) == call(path)
         by_default = pdf_classify(path)
@@ -1873,6 +1887,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_page_markdown,
+            pdf_page_text,
             page_layout,
         ):
             for bad in (True, 1, 1.5, b"anydoc"):
@@ -1897,6 +1912,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_page_markdown,
+            pdf_page_text,
             page_layout,
             page_tables,
             page_images,
@@ -1915,7 +1931,14 @@ class TestPdfFamilyBackendAndBudget:
         # through to the CORE's sequenced check (§6: after resolve/
         # capability/password-kind) — on resolvable bytes it is the zero
         # refusal, on junk the resolve error (resolve first)
-        for call in (pdf_extract, pdf_page_count, pdf_classify, pdf_link_uris, pdf_page_markdown):
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+        ):
             with pytest.raises(ValueError, match="positive"):
                 call(data=b"junk bytes", max_bytes=0)
         with pytest.raises(ValueError, match="max_bytes must be positive"):
@@ -1957,6 +1980,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_classify,
             pdf_link_uris,
             pdf_page_markdown,
+            pdf_page_text,
             page_layout,
         ):
             for source in ({"path": path}, {"data": data}):
@@ -2026,6 +2050,7 @@ class TestPdfFamilyBackendAndBudget:
             "pdf_page_count": "the page tree",
             "pdf_page_labels": "the /PageLabels numbering tree",
             "pdf_page_markdown": "per-page GFM markdown",
+            "pdf_page_text": "per-page plain text",
             "pdf_security": "the /Encrypt security state",
             "pdf_classify": "per-page classification",
             "pdf_link_uris": "the /Annots link walk",
@@ -2126,6 +2151,7 @@ class TestBytesInputAndLinkWalk:
             pdf_classify,
             pdf_page_count,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_link_uris,
         ):
             with pytest.raises(ValueError, match="either path or data"):
@@ -2227,7 +2253,8 @@ class TestEncryptedPdfs:
 
     def test_every_entry_fails_closed_without_a_password(self) -> None:
         """Every raise-entry (both convert modes, the PDF-only probes
-        including ``pdf_page_labels`` and ``pdf_page_markdown``, and the
+        including ``pdf_page_labels``, ``pdf_page_markdown``, and
+        ``pdf_page_text``, and the
         geometry-lane probes) refuse a locked PDF with pdf_oxide's ValueError
         naming the encryption, before any engine work — ``pdf_security`` is
         the deliberate carve-out (it reports state instead; its own
@@ -2253,6 +2280,7 @@ class TestEncryptedPdfs:
             pdf_page_count,
             pdf_page_labels,
             pdf_page_markdown,
+            pdf_page_text,
             pdf_link_uris,
         )
         for entry in entries:
@@ -2266,7 +2294,7 @@ class TestEncryptedPdfs:
         into the generic no-access error would send the caller hunting
         the wrong knob)."""
         locked = _encrypted_pdf()
-        for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown):
+        for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown, pdf_page_text):
             with pytest.raises(ValueError, match="did not unlock"):
                 entry(data=locked, password="not-the-password")
 
@@ -2289,6 +2317,7 @@ class TestEncryptedPdfs:
         pages, extracted = pdf_extract(data=locked, password="torque")
         assert len(pages) == 1
         assert "Confidential torque figures" in pages[0]
+        assert pdf_page_text(data=locked, password="torque") == pages
         assert "Confidential torque figures" in extracted
 
     def test_password_on_a_non_pdf_format_is_refused_not_ignored(self, tmp_path: Path) -> None:

@@ -102,6 +102,14 @@ async def pdf_page_markdown(
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
 ) -> list[str]: ...
+async def pdf_page_text(
+    path: str | os.PathLike[str] | None = ...,
+    data: bytes | None = ...,
+    password: str | None = ...,
+    backend: Backend | str = ...,
+    pages: int | list[int] | tuple[int, int] | None = ...,
+    max_bytes: int | None = ...,
+) -> list[str]: ...
 async def pdf_security(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,
