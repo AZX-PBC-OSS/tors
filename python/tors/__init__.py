@@ -168,6 +168,9 @@ from tors._types import (
     DuplicatePolicy as DuplicatePolicy,
 )
 from tors._types import (
+    FoldMode as FoldMode,
+)
+from tors._types import (
     GroundingReport as GroundingReport,
 )
 from tors._types import (

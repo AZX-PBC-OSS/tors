@@ -44,12 +44,12 @@ _NON_WS_LOOKALIKES = [chr(0x200B), chr(0x2060), chr(0xFEFF)]
 # U+FB01 latin small ligature fi and kin, compatibility (not canonical) composites.
 _COMPAT_LIGATURES = [chr(0xFB01), chr(0xFB02), chr(0xFB00)]
 
-# tors's tables are Unicode 16.0 (the ``unicode-normalization`` crate, 0.1.25);
-# update the major with a crate bump. The residual bound in the confinement
-# test below scales with the ucd gap between tors's tables and the running
-# interpreter, so every matrix leg gets a bound calibrated for its own ucd
-# rather than the newest one.
-_TORS_UCD_MAJOR = 16
+# tors's normalization tables are Unicode 17.0 (the ``unicode-normalization``
+# crate, 0.1.25); update the major with a crate bump. The residual bound in the
+# confinement test below scales with the ucd gap between tors's tables and the
+# running interpreter, so every matrix leg gets a bound calibrated for its own
+# ucd rather than the newest one.
+_TORS_UCD_MAJOR = 17
 
 
 def test_exhaustive_nfc_sweep_over_every_canonically_decomposable_codepoint() -> None:
@@ -230,9 +230,9 @@ def test_form_divergences_are_confined_to_codepoints_the_interpreter_does_not_kn
     interpreter knows.
 
     Why divergences on unassigned codepoints exist at all (measured, not
-    theoretical): tors's tables (the ``unicode-normalization`` crate, 0.1.25)
-    are Unicode 16.0.0 (the same ucd CPython 3.14 ships), while older legs
-    run older UCDs, so the residual is the newer-ucd mappings on codepoints
+    theoretical): tors's normalization tables (the ``unicode-normalization``
+    crate, 0.1.25) are Unicode 17.0.0, while older legs run older UCDs (3.14
+    ships 16.0.0), so the residual is the newer-ucd mappings on codepoints
     the leg's own ucd predates. Measured per leg with the real wheel
     (residual by form, {NFC, NFD, NFKC, NFKD}):
 
@@ -250,27 +250,27 @@ def test_form_divergences_are_confined_to_codepoints_the_interpreter_does_not_kn
     new-in-16.0 mappings on codepoints 15.0 leaves unassigned: 20 canonical
     decompositions (Todhri U+105C9/U+105E4, compositions of a new base with
     the ancient U+0307, plus Tulu-Tigalari U+11383..U+113C8, Gurung Khema
-    U+16121..U+16128, Kirat Rai U+16D68..U+16D6A) and 37 compatibility
+    U+16121..U+16128, Kirat Rai U+16D68..U+16D6A) and 36 compatibility
     mappings (the Outlined Latin capital letters and digits U+1CCD6-U+1CCF9,
-    ``<font>``-decomposing to ASCII, plus U+A7F1). The 3.14 residual is the
-    one surprise: even on the matched-UCD leg, U+A7F1 (which CPython 3.14's
-    own 16.0 tables leave unassigned with no decomposition) carries an
-    NFKC/NFKD mapping to ``"S"`` in the crate's tables, so the crate's 16.0
-    snapshot is not byte-identical to CPython's; still unassigned on the
-    running interpreter, so the confinement guarantee holds. This also means
-    the interpreter-assigned confinement is the correct per-leg statement of
-    "parity with the running interpreter" for the forms; total raw equality
-    is provably unattainable on legs whose ucd lags tors's tables, without
-    giving up tors's own cross-interpreter determinism guarantee (same input
-    -> same output on every supported Python, the reason tors ships its own
-    tables at all).
+    ``<font>``-decomposing to ASCII). The 3.14 residual is the one
+    new-in-17.0 mapping: U+A7F1 (MODIFIER LETTER CAPITAL S, which CPython
+    3.14's own 16.0 tables leave unassigned with no decomposition) carries an
+    NFKC/NFKD mapping to ``"S"`` in the crate's 17.0 tables; still unassigned
+    on the running interpreter, so the confinement guarantee holds. This also
+    means the interpreter-assigned confinement is the correct per-leg
+    statement of "parity with the running interpreter" for the forms; total
+    raw equality is provably unattainable on legs whose ucd lags tors's
+    tables, without giving up tors's own cross-interpreter determinism
+    guarantee (same input -> same output on every supported Python, the
+    reason tors ships its own tables at all).
 
     The bound below therefore scales with the ucd gap between tors's tables
     and the running interpreter (``60 + 130 * gap``), not a flat number
-    calibrated on one leg: per leg it leaves 3.10 -> 450 vs 356 (~1.26x),
-    3.11 -> 320 vs 238 (~1.34x), 3.12/3.13 -> 190 vs 114 (~1.67x), 3.14 ->
-    60 vs 2; a residual beyond the leg's own gap-scaled bound is a crate
-    table defect or a ucd jump, not an older interpreter."""
+    calibrated on one leg: per leg it leaves 3.10 (gap 4) -> 580 vs 356,
+    3.11 (gap 3) -> 450 vs 238, 3.12/3.13 (gap 2) -> 320 vs 114, 3.14 (gap
+    1, at UCD 16.0) -> 190 vs 2, 3.15 (gap 0) -> 60 vs 0; a residual beyond
+    the leg's own gap-scaled bound is a crate table defect or a ucd jump,
+    not an older interpreter."""
     forms = _forms()
     divergent_on_assigned: list[tuple[str, int]] = []
     residual_counts: dict[str, int] = {form: 0 for form in forms}
@@ -307,7 +307,7 @@ def test_form_divergences_are_confined_to_codepoints_the_interpreter_does_not_kn
 # tors lowercases through Rust ``std``'s tables (``str::to_lowercase`` /
 # ``char::to_lowercase``), whose Unicode version is the *toolchain's*, not the
 # ``unicode-normalization`` crate's: ``rustc`` 1.100 ships UCD 18.0 while the
-# crate pins 16.0. So this table boundary moves on a rustc bump as well as on
+# crate pins 17.0. So this table boundary moves on a rustc bump as well as on
 # an interpreter UCD bump, and the two sides legitimately diverge wherever one
 # has codepoints the other has never heard of.
 

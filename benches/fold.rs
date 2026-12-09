@@ -14,8 +14,12 @@
 //!   hyphens after the words, so the output is a fresh string and the offset
 //!   vector is allocated and filled — the fold's real output path.
 //! * the NFKC-non-ASCII corpus: fullwidth letters, which expand/rewrite per
-//!   scalar and are the input class the NFKC modes exist for, on both
-//!   `nfkc_invisible` and the combined `nfkc_renderless` walk.
+//!   scalar and are the input class the NFKC modes exist for, on
+//!   `nfkc_invisible` and on `nfkc_renderless` — the dearest of the three
+//!   NFKC lanes, which all share the `fold_nfkc` walker (a 736-range
+//!   printability lookup per scalar against `nfkc_default_ignorable`'s
+//!   17-range one), so its cell bounds the lane this file does not bench
+//!   separately.
 //!
 //! `max_chars` is deliberately not benched as a separate cell: it is a
 //! comparison against a running count, on the same walk.
@@ -157,9 +161,9 @@ fn bench_fold_with_offsets(c: &mut Criterion) {
     group.finish();
 
     // NFKC's two cost classes: the zero-allocation identity fast path on ASCII
-    // prose, and the per-scalar walk over the fullwidth rewrite class. The
-    // combined mode adds the renderless table checks to that same walk, so it
-    // is benched on the fullwidth corpus too.
+    // prose, and the per-scalar walk over the fullwidth rewrite class.
+    // `nfkc_renderless` adds the renderless table checks to that same walk, so
+    // it is benched on the fullwidth corpus too.
     let mut group = c.benchmark_group("fold_with_offsets_nfkc");
     group.sample_size(10);
     for (label, text, mode) in [

@@ -293,7 +293,7 @@ use crate::pii_impl::{ends_with_re_ci, starts_with_re_ci};
 ///
 /// Provenance: generated 2026-09-12 by intersecting a rustc enumeration of
 /// `char::is_alphanumeric()` with the running CPython 3.14's `re.compile(
-/// "\\w")` (Unicode 16.0.0, the UCD revision this crate's own tables pin;
+/// "\\w")` (Unicode 16.0.0, the UCD revision this table pins;
 /// the crate doctrine applies — on an older interpreter the only possible
 /// divergence is on codepoints that revision leaves unassigned). Regen
 /// recipe (both files vendored under tools/): run step 1 against the

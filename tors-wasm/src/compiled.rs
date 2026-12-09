@@ -683,7 +683,7 @@ impl Redactor {
     /// rewrite unrelated bytes or hide one: detection also scans the raw text,
     /// so anything `scrub` redacts this redacts too.
     ///
-    /// `mode` is one of the six fold modes; absent means `"ascii_printable"`.
+    /// `mode` is one of the seven fold modes; absent means `"ascii_printable"`.
     /// `fold_fullstop` turns `U+3002` into `.` and defaults per mode (`true` for
     /// the NFKC modes, `false` for the table modes); an explicit `true` with a
     /// table mode is refused. `max_chars` caps the folded output: a valid cap

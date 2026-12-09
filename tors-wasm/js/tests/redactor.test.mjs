@@ -597,6 +597,7 @@ const FOLD_MODES = [
   "renderless",
   "ascii_printable",
   "nfkc_invisible",
+  "nfkc_default_ignorable",
   "nfkc_renderless",
 ];
 
@@ -613,6 +614,7 @@ const FOLDED_AGREEMENT = [
       renderless: true,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: false,
       nfkc_renderless: true,
     },
   ],
@@ -624,6 +626,7 @@ const FOLDED_AGREEMENT = [
       renderless: false,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: false,
       nfkc_renderless: false,
     },
   ],
@@ -635,6 +638,7 @@ const FOLDED_AGREEMENT = [
       renderless: true,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: true,
       nfkc_renderless: true,
     },
   ],
@@ -646,6 +650,19 @@ const FOLDED_AGREEMENT = [
       renderless: true,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: false,
+      nfkc_renderless: true,
+    },
+  ],
+  [
+    "sk-\x00abc12345",
+    {
+      minimal: false,
+      default_ignorable: false,
+      renderless: true,
+      ascii_printable: true,
+      nfkc_invisible: false,
+      nfkc_default_ignorable: false,
       nfkc_renderless: true,
     },
   ],
@@ -657,6 +674,7 @@ const FOLDED_AGREEMENT = [
       renderless: false,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: false,
       nfkc_renderless: true,
     },
   ],
@@ -668,6 +686,7 @@ const FOLDED_AGREEMENT = [
       renderless: false,
       ascii_printable: true,
       nfkc_invisible: false,
+      nfkc_default_ignorable: false,
       nfkc_renderless: true,
     },
   ],
@@ -681,7 +700,7 @@ const FOLDED_AGREEMENT = [
   ],
 ];
 
-test("containsFolded and scrubFolded agree in all six fold modes", () => {
+test("containsFolded and scrubFolded agree in all seven fold modes", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 6 })]), (redactor) => {
     withHandle(CompiledRedactor.fromRules([]), (noRules) => {
       for (const [text, firesByMode] of FOLDED_AGREEMENT) {
@@ -702,7 +721,7 @@ test("containsFolded and scrubFolded agree in all six fold modes", () => {
   });
 });
 
-test("containsFolded answers a validator rejection the same way in all six fold modes", () => {
+test("containsFolded answers a validator rejection the same way in all seven fold modes", () => {
   withHandle(
     CompiledRedactor.fromRules(
       [Rule.prefix("sk", ["sk-"], { minTail: 6, validator: "has_digit" })],

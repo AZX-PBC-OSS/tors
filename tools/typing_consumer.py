@@ -400,6 +400,18 @@ folded_fires: bool = redactor.contains_folded(
     "sk-123\u200b45678", mode="ascii_printable", max_chars=None
 )
 assert folded_fires is True
+di_mode: tors.FoldMode = "nfkc_default_ignorable"
+di_folded: tors.FoldedText = tors.fold_with_offsets("sk-\u206312345678\n", mode=di_mode)
+assert di_folded.text == "sk-12345678\n"
+assert redactor.scrub_folded("sk-\u206312345678", mode=di_mode) == "***"
+assert redactor.contains_folded("sk-\u206312345678", mode=di_mode) is True
+
+
+async def _consume_fold_aio() -> str:
+    return (await tors.aio.fold_with_offsets("sk-\u206312345678\n", mode=di_mode)).text
+
+
+assert asyncio.run(_consume_fold_aio()) == "sk-12345678\n"
 
 matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
     ["authorization", "session"],

@@ -307,8 +307,8 @@
 //! `docs/design.md`'s scope cuts), one linear pass per rule (the domain
 //! split is a single backward sweep with a running letter count, never a
 //! quadratic rescan), `sha2` for the digests, and a committed Nd range
-//! table (Unicode 16.0.0, the same UCD the crate's other tables pin, and
-//! the UCD CPython 3.14's own `re` module matches on). Allocating only
+//! table (Unicode 16.0.0, the same UCD as tors's own printable/DI tables,
+//! and the UCD CPython 3.14's own `re` module matches on). Allocating only
 //! when a rule actually fires: `tors.scrub_pii(s, ...) is s` exactly
 //! when no active rule matches (the crate's `Cow` identity convention).
 //!
@@ -523,8 +523,8 @@ pub const KEY_FAMILY_MASK_ALL: u32 = (1u32 << KeyFamily::ALL.len()) - 1;
 pub(crate) const TOKEN_HEX: usize = 12;
 
 /// The Unicode Nd (decimal digit) codepoint ranges, Unicode 16.0.0 —
-/// the same UCD the crate's normalization/segmentation tables pin, and
-/// the UCD CPython 3.14's own `re` digit class matches on. This is the
+/// distinct from the normalization/segmentation crates' Unicode 17.0.0
+/// tables, and the UCD CPython 3.14's own `re` digit class matches on. This is the
 /// exact set the source chain's `\d` accepts (a Unicode digit is an Nd
 /// codepoint: superscripts and fractions are No, Roman numerals Nl, and
 /// neither matches). Nd assignments are append-only across Unicode

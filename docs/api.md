@@ -45,7 +45,8 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `has_visible_ink` treats it as no ink;
 - `renderless` / `nfkc_renderless` / `ascii_printable` folding and
   `strip_invisible(mode="renderless")` drop it, while `minimal`,
-  `default_ignorable`, and `nfkc_invisible` keep the replacement `U+FFFD`;
+  `default_ignorable`, `nfkc_invisible`, and `nfkc_default_ignorable` keep the
+  replacement `U+FFFD`;
 - `strip_controls(mode="nonprintable")` collapses it into its non-printable
   run, while `mode="c0"` keeps the replacement (a surrogate is not a C0
   control);
@@ -69,7 +70,7 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
   `U+FFFD` stays printable under `minimal` / `default_ignorable` / `renderless` /
-  `nfkc_invisible` (and
+  `nfkc_invisible` / `nfkc_default_ignorable` (and
   `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
   character so replacement characters cannot split secrets or identifiers).
 
@@ -1681,18 +1682,15 @@ class FoldedText:
 def fold_with_offsets(
     text: str,
     *,
-    mode: Literal[
-        "nfkc_invisible",
-        "nfkc_renderless",
-        "renderless",
-        "default_ignorable",
-        "minimal",
-        "ascii_printable",
-    ] = "nfkc_invisible",
+    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,
 ) -> FoldedText: ...
+# FoldMode = Literal[
+#     "nfkc_invisible", "nfkc_default_ignorable", "nfkc_renderless",
+#     "renderless", "default_ignorable", "minimal", "ascii_printable",
+# ]
 ```
 
 Fold text so a detector sees what a reader sees, and report *where* every
@@ -1705,16 +1703,31 @@ expected. A detector that scans the raw bytes is defeated by one
 no longer knows which original span to mask). `fold_with_offsets` answers
 both, and `unfold_spans` walks a folded hit back to the original.
 
-Six modes, each a fixed table or transformation, no configuration:
+Seven modes, each a fixed table or transformation, no configuration:
 
 - `nfkc_invisible` (the default) — drop the `minimal` set, then apply
-  per-scalar Unicode 16.0.0 NFKC, then (with `fold_fullstop`) map the
-  ideographic full stop `U+3002` to `.`. This is the mode that folds
-  widths and compatibility forms onto their canonical spellings.
+  per-scalar Unicode 17.0.0 NFKC (the `unicode-normalization` crate's
+  tables), then (with `fold_fullstop`) map the ideographic full stop
+  `U+3002` to `.`. This is the mode that folds widths and compatibility
+  forms onto their canonical spellings. (The `nfkc_*` modes' NFKC is UCD
+  17.0.0; the printable and `Default_Ignorable_Code_Point` sets below are
+  `tors`'s own Unicode 16.0.0 tables, the printable one matching CPython
+  3.14's `str.isprintable()`.)
+- `nfkc_default_ignorable` — drop the 17 Unicode 16.0.0
+  `Default_Ignorable_Code_Point` ranges (and any default-ignorable scalar an
+  expansion produces), then apply per-scalar NFKC and (with `fold_fullstop`)
+  map `U+3002` to `.`. ASCII whitespace (` `, `\t`, `\n`, `\r`), other C0/C1
+  controls, literal `U+FFFD`, neutralized lone surrogates, non-DI fillers
+  (`U+2800`), and Turkish `İ`/`ı` stay intact, so multiline documents keep
+  their whitespace boundaries while hidden format characters (`U+2063`,
+  `U+034F`, `U+3164`, `U+FFA0`, Unicode Tags) and compatibility lookalikes
+  fold away. Pure-ASCII text (including newlines, tabs, and controls) takes
+  the zero-allocation fast path.
 - `nfkc_renderless` — the combined evasion fold: drop everything that renders
   nothing (`renderless`'s set) **and literal `U+FFFD`** (so replacement
   characters injected by attackers or lossy upstream decoders cannot split
-  identifiers or secrets; `renderless`, `nfkc_invisible`, `has_visible_ink`,
+  identifiers or secrets; `renderless`, `nfkc_invisible`,
+  `nfkc_default_ignorable`, `has_visible_ink`,
   `strip_invisible`, and `strip_controls` keep literal `U+FFFD` strictly
   UCD-printable), then apply per-scalar NFKC and drop any
   renderless scalar an expansion produces, fold the Turkish dotted and
@@ -1739,11 +1752,11 @@ no offset vector — the fast path is taken after `max_chars` is checked.
 
 A lone surrogate is neutralized 1:1 to `U+FFFD` before the fold and its
 position classified non-printable: `renderless`, `nfkc_renderless`, and
-`ascii_printable` drop it, while `nfkc_invisible`, `minimal`, and
-`default_ignorable` keep the replacement. Such an input is never the true
-identity — `.text` is a fresh valid-UTF-8 string and, when offsets are
-requested, `origins` carries the exact 1:1 map (an adjacent high+low pair stays
-two indices) — see
+`ascii_printable` drop it, while `nfkc_invisible`, `nfkc_default_ignorable`,
+`minimal`, and `default_ignorable` keep the replacement. Such an input is
+never the true identity — `.text` is a fresh valid-UTF-8 string and, when
+offsets are requested, `origins` carries the exact 1:1 map (an adjacent
+high+low pair stays two indices) — see
 [Lone surrogates](#lone-surrogates).
 
 `origins[i]` is the index, in `original`, of the character that produced
@@ -1751,9 +1764,9 @@ two indices) — see
 left-to-right rewrite.
 
 `fold_fullstop=None` resolves to `True` for the NFKC modes
-(`nfkc_invisible`, `nfkc_renderless`) and `False` for every other mode;
-passing `True` explicitly with a non-NFKC mode is a `ValueError` rather
-than a silently ignored argument.
+(`nfkc_invisible`, `nfkc_default_ignorable`, `nfkc_renderless`) and `False`
+for every other mode; passing `True` explicitly with a non-NFKC mode is a
+`ValueError` rather than a silently ignored argument.
 
 `max_chars` bounds the folded output's length and raises `ValueError` at
 the cap instead of materializing past it: NFKC is not length-preserving
@@ -1777,12 +1790,14 @@ tors.fold_with_offsets("plain text", mode="ascii_printable").origins is None
 # True: that fold is the identity
 tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。", mode="ascii_printable").text
 # 'width'   (ascii_printable keeps only 0x20..=0x7E)
+tors.fold_with_offsets("4111\u20631111\n\uff21", mode="nfkc_default_ignorable").text
+# '41111111\nA'   (U+2063 dropped, fullwidth folded, newline preserved)
 tors.fold_with_offsets("admİn\u3164\u200b。", mode="nfkc_renderless").text
 # 'admin.'   (Turkish dotted I, blank filler, and ZWSP all folded away)
 tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
 # ValueError: folded output exceeds max_chars (1024)
 tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
-# ValueError: fold_fullstop=True requires mode='nfkc_invisible' or mode='nfkc_renderless'
+# ValueError: fold_fullstop=True requires mode='nfkc_invisible', mode='nfkc_default_ignorable', or mode='nfkc_renderless'
 ```
 
 `FoldedText` is frozen and not constructible from Python: the only
@@ -1850,11 +1865,12 @@ standalone normalization forms without normalize's folding/collapsing/strip
 stages. Compatibility decompositions fire under the K-forms and only under them
 (`"\ufb01"` stays `"\ufb01"` for nfc/nfd, becomes `"fi"` for nfkc/nfkd). Same
 identity-return contract as `normalize` (`tors.nfc(s) is s` whenever `tors.nfc(s) ==
-s`). tors ships its own Unicode tables (Unicode 16.0.0, the same UCD CPython 3.14
-ships), so the same input produces the same output on every supported Python: on older
-interpreters the only divergences from that interpreter's own `unicodedata` are on
-codepoints it leaves unassigned; no assigned codepoint diverges in any form (pinned
-exhaustively per interpreter by `tests/test_parity.py`).
+s`). tors ships its own Unicode tables (normalization forms at Unicode 17.0.0,
+`unicode-normalization` 0.1.25), so the same input produces the same output on
+every supported Python: on older interpreters (including CPython 3.14 at UCD
+16.0.0) the only divergences from that interpreter's own `unicodedata` are on
+codepoints it leaves unassigned; no assigned codepoint diverges in any form
+(pinned exhaustively per interpreter by `tests/test_parity.py`).
 
 ## `tors.html_unescape`
 
@@ -2895,14 +2911,7 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: Literal[
-            "nfkc_invisible",
-            "nfkc_renderless",
-            "renderless",
-            "default_ignorable",
-            "minimal",
-            "ascii_printable",
-        ] = "nfkc_invisible",
+        mode: FoldMode = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str: ...
@@ -2910,14 +2919,7 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: Literal[
-            "nfkc_invisible",
-            "nfkc_renderless",
-            "renderless",
-            "default_ignorable",
-            "minimal",
-            "ascii_printable",
-        ] = "nfkc_invisible",
+        mode: FoldMode = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> bool: ...
@@ -3346,6 +3348,17 @@ before it and break the word boundary the rule needs. So `scrub_folded` is
 **monotonic** over `scrub`: everything `scrub` redacts, `scrub_folded`
 redacts too, and the fold can only reveal more. Identity folds have no second
 lane to run — their bytes are the raw bytes.
+
+For multiline prose where the whitespace boundaries matter, prefer
+`nfkc_default_ignorable`: it preserves `\t`, `\n`, and other non-DI controls
+while still folding the hidden format characters and compatibility lookalikes.
+Its trade-off is detection scope — non-DI scalars that `nfkc_renderless`
+removes as renderless (the `NUL` control, the `U+FFF9`
+interlinear-annotation format character, the `U+2800` braille blank-width
+filler) stay intact, so a secret split by one of them stays split
+under `nfkc_default_ignorable` where `nfkc_renderless` would drop it and glue
+the halves back together. Reserve `nfkc_renderless` for single-line,
+hostile-input lanes where the widest fold is worth more than the boundaries.
 
 The allowlist and validator run against each candidate's mapped **original**
 text during enumeration, with the same consumption rules as a direct scan:

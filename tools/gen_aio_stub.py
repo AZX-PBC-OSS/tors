@@ -170,6 +170,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "PiiRuleName",
             "RepairAction",
             "DedupResult",
+            "FoldMode",
             "FoldedText",
             "GroundingResult",
             "SentenceGrounding",

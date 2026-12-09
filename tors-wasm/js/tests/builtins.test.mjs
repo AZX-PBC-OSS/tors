@@ -386,6 +386,7 @@ test("stripInvisible deletes the renderless characters by default", () => {
   assert.equal(stripInvisible("a\u200bb"), "ab");
   assert.equal(stripInvisible("a\u200bb", "renderless"), "ab");
   refused("invalid_mode", () => stripInvisible("a", "nfkc_invisible"));
+  refused("invalid_mode", () => stripInvisible("a", "nfkc_default_ignorable"));
 });
 
 test("stripControls scrubs control runs under the c0 default and the nonprintable mode", () => {
@@ -491,6 +492,8 @@ test("NFKC folds defeat lookalike evasions with exact UTF-16 source bounds", () 
     ["sk－abc12345", "nfkc_invisible", "sk-abc12345"], // fullwidth hyphen
     ["ﬁle", "nfkc_invisible", "file"], // ligature
     ["Kelvin ſun", "nfkc_invisible", "Kelvin sun"], // Kelvin sign, long s
+    ["4111\u20631111\n\uff21", "nfkc_default_ignorable", "41111111\nA"], // DI separator + newline kept
+    ["sk\u3164abc\u280012345", "nfkc_default_ignorable", "skabc\u280012345"], // DI Hangul filler dropped, braille blank kept
     ["sk\u3164abc\u280012345", "nfkc_renderless", "skabc12345"], // Hangul filler, blank
     ["admİn admın", "nfkc_renderless", "admin admin"], // Turkish dotted/dotless I
   ];
@@ -547,13 +550,62 @@ test("NFKC astral output and multi-scalar expansions unfold to whole source scal
   ]);
 });
 
+test("nfkc_default_ignorable pins astral kept and astral dropped UTF-16 origins", () => {
+  // Astral kept scalar (`🔐`, 2 UTF-16 units) + BMP dropped DI (`\u2063`, 1 unit)
+  // + fullwidth A (`\uFF21`, 1 unit -> `A`).
+  const keptAstral = "🔐\u2063\uFF21";
+  const foldedKept = foldWithOffsets(keptAstral, "nfkc_default_ignorable");
+  assert.equal(foldedKept.text, "🔐A");
+  assert.equal(foldedKept.utf16Length, 3);
+  assert.deepEqual(foldedKept.origins, [0, 0, 3]);
+  assert.deepEqual(foldedKept.originEnds, [2, 2, 4]);
+  const mappedKept = unfoldSpans(foldedKept, [
+    [0, 2],
+    [2, 3],
+  ]);
+  assert.deepEqual(mappedKept, [
+    [0, 2],
+    [3, 4],
+  ]);
+  assert.equal(keptAstral.slice(mappedKept[0][0], mappedKept[0][1]), "🔐");
+  assert.equal(keptAstral.slice(mappedKept[1][0], mappedKept[1][1]), "\uFF21");
+
+  // Astral dropped Unicode tag (`\u{E0041}`, 2 UTF-16 units) between BMP `x`
+  // and fullwidth A: every kept scalar is 1 UTF-16 code unit, so originEnds
+  // stays null while origins skips the 2-unit astral tag.
+  const droppedTag = "x\u{E0041}\u{FF21}";
+  const foldedTag = foldWithOffsets(droppedTag, "nfkc_default_ignorable");
+  assert.equal(foldedTag.text, "xA");
+  assert.equal(foldedTag.utf16Length, 2);
+  assert.deepEqual(foldedTag.origins, [0, 3]);
+  assert.equal(foldedTag.originEnds, null);
+  const mappedTag = unfoldSpans(foldedTag, [
+    [0, 1],
+    [1, 2],
+  ]);
+  assert.deepEqual(mappedTag, [
+    [0, 1],
+    [3, 4],
+  ]);
+  assert.equal(droppedTag.slice(mappedTag[0][0], mappedTag[0][1]), "x");
+  assert.equal(droppedTag.slice(mappedTag[1][0], mappedTag[1][1]), "\uFF21");
+});
+
 test("foldFullstop folds the ideographic full stop only in the NFKC modes", () => {
   assert.equal(foldWithOffsets("end。", "nfkc_invisible").text, "end.");
+  assert.equal(foldWithOffsets("end。", "nfkc_default_ignorable").text, "end.");
+  assert.equal(foldWithOffsets("end\uFE12", "nfkc_default_ignorable").text, "end.");
+  assert.equal(foldWithOffsets("end\uFF61", "nfkc_default_ignorable").text, "end.");
   assert.equal(foldWithOffsets("end。", "nfkc_renderless").text, "end.");
   assert.equal(
     foldWithOffsets("end。", "nfkc_invisible", undefined, false).text,
     "end。",
     "an explicit false keeps the ideographic full stop",
+  );
+  assert.equal(
+    foldWithOffsets("end\uFE12", "nfkc_default_ignorable", undefined, false).text,
+    "end。",
+    "foldFullstop=false still NFKC-normalizes U+FE12 to U+3002",
   );
   assert.equal(foldWithOffsets("end。", "minimal").text, "end。");
   refused("invalid_argument", () => foldWithOffsets("end。", "minimal", undefined, true));
@@ -778,7 +830,7 @@ test("every fold mode treats a lone surrogate as non-printable and keeps UTF-16 
 
   // The others keep the replacement, so this fold is the identity and its
   // coordinates are the source's.
-  for (const mode of ["minimal", "default_ignorable", "nfkc_invisible"]) {
+  for (const mode of ["minimal", "default_ignorable", "nfkc_invisible", "nfkc_default_ignorable"]) {
     const folded = foldWithOffsets(source, mode);
     assert.equal(folded.text, `a${REPLACEMENT}b`, mode);
     assert.equal(folded.utf16Length, 3, mode);

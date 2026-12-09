@@ -797,12 +797,17 @@ fn contains_folded_detects_through_invisibles_across_modes_and_stages() {
         ("nothing \u{200B}here", Some("ascii_printable")),
         ("sk-ab", Some("ascii_printable")),
         ("", Some("ascii_printable")),
-        // The NFKC modes reach the same fire predicate: a fullwidth hyphen and
-        // (for the renderless rule set) the Turkish dotted I.
+        // The NFKC modes reach the same fire predicate: a fullwidth hyphen,
+        // DI fillers, and (for the renderless rule set) the Turkish dotted I.
         ("sk\u{FF0D}abc12345", Some("nfkc_invisible")),
+        ("sk\u{FF0D}abc12345", Some("nfkc_default_ignorable")),
+        ("sk-\u{2063}abc12345", Some("nfkc_default_ignorable")),
+        ("sk-\u{2063}abc12345", Some("nfkc_invisible")),
         ("sk-İbc12345", Some("nfkc_renderless")),
+        ("sk-İbc12345", Some("nfkc_default_ignorable")),
         ("sk-İbc12345", Some("nfkc_invisible")),
         ("sk-\u{3164}abc12345", Some("nfkc_renderless")),
+        ("sk-\u{3164}abc12345", Some("nfkc_default_ignorable")),
         ("sk-\u{3164}abc12345", Some("nfkc_invisible")),
     ];
     for (text, mode) in cases {

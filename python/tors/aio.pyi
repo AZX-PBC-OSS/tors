@@ -18,6 +18,7 @@ from tors import (
     DedupResult,
     DuplicatePolicy,
     FoldedText,
+    FoldMode,
     GroundingReport,
     GroundingResult,
     JsonSchemaModel,
@@ -77,14 +78,7 @@ async def strip_invisible(
 async def fold_with_offsets(
     text: str,
     *,
-    mode: Literal[
-        "nfkc_invisible",
-        "nfkc_renderless",
-        "renderless",
-        "default_ignorable",
-        "minimal",
-        "ascii_printable",
-    ] = "nfkc_invisible",
+    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,

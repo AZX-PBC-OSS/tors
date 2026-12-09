@@ -697,11 +697,23 @@ fn nfkc_folds_unfold_to_exact_source_utf16_bounds() {
         ("admİn", "nfkc_renderless", "admin"),
         ("admın", "nfkc_renderless", "admin"),
         // renderless drops the Hangul filler and braille blank entirely,
-        // where nfkc_invisible keeps them (NFKC rewrites U+3164 to U+1160).
+        // nfkc_default_ignorable drops the DI Hangul filler while keeping
+        // the non-DI braille blank, and nfkc_invisible keeps both (NFKC
+        // rewrites U+3164 to U+1160).
         (
             "sk\u{3164}abc\u{2800}12345",
             "nfkc_renderless",
             "skabc12345",
+        ),
+        (
+            "sk\u{3164}abc\u{2800}12345",
+            "nfkc_default_ignorable",
+            "skabc\u{2800}12345",
+        ),
+        (
+            "4111\u{2063}1111\n\u{FF21}",
+            "nfkc_default_ignorable",
+            "41111111\nA",
         ),
         (
             "sk\u{3164}abc\u{2800}12345",
@@ -804,8 +816,12 @@ fn nfkc_folds_keep_multiline_mostly_ascii_text_intact() {
 
 #[test]
 fn fold_fullstop_defaults_per_mode_and_is_refused_where_it_cannot_apply() {
-    // Both NFKC modes fold the ideographic full stop by default.
-    for mode in ["nfkc_invisible", "nfkc_renderless"] {
+    // All three NFKC modes fold the ideographic full stop by default.
+    for mode in [
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+        "nfkc_renderless",
+    ] {
         let defaulted = json(
             &core::fold_with_offsets_json("end\u{3002}", Some(mode), None, None, &[])
                 .expect("the mode's default"),
@@ -970,6 +986,7 @@ fn fold_modes_are_the_closed_set() {
     );
     for mode in [
         "nfkc_invisible",
+        "nfkc_default_ignorable",
         "nfkc_renderless",
         "minimal",
         "default_ignorable",
@@ -1085,7 +1102,7 @@ fn strip_invisible_defaults_and_modes() {
         "a\u{2800}b",
         "the braille blank is renderless but not default-ignorable"
     );
-    for mode in ["nfkc_invisible", "nope"] {
+    for mode in ["nfkc_invisible", "nfkc_default_ignorable", "nope"] {
         assert_err(
             core::strip_invisible("x", Some(mode), &[]),
             ErrorCode::InvalidMode,
@@ -1275,6 +1292,68 @@ fn an_empty_mask_leaves_a_literal_replacement_printable_under_table_modes() {
             .expect("a valid fold"),
     );
     assert_eq!(folded["text"], literal);
+}
+
+#[test]
+fn nfkc_default_ignorable_preserves_whitespace_and_tracks_astral_utf16_origins() {
+    // Astral kept scalar + BMP dropped DI + fullwidth letter.
+    let kept_astral = "🔐\u{2063}\u{FF21}";
+    let raw =
+        core::fold_with_offsets_json(kept_astral, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("a valid fold");
+    let folded = json(&raw);
+    assert_eq!(folded["text"], "🔐A");
+    assert_eq!(folded["utf16_length"], 3);
+    assert_eq!(folded["origins"], json!([0, 0, 3]));
+    assert_eq!(folded["origin_ends"], json!([2, 2, 4]));
+    assert_eq!(
+        json(&core::unfold_spans_json(&raw, "[[0, 2], [2, 3]]").expect("unfold")),
+        json!([[0, 2], [3, 4]])
+    );
+
+    // Astral dropped Unicode tag + fullwidth letter: every kept scalar is 1
+    // UTF-16 code unit, so origin_ends stays null while origins skips the
+    // 2-unit astral tag.
+    let dropped_astral = "x\u{E0041}\u{FF21}";
+    let raw_tag = core::fold_with_offsets_json(
+        dropped_astral,
+        Some("nfkc_default_ignorable"),
+        None,
+        None,
+        &[],
+    )
+    .expect("a valid fold");
+    let folded_tag = json(&raw_tag);
+    assert_eq!(folded_tag["text"], "xA");
+    assert_eq!(folded_tag["utf16_length"], 2);
+    assert_eq!(folded_tag["origins"], json!([0, 3]));
+    assert_eq!(folded_tag["origin_ends"], Value::Null);
+    assert_eq!(
+        json(&core::unfold_spans_json(&raw_tag, "[[0, 1], [1, 2]]").expect("unfold")),
+        json!([[0, 1], [3, 4]])
+    );
+    assert_eq!(js_slice(dropped_astral, 3, 4), "\u{FF21}");
+
+    // Literal U+FFFD and ASCII newlines/controls stay intact (identity).
+    let multiline = "line1\n\t\x00line2";
+    let ascii = json(
+        &core::fold_with_offsets_json(multiline, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("a valid fold"),
+    );
+    assert_eq!(ascii["text"], multiline);
+    assert_eq!(ascii["origins"], Value::Null);
+    let replacement = json(
+        &core::fold_with_offsets_json(
+            "a\u{FFFD}b",
+            Some("nfkc_default_ignorable"),
+            None,
+            None,
+            &[],
+        )
+        .expect("a valid fold"),
+    );
+    assert_eq!(replacement["text"], "a\u{FFFD}b");
+    assert_eq!(replacement["origins"], Value::Null);
 }
 
 #[test]

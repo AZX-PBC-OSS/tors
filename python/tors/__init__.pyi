@@ -16,6 +16,9 @@ from ._types import (
     DuplicatePolicy as DuplicatePolicy,
 )
 from ._types import (
+    FoldMode as FoldMode,
+)
+from ._types import (
     GroundingReport as GroundingReport,
 )
 from ._types import (
@@ -354,7 +357,9 @@ LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 LOG_RULES_ALL: tuple[LogRuleName, ...]
 
 # Evasion-resistant character folding. The modes are closed sets, each a
-# fixed Unicode 16.0.0 table or transformation (no configuration):
+# fixed table or transformation (no configuration). The table rules use
+# tors's pinned Unicode 16.0.0 sets; the NFKC stages apply Unicode 17.0.0
+# NFKC (`unicode-normalization` 0.1.25):
 #   "minimal"           exactly U+200B..=U+200F, U+2060, U+FEFF, U+00AD.
 #   "default_ignorable" exactly the 17 Default_Ignorable_Code_Point ranges.
 #   "renderless"        everything that renders nothing: non-printable
@@ -362,13 +367,18 @@ LOG_RULES_ALL: tuple[LogRuleName, ...]
 #                       printable and kept), default-ignorables, the
 #                       blank-width fillers, and the combining joiners.
 #   "ascii_printable"   keeps only 0x20..=0x7E.
-#   "nfkc_invisible"    drops "minimal", then per-scalar NFKC (and folds
-#                       U+3002 to "." unless fold_fullstop=False).
-#   "nfkc_renderless"   drops everything that renders nothing plus literal
-#                       U+FFFD (evasion fold), then per-scalar NFKC (dropping
-#                       renderless expansions), folds the Turkish
-#                       dotted/dotless I (U+0130/U+0131) to "i", and folds
-#                       U+3002 like "nfkc_invisible".
+#   "nfkc_invisible"         drops "minimal", then per-scalar NFKC (and folds
+#                            U+3002 to "." unless fold_fullstop=False).
+#   "nfkc_default_ignorable" drops the 17 Default_Ignorable_Code_Point ranges
+#                            (and any DI expansion product), then per-scalar
+#                            NFKC and U+3002 like "nfkc_invisible", preserving
+#                            ASCII whitespace, C0/C1 controls, literal U+FFFD,
+#                            non-DI fillers, and Turkish İ/ı.
+#   "nfkc_renderless"        drops everything that renders nothing plus literal
+#                            U+FFFD (evasion fold), then per-scalar NFKC
+#                            (dropping renderless expansions), folds the
+#                            Turkish dotted/dotless I (U+0130/U+0131) to "i",
+#                            and folds U+3002 like "nfkc_invisible".
 class FoldedText:
     """A folded text plus its offset map back to the source string.
 
@@ -406,27 +416,20 @@ def strip_invisible(
 ) -> str: ...
 # Folds text under the mode and (by default) reports each output
 # character's source index in .origins. fold_fullstop=None resolves to
-# True for the NFKC modes ("nfkc_invisible", "nfkc_renderless") and False
-# for every other mode; passing True explicitly with a non-NFKC mode raises
-# ValueError. max_chars bounds the folded output's character count and
-# raises ValueError at the cap (checked inside the per-scalar NFKC expansion
-# loop, so an 18x U+FDFA expansion aborts instead of being materialized).
-# Pure-ASCII input that the mode drops nothing from reuses the argument as
-# .text (.text is text, .origins is None). A lone surrogate is neutralized
-# 1:1 to U+FFFD and classified non-printable: the renderless/ascii modes drop
-# it, the remaining modes keep the replacement, .text is never the
+# True for the NFKC modes ("nfkc_invisible", "nfkc_default_ignorable",
+# "nfkc_renderless") and False for every other mode; passing True explicitly
+# with a non-NFKC mode raises ValueError. max_chars bounds the folded output's
+# character count and raises ValueError at the cap (checked inside the
+# per-scalar NFKC expansion loop, so an 18x U+FDFA expansion aborts instead of
+# being materialized). Pure-ASCII input that the mode drops nothing from reuses
+# the argument as .text (.text is text, .origins is None). A lone surrogate is
+# neutralized 1:1 to U+FFFD and classified non-printable: the renderless/ascii
+# modes drop it, the remaining modes keep the replacement, .text is never the
 # surrogate-bearing argument, and requested origins carry the exact 1:1 map.
 def fold_with_offsets(
     text: str,
     *,
-    mode: Literal[
-        "nfkc_invisible",
-        "nfkc_renderless",
-        "renderless",
-        "default_ignorable",
-        "minimal",
-        "ascii_printable",
-    ] = "nfkc_invisible",
+    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,
@@ -797,14 +800,7 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: Literal[
-            "nfkc_invisible",
-            "nfkc_renderless",
-            "renderless",
-            "default_ignorable",
-            "minimal",
-            "ascii_printable",
-        ] = "nfkc_invisible",
+        mode: FoldMode = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> str:
@@ -816,14 +812,7 @@ class CompiledRedactor:
         self,
         text: str,
         *,
-        mode: Literal[
-            "nfkc_invisible",
-            "nfkc_renderless",
-            "renderless",
-            "default_ignorable",
-            "minimal",
-            "ascii_printable",
-        ] = "nfkc_invisible",
+        mode: FoldMode = "nfkc_invisible",
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> bool:

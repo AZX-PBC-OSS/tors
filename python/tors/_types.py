@@ -293,6 +293,19 @@ class RedactorReport(TypedDict):
 RedactorRule = Mapping[str, Any]
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
+# The closed set of modes `fold_with_offsets` (and its `tors.aio` twin),
+# `CompiledRedactor.scrub_folded`, and `CompiledRedactor.contains_folded`
+# accept.
+FoldMode = Literal[
+    "nfkc_invisible",
+    "nfkc_default_ignorable",
+    "nfkc_renderless",
+    "renderless",
+    "default_ignorable",
+    "minimal",
+    "ascii_printable",
+]
+
 
 # `dedup_near_dup`'s result, all three keys present every time, all indices
 # into the INPUT order: `kept` the representatives (ascending; text i is

@@ -227,18 +227,26 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
     )
 
 
-def test_secret_rule_literal_aliases_cover_the_runtime_closed_set() -> None:
-    """The exported tuples are valid inputs only while their element alias
-    names every rule the runtime accepts; the preset alias is the same
-    closed-set contract for the two string spellings. The aliases are defined
-    once in ``tors._types`` and re-exported by both ``tors`` and
-    ``tors/__init__.pyi``."""
+def test_literal_aliases_cover_the_runtime_closed_sets() -> None:
+    """Rule aliases match the exported runtime tuples, the preset alias covers
+    its two spellings, and FoldMode names exactly the seven fold modes. The
+    aliases are defined once in ``tors._types`` and re-exported by both
+    ``tors`` and ``tors/__init__.pyi``."""
     from typing import get_args
 
     assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
     assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
     assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
     assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
+    assert set(get_args(tors.FoldMode)) == {
+        "nfkc_invisible",
+        "nfkc_default_ignorable",
+        "nfkc_renderless",
+        "renderless",
+        "default_ignorable",
+        "minimal",
+        "ascii_printable",
+    }
 
 
 def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:

@@ -127,7 +127,7 @@ jobs:
         # the edges the shipped WASM module is built from, and `cargo deny` has
         # no crate deny-list to name-check them. That graph ships the folding
         # feature, so `unicode-normalization` is EXPECTED here — held at UCD
-        # 16.0.0 (`=0.1.25` in tors-wasm/Cargo.lock, the version the root,
+        # 17.0.0 (`=0.1.25` in tors-wasm/Cargo.lock, the version the root,
         # documents, and fuzz locks resolve) — while every host-, Python-, regex-,
         # and document-bound crate stays forbidden.
         run: |
@@ -143,7 +143,7 @@ jobs:
             exit 1
           fi
           if ! grep -Eq "^unicode-normalization v0\.1\.25$" <<<"$wasm_tree"; then
-            echo "::error::the tors-wasm normal graph lost its held UCD 16.0.0 unicode-normalization pin"
+            echo "::error::the tors-wasm normal graph lost its held UCD 17.0.0 unicode-normalization pin"
             exit 1
           fi
           if grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs src/controls_impl.rs; then

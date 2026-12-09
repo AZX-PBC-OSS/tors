@@ -31,7 +31,7 @@ updates:
         update-types: ["minor", "patch"]
     # unicode-normalization is HELD at 0.1.25 --precise in every cargo lock
     # (root Cargo.toml's seal comment), here and in the three cargo lanes below:
-    # 0.1.26 ships UCD 17.0, which
+    # 0.1.26 ships UCD 18.0, which
     # breaks tests/test_parity.py's residual budget until _TORS_UCD_MAJOR
     # moves with it. Without the ignore, any rust-minor-patch PR
     # re-resolves the caret "0.1" to 0.1.26+ and silently lifts the hold.
@@ -100,7 +100,7 @@ updates:
       - dependency-name: "twox-hash"
       - dependency-name: "jiff"
       # HELD at 0.1.25 --precise in this lock too (root Cargo.toml's seal
-      # comment): 0.1.26 = UCD 17.0 breaks tests/test_parity.py's
+      # comment): 0.1.26 = UCD 18.0 breaks tests/test_parity.py's
       # residual budget until _TORS_UCD_MAJOR moves with it.
       - dependency-name: "unicode-normalization"
 

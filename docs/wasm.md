@@ -140,7 +140,7 @@ Both modes are total over any string, including one holding a lone surrogate
 (see [Lone surrogates in UTF-16 strings](#lone-surrogates-in-utf-16-strings)), and an unknown
 mode name is `invalid_mode`, never silently ignored.
 
-### The six fold modes
+### The seven fold modes
 
 | Mode | What it does |
 | --- | --- |
@@ -149,9 +149,10 @@ mode name is `invalid_mode`, never silently ignored.
 | `"default_ignorable"` | Deletes exactly the Default Ignorable Code Points. |
 | `"minimal"` | Deletes the eight invisible characters attackers use most (zero-width space/joiners, bidi marks, word joiner, BOM, soft hyphen). |
 | `"nfkc_invisible"` | `"minimal"`, then NFKC per scalar: fullwidth ASCII, ligatures (`ﬁ`), Kelvin `K`, long-s `ſ` and other compatibility forms fold to their NFKC spellings. |
+| `"nfkc_default_ignorable"` | `"default_ignorable"`, then NFKC per scalar (preserving ASCII whitespace, controls, literal `U+FFFD`, non-DI fillers, and Turkish `İ`/`ı`): defeats hidden format characters (`U+2063`, `U+034F`, `U+3164`, `U+FFA0`, Unicode Tags) and compatibility lookalikes without gluing tokens across newlines or tabs. |
 | `"nfkc_renderless"` | `"renderless"` plus literal `U+FFFD` (so replacement characters cannot split tokens), then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
 
-The two NFKC modes are what defeat lookalike evasions the table modes cannot
+The three NFKC modes are what defeat lookalike evasions the table modes cannot
 see:
 
 ```ts
@@ -322,7 +323,7 @@ splice and the offset tables (an identity fold runs only the raw scan, and a
 raw match answers before the folded lane runs), though a clean input the fold
 does mutate pays both scans. It answers `true` for any rule that fires — even
 one whose replacement reproduces the match — and takes `mode`, `maxChars` and
-`foldFullstop` exactly as `scrubFolded` does. Both take the six fold modes
+`foldFullstop` exactly as `scrubFolded` does. Both take the seven fold modes
 above; absent means `"ascii_printable"`.
 
 ## Sensitive keys
@@ -421,7 +422,7 @@ resolves the manifest's `browser` condition, which throws
 The crate behind the package (`tors-wasm/`) is a standalone, non-workspace
 build over `tors-core`'s `redaction,fold,utf16` feature graph: four direct
 dependencies (tors-core, serde, serde_json, wasm-bindgen), plus the held
-`unicode-normalization` 0.1.25 (UCD 16.0.0) that `fold` elects, and zero other
+`unicode-normalization` 0.1.25 (UCD 17.0.0) that `fold` elects, and zero other
 forbidden crates in the active normal dependency graph (`cargo tree
 --manifest-path tors-wasm/Cargo.toml -e normal`). Its lockfile goes through the
 same `cargo deny` license, advisory, ban, and source gate as the rest of the
