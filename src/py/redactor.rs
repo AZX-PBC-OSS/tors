@@ -4,8 +4,9 @@
 //! marshalling around `crate::redactor_impl`'s engine.
 //!
 //! Both handles are `frozen` and immutable after construction (every field
-//! is only ever read), so sharing one across threads is sound. Every scan
-//! method releases the GIL for the whole pass: `scrub`'s residue is the
+//! is only ever read), so sharing one across threads is sound. Construction
+//! detaches the native compilation (`py.detach`), and every scan method
+//! releases the GIL for the whole pass: `scrub`'s residue is the
 //! argument borrow plus the O(output) marshalling (and the original
 //! `PyString` back on the identity lane), `contains`'s is a single `bool`,
 //! `find_spans`/`find_spans_folded`/`scrub_report` marshal O(spans) small
@@ -48,9 +49,9 @@ use crate::py::_borrow::{
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
-    CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyMatch, KeyMatcherOptions,
-    KeyMode, LimitPolicy, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError,
-    RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
+    KeyMatcherOptions, KeyMode, LimitPolicy, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget,
+    RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 fn value_error(py: Python<'_>, err: RedactorError) -> PyErr {
@@ -1018,10 +1019,17 @@ pub struct CompiledKeyMatcher {
 impl CompiledKeyMatcher {
     /// `tors.CompiledKeyMatcher(keys, *, match_mode="segment",
     /// separators="._-", exact_keys=None, case_insensitive=True,
-    /// split_camel_case=False, separator_equivalence=False)`.
+    /// split_camel_case=False, separator_equivalence=False,
+    /// case_fold="ascii")`. `case_fold="unicode"` selects Unicode simple
+    /// case folding and is refused with `case_insensitive=False`.
     #[new]
-    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true, split_camel_case = false, separator_equivalence = false))]
+    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true, split_camel_case = false, separator_equivalence = false, case_fold = "ascii"))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pyo3 constructor requires flat Rust parameters matching the Python signature"
+    )]
     fn new(
+        py: Python<'_>,
         keys: &Bound<'_, PyAny>,
         match_mode: &str,
         separators: &str,
@@ -1029,14 +1037,23 @@ impl CompiledKeyMatcher {
         case_insensitive: bool,
         split_camel_case: bool,
         separator_equivalence: bool,
+        case_fold: &str,
     ) -> PyResult<Self> {
-        let py = keys.py();
         let mode = KeyMode::from_name(match_mode).ok_or_else(|| {
             with_refused_kind(
                 py,
                 PyValueError::new_err(format!(
                     "match_mode must be one of ({}), not {match_mode:?}",
                     quoted_names(&KeyMode::NAMES)
+                )),
+            )
+        })?;
+        let case_fold = KeyCaseFold::from_name(case_fold).ok_or_else(|| {
+            with_refused_kind(
+                py,
+                PyValueError::new_err(format!(
+                    "case_fold must be one of ({}), not {case_fold:?}",
+                    quoted_names(&KeyCaseFold::NAMES)
                 )),
             )
         })?;
@@ -1047,19 +1064,17 @@ impl CompiledKeyMatcher {
             Some(items) => str_sequence("CompiledKeyMatcher", "exact_keys", &items)
                 .map_err(|err| with_refused_kind(py, err))?,
         };
-        let core = CoreKeyMatcher::compile_with_options(
-            keys,
-            exact_keys,
-            KeyMatcherOptions {
-                mode,
-                separators: separators.to_owned(),
-                case_insensitive,
-                split_camel_case,
-                separator_equivalence,
-                ..KeyMatcherOptions::default()
-            },
-        )
-        .map_err(|err| value_error(py, err))?;
+        let options = KeyMatcherOptions {
+            mode,
+            separators: separators.to_owned(),
+            case_insensitive,
+            case_fold,
+            split_camel_case,
+            separator_equivalence,
+        };
+        let core = py
+            .detach(|| CoreKeyMatcher::compile_with_options(keys, exact_keys, options))
+            .map_err(|err| value_error(py, err))?;
         Ok(Self { core })
     }
 

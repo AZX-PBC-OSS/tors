@@ -558,6 +558,38 @@ composed_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
 )
 assert composed_matcher.matching_key("xApiKey") == "api_key"
 
+# `case_fold` selects the case-folding alphabet: an alias-typed spelling and
+# the literal default both type-check, and the alias is closed at both ends.
+case_fold_mode: tors.KeyCaseFold = "unicode"
+unicode_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["passwd"], case_fold=case_fold_mode
+)
+assert unicode_matcher.matching_key("x.pa\u017fswd") == "passwd"
+ascii_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(["passwd"], case_fold="ascii")
+assert ascii_matcher.matching_key("x.pa\u017fswd") is None
+
+
+def case_fold_spelling(value: tors.KeyCaseFold) -> str:
+    """Exhaustive over the alias: pyright rejects a spelling the alias does
+    not carry, so the algorithm's closed set and the published alias cannot
+    drift apart without this consumer failing to check."""
+    match value:
+        case "ascii":
+            return "ascii"
+        case "unicode":
+            return "unicode"
+
+
+assert case_fold_spelling(case_fold_mode) == "unicode"
+try:
+    # The alias is closed, so an unknown spelling is a static error too; this
+    # line pins the runtime refusal it must agree with.
+    tors.CompiledKeyMatcher(["passwd"], case_fold="full")  # type: ignore[arg-type]
+except ValueError as case_fold_refusal:
+    assert getattr(case_fold_refusal, "kind", None) == "refused"
+else:
+    raise AssertionError("an unknown case_fold spelling must be refused")
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))

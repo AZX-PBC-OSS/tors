@@ -142,13 +142,13 @@ pythonpath = ["tools"]
 faulthandler_timeout = 120
 markers = [
     # The timing lane: the measurement cells of tests/test_gil_release.py,
-    # tests/test_performance.py, and sibling timing suites (asyncio
-    # heartbeat-gap bands and wall-time bands) — slow and load-sensitive.
-    # CI's matrix legs run `-m "not timing and not sweep"` and the dedicated
-    # `test-heavy` job runs `-m timing` once, so the GIL/perf contracts
-    # still gate every push without paying the lane three times; locally
-    # `pytest` (and `make test`) run everything, marker or not.
-    "timing: measurement cell (GIL heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once in the test-heavy job",
+    # tests/test_performance.py, and sibling timing suites (GIL ownership,
+    # asyncio heartbeat-gap bands, and wall-time bands) — slow and
+    # load-sensitive. CI's matrix legs run `-m "not timing and not sweep"` and
+    # the dedicated `test-heavy` job runs `-m timing` once, so the GIL/perf
+    # contracts still gate every push without paying the lane three times;
+    # locally `pytest` (and `make test`) run everything, marker or not.
+    "timing: measurement cell (GIL ownership / heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once in the test-heavy job",
     # The sweep lane: the exhaustive structural parity battery in
     # tests/test_json_repair_parity.py (L<=6 over the structural alphabet,
     # parametrized). It is extension-parity against the json_repair oracle —

@@ -37,6 +37,9 @@ from ._types import (
     JSONValue as JSONValue,
 )
 from ._types import (
+    KeyCaseFold as KeyCaseFold,
+)
+from ._types import (
     LogRuleName as LogRuleName,
 )
 from ._types import (
@@ -877,6 +880,20 @@ class CompiledKeyMatcher:
     ``U+FFFD`` before matching, and it is never a separator, so it cannot
     close a ``token`` segment.
 
+    ``case_fold`` selects the case-folding alphabet ``case_insensitive``
+    uses. ``"ascii"`` (the default) folds ``A-Z`` only; ``"unicode"`` folds
+    every scalar by Unicode 17.0.0 simple case folding (``CaseFolding.txt``
+    statuses ``C`` and ``S``) plus the ``U+0130``/``U+0131`` to ``i``
+    tailoring CPython's ``re.IGNORECASE`` applies, so ``ſ``/``s``, ``K``/``k``,
+    ``İ``/``i``, ``ı``/``i``, and every Cyrillic, Greek, and Latin Extended
+    pair match. Full folding is excluded (``ß`` does not match ``ss``, ``ﬁ``
+    does not match ``fi``), and there is no normalization. Folding is
+    fold-first: registered keys are folded, then separator recognition runs in
+    folded coordinates while camelCase boundaries stay the raw ASCII
+    transitions. ``case_fold="unicode"`` with ``case_insensitive=False`` is
+    refused, and an unknown spelling raises ``ValueError`` carrying
+    ``.kind == "refused"``.
+
     Two opt-in segmentations widen what a ``segment`` match may cover, and
     both are refused outside ``segment`` mode: ``split_camel_case`` treats an
     ASCII camelCase boundary (``L -> U``, ``D -> U``, ``U -> UL``) as a
@@ -907,6 +924,7 @@ class CompiledKeyMatcher:
         case_insensitive: bool = True,
         split_camel_case: bool = False,
         separator_equivalence: bool = False,
+        case_fold: KeyCaseFold = "ascii",
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
