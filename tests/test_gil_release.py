@@ -577,9 +577,9 @@ from reference import (
 # gate every push, once, instead of being paid on every matrix leg. The one
 # cell that is not a wall-clock band is the GIL-ownership probe for
 # `CompiledKeyMatcher` compilation, whose few-millisecond build sits below the
-# heartbeat floor; it rides this lane because a host that never schedules the
-# probe thread would misread the release. Locally a bare ``pytest`` (and
-# ``make test``) run everything, marker or not.
+# heartbeat floor; it rides this lane because it mutates the process-global
+# switch interval and is timing-sensitive under runner contention. Locally a
+# bare ``pytest`` (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 
 _PING_S = 0.01
@@ -3395,19 +3395,27 @@ def test_key_matcher_compilation_releases_the_gil() -> None:
         while not stop.wait(0.001):
             ticks += 1
 
+    switch_interval = 60.0
     previous_interval = sys.getswitchinterval()
     probe = threading.Thread(target=spin, name="key-matcher-compile-probe", daemon=True)
-    sys.setswitchinterval(5.0)
+    sys.setswitchinterval(switch_interval)
     try:
         probe.start()
+        t0 = time.perf_counter()
         baseline = ticks
         for _ in range(64):
             tors.CompiledKeyMatcher(keys, case_fold="unicode")
         observed = ticks
+        elapsed = time.perf_counter() - t0
     finally:
         sys.setswitchinterval(previous_interval)
         stop.set()
         probe.join()
+    assert elapsed < switch_interval, (
+        f"compilation loop took {elapsed:.2f}s, reaching the {switch_interval:.1f}s "
+        "switch interval; automatic GIL switching could have let the probe advance "
+        "without py.detach"
+    )
     assert observed > baseline, (
         "compiling a CompiledKeyMatcher held the GIL: with the switch interval "
         "above the whole cell the probe thread can only run inside a released "

@@ -4999,7 +4999,9 @@ pub enum KeyCaseFold {
     /// Fold ASCII `A-Z` to `a-z` only (the default).
     #[default]
     Ascii,
-    /// Fold every Unicode scalar by simple case folding.
+    /// Fold every Unicode scalar by Unicode 17.0.0 simple case folding (`C`
+    /// and `S`) plus CPython `re.IGNORECASE`'s Turkish-I tailoring (`U+0130`
+    /// `İ` and `U+0131` `ı` both fold to `'i'`).
     Unicode,
 }
 
@@ -5308,7 +5310,9 @@ impl CompiledKeyMatcher {
     /// canonicalized) and once with a virtual canonical separator at every
     /// camelCase boundary, so neither spelling can hide the other. A
     /// [`KeyCaseFold::Unicode`] matcher folds case with Unicode 17.0.0 simple
-    /// case folding; its matches still report the input's own byte span.
+    /// case folding plus CPython `re.IGNORECASE`'s `U+0130`/`U+0131` to `'i'`
+    /// tailoring, while ranking candidates and evaluating camelCase boundaries
+    /// in the input's raw byte coordinates.
     pub fn matching_key(&self, key: &str) -> Option<&str> {
         let raw = key.as_bytes();
         if let Some(index) = self.exact_hit(key) {
@@ -10711,7 +10715,7 @@ mod tests {
         // A growing scalar before the match pushes the folded buffer across
         // the 256-byte stack window; the answer is the same on either side.
         // (Each `Ⱥ` is 2 raw bytes and 3 folded ones, so the boundary sits at
-        // 83 of them plus the eight folded bytes of the registered key.)
+        // 83 of them plus the seven folded bytes of the registered key.)
         let long = unicode_matcher(&["api_key"], &[], KeyMode::Substring, "_-.");
         for scalars in [82, 83, 84, 512] {
             let key = format!("{}api_Key", "Ⱥ".repeat(scalars));
