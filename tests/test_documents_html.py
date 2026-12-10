@@ -1532,8 +1532,8 @@ class TestHtmlExtract:
     def test_a_data_call_over_the_default_ceiling_refuses_before_the_scan(self) -> None:
         """The conversion lane's 32 MiB default ceiling applies to the fused
         pass on both lanes: bytes ``html_title(data=...)`` would scan (no
-        conversion, so no lane ceiling) are refused here, after the copy but
-        before the title scan or the conversion."""
+        conversion, so no lane ceiling) are refused here, before the title
+        scan or the conversion and without copying the caller's bytes."""
         big = (
             b"<html><head><title>Real</title></head><body>"
             + b"<p>filler</p>" * 3_000_000

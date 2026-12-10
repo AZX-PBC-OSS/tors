@@ -701,6 +701,31 @@ class TestPageGeometry:
         with pytest.raises(ValueError, match="max_bytes must be positive"):
             page_geometry(data=encrypted_pdf(), max_bytes=0)
 
+    @pytest.mark.parametrize(
+        "surface", [page_geometry, page_layout], ids=["page_geometry", "page_layout"]
+    )
+    def test_an_explicit_no_geometry_name_answers_the_data_lane_without_the_bytes(
+        self, surface: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The no-read door covers ``data=`` as well as ``path=``: an explicit
+        no-geometry ``format=`` settles the single-flow row before any engine
+        sees the caller's bytes, which is what lets the binding hand the core
+        an empty slice instead of a copy. The answer is the ``path=`` answer,
+        and the budget gate still runs first."""
+        page = b"<!doctype html><html><body>" + b"<p>lorem ipsum</p>" * 20_000 + b"</body></html>"
+        assert len(page) > 64 * 1024, "the fixture must exceed the sniff prefix"
+        path = tmp_path / "single_flow.html"
+        path.write_bytes(page)
+
+        expected = surface(str(path), format="html")
+        assert surface(data=page, format="html") == expected
+        assert len(expected) == 1, f"the single-flow row must be one unit: {expected!r}"
+
+        # The budget gate precedes the door, so a resident buffer over an
+        # explicit budget still refuses rather than answering from nothing.
+        with pytest.raises(ValueError, match="ceiling"):
+            surface(data=page, format="html", max_bytes=1)
+
     def test_aio_carries_the_geometry_lane(self, tmp_path: Path) -> None:
         """The awaitable spellings (both aio modules) wrap the typed
         wrapper: the same entries, the same refusals, the same budget

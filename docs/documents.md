@@ -1182,7 +1182,8 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   the parser stops feeding at the chunk boundary after the title closes.
   Valid UTF-8 is scanned in place; a document the selected tier must
   transcode is decoded in an 8 KiB window as the scan consumes it, so a
-  title in the head never transcodes the body. Apart from the input copy,
+  title in the head never transcodes the body. Apart from the caller's
+  buffer (read in place when valid UTF-8, never copied),
   that decode window, the bounded feed chunk (an
   8 KiB slice, at most 5× grown by the `&`-escape that holds the title's
   character references for the one decode below), and one small context-stack
@@ -1224,8 +1225,8 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   engine's peak RSS: an explicit value binds before a byte is read or
   copied. Under `None`, the conversion pair and `html_extract` apply the
   HTML lane's 32 MiB default ceiling on both input spellings (a `path=`
-  read refuses pre-read; an over-ceiling `data=` call refuses after its
-  copy, before the scan or conversion). `html_title(path=...)` has the same
+  read refuses pre-read; an over-ceiling `data=` call refuses before the
+  scan or conversion, without copying the caller's bytes). `html_title(path=...)` has the same
   bounded read, while `html_title(data=...)` scans the caller-held bytes
   without that default ceiling. What the ceiling never bounds is the
   conversion's amplification — the HTML converter holds input and output
@@ -1255,8 +1256,10 @@ Every function runs its whole native pass (file read, format sniff, engine
 conversion, and `to_text`'s strip) inside `py.detach` (the capability-probing
 surfaces take two: the pre-read probe and the authoritative read), with only
 the argument borrow, validation, and the O(output) return marshalling under
-the GIL. The O(n) bytes copy a `data=` call pays rides inside the detach with
-the rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The
+the GIL. A `data=` call's bytes are borrowed from the caller's `bytes`, so the
+borrow-only lanes pay no copy at all; only the pdf and office engines, whose
+readers require an owned buffer, copy, and that copy rides inside the detach
+with the rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The
 official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
 gap 23.6 ms on a 9-page document, growing with document size), so this
 payload calls the crate's Rust API directly under `py.detach` instead.

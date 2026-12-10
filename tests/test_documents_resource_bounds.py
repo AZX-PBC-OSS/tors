@@ -30,6 +30,12 @@
   meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
   backstop), while an explicit ``format="msg"`` answers the single-flow
   unit without reading the body at all.
+- Zero-copy ``data=`` reads: a caller's ``bytes`` buffer reaches the
+  borrow-only lanes and the pre-engine refusals as a borrow, so
+  ``html_title(data=...)``, a conversion refusal, a structure refusal, and a
+  geometry no-geometry ``format=`` fast path all peak far below the buffer
+  size, while the pdf/office lanes (whose readers take an owned buffer) still
+  materialize it.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than
@@ -1183,6 +1189,137 @@ class TestMsgGeometryReadPolicy:
         directory.mkdir()
         with pytest.raises(OSError):
             page_geometry(str(directory), format="msg")
+
+
+# --- zero-copy data= reads ----------------------------------------------------
+
+# The caller's buffer every probe below holds: far over the 32 MiB default
+# input ceiling and over the 64 KiB sniff prefix, so a binding that copied it
+# up front (the pre-fix `bytes.to_vec()` on every `Source::Data` call) would
+# show the whole buffer again in the child's incremental peak RSS.
+_ZERO_COPY_BUFFER_BYTES = 48 * 1024 * 1024
+
+# Incremental VmHWM ceiling around one `data=` call (16 MiB): every case below
+# borrows the buffer, so the only growth the call can cause is its own answer.
+_ZERO_COPY_RSS_DELTA_CAP_KIB = 16_384
+
+_ZERO_COPY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import document_structure, html_title, page_geometry, to_markdown
+
+case = sys.argv[1]
+size = int(sys.argv[2])
+# Build a small complete document, then repeat it with ONE document-sized
+# allocation. Concatenating document-sized pieces here would raise VmHWM before
+# the baseline and mask the very caller-buffer copy this measurement must catch.
+# The title closes in the first unit, so the scan never reads the repeated body.
+head = b"<html><head><title>Report Q3</title></head><body>"
+tail = b"</body></html>"
+unit = head + b"x" * (1024 - len(head) - len(tail)) + tail
+payload = unit * (size // len(unit))
+assert len(payload) == size, len(payload)
+
+before_kib, _ = _peak_kib()
+if case == "html-title":
+    answer = html_title(data=payload)
+    assert answer == "Report Q3", f"unexpected title: {answer!r}"
+    detail = "outcome=title"
+elif case == "conversion-refusal":
+    try:
+        to_markdown(data=payload, format="html", pages=[0])
+    except ValueError as err:
+        assert "pages=" in str(err), str(err)
+        detail = "outcome=pages-refusal"
+    else:
+        raise SystemExit("pages= on an HTML document must be refused")
+elif case == "explicit-budget-refusal":
+    try:
+        to_markdown(data=payload, format="html", max_bytes=1024)
+    except ValueError as err:
+        assert "an explicit max_bytes is binding" in str(err), str(err)
+        detail = "outcome=explicit-budget-refusal"
+    else:
+        raise SystemExit("a 48 MiB input must meet an explicit 1024-byte budget")
+elif case == "structure-refusal":
+    try:
+        document_structure(data=payload, format="html")
+    except ValueError as err:
+        assert "input ceiling" in str(err), str(err)
+        detail = "outcome=ceiling-refusal"
+    else:
+        raise SystemExit("a 48 MiB structure input must meet the ceiling")
+elif case == "geometry-no-geometry":
+    answer = page_geometry(data=payload, format="html")
+    assert answer == [None], f"unexpected geometry answer: {answer!r}"
+    detail = "outcome=single-unit"
+else:
+    raise SystemExit(f"unknown case {case}")
+after_kib, source = _peak_kib()
+delta_kib = after_kib - before_kib
+print(
+    f"case={case} {detail} before={before_kib} after={after_kib} "
+    f"delta={delta_kib} kB source={source}"
+)
+"""
+)
+
+
+def _parse_zero_copy_report(report: str, case: str) -> tuple[int, str]:
+    """Parse the probe child's incremental ``delta`` (KiB) and RSS ``source``."""
+    found = re.search(
+        rf"^case={re.escape(case)} \S+ before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)$",
+        report,
+        re.M,
+    )
+    assert found, f"the {case} probe did not report its peak RSS:\n{report}"
+    return int(found.group(1)), found.group(2)
+
+
+class TestDataLaneIsZeroCopy:
+    """A ``data=`` call hands the caller's immutable buffer to the borrow-only
+    lanes and to the pre-engine refusals in place: the whole-buffer copy the
+    pre-fix read made unconditionally shows up as the buffer's own size in the
+    child's incremental peak RSS, which these bounds exclude.
+
+    The pdf and office lanes are deliberately absent: their readers take an
+    owned buffer, so they are where the copy legitimately happens (and the
+    conversion tests above pin that they still convert)."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "html-title",
+            "conversion-refusal",
+            "explicit-budget-refusal",
+            "structure-refusal",
+            "geometry-no-geometry",
+        ],
+        ids=[
+            "html_title-data",
+            "conversion-pre-engine-refusal",
+            "conversion-explicit-budget-refusal",
+            "structure-pre-engine-refusal",
+            "geometry-no-geometry-fast-path",
+        ],
+    )
+    def test_the_caller_buffer_is_borrowed_not_copied(self, case: str) -> None:
+        done = _run_subprocess(
+            _ZERO_COPY_CHILD, case, str(_ZERO_COPY_BUFFER_BYTES), timeout=120.0
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {case} probe died by signal:\n{report}"
+        assert done.returncode == 0, f"the {case} probe failed:\n{report}"
+
+        delta_kib, source = _parse_zero_copy_report(done.stdout, case)
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _ZERO_COPY_RSS_DELTA_CAP_KIB, (
+            f"{case} grew VmHWM by {delta_kib} KiB on a "
+            f"{_ZERO_COPY_BUFFER_BYTES // (1024 * 1024)} MiB data= buffer "
+            f"(cap {_ZERO_COPY_RSS_DELTA_CAP_KIB} KiB): the read copied the "
+            f"caller's bytes:\n{report}"
+        )
 
 
 # --- bounded sniff memory usage ----------------------------------------------

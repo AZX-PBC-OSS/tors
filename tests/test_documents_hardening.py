@@ -15,7 +15,9 @@
 - Path coercion errors from non-path values raise ``TypeError`` naming
   ``path``, while ``os.PathLike`` (including ``bytes`` ``__fspath__``) works
   identically to ``str``.
-- The ``data=`` copy runs inside ``py.detach`` so large uploads do not hold
+- The ``data=`` read copies nothing on the borrow-only lanes and the
+  pre-engine refusals; where a lane's reader needs an owned buffer (pdf,
+  office), the copy runs inside ``py.detach`` so large uploads do not hold
   the GIL across the memcpy.
 - Resource bounds on roman page-label rendering, cumulative image decode
   budgets, and two-phase metered reads guard against memory amplification; the
@@ -35,6 +37,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +47,10 @@ from tors_documents import (
     html_extract,
     html_title,
     page_geometry,
+    page_images,
     page_layout,
     page_tables,
+    page_text_chars,
     pdf_classify,
     pdf_extract,
     pdf_link_uris,
@@ -405,6 +410,48 @@ class TestDataRefusalNamesTheTypeOnly:
                 call(data=bytearray(1024 * 1024))
             assert len(str(raised.value)) < 300
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            to_markdown,
+            to_text,
+            document_structure,
+            page_geometry,
+            page_layout,
+            page_tables,
+            page_images,
+            page_text_chars,
+            html_title,
+            html_extract,
+        ],
+        ids=[
+            "to_markdown",
+            "to_text",
+            "document_structure",
+            "page_geometry",
+            "page_layout",
+            "page_tables",
+            "page_images",
+            "page_text_chars",
+            "html_title",
+            "html_extract",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "mutable", [bytearray(b"<html><body>x</body></html>"), memoryview(b"x" * 16)],
+        ids=["bytearray", "memoryview"],
+    )
+    def test_every_data_entrypoint_refuses_a_mutable_buffer(
+        self, call: Callable[..., object], mutable: object
+    ) -> None:
+        """The zero-copy borrow is sound only because `data=` is an immutable
+        `bytes`: every entrypoint keeps the strict `PyBytes` cast, so a mutable
+        `bytearray` (or a `memoryview`, which may alias one) is a `TypeError`
+        at the boundary rather than a buffer that could change under a detached
+        read."""
+        with pytest.raises(TypeError, match="data must be bytes"):
+            call(data=mutable)
+
 
 # --- a NUL in the path is a ValueError, CPython's convention ----------------
 
@@ -509,19 +556,17 @@ class TestPathCoercionNamesTheArgument:
         assert to_markdown(BytesPath()) == to_markdown(str(path))
 
 
-# --- the data= copy runs inside the detach ----------------------------------
+# --- data= calls keep the GIL responsive ------------------------------------
 
 
 _HEARTBEAT_PROBE = r"""
 import threading, time
-# 400 MB of HTML whose whole body is a <script> the engine drops by
-# construction: the OUTPUT is 5 bytes, so the GIL window measured is the
-# input side alone (the copy), not an O(output) return marshalling.
-# Under the HTML lane's 32 MiB input ceiling (the ~23x amplification bound)
-# this 400 MB upload refuses with a ValueError naming the lane ceiling —
-# caught below: the refusal happens AFTER the input copy, so the GIL window
-# measured (the detached 400 MB memcpy) is intact, and the caught-refusal
-# path also pins the ceiling end-to-end.
+# 400 MB of HTML: this lane never copies the caller's bytes (the read hands
+# the buffer on as a borrow), and the HTML lane's 32 MiB input ceiling refuses
+# it before any engine runs, so what the monitor below measures is the
+# argument marshalling plus the refusal: no GIL-held memcpy anywhere on the
+# path. The fixture's own construction is GIL-held, so the monitor starts
+# after it.
 data = b"<html><body><p>tiny</p><script>" + b"A" * (400 * 1024 * 1024) \
     + b"</script></body></html>"
 from tors_documents import to_text
@@ -544,10 +589,9 @@ outcome = "converted"
 try:
     fmt, out = to_text(data=data)
 except ValueError as exc:
-    # the lane ceiling refusal (expected at 400 MB): the input copy already
-    # ran, detached, so the heartbeat window is intact. try/finally so the
-    # monitor can never outlive the measurement (a leaked non-daemon
-    # monitor would hang the child past any deadline).
+    # the lane ceiling refusal (expected at 400 MB). try/finally so the
+    # monitor can never outlive the measurement (a leaked non-daemon monitor
+    # would hang the child past any deadline).
     outcome = f"refused: {exc}"
 finally:
     wall = time.perf_counter() - t0
@@ -564,32 +608,32 @@ print(hwm.strip())
     not Path("/proc/self/status").exists(), reason="VmHWM measurement requires Linux procfs"
 )
 def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
-    """The 400 MB ``data=`` copy runs inside ``py.detach`` so a 1 ms monitor
-    thread stays at heartbeat granularity rather than starving across the
-    memcpy. Peak RSS stays in the two-copy band (no extra copy introduced),
-    and the HTML lane's 32 MiB input ceiling still refuses after the copy."""
+    """A 400 MB ``data=`` call keeps a 1 ms monitor thread at heartbeat
+    granularity: the HTML lane borrows the caller's bytes (no GIL-held
+    copy anywhere) and its 32 MiB input ceiling refuses before any engine
+    runs. Peak RSS stays far under the two-copy band, so no copy of the
+    caller's buffer is introduced on this lane."""
     def check(report: str) -> None:
         found = re.search(r"max_gap=(\d+(?:\.\d+)?)ms", report)
         assert found, f"child did not report its max gap:\n{report}"
         max_gap_ms = float(found.group(1))
         assert "refused:" in report, (
             f"the fixture no longer refuses: a 400 MB HTML upload under None is "
-            f"over the HTML lane's 32 MiB ceiling and must refuse naming it (the "
-            f"GIL window measured below is the copy, which runs either way):\n{report}"
+            f"over the HTML lane's 32 MiB ceiling and must refuse naming it:\n{report}"
         )
         assert "html-to-markdown-rs" in report and "32.0 MiB" in report, (
             f"the refusal did not name the HTML lane's 32 MiB ceiling:\n{report}"
         )
         assert max_gap_ms < 30.0, (
             f"the GIL was held {max_gap_ms:.1f} ms through a 400 MB data= call — "
-            "the copy ran GIL-side (pre-fix measured 77.6 ms); it belongs inside "
-            "the detach"
+            "a copy of the caller's buffer ran GIL-side (pre-fix measured "
+            "77.6 ms); this lane must borrow it"
         )
 
     # Load-robust spelling (tests/loop_harness.py): pass-on-first-clean
     # over up to 3 probe runs — whole-process starvation of one run
-    # retries, while the copy leaving the detach shows in every run and
-    # still fails. The first clean run's report carries the RSS band too.
+    # retries, while a GIL-held copy shows in every run and still fails.
+    # The first clean run's report carries the RSS band too.
     report = first_clean(
         lambda: _run_or_fail(_HEARTBEAT_PROBE, timeout=180),
         check,
@@ -598,8 +642,8 @@ def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
     )
     peak = _hwm_kb(report)
     assert peak < 1_600_000, (
-        f"peak RSS grew to {peak} kB — a third copy appeared (the fix moves "
-        "the existing one, it must not add one):\n{report}"
+        f"peak RSS grew to {peak} kB — a copy of the caller's buffer appeared "
+        f"on a lane that must borrow it:\n{report}"
     )
 
 
@@ -816,8 +860,8 @@ class TestBoundedRead:
 
     def test_data_lane_html_over_the_default_refuses_post_read(self, tmp_path):
         # data= bytes are already resident (no read to bound), so the HTML
-        # lane's ceiling must ALSO run as the core's post-read check on the
-        # copy: a 34 MiB HTML buffer under None refuses, never converts.
+        # lane's ceiling must ALSO run as the core's post-read check over the
+        # borrowed bytes: a 34 MiB HTML buffer under None refuses, never converts.
         p = tmp_path / "payload.html"
         with open(p, "wb") as f:
             f.write(b"<!doctype html><html><body>\n<h1>t</h1>\n")

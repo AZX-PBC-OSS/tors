@@ -381,8 +381,8 @@ def html_extract(
     bounds the title's codepoints (a positive int); ``max_bytes`` binds
     before any read or copy, and with ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes: a ``path=`` read is refused
-    pre-read, while a ``data=`` call copies first and refuses before the
-    scan or the conversion. Runs GIL-free."""
+    pre-read, while a ``data=`` call refuses before the scan or the
+    conversion, without copying the caller's bytes. Runs GIL-free."""
     return _native_html_extract(
         _coerce_path(path),
         data=data,

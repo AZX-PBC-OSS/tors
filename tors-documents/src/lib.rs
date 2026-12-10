@@ -67,6 +67,7 @@
 //! every function here: the O(output) string marshalling, plus
 //! `to_markdown`/`to_text`'s two-string tuple.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1365,7 +1366,7 @@ pub fn page_geometry(
         let (bytes, hint) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_geometry(
+        documents_impl::page_geometry_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -1740,7 +1741,7 @@ pub fn page_layout(
         let (bytes, hint) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_layout(
+        documents_impl::page_layout_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2270,7 +2271,7 @@ pub fn page_tables(
         let (bytes, hint) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_tables(
+        documents_impl::page_tables_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2768,7 +2769,7 @@ pub fn page_images(
         let (bytes, hint) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_images(
+        documents_impl::page_images_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2961,7 +2962,7 @@ pub fn page_text_chars(
         let (bytes, hint) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_text_chars(
+        documents_impl::page_text_chars_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -4030,7 +4031,7 @@ pub fn document_structure(
         let (bytes, hint) = source
             .into_structure_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::document_structure(
+        documents_impl::document_structure_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -6080,7 +6081,8 @@ pub fn pdf_link_uris(
 /// read forever: the ceiling ran only in the core, only after the
 /// read). `None` (the default) keeps the default-ceiling doctrine
 /// exactly as before: the measured 32 MiB, enforced during the path read
-/// and after the data copy, on the lanes that amplify input into resident
+/// and, on the data lane, over the caller's resident bytes, on the lanes that
+/// amplify input into resident
 /// memory: anydoc
 /// (~36x on benign csv shapes but ~146x worst case on adversarial ones (a
 /// 24 MiB many-short-cells csv peaked at 3.4 GiB, stable across sizes,
@@ -6209,7 +6211,7 @@ pub fn to_markdown(
         max_bytes,
         exclude_tags,
         "to_markdown",
-        documents_impl::to_markdown_with,
+        documents_impl::to_markdown_with_cow,
     )
 }
 
@@ -6266,17 +6268,19 @@ pub fn to_text(
         max_bytes,
         exclude_tags,
         "to_text",
-        documents_impl::to_text_with,
+        documents_impl::to_text_with_cow,
     )
 }
 
 /// The core conversion entry points `convert` routes between: the exact
-/// signature `tors-core`'s `to_markdown` and `to_text` share (named for
-/// the clippy `type_complexity` lint; one alias, both functions). The core
-/// is bytes-in: the name hint is the `path=` the payload read, the `data=`
-/// entry passing none (see [`Source`]).
-type CoreConvert = for<'a> fn(
-    Vec<u8>,
+/// signature `tors-core`'s borrowing `_cow` twins share (named for the
+/// clippy `type_complexity` lint; one alias, both functions). The core is bytes-in: the name hint is the `path=` the
+/// payload read, the `data=` entry passing none (see [`Source`]). The
+/// bytes are a [`Cow`] so a `data=` call's borrow reaches the core without
+/// a copy; the lifetime is the caller's buffer, independent of
+/// `ConvertOptions`' own.
+type CoreConvert = for<'a, 'bytes> fn(
+    Cow<'bytes, [u8]>,
     Option<&str>,
     Option<&str>,
     Backend,
@@ -6405,13 +6409,14 @@ fn convert(
 /// (a positive int: `0` and negatives are refused, not silently empty).
 ///
 /// `max_bytes` is binding on every lane before a byte is read (path) or
-/// copied (data); with `None`, the `path=` read is bounded by the HTML
+/// handed to the scan (data: the caller's `bytes` are borrowed, never
+/// copied); with `None`, the `path=` read is bounded by the HTML
 /// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
-/// holds) is scanned as given. Apart from the input copy/decode, the
-/// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
-/// for the decode policy above), and the context stack tracking open
-/// `<template>`, foreign-content, and HTML-in-foreign frames before the
-/// early exit, temporary
+/// holds) is scanned as given. Apart from that decode window (valid UTF-8 is
+/// scanned in place), the bounded feed chunk (an 8 KiB slice, at most 5×
+/// grown by the `&`-escape for the decode policy above), and the context
+/// stack tracking open `<template>`, foreign-content, and HTML-in-foreign
+/// frames before the early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///
@@ -6543,13 +6548,14 @@ fn text_preview_repr(text: &str) -> String {
 ///
 /// `max_title_chars` bounds the title's codepoints (a positive int: `0` and
 /// negatives are refused, not silently empty); the markdown is unbounded by
-/// it. An explicit `max_bytes` binds before a byte is read (path) or copied
-/// (data). Under `None` the conversion lane's 32 MiB default ceiling applies
+/// it. An explicit `max_bytes` binds before a byte is read (path) or before
+/// an engine sees the `data=` bytes. Under `None` the conversion lane's
+/// 32 MiB default ceiling applies
 /// on both lanes: a `path=` read is refused pre-read at the provisional
-/// ceiling, while a `data=` call copies the caller's bytes first and is
-/// refused before the title scan or the conversion (the same ordering
-/// `to_markdown(data=...)` has). `data=` is strict `bytes`, the shared
-/// source-spine convention.
+/// ceiling, while a `data=` call is refused before the title scan or the
+/// conversion (the same ordering `to_markdown(data=...)` has), and the
+/// caller's `bytes` are borrowed rather than copied. `data=` is strict
+/// `bytes`, the shared source-spine convention.
 ///
 /// GIL model: the whole argument marshalling under the GIL (`parse_source`,
 /// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`), the
@@ -6578,7 +6584,7 @@ pub fn html_extract(
         let (bytes, _) = source
             .into_input(max_bytes, Some("html"), Backend::Auto)
             .map_err(input_document_error)?;
-        documents_impl::html_extract(
+        documents_impl::html_extract_cow(
             bytes,
             max_title_chars,
             documents_impl::ConvertOptions {
@@ -6693,14 +6699,20 @@ fn parse_path(path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
 /// precedent, the same argument restated: the buffer is immutable
 /// (nothing can mutate a `bytes` object GIL-free), and CPython holds the
 /// caller's argument reference for the whole call, so the slice outlives
-/// the detached pass that reads it. The one copy (`to_vec`) runs inside
-/// the detach, where it belongs: measured, a 400 MB `data=`
-/// call held the GIL ~78 ms when the copy ran parse-side: a 1 GiB
-/// upload is a 1 GiB GIL-held interpreter stall that way, and pure
-/// memory bandwidth inside the detach. Do not extend this pattern to a
-/// mutable buffer (bytearray/memoryview): the immutability is the whole
-/// safety argument, which is why `parse_source` refuses those on the
-/// spot (strict `bytes`) and must keep refusing them.
+/// the detached pass that reads it. Nothing is copied at this seam: the
+/// read hands on a [`Cow::Borrowed`] slice, and only the engines whose
+/// readers demand an owned `Vec<u8>` (`pdf_oxide`, `office_oxide`) take a
+/// copy, after all pre-engine route, refusal, and ceiling checks have passed.
+///
+/// Where that copy does run it stays inside the detach, and the placement is
+/// measured rather than assumed: with the copy parse-side (GIL held) a 400 MB
+/// `data=` call starved a 1 ms monitor for ~78 ms, so a 1 GiB upload was a
+/// 1 GiB interpreter stall. Borrow-only lanes skip the copy entirely instead
+/// of merely rescheduling it.
+///
+/// Do not extend this pattern to a mutable buffer (bytearray/memoryview): the
+/// immutability is the whole safety argument, which is why `parse_source`
+/// refuses those on the spot (strict `bytes`) and must keep refusing them.
 ///
 /// `into_input` also yields the name hint the extension fallback of
 /// format resolution consults: the path, when there was one; a `data=`
@@ -6913,7 +6925,7 @@ fn name_decides_probe(format: Option<&str>) -> bool {
     )
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
     /// The bytes alone: the PDF family's entry (no name to consult:
     /// those functions are PDF-only by construction). `max_bytes` is the
     /// caller's explicit budget, binding pre-read on this family exactly
@@ -6930,9 +6942,13 @@ impl Source<'_> {
     fn into_bytes(self, max_bytes: Option<usize>) -> Result<Vec<u8>, InputError> {
         // The PDF-only calls have no format/backend to sniff by; a real PDF
         // resolves to the unmetered lane and gets the MAX_INPUT_READ fallback,
-        // which is the correct ceiling for them.
+        // which is the correct ceiling for them. They are the one family that
+        // always needs the owned buffer (every one of them hands the bytes to
+        // `pdf_impl`), so this is where the zero-copy borrow ends by design.
+        // `pdf_impl` gains no `_cow` entrypoints: its readers take `Vec<u8>`
+        // too, and a second borrowing surface there would only move the copy.
         self.into_input(max_bytes, None, Backend::Auto)
-            .map(|(b, _)| b)
+            .map(|(b, _)| b.into_owned())
     }
 
     /// The bytes and the name hint: the convert spine's entry (the
@@ -6957,7 +6973,7 @@ impl Source<'_> {
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
+    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Conversion, None)
     }
 
@@ -6991,7 +7007,7 @@ impl Source<'_> {
         format: Option<&str>,
         backend: Backend,
         probed: Option<ProbedFile>,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
+    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Geometry, probed)
     }
 
@@ -7018,7 +7034,7 @@ impl Source<'_> {
         format: Option<&str>,
         backend: Backend,
         probed: Option<ProbedFile>,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
+    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Structure, probed)
     }
 
@@ -7028,6 +7044,11 @@ impl Source<'_> {
     /// kept handle: where present the input is neither re-opened nor
     /// re-stat'd, and the read continues from the probe's offset; the
     /// `data=` lane never carries one (its bytes are resident).
+    ///
+    /// A `path=` read returns an owned buffer; a no-read door returns an empty
+    /// borrow. The `data=` lane borrows the caller's `PyBytes` until either
+    /// [`Source::into_bytes`] or a core `pdf_oxide`/`office_oxide` leg needs
+    /// an owned buffer.
     fn read_input_with_probed(
         self,
         max_bytes: Option<usize>,
@@ -7035,7 +7056,7 @@ impl Source<'_> {
         backend: Backend,
         spine: Spine,
         probed: Option<ProbedFile>,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
+    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
         match self {
             Source::Path(path) => {
                 // parse_path already validated the Unicode, so the hint is
@@ -7081,7 +7102,7 @@ impl Source<'_> {
                     && !meta.is_dir()
                     && format.is_some_and(documents_impl::is_no_geometry_format)
                 {
-                    return Ok((Vec::new(), hint_name));
+                    return Ok((Cow::Borrowed(&[]), hint_name));
                 }
 
                 // The stat is no longer the authority on how much to read: a
@@ -7103,20 +7124,33 @@ impl Source<'_> {
                     // 32 MiB was what was hit.
                     return Err(over_ceiling_refusal(max_bytes, used_ceiling));
                 }
-                Ok((bytes, hint_name))
+                Ok((Cow::Owned(bytes), hint_name))
             }
             Source::Data(bytes) => {
                 // The data lane's twin gate: the budget refuses before the
-                // copy (the bytes are already resident: the caller's own
-                // memory, but the parse it would feed is not free). No new
-                // backstop: resident bytes cannot grow past themselves.
+                // core sees a byte (the bytes are already resident: the
+                // caller's own memory, but the parse they would feed is not
+                // free). No new backstop: resident bytes cannot grow past
+                // themselves.
                 refuse_over_ceiling(max_bytes, None, bytes.len() as u64)?;
-                // The one copy, inside the detach (the enum's docs). The
-                // caller's bytes stay WHOLE even under a zero budget: the
+                // The geometry spine's no-read door, the `path=` arm's twin:
+                // an explicit format name that settles the row as
+                // no-geometry answers `[None]` without any engine seeing the
+                // caller's bytes. The ceiling gate above still runs first, so
+                // an over-budget `data=` call refuses before it can learn the
+                // row needed nothing. (The `path=` arm guards the door on
+                // `!meta.is_dir()`: a resident buffer is never a directory, so
+                // the EISDIR refusal that guard protects cannot exist here.)
+                if spine == Spine::Geometry
+                    && format.is_some_and(documents_impl::is_no_geometry_format)
+                {
+                    return Ok((Cow::Borrowed(&[]), None));
+                }
+                // The caller's bytes stay WHOLE even under a zero budget: the
                 // core's resolve reads them (the zero VALUE refusal is
                 // sequenced after resolve/capability/password-kind in the
                 // core, and resolve is the step that needs the truth).
-                Ok((bytes.to_vec(), None))
+                Ok((Cow::Borrowed(bytes), None))
             }
         }
     }
@@ -7278,8 +7312,9 @@ fn refuse_non_regular(
 
 /// The explicit-budget pre-gate: `Some(limit)` with the input over it is
 /// the same ceiling `ValueError` the engine lanes raise, fired before
-/// the read (path) or the copy (data): same class, same two rendered
-/// sizes. Where the core's message names the engine lane (knowable only
+/// the read (path) or before any engine sees the bytes (data): same class,
+/// same two rendered sizes. Where the core's message names the engine lane
+/// (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
 /// core's post-read check on the anydoc/oxide/HTML/msg lanes. `None` never
@@ -7461,8 +7496,8 @@ fn pdf_lane_error(err: PdfLaneError) -> PyErr {
 /// probed). Strict `bytes`, matching the typed surface's
 /// signature: `bytearray`/`memoryview` callers pass `bytes(data)`, the
 /// copy they are paying anyway. A `data=` call borrows the buffer here
-/// (see [`Source`]'s docs for the soundness argument); the copy runs
-/// inside the detach.
+/// (see [`Source`]'s docs for the soundness argument); any engine-required
+/// copy runs inside the detach.
 fn parse_source<'a>(
     path: Option<&'a Bound<'_, PyAny>>,
     data: Option<&'a Bound<'_, PyAny>>,

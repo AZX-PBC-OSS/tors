@@ -10117,11 +10117,14 @@ under the GIL before any work runs). A `data=` call has no file name, so format
 resolution rests on `format=` and the content markers alone.
 
 **GIL model, every function in this section**: argument marshalling
-(validation) happens under the GIL; the one O(n) bytes copy a `data=` call
-pays rides inside the authoritative read's detach with the rest of the pass
-(a 400 MB `data=` call's max heartbeat gap is ~1.1 ms under a 1 ms ping,
-where a GIL-side copy starved
-the same ping for ~78 ms), and the whole native pass (file read when
+(validation) happens under the GIL; a `data=` call's bytes are borrowed from
+the caller's immutable `bytes` object, so the borrow-only lanes (HTML,
+anydoc, `.msg`, the no-geometry rows) and every pre-engine refusal read that
+memory in place, while the two engines whose readers require an owned buffer
+(pdf_oxide, office_oxide) copy it — inside the authoritative read's detach,
+where the rest of the pass runs (a 400 MB `data=` copy there leaves a 1 ms
+monitor thread at heartbeat granularity, max gap ~1.1 ms, where a GIL-side
+copy starved the same ping for ~78 ms); the whole native pass (file read when
 `path=`, format sniff, engine conversion, and for `to_text` the markdown
 strip) runs inside `py.detach` — the capability-probing surfaces
 (`page_geometry`, `page_layout`, `page_tables`, `page_images`,
@@ -10269,8 +10272,8 @@ on a PDF has no unlock and refuses encrypted documents outright.
 `max_bytes=` is the input ceiling, and its contract has two halves. An explicit
 `max_bytes` binds every engine lane, pdf and HTML included, and is enforced
 before any work runs: the file's size at open (a `path=` call never reads an
-over-budget byte), the buffer's length on entry (a `data=` call never copies
-one). `max_bytes=None` (the default) is the two-phase doctrine: the read is
+over-budget byte), the buffer's length on entry (a `data=` call is refused
+before any engine sees one of its bytes). `max_bytes=None` (the default) is the two-phase doctrine: the read is
 bounded from the start, a prefix sniff picks the lane, and then the metered
 lanes — the ones that hold or amplify input in resident memory: anydoc,
 office_oxide, HTML (~23x input; the HTML converter holds the whole input and
@@ -10483,7 +10486,8 @@ survives the call, and the parser stops feeding at the
 chunk boundary after the title closes. Valid UTF-8 is scanned in place; a
 document the selected tier must transcode is decoded in an 8 KiB window as
 the scan consumes it, so a title in the head never transcodes the body.
-Apart from the input copy, that decode window, the bounded feed chunk (an
+Apart from the CALLER's buffer (read in place for valid UTF-8, never copied),
+that decode window, the bounded feed chunk (an
 8 KiB slice, at most 5× grown by the
 `&`-escape that holds the title's character references for the one decode
 below), and one small context-stack frame per open `<template>`,
@@ -10516,8 +10520,8 @@ One known limitation: the streaming zero-DOM tokenizer sink
 token inside a `<select>` becomes the document's title where a browser
 drops it.
 
-`max_bytes=` is the input budget, checked before the read (`path=`) or
-copy (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
+`max_bytes=` is the input budget, checked before the read (`path=`) or before
+any engine sees the bytes (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
 INPUT SIZE, not the engine's peak RSS: the parse itself is early-exit and
 zero-DOM, but the ceiling is a byte cap on what is handed in, not on what
 an engine might inflate it to. Under `None`, a `path=` read is bounded by
@@ -10573,7 +10577,7 @@ conversion's peak RSS (the HTML lane holds input and output at once, ~23x
 input measured — budget the worker for the amplification, the ceiling for
 the upload). Under `None`, the conversion lane's 32 MiB default ceiling
 applies on both spellings: a `path=` read refuses pre-read; an over-ceiling
-`data=` call refuses before the scan, after its copy.
+`data=` call refuses before the scan, without copying the caller's bytes.
 
 ```python
 import tors.documents

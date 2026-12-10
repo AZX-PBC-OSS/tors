@@ -336,7 +336,7 @@ pub struct Converted {
 
 /// One fused HTML extraction: the document's own title (`None` when it has
 /// none) and its boilerplate-stripped GFM markdown, both taken from one
-/// read of one byte vector (see [`html_extract`]).
+/// read of one byte buffer (see [`html_extract`]).
 #[derive(Debug)]
 pub struct HtmlExtracted {
     pub title: Option<String>,
@@ -836,6 +836,33 @@ pub fn to_markdown_with<'a>(
     pages: Option<Vec<usize>>,
     options: ConvertOptions<'a>,
 ) -> Result<Converted, DocumentError> {
+    to_markdown_with_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`to_markdown_with`], borrowing the caller's buffer instead of taking
+/// ownership of it: the binding layer's entry, so a `data=` call hands the
+/// caller's `PyBytes` through as [`Cow::Borrowed`]. Every borrow-only lane
+/// (anydoc, HTML, `.msg`) and every pre-engine refusal reads that memory
+/// directly; only the two engines whose readers require an owned buffer
+/// (`pdf_oxide`, `office_oxide`) call [`Cow::into_owned`], after all route,
+/// refusal, and ceiling checks have passed. `tors-documents` is its production
+/// caller, hence the hidden surface.
+#[doc(hidden)]
+pub fn to_markdown_with_cow<'a>(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: ConvertOptions<'a>,
+) -> Result<Converted, DocumentError> {
     let (format, rendered) = convert(bytes, name_hint, format, backend, pages, &options)?;
     Ok(Converted {
         format,
@@ -868,6 +895,27 @@ pub fn to_text(
 /// [`to_text`] with the caller-tuned knobs (password, input ceiling, HTML exclusions).
 pub fn to_text_with<'a>(
     bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: ConvertOptions<'a>,
+) -> Result<Converted, DocumentError> {
+    to_text_with_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`to_text_with`], borrowing the caller's buffer: [`to_markdown_with_cow`]'s
+/// contract, for the plain-text lane.
+#[doc(hidden)]
+pub fn to_text_with_cow<'a>(
+    bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
@@ -1027,8 +1075,11 @@ fn enforce_msg_sniffing_ceiling(
 /// The shared spine of both public functions: resolve, route, convert. The
 /// bytes are already in hand: the payload read the `path=` (or took the
 /// caller's `data=`) before calling here, so no IO happens in this seam.
+/// They arrive as a [`Cow`] because none of `route`'s work needs to own
+/// them: only [`render`]'s two engine legs that require an owned buffer
+/// take the copy.
 fn convert(
-    bytes: Vec<u8>,
+    bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
@@ -1140,21 +1191,25 @@ fn route(
 }
 
 /// Render the bytes on the routed engine: the one engine match in
-/// [`convert`].
+/// [`convert`]. The two engines whose readers take an owned buffer
+/// (`pdf_oxide`'s page loader and `office_oxide`'s `from_reader`) call
+/// [`Cow::into_owned`]; every other lane reads the caller's bytes in place.
 fn render(
     engine: Engine,
-    bytes: Vec<u8>,
+    bytes: Cow<'_, [u8]>,
     kind: Kind,
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Rendered, DocumentError> {
     match engine {
-        Engine::PdfOxide => pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password)
-            .map(|markdown| Rendered::Whole {
-                markdown,
-                unescape_entities: false,
-            })
-            .map_err(pages_error),
+        Engine::PdfOxide => {
+            pdf_impl::markdown_pages(bytes.into_owned(), pages.as_deref(), options.password)
+                .map(|markdown| Rendered::Whole {
+                    markdown,
+                    unescape_entities: false,
+                })
+                .map_err(pages_error)
+        }
         Engine::OfficeOxide => office_markdown(bytes, kind).map(|markdown| Rendered::Whole {
             markdown,
             unescape_entities: false,
@@ -2969,18 +3024,6 @@ fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> Bounde
     }
 }
 
-/// The `backend="oxide"` office conversion: office_oxide's unified reader.
-/// Its `from_reader` takes the format explicitly, and anydoc's Excel kind
-/// covers both the xlsx family and legacy xls, so the shared container
-/// check ([`is_ole_container`]: the same one the reported name and sniff
-/// use) decides that one: the OLE signature is legacy, anything else (a
-/// ZIP local-file header) is OOXML. Takes the bytes owned: the container
-/// check borrows them, then they move into the `Cursor` whole: zero
-/// copies (convert() already owns the Vec; `from_reader`'s `Read + Seek +
-/// 'static` bound demands ownership of the reader, not a second copy of
-/// the bytes). Before any of that, the decompression audit
-/// ([`audit_oxide_container`]): office_oxide's own package-wide account is
-/// 2 GiB, so the seam's stricter 512 MiB total across parts is refused here.
 /// Maximum empty columns in an XLSX worksheet left uncompacted on
 /// `backend="oxide"`. Normal spreadsheets with a handful of leading or visual
 /// spacer columns keep their exact layout without cloning, while sparse sheets
@@ -3047,7 +3090,11 @@ fn compact_sparse_xlsx_columns(doc: &mut office_oxide::xlsx::XlsxDocument) {
     }
 }
 
-fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> {
+/// Render the bytes on the office_oxide lane ([`render`]'s office arm and
+/// [`office_geometry`]'s single parse). The container audit is a refusal, so
+/// it runs on the borrowed bytes first; only the engine's `from_reader`
+/// bound forces the one copy.
+fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentError> {
     audit_oxide_container(&bytes)?;
     let format = match kind {
         Kind::Docx => office_oxide::DocumentFormat::Docx,
@@ -3069,7 +3116,7 @@ fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> 
             ));
         }
     };
-    let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+    let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
     if let Some(xlsx) = doc.as_xlsx()
         && xlsx_has_sparse_empty_columns(xlsx)
@@ -3110,6 +3157,21 @@ pub fn page_geometry(
     backend: Backend,
     options: &ConvertOptions,
 ) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+    page_geometry_cow(Cow::Owned(bytes), name_hint, format, backend, options)
+}
+
+/// [`page_geometry`], borrowing the caller's buffer: the geometry surfaces'
+/// binding entry, with [`to_markdown_with_cow`]'s copy contract. Only the
+/// office leg needs an owned container; the PDF leg's reader does too, and
+/// the no-geometry row answers without touching the bytes.
+#[doc(hidden)]
+pub fn page_geometry_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &ConvertOptions,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     if options.password.is_some() && kind != Kind::Pdf {
@@ -3129,7 +3191,8 @@ pub fn page_geometry(
             Ok(vec![None])
         }
         Some(Engine::PdfOxide) => {
-            let entries = pdf_impl::page_geometry(bytes, options.password).map_err(pdf_error)?;
+            let entries =
+                pdf_impl::page_geometry(bytes.into_owned(), options.password).map_err(pdf_error)?;
             Ok(entries
                 .into_iter()
                 .map(|entry| entry.map(PageGeometry::from_page_box))
@@ -3169,10 +3232,13 @@ pub fn page_geometry(
 /// conversion lane, and the parse's typed errors (an encrypted-OOXML CFB
 /// container named as such, a missing part) are the whole call's
 /// `ValueError`s, never `None`/`[]`.
-fn office_geometry(bytes: Vec<u8>, kind: Kind) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+fn office_geometry(
+    bytes: Cow<'_, [u8]>,
+    kind: Kind,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
     audit_oxide_container(&bytes)?;
-    // The Excel kind's container decision, taken while the bytes are
-    // still owned (the parse below moves them): the OLE signature is
+    // The Excel kind's container decision, taken on the borrowed bytes (the
+    // parse below takes the one copy): the OLE signature is
     // legacy xls, a ZIP package is xlsx — the same check the reported
     // name and the conversion lane's engine choice make.
     let legacy_xls = kind == Kind::Excel && is_ole_container(&bytes);
@@ -3192,7 +3258,7 @@ fn office_geometry(bytes: Vec<u8>, kind: Kind) -> Result<Vec<Option<PageGeometry
             return Err(Convert("office_oxide: unreachable kind".into()));
         }
     };
-    let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+    let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
     match kind {
         // DOCX: the declared bit AND the size from the RAW sections
@@ -3366,6 +3432,27 @@ pub fn page_layout(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
+    page_layout_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_layout`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_layout_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3416,10 +3503,13 @@ pub fn page_layout(
                 images: Vec::new(),
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_layout(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_layout(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             // The office leg parses the container into resident memory (the
             // same amplification class the conversion lane meters): the
@@ -3499,6 +3589,27 @@ pub fn page_tables(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageTablesData>, DocumentError> {
+    page_tables_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_tables`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_tables_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageTablesData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3542,10 +3653,13 @@ pub fn page_tables(
                 tables_refused: false,
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_tables(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_tables(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             // The office leg parses the container into resident memory (the
             // same amplification class the conversion lane meters): the
@@ -3621,6 +3735,35 @@ pub fn page_images(
     decode: pdf_impl::ImageDecode,
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<pdf_impl::PageImagesData>, DocumentError> {
+    page_images_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+        decode,
+        max_image_bytes,
+    )
+}
+
+/// [`page_images`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public page_images surface parameters"
+)]
+pub fn page_images_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    decode: pdf_impl::ImageDecode,
+    max_image_bytes: Option<u64>,
+) -> Result<Vec<pdf_impl::PageImagesData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3656,7 +3799,7 @@ pub fn page_images(
             }])
         }
         Some(Engine::PdfOxide) => pdf_impl::page_images(
-            bytes,
+            bytes.into_owned(),
             pages.as_deref(),
             options.password,
             format_name,
@@ -3721,6 +3864,27 @@ pub fn page_text_chars(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageCharsData>, DocumentError> {
+    page_text_chars_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_text_chars`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_text_chars_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageCharsData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     let format_name = resolved_name(kind, &bytes);
@@ -3749,10 +3913,13 @@ pub fn page_text_chars(
                 chars: Vec::new(),
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_text_chars(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_text_chars(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
@@ -4810,6 +4977,21 @@ pub fn document_structure(
     backend: Backend,
     options: &StructureOptions,
 ) -> Result<StructureReport, DocumentError> {
+    document_structure_cow(Cow::Owned(bytes), name_hint, format, backend, options)
+}
+
+/// [`document_structure`], borrowing the caller's buffer: the structure
+/// surface's binding entry, with [`to_markdown_with_cow`]'s copy contract.
+/// Only the office leg (`Docx`/`Xlsx`) needs an owned container; the HTML
+/// and `.msg` legs read the caller's bytes in place.
+#[doc(hidden)]
+pub fn document_structure_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &StructureOptions,
+) -> Result<StructureReport, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = structure_engine(kind, backend, &bytes)?;
     if options.max_bytes.is_some_and(|limit| limit == 0) {
@@ -4847,7 +5029,7 @@ pub fn document_structure(
                     ));
                 }
             };
-            let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+            let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
                 .map_err(|e| Convert(format!("office_oxide: {e}")))?;
             match kind {
                 Kind::Docx => {
@@ -6860,6 +7042,18 @@ fn decoding_for<'a>(encoding: &'static Encoding, body: &'a [u8]) -> HtmlDecoding
 /// it as a positive int; `Some(0)` degenerates to `None`).
 pub fn html_extract(
     bytes: Vec<u8>,
+    max_title_chars: Option<usize>,
+    options: ConvertOptions<'_>,
+) -> Result<HtmlExtracted, DocumentError> {
+    html_extract_cow(Cow::Owned(bytes), max_title_chars, options)
+}
+
+/// [`html_extract`], borrowing the caller's buffer: the fused HTML pass's
+/// binding entry. The HTML lane reads the caller's bytes in place (the
+/// decoded text may borrow them), so a `data=` call copies nothing.
+#[doc(hidden)]
+pub fn html_extract_cow(
+    bytes: Cow<'_, [u8]>,
     max_title_chars: Option<usize>,
     options: ConvertOptions<'_>,
 ) -> Result<HtmlExtracted, DocumentError> {
@@ -16838,5 +17032,445 @@ mod tests {
             .output;
         assert!(dense_md.contains("| H1 |  | H3 |"), "{dense_md:?}");
         assert!(dense_md.contains("| a |  | c |"), "{dense_md:?}");
+    }
+    // --- the borrowing entrypoints: every surface answers from a caller
+    // --- buffer it borrows, so the binding layer can hand a `data=` call's
+    // --- `PyBytes` straight through instead of copying it first. The
+    // --- assertions are absolute rather than a differential against the
+    // --- `Vec<u8>` twins: under the mandated one-line delegation every twin
+    // --- IS its `_cow` sibling plus `Cow::Owned`, so a Vec-vs-Cow comparison
+    // --- could never fail. `both_spellings` holds the two `Cow` arms to the
+    // --- same answer, and each test pins what its surface promises. The
+    // --- binding's Python VmHWM tests own the allocation half.
+
+    /// One `_cow` entrypoint's answer, normalized so both spellings are
+    /// comparable: errors by their rendered message (the text the binding
+    /// layer raises, so a refusal-path divergence is visible too),
+    /// successes by value.
+    type Answer<T> = Result<T, String>;
+
+    fn rendered<T>(answer: Result<T, DocumentError>) -> Answer<T> {
+        answer.map_err(|err| err.to_string())
+    }
+
+    /// Run `probe` with a borrowed and with an owned buffer over the same
+    /// bytes and return the answer: both ownership spellings must agree.
+    fn both_spellings<T: PartialEq + std::fmt::Debug>(
+        bytes: &[u8],
+        probe: impl Fn(Cow<'_, [u8]>) -> T,
+    ) -> T {
+        let borrowed = probe(Cow::Borrowed(bytes));
+        let owned = probe(Cow::Owned(bytes.to_vec()));
+        assert_eq!(borrowed, owned, "Cow::Borrowed and Cow::Owned diverged");
+        borrowed
+    }
+
+    #[test]
+    fn conversion_cow_entrypoints_render_the_caller_buffer_in_place() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let docx = write_docx_bytes();
+        let pdf = two_page_pdf("first page", "second page");
+        // The conversion pair takes its knobs by value, so a factory keeps the
+        // closure captures copyable.
+        let knobs = || ConvertOptions::default();
+
+        // The conversion pair. The borrow-only HTML lane must render the real
+        // body from the caller's bytes; the lanes whose readers need an owned
+        // buffer (office, PDF) must convert identically; `to_text` must
+        // normalize the same way.
+        let (format_name, markdown) = both_spellings(&html, |cow| {
+            rendered(to_markdown_with_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                knobs(),
+            ))
+            .map(|converted| (converted.format, converted.output))
+        })
+        .expect("the HTML lane converts borrowed bytes");
+        assert_eq!(format_name, "html");
+        assert!(
+            markdown.contains("Real Heading"),
+            "lost the body: {markdown:?}"
+        );
+        assert!(
+            !markdown.contains("tracking junk"),
+            "leaked script text: {markdown:?}"
+        );
+
+        // Auto exercises anydoc's borrow-only reader; Oxide exercises the
+        // office reader that must materialize the borrowed container.
+        for backend in [Backend::Auto, Backend::Oxide] {
+            let (format_name, markdown) = both_spellings(&docx, |cow| {
+                rendered(to_markdown_with_cow(
+                    cow,
+                    None,
+                    Some("docx"),
+                    backend,
+                    None,
+                    knobs(),
+                ))
+                .map(|converted| (converted.format, converted.output))
+            })
+            .unwrap_or_else(|err| panic!("{backend:?} DOCX lane refused borrowed bytes: {err}"));
+            assert_eq!(format_name, "docx");
+            assert!(markdown.contains("Torque figures"), "{markdown:?}");
+        }
+
+        let (format_name, markdown) = both_spellings(&pdf, |cow| {
+            rendered(to_markdown_with_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                Some(vec![1]),
+                knobs(),
+            ))
+            .map(|converted| (converted.format, converted.output))
+        })
+        .expect("the PDF lane converts borrowed bytes");
+        assert_eq!(format_name, "pdf");
+        assert!(markdown.contains("second page"), "{markdown:?}");
+        assert!(!markdown.contains("first page"), "{markdown:?}");
+
+        let text = both_spellings(&html, |cow| {
+            rendered(to_text_with_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                knobs(),
+            ))
+            .map(|converted| converted.output)
+        })
+        .expect("the text lane converts borrowed bytes");
+        assert!(text.contains("Real Heading"), "{text:?}");
+    }
+
+    /// The refusals that fire before any engine runs must fire identically
+    /// from a borrowed buffer, with their own typed messages.
+    #[test]
+    fn conversion_cow_refusals_fire_with_their_own_messages() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        for (label, format, pages, password, max_bytes, expected) in [
+            (
+                "unknown format",
+                Some("nope"),
+                None,
+                None,
+                None,
+                "unknown format name",
+            ),
+            (
+                "pages on a non-PDF",
+                Some("html"),
+                Some(vec![0]),
+                None,
+                None,
+                "pages= applies to PDF documents only",
+            ),
+            (
+                "password on a non-PDF",
+                Some("html"),
+                None,
+                Some("pw"),
+                None,
+                "password= applies to PDF documents only",
+            ),
+            (
+                "zero budget",
+                Some("html"),
+                None,
+                None,
+                Some(0),
+                "max_bytes must be positive",
+            ),
+        ] {
+            let error = both_spellings(&html, |cow| {
+                rendered(to_markdown_with_cow(
+                    cow,
+                    None,
+                    format,
+                    Backend::Auto,
+                    pages.clone(),
+                    ConvertOptions {
+                        password,
+                        max_bytes,
+                        exclude_tags: None,
+                    },
+                ))
+                .err()
+            })
+            .unwrap_or_else(|| panic!("{label} must be refused, not converted"));
+            assert!(
+                error.contains(expected),
+                "{label} answered {error:?}, not {expected:?}"
+            );
+        }
+    }
+
+    /// The geometry surfaces' no-geometry row is the answer the binding's
+    /// `data=` no-read door relies on: an explicit no-geometry `format=` must
+    /// produce the single-flow unit from ZERO bytes, because that door hands
+    /// the core an empty slice rather than the caller's buffer.
+    #[test]
+    fn geometry_cow_entrypoints_answer_no_geometry_rows_from_zero_bytes() {
+        let options = ConvertOptions::default();
+        let empty: &[u8] = &[];
+        let geometry = both_spellings(empty, |cow| {
+            rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                &options,
+            ))
+        })
+        .expect("the no-geometry row answers without any bytes");
+        assert_eq!(geometry, vec![None], "one unit, no geometry");
+        let layout = both_spellings(empty, |cow| {
+            rendered(page_layout_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+        })
+        .unwrap_or_else(|err| panic!("page_layout refused the no-read door: {err}"));
+        assert_eq!(layout.len(), 1, "page_layout: one single-flow unit");
+        assert_eq!(layout[0].format, "html", "page_layout");
+        assert!(layout[0].geometry.is_none(), "page_layout: no geometry");
+        for (label, answered) in [
+            (
+                "page_tables",
+                both_spellings(empty, |cow| {
+                    rendered(page_tables_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+            (
+                "page_images",
+                both_spellings(empty, |cow| {
+                    rendered(page_images_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                        pdf_impl::ImageDecode::None,
+                        None,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+            (
+                "page_text_chars",
+                both_spellings(empty, |cow| {
+                    rendered(page_text_chars_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+        ] {
+            assert_eq!(answered, Ok(1), "{label}: one single-flow unit");
+        }
+    }
+
+    /// The PDF legs of all five geometry surfaces, from a borrowed buffer:
+    /// the readers require an owned `Vec<u8>`, so this is where the one copy
+    /// legitimately happens — and the answer must still be one entry per page.
+    #[test]
+    fn geometry_cow_entrypoints_convert_borrowed_pdf_buffers() {
+        let pdf = two_page_pdf("first page", "second page");
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let options = ConvertOptions::default();
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_geometry_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_layout_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_layout_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_tables_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_tables_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_images_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+                pdf_impl::ImageDecode::None,
+                None,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_images_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_text_chars_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_text_chars_cow: one entry per page"
+        );
+        let refusal = both_spellings(&html, |cow| {
+            rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Anydoc,
+                &options,
+            ))
+            .err()
+        })
+        .expect("anydoc refuses the PDF geometry row");
+        assert!(
+            refusal.contains("geometry"),
+            "the capability refusal names the surface: {refusal:?}"
+        );
+    }
+
+    /// The structure surface from a borrowed buffer: the office leg needs an
+    /// owned container, the HTML leg reads in place, and the refusals that
+    /// fire before either engine runs keep their own messages.
+    #[test]
+    fn structure_cow_entrypoints_parse_borrowed_containers() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let docx = write_docx_bytes();
+        let pdf = two_page_pdf("first page", "second page");
+        let structure = |bytes: &[u8], format_name: &'static str, knobs: StructureOptions| {
+            both_spellings(bytes, |cow| {
+                rendered(document_structure_cow(
+                    cow,
+                    None,
+                    Some(format_name),
+                    Backend::Auto,
+                    &knobs,
+                ))
+            })
+        };
+        let report = structure(&docx, "docx", StructureOptions::default())
+            .expect("the docx office leg parses a borrowed container");
+        let StructurePayload::Docx(docx_payload) = report.payload else {
+            panic!("docx bytes must answer the docx payload");
+        };
+        assert_eq!(report.format, "docx");
+        assert!(
+            docx_payload
+                .blocks
+                .iter()
+                .any(|block| block.text.contains("Torque figures")),
+            "the borrowed container lost its body: {docx_payload:?}"
+        );
+
+        let report = structure(&html, "html", StructureOptions::default())
+            .expect("the html structure leg parses borrowed bytes");
+        let StructurePayload::Html(html_payload) = report.payload else {
+            panic!("html bytes must answer the html payload");
+        };
+        assert_eq!(report.format, "html");
+        assert!(
+            html_payload
+                .nodes
+                .iter()
+                .filter_map(|node| node.text.as_deref())
+                .any(|text| text.contains("Real Heading")),
+            "the borrow-only lane lost its body: {html_payload:?}"
+        );
+
+        let error = structure(&pdf, "pdf", StructureOptions::default())
+            .expect_err("the structure surface serves no PDF row");
+        assert!(
+            error.contains("pdf"),
+            "the refusal names the resolved format: {error:?}"
+        );
+        let error = structure(
+            &docx,
+            "docx",
+            StructureOptions {
+                max_cell_chars: Some(0),
+                ..StructureOptions::default()
+            },
+        )
+        .expect_err("a zero cell cap is refused");
+        assert!(
+            error.contains("max_cell_chars must be positive"),
+            "{error:?}"
+        );
+    }
+
+    /// The fused HTML pass reads the caller's bytes in place: one read, both
+    /// answers (title and boilerplate-stripped markdown) from a borrowed
+    /// buffer.
+    #[test]
+    fn html_extract_cow_reads_the_caller_buffer_in_place() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let (title, markdown) = both_spellings(&html, |cow| {
+            rendered(html_extract_cow(cow, None, ConvertOptions::default()))
+                .map(|extracted| (extracted.title, extracted.markdown))
+        })
+        .expect("the HTML lane extracts borrowed bytes");
+        assert_eq!(title.as_deref(), Some("Page Title"));
+        assert!(markdown.contains("Real Heading"), "{markdown:?}");
+        assert!(
+            !markdown.contains("tracking junk"),
+            "leaked script text: {markdown:?}"
+        );
     }
 }
