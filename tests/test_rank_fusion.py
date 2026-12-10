@@ -1527,11 +1527,11 @@ class TestPerfCliffs:
             return walls
 
         def check(walls: list[float]) -> None:
-            for small, large in itertools.batched(walls, 2):
-                assert large < 9.0 * small, (
-                    f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
-                    "superlinear in the shape's axis"
-                )
+            small, large = walls
+            assert large < 9.0 * small, (
+                f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
+                "superlinear in the shape's axis"
+            )
 
         first_clean_ratio(measure, check, samples=3, label="the many-tiny-lists scaling pin")
 
@@ -1548,8 +1548,8 @@ class TestPerfCliffs:
             return walls
 
         def check(walls: list[float]) -> None:
-            for dict_ms, tors_ms in itertools.batched(walls, 2):
-                _assert_hostile_id_walk_within_bound(dict_ms, tors_ms)
+            dict_ms, tors_ms = walls
+            _assert_hostile_id_walk_within_bound(dict_ms, tors_ms)
 
         first_clean_ratio(
             measure, check, samples=3, label="the hostile-id walk pin"

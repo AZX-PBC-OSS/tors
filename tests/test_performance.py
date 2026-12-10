@@ -1286,12 +1286,12 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
         return walls
 
     def check(walls: list[float]) -> None:
-        for small_ms, large_ms in itertools.batched(walls, 2):
-            assert large_ms < 3.0 * small_ms, (
-                f"chunk_hierarchical heading-dense adjacent pair took {small_ms:.1f}ms "
-                f"-> {large_ms:.1f}ms ({large_ms / small_ms:.1f}x); the heading "
-                "level's cost went superlinear"
-            )
+        small_ms, large_ms = walls
+        assert large_ms < 3.0 * small_ms, (
+            f"chunk_hierarchical heading-dense adjacent pair took {small_ms:.1f}ms "
+            f"-> {large_ms:.1f}ms ({large_ms / small_ms:.1f}x); the heading "
+            "level's cost went superlinear"
+        )
 
     first_clean_ratio(measure, check, samples=3, label="the heading-dense chunking pin")
     # The integrity half, on the 1 MiB shape (11,651 sections measured):
@@ -1419,13 +1419,13 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
         return [lone_none_ms, eight_none_ms, lone_space_ms, eight_space_ms]
 
     def check(walls: list[float]) -> None:
-        for lone_ms, eight_ms in itertools.batched(walls, 2):
-            assert eight_ms < 1.5 * lone_ms, (
-                f"chunk_hierarchical eight duplicate separators @8 6MiB took "
-                f"{eight_ms:.1f}ms against {lone_ms:.1f}ms for one "
-                f"({eight_ms / lone_ms:.1f}x); duplicate separator entries are "
-                "being rebuilt per slot instead of deduped"
-            )
+        lone_ms, eight_ms = walls
+        assert eight_ms < 1.5 * lone_ms, (
+            f"chunk_hierarchical eight duplicate separators @8 6MiB took "
+            f"{eight_ms:.1f}ms against {lone_ms:.1f}ms for one "
+            f"({eight_ms / lone_ms:.1f}x); duplicate separator entries are "
+            "being rebuilt per slot instead of deduped"
+        )
 
     first_clean_ratio(measure, check, samples=3, label="the duplicate-separator dedup pin")
 

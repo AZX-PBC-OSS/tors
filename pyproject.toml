@@ -141,21 +141,21 @@ pythonpath = ["tools"]
 # a traceback before the job timeout kills the runner silently.
 faulthandler_timeout = 120
 markers = [
-    # The timing lane: the measurement cells of tests/test_gil_release.py and
-    # tests/test_performance.py (asyncio heartbeat-gap bands and wall-time
-    # bands) — slow and load-sensitive. CI's matrix legs run
-    # `-m "not timing"` and ONE dedicated step on the 3.12 leg runs
-    # `-m timing`, so the GIL/perf contracts still gate every push without
-    # paying the lane three times; locally `pytest` (and `make test`) run
-    # everything, marker or not.
-    "timing: measurement cell (GIL heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once on the 3.12 leg",
+    # The timing lane: the measurement cells of tests/test_gil_release.py,
+    # tests/test_performance.py, and sibling timing suites (asyncio
+    # heartbeat-gap bands and wall-time bands) — slow and load-sensitive.
+    # CI's matrix legs run `-m "not timing and not sweep"` and the dedicated
+    # `test-heavy` job runs `-m timing` once, so the GIL/perf contracts
+    # still gate every push without paying the lane three times; locally
+    # `pytest` (and `make test`) run everything, marker or not.
+    "timing: measurement cell (GIL heartbeat-gap / wall-time band) — the slow, load-sensitive lane; CI runs it once in the test-heavy job",
     # The sweep lane: the exhaustive structural parity battery in
     # tests/test_json_repair_parity.py (L<=6 over the structural alphabet,
     # parametrized). It is extension-parity against the json_repair oracle —
-    # Python-version-independent, so CI runs it once on the 3.12 leg instead
-    # of on all three matrix legs; locally `pytest` (and `make test`) run
-    # everything, marker or not.
-    "sweep: exhaustive structural parity cell — the Python-version-independent battery; CI runs it once on the 3.12 leg",
+    # Python-version-independent, so CI runs it once in the `test-heavy` job
+    # instead of on all three matrix legs; locally `pytest` (and `make test`)
+    # run everything, marker or not.
+    "sweep: exhaustive structural parity cell — the Python-version-independent battery; CI runs it once in the test-heavy job",
 ]
 
 [tool.ruff]

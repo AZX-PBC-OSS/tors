@@ -293,11 +293,13 @@ class RedactorReport(TypedDict):
 
 
 RedactorRule = Mapping[str, Any]
+# The closed set of key-matching modes `CompiledKeyMatcher` and `Rule.kv`
+# accept.
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
 # The closed set of modes `fold_with_offsets` (and its `tors.aio` twin),
-# `CompiledRedactor.scrub_folded`, and `CompiledRedactor.contains_folded`
-# accept.
+# `CompiledRedactor.scrub_folded`, `CompiledRedactor.contains_folded`, and
+# `CompiledRedactor.find_spans_folded` accept.
 FoldMode = Literal[
     "nfkc_invisible",
     "nfkc_default_ignorable",

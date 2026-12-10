@@ -9,5 +9,6 @@
   ],
   "extraPaths": ["python"],
   "reportMissingImports": true,
-  "reportMissingTypeStubs": false
+  "reportMissingTypeStubs": false,
+  "reportUnnecessaryTypeIgnoreComment": "error"
 }

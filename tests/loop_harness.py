@@ -40,8 +40,15 @@ instead of restating the pattern:
   ceiling`` budget some families use): run the measurement up to
   ``samples`` times, return on the first run whose ``check`` passes, raise
   with every run's detail otherwise.
+- ``first_clean_ratio``: ``first_clean`` for wall-ratio cells that return
+  one or more flat ``(small, large)`` pairs, judging each pair
+  independently and excusing only pairs whose own draws swing past the
+  judgeable spread across samples.
 - ``min_wall_ms``: min-of-N wall after warmup, the suite's standard
   load-fair measurement primitive.
+- ``min_wall_pair_ms``: min-of-N wall for a ``(small, large)`` pair with
+  the faster side repeated to match the slower side's wall, so shared
+  preemption inflates both sides together.
 - ``min_thread_cpu_ms``: the same min-of-N measurement over the calling
   thread's CPU time, for a single-threaded CPU-bound call: a saturated
   runner stretches the wall several times over without touching the work,

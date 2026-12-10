@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import tors
 import tors.aio
@@ -717,3 +717,36 @@ async def _consume_truncate_suffix_aio() -> str:
 
 
 assert asyncio.run(_consume_truncate_suffix_aio()) == "are cute"
+
+# Negative literal-rejection pins for closed-set `Literal` aliases. Each call
+# must fail with `reportArgumentType` so `reportUnnecessaryTypeIgnoreComment`
+# in `pyrightconfig.json` fails CI if any stub widens back to `str`.
+if TYPE_CHECKING:
+    tors.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.aio.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+    redactor.scrub_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+    redactor.contains_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+    redactor.find_spans_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+
+    tors.tf_idf(["text"], stemmer="invalid")  # pyright: ignore[reportArgumentType]
+    tors.bm25_rank("q", ["text"], stemmer="invalid")  # pyright: ignore[reportArgumentType]
+    tors.apply_pipeline(["text"], stemmer="invalid")  # pyright: ignore[reportArgumentType]
+
+    tors.CompiledKeyMatcher(["api"], match_mode="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
+    DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
+
+    tors.mrr([1], {1}, duplicates="invalid")  # pyright: ignore[reportArgumentType]
+    tors.recall_at_k([1], {1}, 1, duplicates="invalid")  # pyright: ignore[reportArgumentType]
+    tors.precision_at_k([1], {1}, 1, duplicates="invalid")  # pyright: ignore[reportArgumentType]
+    tors.ndcg_at_k([1], {1}, duplicates="invalid")  # pyright: ignore[reportArgumentType]
+
+    tors.scrub_secrets("text", rules="invalid")  # pyright: ignore[reportArgumentType]
+    tors.scrub_secrets("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+    tors.scrub_secrets_report("text", rules="invalid")  # pyright: ignore[reportArgumentType]
+    tors.scrub_secrets_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+
+    tors.scrub_log_text("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+
+    tors.scrub_pii("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+    tors.scrub_pii_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]

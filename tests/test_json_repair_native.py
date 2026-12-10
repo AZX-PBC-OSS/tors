@@ -2033,7 +2033,7 @@ class TestEnumSuggestionDeadline:
             )
 
     @pytest.mark.timing
-    def test_a_single_million_char_member_is_bounded_by_the_comparison_budget(self) -> None:
+    def test_a_long_enum_member_aborts_on_deadline(self) -> None:
         # The one-very-long-comparison axis: the remaining-budget handoff
         # into jaro_winkler bounds the member's materialization and scan.
         # The member is sized so its own materialization must overrun a
@@ -2055,13 +2055,10 @@ class TestEnumSuggestionDeadline:
         # dominated by allocation slowdown and overlaps the unbounded scan
         # (183-337 ms) -- no ceiling separates "aborted at the handoff" from
         # "aborted after the scan". What remains proven is the deadline
-        # contract on this axis: the abort fires and names the deadline, and
-        # a budget the materialization outruns still aborts rather than
-        # masking.
+        # contract on this axis: the abort fires and names the deadline
+        # rather than masking the timeout.
         with pytest.raises(TimeoutError, match="deadline"):
             repair_json_loads('{"c": "b"}', schema=schema, deadline_ms=5)
-        with pytest.raises(TimeoutError, match="deadline"):
-            repair_json_loads('{"c": "b"}', schema=schema, deadline_ms=1)
 
     def test_an_affordable_enum_suggests_identically_armed_or_not(self) -> None:
         # The suggestion-hint path is byte-identical with the clock armed

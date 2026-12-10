@@ -34,7 +34,6 @@ a reason to expose per-PR legs to scheduler noise.
 
 from __future__ import annotations
 
-import itertools
 import json
 
 import pytest
@@ -136,8 +135,8 @@ def _assert_linear_sweep(
         return walls
 
     def check(walls: list[float]) -> None:
-        for small, large in itertools.batched(walls, 2):
-            _assert_linear_per_doubling(small, large, 2, gate)
+        small, large = walls
+        _assert_linear_per_doubling(small, large, 2, gate)
 
     first_clean_ratio(measure, check, samples=3, label="the linear size sweep")
 
@@ -766,8 +765,8 @@ class TestScoreFusionScaling:
             return walls
 
         def check(walls: list[float]) -> None:
-            for small, large in itertools.batched(walls, 2):
-                _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+            small, large = walls
+            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
         first_clean_ratio(measure, check, samples=3, label="the score_fuse scaling pin")
 

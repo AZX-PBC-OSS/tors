@@ -28,7 +28,6 @@ disarm the cells that lean on it.
 from __future__ import annotations
 
 import asyncio
-import itertools
 import re
 import time
 from collections.abc import Callable
@@ -359,8 +358,8 @@ def test_ratio_cell_does_not_let_an_unstable_pair_hide_a_stable_regression() -> 
     )
 
     def check(walls: list[float]) -> None:
-        for small, large in itertools.batched(walls, 2):
-            assert large < 3.0 * small, walls
+        small, large = walls
+        assert large < 3.0 * small, walls
 
     with pytest.raises(AssertionError, match="dirty in every one of 3 samples"):
         first_clean_ratio(
