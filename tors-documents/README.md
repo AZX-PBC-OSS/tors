@@ -7,8 +7,9 @@ Outlook `.msg`, and HTML, converted on the engine measured best for each family
 (pdf_oxide for PDF, anydoc for the office/text families, html-to-markdown-rs
 for HTML, the crate's own MS-OXMSG reader for `.msg`, office_oxide as the
 caller-selectable `backend="oxide"` lane). The whole read + sniff + convert
-pass runs under one `py.detach`, so the GIL stays free for the rest of your
-program while a large document converts.
+pass runs under `py.detach` (the capability-probing surfaces split it into a
+pre-read probe and the authoritative read), so the GIL stays free for the
+rest of your program while a large document converts.
 
 ## Install
 

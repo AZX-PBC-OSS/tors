@@ -1,7 +1,8 @@
 """Bounded two-phase read contract for ``tors.documents`` / ``tors_documents``.
 
 Pins the two-phase file reader (64 KiB sniff prefix + provisional lane
-ceiling), explicit ``max_bytes`` overrides in both directions, content-over-
+ceiling), the capability probes' reuse of that prefix as the read's first
+phase, explicit ``max_bytes`` overrides in both directions, content-over-
 extension sniffing (including blinded prefixes and unresolvable bytes),
 special-file and OOM error handling, ``data=`` lane parity, refusal message
 hygiene, and concurrent threaded reads.
@@ -26,7 +27,7 @@ from pathlib import Path
 
 import peak_rss
 import pytest
-from tors_documents import Format, page_geometry, sniff, to_text
+from tors_documents import Format, document_structure, page_geometry, sniff, to_text
 
 from documents import ENGINES_CORPUS
 
@@ -635,6 +636,27 @@ class TestErrorKindsAndSpecialFiles:
         assert kind == "ValueError", f"expected ValueError, got {kind}: {msg}"
         assert "exceeds the max_bytes ceiling of 64 bytes" in msg, msg
         assert not re.search(r"the document is \d", msg), msg
+
+    @pytest.mark.skipif(not Path("/proc/self/maps").exists(), reason="procfs is Linux-only")
+    def test_proc_self_maps_tiny_budget_on_capability_checked_surfaces_refuses_by_bytes_read(
+        self,
+    ) -> None:
+        """The capability probes already hold their 64 KiB sniff prefix when
+        the budget gate runs: a procfs file (``st_size=0``, unbounded bytes)
+        under a 64-byte budget is over on the bytes already read, and both
+        probe tables refuse with the ceiling message — never a fabricated
+        document size. ``format="xlsx"`` keeps the structure probe on its
+        content phase (Excel is the one kind that consults bytes) so the
+        served row is decided by the name, not by procfs content."""
+        for call in (
+            lambda: document_structure("/proc/self/maps", format="xlsx", max_bytes=64),
+            lambda: page_geometry("/proc/self/maps", backend="anydoc", max_bytes=64),
+        ):
+            with pytest.raises(ValueError) as raised:
+                call()
+            message = str(raised.value)
+            assert "exceeds the max_bytes ceiling of 64 bytes" in message, message
+            assert not re.search(r"the document is \d", message), message
 
     @pytest.mark.timing
     def test_proc_self_mem_refuses_promptly_without_hang(self) -> None:

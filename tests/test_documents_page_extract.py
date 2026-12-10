@@ -16,7 +16,9 @@ payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1408,3 +1410,98 @@ class TestPageTextChars:
         # the crop-dropped run stays beyond the span parse
         page = page_text_chars(data=generate_pdf_layout_crop())[0]
         assert [c.char for c in page.chars] == list("Inside")
+
+
+class TestGeometryReadSpine:
+    """The anydoc capability probe's opened handle and 64 KiB sniff prefix
+    feed the authoritative geometry read exactly once: a file larger than the
+    prefix serves under a budget exactly equal to its length (a duplicated
+    prefix would overflow that budget), and the path=/data= answers agree."""
+
+    _SNIFF_PREFIX = 64 * 1024
+
+    def _large_html(self) -> bytes:
+        filler = b"<p>lorem ipsum dolor sit amet</p>\n"
+        data = b"<!doctype html><html><body>" + filler * (self._SNIFF_PREFIX // len(filler) + 1)
+        data += b"</body></html>"
+        assert len(data) > self._SNIFF_PREFIX
+        return data
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_the_anydoc_handle_feeds_the_read_once(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        data = self._large_html()
+        path = tmp_path / "large.html"
+        path.write_bytes(data)
+        expected = call(data=data, backend="anydoc")
+        assert call(str(path), backend="anydoc") == expected
+        assert call(str(path), backend="anydoc", max_bytes=len(data)) == expected
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_zero_budget_on_a_retained_input_defers_to_the_core(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The content phase has already read the sniff prefix when max_bytes=0
+        reaches the read; the core still owns the sequenced positive-value error."""
+        path = tmp_path / "zero"
+        path.write_bytes(b"<!doctype html><html><body><p>zero</p></body></html>")
+
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            call(str(path), backend="anydoc", max_bytes=0)
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_content_capability_refusal_precedes_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A readable PDF resolves to a refused anydoc row before max_bytes=
+        is parsed, so a malformed option cannot mask the capability error."""
+        path = tmp_path / "refused"
+        path.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        with pytest.raises(ValueError, match="cannot serve the declared page-box geometry"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_content_io_failure_defers_to_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A missing input cannot resolve a capability, so option parsing runs
+        before the authoritative read raises its FileNotFoundError."""
+        path = tmp_path / "missing.html"
+
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            call(str(path), backend="anydoc")
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_a_directory_defers_to_the_pinned_eisdir(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The probe's own EISDIR deferral keeps the read's pinned error: a
+        directory is opened by the probe, fails its prefix read, and the
+        authoritative read raises the same IsADirectoryError a fresh read
+        would — the probe never invents a capability answer."""
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            call(str(tmp_path), backend="anydoc")

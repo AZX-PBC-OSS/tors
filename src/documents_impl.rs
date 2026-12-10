@@ -1434,8 +1434,8 @@ pub fn provisional_read_ceiling(
 ///
 /// - `Err(refusal)`: the probed format is on a row anydoc cannot serve
 ///   (the pdf row, the office row — the refusal names the container, so
-///   an OLE workbook says `xls`). The binding raises it under the GIL,
-///   before the detach and before the read: the eight PDF-only siblings'
+///   an OLE workbook says `xls`). The binding raises it after the capability
+///   probe and before the authoritative read: the eight PDF-only siblings'
 ///   exact ordering, which this surface could not keep while its refusal
 ///   needed a resolved format. (§6's resolve-first clause is why the
 ///   probe cannot fire on an unresolvable prefix — a refusal cannot name
@@ -4096,8 +4096,8 @@ fn structure_engine(
 /// from the name alone.
 ///
 /// - `Err(refusal)`: the probed format is on a refused row (naming the
-///   container: an OLE workbook says `xls`). The binding raises it under
-///   the GIL, before the detach and before the read: a
+///   container: an OLE workbook says `xls`). The binding raises it after the
+///   capability probe and before the authoritative read: a
 ///   positive content-resolve to a refused kind stops at the 64 KiB
 ///   prefix and refuses, never reading the 32 MiB default first.
 /// - `Ok(None)`: the probe could not resolve the format. The core's

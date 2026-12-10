@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 from datetime import datetime, time
 from pathlib import Path
 
@@ -1655,3 +1656,139 @@ class TestDocumentStructureSpinePins:
             node.kind == "heading" and node.text == "Outside heading"
             for node in nodes
         )
+
+
+class TestStructureReadSpine:
+    """The capability probe's opened handle and 64 KiB sniff prefix feed the
+    authoritative read exactly once: path=/data= parity across the sniff
+    seam, the exact budget boundaries the probe's prefix introduces, the
+    zero-budget sequenced refusal, the pinned non-regular outcomes, the
+    refusal precedence the probe keeps, and fd hygiene on every exit."""
+
+    _SNIFF_PREFIX = 64 * 1024
+    _SEAM_MARKER = b"SEAMMARK_STARTS_HERE"
+
+    def _seam_html(self) -> bytes:
+        """An HTML document whose marker paragraph straddles the 64 KiB sniff
+        seam, so a read that restarts at the probe's prefix (duplicating or
+        truncating it) cannot hide."""
+        head = b"<!doctype html><html><body>"
+        filler = b"<p>lorem ipsum dolor sit amet</p>\n"
+        # Pad so the marker (after its "<p>") starts just before the sniff
+        # seam and runs past it.
+        data = head + filler * ((self._SNIFF_PREFIX - 6 - len(head)) // len(filler))
+        data += b"x" * (self._SNIFF_PREFIX - 6 - len(data))
+        data += b"<p>" + self._SEAM_MARKER + b"</p>"
+        data += filler * 50 + b"</body></html>"
+        start = data.index(self._SEAM_MARKER)
+        assert start < self._SNIFF_PREFIX < start + len(self._SEAM_MARKER)
+        return data
+
+    def test_the_sniff_prefix_feeds_one_read_across_the_seam(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's prefix and the authoritative read are one open: the
+        path= report equals the data= report and the seam-straddling marker
+        survives exactly once (a duplicated prefix would show it twice)."""
+        data = self._seam_html()
+        path = tmp_path / "seam.html"
+        path.write_bytes(data)
+        from_path = document_structure(str(path))
+        from_data = document_structure(data=data)
+        assert from_path == from_data
+        texts = [node.text for node in from_path.payload.nodes if node.text]
+        assert sum(text.count(self._SEAM_MARKER.decode()) for text in texts) == 1
+
+    def test_a_budget_at_the_sniff_prefix_passes_and_one_byte_under_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's prefix length is the read's first boundary: a file of
+        exactly the 64 KiB sniff prefix reads to EOF under an equal budget,
+        while one byte under refuses before the read with the pinned
+        explicit-budget message."""
+        head = b"<!doctype html><html><body><p>exact</p>"
+        tail = b"</body></html>"
+        data = head + b"y" * (self._SNIFF_PREFIX - len(head) - len(tail)) + tail
+        assert len(data) == self._SNIFF_PREFIX
+        path = tmp_path / "exact.html"
+        path.write_bytes(data)
+        exact_budget = document_structure(str(path), max_bytes=len(data))
+        assert exact_budget.format == "html"
+        assert exact_budget == document_structure(data=data, max_bytes=len(data))
+        with pytest.raises(ValueError) as raised:
+            document_structure(str(path), max_bytes=len(data) - 1)
+        message = str(raised.value)
+        assert f"the document is {len(data)} bytes" in message, message
+        assert f"the input ceiling is {len(data) - 1} bytes" in message, message
+
+    def test_the_zero_budget_reuses_the_prefix_and_defers_to_the_core(
+        self, tmp_path: Path
+    ) -> None:
+        """A zero budget binds maximally but is the core's sequenced refusal:
+        the probe's prefix feeds the resolve and the call answers the core's
+        ``max_bytes must be positive`` — never a ceiling error, and with the
+        same message on both input spellings."""
+        data = self._seam_html()
+        path = tmp_path / "zero"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match="max_bytes must be positive") as from_path:
+            document_structure(str(path), max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive") as from_data:
+            document_structure(data=data, max_bytes=0)
+        assert str(from_path.value) == str(from_data.value)
+        assert "ceiling" not in str(from_path.value)
+
+    def test_a_content_io_failure_defers_to_the_option_then_read_errors(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's own I/O failures defer: the option parse runs first
+        (a missing path plus a bad max_bytes is the TypeError), and with
+        valid options the read raises the pinned OSError. A directory defers
+        the probe's EISDIR to the read's own pinned error."""
+        missing = tmp_path / "missing.html"
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            document_structure(str(missing), max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            document_structure(str(missing))
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            document_structure(str(tmp_path))
+
+    def test_a_capability_refusal_precedes_the_option_parse(self, tmp_path: Path) -> None:
+        """A probe that resolves and refuses precedes option parsing: the
+        readable PDF's content resolves to the refused row, so a nonsense
+        max_bytes never fires the option TypeError first."""
+        pdf = tmp_path / "refused"
+        pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+        with pytest.raises(ValueError, match="cannot serve pdf"):
+            document_structure(str(pdf))
+        with pytest.raises(ValueError, match="cannot serve pdf"):
+            document_structure(str(pdf), max_bytes="nope")
+
+    def test_every_exit_releases_the_retained_file_handle(self, tmp_path: Path) -> None:
+        """Success, capability refusal, option-parse error, and I/O error all
+        drop the probe's handle: the open-fd count returns to its baseline
+        after every loop, so no exit path leaks a descriptor."""
+        fd_table = Path("/proc/self/fd")
+        if not fd_table.is_dir():
+            fd_table = Path("/dev/fd")
+        if not fd_table.is_dir():
+            pytest.skip("this platform exposes no fd table to count")
+        good = tmp_path / "good.html"
+        good.write_bytes(b"<!doctype html><html><body><p>x</p></body></html>")
+        refused = tmp_path / "refused.pdf"
+        refused.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        def run_every_exit() -> None:
+            document_structure(str(good))
+            with pytest.raises(ValueError, match="cannot serve pdf"):
+                document_structure(str(refused))
+            with pytest.raises(TypeError):
+                document_structure(str(good), max_bytes="nope")
+            with pytest.raises(FileNotFoundError):
+                document_structure(str(tmp_path / "missing.html"))
+
+        run_every_exit()  # warm up lazy imports before the baseline
+        before = len(os.listdir(fd_table))
+        for _ in range(20):
+            run_every_exit()
+        assert len(os.listdir(fd_table)) == before

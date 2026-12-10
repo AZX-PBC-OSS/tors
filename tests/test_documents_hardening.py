@@ -204,6 +204,33 @@ except BaseException as exc:
         assert "path must name a regular file" in report, report
         assert "FIFO" in report, report
 
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+    def test_capability_checks_refuse_a_fifo_before_open(self, tmp_path: Path) -> None:
+        """The pre-read capability probes share the stat-first law: a
+        no-writer FIFO answers the kind ValueError on document_structure's
+        always-on probe and page_geometry's anydoc probe alike, never a
+        block in open(2) — and with the GIL released in the content phase,
+        a regression would hang the detached thread."""
+        fifo = tmp_path / "feed.pdf"
+        os.mkfifo(fifo)
+        code = r"""
+import sys
+from tors_documents import document_structure, page_geometry
+for label, call in (
+    ("structure", lambda: document_structure(sys.argv[1])),
+    ("geometry", lambda: page_geometry(sys.argv[1], backend="anydoc")),
+):
+    try:
+        call()
+        print(f"{label}:CONVERTED")
+    except BaseException as exc:
+        print(f"{label}:{type(exc).__name__}: {exc}")
+"""
+        report = _run_or_fail(code, str(fifo), timeout=20)
+        assert "structure:ValueError: path must name a regular file" in report, report
+        assert "geometry:ValueError: path must name a regular file" in report, report
+        assert report.count("FIFO") == 2, report
+
     def test_directories_and_missing_paths_keep_their_pinned_oserror(self, tmp_path: Path) -> None:
         """Directories deliberately keep the pinned environment-failure shape
         (OSError: IsADirectoryError on Linux), and a missing path stays

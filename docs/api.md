@@ -10066,8 +10066,8 @@ tors.__version__
 
 Document-format extraction: PDF, the office and text formats (doc/docx, xls/xlsx,
 ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML, converted
-to GitHub-Flavored Markdown or plain text, one GIL-released native pass per call, the same
-discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
+to GitHub-Flavored Markdown or plain text, with native work GIL-released on every call,
+the same discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
 probe serves the office/html/msg families' parse trees — the structure surface for
 docx/xlsx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
@@ -10118,12 +10118,16 @@ resolution rests on `format=` and the content markers alone.
 
 **GIL model, every function in this section**: argument marshalling
 (validation) happens under the GIL; the one O(n) bytes copy a `data=` call
-pays (a borrow cannot cross `py.detach`) rides inside the detach with the
-rest of the pass (a 400 MB `data=` call's max
-heartbeat gap is ~1.1 ms under a 1 ms ping, where a GIL-side copy starved
+pays rides inside the authoritative read's detach with the rest of the pass
+(a 400 MB `data=` call's max heartbeat gap is ~1.1 ms under a 1 ms ping,
+where a GIL-side copy starved
 the same ping for ~78 ms), and the whole native pass (file read when
 `path=`, format sniff, engine conversion, and for `to_text` the markdown
-strip) runs inside one `py.detach`, and exceptions are constructed after
+strip) runs inside `py.detach` — the capability-probing surfaces
+(`page_geometry`, `page_layout`, `page_tables`, `page_images`,
+`page_text_chars`, `document_structure`) split it into two, the pre-read
+probe and the authoritative read, never holding the GIL for either — and
+exceptions are constructed after
 the GIL is reacquired; nothing raises from inside the detached region. The
 hazard this removes is concrete: the official pdf_oxide pyo3 wheel
 measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
@@ -10142,8 +10146,8 @@ gates).
 | exception | raised when |
 |---|---|
 | `OSError` | the file is missing or unreadable (IO): a missing path is `FileNotFoundError`, a directory `IsADirectoryError` on Linux (the matched subclass, errno text in the message) |
-| `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-str `password=`; all argument-contract failures, raised under the GIL before any work runs |
-| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised before any work runs; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open — the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before a byte is read or copied; under the default the metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
+| `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-str `password=`; argument-contract failures are raised under the GIL, with option errors on capability-probing surfaces following the bounded detached probe |
+| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open — the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
 | `NeedsOcrError` (a `ValueError` subclass) | the anydoc backend hit a PDF with scanned/image-only pages: route the document to an OCR stage |
 
 **Format resolution order**: a mislabeled or extensionless file (a temp-file download,
@@ -11318,8 +11322,8 @@ the office rows' raw-layer reads, and the office-row caveat are in
 `backend=` is `"auto"`/`"oxide"` — identical on this surface for every format
 (the geometry lane is a property of the format, not a choice) — while
 `"anydoc"` is refused where geometry is obtainable (pdf and the office
-families: the capability refusal, raised before any work runs) and answered
-`[None]` on the no-geometry row (no engine runs there, so nothing is
+families: the capability refusal, raised before the authoritative read and
+option parsing) and answered `[None]` on the no-geometry row (no engine runs there, so nothing is
 refused). `pages=` does not exist on this surface: a page index cannot name
 a section/slide/worksheet. `password=` unlocks an encrypted PDF; an explicit
 `max_bytes=` binds before the read, `None` keeps the 32 MiB default ceiling
@@ -11932,8 +11936,9 @@ Entries carry container anchors, never boxes — no coordinates anywhere
 (the coordinate surfaces are `page_geometry`/`page_tables`/`page_layout`).
 Every refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv)
 refuses on EVERY backend with a format-level `ValueError` fired before
-any read; the served office rows refuse `backend="anydoc"` as a
-capability; html's and msg's forced backends are conversion's own
+the authoritative whole-document read; the served office rows refuse
+`backend="anydoc"` as a capability; html's and msg's forced backends are
+conversion's own
 `UnsupportedBackend` pair; an OLE container under the Excel kind refuses
 with the legacy-xls-or-encrypted-xlsx union message. There is NO
 `password=` parameter: no served format accepts one. An explicit
@@ -12571,15 +12576,16 @@ The awaitable spellings of the eighteen path functions (`to_markdown`, `to_text`
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
 `document_structure`), each an
 unconditional `asyncio.to_thread` dispatch, signatures identical to the sync
-spellings, `path`/`data=` flowing through unchanged (pinned by the suite). The same doctrine as `tors.aio`: every one of these calls is a single
-native pass whose cost scales with the document (a small one is milliseconds, a large
+spellings, `path`/`data=` flowing through unchanged (pinned by the suite).
+The same doctrine as `tors.aio`: every one of these calls is a native
+operation whose cost scales with the document (a small one is milliseconds, a large
 one hundreds), the exact class a thread hop pays for. `sniff` stays sync-only: its
 cost is a container parse (see its section above), but it remains a single short
 native pass a sync caller runs directly; no awaitable spelling ships. There is
 no size-based branching inside any wrapper, and the choice between the sync spelling
 and `tors.documents.aio` is the caller's, made once at the call site.
 
-**Cancellation semantics**: `asyncio.to_thread` cannot cancel the native pass, and a
+**Cancellation semantics**: `asyncio.to_thread` cannot cancel the native work, and a
 caller can be hurt by that. `wait_for`/`timeout()` on one of
 these awaitables cancels the future (the `asyncio` wrapper returns control at the
 deadline) while the underlying thread runs the conversion to completion, holding

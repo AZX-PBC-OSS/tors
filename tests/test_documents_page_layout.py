@@ -17,7 +17,9 @@ payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -557,8 +559,8 @@ class TestPageGeometry:
         ``path=`` and ``data=`` (no engine runs on HTML here, so the
         conversion table's ceiling must not refuse ``path=``), and a
         34 MiB PDF under backend='anydoc' surfaces the capability refusal
-        rather than a ceiling refusal — refused before the read, under the
-        GIL, matching the sibling PDF queries."""
+        rather than a ceiling refusal — refused before the read, matching
+        the sibling PDF queries."""
         fat_html = (
             b"<!DOCTYPE html><html><body><p>x</p>"
             + b" " * (40 * 1024 * 1024)
@@ -587,14 +589,80 @@ class TestPageGeometry:
         # file answers under the default budget
         assert len(page_geometry(str(pdf_path))) == 1
 
+    def test_the_anydoc_handle_feeds_the_geometry_read_once(
+        self, tmp_path: Path
+    ) -> None:
+        """A file larger than the 64 KiB sniff prefix serves under a budget
+        exactly equal to its length: the probe's prefix and the read are one
+        open, so the prefix is never re-read (which would overflow the
+        budget) and path=/data= agree."""
+        data = (
+            b"<!doctype html><html><body>"
+            + b"<p>lorem ipsum dolor sit amet</p>\n" * 3000
+            + b"</body></html>"
+        )
+        assert len(data) > 64 * 1024
+        path = tmp_path / "large.html"
+        path.write_bytes(data)
+        for call in (page_geometry, page_layout):
+            expected = call(data=data, backend="anydoc")
+            assert call(str(path), backend="anydoc") == expected
+            assert call(str(path), backend="anydoc", max_bytes=len(data)) == expected
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_zero_budget_on_a_retained_input_defers_to_the_core(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The content phase has already read the sniff prefix when max_bytes=0
+        reaches the read; the core still owns the sequenced positive-value error."""
+        path = tmp_path / "zero"
+        path.write_bytes(b"<!doctype html><html><body><p>zero</p></body></html>")
+
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            call(str(path), backend="anydoc", max_bytes=0)
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_content_capability_refusal_precedes_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A readable PDF resolves to a refused anydoc row before max_bytes=
+        is parsed, so a malformed option cannot mask the capability error."""
+        path = tmp_path / "refused"
+        path.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        with pytest.raises(ValueError, match="cannot serve the declared page-box geometry"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_content_io_failure_defers_to_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A missing input cannot resolve a capability, so option parsing runs
+        before the authoritative read raises its FileNotFoundError."""
+        path = tmp_path / "missing.html"
+
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            call(str(path), backend="anydoc")
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_directory_defers_to_the_authoritative_read(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A directory's failed content read defers to the pinned EISDIR from
+        the authoritative read rather than inventing a capability answer."""
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            call(str(tmp_path), backend="anydoc")
+
     def test_the_refusal_order_matches_the_locked_precedence(self, tmp_path: Path) -> None:
         """§6's refusal order, pinned on the Python surface (the core test
-        only sees the core): resolve/format → capability refusal (under the
-        GIL, before detach) → password-kind refusal → max_bytes → encrypted
-        door. A zero max_bytes must not mask the capability refusal (or the
-        password-kind refusal behind it), and a resolve failure on garbage
-        precedes everything (a capability refusal cannot name a format it
-        has not resolved)."""
+        only sees the core): resolve/format → capability refusal (name-only
+        under the GIL, or resolved off-GIL by the content probe) →
+        password-kind refusal → max_bytes → encrypted door. A zero max_bytes
+        must not mask the capability refusal (or the password-kind refusal
+        behind it), and a resolve failure on garbage precedes everything (a
+        capability refusal cannot name a format it has not resolved)."""
         docx = generate_docx_pgsz()
         # the capability refusal precedes the zero-max_bytes refusal...
         with pytest.raises(ValueError, match="cannot serve page geometry for docx"):

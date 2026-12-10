@@ -58,8 +58,10 @@
 //! GIL model (the crate-wide discipline, applied per function): the
 //! argument borrow of the path string plus argument validation happen
 //! under the GIL, the whole native pass (file read, format sniff, engine
-//! conversion, and for `to_text` the markdown strip) runs under one
-//! `py.detach`, and the exception mapping and return marshalling happen
+//! conversion, and for `to_text` the markdown strip) runs under
+//! `py.detach` — the capability-probing surfaces split it into two, the
+//! pre-read probe and the authoritative read, never holding the GIL for
+//! either — and the exception mapping and return marshalling happen
 //! after the GIL is reacquired. Nothing raises from inside the detached
 //! region. The residue classes are `pdf_extract`'s (documented on it) for
 //! every function here: the O(output) string marshalling, plus
@@ -1222,96 +1224,6 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
     )
 }
 
-/// The `backend="anydoc"` capability probe's GIL-side half
-/// (`page_geometry`'s only pre-detach work beyond argument parsing):
-/// resolve the format as far as it resolves WITHOUT the authoritative
-/// read — an explicit `format=` decides alone, the `data=` lane sniffs
-/// its own resident bytes, the `path=` lane reads the same bounded 64
-/// KiB prefix the two-phase read's first phase reads — and return the
-/// geometry capability refusal when the probed row is one anydoc cannot
-/// serve (the pdf row, the office row; the refusal names the container:
-/// an OLE workbook says `xls`).
-///
-/// `None` = the format did not resolve (defer to the core's
-/// authoritative resolve, post-read) or the row serves the backend. The
-/// path lane's IO failures defer the same way — the detached read
-/// re-runs every gate and produces the real `OSError`/refusal, so a
-/// missing file stays an `OSError` and never a swallowed decision. The
-/// FIFO/device gate runs BEFORE the open: open(2) on a no-writer FIFO
-/// blocks, and this probe runs under the GIL, where that block is
-/// unreclaimable.
-fn probe_capability_refusal(
-    source: &Source<'_>,
-    format: Option<&str>,
-    backend: Backend,
-) -> Option<DocumentError> {
-    let probed: Result<Option<tors::documents_impl::Kind>, DocumentError> = match source {
-        Source::Data(bytes) => documents_impl::probe_geometry_capability(
-            probe_sniff_bytes(bytes, format),
-            None,
-            format,
-            backend,
-        ),
-        Source::Path(path) => {
-            // The name-decided answer touches nothing (the
-            // probe_sniff_bytes law, the path branch): an explicit
-            // format= that resolves to a non-Excel kind decides from the
-            // name alone — open(2) and the 64 KiB read have no business
-            // running, and their failures (a chmod-000 file, a
-            // directory, a missing path) must not bury the refusal.
-            if name_decides_probe(format) {
-                return documents_impl::probe_geometry_capability(&[], None, format, backend).err();
-            }
-            let gated = std::fs::metadata(path)
-                .map_err(|_| ())
-                .and_then(|meta| refuse_non_regular(path, meta.file_type()).map_err(|_| ()));
-            if gated.is_err() {
-                return None;
-            }
-            let mut file = std::fs::File::open(path).ok()?;
-            let (prefix, _over) =
-                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX).ok()?;
-            documents_impl::probe_geometry_capability(&prefix, path.to_str(), format, backend)
-        }
-    };
-    probed.err()
-}
-
-/// The probe's own byte budget for a `data=` call: an explicit `format=`
-/// that resolves to a non-Excel kind consults NO bytes (the core's
-/// `resolve` short-circuits on the name; the probe's tables consult
-/// bytes for the Excel kind's OLE-container case only) — the full
-/// buffer is skipped entirely. Every other case hands the probe the
-/// bounded 64 KiB prefix the path lane reads — NEVER the full buffer:
-/// pre-fix the probe sniffed all of `data=` under the GIL
-/// (`looks_like_html` is a lossy-UTF-8 walk of the whole slice), and a
-/// 128 MiB blob held the GIL 356.5 ms max (measured), against the
-/// crate's own GIL contract — the whole native pass runs under
-/// `py.detach`.
-///
-/// The Excel carve-out keeps the prefix so the OLE-container decision
-/// (a legacy xls workbook or an encrypted xlsx package — the union
-/// refusal) can fire pre-read exactly as before. A name that resolves
-/// to NOTHING (an unknown `format=`) falls through to the prefix path
-/// and defers, exactly as an unresolvable prefix does — the core's
-/// authoritative resolve post-read raises the unknown-name error.
-fn probe_sniff_bytes<'a>(bytes: &'a [u8], format: Option<&str>) -> &'a [u8] {
-    if name_decides_probe(format) {
-        return &[];
-    }
-    &bytes[..bytes.len().min(SNIFF_PREFIX)]
-}
-
-/// Whether an explicit `format=` alone decides this probe: the name
-/// resolves to a kind, and that kind is not Excel (the one kind whose
-/// probe consults bytes — the OLE-container decision).
-fn name_decides_probe(format: Option<&str>) -> bool {
-    matches!(
-        format.map(documents_impl::Kind::from_name),
-        Some(Some(kind)) if kind != documents_impl::Kind::Excel
-    )
-}
-
 /// `tors.documents.page_geometry(path, data=None, format=None,
 /// password=None, backend=None, max_bytes=None)
 /// -> list[PageGeometry | None]` (or `page_geometry(data=...)`): the
@@ -1393,17 +1305,20 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// malformed/encrypted document, or an office container that will not
 /// parse. Refusals run in a fixed order: the format resolves first (the
 /// capability refusal names it, so it cannot precede resolution), then the
-/// capability refusal (under the GIL, before the detach), then the
+/// capability refusal (name-only under the GIL, or resolved off-GIL by the
+/// content probe, ahead of the option parses), then the
 /// password-kind refusal, then the `max_bytes` refusals (including zero),
 /// then the engine's own encrypted doors.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
-/// `backend="anydoc"` only — a bounded 64 KiB prefix read that resolves
-/// the format so the capability refusal can fire before the detach (the
-/// sibling PDF probes' ordering, which this surface's format-aware
-/// refusal needs a resolved format to keep); the whole
-/// read+resolve+geometry pass under one `py.detach`, then the entry-list
-/// marshalling (O(units): one small native object per `Some` entry).
+/// `backend="anydoc"` only — the name-only capability phase (an explicit
+/// non-Excel `format=` decides with zero filesystem access) and the
+/// content phase in its own `py.detach` (the bounded 64 KiB prefix that
+/// resolves the format, plus the path lane's stat/open/fstat). The opened
+/// handle and prefix are reused by the authoritative read (one open, one
+/// read), and the read+resolve+geometry pass runs under a second
+/// `py.detach`; then the entry-list marshalling (O(units): one small
+/// native object per `Some` entry).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -1425,18 +1340,22 @@ pub fn page_geometry(
     let format = parse_format(format)?;
     let password = parse_password(password)?;
     let backend = parse_backend(backend)?;
-    // The capability refusal fires HERE — under the GIL, before the
-    // detach and before any byte of the document is read — exactly where
-    // the eight PDF-only siblings fire theirs. They can name their format
-    // without resolving (PDF-only by construction); this surface's
-    // refusal is format-aware, so the format resolves first (the helper
-    // below). When even the prefix cannot resolve the format, the
-    // refusal defers to the core's authoritative resolve — §6's
-    // resolve-first clause: a capability refusal cannot name a format it
-    // has not resolved.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // The capability refusal fires HERE — exactly where the eight
+    // PDF-only siblings fire theirs. They can name their format without
+    // resolving (PDF-only by construction); this surface's refusal is
+    // format-aware, so the probe resolves it first. An explicit non-Excel
+    // `format=` decides from the name alone under the GIL (zero
+    // filesystem access); everything else resolves off-GIL in its own
+    // `py.detach`, and the path lane's opened handle and sniff prefix are
+    // kept for the read below (one open, one read). When even the prefix
+    // cannot resolve the format, the refusal defers to the core's
+    // authoritative resolve — §6's resolve-first clause: a capability
+    // refusal cannot name a format it has not resolved.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
@@ -1444,7 +1363,7 @@ pub fn page_geometry(
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     let entries = match py.detach(move || {
         let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::page_geometry(
             bytes,
@@ -1728,9 +1647,10 @@ impl PageGeometry {
 /// PDF can retry per page with `pages=[i]`), an office
 /// container that will not parse, or a `pages=` selection that names no
 /// page or an out-of-range index. Refusals run in a fixed order: the format
-/// resolves first, then the capability refusal (under the GIL, before the
-/// detach), then the password-kind refusal, then the `max_bytes` refusals,
-/// then the engine's own encrypted doors, then the `pages=` range errors
+/// resolves first, then the capability refusal (from the name-only or
+/// detached content probe, ahead of option parsing), then the password-kind
+/// refusal, then the `max_bytes` refusals, then the engine's own encrypted
+/// doors, then the `pages=` range errors
 /// against the real page count (the range check needs `page_count`, which
 /// needs the open — `pages=[999]` on a locked PDF answers the door error).
 /// Every malformed `pages=`/`max_bytes` refusal reports AFTER the
@@ -1758,10 +1678,12 @@ impl PageGeometry {
 /// page_layout(path, backend="oxide")` is a plain list equality.
 ///
 /// GIL model: the argument marshalling (including `pages=`' parse and
-/// normalization) under the GIL; on `backend="anydoc"` only, a bounded
-/// 64 KiB prefix read that resolves the format so the capability refusal
-/// can fire before the detach; the whole read+resolve+layout pass under
-/// one `py.detach`; then the O(pages × boxes) post-detach native-object
+/// normalization) under the GIL; on `backend="anydoc"` only, the
+/// name-only capability phase under the GIL and the content phase in its
+/// own `py.detach` (the bounded 64 KiB prefix that resolves the format,
+/// plus the path lane's stat/open/fstat), whose opened handle and prefix
+/// the authoritative read reuses; the read+resolve+layout pass under a
+/// second `py.detach`; then the O(pages × boxes) post-detach native-object
 /// materialization (every span, line, word, and image the consumer reads
 /// materializes its native Python object after the detach, on access).
 #[pyfunction(signature = (
@@ -1793,11 +1715,14 @@ pub fn page_layout(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's (one table, one
-    // message), under the GIL, before the detach and before any byte of
-    // the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // message). The name-only phase runs under the GIL; the content phase
+    // runs in its own `py.detach` and keeps the path lane's opened handle
+    // and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
@@ -1813,7 +1738,7 @@ pub fn page_layout(
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::page_layout(
             bytes,
@@ -2285,10 +2210,12 @@ impl PageLayout {
 /// except the zero-value refusal (pdf_oxide's own limits govern there).
 ///
 /// GIL model: page_layout's shape — argument marshalling under the GIL,
-/// the capability refusal (on `backend="anydoc"`) under the GIL before
-/// the detach, the whole read+resolve+tables pass under one `py.detach`,
-/// then the O(pages) entry construction (the nested tables are the
-/// getters', on access, post-detach).
+/// the name-only capability phase under the GIL and (on
+/// `backend="anydoc"`) the content phase in its own `py.detach`, whose
+/// opened handle and prefix the read reuses, then the
+/// read+resolve+tables pass under a second `py.detach`, then the O(pages)
+/// entry construction (the nested tables are the getters', on access,
+/// post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2318,11 +2245,14 @@ pub fn page_tables(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's/page_layout's (one
-    // table, one message), under the GIL, before the detach and before
-    // any byte of the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // table, one message). The name-only phase runs under the GIL; the
+    // content phase runs in its own `py.detach` and keeps the path lane's
+    // opened handle and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
@@ -2338,7 +2268,7 @@ pub fn page_tables(
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::page_tables(
             bytes,
@@ -2770,15 +2700,16 @@ impl PageTables {
 /// there is no per-image selection.
 ///
 /// `format`/`password`/`backend`/`max_bytes`/`pages=` and the refusal
-/// order are `page_layout`'s exactly (the capability refusal under the
-/// GIL first, then the password-kind and max_bytes refusals, then the
-/// engine doors, then the `pages=` range against the real count).
+/// order are `page_layout`'s exactly (the capability refusal first, then
+/// the password-kind and max_bytes refusals, then the engine doors, then the
+/// `pages=` range against the real count).
 ///
 /// GIL model: page_tables' shape — argument marshalling under the GIL,
-/// the capability refusal (on `backend="anydoc"`) under the GIL before
-/// the detach, the whole read+resolve+images pass under one
-/// `py.detach`, then the O(pages) entry construction (the nested images
-/// are the getters', on access, post-detach).
+/// the name-only capability phase under the GIL and (on
+/// `backend="anydoc"`) the content phase in its own `py.detach`, whose
+/// opened handle and prefix the read reuses, then the read+resolve+images
+/// pass under a second `py.detach`, then the O(pages) entry construction
+/// (the nested images are the getters', on access, post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2812,11 +2743,14 @@ pub fn page_images(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's/page_layout's (one
-    // table, one message), under the GIL, before the detach and before
-    // any byte of the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // table, one message). The name-only phase runs under the GIL; the
+    // content phase runs in its own `py.detach` and keeps the path lane's
+    // opened handle and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
@@ -2832,7 +2766,7 @@ pub fn page_images(
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::page_images(
             bytes,
@@ -3003,10 +2937,15 @@ pub fn page_text_chars(
     let password = parse_password(password)?;
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — byte-identical to the other
-    // geometry surfaces' (one table, one message).
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // geometry surfaces' (one table, one message). The name-only phase
+    // runs under the GIL; the content phase runs in its own `py.detach`
+    // and keeps the path lane's opened handle and sniff prefix for the
+    // read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
@@ -3020,7 +2959,7 @@ pub fn page_text_chars(
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::page_text_chars(
             bytes,
@@ -4001,7 +3940,7 @@ impl TextChar {
 /// no filesystem (a chmod-000/directory/missing path answers the format
 /// refusal, its OSError never fires); `ValueError` for
 /// bytes that resolve to no format (`sniff()` is the fix-it), an unknown
-/// `format=` name, a bad backend name, every refused format row (GIL-side,
+/// `format=` name, a bad backend name, every refused format row (binding-side,
 /// resolved from `format=`/the 64 KiB prefix alone, no body read — the 64
 /// KiB format probe runs only when the name alone cannot decide; a
 /// positive content-resolve to a refused kind stops at the prefix and
@@ -4010,15 +3949,17 @@ impl TextChar {
 /// document, an office container that will not parse or pass the
 /// decompression audit, and an over-ceiling input.
 ///
-/// GIL model: the argument marshalling plus the capability probe — a
-/// bounded 64 KiB prefix on the data= lane (NEVER the full buffer; an
-/// explicit non-Excel name consults no bytes at all) or a bounded
-/// prefix read on the path lane — under the GIL; the whole
-/// read+resolve+structure pass under one `py.detach`; then O(payload) of
-/// native-object construction post-detach (the payload pyclasses are
-/// thin getters over plain core structs — structural `==` throughout).
-/// The html lane parses UNTRUSTED markup with the same engine the
-/// conversion pair uses; see docs/documents.md, SECURITY.md.
+/// GIL model: the argument marshalling plus the name-only capability
+/// phase under the GIL (an explicit non-Excel `format=` consults no bytes
+/// and touches no filesystem); the content phase — the bounded 64 KiB
+/// prefix on the data= lane (NEVER the full buffer) or the path lane's
+/// stat/open/fstat/prefix read — in its own `py.detach`, keeping the
+/// opened handle and prefix for the authoritative read (one open, one
+/// read); the read+resolve+structure pass under a second `py.detach`;
+/// then O(payload) of native-object construction post-detach (the payload
+/// pyclasses are thin getters over plain core structs — structural `==`
+/// throughout). The html lane parses UNTRUSTED markup with the same
+/// engine the conversion pair uses; see docs/documents.md, SECURITY.md.
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -4039,20 +3980,31 @@ pub fn document_structure(
     let source = parse_source(path, data, "document_structure")?;
     let format = parse_format(format)?;
     let backend = parse_backend(backend)?;
-    // The capability refusal fires HERE — under the GIL, before the
-    // detach and before any byte of the document is read — for EVERY
-    // backend (the format-level family precedes the backend check; the
-    // geometry surfaces' probe is anydoc-only because their refusals
-    // are, and this surface's are not). The probe resolves from the
-    // format name (an explicit name that resolves to a non-Excel kind
-    // consults NO bytes and touches NO filesystem — the path branch's
-    // open(2) has no business running when the name decides), the
-    // content markers in the 64 KiB prefix (data= hands the probe the
-    // BOUNDED prefix, never the full buffer), or the
-    // name hint's extension — the same precedence the core's resolve
-    // runs — and defers when even the prefix cannot resolve (the
-    // core's authoritative resolve is the only truth).
-    let probed_kind = match probe_structure(&source, format, backend) {
+    // The capability refusal fires HERE — for EVERY backend (the
+    // format-level family precedes the backend check; the geometry
+    // surfaces' probe is anydoc-only because their refusals are, and
+    // this surface's are not). The name-only phase runs under the GIL:
+    // an explicit `format=` that resolves to a non-Excel kind consults
+    // NO bytes and touches NO filesystem (the path lane's open(2) has no
+    // business running when the name decides). Everything else resolves
+    // from the content markers in the 64 KiB prefix (data= hands the
+    // probe the BOUNDED prefix, never the full buffer) or the name
+    // hint's extension — the same precedence the core's resolve runs — in
+    // the content phase's own `py.detach`, which also keeps the opened
+    // handle and prefix for the read below. The probe defers when even
+    // the prefix cannot resolve (the core's authoritative resolve is the
+    // only truth).
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_source(
+        py,
+        &source,
+        format,
+        backend,
+        documents_impl::probe_structure_capability,
+    );
+    let probed_kind = match capability {
         Ok(kind) => kind,
         Err(refusal) => return Err(document_error(py, refusal)?),
     };
@@ -4076,7 +4028,7 @@ pub fn document_structure(
     }
     let report = match py.detach(move || {
         let (bytes, hint) = source
-            .into_structure_input(max_bytes, format, backend)
+            .into_structure_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         documents_impl::document_structure(
             bytes,
@@ -4093,59 +4045,6 @@ pub fn document_structure(
     // getters, materializing their entries on access (the PageTables
     // residue class).
     Ok(DocumentStructure { inner: report })
-}
-
-/// The structure surface's pre-read capability probe (the
-/// `probe_capability_refusal` twin, keyed on the structure table and
-/// fired for EVERY backend): the format-level refusal the call will
-/// raise, resolved as far as the format resolves without the
-/// authoritative read. `Ok(None)` defers an unresolved or unreadable
-/// probe to the core; `Ok(Some(kind))` also feeds pre-read option checks.
-fn probe_structure(
-    source: &Source<'_>,
-    format: Option<&str>,
-    backend: Backend,
-) -> Result<Option<documents_impl::Kind>, DocumentError> {
-    match source {
-        Source::Data(bytes) => documents_impl::probe_structure_capability(
-            probe_sniff_bytes(bytes, format),
-            None,
-            format,
-            backend,
-        ),
-        Source::Path(path) => {
-            // The name-decided refusal opens NOTHING (the claim at the
-            // docstring above — "resolved from format=… no body read" —
-            // is now true of the path lane too): an explicit format=
-            // that resolves to a non-Excel kind decides from the name
-            // alone, so a chmod-000 file with format=pdf answers the
-            // "cannot serve pdf" refusal (measured pre-fix:
-            // PermissionError INSTEAD of the refusal — the probe
-            // opened and read the file it was about to refuse), a
-            // directory answers it (pre-fix IsADirectoryError), a
-            // missing path answers it (pre-fix FileNotFoundError).
-            // Excel keeps the prefix read: the OLE-container union
-            // decision is bytes'.
-            if name_decides_probe(format) {
-                return documents_impl::probe_structure_capability(&[], None, format, backend);
-            }
-            let gated = std::fs::metadata(path)
-                .map_err(|_| ())
-                .and_then(|meta| refuse_non_regular(path, meta.file_type()).map_err(|_| ()));
-            if gated.is_err() {
-                return Ok(None);
-            }
-            let Ok(mut file) = std::fs::File::open(path) else {
-                return Ok(None);
-            };
-            let Ok((prefix, _over)) =
-                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-            else {
-                return Ok(None);
-            };
-            documents_impl::probe_structure_capability(&prefix, path.to_str(), format, backend)
-        }
-    }
 }
 
 /// The `document_structure` report: the resolved format's vocabulary name
@@ -6840,6 +6739,180 @@ pub(crate) const MAX_INPUT_READ: usize = 512 * 1024 * 1024;
 /// prefix and the CSV sniff bound cannot drift.
 const SNIFF_PREFIX: usize = documents_impl::SNIFF_PREFIX_BYTES;
 
+/// An opened `path=` input kept from the pre-read capability probe so the
+/// authoritative read never opens the file a second time: the handle, the
+/// post-open `fstat` the probe gated on, and the bounded sniff prefix
+/// already read from it (the handle's offset sits at the prefix's end).
+/// Dropping it releases the fd, so every exit from the probe and the
+/// option phase — success, refusal, option error, I/O error — is leak-free
+/// by `Drop`, never by a hand-written close.
+struct ProbedFile {
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+    prefix: Vec<u8>,
+}
+
+/// The pre-read capability probe's outcome: the routing table's answer and
+/// the opened handle the authoritative read reuses.
+struct Probe {
+    /// `Err` = the probed row is one this surface/backend cannot serve.
+    /// `Ok(None)` = the format did not resolve (or the probe could not
+    /// open/read the input): the core's authoritative resolve on the real
+    /// bytes, post-read, stays the only truth.
+    capability: Result<Option<documents_impl::Kind>, DocumentError>,
+    /// The `path=` lane's kept handle; `None` on the `data=` lane (its
+    /// bytes are resident), when the input could not be opened/read (the
+    /// authoritative read then raises the real `OSError`/refusal), and
+    /// when the row was refused (the handle is dropped immediately).
+    file: Option<ProbedFile>,
+}
+
+impl Probe {
+    /// Nothing probed and nothing refused: the read opens the path itself.
+    fn deferred() -> Self {
+        Self {
+            capability: Ok(None),
+            file: None,
+        }
+    }
+}
+
+/// One surface's pre-read capability table
+/// ([`documents_impl::probe_geometry_capability`] /
+/// [`documents_impl::probe_structure_capability`]): the two share this
+/// signature, so the probe machinery is written once.
+type CapabilityProbe = fn(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+) -> Result<Option<documents_impl::Kind>, DocumentError>;
+
+/// The pre-read capability probe, split so no filesystem access and no
+/// content sniff runs under the GIL:
+///
+/// 1. **name-only, under the GIL** — an explicit `format=` that resolves to
+///    a non-Excel kind decides from the name alone: zero filesystem access
+///    and zero detach. The refusal must fire ahead of a chmod-000 file's
+///    `PermissionError`, a directory's `IsADirectoryError`, or a missing
+///    path's `FileNotFoundError`.
+/// 2. **content, off-GIL** — the `data=` lane sniffs the bounded
+///    [`SNIFF_PREFIX`] head of the caller's bytes (never the whole buffer),
+///    and the `path=` lane stats, opens, re-stats the open handle (`fstat`,
+///    the authority a stat/open race cannot fool), gates the kind on both
+///    stats, and reads the same bounded prefix. The handle and prefix are
+///    kept in the returned [`Probe`] for the authoritative read.
+///
+/// A FIFO/device is refused before `open(2)`: a no-writer FIFO blocks inside
+/// open, and `/dev/zero` reads unboundedly. Any I/O or non-regular failure
+/// during the probe drops the handle and defers to the authoritative read,
+/// so option parsing runs first and the read raises the exact pinned
+/// `OSError`/non-regular `ValueError`. A capability refusal drops the handle
+/// immediately and is returned ahead of option parsing.
+fn probe_source(
+    py: Python<'_>,
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+    capability: CapabilityProbe,
+) -> Probe {
+    if name_decides_probe(format) {
+        return Probe {
+            capability: capability(&[], None, format, backend),
+            file: None,
+        };
+    }
+    py.detach(|| probe_content(source, format, backend, capability))
+}
+
+/// The geometry surfaces' probe: their refusals are anydoc-only, so the
+/// `auto`/`oxide` rows serve every format and pay for no probe at all.
+fn probe_geometry(
+    py: Python<'_>,
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+) -> Probe {
+    if backend != Backend::Anydoc {
+        return Probe::deferred();
+    }
+    probe_source(
+        py,
+        source,
+        format,
+        backend,
+        documents_impl::probe_geometry_capability,
+    )
+}
+
+/// [`probe_source`]'s content phase: the part that must never run under the
+/// GIL.
+fn probe_content(
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+    capability: CapabilityProbe,
+) -> Probe {
+    match source {
+        // The data= lane's own byte budget: the bounded 64 KiB head the path
+        // lane reads, NEVER the whole buffer — the sniff walks the slice
+        // (`looks_like_html` is a lossy-UTF-8 walk of the whole input), and a
+        // 128 MiB blob held the GIL 356.5 ms max (measured) when this ran
+        // pre-detach. The Excel carve-out survives here (name-decided calls
+        // never reach this phase), so the OLE-container union decision still
+        // fires pre-read.
+        Source::Data(bytes) => Probe {
+            capability: capability(
+                &bytes[..bytes.len().min(SNIFF_PREFIX)],
+                None,
+                format,
+                backend,
+            ),
+            file: None,
+        },
+        Source::Path(path) => {
+            let Ok(ProbedFile { file, meta, prefix }) = open_probe_file(path) else {
+                return Probe::deferred();
+            };
+            let capability = capability(&prefix, path.to_str(), format, backend);
+            if capability.is_err() {
+                // Refused: nothing will read the handle; drop it now.
+                return Probe {
+                    capability,
+                    file: None,
+                };
+            }
+            Probe {
+                capability,
+                file: Some(ProbedFile { file, meta, prefix }),
+            }
+        }
+    }
+}
+
+/// Open `path` for the content probe: the pre-open stat refusal, the open,
+/// the post-open `fstat` refusal, and the bounded sniff-prefix read.
+fn open_probe_file(path: &std::path::Path) -> Result<ProbedFile, InputError> {
+    let pre = std::fs::metadata(path).map_err(InputError::Io)?;
+    refuse_non_regular(path, pre.file_type())?;
+    let mut file = std::fs::File::open(path).map_err(InputError::Io)?;
+    let meta = file.metadata().map_err(InputError::Io)?;
+    refuse_non_regular(path, meta.file_type())?;
+    let (prefix, _over) = documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+        .map_err(InputError::Io)?;
+    Ok(ProbedFile { file, meta, prefix })
+}
+
+/// Whether an explicit `format=` alone decides this probe: the name resolves
+/// to a kind, and that kind is not Excel (the one kind whose probe consults
+/// bytes — the OLE-container decision).
+fn name_decides_probe(format: Option<&str>) -> bool {
+    matches!(
+        format.map(documents_impl::Kind::from_name),
+        Some(Some(kind)) if kind != documents_impl::Kind::Excel
+    )
+}
+
 impl Source<'_> {
     /// The bytes alone: the PDF family's entry (no name to consult:
     /// those functions are PDF-only by construction). `max_bytes` is the
@@ -6885,7 +6958,7 @@ impl Source<'_> {
         format: Option<&str>,
         backend: Backend,
     ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Conversion)
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Conversion, None)
     }
 
     /// The bytes and the name hint: the GEOMETRY probe's entry. The
@@ -6909,13 +6982,17 @@ impl Source<'_> {
     ///   `OSError`, a FIFO the same refusal) but nothing is read. A
     ///   directory keeps its pinned EISDIR read refusal, so only regular
     ///   files pass.
+    ///
+    /// `probed` is the capability probe's kept handle and prefix: where
+    /// present the read continues from it instead of opening the path again.
     fn into_geometry_input(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
+        probed: Option<ProbedFile>,
     ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Geometry)
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Geometry, probed)
     }
 
     /// The bytes and the name hint: the STRUCTURE surface's entry. No
@@ -6932,55 +7009,74 @@ impl Source<'_> {
     /// so a 40 MiB odt would get a ceiling refusal instead of "no
     /// structure surface for odt". Every served row meters at the 32
     /// MiB default; an explicit budget binds pre-read as everywhere;
-    /// the zero value threads through (CoreSide).
+    /// the zero value threads through (CoreSide). `probed` is the capability
+    /// probe's kept handle and prefix: where present the read continues from
+    /// it instead of opening the path again.
     fn into_structure_input(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
+        probed: Option<ProbedFile>,
     ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Structure)
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Structure, probed)
     }
 
-    /// [`Source::into_input`]/[`Source::into_geometry_input`]'s shared
-    /// body, keyed by which routing table meters the read.
-    fn read_input(
+    /// [`Source::into_input`]/[`Source::into_geometry_input`]/
+    /// [`Source::into_structure_input`]'s shared body, keyed by which
+    /// routing table meters the read. `probed` is the capability probe's
+    /// kept handle: where present the input is neither re-opened nor
+    /// re-stat'd, and the read continues from the probe's offset; the
+    /// `data=` lane never carries one (its bytes are resident).
+    fn read_input_with_probed(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
         spine: Spine,
+        probed: Option<ProbedFile>,
     ) -> Result<(Vec<u8>, Option<String>), InputError> {
         match self {
             Source::Path(path) => {
                 // parse_path already validated the Unicode, so the hint is
                 // always representable; `.to_str()` cannot fail here.
                 let hint_name = path.to_str().map(str::to_string);
-                // The fast refusal, before open(2) is ever entered: a FIFO
-                // with no writer blocks inside open (the GIL released, the
-                // thread unreclaimable), and /dev/zero reads unboundedly
-                // once opened, so the exotic kinds must be turned away at
-                // the stat, not at the open. This is the cheap gate; the
-                // fstat below is the authority.
-                let pre = std::fs::metadata(&path).map_err(InputError::Io)?;
-                refuse_non_regular(&path, pre.file_type())?;
-                refuse_over_ceiling(max_bytes, Some(pre.file_type()), pre.len())?;
-                // The authority: fstat on the open handle; whatever a
-                // stat/open race did to the path in between, this is the
-                // file the read below actually reads, and it must be a
-                // regular file under the same budget. (Directories
-                // deliberately flow past both checks: their pinned
-                // refusal is the read's own EISDIR OSError, unchanged.)
-                let mut file = std::fs::File::open(&path).map_err(InputError::Io)?;
-                let meta = file.metadata().map_err(InputError::Io)?;
-                refuse_non_regular(&path, meta.file_type())?;
+                let (file, meta, prefix) = match probed {
+                    // The probe already ran both kind gates on this exact
+                    // handle (the pre-open stat and the post-open fstat), so
+                    // only the budget gate and the no-read door rerun.
+                    Some(ProbedFile { file, meta, prefix }) => (file, meta, Some(prefix)),
+                    None => {
+                        // The fast refusal, before open(2) is ever entered:
+                        // a FIFO with no writer blocks inside open (the GIL
+                        // released, the thread unreclaimable), and /dev/zero
+                        // reads unboundedly once opened, so the exotic kinds
+                        // must be turned away at the stat, not at the open.
+                        // This is the cheap gate; the fstat below is the
+                        // authority.
+                        let pre = std::fs::metadata(&path).map_err(InputError::Io)?;
+                        refuse_non_regular(&path, pre.file_type())?;
+                        refuse_over_ceiling(max_bytes, Some(pre.file_type()), pre.len())?;
+                        // The authority: fstat on the open handle; whatever a
+                        // stat/open race did to the path in between, this is
+                        // the file the read below actually reads, and it must
+                        // be a regular file under the same budget.
+                        // (Directories deliberately flow past both checks:
+                        // their pinned refusal is the read's own EISDIR
+                        // OSError, unchanged.)
+                        let file = std::fs::File::open(&path).map_err(InputError::Io)?;
+                        let meta = file.metadata().map_err(InputError::Io)?;
+                        refuse_non_regular(&path, meta.file_type())?;
+                        (file, meta, None)
+                    }
+                };
                 refuse_over_ceiling(max_bytes, Some(meta.file_type()), meta.len())?;
 
-                // The geometry spine's no-read door (the method's doc):
-                // an explicit format name that settles the row as
-                // no-geometry answers without the file. Directories fall
-                // through to the read — the EISDIR refusal is the read's
-                // own, and the door must not swallow it.
+                // The geometry spine's no-read door (the method's doc): an
+                // explicit format name that settles the row as no-geometry
+                // answers without the file. Directories fall through to the
+                // read — the EISDIR refusal is the read's own, and the door
+                // must not swallow it.
                 if spine == Spine::Geometry
                     && !meta.is_dir()
                     && format.is_some_and(documents_impl::is_no_geometry_format)
@@ -6991,73 +7087,15 @@ impl Source<'_> {
                 // The stat is no longer the authority on how much to read: a
                 // lying stat (procfs' st_size=0) or a sparse hole made the
                 // old read_to_end unbounded. The bounded read is the ceiling.
-                let (bytes, over, used_ceiling) = match max_bytes {
-                    // Explicit budget: it is the ceiling, no sniff needed.
-                    Some(limit) => {
-                        if limit == 0 {
-                            // A zero budget binds maximally — nothing of
-                            // the document is read — but the value itself
-                            // is the CORE's sequenced refusal on this
-                            // surface (§6: after the capability and
-                            // password-kind checks), so the sniff prefix
-                            // (the metering read's own first phase) still
-                            // feeds the core's resolve and nothing more.
-                            let (prefix, _) = documents_impl::read_bounded_into(
-                                &mut file,
-                                Vec::new(),
-                                SNIFF_PREFIX,
-                            )
-                            .map_err(map_read_err)?;
-                            return Ok((prefix, hint_name));
-                        }
-                        let (b, o) = documents_impl::read_bounded_into(file, Vec::new(), limit)
-                            .map_err(map_read_err)?;
-                        (b, o, limit)
-                    }
-                    None => {
-                        // Phase 1: a bounded prefix, then a content-only lane guess.
-                        let (prefix, _prefix_over) =
-                            documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                                .map_err(map_read_err)?;
-                        // We ignore whether the prefix alone exceeded SNIFF_PREFIX
-                        // (_prefix_over is true for any file over 64 KiB): phase 2
-                        // re-reads from the current file position and the real
-                        // ceiling (>= 32 MiB) governs the refusal below.
-                        let ceiling = match spine {
-                            Spine::Conversion => documents_impl::provisional_read_ceiling(
-                                &prefix,
-                                hint_name.as_deref(),
-                                format,
-                                backend,
-                                MAX_INPUT_READ,
-                            ),
-                            Spine::Geometry => documents_impl::provisional_geometry_read_ceiling(
-                                &prefix,
-                                hint_name.as_deref(),
-                                format,
-                                backend,
-                                MAX_INPUT_READ,
-                            ),
-                            // The structure surface's every served row
-                            // meters at the 32 MiB default (the html
-                            // lane included: the conversion lane's ~23x
-                            // measured amplification is a LOWER bound
-                            // for the structure lane, which also holds
-                            // the node array); refused rows never reach
-                            // this read (the capability probe refuses
-                            // them under the GIL), and an unresolvable
-                            // prefix meters — the safe direction, the
-                            // core's authoritative resolve refusing it
-                            // post-read anyway.
-                            Spine::Structure => documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT,
-                        };
-                        // Phase 2: continue from the SAME file (position is already past
-                        // the prefix), prepending the prefix we already read.
-                        let (b, o) = documents_impl::read_bounded_into(file, prefix, ceiling)
-                            .map_err(map_read_err)?;
-                        (b, o, ceiling)
-                    }
-                };
+                let (bytes, over, used_ceiling) = read_open_file(
+                    file,
+                    prefix,
+                    max_bytes,
+                    hint_name.as_deref(),
+                    format,
+                    backend,
+                    spine,
+                )?;
                 if over {
                     // The honest number: the ceiling phase 2 actually enforced
                     // (the explicit budget, or the provisional lane ceiling under
@@ -7081,6 +7119,109 @@ impl Source<'_> {
                 Ok((bytes.to_vec(), None))
             }
         }
+    }
+}
+
+/// The authoritative read over an already-open, already-gated handle: the
+/// two-phase read, the zero-budget prefix return, and the ceiling answer.
+/// `prefix` is the probe's already-read sniff head — the handle's offset
+/// sits at its end — or `None` when this read itself opens the bytes.
+/// Returns the bytes, whether the input exceeded the enforced ceiling, and
+/// that ceiling.
+fn read_open_file(
+    mut file: std::fs::File,
+    prefix: Option<Vec<u8>>,
+    max_bytes: Option<usize>,
+    hint_name: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    spine: Spine,
+) -> Result<(Vec<u8>, bool, usize), InputError> {
+    match max_bytes {
+        // Explicit budget: it is the ceiling, no sniff needed. The zero value
+        // binds maximally — nothing of the document is read — but the value
+        // itself is the CORE's sequenced refusal on this surface (§6: after
+        // the capability and password-kind checks), so the sniff prefix (the
+        // metering read's own first phase) still feeds the core's resolve and
+        // nothing more.
+        Some(0) => {
+            let prefix = match prefix {
+                Some(prefix) => prefix,
+                None => {
+                    documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+                        .map_err(map_read_err)?
+                        .0
+                }
+            };
+            Ok((prefix, false, SNIFF_PREFIX))
+        }
+        Some(limit) => {
+            // The probe's prefix is this read's first phase: when it alone is
+            // over the budget, the input is over the budget, and a second
+            // read would only discover the same thing.
+            if prefix.as_ref().is_some_and(|prefix| prefix.len() > limit) {
+                return Ok((Vec::new(), true, limit));
+            }
+            let (bytes, over) =
+                documents_impl::read_bounded_into(file, prefix.unwrap_or_default(), limit)
+                    .map_err(map_read_err)?;
+            Ok((bytes, over, limit))
+        }
+        None => {
+            // Phase 1: a bounded prefix, then a content-only lane guess. A
+            // prefix the probe already read skips the first phase (its `over`
+            // flag is ignored: it is true for any file over 64 KiB, while the
+            // real ceiling, >= 32 MiB, governs the refusal).
+            let prefix = match prefix {
+                Some(prefix) => prefix,
+                None => {
+                    documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+                        .map_err(map_read_err)?
+                        .0
+                }
+            };
+            let ceiling = provisional_ceiling(&prefix, hint_name, format, backend, spine);
+            // Phase 2: continue from the SAME handle (its position is already
+            // past the prefix), prepending the prefix already read.
+            let (bytes, over) =
+                documents_impl::read_bounded_into(file, prefix, ceiling).map_err(map_read_err)?;
+            Ok((bytes, over, ceiling))
+        }
+    }
+}
+
+/// The two-phase read's provisional lane ceiling, keyed on the routing table
+/// that meters the read.
+fn provisional_ceiling(
+    prefix: &[u8],
+    hint_name: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    spine: Spine,
+) -> usize {
+    match spine {
+        Spine::Conversion => documents_impl::provisional_read_ceiling(
+            prefix,
+            hint_name,
+            format,
+            backend,
+            MAX_INPUT_READ,
+        ),
+        Spine::Geometry => documents_impl::provisional_geometry_read_ceiling(
+            prefix,
+            hint_name,
+            format,
+            backend,
+            MAX_INPUT_READ,
+        ),
+        // The structure surface's every served row meters at the 32 MiB
+        // default (the html lane included: the conversion lane's ~23x
+        // measured amplification is a LOWER bound for the structure lane,
+        // which also holds the node array); refused rows never reach this
+        // read (the capability probe refuses them), and an unresolvable
+        // prefix meters — the safe direction, the core's authoritative
+        // resolve refusing it post-read anyway.
+        Spine::Structure => documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT,
     }
 }
 

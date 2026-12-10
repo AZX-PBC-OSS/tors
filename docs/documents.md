@@ -3,7 +3,9 @@
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
 odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. The whole
-read + sniff + convert pass runs inside one `py.detach`, so the GIL stays free
+read + sniff + convert pass runs inside `py.detach` — the capability-probing
+surfaces split it into two, the pre-read probe and the authoritative read,
+never holding the GIL for either — so the GIL stays free
 for the rest of your program while a large document converts. It ships as a
 second wheel:
 
@@ -251,7 +253,8 @@ The rules in brief:
   attempt); the fail-closed door stays every content surface's single encryption
   authority.
 - `max_bytes=` is the input budget. An explicit value binds every engine lane
-  before a byte is read or copied, overriding the default in either
+  before the authoritative read or copy (capability-probing surfaces may first
+  sniff/read their bounded 64 KiB prefix), overriding the default in either
   direction; `None` reads under `MAX_INPUT_READ`, a finite 512 MiB read
   ceiling enforced during the read itself (a bounded prefix picks the lane,
   then the rest is read under that lane's ceiling), plus the existing
@@ -876,9 +879,11 @@ budget: an explicit `format=` naming a non-Excel kind consults NO bytes
 and touches NO filesystem (a chmod-000 file, a directory, or a missing
 path with `format="pdf"` answers the refusal without touching the
 filesystem, so its `OSError` never fires), and on `data=` the probe sniffs
-only the bounded 64 KiB prefix, never the whole buffer (keeping the GIL
-hold bounded on large buffers; the authoritative resolve on the full bytes
-stays post-detach). The served office
+only the bounded 64 KiB prefix, never the whole buffer. The content probe
+runs in its own `py.detach`, and on `path=` it keeps the opened handle and
+that prefix for the authoritative read — one open, one read, with the
+file's fstat taken after the open. The authoritative resolve on the full
+bytes stays in the read's own detach. The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
 whole-document markdown; the raw layers are office_oxide's). html's and
 msg's forced backends are conversion's own `UnsupportedBackend` pair,
@@ -1247,13 +1252,14 @@ branch). `sniff` stays sync-only: its cost is a container parse, but it
 remains a single short native pass a sync caller runs directly.
 
 Every function runs its whole native pass (file read, format sniff, engine
-conversion, and `to_text`'s strip) inside one `py.detach`, with only the
-argument borrow, validation, and the O(output) return marshalling under the
-GIL. The O(n) bytes copy a `data=` call pays rides inside the detach with the
-rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The official
-pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat gap
-23.6 ms on a 9-page document, growing with document size), so this payload
-calls the crate's Rust API directly under `py.detach` instead.
+conversion, and `to_text`'s strip) inside `py.detach` (the capability-probing
+surfaces take two: the pre-read probe and the authoritative read), with only
+the argument borrow, validation, and the O(output) return marshalling under
+the GIL. The O(n) bytes copy a `data=` call pays rides inside the detach with
+the rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The
+official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
+gap 23.6 ms on a 9-page document, growing with document size), so this
+payload calls the crate's Rust API directly under `py.detach` instead.
 
 The bands are pinned by the heartbeat-granularity gates in
 `tests/test_documents_engines.py`, `tests/test_documents_page_layout.py`,

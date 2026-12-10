@@ -1190,12 +1190,12 @@ def test_page_geometry_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
 
 @pytest.mark.timing
 def test_document_structures_probe_sniffs_a_prefix_not_the_whole_blob() -> None:
-    """Pre-detach format sniffing must only inspect a bounded prefix under
-    the GIL: sniffing the full ``data=`` buffer (e.g. lossy-walking a
-    128 MiB invalid-UTF-8 blob in ``looks_like_html``) blocks the GIL for
-    hundreds of milliseconds. Passing only the bounded 64 KiB prefix keeps
+    """Content probing must inspect only a bounded prefix, off the GIL:
+    sniffing the full ``data=`` buffer (e.g. lossy-walking a 128 MiB
+    invalid-UTF-8 blob in ``looks_like_html``) would otherwise block the GIL
+    for hundreds of milliseconds. Detaching the bounded 64 KiB probe keeps
     the worst event-loop heartbeat gap at the ping floor while the call
-    refuses unknown content post-detach."""
+    refuses unknown content in the authoritative read."""
     from test_gil_release import _assert_loop_stays_responsive
 
     blob = b"\xff" * (128 * 1024 * 1024)  # invalid UTF-8, every byte
