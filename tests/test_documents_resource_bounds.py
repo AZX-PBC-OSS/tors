@@ -36,6 +36,11 @@
   geometry no-geometry ``format=`` fast path all peak far below the buffer
   size, while the pdf/office lanes (whose readers take an owned buffer) still
   materialize it.
+- Shared binding views: eight HELD answers from a ``PageImagesData`` /
+  ``XlsxStructure`` / ``DocxStructure`` / ``HtmlStructure`` getter cost the
+  wrapper handles, not eight copies of the payload, and a leaf retained across
+  repeated parse-extract-retain-drop cycles (parent and siblings dropped,
+  collected) still answers exactly what it answered while the parent lived.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than
@@ -69,8 +74,12 @@ from tors_documents import (
 
 from documents import (
     ENGINES_CORPUS,
+    generate_docx_shared_leaves,
+    generate_html_shared_leaves,
     generate_msg_structure,
     generate_msg_with_attachment,
+    generate_pdf_layout_gradient_images,
+    generate_xlsx_inline_text,
     generate_xlsx_shared_text,
 )
 
@@ -1496,3 +1505,239 @@ class TestHtmlTitleTranscodeStaysBounded:
             f"whose title closes in the head (cap {_HTML_TITLE_RSS_DELTA_CAP_KIB} KiB): "
             f"the body was transcoded:\n{report}"
         )
+
+
+# --- shared getter access and retained-leaf lifetimes ------------------------
+
+# Every entry of the four payload fixtures below owns `_SHARED_VIEW_TEXT`
+# (~8 KiB), so one payload is ~8 MiB and the docx's is ~24 MiB (its paragraph
+# repeats the links' text in its own block text): a getter that copies the
+# payload per access costs one payload per read, which is what the access bound
+# below excludes.
+_SHARED_VIEW_ENTRIES = 1024
+_SHARED_VIEW_MARKER = "RETAINED-LEAF-MARKER "
+_SHARED_VIEW_TEXT = _SHARED_VIEW_MARKER + "S" * (8192 - len(_SHARED_VIEW_MARKER))
+_SHARED_VIEW_IMAGE_SIZE = 512
+_SHARED_VIEW_IMAGE_COUNT = 32
+_SHARED_VIEW_READS = 8
+_SHARED_VIEW_CYCLES = 10
+
+# Incremental VmHWM ceiling for eight HELD getter answers: a per-access payload
+# copy would add 8 x payload (64 MiB on the smallest fixture, 192 MiB on the
+# docx), while the shared views hold one wrapper handle per entry (~0.5 MiB for
+# the widest list). Measured on this tree by emulating the copy (one held
+# payload copy per access): +56 to +86 MiB, against +0.0 MiB for the shared
+# views.
+_SHARED_VIEW_ACCESS_CAP_KIB = 20 * 1024
+
+_SHARED_VIEW_FIXTURES = {
+    "page-images": lambda: generate_pdf_layout_gradient_images(
+        _SHARED_VIEW_IMAGE_SIZE, _SHARED_VIEW_IMAGE_COUNT
+    ),
+    "xlsx": lambda: generate_xlsx_inline_text(_SHARED_VIEW_TEXT, _SHARED_VIEW_ENTRIES),
+    "docx": lambda: generate_docx_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
+    "html": lambda: generate_html_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
+}
+
+# The leaf families the shared views claim, each resolved out of one of the
+# fixtures above (the fixture is the leaf's parent container).
+_RETAINED_LEAF_FAMILIES = {
+    "image-entry": "page-images",
+    "image-bytes": "page-images",
+    "xlsx-cell": "xlsx",
+    "docx-cell": "docx",
+    "docx-link": "docx",
+    "docx-image": "docx",
+    "html-grid-cell": "html",
+    "html-annotation": "html",
+}
+
+_SHARED_VIEW_ACCESS_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+
+from tors_documents import document_structure, page_images
+
+family, path, reads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = open(path, "rb").read()
+if family == "page-images":
+    page = page_images(data=data, decode="pixels")[0]
+    read = lambda: page.images
+elif family == "xlsx":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.sheets
+elif family == "docx":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.blocks
+elif family == "html":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.nodes
+else:
+    raise SystemExit(f"unknown family {family}")
+
+# The parse pass sits outside the window and every answer is HELD: a getter
+# that copies the payload grows the peak by reads x payload, while a
+# wrapper-per-entry answer grows it by the wrapper objects alone.
+before, _ = _peak_kib()
+answers = [read() for _ in range(reads)]
+assert all(len(answer) > 0 for answer in answers), "a getter answered an empty payload"
+after, source = _peak_kib()
+print(f"family={family} units={len(answers[0])} growth={after - before} kB source={source}")
+"""
+)
+
+_SHARED_VIEW_RETAIN_CHILD = """\
+import gc
+import sys
+
+from tors_documents import document_structure, page_images
+
+family, path, cycles, marker = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+data = open(path, "rb").read()
+
+
+def extract_leaf():
+    if family == "image-entry":
+        leaf = page_images(data=data, decode="pixels")[0].images[0]
+        assert leaf.data.kind == "raw"
+        assert len(leaf.data.pixels) == leaf.width_px * leaf.height_px
+        return leaf
+    if family == "image-bytes":
+        leaf = page_images(data=data, decode="pixels")[0].images[0].data
+        assert leaf.kind == "raw" and len(leaf.pixels) > 0
+        return leaf
+    payload = document_structure(data=data).payload
+    if family == "xlsx-cell":
+        leaf = payload.sheets[0].cells[0]
+        assert leaf.value.startswith(marker)
+        return leaf
+    if family == "docx-cell":
+        table = next(block for block in payload.blocks if block.table is not None)
+        leaf = table.table.cells[0]
+        assert leaf.text.startswith(marker)
+        return leaf
+    if family == "docx-link":
+        block = next(block for block in payload.blocks if block.links)
+        leaf = block.links[0]
+        assert leaf.text.startswith(marker) and leaf.href
+        return leaf
+    if family == "docx-image":
+        block = next(block for block in payload.blocks if block.images)
+        leaf = block.images[0]
+        assert (leaf.relationship_id, leaf.file_ext) == ("rId9", "png")
+        return leaf
+    if family == "html-grid-cell":
+        node = next(node for node in payload.nodes if node.grid is not None)
+        leaf = node.grid.cells[0]
+        assert leaf.content.startswith(marker)
+        return leaf
+    if family == "html-annotation":
+        node = next(node for node in payload.nodes if node.annotations)
+        leaf = node.annotations[0]
+        assert leaf.url.startswith("https://example.com/")
+        return leaf
+    raise SystemExit(f"unknown family {family}")
+
+
+retained = []
+for _ in range(cycles):
+    leaf = extract_leaf()
+    retained.append((leaf, repr(leaf)))
+    del leaf
+    gc.collect()
+# Every parent is dropped and collected, and the leaves still answer exactly
+# what they answered while the parent was alive: a retained handle that had
+# leaned on its parent's storage would read back freed or differing state.
+for leaf, fingerprint in retained:
+    assert repr(leaf) == fingerprint, family
+print(f"family={family} units={len(retained)}")
+"""
+
+
+def _parse_shared_view_report(report: str, family: str) -> tuple[int, int, str]:
+    """Parse the access probe's ``units``, ``growth`` (KiB) and peak ``source``."""
+    found = re.search(
+        rf"^family={re.escape(family)} units=(\d+)( growth=(-?\d+) kB source=(\w+))?$",
+        report,
+        re.M,
+    )
+    assert found, f"the {family} probe did not report its outcome:\n{report}"
+    growth = found.group(3)
+    return int(found.group(1)), int(growth) if growth is not None else 0, found.group(4) or "none"
+
+
+class TestSharedViewsDoNotCopyPayloads:
+    """A getter over a shared payload answers wrapper handles: eight held
+    answers cost the wrappers, never eight copies of the payload (the
+    regression this excludes is a getter that deep-clones the vector, string
+    or byte buffer on every attribute access)."""
+
+    @pytest.mark.parametrize(
+        ("family", "units"),
+        [("page-images", _SHARED_VIEW_IMAGE_COUNT), ("xlsx", 1), ("docx", 2), ("html", 2)],
+        ids=["page-images", "xlsx-sheets", "docx-blocks", "html-nodes"],
+    )
+    def test_repeated_getter_access_stays_bounded(
+        self, family: str, units: int, tmp_path: Path
+    ) -> None:
+        path = tmp_path / f"{family}.bin"
+        path.write_bytes(_SHARED_VIEW_FIXTURES[family]())
+        done = _run_subprocess(
+            _SHARED_VIEW_ACCESS_CHILD, family, str(path), str(_SHARED_VIEW_READS), timeout=120.0
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {family} probe died by signal:\n{report}"
+        assert done.returncode == 0, f"the {family} probe failed:\n{report}"
+
+        answered, growth_kib, source = _parse_shared_view_report(done.stdout, family)
+        assert answered == units, (
+            f"{family}: the getter answered {answered} entries for a fixture of {units}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert growth_kib < _SHARED_VIEW_ACCESS_CAP_KIB, (
+            f"{family}: {_SHARED_VIEW_READS} held getter answers grew VmHWM by "
+            f"{growth_kib} KiB (cap {_SHARED_VIEW_ACCESS_CAP_KIB} KiB): the getter "
+            f"copies the payload on every access:\n{report}"
+        )
+
+
+class TestRetainedLeafOutlivesItsParent:
+    """A retained leaf stands on its own: each cycle parses the document,
+    keeps one leaf, drops the parent and collects, and every retained leaf
+    still answers exactly what it answered while the parent was alive.
+
+    The parent's own memory is free because every leaf is its own `Arc` (the
+    construction site is the guarantee); what a Python probe CAN observe is
+    that the leaf does not lean on the parent's storage, which is what this
+    pins. It is not pinned as an RSS threshold: repeated parses of one document
+    retain ~one payload per call in the office and html lanes independently of
+    this binding (measured on this tree — a bare `document_structure` re-parse
+    with nothing retained grows RSS by the payload's size each cycle, while the
+    pdf lane grows only by the leaves it keeps), so such a bound would judge the
+    engine's own per-call behaviour rather than leaf lifetime."""
+
+    @pytest.mark.parametrize("family", sorted(_RETAINED_LEAF_FAMILIES))
+    def test_retained_leaves_stay_readable_after_every_parent_is_dropped(
+        self, family: str, tmp_path: Path
+    ) -> None:
+        fixture = _RETAINED_LEAF_FAMILIES[family]
+        path = tmp_path / f"{fixture}.bin"
+        path.write_bytes(_SHARED_VIEW_FIXTURES[fixture]())
+        done = _run_subprocess(
+            _SHARED_VIEW_RETAIN_CHILD,
+            family,
+            str(path),
+            str(_SHARED_VIEW_CYCLES),
+            _SHARED_VIEW_MARKER,
+            timeout=180.0,
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {family} probe died by signal:\n{report}"
+        assert done.returncode == 0, (
+            f"the {family} probe failed (the retained leaves must stay intact and "
+            f"readable once every parent is dropped):\n{report}"
+        )
+
+        retained, _, _ = _parse_shared_view_report(done.stdout, family)
+        assert retained == _SHARED_VIEW_CYCLES, report

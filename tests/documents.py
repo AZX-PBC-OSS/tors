@@ -1622,6 +1622,24 @@ def generate_xlsx_shared_text(text: str, cells: int = 1) -> bytes:
     )
 
 
+def generate_xlsx_inline_text(text: str, cells: int = 1) -> bytes:
+    """One worksheet whose `cells` cells each carry their OWN inline string:
+    the shared-view fixtures' distinct-payload workbook. Unlike
+    ``generate_xlsx_shared_text`` (one interned string, cheap to copy), every
+    cell here owns its text, so a getter that deep-clones the cell list
+    allocates `cells` × `len(text)`."""
+    main = _MAIN_NS
+    escaped = _xml_escape(text)
+    rows = "".join(
+        f'<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{escaped}</t></is></c></row>'
+        for row in range(1, cells + 1)
+    )
+    sheet = _XML_DECL + (
+        f'<worksheet xmlns="{main}"><sheetData>{rows}</sheetData></worksheet>'
+    )
+    return _xlsx_package(sheet, sheet_name="Inline")
+
+
 def generate_xlsx_text_shapes(shared: str, inline: str, error: str) -> bytes:
     """One worksheet carrying all three cell-text shapes: a shared string
     (A1), an inline string (A2), and an error (A3)."""
@@ -1938,6 +1956,50 @@ def generate_docx_cells(cells: int) -> bytes:
     )
 
 
+def generate_docx_shared_leaves(count: int, text: str) -> bytes:
+    """One docx whose body carries `count` of each DOCX structure leaf: a
+    `count`-row single-column table (the cells), and one paragraph holding
+    `count` hyperlinks and `count` pictures, every text field `text` — the
+    shared-view fixtures' bulk payload. Each leaf's parent owns its text, so
+    a leaf that retains its parent (or a getter that deep-clones the block
+    list) allocates `count` × `text`."""
+    escaped = _xml_escape(text)
+    rows = "".join(
+        f"<w:tr><w:tc><w:p><w:r><w:t>{escaped}</w:t></w:r></w:p></w:tc></w:tr>"
+        for _ in range(count)
+    )
+    inline = "".join(
+        f'<w:hyperlink r:id="rId7"><w:r><w:t>{escaped}</w:t></w:r></w:hyperlink>'
+        f'<w:r>{_docx_structure_drawing("rId9")}</w:r>'
+        for _ in range(count)
+    )
+    document = (
+        _XML_DECL
+        + f'<w:document xmlns:w="{_W_NS}" xmlns:r="{_DOC_NS}"><w:body>'
+        '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>'
+        + rows
+        + "</w:tbl>"
+        + f"<w:p>{inline}</w:p>"
+        + "</w:body></w:document>"
+    )
+    rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId7" Type="{_DOC_NS}/hyperlink" '
+        'Target="https://example.com/bulk" TargetMode="External"/>'
+        f'<Relationship Id="rId9" Type="{_DOC_NS}/image" Target="media/image9.png"/>'
+        "</Relationships>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", DOCX_CONTENT_TYPES.encode("utf-8")),
+            ("_rels/.rels", DOCX_RELS.encode("utf-8")),
+            ("word/document.xml", document.encode("utf-8")),
+            ("word/_rels/document.xml.rels", rels.encode("utf-8")),
+            ("word/media/image9.png", b"png-bytes"),
+        ]
+    )
+
+
 def generate_docx_merge_grid() -> bytes:
     """One 4-column docx table carrying the merge geometry the structure
     grid must survive in a single walk: a gridSpan pair, a hostile
@@ -1983,6 +2045,28 @@ def generate_html_grid_cells(cells: int) -> bytes:
         "<!DOCTYPE html>\n"
         "<html><head><title>Big grid</title></head><body>"
         f"<table>{rows}</table>"
+        "</body></html>\n"
+    )
+    return document.encode("utf-8")
+
+
+def generate_html_shared_leaves(count: int, text: str) -> bytes:
+    """One HTML page carrying `count` of each HTML structure leaf: a
+    `count`-row single-cell table (the grid cells) and one paragraph holding
+    `count` links (the annotations), every text field `text` — the
+    shared-view fixtures' bulk payload. Each leaf's node owns its text, so a
+    leaf that retains its node (or a getter that deep-clones the node list)
+    allocates `count` × `text`."""
+    escaped = _xml_escape(text)
+    rows = "".join(f"<tr><td>{escaped}</td></tr>" for _ in range(count))
+    links = "".join(
+        f'<a href="https://example.com/{index}">{escaped}</a>'
+        for index in range(count)
+    )
+    document = (
+        "<!DOCTYPE html>\n<html><head><title>Bulk</title></head><body>"
+        f"<table>{rows}</table>"
+        f"<p>{links}</p>"
         "</body></html>\n"
     )
     return document.encode("utf-8")
@@ -2652,21 +2736,40 @@ def generate_pdf_layout_zero_mediabox() -> bytes:
     )
 
 
+def _gradient_image_xobject(size: int) -> bytes:
+    """A `size`×`size` DeviceGray FlateDecode image XObject whose samples
+    are the row-major gradient ``(y*256 // size)`` — the deterministic sample
+    pattern ``generate_pdf_layout_gradient_source`` pins (built row-wise here
+    so a large fixture costs no more than its bytes)."""
+    samples = b"".join(bytes([y * 256 // size]) * size for y in range(size))
+    return _image_xobject(
+        f"/Type /XObject /Subtype /Image /Width {size} /Height {size}"
+        " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        zlib.compress(samples),
+    )
+
+
 def generate_pdf_layout_gradient(size: int = 64) -> bytes:
     """The scanned-page fixture for the pixels decode: a `size`×`size`
     DeviceGray FlateDecode image whose samples are the row-major gradient
     ``(y*256 // size)`` — deterministic, so the decoded pixels are pinned
     byte-for-byte against the source."""
-    samples = bytes(y * 256 // size for y in range(size) for _ in range(size))
     return generate_pdf_layout(
-        b"q 100 0 0 100 50 600 cm /Im1 Do Q",
-        images=[
-            _image_xobject(
-                "/Type /XObject /Subtype /Image /Width 64 /Height 64"
-                " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
-                zlib.compress(samples),
-            )
-        ],
+        b"q 100 0 0 100 50 600 cm /Im1 Do Q", images=[_gradient_image_xobject(size)]
+    )
+
+
+def generate_pdf_layout_gradient_images(size: int, count: int) -> bytes:
+    """One page drawing `count` distinct `size`×`size` gradient images: the
+    shared-view fixtures' multi-image page (the decoded payload is
+    `count` × `size`² bytes, so a leaf that retains the page allocates it
+    all)."""
+    content = b"\n".join(
+        b"q 100 0 0 100 %d 600 cm /Im%d Do Q" % (50 * (index + 1), index + 1)
+        for index in range(count)
+    )
+    return generate_pdf_layout(
+        content, images=[_gradient_image_xobject(size) for _ in range(count)]
     )
 
 

@@ -1524,6 +1524,111 @@ class TestDocumentStructure:
                 asyncio.run(aio_module.document_structure(str(path), format="pdf"))
 
 
+class TestStructureValueSemantics:
+    """The payload classes' value semantics: ``==`` is structural over the
+    complete projected payload (never pointer identity), and every getter
+    materializes a fresh native object per access without disturbing the
+    report's own state."""
+
+    def test_two_independent_parses_are_value_equal_and_distinct_objects(self) -> None:
+        """Two parses of the same bytes answer structurally equal reports,
+        payloads and nested leaves — and are distinct objects, so equality
+        is the payload's value, not a shared handle (a pointer-identity
+        shortcut would still pass here, which is why the inequality half
+        below is pinned too)."""
+        first = document_structure(data=generate_docx_structure())
+        second = document_structure(data=generate_docx_structure())
+        assert first == second
+        assert first is not second
+        assert first.payload == second.payload
+        assert first.payload is not second.payload
+        assert first.payload.blocks == second.payload.blocks
+        assert first.payload.blocks[0] == second.payload.blocks[0]
+        assert first.payload.section_breaks == second.payload.section_breaks
+
+        xlsx_first = document_structure(data=generate_xlsx_structure()).payload
+        xlsx_second = document_structure(data=generate_xlsx_structure()).payload
+        assert xlsx_first == xlsx_second
+        assert xlsx_first.sheets[0] == xlsx_second.sheets[0]
+        assert xlsx_first.sheets[0].cells[0] == xlsx_second.sheets[0].cells[0]
+        assert xlsx_first.defined_names == xlsx_second.defined_names
+
+        html_first = document_structure(data=generate_html_structure()).payload
+        html_second = document_structure(data=generate_html_structure()).payload
+        assert html_first == html_second
+        assert html_first.nodes == html_second.nodes
+        assert html_first.nodes[0] == html_second.nodes[0]
+
+    def test_distinct_payload_leaves_compare_unequal(self) -> None:
+        """Value equality must also say NO: different payload families, and
+        sibling leaves that differ in a projected field, compare unequal
+        (an `==` that always answered True would pass the equality pin
+        above)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        xlsx = document_structure(data=generate_xlsx_structure()).payload
+        html = document_structure(data=generate_html_structure()).payload
+        assert docx != xlsx
+        assert xlsx != html
+        assert docx != html
+
+        assert docx.blocks[0] != docx.blocks[1]
+        assert xlsx.sheets[0].cells[0] != xlsx.sheets[0].cells[1]
+        assert html.nodes[0] != html.nodes[1]
+        table = next(block for block in docx.blocks if block.table is not None)
+        assert table.table.cells[0] != table.table.cells[1]
+        linked = next(block for block in docx.blocks if block.links)
+        assert linked.links[0] != docx.blocks[0]
+
+    def test_repeated_reads_answer_equal_fresh_objects(self) -> None:
+        """Every getter is a pure function of the payload: reading it twice
+        answers structurally equal values, in a fresh native object each
+        time (the caller owns the list it gets, and the payload's own state
+        is not consumed by the read)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        assert docx.blocks == docx.blocks
+        assert docx.blocks is not docx.blocks
+        assert docx.section_breaks == docx.section_breaks
+        assert docx.unreadable_parts == docx.unreadable_parts
+        table_block = next(block for block in docx.blocks if block.table is not None)
+        assert table_block.table.cells == table_block.table.cells
+        assert table_block.table.col_widths_twips == table_block.table.col_widths_twips
+        linked_block = next(block for block in docx.blocks if block.links)
+        assert linked_block.links == linked_block.links
+        assert linked_block.links is not linked_block.links
+        imaged_block = next(block for block in docx.blocks if block.images)
+        assert imaged_block.images == imaged_block.images
+        assert imaged_block.images[0].relationship_id == imaged_block.images[0].relationship_id
+
+        xlsx = document_structure(data=generate_xlsx_structure()).payload
+        assert xlsx.sheets == xlsx.sheets
+        assert xlsx.sheets is not xlsx.sheets
+        assert xlsx.chartsheets == xlsx.chartsheets
+        assert xlsx.defined_names == xlsx.defined_names
+        sheet = xlsx.sheets[0]
+        assert sheet.cells == sheet.cells
+        assert sheet.cells is not sheet.cells
+        assert sheet.merged_cells == sheet.merged_cells
+        assert sheet.hyperlinks == sheet.hyperlinks
+        assert sheet.comments == sheet.comments
+        assert sheet.cells[0].value == sheet.cells[0].value
+
+        html = document_structure(data=generate_html_structure()).payload
+        assert html.nodes == html.nodes
+        assert html.nodes is not html.nodes
+        node = html.nodes[0]
+        assert node.children == node.children
+        assert node.annotations == node.annotations
+        table_node = next(node for node in html.nodes if node.grid is not None)
+        assert table_node.grid == table_node.grid
+        assert table_node.grid.cells == table_node.grid.cells
+        assert table_node.grid.cells is not table_node.grid.cells
+        assert table_node.grid.cells[0] == table_node.grid.cells[0]
+        annotated_node = next(node for node in html.nodes if node.annotations)
+        assert annotated_node.annotations == annotated_node.annotations
+        assert annotated_node.annotations is not annotated_node.annotations
+        assert annotated_node.annotations[0].url == annotated_node.annotations[0].url
+
+
 class TestDocumentStructureSpinePins:
     """Additional structure edge-case regressions: path= with explicit
     format="html", unreadable_sheets/unreadable_parts and salvaged

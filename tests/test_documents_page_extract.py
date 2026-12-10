@@ -1246,6 +1246,98 @@ class TestPageImages:
         with pytest.raises(ValueError, match="encrypted"):
             page_images(data=locked, pages=[9])
 
+    def test_two_parses_agree_by_value_and_distinct_leaves_compare_unequal(self) -> None:
+        """The page/image classes' value semantics: two independent parses
+        answer structurally equal entries (distinct objects — no shared
+        handle), while leaves that differ in any projected field compare
+        unequal (an `==` that answered True unconditionally would pass the
+        equality half alone)."""
+        from tors_documents import page_images
+
+        first = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        second = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        assert first == second
+        assert first is not second
+        assert first.images == second.images
+        assert first.images is not second.images
+        assert first.images[0] == second.images[0]
+        assert first.images[0] is not second.images[0]
+        assert first.images[0].data == second.images[0].data
+        assert first.images[0].data is not second.images[0].data
+
+        two = page_images(data=generate_pdf_layout_two_images())[0]
+        assert two.images[0] != two.images[1]
+        undecoded = page_images(data=generate_pdf_layout_gradient())[0].images[0]
+        assert undecoded != first.images[0]
+        assert undecoded.data != first.images[0].data
+        office = page_images(data=generate_docx_pgsz())[0]
+        assert office == page_images(data=generate_docx_pgsz())[0]
+        assert office != first
+
+    def test_repeated_reads_answer_equal_fresh_objects(self) -> None:
+        """Every getter is a pure function of one extraction: reading twice
+        answers structurally equal values in a fresh native object each
+        time, and a read never consumes the entry's own state."""
+        from tors_documents import page_images
+
+        page = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        assert page.images == page.images
+        assert page.images is not page.images
+        assert page.geometry == page.geometry
+        entry = page.images[0]
+        assert entry.filters == entry.filters
+        assert entry.filters is not entry.filters
+        assert entry.color_space == entry.color_space
+        assert entry.indexed_base == entry.indexed_base
+        assert entry.data == entry.data
+        assert entry.data is not entry.data
+        assert entry.data.pixels == entry.data.pixels
+        assert repr(entry) == repr(entry)
+        indexed = page_images(data=generate_pdf_layout_indexed(), decode="pixels")[0].images[0]
+        assert indexed.indexed_base == "DeviceRGB"
+        assert indexed.data == indexed.data
+
+    def test_the_four_arms_copy_exactly_their_own_bytes(self) -> None:
+        """Each arm serves its bytes through a fresh Python ``bytes`` object
+        (exactly `bytes`, never `bytearray`/`memoryview`, never an alias):
+        the container arm exactly the engine's container, the raw arm exactly
+        the decoded samples, and the two byte-less arms exactly None."""
+        from tors_documents import page_images
+
+        arms = {
+            "not_requested": page_images(data=generate_pdf_layout_gradient())[0].images[0].data,
+            "container": page_images(data=generate_pdf_layout_dct(), decode="container")[
+                0
+            ].images[0].data,
+            "raw": page_images(data=generate_pdf_layout_gradient(), decode="pixels")[
+                0
+            ].images[0].data,
+            "error": page_images(data=generate_pdf_layout_broken_image(), decode="pixels")[
+                0
+            ].images[1].data,
+        }
+        assert {name: data.kind for name, data in arms.items()} == {
+            "not_requested": "not_requested",
+            "container": "container",
+            "raw": "raw",
+            "error": "error",
+        }
+        assert arms["raw"].pixels == generate_pdf_layout_gradient_source()
+        assert len(arms["container"].bytes) == 301
+        assert arms["container"].bytes[:2] == b"\xff\xd8"
+        for arm in ("bytes", "pixels"):
+            for name, data in arms.items():
+                first = getattr(data, arm)
+                second = getattr(data, arm)
+                if name != {"bytes": "container", "pixels": "raw"}[arm]:
+                    assert first is None and second is None, (name, arm)
+                    continue
+                assert type(first) is bytes, (name, arm, type(first))
+                assert first == second, (name, arm)
+                assert first is not second, (
+                    f"{name}.{arm} must be a fresh bytes object per access"
+                )
+
 
 class TestPageTextChars:
     """The char-boxes probe's Python pins (§2.6's Python half): the join

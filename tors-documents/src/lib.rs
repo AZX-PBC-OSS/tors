@@ -76,6 +76,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PySequence, PyString, PyTuple};
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
+mod shared_views;
+
+use shared_views::{
+    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
+    SharedHtmlStructure, SharedImageEntry, SharedPageImages, SharedStructurePayload,
+    SharedXlsxSheet, SharedXlsxStructure,
+};
+
 pyo3::create_exception!(
     _tors_documents,
     NeedsOcrError,
@@ -2783,12 +2791,18 @@ pub fn page_images(
             decode,
             max_image_bytes,
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| Arc::new(SharedPageImages::from(entry)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here; the O(pages × images) nested
-    // construction is the getters', on access, post-detach.
+    // O(pages) of pyclass construction here; the shared views (and the O(pages
+    // × images) sharing inside them) were built in the detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageImagesData { inner })
@@ -2991,7 +3005,7 @@ pub fn page_text_chars(
 /// structural (the four fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageImagesData {
-    inner: tors::pdf_impl::PageImagesData,
+    inner: Arc<SharedPageImages>,
 }
 
 #[pymethods]
@@ -3025,19 +3039,19 @@ impl PageImagesData {
 
     /// The page's images, paint order — the same order `page_layout`'s
     /// `images` lists (same enumeration, same transform). Each access
-    /// materializes a fresh list of fresh entries (a clone per element —
-    /// the `geometry` getter's fresh-object law, the deliberate shape of
-    /// these pyclasses: thin getters over plain core structs, no shared
-    /// mutable state, `==` stays structural). The bytes the entries
-    /// carry are COPIED, not aliased: on `decode=` payloads that is
-    /// O(decode-output) transient per access, by construction — the
-    /// caller holding the entry list owns its bytes outright.
+    /// materializes a fresh list of fresh native objects, each holding a
+    /// shared handle to the entry the call already built: the entries ride
+    /// one extraction, so a caller retaining one image never retains the
+    /// page's other images, and the byte getters below still COPY into a
+    /// fresh Python `bytes` (never alias).
     #[getter]
     fn images(&self) -> Vec<PageImageEntry> {
         self.inner
             .images
             .iter()
-            .map(|i| PageImageEntry { inner: i.clone() })
+            .map(|entry| PageImageEntry {
+                inner: Arc::clone(entry),
+            })
             .collect()
     }
 
@@ -3051,7 +3065,7 @@ impl PageImagesData {
             .inner
             .images
             .iter()
-            .map(image_entry_repr)
+            .map(|entry| image_entry_repr(entry))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -3060,7 +3074,7 @@ impl PageImagesData {
             self.inner.format,
             match &self.inner.geometry {
                 Some(box_) =>
-                    page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
+                    page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_)),
                 None => "None".to_string(),
             },
             images,
@@ -3070,7 +3084,7 @@ impl PageImagesData {
 
 /// The `PageImagesData.images` element's repr: the entry's own Python
 /// shape (the repr law — never the Rust Debug).
-fn image_entry_repr(entry: &tors::pdf_impl::PageImageEntry) -> String {
+fn image_entry_repr(entry: &SharedImageEntry) -> String {
     format!(
         "PageImageEntry(bbox={}, width_px={}, height_px={}, rotation_degrees={}, \
          paint_order={}, color_space={:?}, color_space_declared={}, indexed_base={}, \
@@ -3186,7 +3200,7 @@ fn image_bytes_repr(data: &tors::pdf_impl::ImageBytes) -> String {
 /// Exposed DIRECTLY; `==` is structural (all thirteen fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageImageEntry {
-    inner: tors::pdf_impl::PageImageEntry,
+    inner: Arc<SharedImageEntry>,
 }
 
 #[pymethods]
@@ -3254,8 +3268,8 @@ impl PageImageEntry {
     /// For an Indexed image, the de-indexed base space's name; None
     /// otherwise.
     #[getter]
-    fn indexed_base(&self) -> Option<String> {
-        self.inner.indexed_base.clone()
+    fn indexed_base(&self) -> Option<&str> {
+        self.inner.indexed_base.as_deref()
     }
 
     /// /BitsPerComponent — the dictionary's value; the decoded
@@ -3276,8 +3290,8 @@ impl PageImageEntry {
     /// The filter chain, outermost first, spelled (`"FlateDecode"`, …);
     /// an unlisted filter keeps its raw PDF name.
     #[getter]
-    fn filters(&self) -> Vec<String> {
-        self.inner.filters.clone()
+    fn filters(&self) -> Vec<&str> {
+        self.inner.filters.iter().map(AsRef::as_ref).collect()
     }
 
     /// Inline (BI/ID/EI) vs an XObject Do.
@@ -3289,13 +3303,13 @@ impl PageImageEntry {
     /// The decode result — the always-present four-arm sum:
     /// `kind` is `"not_requested" | "container" | "raw" | "error"` and
     /// every other getter is None unless `kind` names it. A fresh native
-    /// object per access — a clone of the entry's own arm (the
-    /// `geometry` getter's fresh-object law): the byte getters below
-    /// copy, they do not alias.
+    /// object per access over the extraction's own shared handle (a handle
+    /// clone, never a payload copy); the byte getters below COPY into a
+    /// fresh Python `bytes`, they do not alias.
     #[getter]
     fn data(&self) -> ImageBytes {
         ImageBytes {
-            inner: self.inner.data.clone(),
+            inner: Arc::clone(&self.inner.data),
         }
     }
 
@@ -3317,7 +3331,7 @@ impl PageImageEntry {
 /// Exposed DIRECTLY; `==` is structural (the whole arm).
 #[pyclass(module = "_tors_documents")]
 pub struct ImageBytes {
-    inner: tors::pdf_impl::ImageBytes,
+    inner: Arc<tors::pdf_impl::ImageBytes>,
 }
 
 #[pymethods]
@@ -3332,7 +3346,7 @@ impl ImageBytes {
     #[getter]
     fn kind(&self) -> &str {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::NotRequested => "not_requested",
             IB::Container { .. } => "container",
             IB::Raw { .. } => "raw",
@@ -3344,13 +3358,13 @@ impl ImageBytes {
     /// Each access COPIES the bytes into a fresh Python object (no
     /// aliasing, no caching: the getters are pure functions of the arm,
     /// and a caller mutating the returned `bytes` can never reach the
-    /// entry). The copy is O(container) transient per access, by
-    /// construction.
+    /// entry). `PyBytes::new` is that single copy — no intermediate Rust
+    /// buffer is materialized.
     #[getter]
-    fn bytes(&self) -> Option<Vec<u8>> {
+    fn bytes<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
-            IB::Container { bytes, .. } => Some(bytes.clone()),
+        match &*self.inner {
+            IB::Container { bytes, .. } => Some(PyBytes::new(py, bytes)),
             _ => None,
         }
     }
@@ -3360,7 +3374,7 @@ impl ImageBytes {
     #[getter]
     fn container(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Container {
                 container: tors::pdf_impl::ContainerFormat::Jpeg,
                 ..
@@ -3379,12 +3393,13 @@ impl ImageBytes {
 
     /// The sample bytes — None unless `kind == "raw"`. Each access
     /// COPIES the pixels into a fresh Python object (no aliasing, no
-    /// caching: the `bytes` getter's copy law).
+    /// caching: the `bytes` getter's copy law), through that same single
+    /// `PyBytes::new` copy.
     #[getter]
-    fn pixels(&self) -> Option<Vec<u8>> {
+    fn pixels<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
-            IB::Raw { pixels, .. } => Some(pixels.clone()),
+        match &*self.inner {
+            IB::Raw { pixels, .. } => Some(PyBytes::new(py, pixels)),
             _ => None,
         }
     }
@@ -3393,7 +3408,7 @@ impl ImageBytes {
     #[getter]
     fn width_px(&self) -> Option<u32> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { width_px, .. } => Some(*width_px),
             _ => None,
         }
@@ -3403,7 +3418,7 @@ impl ImageBytes {
     #[getter]
     fn height_px(&self) -> Option<u32> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { height_px, .. } => Some(*height_px),
             _ => None,
         }
@@ -3416,7 +3431,7 @@ impl ImageBytes {
     #[getter]
     fn components(&self) -> Option<u8> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { components, .. } => Some(*components),
             _ => None,
         }
@@ -3429,7 +3444,7 @@ impl ImageBytes {
     #[getter]
     fn bpc(&self) -> Option<u8> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 bits_per_component, ..
             } => Some(*bits_per_component),
@@ -3445,7 +3460,7 @@ impl ImageBytes {
     #[getter]
     fn pixel_format(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 pixel_format: tors::pdf_impl::PixelFormat::RGB,
                 ..
@@ -3470,7 +3485,7 @@ impl ImageBytes {
     #[getter]
     fn samples_are_raw(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 samples_are_raw, ..
             } => Some(*samples_are_raw),
@@ -3485,7 +3500,7 @@ impl ImageBytes {
     #[getter]
     fn decode_folded_in(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 decode_folded_in, ..
             } => Some(*decode_folded_in),
@@ -3500,7 +3515,7 @@ impl ImageBytes {
     #[getter]
     fn icc(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { icc, .. } => Some(*icc),
             _ => None,
         }
@@ -3519,7 +3534,7 @@ impl ImageBytes {
     )]
     fn ccitt(&self) -> Option<(i64, u32, Option<u32>, bool, bool, bool, bool)> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 ccitt: Some(params),
                 ..
@@ -3545,7 +3560,7 @@ impl ImageBytes {
     #[getter]
     fn error_kind(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::Decode(_)) => Some("decode"),
             IB::Error(tors::pdf_impl::ImageDataError::Unsupported(_)) => Some("unsupported"),
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { .. }) => Some("size_cap"),
@@ -3558,28 +3573,26 @@ impl ImageBytes {
     /// None unless `kind == "error"`. The size-cap message names its
     /// scope (image vs. call).
     #[getter]
-    fn message(&self) -> Option<String> {
+    fn message(&self) -> Option<&str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::Decode(message))
             | IB::Error(tors::pdf_impl::ImageDataError::Unsupported(message)) => {
-                Some(message.clone())
+                Some(message.as_str())
             }
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Image,
                 ..
             }) => Some(
                 "the image's decoded size exceeded the per-image ceiling \
-                 (the caps bind on actual bytes)"
-                    .to_string(),
+                 (the caps bind on actual bytes)",
             ),
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Call,
                 ..
             }) => Some(
                 "serving this image would push the call past the cumulative \
-                 decode budget (the caps bind on actual bytes)"
-                    .to_string(),
+                 decode budget (the caps bind on actual bytes)",
             ),
             _ => None,
         }
@@ -3592,7 +3605,7 @@ impl ImageBytes {
     #[getter]
     fn scope(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Image,
                 ..
@@ -3612,7 +3625,7 @@ impl ImageBytes {
     #[getter]
     fn limit_bytes(&self) -> Option<u64> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { limit_bytes, .. }) => {
                 Some(*limit_bytes)
             }
@@ -3627,7 +3640,7 @@ impl ImageBytes {
     #[getter]
     fn needed_bytes(&self) -> Option<u64> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { needed_bytes, .. }) => {
                 Some(*needed_bytes)
             }
@@ -3956,10 +3969,11 @@ impl TextChar {
 /// prefix on the data= lane (NEVER the full buffer) or the path lane's
 /// stat/open/fstat/prefix read — in its own `py.detach`, keeping the
 /// opened handle and prefix for the authoritative read (one open, one
-/// read); the read+resolve+structure pass under a second `py.detach`;
-/// then O(payload) of native-object construction post-detach (the payload
-/// pyclasses are thin getters over plain core structs — structural `==`
-/// throughout). The html lane parses UNTRUSTED markup with the same
+/// read); the read+resolve+structure pass, the shared-view construction it
+/// feeds, in a second `py.detach`; then O(1) of native-object
+/// construction post-detach (the payload pyclasses are thin getters over
+/// binding-private shared views — structural `==` throughout). The html lane
+/// parses UNTRUSTED markup with the same
 /// engine the conversion pair uses; see docs/documents.md, SECURITY.md.
 #[pyfunction(signature = (
     path = None,
@@ -4038,14 +4052,17 @@ pub fn document_structure(
             backend,
             &structure_options,
         )
+        .map(|report| DocumentStructure {
+            format: report.format,
+            payload: SharedStructurePayload::from(report.payload),
+        })
     }) {
         Ok(report) => report,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(1) of native construction here — the payload pyclasses are thin
-    // getters, materializing their entries on access (the PageTables
-    // residue class).
-    Ok(DocumentStructure { inner: report })
+    // O(1) of native construction here — the shared payload was built in the
+    // detached pass above, and the payload pyclasses clone handles only.
+    Ok(report)
 }
 
 /// The `document_structure` report: the resolved format's vocabulary name
@@ -4054,7 +4071,8 @@ pub fn document_structure(
 /// narrows); `==` is structural (the whole report).
 #[pyclass(module = "_tors_documents")]
 pub struct DocumentStructure {
-    inner: documents_impl::StructureReport,
+    format: &'static str,
+    payload: SharedStructurePayload,
 }
 
 #[pymethods]
@@ -4064,46 +4082,46 @@ impl DocumentStructure {
     /// the same spelling the refusals use.
     #[getter]
     fn format(&self) -> &str {
-        self.inner.format
+        self.format
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
     /// `XlsxStructure`, `HtmlStructure`, or `MsgStructure` — narrow with
-    /// `isinstance`. A fresh native object per access (the
-    /// `PageLayout.geometry` precedent), structurally equal to its
-    /// siblings.
+    /// `isinstance`. A fresh native object per access over the report's own
+    /// shared payload (a handle clone, never a payload copy), structurally
+    /// equal to its siblings.
     #[getter]
     fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.inner.payload {
-            documents_impl::StructurePayload::Docx(inner) => Ok(Py::new(
+        match &self.payload {
+            SharedStructurePayload::Docx(inner) => Ok(Py::new(
                 py,
                 DocxStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Xlsx(inner) => Ok(Py::new(
+            SharedStructurePayload::Xlsx(inner) => Ok(Py::new(
                 py,
                 XlsxStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Html(inner) => Ok(Py::new(
+            SharedStructurePayload::Html(inner) => Ok(Py::new(
                 py,
                 HtmlStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Msg(inner) => Ok(Py::new(
+            SharedStructurePayload::Msg(inner) => Ok(Py::new(
                 py,
                 MsgStructure {
                     inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            _ => Err(PyValueError::new_err(
+            SharedStructurePayload::Unsupported => Err(PyValueError::new_err(
                 "unsupported document structure payload variant",
             )),
         }
@@ -4114,27 +4132,27 @@ impl DocumentStructure {
     /// structs — office_oxide's own types carry no `PartialEq`, so the
     /// seam's types are the comparison's home).
     fn __eq__(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.format == other.format && self.payload == other.payload
     }
 
     fn __repr__(&self) -> String {
         format!(
             "DocumentStructure(format={:?}, payload={})",
-            self.inner.format,
-            structure_payload_repr(&self.inner.payload)
+            self.format,
+            structure_payload_repr(&self.payload)
         )
     }
 }
 
 /// The payload pyclasses' shared repr shape: each payload's own class
 /// name and fields, the way its own `__repr__` prints standalone.
-fn structure_payload_repr(payload: &documents_impl::StructurePayload) -> String {
+fn structure_payload_repr(payload: &SharedStructurePayload) -> String {
     match payload {
-        documents_impl::StructurePayload::Docx(inner) => docx_structure_repr(inner),
-        documents_impl::StructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
-        documents_impl::StructurePayload::Html(inner) => html_structure_repr(inner),
-        documents_impl::StructurePayload::Msg(inner) => msg_structure_repr(inner),
-        _ => "UnknownStructure(...)".to_string(),
+        SharedStructurePayload::Docx(inner) => docx_structure_repr(inner),
+        SharedStructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
+        SharedStructurePayload::Html(inner) => html_structure_repr(inner),
+        SharedStructurePayload::Msg(inner) => msg_structure_repr(inner),
+        SharedStructurePayload::Unsupported => "UnknownStructure(...)".to_string(),
     }
 }
 
@@ -4219,17 +4237,17 @@ fn docx_cell_repr(cell: &documents_impl::DocxCell) -> String {
     )
 }
 
-fn docx_table_repr(table: &documents_impl::DocxTable) -> String {
+fn docx_table_repr(table: &SharedDocxTable) -> String {
     format!(
         "DocxTable(rows={}, cols={}, cells={}, caption={})",
         table.rows,
         table.cols,
-        structure_list_repr(&table.cells, docx_cell_repr),
+        structure_list_repr(&table.cells, |cell| docx_cell_repr(cell)),
         option_str_repr(table.caption.as_deref()),
     )
 }
 
-fn docx_block_repr(block: &documents_impl::DocxBlock) -> String {
+fn docx_block_repr(block: &SharedDocxBlock) -> String {
     format!(
         "DocxBlock(index={}, section={}, kind={:?}, text={:?}, level={}, outline_level={}, table={}, links={}, images={})",
         block.index,
@@ -4240,11 +4258,11 @@ fn docx_block_repr(block: &documents_impl::DocxBlock) -> String {
         option_match_repr(block.outline_level),
         block
             .table
-            .as_ref()
+            .as_deref()
             .map(docx_table_repr)
             .unwrap_or_else(|| "None".to_string()),
-        structure_list_repr(&block.links, docx_link_repr),
-        structure_list_repr(&block.images, docx_image_repr),
+        structure_list_repr(&block.links, |link| docx_link_repr(link)),
+        structure_list_repr(&block.images, |image| docx_image_repr(image)),
     )
 }
 
@@ -4255,10 +4273,10 @@ fn option_match_repr(value: Option<impl std::fmt::Display>) -> String {
     }
 }
 
-fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
+fn docx_structure_repr(docx: &SharedDocxStructure) -> String {
     format!(
         "DocxStructure(blocks={}, sections={}, footnotes={}, endnotes={}, comments={}, entries_truncated={})",
-        structure_list_repr(&docx.blocks, docx_block_repr),
+        structure_list_repr(&docx.blocks, |block| docx_block_repr(block)),
         docx.sections,
         docx.footnotes,
         docx.endnotes,
@@ -4331,7 +4349,7 @@ fn xlsx_defined_name_repr(name: &documents_impl::XlsxDefinedName) -> String {
     )
 }
 
-fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
+fn xlsx_sheet_repr(sheet: &SharedXlsxSheet) -> String {
     format!(
         "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={}, damage={})",
         text_preview_repr(&sheet.name),
@@ -4340,25 +4358,25 @@ fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
         option_text_preview_repr(sheet.declared_dimension.as_deref()),
         option_match_repr(sheet.max_row),
         option_match_repr(sheet.max_col),
-        structure_list_repr(&sheet.cells, xlsx_cell_repr),
-        structure_list_repr(&sheet.merged_cells, |s| text_preview_repr(s)),
-        structure_list_repr(&sheet.hyperlinks, xlsx_hyperlink_repr),
-        structure_list_repr(&sheet.comments, xlsx_comment_repr),
+        structure_list_repr(&sheet.cells, |cell| xlsx_cell_repr(cell)),
+        structure_list_repr(&sheet.merged_cells, |range| text_preview_repr(range)),
+        structure_list_repr(&sheet.hyperlinks, |link| xlsx_hyperlink_repr(link)),
+        structure_list_repr(&sheet.comments, |comment| xlsx_comment_repr(comment)),
         sheet.formulas_dropped,
         sheet.comments_truncated,
         option_text_preview_repr(sheet.damage.as_deref()),
     )
 }
 
-fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
+fn xlsx_structure_repr(xlsx: &SharedXlsxStructure) -> String {
     format!(
         "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
-        structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
-        structure_list_repr(&xlsx.chartsheets, |s| text_preview_repr(s)),
-        structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
+        structure_list_repr(&xlsx.sheets, |sheet| xlsx_sheet_repr(sheet)),
+        structure_list_repr(&xlsx.chartsheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.defined_names, |name| xlsx_defined_name_repr(name)),
         xlsx.date1904,
-        structure_list_repr(&xlsx.unreadable_sheets, |s| text_preview_repr(s)),
-        structure_list_repr(&xlsx.unreadable_parts, |s| text_preview_repr(s)),
+        structure_list_repr(&xlsx.unreadable_sheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.unreadable_parts, |part| text_preview_repr(part)),
         xlsx.entries_truncated,
         xlsx.text_truncated,
         xlsx.number_format_omitted,
@@ -4383,16 +4401,16 @@ fn html_grid_cell_repr(cell: &documents_impl::HtmlGridCell) -> String {
     )
 }
 
-fn html_grid_repr(grid: &documents_impl::HtmlGrid) -> String {
+fn html_grid_repr(grid: &SharedHtmlGrid) -> String {
     format!(
         "HtmlGrid(rows={}, cols={}, cells={})",
         grid.rows,
         grid.cols,
-        structure_list_repr(&grid.cells, html_grid_cell_repr),
+        structure_list_repr(&grid.cells, |cell| html_grid_cell_repr(cell)),
     )
 }
 
-fn html_attributes_repr(attributes: &Option<std::collections::HashMap<String, String>>) -> String {
+fn html_attributes_repr(attributes: Option<&std::collections::HashMap<String, String>>) -> String {
     match attributes {
         None => "None".to_string(),
         Some(map) => {
@@ -4408,7 +4426,7 @@ fn html_attributes_repr(attributes: &Option<std::collections::HashMap<String, St
     }
 }
 
-fn html_node_repr(node: &documents_impl::HtmlNode) -> String {
+fn html_node_repr(node: &SharedHtmlNode) -> String {
     format!(
         "HtmlNode(id={:?}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
         node.id,
@@ -4416,15 +4434,17 @@ fn html_node_repr(node: &documents_impl::HtmlNode) -> String {
         option_str_repr(node.text.as_deref()),
         option_match_repr(node.level),
         option_match_repr(node.parent),
-        html_attributes_repr(&node.attributes),
-        structure_list_repr(&node.annotations, html_annotation_repr),
+        html_attributes_repr(node.attributes.as_deref()),
+        structure_list_repr(&node.annotations, |annotation| html_annotation_repr(
+            annotation
+        )),
     )
 }
 
-fn html_structure_repr(html: &documents_impl::HtmlStructure) -> String {
+fn html_structure_repr(html: &SharedHtmlStructure) -> String {
     format!(
         "HtmlStructure(nodes={}, entries_truncated={})",
-        structure_list_repr(&html.nodes, html_node_repr),
+        structure_list_repr(&html.nodes, |node| html_node_repr(node)),
         html.entries_truncated,
     )
 }
@@ -4481,10 +4501,11 @@ fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
 }
 
 /// The DOCX payload (the `document_structure` report's `payload` for a
-/// docx): thin getters over the core's plain struct; `==` is structural.
+/// docx): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxStructure {
-    inner: documents_impl::DocxStructure,
+    inner: Arc<SharedDocxStructure>,
 }
 
 #[pymethods]
@@ -4496,7 +4517,7 @@ impl DocxStructure {
             .blocks
             .iter()
             .map(|block| DocxBlock {
-                inner: block.clone(),
+                inner: Arc::clone(block),
             })
             .collect()
     }
@@ -4509,8 +4530,8 @@ impl DocxStructure {
 
     /// `body.section_breaks` verbatim (anchor math for `block.section`).
     #[getter]
-    fn section_breaks(&self) -> Vec<usize> {
-        self.inner.section_breaks.clone()
+    fn section_breaks(&self) -> &[usize] {
+        &self.inner.section_breaks
     }
 
     /// Footnote body count.
@@ -4534,8 +4555,12 @@ impl DocxStructure {
     /// The raw layer's unreadable parts, verbatim (the report-the-loss
     /// law).
     #[getter]
-    fn unreadable_parts(&self) -> Vec<String> {
-        self.inner.unreadable_parts.clone()
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// True when the blocks stopped at `MAX_STRUCTURE_ENTRIES` (the
@@ -4558,7 +4583,7 @@ impl DocxStructure {
 /// One DOCX body block.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxBlock {
-    inner: documents_impl::DocxBlock,
+    inner: Arc<SharedDocxBlock>,
 }
 
 #[pymethods]
@@ -4604,8 +4629,8 @@ impl DocxBlock {
 
     /// The raw `w:pStyle` string.
     #[getter]
-    fn style_id(&self) -> Option<String> {
-        self.inner.style_id.clone()
+    fn style_id(&self) -> Option<&str> {
+        self.inner.style_id.as_deref()
     }
 
     /// The numbering instance, whenever the EFFECTIVE properties carry
@@ -4623,8 +4648,8 @@ impl DocxBlock {
 
     /// The resolved number format's own name ("decimal", "bullet", …).
     #[getter]
-    fn list_format(&self) -> Option<String> {
-        self.inner.list_format.clone()
+    fn list_format(&self) -> Option<&str> {
+        self.inner.list_format.as_deref()
     }
 
     /// The level's effective start (startOverride-aware).
@@ -4636,10 +4661,9 @@ impl DocxBlock {
     /// `kind == "table"` only: the grid.
     #[getter]
     fn table(&self) -> Option<DocxTable> {
-        self.inner
-            .table
-            .clone()
-            .map(|table| DocxTable { inner: table })
+        self.inner.table.as_ref().map(|table| DocxTable {
+            inner: Arc::clone(table),
+        })
     }
 
     /// The block's hyperlinks, in order.
@@ -4649,7 +4673,7 @@ impl DocxBlock {
             .links
             .iter()
             .map(|link| DocxLink {
-                inner: link.clone(),
+                inner: Arc::clone(link),
             })
             .collect()
     }
@@ -4661,7 +4685,7 @@ impl DocxBlock {
             .images
             .iter()
             .map(|image| DocxImage {
-                inner: image.clone(),
+                inner: Arc::clone(image),
             })
             .collect()
     }
@@ -4679,7 +4703,7 @@ impl DocxBlock {
 /// One DOCX table's grid.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxTable {
-    inner: documents_impl::DocxTable,
+    inner: Arc<SharedDocxTable>,
 }
 
 #[pymethods]
@@ -4698,8 +4722,8 @@ impl DocxTable {
 
     /// The `w:tblGrid` column widths, twips, verbatim.
     #[getter]
-    fn col_widths_twips(&self) -> Vec<i32> {
-        self.inner.col_widths_twips.clone()
+    fn col_widths_twips(&self) -> &[i32] {
+        &self.inner.col_widths_twips
     }
 
     /// The present cells, row-major (vMerge-continue cells emitted as
@@ -4710,15 +4734,15 @@ impl DocxTable {
             .cells
             .iter()
             .map(|cell| DocxCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
 
     /// The `w:tblCaption` accessibility caption.
     #[getter]
-    fn caption(&self) -> Option<String> {
-        self.inner.caption.clone()
+    fn caption(&self) -> Option<&str> {
+        self.inner.caption.as_deref()
     }
 
     /// Structural equality (all five fields).
@@ -4734,7 +4758,7 @@ impl DocxTable {
 /// One DOCX table cell.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxCell {
-    inner: documents_impl::DocxCell,
+    inner: Arc<documents_impl::DocxCell>,
 }
 
 #[pymethods]
@@ -4782,7 +4806,7 @@ impl DocxCell {
 /// One DOCX hyperlink.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxLink {
-    inner: documents_impl::DocxLink,
+    inner: Arc<documents_impl::DocxLink>,
 }
 
 #[pymethods]
@@ -4795,26 +4819,26 @@ impl DocxLink {
 
     /// The external URL (rels-resolved); `None` for an internal link.
     #[getter]
-    fn href(&self) -> Option<String> {
-        self.inner.href.clone()
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
     }
 
     /// The internal bookmark name; `None` for an external link.
     #[getter]
-    fn anchor(&self) -> Option<String> {
-        self.inner.anchor.clone()
+    fn anchor(&self) -> Option<&str> {
+        self.inner.anchor.as_deref()
     }
 
     /// The URI fragment when an external link also declares `w:anchor`.
     #[getter]
-    fn fragment(&self) -> Option<String> {
-        self.inner.fragment.clone()
+    fn fragment(&self) -> Option<&str> {
+        self.inner.fragment.as_deref()
     }
 
     /// The screen-tip tooltip, when declared.
     #[getter]
-    fn tooltip(&self) -> Option<String> {
-        self.inner.tooltip.clone()
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
     }
 
     /// Structural equality (all five fields).
@@ -4830,7 +4854,7 @@ impl DocxLink {
 /// One DOCX picture.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxImage {
-    inner: documents_impl::DocxImage,
+    inner: Arc<documents_impl::DocxImage>,
 }
 
 #[pymethods]
@@ -4844,14 +4868,14 @@ impl DocxImage {
 
     /// The image part's extension from the package's map ("png", …).
     #[getter]
-    fn file_ext(&self) -> Option<String> {
-        self.inner.file_ext.clone()
+    fn file_ext(&self) -> Option<&str> {
+        self.inner.file_ext.as_deref()
     }
 
     /// The alt text (`wp:docPr/@descr`).
     #[getter]
-    fn description(&self) -> Option<String> {
-        self.inner.description.clone()
+    fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
     }
 
     /// The declared width, points (EMU ÷ 12700.0); `None` when the
@@ -4890,10 +4914,11 @@ impl DocxImage {
 }
 
 /// The XLSX payload (the `document_structure` report's `payload` for an
-/// xlsx): thin getters over the core's plain struct; `==` is structural.
+/// xlsx): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxStructure {
-    inner: documents_impl::XlsxStructure,
+    inner: Arc<SharedXlsxStructure>,
 }
 
 #[pymethods]
@@ -4905,15 +4930,15 @@ impl XlsxStructure {
             .sheets
             .iter()
             .map(|sheet| XlsxSheet {
-                inner: sheet.clone(),
+                inner: Arc::clone(sheet),
             })
             .collect()
     }
 
     /// The workbook's chart/dialog sheet names, capped at `max_cell_chars`.
     #[getter]
-    fn chartsheets(&self) -> Vec<String> {
-        self.inner.chartsheets.clone()
+    fn chartsheets(&self) -> Vec<&str> {
+        self.inner.chartsheets.iter().map(AsRef::as_ref).collect()
     }
 
     /// The workbook-level defined names.
@@ -4923,7 +4948,7 @@ impl XlsxStructure {
             .defined_names
             .iter()
             .map(|name| XlsxDefinedName {
-                inner: name.clone(),
+                inner: Arc::clone(name),
             })
             .collect()
     }
@@ -4937,8 +4962,12 @@ impl XlsxStructure {
     /// Names of sheets whose part could not be parsed (the intact sheets
     /// are served; the loss is on record), capped at `max_cell_chars`.
     #[getter]
-    fn unreadable_sheets(&self) -> Vec<String> {
-        self.inner.unreadable_sheets.clone()
+    fn unreadable_sheets(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_sheets
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// Names of non-sheet package parts that could not be read or parsed
@@ -4947,8 +4976,12 @@ impl XlsxStructure {
     /// numeric date serials stay ordinary `"number"` cells and the failed
     /// part is recorded here.
     #[getter]
-    fn unreadable_parts(&self) -> Vec<String> {
-        self.inner.unreadable_parts.clone()
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` (shared across
@@ -4989,7 +5022,7 @@ impl XlsxStructure {
 /// One XLSX worksheet.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxSheet {
-    inner: documents_impl::XlsxSheet,
+    inner: Arc<SharedXlsxSheet>,
 }
 
 #[pymethods]
@@ -5009,15 +5042,15 @@ impl XlsxSheet {
     /// The used range, computed from the parsed cells (styled-empty
     /// cells included); `None` for a sheet with no cells.
     #[getter]
-    fn used_range(&self) -> Option<String> {
-        self.inner.used_range.clone()
+    fn used_range(&self) -> Option<&str> {
+        self.inner.used_range.as_deref()
     }
 
     /// The declared `<dimension>` string, capped at `max_cell_chars`
     /// (provenance, never the used range's source).
     #[getter]
-    fn declared_dimension(&self) -> Option<String> {
-        self.inner.declared_dimension.clone()
+    fn declared_dimension(&self) -> Option<&str> {
+        self.inner.declared_dimension.as_deref()
     }
 
     /// The used range's max row index, 0-based; `None` for an empty
@@ -5041,15 +5074,15 @@ impl XlsxSheet {
             .cells
             .iter()
             .map(|cell| XlsxCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
 
     /// The merged ranges as ref strings, capped at `max_cell_chars`.
     #[getter]
-    fn merged_cells(&self) -> Vec<String> {
-        self.inner.merged_cells.clone()
+    fn merged_cells(&self) -> Vec<&str> {
+        self.inner.merged_cells.iter().map(AsRef::as_ref).collect()
     }
 
     /// The sheet's hyperlinks.
@@ -5059,7 +5092,7 @@ impl XlsxSheet {
             .hyperlinks
             .iter()
             .map(|link| XlsxHyperlink {
-                inner: link.clone(),
+                inner: Arc::clone(link),
             })
             .collect()
     }
@@ -5071,7 +5104,7 @@ impl XlsxSheet {
             .comments
             .iter()
             .map(|comment| XlsxComment {
-                inner: comment.clone(),
+                inner: Arc::clone(comment),
             })
             .collect()
     }
@@ -5095,8 +5128,8 @@ impl XlsxSheet {
     /// before the damage were salvaged: describes what was kept and where
     /// parsing stopped. Capped at `max_cell_chars`; `None` for intact sheets.
     #[getter]
-    fn damage(&self) -> Option<String> {
-        self.inner.damage.clone()
+    fn damage(&self) -> Option<&str> {
+        self.inner.damage.as_deref()
     }
 
     /// Structural equality (all thirteen fields).
@@ -5113,7 +5146,7 @@ impl XlsxSheet {
 /// `type`, never coerced.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxCell {
-    inner: documents_impl::XlsxCell,
+    inner: Arc<documents_impl::XlsxCell>,
 }
 
 #[pymethods]
@@ -5179,8 +5212,8 @@ impl XlsxCell {
     /// The resolved `<f>` formula text (including shared-formula follower
     /// expansion), capped at `max_cell_chars`.
     #[getter]
-    fn formula(&self) -> Option<String> {
-        self.inner.formula.clone()
+    fn formula(&self) -> Option<&str> {
+        self.inner.formula.as_deref()
     }
 
     /// Formula cells: whether a cached value rode the file.
@@ -5212,8 +5245,8 @@ impl XlsxCell {
     /// General, omitted for size, or a locale built-in whose canonical text
     /// the engine does not carry.
     #[getter]
-    fn number_format(&self) -> Option<String> {
-        self.inner.number_format.as_deref().map(str::to_string)
+    fn number_format(&self) -> Option<&str> {
+        self.inner.number_format.as_deref()
     }
 
     /// True when this cell's value text was capped at `max_cell_chars`;
@@ -5242,7 +5275,7 @@ impl XlsxCell {
 /// One defined name.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxDefinedName {
-    inner: documents_impl::XlsxDefinedName,
+    inner: Arc<documents_impl::XlsxDefinedName>,
 }
 
 #[pymethods]
@@ -5270,8 +5303,8 @@ impl XlsxDefinedName {
     /// That sheet's display name, resolved from the workbook's sheet
     /// list when in range, capped at `max_cell_chars`.
     #[getter]
-    fn local_sheet_name(&self) -> Option<String> {
-        self.inner.local_sheet_name.clone()
+    fn local_sheet_name(&self) -> Option<&str> {
+        self.inner.local_sheet_name.as_deref()
     }
 
     /// The name's hidden flag.
@@ -5300,7 +5333,7 @@ impl XlsxDefinedName {
 /// One XLSX sheet hyperlink.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxHyperlink {
-    inner: documents_impl::XlsxHyperlink,
+    inner: Arc<documents_impl::XlsxHyperlink>,
 }
 
 #[pymethods]
@@ -5314,20 +5347,20 @@ impl XlsxHyperlink {
     /// The external URL, capped at `max_cell_chars`; `None` for an internal
     /// location.
     #[getter]
-    fn href(&self) -> Option<String> {
-        self.inner.href.clone()
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
     }
 
     /// The internal location, capped at `max_cell_chars`; `None` for a URL.
     #[getter]
-    fn anchor(&self) -> Option<String> {
-        self.inner.anchor.clone()
+    fn anchor(&self) -> Option<&str> {
+        self.inner.anchor.as_deref()
     }
 
     /// The tooltip, capped at `max_cell_chars`, when declared.
     #[getter]
-    fn tooltip(&self) -> Option<String> {
-        self.inner.tooltip.clone()
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
     }
 
     /// True when `cell_ref`, `href`, `anchor`, or `tooltip` was capped at
@@ -5350,7 +5383,7 @@ impl XlsxHyperlink {
 /// One XLSX cell comment.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxComment {
-    inner: documents_impl::XlsxComment,
+    inner: Arc<documents_impl::XlsxComment>,
 }
 
 #[pymethods]
@@ -5364,8 +5397,8 @@ impl XlsxComment {
     /// The comment's author, capped at `max_cell_chars`, when the part
     /// names one.
     #[getter]
-    fn author(&self) -> Option<String> {
-        self.inner.author.clone()
+    fn author(&self) -> Option<&str> {
+        self.inner.author.as_deref()
     }
 
     /// The comment's text, capped at `max_cell_chars`.
@@ -5392,10 +5425,11 @@ impl XlsxComment {
 }
 
 /// The HTML payload (the `document_structure` report's `payload` for
-/// html): thin getters over the core's plain struct; `==` is structural.
+/// html): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlStructure {
-    inner: documents_impl::HtmlStructure,
+    inner: Arc<SharedHtmlStructure>,
 }
 
 #[pymethods]
@@ -5407,7 +5441,7 @@ impl HtmlStructure {
             .nodes
             .iter()
             .map(|node| HtmlNode {
-                inner: node.clone(),
+                inner: Arc::clone(node),
             })
             .collect()
     }
@@ -5432,7 +5466,7 @@ impl HtmlStructure {
 /// One HTML node (the nine reachable kinds).
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlNode {
-    inner: documents_impl::HtmlNode,
+    inner: Arc<SharedHtmlNode>,
 }
 
 #[pymethods]
@@ -5451,8 +5485,8 @@ impl HtmlNode {
 
     /// The children's indices, reading order.
     #[getter]
-    fn children(&self) -> Vec<u32> {
-        self.inner.children.clone()
+    fn children(&self) -> &[u32] {
+        &self.inner.children
     }
 
     /// The crate's per-node attribute map — headings carry `{"id": …}`
@@ -5460,8 +5494,8 @@ impl HtmlNode {
     /// collector drops img attributes: declared dimensions are NOT
     /// served — the disclosed v1 gap).
     #[getter]
-    fn attributes(&self) -> Option<std::collections::HashMap<String, String>> {
-        self.inner.attributes.clone()
+    fn attributes(&self) -> Option<&std::collections::HashMap<String, String>> {
+        self.inner.attributes.as_deref()
     }
 
     /// The node kind: `"heading" | "paragraph" | "list" | "list_item" |
@@ -5475,8 +5509,8 @@ impl HtmlNode {
 
     /// The node's text (heading/paragraph/list_item/code).
     #[getter]
-    fn text(&self) -> Option<String> {
-        self.inner.text.clone()
+    fn text(&self) -> Option<&str> {
+        self.inner.text.as_deref()
     }
 
     /// Heading level 1-6 (a Group: the level that created it).
@@ -5493,33 +5527,35 @@ impl HtmlNode {
 
     /// Code: the language, when declared.
     #[getter]
-    fn language(&self) -> Option<String> {
-        self.inner.language.clone()
+    fn language(&self) -> Option<&str> {
+        self.inner.language.as_deref()
     }
 
     /// Group: the section label — the creating heading's text (the
     /// crate's `label` and `heading_text` are the same string).
     #[getter]
-    fn label(&self) -> Option<String> {
-        self.inner.label.clone()
+    fn label(&self) -> Option<&str> {
+        self.inner.label.as_deref()
     }
 
     /// Image: the src URL.
     #[getter]
-    fn src(&self) -> Option<String> {
-        self.inner.src.clone()
+    fn src(&self) -> Option<&str> {
+        self.inner.src.as_deref()
     }
 
     /// Image: the alt text.
     #[getter]
-    fn alt(&self) -> Option<String> {
-        self.inner.alt.clone()
+    fn alt(&self) -> Option<&str> {
+        self.inner.alt.as_deref()
     }
 
     /// Table: the grid.
     #[getter]
     fn grid(&self) -> Option<HtmlGrid> {
-        self.inner.grid.clone().map(|grid| HtmlGrid { inner: grid })
+        self.inner.grid.as_ref().map(|grid| HtmlGrid {
+            inner: Arc::clone(grid),
+        })
     }
 
     /// Inline annotations, byte offsets into `text`.
@@ -5529,7 +5565,7 @@ impl HtmlNode {
             .annotations
             .iter()
             .map(|annotation| HtmlAnnotation {
-                inner: annotation.clone(),
+                inner: Arc::clone(annotation),
             })
             .collect()
     }
@@ -5547,7 +5583,7 @@ impl HtmlNode {
 /// One HTML table grid.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlGrid {
-    inner: documents_impl::HtmlGrid,
+    inner: Arc<SharedHtmlGrid>,
 }
 
 #[pymethods]
@@ -5571,7 +5607,7 @@ impl HtmlGrid {
             .cells
             .iter()
             .map(|cell| HtmlGridCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
@@ -5589,7 +5625,7 @@ impl HtmlGrid {
 /// One HTML grid cell.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlGridCell {
-    inner: documents_impl::HtmlGridCell,
+    inner: Arc<documents_impl::HtmlGridCell>,
 }
 
 #[pymethods]
@@ -5643,7 +5679,7 @@ impl HtmlGridCell {
 /// One inline annotation on an HTML node's text.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlAnnotation {
-    inner: documents_impl::HtmlAnnotation,
+    inner: Arc<documents_impl::HtmlAnnotation>,
 }
 
 #[pymethods]
@@ -5668,14 +5704,14 @@ impl HtmlAnnotation {
 
     /// Link: the href, verbatim (no decoding, no resolution).
     #[getter]
-    fn url(&self) -> Option<String> {
-        self.inner.url.clone()
+    fn url(&self) -> Option<&str> {
+        self.inner.url.as_deref()
     }
 
     /// Link: the `title` attribute, when declared.
     #[getter]
-    fn title(&self) -> Option<String> {
-        self.inner.title.clone()
+    fn title(&self) -> Option<&str> {
+        self.inner.title.as_deref()
     }
 
     /// Structural equality (all five fields).
