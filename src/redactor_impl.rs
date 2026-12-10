@@ -1496,6 +1496,11 @@ fn part_len_at(
     runs: &mut RunTable<'_>,
 ) -> usize {
     let pos = pos.min(runs.text.len());
+    // A non-ASCII delimiter byte can leave the continuation probe inside a
+    // scalar. No part can start there, and the run walker requires a boundary.
+    if !runs.text().is_char_boundary(pos) {
+        return 0;
+    }
     let available = runs.end(charset, pos).saturating_sub(pos);
     let len = match max_part_len {
         Some(limit) => available.min(limit),
@@ -10474,6 +10479,31 @@ mod tests {
             )]);
 
             assert_eq!(scrub(&redactor, "a€b"), "***€***");
+        }
+    }
+
+    #[test]
+    fn non_ascii_delimiter_before_whitespace_preserves_char_boundaries() {
+        for max_parts in [None, Some(1)] {
+            let redactor = compile(vec![rule(
+                "unicode_whitespace_delimited",
+                RuleSpecKind::Segment {
+                    segments: vec![delimited(
+                        0xC2,
+                        Charset::NonWsDelim,
+                        1,
+                        max_parts,
+                        1,
+                        Some(1),
+                        true,
+                    )],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            )]);
+
+            assert_eq!(scrub(&redactor, "a b"), "*** ***");
         }
     }
 
