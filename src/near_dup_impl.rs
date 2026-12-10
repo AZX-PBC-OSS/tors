@@ -534,19 +534,40 @@ pub struct DedupOutcome {
 /// the tie-break, all-identical input keeps exactly the first text, and
 /// the empty corpus returns the empty outcome.
 pub fn dedup_near_dup(texts: &[String], threshold: f64, method: DedupMethod) -> DedupOutcome {
+    dedup_texts(texts.iter().map(String::as_str), threshold, method)
+}
+
+/// [`dedup_near_dup`] over borrowed texts: the pyo3 boundary's zero-copy
+/// spelling, so a Python corpus is never cloned into owned `String`s before
+/// the detached sweep. Same core, same outcome.
+#[cfg(feature = "python")]
+pub(crate) fn dedup_near_dup_strs(
+    texts: &[&str],
+    threshold: f64,
+    method: DedupMethod,
+) -> DedupOutcome {
+    dedup_texts(texts.iter().copied(), threshold, method)
+}
+
+/// The dedup core both spellings share: it reads each text exactly once
+/// (shingle hashes or a fingerprint), so an iterator of borrows costs no
+/// owned corpus.
+fn dedup_texts<'a>(
+    texts: impl Iterator<Item = &'a str>,
+    threshold: f64,
+    method: DedupMethod,
+) -> DedupOutcome {
     assert!(
         threshold.is_finite() && (0.0..=1.0).contains(&threshold),
         "threshold {threshold} outside [0, 1] (the pyo3 binding rejects this before the core)"
     );
     if method == DedupMethod::Shingle {
         let sets: Vec<Vec<u64>> = texts
-            .iter()
             .map(|text| shingle_hashes(text, SHINGLE_WIDTH))
             .collect();
         return dedup_shingles(&sets, threshold);
     }
     let fingerprints: Vec<Fingerprint> = texts
-        .iter()
         .map(|text| Fingerprint::compute(text, method))
         .collect();
     dedup_pairs(&fingerprints, threshold)
@@ -992,6 +1013,32 @@ mod tests {
     #[should_panic(expected = "dedup_shingles requires strictly ascending")]
     fn shingle_prefix_sweep_rejects_unsorted_sets_before_threshold_fast_path() {
         let _ = dedup_shingles(&[vec![2, 1]], 0.0);
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn dedup_near_dup_strs_matches_the_owned_spelling() {
+        // The pyo3 boundary's `&[&str]` spelling must produce the same
+        // partition as the public `&[String]` one for every method; they
+        // share one core.
+        let texts = [
+            "alpha beta gamma",
+            "alpha beta gamma",
+            "delta epsilon zeta eta theta",
+        ];
+        let owned: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
+        let borrowed: Vec<&str> = texts.to_vec();
+        for method in [
+            DedupMethod::SimHash,
+            DedupMethod::Shingle,
+            DedupMethod::MinHash,
+        ] {
+            assert_eq!(
+                dedup_near_dup(&owned, 0.9, method),
+                dedup_near_dup_strs(&borrowed, 0.9, method),
+                "{method:?}"
+            );
+        }
     }
 
     #[test]

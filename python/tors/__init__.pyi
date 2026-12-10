@@ -2254,7 +2254,7 @@ def minhash_jaccard(
 # correctly rounded, so a 1-ULP difference can cross the floor of the
 # active index t or flip the argmin). A str input also rides the same
 # std/unicode-segmentation table boundary as minhash_signature (stated
-# there with its re-baseline rule); a list or mapping of tokens is
+# there with its re-baseline rule); a sequence or mapping of tokens is
 # weighed exactly as given. Mapping keys
 # must be str and sequence elements str (TypeError otherwise). Cost:
 # O(tokens) hashing to count the multiset plus O(num_perm *
@@ -2318,7 +2318,7 @@ def shingle_jaccard(a: str, b: str, *, width: int = 3) -> float: ...
 # shingle_jaccard's exactly.
 def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 
-# Greedy keep-first near-duplicate dedup over a list of strings, the
+# Greedy keep-first near-duplicate dedup over a sequence of strings, the
 # small-candidate-set scope the doctrine allows (O(n^2) worst case:
 # simhash/minhash score every pair, shingle uses an exact in-call prefix
 # filter; O(total input) retained, NO persistent index -- the LSH banding
@@ -2343,8 +2343,8 @@ def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 #   error sqrt(J(1-J)/128)) for corpora too wide to intersect pairwise.
 # threshold must be in [0.0, 1.0] (NaN refused), else ValueError; an
 # unknown method raises ValueError naming every choice; a non-str
-# element raises TypeError. Empty list -> the empty result;
-# all-identical input keeps exactly the first text; two token-free
+# element or bare-str corpus raises TypeError. Empty list -> the empty
+# result; all-identical input keeps exactly the first text; two token-free
 # texts (empty, whitespace-only) are duplicates of each other (the
 # empty-set convention), whose 0.0 side (exactly one token-free text)
 # is a shingle/minhash special case: under the simhash method
@@ -2352,7 +2352,7 @@ def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 # can merge with a real text. Deterministic (input order is the
 # tie-break).
 def dedup_near_dup(
-    texts: list[str],
+    texts: Sequence[str],
     *,
     threshold: float = 0.9,
     method: Literal["simhash", "shingle", "minhash"] = "simhash",

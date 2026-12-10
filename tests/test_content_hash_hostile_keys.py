@@ -127,6 +127,27 @@ class TestHashShiftingKeys:
         assert content_hash(d) == _oracle(d)
         assert _canonical(d) == '{"a":1,"a":2}'
 
+    def test_hash_shifting_key_folds_many_entries(self) -> None:
+        # The high-duplicate-count read-back: 500 content-identical entries
+        # in one dict, so the delegated sort hands the recovery one bucket
+        # of 500 recorded indices. One index must be handed out per returned
+        # pair (in O(1) each, however large the bucket), and the canonical
+        # bytes repeat that pair 500 times, the oracle's own output.
+        class S(str):
+            h = 0
+
+            def __hash__(self) -> int:
+                return S.h
+
+        s = S("a")
+        d: dict[Any, None] = {}
+        for shift in range(500):
+            S.h = shift
+            d[s] = None
+        assert len(d) == 500
+        assert _canonical(d) == "{" + ",".join(['"a":null'] * 500) + "}"
+        assert content_hash(d) == _oracle(d)
+
     def test_repeated_calls_stay_deterministic(self) -> None:
         # A shifted-hash dict hashes the same on every call (and the fold
         # handling does not poison later delegated sorts in the process).

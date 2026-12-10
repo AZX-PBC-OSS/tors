@@ -926,7 +926,29 @@ pub fn weighted_signature_text(text: &str, num_perm: usize, seed: u64) -> Vec<u6
 /// caller built with a domain-specific segmenter weight exactly as
 /// given).
 pub fn weighted_signature_tokens(tokens: &[String], num_perm: usize, seed: u64) -> Vec<u64> {
-    let weights = token_hash_counts(tokens.iter().map(String::as_str));
+    weighted_signature_tokens_from(tokens.iter().map(String::as_str), num_perm, seed)
+}
+
+/// [`weighted_signature_tokens`] over borrowed tokens: the pyo3 boundary's
+/// zero-copy spelling, so a Python token list is never cloned into owned
+/// `String`s before the detached count + sweep. Same core, same signature.
+#[cfg(feature = "python")]
+pub(crate) fn weighted_signature_tokens_strs(
+    tokens: &[&str],
+    num_perm: usize,
+    seed: u64,
+) -> Vec<u64> {
+    weighted_signature_tokens_from(tokens.iter().copied(), num_perm, seed)
+}
+
+/// The token-count + ICWS sweep both spellings share: each token is hashed
+/// exactly once, so an iterator of borrows costs no owned token list.
+fn weighted_signature_tokens_from<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+    num_perm: usize,
+    seed: u64,
+) -> Vec<u64> {
+    let weights = token_hash_counts(tokens);
     weighted_signature_from_weights(weights, num_perm, seed)
 }
 
@@ -1665,6 +1687,30 @@ mod tests {
             a,
             weighted_signature_text("the quick brown fox jumps", 64, 1)
         );
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn weighted_signature_token_spellings_agree() {
+        // The pyo3 boundary's `&[&str]` spelling must hash the same
+        // multiset as the public `&[String]` one; they share one core.
+        let owned: Vec<String> = ["a", "b", "a", "c"]
+            .iter()
+            .map(|token| token.to_string())
+            .collect();
+        let borrowed: Vec<&str> = vec!["a", "b", "a", "c"];
+        assert_eq!(
+            weighted_signature_tokens(&owned, 16, 7),
+            weighted_signature_tokens_strs(&borrowed, 16, 7)
+        );
+    }
+
+    #[test]
+    fn weighted_signature_tokens_keeps_the_public_type_inference() {
+        // Rust callers without a typed binding spell the empty multiset
+        // `&[]`; the public `&[String]` signature must keep inferring it
+        // and answer the sentinel like any empty multiset.
+        assert_eq!(weighted_signature_tokens(&[], 4, 0), vec![u64::MAX; 8]);
     }
 
     #[test]

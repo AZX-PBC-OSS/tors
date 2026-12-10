@@ -1,10 +1,12 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyDict, PyList, PyString};
 
 use crate::minhash_impl;
 use crate::near_dup_impl;
-use crate::py::_borrow::{extract_index, validate_unit_interval};
+use crate::py::_borrow::{
+    borrow_str_handles, collect_str_sequence, extract_index, validate_unit_interval,
+};
 
 /// The sweep-budget gate the pair functions share with
 /// `minhash_signature`: a `width` past the wide-window bound over a
@@ -33,6 +35,14 @@ fn gate_width(text: &str, width: i64) -> Result<(), String> {
 /// bodies below.
 fn extract_width(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
     extract_index(obj, "width")?.extract::<i64>()
+}
+
+/// `dedup_near_dup`'s `texts` extraction: the shared bounded `Sequence[str]`
+/// walk runs as PyO3 converts argument 0, so a hostile corpus reports before
+/// `threshold`/`method` do, and the pinned handles carry the borrowed corpus
+/// into the body's `py.detach`.
+fn extract_texts<'py>(texts: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyString>>> {
+    collect_str_sequence("dedup_near_dup", "texts", texts)
 }
 
 /// One simhash fingerprint argument's extraction for
@@ -185,7 +195,7 @@ pub fn shingle_dice(
 }
 
 /// `tors.dedup_near_dup(texts, *, threshold=0.9, method="simhash")`:
-/// greedy keep-first near-duplicate dedup over a list of strings.
+/// greedy keep-first near-duplicate dedup over a sequence of strings.
 /// Returns a dict with three keys, all present every time, all indices
 /// into the INPUT order:
 ///
@@ -241,30 +251,39 @@ pub fn shingle_dice(
 /// simhash method token-free text fingerprints to 0, and at a low
 /// enough threshold it can merge with a real text. Threshold must be in
 /// [0.0, 1.0] (NaN included in the refusal) and a
-/// non-str element raises `TypeError` (the list walk's standard
-/// extraction class).
+/// non-str element raises `TypeError`. Any `Sequence` of `str` is
+/// accepted (a bare `str` or generator is a `TypeError`, the sequence
+/// contract pyo3's `Vec<String>` extraction enforced); the walk never trusts
+/// a reported `__len__`, so a `Sequence` subclass that lies about its size cannot
+/// abort the call, and a subclass yielding past the shared batch bound
+/// raises a catchable `ValueError`.
 ///
-/// GIL model: the list extraction (one str copy per element, the
-/// standard O(total input) GIL-held class) and the
-/// threshold/method validation under the GIL, then the per-text
-/// preparation (fingerprints for simhash/minhash, sorted shingle vectors
-/// for shingle) AND the sweep (all pairs for simhash/minhash, the exact
-/// in-call prefix-filtered candidate scan for shingle) under one
-/// `py.detach`, then the O(n + groups) index-list marshalling after. The
-/// `aio` twin (`tors.aio.dedup_near_dup`) is the same call under
-/// `asyncio.to_thread`.
+/// GIL model: the str-sequence walk (handles pinned, UTF-8 borrowed —
+/// no corpus copy) and the threshold/method validation under the GIL,
+/// then the per-text preparation (fingerprints for simhash/minhash,
+/// sorted shingle vectors for shingle) AND the sweep (all pairs for
+/// simhash/minhash, the exact in-call prefix-filtered candidate scan for
+/// shingle) under one `py.detach`, then the O(n + groups) index-list
+/// marshalling after. The `aio` twin (`tors.aio.dedup_near_dup`) is the
+/// same call under `asyncio.to_thread`.
+///
+/// Error precedence: the corpus walk runs as `texts` is extracted, so a bad
+/// entry reports its own `TypeError`/`UnicodeEncodeError` before
+/// `threshold`/`method` are converted — the order the old `Vec<String>`
+/// parameter produced.
 #[pyfunction(signature = (texts, *, threshold = 0.9, method = "simhash"))]
 pub fn dedup_near_dup(
     py: Python<'_>,
-    texts: Vec<String>,
+    #[pyo3(from_py_with = extract_texts)] texts: Vec<Bound<'_, PyString>>,
     threshold: f64,
     method: &str,
 ) -> PyResult<Py<PyAny>> {
     validate_unit_interval("threshold", threshold, true)?;
     let method = near_dup_impl::parse_dedup_method(method).map_err(PyValueError::new_err)?;
+    let borrowed = borrow_str_handles(&texts)?;
     // The fixed sweep widths are all width-bounded (simhash 64 bits,
     // shingle/minhash width 3): no sweep-budget gate applies per text.
-    let outcome = py.detach(|| near_dup_impl::dedup_near_dup(&texts, threshold, method));
+    let outcome = py.detach(|| near_dup_impl::dedup_near_dup_strs(&borrowed, threshold, method));
     let kept = PyList::new(py, &outcome.kept)?;
     let dropped = PyList::new(py, &outcome.dropped)?;
     let groups = PyList::new(

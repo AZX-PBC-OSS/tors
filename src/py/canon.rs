@@ -149,9 +149,9 @@
 //!   the sort is DELEGATED to CPython -- a `list` of the dict's own
 //!   `(key, value)` pairs, sorted with `list.sort()`, the very items
 //!   `json.dumps` itself sorts the same way. The permutation is read back
-//!   by object identity, which is unambiguous (a dict cannot hold two
-//!   entries with the same key AND value object). This is byte-exact
-//!   parity by construction -- the same tuples, the same timsort -- which
+//!   by object identity; a hash-shifting key can make one `(key, value)`
+//!   identity recur, which the folded-bucket recovery below handles. This is
+//!   byte-exact parity by construction -- the same tuples, the same timsort -- which
 //!   is what carries the corners no reimplementation would dare: NaN
 //!   keys (an inconsistent comparator, where the output order is
 //!   timsort's behavior, not a mathematical property; two distinct NaN
@@ -598,23 +598,28 @@ fn dict_pairs<'py>(
             let value_ptr = pair.get_item(1)?.as_ptr() as usize;
             // A folded identity pair hands out its recorded indices one
             // per returned pair (each duplicate is content-identical, so
-            // which index goes first is unobservable). The two error arms
-            // are unreachable for honest sorts (the list holds exactly
-            // the pairs index_of/dupes recorded) and exist so a corrupted
-            // sort can never panic: CPython detects a resized list mid-sort
-            // but not an equal-size in-place rewrite, so a comparison hook
-            // that swaps elements lands here as a ValueError, not a
+            // which index goes first is unobservable). LIFO is therefore
+            // equivalent to FIFO here, and `pop` keeps the recovery O(1)
+            // per pair where `remove(0)` shifted the whole bucket (O(K²)
+            // for K identical entries). The two error arms are unreachable
+            // for honest sorts (the list holds exactly the pairs
+            // index_of/dupes recorded) and exist so a corrupted sort can
+            // never panic: CPython detects a resized list mid-sort but not
+            // an equal-size in-place rewrite, so a comparison hook that
+            // swaps elements lands here as a ValueError, not a
             // PanicException.
             let idx = match dupes.get_mut(&(key_ptr, value_ptr)) {
-                Some(pending) if !pending.is_empty() => pending.remove(0),
-                Some(_) => {
-                    // More identical pairs came back than the dict held:
-                    // the sort's comparison hooks rewrote list elements.
-                    return Err(PyValueError::new_err(
-                        "content_hash() dict sort returned a pair the walk did not build: \
-                         a key's comparison hook mutated the entries mid-sort",
-                    ));
-                }
+                Some(pending) => match pending.pop() {
+                    Some(idx) => idx,
+                    None => {
+                        // More identical pairs came back than the dict held:
+                        // the sort's comparison hooks rewrote list elements.
+                        return Err(PyValueError::new_err(
+                            "content_hash() dict sort returned a pair the walk did not build: \
+                             a key's comparison hook mutated the entries mid-sort",
+                        ));
+                    }
+                },
                 None => *index_of.get(&(key_ptr, value_ptr)).ok_or_else(|| {
                     PyValueError::new_err(
                         "content_hash() dict sort returned a pair the walk did not build: \

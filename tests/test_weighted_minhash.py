@@ -37,6 +37,8 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import subprocess
+import sys
 import warnings
 
 import pytest
@@ -333,6 +335,8 @@ class TestArgumentContract:
             with pytest.raises(ValueError, match="finite and non-negative"):
                 weighted_minhash_signature({"a": bad_value}, num_perm=4)
 
+        length_reads: list[None] = []
+
         class CustomMapping(collections.abc.Mapping):
             def __init__(self, data: dict[str, float]) -> None:
                 self._data = data
@@ -344,6 +348,7 @@ class TestArgumentContract:
                 return iter(self._data)
 
             def __len__(self) -> int:
+                length_reads.append(None)
                 return len(self._data)
 
         weighted = {"a": 40.0, "b": 1.0}
@@ -355,10 +360,51 @@ class TestArgumentContract:
             CustomMapping(weighted),
         ):
             assert weighted_minhash_signature(mapping, num_perm=64) == expected
+        assert length_reads == []
         with pytest.raises(ValueError, match="finite and non-negative"):
             weighted_minhash_signature(collections.UserDict({"a": -1.0}), num_perm=4)
         with pytest.raises(TypeError, match="weight keys"):
             weighted_minhash_signature(collections.UserDict({1: 1.0}), num_perm=4)  # type: ignore[arg-type]
+
+    def test_custom_mapping_items_override_is_honored(self) -> None:
+        import collections.abc
+
+        class CustomMapping(collections.abc.Mapping):
+            def __getitem__(self, key: str) -> float:
+                return {"a": 1.0}[key]
+
+            def __iter__(self):
+                return iter(["a"])
+
+            def __len__(self) -> int:
+                return 1
+
+            def items(self) -> list[tuple[str, float]]:
+                return [("b", 2.0)]
+
+        assert weighted_minhash_signature(CustomMapping(), num_perm=16) == (
+            weighted_minhash_signature({"b": 2.0}, num_perm=16)
+        )
+
+    def test_custom_mapping_items_finish_before_weight_validation(self) -> None:
+        import collections.abc
+
+        class CustomMapping(collections.abc.Mapping):
+            def __getitem__(self, key: str) -> float:
+                raise KeyError(key)
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self) -> int:
+                return 0
+
+            def items(self):
+                yield (1, 1.0)
+                raise RuntimeError("items failed")
+
+        with pytest.raises(RuntimeError, match="items failed"):
+            weighted_minhash_signature(CustomMapping(), num_perm=4)
 
     def test_seed_contract(self) -> None:
         text = "pack my box with five dozen liquor jugs"
@@ -371,10 +417,23 @@ class TestArgumentContract:
             text, num_perm=4, seed=2**100
         ) == weighted_minhash_signature(text, num_perm=4, seed=0)
 
-    def test_lone_surrogate_text_raises_unicode_encode_error(self) -> None:
-        # The crate-wide str-borrow contract.
+    def test_lone_surrogates_raise_unicode_encode_error_on_every_spelling(self) -> None:
+        # The crate-wide str-borrow contract: the text, token-list, and
+        # mapping spellings all hash from the object's own UTF-8 buffer, so
+        # a lone surrogate propagates unchanged instead of being
+        # reclassified by an input-spelling fallback.
+        import collections
+
         with pytest.raises(UnicodeEncodeError):
             weighted_minhash_signature("a\ud800b", num_perm=4)
+        with pytest.raises(UnicodeEncodeError):
+            weighted_minhash_signature(["ok", "a\ud800b"], num_perm=4)
+        with pytest.raises(UnicodeEncodeError):
+            weighted_minhash_signature({"a\ud800b": 1.0}, num_perm=4)
+        with pytest.raises(UnicodeEncodeError):
+            weighted_minhash_signature(
+                collections.UserDict({"a\ud800b": 1.0}), num_perm=4  # type: ignore[dict-item]
+            )
 
     @given(weights=_WEIGHTS, num_perm=_NUM_PERM)
     @settings(max_examples=50)
@@ -382,6 +441,141 @@ class TestArgumentContract:
         sig = weighted_minhash_signature(weights, num_perm=num_perm)
         assert len(sig) == 2 * num_perm
         assert all(isinstance(v, int) for v in sig)
+
+
+class TestBoundaryWalks:
+    """The token-list and mapping spellings are walked, never sized from
+    ``__len__``, and the walks are bounded. pyo3's ``Vec<String>``
+    extraction reserved ``with_capacity(__len__())`` before iterating, so a
+    ``Sequence`` whose ``__len__`` lied (2**62) died as a ``PanicException``
+    -- ``except Exception`` cannot catch it. ``PyMapping.items()``
+    materialised every pair inside CPython before any bound applied, so an
+    endless mapping grew the GIL-held batch without limit; iterating the
+    overridable method's result directly avoids that materialization.
+    Honest inputs answer exactly as before; a lying size changes nothing;
+    past the batch bound the refusal is a catchable ``ValueError``."""
+
+    @staticmethod
+    def _run_in_fresh_interpreter(source: str) -> str:
+        """Run a hostile-input case in a fresh interpreter, so a
+        regression to ``PanicException`` fails this cell instead of taking
+        the runner down."""
+        done = subprocess.run(
+            [sys.executable, "-c", "import tors\n" + source],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        assert done.returncode == 0, done.stderr[-800:]
+        return done.stdout
+
+    def test_a_token_len_that_lies_huge_is_never_a_panic(self) -> None:
+        out = self._run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class LyingList(list):\n"
+            "    def __len__(self): return 2**62\n"
+            "class LyingSeq(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i):\n"
+            "        if i >= 3: raise IndexError\n"
+            "        return ('a', 'b', 'c')[i]\n"
+            "expected = tors.weighted_minhash_signature(['a', 'b', 'c'], num_perm=4)\n"
+            "assert tors.weighted_minhash_signature(\n"
+            "    LyingList(['a', 'b', 'c']), num_perm=4) == expected\n"
+            "assert tors.weighted_minhash_signature(LyingSeq(), num_perm=4) == expected\n"
+            "print('OK')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_token_walk_past_the_batch_bound_is_a_catchable_value_error(self) -> None:
+        out = self._run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 'a'\n"
+            "try:\n"
+            "    tors.weighted_minhash_signature(Endless(), num_perm=4)\n"
+            "except ValueError as exc:\n"
+            "    assert 'too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_mapping_walk_past_the_batch_bound_is_a_catchable_value_error(self) -> None:
+        # The items view is iterated directly instead of through the
+        # materializing PyMapping API, so an endless mapping is refused
+        # while it is being pulled, not after CPython has built every pair.
+        out = self._run_in_fresh_interpreter(
+            "from collections.abc import Mapping\n"
+            "class Endless(Mapping):\n"
+            "    def __getitem__(self, key): return 1.0\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 'a'\n"
+            "try:\n"
+            "    tors.weighted_minhash_signature(Endless(), num_perm=4)\n"
+            "except ValueError as exc:\n"
+            "    assert 'too many items' in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_an_honest_token_sequence_matches_without_reading_length(self) -> None:
+        from collections.abc import Sequence
+
+        length_reads: list[None] = []
+
+        class CustomSeq(Sequence):  # type: ignore[type-arg]
+            def __init__(self, tokens: list[str]) -> None:
+                self._tokens = tokens
+
+            def __len__(self) -> int:
+                length_reads.append(None)
+                return len(self._tokens)
+
+            def __getitem__(self, i: int) -> str:
+                return self._tokens[i]
+
+        tokens = ["a", "b", "a", "c"]
+        assert weighted_minhash_signature(
+            CustomSeq(tokens), num_perm=16
+        ) == weighted_minhash_signature(tokens, num_perm=16)
+        assert length_reads == []
+
+    def test_a_getitem_only_sequence_matches_the_list(self) -> None:
+        # Vec<String> used CPython's PySequence_Check, which accepts the
+        # __getitem__ protocol without requiring Sequence ABC registration.
+        class GetItemSeq:
+            def __len__(self) -> int:
+                return 3
+
+            def __getitem__(self, i: int) -> str:
+                if i >= 3:
+                    raise IndexError
+                return ("a", "b", "c")[i]
+
+        expected = weighted_minhash_signature(["a", "b", "c"], num_perm=16)
+        assert weighted_minhash_signature(  # type: ignore[arg-type]
+            GetItemSeq(), num_perm=16
+        ) == expected
+
+    def test_non_sequence_inputs_keep_the_fallback_type_error(self) -> None:
+        # Only genuine non-sequences fall through to the spelling message;
+        # a generator is not a batch (the sequence contract pyo3's `Vec`
+        # extraction enforced).
+        for bad in (42, None, (token for token in ("a", "b"))):
+            with pytest.raises(
+                TypeError, match="must be a str, a sequence of str, or a mapping"
+            ):
+                weighted_minhash_signature(bad, num_perm=4)  # type: ignore[arg-type]
 
 
 class TestEstimatorContract:

@@ -8139,7 +8139,7 @@ identity across platforms or math-library versions:
 `weighted_signature_from_weights` evaluates `ln` and `exp` through the
 platform C math library, which is not required to be correctly rounded to
 0.5 ULP, and a 1-ULP difference can cross the `.floor()` of the active
-index `t` or flip the argmin's near-tie — a different row. A list or
+index `t` or flip the argmin's near-tie — a different row. A sequence or
 mapping of tokens is weighed exactly as given. `seed=None` (the default)
 IS `seed=0` -- the fixed default seed, not a random draw.
 
@@ -8153,9 +8153,15 @@ naming the bounds; `__index__` accepted, `bool` rejected; required, no
 default -- the weighted signature's row count is `2 * num_perm` and the
 caller picks it explicitly). `seed` is any int or `None` (the
 mod-2^64 reduction the binary engine spells). Mapping keys must be
-`str` and sequence elements `str` (`TypeError` otherwise); a `str` input
-bearing lone surrogates raises `UnicodeEncodeError` (the crate-wide
-str-borrow contract). Cost is O(tokens) hashing to count the multiset
+`str` and sequence elements `str` (`TypeError` otherwise; a generator is
+not a sequence). Non-exact sequence walks and non-dict mapping walks are
+bounded and never sized from a reported `__len__` (exact lists, tuples,
+and dicts use their concrete storage): those custom walks raise a
+catchable `ValueError` once iteration runs past the batch bound, and a
+lying length cannot abort the call. A `str` input bearing lone
+surrogates raises `UnicodeEncodeError` (the crate-wide str-borrow
+contract), as do surrogate token-list elements and
+mapping keys. Cost is O(tokens) hashing to count the multiset
 plus O(num_perm * distinct_tokens) in the ICWS sweep -- linear in
 tokens times num_perm (pinned in `tests/test_scaling_pins.py`). GIL
 model: the input walk and validation under the GIL, the count + sweep
@@ -8315,14 +8321,14 @@ only `word_bounds`, `tools/bench_sota.py`, bands in
 
 ```python
 def dedup_near_dup(
-    texts: list[str],
+    texts: Sequence[str],
     *,
     threshold: float = 0.9,
     method: Literal["simhash", "shingle", "minhash"] = "simhash",
 ) -> DedupResult: ...
 ```
 
-Greedy keep-first near-duplicate dedup over a list of strings — the
+Greedy keep-first near-duplicate dedup over a sequence of strings — the
 corpus-preparation step Lee et al. 2021 showed pays off at LLM
 pretraining scale (<https://arxiv.org/abs/2107.06499>), and the BigCode /
 starcode pipelines run as an exact-hash pass followed by near-dup passes
@@ -8401,7 +8407,12 @@ thousands of candidates, generate candidates from `minhash_signature`
 output with `lsh_candidates` and score them here.
 
 `threshold` must be in [0.0, 1.0] (NaN refused), else `ValueError`; a
-non-str element raises `TypeError`. The empty list gives the empty
+non-str element raises `TypeError`. Any `Sequence` of `str` is accepted
+(list, tuple, or a `collections.abc.Sequence` subclass; a bare `str` or
+generator is a `TypeError`): the batch is walked under the GIL without
+trusting a reported `__len__`, so a subclass that lies about its size cannot
+abort the call, and a subclass walk past the batch bound raises a catchable
+`ValueError`. The empty list gives the empty
 result; all-identical input keeps exactly the first text; two token-free
 texts (empty, whitespace-only) are duplicates of each other (the empty-
 set convention above). The convention's 0.0 side (exactly one token-free
@@ -8409,8 +8420,8 @@ text) is a shingle/minhash special case: under the simhash method
 token-free text fingerprints to 0, and at a low enough threshold it can
 merge with a real text.
 
-GIL: the list extraction (one str copy per element, the standard
-O(total input) class) and the threshold/method validation under the GIL,
+GIL: the sequence walk (each item's handle pinned and its UTF-8 borrowed
+— no corpus copy) and the threshold/method validation under the GIL,
 then the per-text preparation (fingerprints for simhash/minhash, sorted
 shingle vectors for shingle) and the sweep (all pairs for
 simhash/minhash, the exact in-call prefix-filtered candidate scan for

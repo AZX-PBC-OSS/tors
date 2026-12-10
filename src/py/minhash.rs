@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyMapping, PyString};
 
 use crate::minhash_impl;
-use crate::py::_borrow::extract_index;
+use crate::py::_borrow::{MAX_BATCH_ITEMS, borrow_str_sequence, extract_index, is_sequence};
 
 /// `tors.minhash_signature(text, *, num_perm=128, shingle_size=3, seed=0,
 /// method="xxh", bits=None) -> list[int]`: the MinHash signature of
@@ -360,16 +360,19 @@ pub fn minhash_jaccard(
 /// Extract and validate one `(token, weight)` pair from a `dict` or any
 /// `collections.abc.Mapping` passed to `weighted_minhash_signature`.
 fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<(u64, f64)> {
-    let token: String = if key.is_instance_of::<PyString>() {
-        key.extract()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "weight keys must be str (the token), not {}",
-            key.get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        )));
+    // The token is hashed from the key object's own UTF-8 buffer: no copy,
+    // and a lone surrogate propagates the crate-wide `UnicodeEncodeError`.
+    let token = match key.cast::<PyString>() {
+        Ok(token) => token.to_str()?,
+        Err(_) => {
+            return Err(PyTypeError::new_err(format!(
+                "weight keys must be str (the token), not {}",
+                key.get_type()
+                    .qualname()
+                    .map(|q| q.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "object".into())
+            )));
+        }
     };
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(
@@ -391,7 +394,7 @@ fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyR
             "weight values must be finite and non-negative, not {weight}"
         )));
     }
-    Ok((minhash_impl::token_hash(&token), weight))
+    Ok((minhash_impl::token_hash(token), weight))
 }
 
 /// `tors.weighted_minhash_signature(text_or_tokens, *, num_perm, seed=None)
@@ -451,10 +454,15 @@ fn extract_weight_entry(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyR
 /// the `.floor()` or the argmin and change rows -- cross-platform bit
 /// identity is not claimed. A `str` input additionally rides the same
 /// `std`/`unicode-segmentation` table boundary as `minhash_signature`
-/// (stated there, with its re-baseline rule); a list or mapping of tokens
-/// is weighed exactly as given.
-/// Mapping keys must be `str` and list/tuple elements `str`
-/// (`TypeError` otherwise). Cost is O(tokens) hashing to count the
+/// (stated there, with its re-baseline rule); a sequence or mapping of
+/// tokens is weighed exactly as given.
+/// Mapping keys must be `str` and sequence elements `str` (`TypeError`
+/// otherwise; a generator is not a sequence). Non-exact sequence walks
+/// and non-dict mapping walks are bounded and never sized from a reported
+/// `__len__` (exact lists, tuples, and dicts use their concrete storage):
+/// those custom walks raise a catchable `ValueError` once iteration runs
+/// past the batch bound, and a lying length cannot abort the call.
+/// Cost is O(tokens) hashing to count the
 /// multiset plus O(num_perm * distinct_tokens) in the ICWS sweep.
 ///
 /// GIL model: the input walk and validation under the GIL, the count +
@@ -475,58 +483,84 @@ pub fn weighted_minhash_signature(
             "num_perm must be between 1 and 1024, not {num_perm}"
         )));
     }
-    enum Weights {
-        Text(String),
-        Tokens(Vec<String>),
-        Explicit(Vec<(u64, f64)>),
+    let num_perm = num_perm as usize;
+    if text_or_tokens.is_instance_of::<PyString>() {
+        // The str path is checked FIRST and its borrow propagates the
+        // crate-wide UnicodeEncodeError for lone surrogates, not a
+        // reclassified TypeError from the fall-through. The text is
+        // borrowed, never copied: the whole tokenize + count runs off the
+        // object's own UTF-8 buffer.
+        let text = text_or_tokens.extract::<&str>()?;
+        return Ok(py.detach(|| minhash_impl::weighted_signature_text(text, num_perm, seed)));
     }
-    let input = if text_or_tokens.is_instance_of::<PyString>() {
-        // The str path is checked FIRST and its extraction propagates
-        // unchanged: text bearing lone surrogates raises the crate-wide
-        // UnicodeEncodeError here, not a reclassified TypeError from the
-        // fall-through.
-        Weights::Text(text_or_tokens.extract::<String>()?)
-    } else if let Ok(dict) = text_or_tokens.cast::<PyDict>() {
+    if let Ok(dict) = text_or_tokens.cast::<PyDict>() {
         let mut items: Vec<(u64, f64)> = Vec::with_capacity(dict.len());
         for (key, value) in dict.iter() {
             items.push(extract_weight_entry(&key, &value)?);
         }
-        Weights::Explicit(items)
-    } else if let Ok(mapping) = text_or_tokens.cast::<PyMapping>() {
+        return Ok(
+            py.detach(|| minhash_impl::weighted_signature_from_weights(items, num_perm, seed))
+        );
+    }
+    if let Ok(mapping) = text_or_tokens.cast::<PyMapping>() {
         // Any `collections.abc.Mapping` (UserDict, ChainMap, MappingProxyType,
-        // custom Mapping subclasses) must be handled before `Vec<String>`,
+        // custom Mapping subclasses) must be handled before `Sequence`,
         // otherwise iterating the mapping would read its keys as unit-weight
-        // tokens and silently discard every weight.
-        let mut items: Vec<(u64, f64)> = Vec::new();
-        for pair in mapping.items()?.try_iter()? {
-            let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair?.extract()?;
+        // tokens and silently discard every weight. Call the overridable
+        // `items()` method directly, then iterate its result: pyo3's
+        // `PyMapping.items()` uses CPython's materializing API, which builds
+        // every pair before a Rust-side bound can apply. The direct walk
+        // preserves custom `items()` behaviour without reading `__len__`,
+        // and the [`MAX_BATCH_ITEMS`] cap bounds an iteration that never ends.
+        // Finish the bounded pull before validating any pair, preserving the
+        // materializing API's snapshot and error-precedence contract.
+        let pairs = mapping.call_method0("items")?;
+        let mut pulled = Vec::new();
+        for pair in pairs.try_iter()? {
+            let pair = pair?;
+            if pulled.len() >= MAX_BATCH_ITEMS {
+                return Err(PyValueError::new_err(
+                    "weighted_minhash_signature() text_or_tokens mapping yielded too many \
+                     items: refusing an unbounded batch",
+                ));
+            }
+            pulled.push(pair);
+        }
+        let mut items: Vec<(u64, f64)> = Vec::with_capacity(pulled.len());
+        for pair in pulled {
+            let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
             items.push(extract_weight_entry(&key, &value)?);
         }
-        Weights::Explicit(items)
-    } else if let Ok(tokens) = text_or_tokens.extract::<Vec<String>>() {
-        Weights::Tokens(tokens)
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "text_or_tokens must be a str, a sequence of str, or a mapping of str to \
-             non-negative numbers, not {}",
-            text_or_tokens
-                .get_type()
-                .qualname()
-                .map(|q| q.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "object".into())
-        )));
-    };
-    Ok(py.detach(|| match input {
-        Weights::Text(text) => {
-            minhash_impl::weighted_signature_text(&text, num_perm as usize, seed)
-        }
-        Weights::Tokens(tokens) => {
-            minhash_impl::weighted_signature_tokens(&tokens, num_perm as usize, seed)
-        }
-        Weights::Explicit(items) => {
-            minhash_impl::weighted_signature_from_weights(items, num_perm as usize, seed)
-        }
-    }))
+        return Ok(
+            py.detach(|| minhash_impl::weighted_signature_from_weights(items, num_perm, seed))
+        );
+    }
+    if is_sequence(&text_or_tokens) {
+        // The token-list spelling: borrowed `&str` tokens, so no owned
+        // token list is built under the GIL. The sequence gate and the
+        // bounded subclass walk are the shared boundary's (`TypeError` for
+        // a generator, `ValueError` past the batch bound, lone surrogates
+        // as `UnicodeEncodeError`).
+        return borrow_str_sequence(
+            "weighted_minhash_signature",
+            "text_or_tokens",
+            &text_or_tokens,
+            |tokens| {
+                Ok(py.detach(|| {
+                    minhash_impl::weighted_signature_tokens_strs(tokens, num_perm, seed)
+                }))
+            },
+        );
+    }
+    Err(PyTypeError::new_err(format!(
+        "text_or_tokens must be a str, a sequence of str, or a mapping of str to \
+         non-negative numbers, not {}",
+        text_or_tokens
+            .get_type()
+            .qualname()
+            .map(|q| q.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "object".into())
+    )))
 }
 
 /// `tors.minhash_weighted_jaccard(sig_a, sig_b) -> float`: the

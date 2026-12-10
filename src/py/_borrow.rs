@@ -15,15 +15,17 @@
 //! so nothing here belongs in the crate's public surface or in `lib.rs`'s
 //! cross-feature helper set.
 //!
-//! The walks take a `run` closure rather than returning the borrows:
+//! The walks never return borrows together with the handles they borrow:
 //! pyo3's `&str`/`&[u8]` extraction hands back a borrow tied to the handle it
 //! was extracted from (pyo3's `impl<'a> FromPyObject<'a, '_> for &'a str`), so
 //! a walk that returned `(handles, borrows-of-handles)` would be returning a
 //! value that references data it also owns, the self-referential-return shape
-//! safe Rust cannot express. Running `run` inside the walk's scope solves that
-//! and pays a safety dividend: the handles are alive across
-//! everything `run` does, any `py.detach` included, by construction
-//! rather than by call-site discipline.
+//! safe Rust cannot express. Either a walk runs its `run` closure inside its
+//! own scope — the handles alive across everything `run` does, any `py.detach`
+//! included, by construction rather than by call-site discipline — or, for a
+//! binding that must finish the walk during argument extraction, it returns
+//! the handles alone ([`collect_str_sequence`]) and the caller borrows them
+//! from its own binding ([`borrow_str_handles`]).
 
 use std::borrow::Cow;
 
@@ -79,9 +81,10 @@ pub(crate) fn borrow_str_list<R>(
 }
 
 /// General batch materialization cap for GIL-held iterable/sequence walks
-/// (`first_invalid_charset`'s `borrow_str_sequence` and `get_close_matches`'
-/// generic-iterable branch in [`borrow_str_iterable`]): a batch of str
-/// borrows is pulled to completion under the GIL without trusting `__len__`,
+/// ([`borrow_str_sequence`], `first_invalid_charset`'s local walk, and
+/// `get_close_matches`' generic-iterable branch in [`borrow_str_iterable`]):
+/// a batch of str borrows is pulled to completion under the GIL without
+/// trusting `__len__`,
 /// so an unbounded generator or custom `__iter__` would hold the GIL growing
 /// the handle vector until the process dies. Past this many pulled items the
 /// walk aborts with `ValueError`. Parity with `canon_impl`'s protocol walk
@@ -115,10 +118,11 @@ fn validate_str_item<'py>(item: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyStri
 /// non-terminating iterators.
 ///
 /// Soundness: follows [`borrow_str_list`]'s invariant, with one additional
-/// obligation — `items` owns strong `Bound<'_, PyString>` references so
-/// freshly created strings yielded by generators (not held by any outer
-/// container) stay alive across `run` (including `py.detach`) and can be
-/// returned directly to Python by reference.
+/// obligation — the returned handle vector owns strong
+/// `Bound<'_, PyString>` references so freshly created strings yielded by
+/// generators (not held by any outer container) stay alive across `run`
+/// (including `py.detach`) and can be returned directly to Python by
+/// reference.
 pub(crate) fn borrow_str_iterable<R>(
     function: &str,
     param: &str,
@@ -126,6 +130,22 @@ pub(crate) fn borrow_str_iterable<R>(
     max_items: usize,
     run: impl FnOnce(&[Bound<'_, PyString>], &[&str]) -> PyResult<R>,
 ) -> PyResult<R> {
+    let items = collect_str_iterable(function, param, iterable, max_items)?;
+    let borrowed = borrow_str_handles(&items)?;
+    run(&items, &borrowed)
+}
+
+/// [`borrow_str_iterable`]'s GIL-held handle collection without the `run`
+/// scope: the pinned `PyString` handles alone, for a caller that borrows them
+/// itself — [`borrow_str_iterable`], or a binding that must finish the walk
+/// during argument extraction (so the corpus's own error precedes every later
+/// argument's) and runs its `py.detach` afterwards.
+fn collect_str_iterable<'py>(
+    function: &str,
+    param: &str,
+    iterable: &Bound<'py, PyAny>,
+    max_items: usize,
+) -> PyResult<Vec<Bound<'py, PyString>>> {
     if iterable.is_instance_of::<PyString>()
         || iterable.is_instance_of::<PyBytes>()
         || iterable.is_instance_of::<PyByteArray>()
@@ -166,11 +186,92 @@ pub(crate) fn borrow_str_iterable<R>(
         }
         out
     };
-    let mut borrowed: Vec<&str> = Vec::with_capacity(items.len());
-    for item in &items {
+    Ok(items)
+}
+
+/// The borrow half of the shared walks: every validated handle's UTF-8, held
+/// for as long as the handle vector is. A caller that already collected the
+/// handles (the `from_py_with` extractors) borrows them here inside the body,
+/// where the borrows outlive the `py.detach` they are read across.
+pub(crate) fn borrow_str_handles<'a, 'py>(
+    handles: &'a [Bound<'py, PyString>],
+) -> PyResult<Vec<&'a str>> {
+    let mut borrowed: Vec<&str> = Vec::with_capacity(handles.len());
+    for item in handles {
         borrowed.push(item.to_str()?);
     }
-    run(&items, &borrowed)
+    Ok(borrowed)
+}
+
+/// CPython's sequence-protocol predicate, the same gate pyo3's `Vec<T>`
+/// extraction uses. `PySequence`'s ABC `isinstance` is narrower: it rejects
+/// `__getitem__`-only sequences that CPython and the old bindings accept.
+/// This slot check reads neither `__len__` nor user Python code.
+pub(crate) fn is_sequence(items: &Bound<'_, PyAny>) -> bool {
+    #[expect(
+        unsafe_code,
+        reason = "CPython PySequence_Check over a live Bound<PyAny> pointer"
+    )]
+    unsafe {
+        pyo3::ffi::PySequence_Check(items.as_ptr()) != 0
+    }
+}
+
+/// The `Sequence[str]` walk behind the sequence-protocol gate pyo3's
+/// `Vec<String>` extraction enforced.
+///
+/// The gate is the contract: a generator, dict, set, or scalar is a
+/// `TypeError` (a batch is a materialized sequence, never an arbitrary
+/// iterable — `dedup_near_dup` and `weighted_minhash_signature` both pin
+/// that refusal), and a bare `str` gets its own `TypeError` rather than
+/// being walked character by character. What follows is exactly
+/// [`borrow_str_iterable`]: exact `list`/`tuple` inputs walk their slots
+/// directly, every other accepted sequence walks `try_iter()` without ever
+/// reading `__len__` (so a lying length cannot reserve or abort), and that
+/// walk is capped at [`MAX_BATCH_ITEMS`] with a catchable `ValueError`.
+///
+/// Returns the pinned handles alone (no `run` scope) for a binding that must
+/// finish the corpus walk while PyO3 extracts argument 0 — a corpus error then
+/// precedes every later argument's conversion error, the precedence the old
+/// `Vec<String>` parameter had — and borrows them for its `py.detach` in the
+/// body.
+///
+/// `src/py/charset.rs` keeps its own local walk for the
+/// `first_invalid_charset`/`first_invalid_offender` pair: their refusals
+/// must stay byte-identical across the two spellings (`TypeError` text and
+/// cap message), and their cap also covers exact lists. That contract is
+/// pinned by `tests/test_first_invalid_charset.py`; this walk is the one
+/// the batch-string bindings share.
+pub(crate) fn collect_str_sequence<'py>(
+    function: &str,
+    param: &str,
+    items: &Bound<'py, PyAny>,
+) -> PyResult<Vec<Bound<'py, PyString>>> {
+    if items.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(format!(
+            "{function}() {param} must be a sequence of str, not a bare str"
+        )));
+    }
+    if !is_sequence(items) {
+        return Err(PyTypeError::new_err(format!(
+            "{function}() {param} must be a sequence of str, not {}",
+            items.get_type().name()?
+        )));
+    }
+    collect_str_iterable(function, param, items, MAX_BATCH_ITEMS)
+}
+
+/// [`collect_str_sequence`] then [`borrow_str_handles`], run inside the walk's
+/// scope: the borrows `run` reads are backed by handles alive for its whole
+/// duration, `py.detach` included.
+pub(crate) fn borrow_str_sequence<R>(
+    function: &str,
+    param: &str,
+    items: &Bound<'_, PyAny>,
+    run: impl FnOnce(&[&str]) -> PyResult<R>,
+) -> PyResult<R> {
+    let handles = collect_str_sequence(function, param, items)?;
+    run(&borrow_str_handles(&handles)?)
 }
 
 /// The `&[u8]` list twin of [`borrow_str_list`], `merkle_root`'s and

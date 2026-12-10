@@ -302,8 +302,9 @@
 //! ints, strictly less than the extraction that precedes it), the pair
 //! similarities are two str-in borrows plus one detached tokenize +
 //! shingle + set pass with a float out, and `dedup_near_dup` is the
-//! corpus shape (one O(total-input) str-list extraction and the
-//! threshold/method validation under the GIL, the per-text preparation
+//! corpus shape (one O(total-input) str-sequence walk — handles pinned,
+//! UTF-8 borrowed, no corpus copy — and the threshold/method validation
+//! under the GIL, the per-text preparation
 //! pass AND the sweep (all pairs for simhash/minhash, exact
 //! prefix-filtered candidates for shingle) under one `py.detach`, then
 //! the O(n + groups) index-list marshalling — the int-list class at
