@@ -5004,7 +5004,15 @@ pub enum KeyCaseFold {
 }
 
 impl KeyCaseFold {
-    pub const NAMES: [&'static str; 2] = ["ascii", "unicode"];
+    pub const NAMES: [&'static str; 2] = [Self::Ascii.as_str(), Self::Unicode.as_str()];
+
+    /// This fold's portable name, the spelling the JSON and Python surfaces take.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ascii => "ascii",
+            Self::Unicode => "unicode",
+        }
+    }
 
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {

@@ -372,6 +372,12 @@ test("the published module is the build output and is inside its size budget", (
     `${BUDGET.artifact} is not the module pkg/ holds: npm run build copies one to the other`,
   );
   assert.ok(published.length > 0, "an empty file is not a release module");
+  assert.equal(
+    published.length,
+    BUDGET.baselineBytes,
+    `${BUDGET.artifact} is ${published.length} bytes, but the recorded baseline is ` +
+      `${BUDGET.baselineBytes}; record the measured post-wasm-opt artifact`,
+  );
   assert.ok(
     published.length <= BUDGET.budgetBytes,
     `${BUDGET.artifact} is ${published.length} bytes, over its ${BUDGET.budgetBytes}-byte budget ` +

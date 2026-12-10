@@ -152,8 +152,8 @@ export function assertBoolean(value: unknown, argument: string): void {
   }
 }
 
-/** Human-readable runtime kind for `invalid_argument` diagnostics. */
-function kindOf(value: unknown): string {
+/** Human-readable runtime kind for refusal diagnostics. */
+export function kindOf(value: unknown): string {
   if (value === null) {
     return "null";
   }

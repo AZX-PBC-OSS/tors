@@ -73,6 +73,7 @@ export {
   CompiledKeyMatcher,
   CompiledRedactor,
   type FoldedFindSpansOptions,
+  type KeyCaseFold,
   type KeyMatcherOptions,
   type LimitExceededAction,
   type RedactorOptions,

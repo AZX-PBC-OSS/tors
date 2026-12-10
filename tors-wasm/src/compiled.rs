@@ -36,7 +36,7 @@
 //!   and every compile-time rule constraint);
 //! - `invalid_rule` — an unknown named term (rule kind, charset, boundary,
 //!   validator, replacement mode, segment kind, anchor, quote mode, redact
-//!   target, key-match mode, `builtin` spec);
+//!   target, key-match mode, key case-fold mode, `builtin` spec);
 //! - `span_limit_exceeded` / `char_limit_exceeded` / `input_limit_exceeded` —
 //!   a scan ran past a compiled budget: `max_spans`, a valid `max_chars` cap
 //!   while folding, or `max_input_chars`.
@@ -62,9 +62,9 @@ use serde_json::{Map, Value};
 use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
-    CompiledRedactorOptions, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy, MAX_RULES,
-    MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec,
-    RuleSpecKind, Seg, Validator,
+    CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
+    MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace,
+    RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 use crate::core::{
@@ -900,6 +900,11 @@ struct KeyMatcherSpec {
     separators: String,
     #[serde(default = "default_true")]
     case_insensitive: bool,
+    // A non-Option `String` is what makes `null` (and every non-string) an
+    // `invalid_spec` rather than a silent default: serde refuses the type, and
+    // an absent field takes the documented `"ascii"`.
+    #[serde(default = "default_key_case_fold")]
+    case_fold: String,
     // A non-Option `bool` is what makes `null` (and every non-boolean) an
     // `invalid_spec` rather than a silent default: serde refuses the type, and
     // an absent field takes the documented `false`.
@@ -926,13 +931,17 @@ fn default_true() -> bool {
     KeyMatcherOptions::default().case_insensitive
 }
 
+fn default_key_case_fold() -> String {
+    KeyMatcherOptions::default().case_fold.as_str().to_owned()
+}
+
 /// A compiled sensitive-key matcher over metadata key paths.
 pub struct KeyMatcher(CompiledKeyMatcher);
 
 impl KeyMatcher {
     /// Compile the JSON spec:
     /// `{ keys, match_mode?, separators?, exact_keys?, case_insensitive?,
-    /// split_camel_case?, separator_equivalence? }`.
+    /// case_fold?, split_camel_case?, separator_equivalence? }`.
     pub fn from_json(spec_json: &str) -> Result<Self, CoreError> {
         let value: Value = parse_json("spec_json", spec_json)?;
         let spec: KeyMatcherSpec = serde_json::from_value(value)
@@ -948,6 +957,13 @@ impl KeyMatcher {
         options.mode = mode;
         options.separators = spec.separators;
         options.case_insensitive = spec.case_insensitive;
+        options.case_fold = parse_enum(
+            "case_fold",
+            &spec.case_fold,
+            KeyCaseFold::from_name,
+            &KeyCaseFold::NAMES,
+            ErrorCode::InvalidRule,
+        )?;
         options.split_camel_case = spec.split_camel_case;
         options.separator_equivalence = spec.separator_equivalence;
         let compiled = CompiledKeyMatcher::compile_with_options(
