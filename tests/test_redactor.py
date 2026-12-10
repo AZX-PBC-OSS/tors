@@ -1853,6 +1853,40 @@ def test_scrub_report_agrees_with_scrub_and_counts_only_winners() -> None:
     assert report["spans"] == [{"start": 0, "end": 15, "rule": "outer", "label": "outer"}]
 
 
+def test_scrub_report_counts_merge_same_name_rules_in_first_fire_order() -> None:
+    # Two rules share a name: the report keeps one count entry per name, where
+    # that name first fired, and merges every rule's hits into it.
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "shared",
+                "segments": [{"kind": "literal", "value": "aa"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+            {
+                "kind": "segment",
+                "name": "other",
+                "segments": [{"kind": "literal", "value": "bb"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+            {
+                "kind": "segment",
+                "name": "shared",
+                "segments": [{"kind": "literal", "value": "cc"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    report = redactor.scrub_report("cc bb aa aa")
+    assert list(report["counts"].items()) == [("shared", 3), ("other", 1)]
+    assert report["text"] == redactor.scrub("cc bb aa aa") == "*** *** *** ***"
+    assert redactor.scrub_report("nothing")["counts"] == {}
+
+
 def test_span_reports_are_ordered_by_input_start_across_rules_and_stages() -> None:
     late = {
         "kind": "segment",
