@@ -145,12 +145,28 @@ pub(crate) struct Parser<'a> {
     /// every anchored reader, so sharing them across the many short
     /// string parses of one repair (e.g. `'{' + 'a:b,'*n + '}'` parses n
     /// values, each with a fresh state and, upstream, a fresh O(n)-to-end
-    /// scan per comma) is exact. Cleared at both buffer-mutating sites
+    /// scan per comma) is exact. Bounded per key (see string.rs's
+    /// `cache_put`). Both buffer-mutating sites
     /// (split_object_on_duplicate_key's `{` insert and
-    /// repair_empty_object_result's normalization splice: each rewrites
-    /// the buffer, shifting every absolute position at/after it). Bounded
-    /// per key (see string.rs's cache_put).
+    /// repair_empty_object_result's normalization splice) clear it through
+    /// [`Self::invalidate_buffer_caches`].
     pub(crate) lookahead_cache: Vec<(LookaheadKey, LookaheadEntry)>,
+    /// The closing-quote memo behind `string.rs`'s
+    /// `brace_before_code_fence_belongs_to_string`: one slot per
+    /// [`STRING_DELIMITERS`] char, in that order, holding the first
+    /// *closing-context* outer quote at/after an absolute start (or `None`
+    /// when none remains). Same covering rule as `lookahead_cache`, but a
+    /// separate, allocation-free cache: the raw-quote memo cannot answer
+    /// the two-step closing predicate and its 8-entry cap lets repeated
+    /// fences replay a long run of non-closing quotes. Cleared by
+    /// [`Self::invalidate_buffer_caches`].
+    pub(crate) fence_closing_quote_cache: [FenceQuoteEntry; STRING_DELIMITERS.len()],
+    /// Test-only running total of [`Self::note_scan_distance`] charges, so a
+    /// unit test can prove a scan reports the distance it traverses (an
+    /// expired deadline then aborts at the next check). Production builds
+    /// compile neither the field nor the accessor.
+    #[cfg(test)]
+    scan_distance: std::cell::Cell<usize>,
     /// Scratch for string.rs's array_pairing_walk (one walk's outer-target
     /// positions and per-interval stop chars): owned by the parser, taken
     /// for the walk and returned with capacity kept, so repeated walks
@@ -168,6 +184,9 @@ pub(crate) type LookaheadKey = [char; 6];
 /// One memo entry: `(scan start, first unescaped match)`, `None` = "no
 /// unescaped target at or after start".
 pub(crate) type LookaheadEntry = (usize, Option<usize>);
+/// One `fence_closing_quote_cache` slot: `(scan start, first
+/// closing-context quote at/after it)` in absolute codepoint positions.
+pub(crate) type FenceQuoteEntry = Option<(usize, Option<usize>)>;
 
 impl<'a> Parser<'a> {
     pub(crate) fn new(
@@ -215,6 +234,9 @@ impl<'a> Parser<'a> {
             comment_depth: 0,
             deadline: DeadlineMeter::default(),
             lookahead_cache: Vec::new(),
+            fence_closing_quote_cache: [None; STRING_DELIMITERS.len()],
+            #[cfg(test)]
+            scan_distance: std::cell::Cell::new(0),
             pairing_scratch_outers: Vec::new(),
             pairing_scratch_stops: Vec::new(),
         }
@@ -406,7 +428,31 @@ impl<'a> Parser<'a> {
     /// read the clock (see `force_deadline_check`).
     #[inline]
     pub(crate) fn note_scan_distance(&self, traversed: usize) {
+        #[cfg(test)]
+        self.scan_distance.set(self.scan_distance.get() + traversed);
         self.deadline.note_scan_distance(traversed);
+    }
+
+    /// The test-only running total of [`Self::note_scan_distance`] charges
+    /// (see the field docs): proves a classifier or lookahead reports what
+    /// it traverses, so an expired budget aborts at the next check instead
+    /// of after the next 256 O(1) iterations.
+    #[cfg(test)]
+    pub(crate) fn scan_distance(&self) -> usize {
+        self.scan_distance.get()
+    }
+
+    /// Drop every parser-level memo keyed by absolute buffer positions and
+    /// the borrowed source, after a buffer splice rewrote `s`. The
+    /// lookahead and closing-quote memos are pure buffer facts and `raw` no
+    /// longer matches `s`, so all three must go together; both splice sites
+    /// (`split_object_on_duplicate_key`'s insert and
+    /// `repair_empty_object_result`'s normalization splice) share this single
+    /// invalidation point.
+    pub(crate) fn invalidate_buffer_caches(&mut self) {
+        self.lookahead_cache.clear();
+        self.fence_closing_quote_cache = [None; STRING_DELIMITERS.len()];
+        self.raw = None;
     }
 
     /// json_context.py's `context.current`: the innermost context.

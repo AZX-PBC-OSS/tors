@@ -1964,8 +1964,8 @@ impl SchemaRepairer {
         let config = object_schema_config(schema);
         // The wide-object document index (see EntryIndex): the salvage
         // fills consult it once per required name. A fill appends (the key
-        // is absent by the gate just above), so the index tracks it by
-        // hand, `object_insert`'s exact append slot.
+        // is absent by the gate just above) at the last slot, so the index
+        // tracks that append by hand.
         let mut doc_index = EntryIndex::new(object_entries(&value));
         // Salvage required-fills for safe sources only (upstream's
         // _fill_missing_required_for_salvage).

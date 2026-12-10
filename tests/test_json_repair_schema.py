@@ -69,6 +69,51 @@ class TestSchemaStandard:
         schema = {"type": "object", "properties": {"note": {"type": "string", "default": "n/a"}}}
         assert repair_json_loads("{}", schema=schema, skip_json_loads=True) == {"note": "n/a"}
 
+    def test_wide_object_defaults_append_in_schema_order(self) -> None:
+        # Past the parser's linear object threshold (32 members): member
+        # order survives and every absent default is inserted once.
+        width = 40
+        properties: dict[str, Any] = {f"k{i}": {"type": "integer"} for i in range(width)}
+        properties.update({f"extra{i}": {"type": "integer", "default": i} for i in range(width)})
+        schema = {
+            "type": "object",
+            "properties": properties,
+            "required": [f"k{i}" for i in range(width)],
+        }
+        raw = "{" + ", ".join(f'"k{i}": {i}' for i in range(width)) + "}"
+        repaired = repair_json_loads(raw, schema=schema, skip_json_loads=True)
+        assert list(repaired) == [f"k{i}" for i in range(width)] + [
+            f"extra{i}" for i in range(width)
+        ]
+        assert repaired["extra0"] == 0
+        assert repaired[f"extra{width - 1}"] == width - 1
+
+    def test_missing_required_message_keeps_schema_order_past_the_linear_threshold(self) -> None:
+        width = 40
+        names = [f"k{i}" for i in range(width)]
+        schema = {
+            "type": "object",
+            "properties": {name: {"type": "integer"} for name in names},
+            "required": names,
+        }
+        raw = (
+            "{"
+            + ", ".join(f'"{name}": {i}' for i, name in enumerate(names) if i not in (7, width - 1))
+            + "}"
+        )
+        with pytest.raises(ValueError, match=r"Missing required properties at \$: k7, k39"):
+            repair_json_loads(raw, schema=schema, skip_json_loads=True)
+
+    def test_salvage_set_like_object_collapses_duplicates_on_a_wide_set(self) -> None:
+        width = 40
+        items = [f"'k{i}'" for i in range(width)] + ["'k3'"]
+        raw = "{" + ", ".join(items) + "}"
+        repaired = repair_json_loads(
+            raw, schema={"type": "object"}, salvage=True, skip_json_loads=True
+        )
+        assert list(repaired) == [f"k{i}" for i in range(width)]
+        assert all(value is None for value in repaired.values())
+
     def test_applies_to_valid_json_coerces_scalars(self) -> None:
         # Upstream: test_schema_applies_to_valid_json_without_skip_json_loads.
         schema = {

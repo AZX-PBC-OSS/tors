@@ -551,7 +551,7 @@ impl<'a, const BUILD: bool> Scanner<'a, BUILD> {
     /// so both accept exactly the same grammar.
     fn parse_object_body(&mut self) -> Result<Value, StrictError> {
         // The builder's side index keeps duplicate-key updates O(1):
-        // the linear object_insert scan is O(n²) on large objects. `new()`
+        // the linear duplicate scan is O(n²) on large objects. `new()`
         // allocates nothing, so validation mode pays no tree cost.
         let mut obj = ObjectBuilder::new();
         self.skip_ws()?;

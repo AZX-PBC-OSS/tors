@@ -1054,7 +1054,7 @@ impl Parser<'_> {
     /// that belongs inside the current string. (Upstream's own docstring
     /// comment on the distinction.)
     fn brace_before_code_fence_belongs_to_string(
-        &self,
+        &mut self,
         state: &mut StringParseState,
         fence_idx: usize,
     ) -> bool {
@@ -1073,20 +1073,70 @@ impl Parser<'_> {
             quote_search_idx = container_end_idx;
         }
 
-        let outer = state.outer_rstring_delimiter();
-        let mut quote_idx = self.skip_to_character(&[outer], quote_search_idx);
-        while self.get(quote_idx as isize) == Some(outer) {
-            let after_quote_idx = self.scroll_whitespaces(quote_idx + 1);
-            let after_quote = self.get(after_quote_idx as isize);
-            if matches!(after_quote, Some(',') | Some('}') | Some(']') | None) {
-                if keep_post_fence_container {
-                    state.pending_inline_container = true;
-                }
-                return true;
+        if self.has_closing_outer_quote(state.outer_rstring_delimiter(), quote_search_idx) {
+            if keep_post_fence_container {
+                state.pending_inline_container = true;
             }
-            quote_idx = self.skip_to_character(&[outer], quote_idx + 1);
+            return true;
         }
         false
+    }
+
+    /// Does an unescaped `outer` quote at/after `search_idx` close the
+    /// string: one followed (after whitespace) by `,`, `}`, `]`, or the end
+    /// of input?
+    ///
+    /// Memoized per delimiter in `Parser::fence_closing_quote_cache`: the
+    /// answer at one start covers every start through its own match, and a
+    /// "none" answer covers every later start, so repeated `}``` ` fences
+    /// ahead of a long run of non-closing `"x` quotes cost one forward walk
+    /// rather than one per fence. `search_idx` is always anchored (one past a
+    /// fence backtick, a container closer, or an `outer` quote the walk just
+    /// matched), so escape parity is start-independent and a cached answer is
+    /// exact for every later reader. `outer` is the string's own opening
+    /// delimiter, always one of `STRING_DELIMITERS`; the uncached fallback
+    /// for anything else keeps the helper total without indexing a wrong
+    /// slot.
+    fn has_closing_outer_quote(&mut self, outer: char, search_idx: usize) -> bool {
+        let abs_start = self.index + search_idx;
+        let slot = super::STRING_DELIMITERS.iter().position(|&c| c == outer);
+        if let Some((cached_start, cached)) =
+            slot.and_then(|slot| self.fence_closing_quote_cache[slot])
+        {
+            let covers = match cached {
+                None => abs_start >= cached_start,
+                Some(matched) => cached_start <= abs_start && abs_start <= matched,
+            };
+            if covers {
+                return cached.is_some();
+            }
+        }
+
+        let mut quote_idx = search_idx;
+        let (first_closing, walked_to) = loop {
+            let offset = self.skip_to_character(&[outer], quote_idx);
+            let quote_abs = self.index + offset;
+            if self.s.get(quote_abs) != Some(&outer) {
+                // No unescaped `outer` remains ahead.
+                break (None, self.s.len());
+            }
+            let mut after_abs = quote_abs + 1;
+            while self.s.get(after_abs).copied().is_some_and(is_py_whitespace) {
+                after_abs += 1;
+            }
+            if matches!(self.s.get(after_abs).copied(), Some(',' | '}' | ']') | None) {
+                break (Some(quote_abs), after_abs);
+            }
+            quote_idx = quote_abs + 1 - self.index;
+        };
+        // `skip_to_character` already charged each hop; the whole walk is
+        // charged once more so a thousand two-char hops still force the next
+        // clock read (the per-hop charges never reach the threshold).
+        self.note_scan_distance(walked_to - abs_start);
+        if let Some(slot) = slot {
+            self.fence_closing_quote_cache[slot] = Some((abs_start, first_closing));
+        }
+        first_closing.is_some()
     }
 
     /// parse_string.py's `_bare_key_is_followed_by_colon`. Note the entry
@@ -1766,13 +1816,17 @@ impl Parser<'_> {
                         }
                     }
                 } else {
-                    let i = self.skip_to_character(&[':'], 1);
+                    // Both starts are anchored on the `}` the scan is on
+                    // (`cur() == '}' != '\\'`) or the whitespace run after
+                    // it, so the shared lookahead memo answers exactly and a
+                    // run of `}`s cannot re-scan the tail per brace.
+                    let i = self.cached_skip_to_character(&[':'], 1);
                     let next_c = self.get(i as isize);
                     if next_c.is_some() {
                         break;
                     }
                     let i = self.scroll_whitespaces(1);
-                    let j = self.skip_to_character(&['}'], i);
+                    let j = self.cached_skip_to_character(&['}'], i);
                     if j - i > 1 {
                         rstring_delimiter_missing = false;
                     }
@@ -2010,6 +2064,7 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DEADLINE_FORCE_SCAN_CHARS;
     use super::*;
 
     /// The naive whole-accumulator scan: upstream's
@@ -2167,7 +2222,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_rejects_non_delimiter_after_quote() {
         // test_brace_before_code_fence_helper_rejects_non_delimiter_after_quote
-        let parser = parser_in(r#"}```"oops"#);
+        let mut parser = parser_in(r#"}```"oops"#);
         let mut state = StringParseState::new();
         assert!(!parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2175,7 +2230,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_rejects_unterminated_container() {
         // test_brace_before_code_fence_helper_rejects_unterminated_container_after_fence
-        let parser = parser_in("}``` [1,2");
+        let mut parser = parser_in("}``` [1,2");
         let mut state = StringParseState::new();
         assert!(!parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2183,7 +2238,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_unbalanced_container_like_prose() {
         // test_brace_before_code_fence_helper_accepts_unbalanced_container_like_prose_after_fence
-        let parser = parser_in("}``` [{\n\", \"b\": 1");
+        let mut parser = parser_in("}``` [{\n\", \"b\": 1");
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2191,7 +2246,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_later_closing_quote_after_prose() {
         // test_brace_before_code_fence_helper_accepts_later_closing_quote_after_quoted_prose
-        let parser = parser_in(r#"}```Implementation: "xxx", xxx", "b": 1"#);
+        let mut parser = parser_in(r#"}```Implementation: "xxx", xxx", "b": 1"#);
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2199,7 +2254,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_rejects_container_started_after_fence() {
         // test_brace_before_code_fence_helper_rejects_container_started_after_fence
-        let parser = parser_in(r#"}``` [1,"z"], "b": 1"#);
+        let mut parser = parser_in(r#"}``` [1,"z"], "b": 1"#);
         let mut state = StringParseState::new();
         assert!(!parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2207,7 +2262,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_rejects_container_closing_object() {
         // test_brace_before_code_fence_helper_rejects_container_closing_object_after_fence
-        let parser = parser_in("}``` [1,2]}");
+        let mut parser = parser_in("}``` [1,2]}");
         let mut state = StringParseState::new();
         assert!(!parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2215,7 +2270,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_literal_container_after_fence() {
         // test_brace_before_code_fence_helper_accepts_literal_container_after_fence
-        let parser = parser_in("}``` [1,2]\n\", \"b\": 1");
+        let mut parser = parser_in("}``` [1,2]\n\", \"b\": 1");
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2223,7 +2278,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_rejects_comment_prefixed_container() {
         // test_brace_before_code_fence_helper_rejects_comment_prefixed_container_after_fence
-        let parser = parser_in("}``` // c\n [1,\"z\"], \"b\": 1");
+        let mut parser = parser_in("}``` // c\n [1,\"z\"], \"b\": 1");
         let mut state = StringParseState::new();
         assert!(!parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2231,7 +2286,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_comment_prefixed_literal_container() {
         // test_brace_before_code_fence_helper_accepts_comment_prefixed_literal_container_after_fence
-        let parser = parser_in("}``` // c\n [1,2]\n\", \"b\": 1");
+        let mut parser = parser_in("}``` // c\n [1,2]\n\", \"b\": 1");
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2239,7 +2294,7 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_literal_container_with_trailing_comma() {
         // test_brace_before_code_fence_helper_accepts_literal_container_after_fence_with_trailing_comma
-        let parser = parser_in("}``` [1,2],\n\", \"b\": 1");
+        let mut parser = parser_in("}``` [1,2],\n\", \"b\": 1");
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
     }
@@ -2247,9 +2302,137 @@ mod tests {
     #[test]
     fn brace_before_code_fence_accepts_comment_prefixed_literal_with_trailing_comma() {
         // test_brace_before_code_fence_helper_accepts_comment_prefixed_literal_container_after_fence_with_trailing_comma
-        let parser = parser_in("}``` // c\n [1,2],\n\", \"b\": 1");
+        let mut parser = parser_in("}``` // c\n [1,2],\n\", \"b\": 1");
         let mut state = StringParseState::new();
         assert!(parser.brace_before_code_fence_belongs_to_string(&mut state, 1));
+    }
+
+    #[test]
+    fn closing_quote_memo_matches_an_uncached_walk_for_every_anchored_start() {
+        // The closing-context predicate answers every start in the span its
+        // match covers; a warmed memo must never disagree with a fresh walk.
+        // Only anchored starts are in contract: a start one past a
+        // non-backslash char, never inside the backslash run that decides a
+        // quote's escape parity (where `has_closing_outer_quote`'s callers
+        // always begin; see `cached_skip_to_character`'s docs).
+        for body in [
+            r#""x"y",z"#,
+            r#""x \" \" , "#,
+            r#"\"a\"b\"  }"#,
+            r#""q""#,
+            r#"plain"#,
+            r#""a" \" "b". "c""#,
+        ] {
+            let chars: Vec<char> = body.chars().collect();
+            let mut warmed = parser_in(body);
+            warmed.index = 0;
+            for start in 0..=chars.len() {
+                if start > 0 && chars[start - 1] == '\\' {
+                    continue;
+                }
+                let mut fresh = parser_in(body);
+                fresh.index = 0;
+                let expected = fresh.has_closing_outer_quote('"', start);
+                assert_eq!(
+                    warmed.has_closing_outer_quote('"', start),
+                    expected,
+                    "memo diverged at start {start} for {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closing_quote_walk_reports_its_traversed_distance() {
+        let body = format!("\"x{}", "y".repeat(4096));
+        let mut parser = parser_in(&body);
+        parser.index = 0;
+        assert!(!parser.has_closing_outer_quote('"', 1));
+        assert!(
+            parser.scan_distance() >= DEADLINE_FORCE_SCAN_CHARS,
+            "closing-quote walk reported {} of {} traversed chars",
+            parser.scan_distance(),
+            body.len()
+        );
+    }
+
+    #[test]
+    fn repeated_brace_bodies_keep_the_colon_lookahead_linear() {
+        // `}` in an object-value string with no quote ahead probes for a
+        // colon across the rest of the input. Uncached, that is O(n) per
+        // brace: the adversarial body is n/3 braces, so quadratic. The
+        // memo makes every probe after the first a hit, and must keep the
+        // same (all-content) repair.
+        let content = "}xx".repeat(2000);
+        let body = format!("{{\"a\": \"{content}");
+        let mut parser = parser_in(&body);
+        let value = parser.parse().expect("plain parse should not fail");
+        assert_eq!(
+            value,
+            Value::Object(vec![("a".into(), Value::Str(content))])
+        );
+        let scanned = parser.scan_distance();
+        assert!(
+            scanned <= 32 * body.chars().count(),
+            "{scanned} chars scanned over {} input chars",
+            body.chars().count()
+        );
+    }
+
+    #[test]
+    fn repeated_code_fences_keep_the_closing_quote_walk_linear() {
+        // Each `}``` ` in an object-value string walks forward for a closing
+        // quote; a long run of non-closing `"x` quotes behind the fences
+        // replays that walk per fence unless the first answer is memoized.
+        let fences = 1000;
+        let body = format!(
+            "{{\"a\": \"{}{}\"}}",
+            "}``` ".repeat(fences),
+            "\"x".repeat(fences)
+        );
+        let mut parser = parser_in(&body);
+        let value = parser.parse().expect("plain parse should not fail");
+        assert_eq!(
+            value,
+            Value::Object(vec![(
+                "a".into(),
+                Value::Str(format!(
+                    "{}{}",
+                    "}``` ".repeat(fences),
+                    "\"x".repeat(fences)
+                )),
+            )])
+        );
+        let scanned = parser.scan_distance();
+        assert!(
+            scanned <= 32 * body.chars().count(),
+            "{scanned} chars scanned over {} input chars",
+            body.chars().count()
+        );
+    }
+
+    #[test]
+    fn buffer_splices_forget_position_keyed_lookahead_and_closing_quote_memos() {
+        let mut parser = parser_in(r#"ab}```"x"y"}"#);
+        parser.index = 0;
+        // No colon anywhere: the memoized answer is "to end".
+        assert_eq!(parser.cached_skip_to_character(&[':'], 1), parser.s.len());
+        parser.index = 2;
+        assert!(parser.has_closing_outer_quote('"', 1));
+        assert!(!parser.lookahead_cache.is_empty());
+        assert!(parser.fence_closing_quote_cache.iter().any(Option::is_some));
+
+        // A splice rewrites the buffer: both memos (and the borrowed
+        // source) describe the old text and must go with it.
+        parser.s.insert(1, ':');
+        parser.index = 0;
+        parser.invalidate_buffer_caches();
+        assert!(parser.lookahead_cache.is_empty());
+        assert!(parser.fence_closing_quote_cache.iter().all(Option::is_none));
+        assert!(parser.raw.is_none());
+        // The cleared memo must find the colon the splice inserted; a stale
+        // "to end" entry would still report none.
+        assert_eq!(parser.cached_skip_to_character(&[':'], 1), 1);
     }
 
     // ---- _skip_inline_container / _starts_nested_inline_container (direct) ----
