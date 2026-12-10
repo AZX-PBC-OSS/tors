@@ -10476,8 +10476,11 @@ def html_title(
 The document's own `<title>` text from a file or from bytes, parsed by
 `html5ever`'s streaming tokenizer driven by a zero-DOM token sink — no tree
 survives the call, and the parser stops feeding at the
-chunk boundary after the title closes. Apart from the input copy/decode,
-the bounded feed chunk (an 8 KiB slice, at most 5× grown by the
+chunk boundary after the title closes. Valid UTF-8 is scanned in place; a
+document the selected tier must transcode is decoded in an 8 KiB window as
+the scan consumes it, so a title in the head never transcodes the body.
+Apart from the input copy, that decode window, the bounded feed chunk (an
+8 KiB slice, at most 5× grown by the
 `&`-escape that holds the title's character references for the one decode
 below), and one small context-stack frame per open `<template>`,
 foreign-content, or HTML-in-foreign element the scan passes before that

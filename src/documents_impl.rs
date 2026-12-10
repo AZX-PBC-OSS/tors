@@ -125,7 +125,7 @@ use std::sync::Arc;
 use anydoc::ConvertError as AnydocError;
 use anydoc::Format;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::Encoding;
+use encoding_rs::{CoderResult, Encoding};
 use memchr::memchr;
 
 use crate::documents_impl::DocumentError::{Convert, Io};
@@ -1609,26 +1609,36 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
 /// Skip leading UTF-8 whitespace without allocating or scanning past the first
 /// non-whitespace codepoint (invalid UTF-8 bytes decode as U+FFFD under lossy
 /// conversion and terminate leading whitespace immediately).
+///
+/// `0x0B` (vertical tab) is not `u8::is_ascii_whitespace` but is
+/// `char::is_whitespace`, so the ASCII skip names it explicitly to keep exact
+/// parity with [`str::trim_start`]. A leading non-ASCII byte is then decided by
+/// a four-byte window (the longest UTF-8 codepoint) instead of validating the
+/// rest of the buffer: every whitespace codepoint is at most three bytes, and a
+/// truncated or malformed sequence decodes as U+FFFD, which is not whitespace.
 fn skip_leading_utf8_whitespace(mut bytes: &[u8]) -> &[u8] {
     loop {
         let ascii_skip = bytes
             .iter()
-            .position(|b| !b.is_ascii_whitespace())
+            .position(|b| !(b.is_ascii_whitespace() || *b == 0x0B))
             .unwrap_or(bytes.len());
         bytes = &bytes[ascii_skip..];
-        let Some(chunk) = bytes.utf8_chunks().next() else {
+        let Some(&lead) = bytes.first() else {
             return bytes;
         };
-        let valid = chunk.valid();
-        if valid.is_empty() {
+        if lead.is_ascii() {
             return bytes;
         }
-        let trimmed = valid.trim_start();
-        let consumed = valid.len() - trimmed.len();
-        bytes = &bytes[consumed..];
-        if !trimmed.is_empty() {
+        let Some(chunk) = bytes[..bytes.len().min(4)].utf8_chunks().next() else {
+            return bytes;
+        };
+        let Some(ch) = chunk.valid().chars().next() else {
+            return bytes;
+        };
+        if !ch.is_whitespace() {
             return bytes;
         }
+        bytes = &bytes[ch.len_utf8()..];
     }
 }
 
@@ -6414,7 +6424,9 @@ impl TokenSink for UnclosedScriptStyleSink {
 /// raw-text element (according to WHATWG HTML5 tokenization), close that
 /// element at EOF so downstream conversion strips its body instead of
 /// emitting raw script/stylesheet text. Runs the zero-DOM `html5ever`
-/// tokenizer (strictly linear in input length, immune to nesting depth).
+/// tokenizer (strictly linear in input length, immune to nesting depth) over
+/// bounded [`FEED_CHUNK`] slices, so peak memory is one feed window rather
+/// than a second copy of the document's tendril.
 fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
     if !may_contain_script_or_style(html) {
         return Cow::Borrowed(html);
@@ -6426,13 +6438,12 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             ..Default::default()
         },
     );
-    let queue = BufferQueue::default();
-    queue.push_back(StrTendril::from(html));
-    loop {
-        match tokenizer.feed(&queue) {
-            TokenizerResult::Done => break,
-            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
-        }
+    let mut rest = html;
+    while !rest.is_empty() {
+        let end = feed_end(rest);
+        let (chunk, tail) = rest.split_at(end);
+        feed_chunk(&tokenizer, chunk);
+        rest = tail;
     }
     tokenizer.end();
     match tokenizer.sink.state.into_inner().open_rawtext {
@@ -6445,6 +6456,37 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             Cow::Owned(closed)
         }
         None => Cow::Borrowed(html),
+    }
+}
+
+/// The lane's stream window: the tokenizer is fed — and a document the lane
+/// must transcode is decoded — in slices of this size, so the parser's working
+/// set and the decode buffer each stay at one 8 KiB window.
+const FEED_CHUNK: usize = 8 * 1024;
+
+/// The end of the next bounded feed into a stream tokenizer: at most
+/// [`FEED_CHUNK`] bytes, extended to the next character boundary so a feed is
+/// always a whole `&str` slice (the tokenizer reads characters, not bytes).
+fn feed_end(rest: &str) -> usize {
+    let mut end = FEED_CHUNK.min(rest.len());
+    while !rest.is_char_boundary(end) {
+        end += 1;
+    }
+    end
+}
+
+/// Drive `tokenizer` to `Done` over one fresh [`BufferQueue`], so the queue
+/// (and the tendril it owns) is released before the next feed.
+fn feed_chunk<S: TokenSink>(tokenizer: &Tokenizer<S>, chunk: &str) {
+    let queue = BufferQueue::default();
+    queue.push_back(StrTendril::from(chunk));
+    loop {
+        match tokenizer.feed(&queue) {
+            TokenizerResult::Done => return,
+            // A script end tag suspends tokenization for the sink's handle;
+            // this lane's sinks ignore the handle, so resume immediately.
+            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
+        }
     }
 }
 
@@ -6709,7 +6751,18 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-/// The HTML lane's single-source-of-truth byte-boundary decoder:
+/// The whole document as text, for the lanes that render it (see
+/// [`html_decoding`] for the tier ordering).
+fn html_text(bytes: &[u8]) -> Cow<'_, str> {
+    match html_decoding(bytes) {
+        HtmlDecoding::Borrowed(text) => Cow::Borrowed(text),
+        HtmlDecoding::Transcoded(encoding, body) => encoding.decode_without_bom_handling(body).0,
+    }
+}
+
+/// The HTML lane's single-source-of-truth encoding decision, separated from
+/// decoding so [`html_title`] can stop as soon as the title scan has its answer
+/// instead of transcoding a body it never reads:
 ///
 /// 1. **BOM sniffing** (`Encoding::for_bom` for UTF-8, UTF-16LE, UTF-16BE):
 ///    strips the BOM and overrides any conflicting `<meta>` declaration.
@@ -6721,17 +6774,26 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
 ///    the bytes are already valid UTF-8.
 /// 4. **Bounded `chardetng` fallback** (only when UTF-8 validation failed):
 ///    feeds up to 64 KiB starting two bytes before the first non-ASCII byte
-///    with `Utf8Detection::Allow` and `Iso2022JpDetection::Deny`, then decodes
-///    the full buffer lossily (`U+FFFD`) via `decode_without_bom_handling`.
-fn html_text(bytes: &[u8]) -> Cow<'_, str> {
-    if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
-        return enc.decode_without_bom_handling(&bytes[bom_len..]).0;
+///    with `Utf8Detection::Allow` and `Iso2022JpDetection::Deny`. The selected
+///    encoding decodes lossily (`U+FFFD`), either whole or streamed by the caller.
+enum HtmlDecoding<'a> {
+    /// The bytes already are the document text: valid UTF-8 after any BOM the
+    /// lane strips.
+    Borrowed(&'a str),
+    /// The bytes are in `encoding`, which the caller decodes (all at once, or
+    /// in bounded slices) from `body` (the bytes after any BOM).
+    Transcoded(&'static Encoding, &'a [u8]),
+}
+
+fn html_decoding(bytes: &[u8]) -> HtmlDecoding<'_> {
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+        return decoding_for(encoding, &bytes[bom_len..]);
     }
-    if let Some(enc) = prescan_meta_charset(bytes) {
-        return enc.decode_without_bom_handling(bytes).0;
+    if let Some(encoding) = prescan_meta_charset(bytes) {
+        return decoding_for(encoding, bytes);
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Cow::Borrowed(text);
+        return HtmlDecoding::Borrowed(text);
     }
     let first_non_ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(0);
     let start = first_non_ascii.saturating_sub(2);
@@ -6744,7 +6806,19 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(&bytes[start..end], true);
     let guessed = detector.guess(None, Utf8Detection::Allow);
-    guessed.decode_without_bom_handling(bytes).0
+    decoding_for(guessed, bytes)
+}
+
+/// `body` under the selected `encoding`: borrowed when it is UTF-8 the lane can
+/// scan directly, otherwise transcoded (invalid UTF-8 included: the selected
+/// encoding replaces it with U+FFFD, as it always has).
+fn decoding_for<'a>(encoding: &'static Encoding, body: &'a [u8]) -> HtmlDecoding<'a> {
+    if encoding == encoding_rs::UTF_8
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        return HtmlDecoding::Borrowed(text);
+    }
+    HtmlDecoding::Transcoded(encoding, body)
 }
 
 /// One fused HTML pass: the document's own title and its
@@ -6801,20 +6875,33 @@ pub fn html_extract(
 /// template stack lookups are indexed in O(1), scanning runs in strictly
 /// O(n) time regardless of nesting depth, stopping immediately at the chunk
 /// that closes the first `<title>` (or enters a frameset / `<plaintext>`).
+///
+/// A document the lane must transcode is decoded in bounded slices and the
+/// scan stops as soon as it is done, so a title in the head never transcodes
+/// the body; valid UTF-8 is scanned in place.
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
-    let html = html_text(bytes);
-    html_title_from_str(&html, max_chars)
+    let mut scanner = TitleScanner::new();
+    match html_decoding(bytes) {
+        HtmlDecoding::Borrowed(text) => scanner.push_str(text),
+        HtmlDecoding::Transcoded(encoding, body) => scanner.push_decoded(encoding, body),
+    }
+    finalize_title(&scanner.finish()?, max_chars)
 }
 
 fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Option<String> {
-    let raw = title_text(html)?;
-    // Strip the RCDATA's literal markup first, then decode character
-    // references once. `title_text` returns the title element's text as
-    // the SOURCE spells it (see `title_text`): html5ever's own decode is
-    // neutralized at the feed, so stripping here cannot see an
-    // entity-encoded `<` (`&lt;b&gt;` is character data, not license to
-    // delete the text around it after decoding).
-    normalize_title(&crate::html_impl::unescape(&strip_markup(&raw)), max_chars)
+    let mut scanner = TitleScanner::new();
+    scanner.push_str(html);
+    finalize_title(&scanner.finish()?, max_chars)
+}
+
+/// The caller's title from the scan's source-spelled RCDATA: strip its literal
+/// markup first, then decode character references once.
+/// [`TitleScanner`] returns the title element's text as the SOURCE spells it:
+/// html5ever's own decode is neutralized at the feed, so stripping here cannot
+/// see an entity-encoded `<` (`&lt;b&gt;` is character data, not license to
+/// delete the text around it after decoding).
+fn finalize_title(raw: &str, max_chars: Option<usize>) -> Option<String> {
+    normalize_title(&crate::html_impl::unescape(&strip_markup(raw)), max_chars)
 }
 
 /// The first HTML-namespace `<title>` element's text, captured by
@@ -6826,77 +6913,120 @@ fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Option<String> {
 /// RCDATA back verbatim. Attribute references keep their normal parser
 /// semantics because pre-capture feeds are not rewritten. Decoding to the
 /// caller's semantics (Python's `html.unescape`, legacy no-semicolon
-/// references included) happens once, in [`html_title`], after markup
-/// stripping. `None` when the scan yields no such element.
+/// references included) happens once, in [`finalize_title`], after markup
+/// stripping.
 ///
-/// The input is fed in bounded [`FEED_CHUNK`] chunks and stops immediately
-/// once the captured title closes (or a frameset / `<plaintext>` rules out
-/// any title), so a multi-MiB document with the title in its head never reads
-/// the body.
-fn title_text(html: &str) -> Option<String> {
-    let tokenizer = Tokenizer::new(
-        TitleTokenSink::default(),
-        // `discard_bom` is a stream-once rule the tokenizer re-applies at
-        // the head of every `BufferQueue` it is handed, and each bounded
-        // feed below is a fresh queue: left on, it would silently drop a
-        // U+FEFF that happens to land at a feed boundary — out of the
-        // captured title, and out of the token stream that decides
-        // `frameset-ok`. `html_text` already stripped the document's one
-        // BOM at the door, so this is the only BOM policy the parse needs.
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
-    );
-    let mut rest = html;
-    while !rest.is_empty() {
-        let capturing = tokenizer.sink.capturing.get();
-        let mut end = FEED_CHUNK.min(rest.len());
-        // A chunk is a `&str` slice, so it ends on a character boundary
-        // (the tokenizer reads characters, not bytes).
-        while !rest.is_char_boundary(end) {
-            end += 1;
-        }
-        if !capturing && let Some(gt) = memchr(b'>', &rest.as_bytes()[..end]) {
-            // Commit every possible title start tag before feeding its
-            // text. A `>` inside a quoted value merely adds one harmless
-            // feed boundary; the real tag-closing `>` gets one too.
-            end = gt + 1;
-        }
-        let (chunk, tail) = rest.split_at(end);
-        // Only captured RCDATA needs its source spelling protected. The
-        // replacement is a single-byte decision (`&` -> `&amp;`), so
-        // chunks may split anywhere — even mid-reference; the escaped
-        // source reference (`&amp;nbsp;` for `&nbsp;`) arrives intact and
-        // decodes back to its own spelling. The escaped chunk is at most
-        // five times the FEED_CHUNK slice, never the document.
-        let chunk = if capturing {
-            Cow::Owned(chunk.replace('&', "&amp;"))
-        } else {
-            Cow::Borrowed(chunk)
-        };
-        let queue = BufferQueue::default();
-        queue.push_back(StrTendril::from(chunk.as_ref()));
-        loop {
-            match tokenizer.feed(&queue) {
-                TokenizerResult::Done => break,
-                TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
-            }
-        }
-        if tokenizer.sink.done.get() {
-            break;
-        }
-        rest = tail;
-    }
-    if !tokenizer.sink.done.get() {
-        tokenizer.end();
-    }
-    tokenizer.sink.state.into_inner().title
+/// Text is fed in bounded [`FEED_CHUNK`] slices and stops immediately once the
+/// captured title closes (or a frameset / `<plaintext>` rules out any title),
+/// so a multi-MiB document with the title in its head never reads the body.
+struct TitleScanner {
+    tokenizer: Tokenizer<TitleTokenSink>,
 }
 
-/// The feed chunk size for [`title_text`]: an 8 KiB [`BufferQueue`] bounds
-/// the parser's working window.
-const FEED_CHUNK: usize = 8 * 1024;
+impl TitleScanner {
+    fn new() -> Self {
+        Self {
+            tokenizer: Tokenizer::new(
+                TitleTokenSink::default(),
+                // `discard_bom` is a stream-once rule the tokenizer re-applies
+                // at the head of every `BufferQueue` it is handed, and each
+                // bounded feed is a fresh queue: left on, it would silently drop
+                // a U+FEFF that happens to land at a feed boundary — out of the
+                // captured title, and out of the token stream that decides
+                // `frameset-ok`. The lane already stripped the document's one
+                // BOM at the door, so this is the only BOM policy the parse
+                // needs.
+                TokenizerOpts {
+                    discard_bom: false,
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+
+    /// Scan `text`: any chunking is equivalent, because the tokenizer resumes
+    /// its state across feeds.
+    fn push_str(&mut self, mut rest: &str) {
+        while !rest.is_empty() {
+            let capturing = self.tokenizer.sink.capturing.get();
+            let mut end = feed_end(rest);
+            if !capturing && let Some(gt) = memchr(b'>', &rest.as_bytes()[..end]) {
+                // Commit every possible title start tag before feeding its
+                // text. A `>` inside a quoted value merely adds one harmless
+                // feed boundary; the real tag-closing `>` gets one too.
+                end = gt + 1;
+            }
+            let (chunk, tail) = rest.split_at(end);
+            // Only captured RCDATA needs its source spelling protected. The
+            // replacement is a single-byte decision (`&` -> `&amp;`), so
+            // chunks may split anywhere — even mid-reference; the escaped
+            // source reference (`&amp;nbsp;` for `&nbsp;`) arrives intact and
+            // decodes back to its own spelling. The escaped chunk is at most
+            // five times the FEED_CHUNK slice, never the document.
+            let chunk = if capturing {
+                Cow::Owned(chunk.replace('&', "&amp;"))
+            } else {
+                Cow::Borrowed(chunk)
+            };
+            feed_chunk(&self.tokenizer, &chunk);
+            if self.is_done() {
+                return;
+            }
+            rest = tail;
+        }
+    }
+
+    /// Stream a document the lane must transcode: decode it in bounded slices,
+    /// feeding each to the scan and stopping as soon as the scan is done, so a
+    /// title in the head never transcodes the body.
+    fn push_decoded(&mut self, encoding: &'static Encoding, body: &[u8]) {
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        // `decode_to_string` fills the string's spare capacity, so clearing
+        // (not reallocating) each round keeps the decoded window at one
+        // [`FEED_CHUNK`] while the scan consumes it.
+        let mut decoded = String::with_capacity(FEED_CHUNK);
+        let mut tail = body;
+        'stream: loop {
+            let end = tail.len().min(FEED_CHUNK);
+            let is_last = end == tail.len();
+            let (slice, rest) = tail.split_at(end);
+            let mut src = slice;
+            loop {
+                decoded.clear();
+                let (result, read, _replaced) =
+                    decoder.decode_to_string(src, &mut decoded, is_last);
+                src = &src[read..];
+                self.push_str(&decoded);
+                if self.is_done() {
+                    break 'stream;
+                }
+                if result == CoderResult::InputEmpty {
+                    break;
+                }
+            }
+            if is_last {
+                break;
+            }
+            tail = rest;
+        }
+    }
+
+    /// Whether the scan already has its answer, so a streaming caller can stop
+    /// decoding the rest of the document.
+    fn is_done(&self) -> bool {
+        self.tokenizer.sink.done.get()
+    }
+
+    /// The captured title, spelled as the source spells it. Ends the token
+    /// stream unless the scan already stopped at the title's end tag; `None`
+    /// when the scan saw no such element.
+    fn finish(self) -> Option<String> {
+        if !self.is_done() {
+            self.tokenizer.end();
+        }
+        self.tokenizer.sink.state.into_inner().title
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForeignNs {
@@ -9208,6 +9338,175 @@ mod tests {
         );
     }
 
+    /// The eager pipeline [`html_title`]'s streaming scan must agree with:
+    /// decode the whole document, then scan the decoded text.
+    fn eager_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
+        let html = html_text(bytes);
+        html_title_from_str(&html, max_chars)
+    }
+
+    /// Title parity without dumping a document-sized title into the failure
+    /// message: report both lengths and where they first diverge.
+    fn assert_title_parity(bytes: &[u8], max_chars: Option<usize>, label: &str) {
+        let streamed = html_title(bytes, max_chars);
+        let eager = eager_title(bytes, max_chars);
+        if streamed == eager {
+            return;
+        }
+        let length = |title: &Option<String>| title.as_ref().map_or(0, String::len);
+        let at = streamed
+            .as_deref()
+            .unwrap_or_default()
+            .bytes()
+            .zip(eager.as_deref().unwrap_or_default().bytes())
+            .position(|(streamed, eager)| streamed != eager)
+            .unwrap_or_else(|| length(&streamed).min(length(&eager)));
+        panic!(
+            "{label}: the streaming scan ({} bytes) disagreed with a whole-document \
+             decode ({} bytes) at byte {at}",
+            length(&streamed),
+            length(&eager)
+        );
+    }
+
+    #[test]
+    fn streaming_title_scan_agrees_with_a_whole_document_decode() {
+        // A transcoded document is decoded in bounded slices and scanned as it
+        // arrives, so the answer must be exactly the whole-document answer: no
+        // decode-slice boundary may change it, and the title must be complete
+        // even when it refills the decoder's output buffer many times.
+        fn encode(encoding: &'static Encoding, text: &str, bom: &[u8]) -> Vec<u8> {
+            let (body, _, _) = encoding.encode(text);
+            let mut out = bom.to_vec();
+            out.extend_from_slice(&body);
+            out
+        }
+        fn page(head_prefix: &str, title: &str, tail: &str) -> String {
+            format!("<html><head>{head_prefix}<title>{title}</title></head>{tail}")
+        }
+
+        // A one-word title pins the exact answer; the longer repeats drive the
+        // same title across many decode slices and output-buffer refills.
+        let utf8_word = "Quarterly &amp; <i>annual</i> café 日本語 ";
+        let utf8_one_word = encode_utf16_with_bom(&page("", utf8_word, ""), true);
+        assert_title_parity(&utf8_one_word, None, "utf16 one word");
+        assert_eq!(
+            html_title(&utf8_one_word, None).as_deref(),
+            Some("Quarterly & annual café 日本語")
+        );
+
+        for count in [0usize, 3, 900, 3_000] {
+            let title = utf8_word.repeat(1 + count / utf8_word.len());
+            let utf8_page = page("", &title, "<body><p>body text</p></body></html>");
+            assert_title_parity(utf8_page.as_bytes(), None, &format!("utf8 count={count}"));
+
+            for little_endian in [true, false] {
+                let utf16 = encode_utf16_with_bom(&utf8_page, little_endian);
+                let label = format!("utf16 little_endian={little_endian} count={count}");
+                assert_title_parity(&utf16, None, &label);
+                assert_title_parity(&utf16, Some(9), &format!("{label} budget=9"));
+            }
+
+            // A legacy encoding declared by <meta>: its non-ASCII bytes decode
+            // threefold, so a long title refills the bounded output buffer with
+            // a partial character run each round.
+            let legacy_word = "Résumé &amp; café “naïve” façade ";
+            let legacy_title = legacy_word.repeat(1 + count / legacy_word.len());
+            for (label, encoding, head_prefix) in [
+                (
+                    "windows-1252",
+                    encoding_rs::WINDOWS_1252,
+                    "<meta charset=\"windows-1252\">",
+                ),
+                (
+                    "shift_jis",
+                    encoding_rs::SHIFT_JIS,
+                    "<meta charset='shift_jis'>",
+                ),
+            ] {
+                let legacy = encode(
+                    encoding,
+                    &page(
+                        head_prefix,
+                        &legacy_title,
+                        "<body><p>body text</p></body></html>",
+                    ),
+                    b"",
+                );
+                assert_title_parity(&legacy, None, &format!("{label} count={count}"));
+            }
+        }
+
+        // The unlabeled fallback tiers: `chardetng` guessing a legacy encoding,
+        // and malformed bytes the selected UTF-8 decoder must replace.
+        let guessed = encode(
+            encoding_rs::WINDOWS_1252,
+            &page("", "Résumé café", "<body><p>naïve façade</p></body></html>"),
+            b"",
+        );
+        assert_title_parity(&guessed, None, "chardetng fallback");
+        assert_eq!(html_title(&guessed, None).as_deref(), Some("Résumé café"));
+
+        let malformed = b"<meta charset=utf-8><title>caf\xe9 tail</title>".to_vec();
+        assert_title_parity(&malformed, None, "malformed utf-8");
+        assert_eq!(
+            html_title(&malformed, None).as_deref(),
+            Some("caf\u{fffd} tail")
+        );
+
+        // A title that never closes streams to EOF: the answer is the whole run
+        // of title text, so nothing may be dropped at a slice boundary.
+        let unclosed_text = "続きの文章です。".repeat(8_000);
+        let unclosed = encode(
+            encoding_rs::SHIFT_JIS,
+            &format!("<meta charset=shift_jis><title>{unclosed_text}"),
+            b"",
+        );
+        assert_title_parity(&unclosed, None, "unclosed shift_jis title");
+    }
+
+    #[test]
+    fn streaming_title_decode_resumes_split_codepoints_and_flushes_malformed_eof() {
+        // The high surrogate is the final code unit in the first input slice;
+        // its low surrogate arrives in the next. Both UTF-16 endiannesses must
+        // resume the pair rather than emitting two replacement characters.
+        let prefix = "<title>";
+        let padding = "x".repeat((FEED_CHUNK - 2) / 2 - prefix.len());
+        let expected = format!("{padding}😀tail");
+        let page = format!("{prefix}{expected}</title>");
+        for little_endian in [true, false] {
+            let bytes = encode_utf16_with_bom(&page, little_endian);
+            assert_title_parity(
+                &bytes,
+                None,
+                &format!("split utf16 surrogate, little_endian={little_endian}"),
+            );
+            assert_eq!(html_title(&bytes, None).as_deref(), Some(expected.as_str()));
+        }
+
+        // A Shift_JIS lead byte at the end of one input slice likewise resumes
+        // with its trail byte in the next, after an explicit meta declaration.
+        let head = b"<meta charset=shift_jis><title>";
+        let (japanese, _, _) = encoding_rs::SHIFT_JIS.encode("日本tail");
+        let mut split_sjis = head.to_vec();
+        split_sjis.resize(FEED_CHUNK - 1, b'x');
+        split_sjis.extend_from_slice(&japanese);
+        split_sjis.extend_from_slice(b"</title>");
+        let expected = format!("{}日本tail", "x".repeat(FEED_CHUNK - 1 - head.len()));
+        assert_title_parity(&split_sjis, None, "split shift_jis lead");
+        assert_eq!(
+            html_title(&split_sjis, None).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // The final `last = true` call must flush an incomplete code unit at
+        // EOF, including when the title itself remains open.
+        let mut odd_utf16 = encode_utf16_with_bom("<title>café", true);
+        odd_utf16.pop();
+        assert_title_parity(&odd_utf16, None, "odd utf16 byte at eof");
+        assert_eq!(html_title(&odd_utf16, None).as_deref(), Some("caf\u{fffd}"));
+    }
+
     /// `exclude_tags` as the owned vector a `ConvertOptions` borrows.
     fn owned_tags(tags: &[&str]) -> Vec<String> {
         tags.iter().map(|tag| (*tag).to_string()).collect()
@@ -9767,6 +10066,79 @@ mod tests {
         .unwrap();
         assert_eq!(converted.format, "html");
         assert!(converted.output.contains("# Prologue Heading"));
+    }
+
+    /// The reference the HTML marker's prefix scan must agree with: lossy
+    /// decoding turns every invalid sequence into U+FFFD (not whitespace), and
+    /// `trim_start` is the definition of leading whitespace. Leading whitespace
+    /// is always valid UTF-8, so the consumed prefix has the same byte length in
+    /// the decoded string as in the input.
+    fn trim_start_lossy(bytes: &[u8]) -> &[u8] {
+        let text = String::from_utf8_lossy(bytes);
+        let trimmed = text.trim_start();
+        &bytes[text.len() - trimmed.len()..]
+    }
+
+    #[test]
+    fn html_document_marker_skip_matches_trim_start_on_every_leading_shape() {
+        // The prefix scan decides whether an extensionless file is HTML, so its
+        // notion of "leading whitespace" has to BE `char::is_whitespace`, not a
+        // byte approximation of it: `0x0B` is whitespace to `char` but not to
+        // `u8::is_ascii_whitespace`, and every non-ASCII whitespace codepoint
+        // must be recognised from its own bytes alone.
+        let cases: &[&[u8]] = &[
+            b"",
+            b" ",
+            b"\t\n\x0c\r ",
+            // vertical tab: ASCII, but not `u8::is_ascii_whitespace`
+            b"\x0b",
+            b"\x0b \x0b<html>",
+            // the rest of `char::is_whitespace`
+            "\u{0085}<html>".as_bytes(),
+            "\u{00a0}<html>".as_bytes(),
+            "\u{1680}<html>".as_bytes(),
+            "\u{2000}<html>".as_bytes(),
+            "\u{200a}<html>".as_bytes(),
+            "\u{2028}<html>".as_bytes(),
+            "\u{2029}<html>".as_bytes(),
+            "\u{202f}<html>".as_bytes(),
+            "\u{205f}<html>".as_bytes(),
+            "\u{3000}<html>".as_bytes(),
+            "\u{3000}\u{00a0}\t<html>".as_bytes(),
+            // U+FEFF is a zero-width no-break space, not White_Space
+            "\u{feff}<html>".as_bytes(),
+            // a four-byte codepoint is not whitespace and must survive the window
+            "😀<html>".as_bytes(),
+            // invalid, truncated, overlong, and surrogate leads stop the scan
+            b"\xff<html>",
+            b"\x80<html>",
+            b"\xc2",
+            b"\xe3\x80",
+            b"\xf0\x9f\x98",
+            b"\xc0\x80<html>",
+            b"\xe0\x80\x80<html>",
+            b"\xed\xa0\x80<html>",
+            // whitespace up to an invalid byte, then stop
+            b"\xc2\xa0\xff",
+            b"x<html>",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                skip_leading_utf8_whitespace(bytes),
+                trim_start_lossy(bytes),
+                "leading-whitespace skip disagreed on {bytes:?}"
+            );
+        }
+        // The whole U+2000..=U+200A family, each ahead of the marker.
+        for code in 0x2000u32..=0x200a {
+            let space = char::from_u32(code).expect("U+2000..=U+200A are scalar values");
+            let leading = format!("{space}<html>");
+            assert_eq!(
+                skip_leading_utf8_whitespace(leading.as_bytes()),
+                trim_start_lossy(leading.as_bytes()),
+                "U+{code:04X}"
+            );
+        }
     }
 
     #[test]
@@ -15864,6 +16236,89 @@ mod tests {
             .output;
             assert!(md.contains("kept"), "{benign}: lost body content: {md:?}");
         }
+    }
+
+    #[test]
+    fn unterminated_rawtext_closes_at_every_feed_boundary_shift() {
+        // The scanner hands the tokenizer bounded FEED_CHUNK slices, so an open
+        // tag, its raw text, and an end tag can each straddle a feed boundary.
+        // Every placement must reach the whole-buffer answer: close an
+        // unterminated raw-text element at EOF, leave a terminated one alone,
+        // and never split a character.
+        for shift in 0..=12usize {
+            let pad = "x".repeat(FEED_CHUNK - 8 - shift);
+            let unterminated = format!("{pad}<script>var secret = 1;");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</script>"),
+                "open tag at feed boundary -{shift}"
+            );
+            let terminated = format!("{pad}<script>var secret = 1;</script>");
+            let untouched = close_unterminated_script_or_style(&terminated);
+            assert_eq!(untouched.as_ref(), terminated, "shift {shift}");
+            assert!(
+                matches!(untouched, Cow::Borrowed(_)),
+                "a closed element needs no owned copy (shift {shift})"
+            );
+            let unterminated = format!("{pad}<style>.a{{color:red}}");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</style>"),
+                "style open tag at feed boundary -{shift}"
+            );
+        }
+
+        // The end tag itself, starting one to eleven bytes before a boundary:
+        // `</scr` + `ipt>` must still close the element (an undetected close
+        // would append a second, bogus `</script>` at EOF).
+        for shift in 0..=10usize {
+            let payload = "x".repeat(FEED_CHUNK - 9 - shift);
+            let terminated = format!("<script>{payload}</script>");
+            assert_eq!(
+                close_unterminated_script_or_style(&terminated).as_ref(),
+                terminated,
+                "end tag at feed boundary -{shift}"
+            );
+            let unterminated = format!("<script>{payload}");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</script>"),
+                "same body without the end tag (shift {shift})"
+            );
+        }
+
+        // A two-byte character straddling the boundary: the feed must extend to
+        // the next character boundary instead of slicing it in half.
+        for pad_len in [FEED_CHUNK - 1, FEED_CHUNK - 2] {
+            let pad = format!("{}é", "x".repeat(pad_len));
+            let terminated = format!("{pad}<script>var secret = 1;</script>");
+            assert_eq!(
+                close_unterminated_script_or_style(&terminated).as_ref(),
+                terminated,
+                "multibyte character at feed offset {pad_len}"
+            );
+        }
+
+        // A fresh queue must not re-apply BOM discard at a later feed head.
+        // U+FEFF makes this end-tag name differ from `script`, so the raw text
+        // still runs to EOF; deleting it would close the element early.
+        let open_and_partial_end = "<script>secret</scr";
+        let html = format!(
+            "{}{open_and_partial_end}\u{feff}ipt>still raw",
+            "x".repeat(FEED_CHUNK - open_and_partial_end.len())
+        );
+        assert!(html.as_bytes()[FEED_CHUNK..].starts_with("\u{feff}".as_bytes()));
+        assert_eq!(
+            close_unterminated_script_or_style(&html).as_ref(),
+            format!("{html}</script>")
+        );
+
+        // The no-candidate fast path allocates nothing at all.
+        let plain = "<html><body><p>no script or style here</p></body></html>";
+        assert!(matches!(
+            close_unterminated_script_or_style(plain),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

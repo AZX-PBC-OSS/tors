@@ -1145,9 +1145,9 @@ alone never surfaces, and raw bytes that are not always UTF-8.
        matched and UTF-8 validation fails): samples up to 64 KiB anchored at
        the first non-ASCII byte (catching non-ASCII text even after large ASCII
        `<head>`/`<style>` blocks) with `Utf8Detection::Allow` and
-       `Iso2022JpDetection::Deny`, then decodes the full buffer lossily
-       (`U+FFFD`) via `decode_without_bom_handling`; it never raises on a wrong
-       guess.
+       `Iso2022JpDetection::Deny`. The selected encoding decodes lossily
+       (`U+FFFD`), either whole for rendering or streamed for `html_title`; a
+       wrong guess never raises.
 
 - `exclude_tags=` on `to_markdown`/`to_text` drops every element whose tag
   name is listed, together with all of its nested descendants — the
@@ -1175,7 +1175,10 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   is the document's own `<title>`, parsed by `html5ever`'s streaming
   tokenizer driven by a zero-DOM token sink: no tree survives the call, and
   the parser stops feeding at the chunk boundary after the title closes.
-  Apart from the input copy/decode, the bounded feed chunk (an
+  Valid UTF-8 is scanned in place; a document the selected tier must
+  transcode is decoded in an 8 KiB window as the scan consumes it, so a
+  title in the head never transcodes the body. Apart from the input copy,
+  that decode window, the bounded feed chunk (an
   8 KiB slice, at most 5× grown by the `&`-escape that holds the title's
   character references for the one decode below), and one small context-stack
   frame per open `<template>`, foreign-content, or HTML-in-foreign element the

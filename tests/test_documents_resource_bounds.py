@@ -23,6 +23,9 @@
   the body, and sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
   100 bytes while inflating to 200 MiB returns ``None`` cleanly — both with
   incremental Linux ``VmHWM`` growth under 16 MiB.
+- Streaming ``html_title`` decoding: a 24 MiB windows-1252 page whose title
+  closes in its first hundred bytes answers without transcoding the body, so
+  the child's peak-RSS growth stays far below the document's decoded size.
 - The ``.msg`` geometry read policy: an OLE container under ``format=None``
   meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
   backstop), while an explicit ``format="msg"`` answers the single-flow
@@ -1291,4 +1294,68 @@ class TestSniffStaysMemoryBounded:
         assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
             f"sniff grew VmHWM by {delta_kib} KiB on a 200 MiB lying [Content_Types].xml "
             f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
+
+# --- Streaming HTML title decoding ------------------------------------------
+
+
+_HTML_TITLE_RSS_DELTA_CAP_KIB = 48 * 1024
+
+_HTML_TITLE_MEMORY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import html_title
+
+before_kib, _ = _peak_kib()
+title = html_title(path=sys.argv[1], max_bytes=64 * 1024 * 1024)
+after_kib, source = _peak_kib()
+delta_kib = after_kib - before_kib
+assert title == "Report Q3", f"unexpected title: {title!r}"
+print(f"title_ok=1 before={before_kib} after={after_kib} delta={delta_kib} kB source={source}")
+"""
+)
+
+
+def _parse_html_title_memory_report(report: str) -> tuple[int, str]:
+    """Parse the child's incremental ``delta`` (KiB) and RSS ``source``."""
+    found = re.search(r"title_ok=1 before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)", report)
+    assert found, f"the html_title child did not report its outcome and peak RSS:\n{report}"
+    return int(found.group(1)), found.group(2)
+
+
+class TestHtmlTitleTranscodeStaysBounded:
+    """``html_title`` scans a transcoded document as it decodes it, so a title
+    that closes in the head never allocates the body's UTF-8 expansion."""
+
+    def test_early_title_on_a_large_legacy_document_never_transcodes_the_body(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "large_legacy.html"
+        # 24 MiB of windows-1252 ``é``: two UTF-8 bytes each once decoded, so an
+        # eager whole-document transcode would peak around 72 MiB (the read plus
+        # 48 MiB of text), far past the cap. The title closes immediately.
+        with path.open("wb") as handle:
+            handle.write(
+                b'<html><head><meta charset="windows-1252"><title>Report Q3</title></head>'
+                b"<body><p>"
+            )
+            chunk = b"\xe9" * (1024 * 1024)
+            for _ in range(24):
+                handle.write(chunk)
+            handle.write(b"</p></body></html>")
+        assert path.stat().st_size > 24 * 1024 * 1024, "the fixture lost its bulk"
+
+        done = _run_subprocess(_HTML_TITLE_MEMORY_CHILD, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"html_title child died by signal:\n{report}"
+        assert done.returncode == 0, f"html_title child failed:\n{report}"
+
+        delta_kib, source = _parse_html_title_memory_report(done.stdout)
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _HTML_TITLE_RSS_DELTA_CAP_KIB, (
+            f"html_title grew VmHWM by {delta_kib} KiB on a 24 MiB windows-1252 page "
+            f"whose title closes in the head (cap {_HTML_TITLE_RSS_DELTA_CAP_KIB} KiB): "
+            f"the body was transcoded:\n{report}"
         )
