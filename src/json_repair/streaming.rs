@@ -1159,10 +1159,22 @@ enum Pending {
         /// full word is the strict `-Infinity` spelling (the number
         /// lane keeps it, a special float).
         from_number_run: bool,
+        /// The object-lane comma-key split is still possible (see
+        /// [`split_comma_key`]). Optimistic until the bare-key test fails
+        /// at a `:`, which is final: the failing `:` joins the word, so the
+        /// key part can never be bare-key-valid again. The flag keeps that
+        /// test to at most one scan per word instead of one per `:`
+        /// (quadratic on a cut `{"a": 1,x.:::...` stream).
+        comma_split_possible: bool,
     },
     TopNum {
         text: String,
         done: bool,
+        /// The run so far is a bare `-` plus alphabetic/`_` chars, so the
+        /// strict `-Infinity` spelling may still be forming. Folded per
+        /// appended char so the guard never re-scans the run (quadratic on
+        /// a long alphabetic prefix).
+        alpha_run: bool,
     },
     TopWord {
         text: String,
@@ -1192,6 +1204,20 @@ enum CommentState {
         prev: char,
     },
     Slash,
+}
+
+impl Pending {
+    /// A held word. The comma-key split starts as "not yet ruled out" for
+    /// the rewind-born (number-run) words its gate applies to; every other
+    /// word carries `false` and never reaches the gate.
+    fn word(text: String, key: bool, from_number_run: bool) -> Pending {
+        Pending::Word {
+            text,
+            key,
+            from_number_run,
+            comma_split_possible: from_number_run,
+        }
+    }
 }
 
 impl StreamingRepairer {
@@ -1731,6 +1757,7 @@ impl StreamingRepairer {
                 self.pending = Some(Pending::TopNum {
                     text: c.to_string(),
                     done: false,
+                    alpha_run: c == '-',
                 });
             }
             c if c.is_alphabetic() && clean => {
@@ -1804,11 +1831,7 @@ impl StreamingRepairer {
                     }
                     c if c.is_alphanumeric() => {
                         self.begin_common();
-                        self.pending = Some(Pending::Word {
-                            text: c.to_string(),
-                            key: true,
-                            from_number_run: false,
-                        });
+                        self.pending = Some(Pending::word(c.to_string(), true, false));
                     }
                     c if c.is_ascii_digit() || c == '-' || c == '.' => {
                         self.begin_common();
@@ -1937,11 +1960,7 @@ impl StreamingRepairer {
                                 self.open_string(c, true);
                             } else if c.is_alphabetic() {
                                 self.begin_common();
-                                self.pending = Some(Pending::Word {
-                                    text: c.to_string(),
-                                    key: true,
-                                    from_number_run: false,
-                                });
+                                self.pending = Some(Pending::word(c.to_string(), true, false));
                             } else if c.is_ascii_digit() || c == '-' || c == '.' {
                                 // A stray number became the next
                                 // member's KEY ATTEMPT (the engine's key
@@ -1999,11 +2018,7 @@ impl StreamingRepairer {
             '(' => self.open_container(FrameKind::Paren)?,
             c if STRING_DELIMITERS.contains(&c) => self.open_string(c, false),
             c if c.is_alphabetic() => {
-                self.pending = Some(Pending::Word {
-                    text: c.to_string(),
-                    key: false,
-                    from_number_run: false,
-                });
+                self.pending = Some(Pending::word(c.to_string(), false, false));
             }
             c if c.is_ascii_digit() || c == '-' || c == '.' => {
                 self.pending = Some(Pending::Num {
@@ -2039,11 +2054,7 @@ impl StreamingRepairer {
                 // word state (the entry skip's strip applies at the
                 // commit: `{-ab : 1}` -> `{"ab": 1}`).
                 if key && c.is_whitespace() {
-                    self.pending = Some(Pending::Word {
-                        text,
-                        key: true,
-                        from_number_run: true,
-                    });
+                    self.pending = Some(Pending::word(text, true, true));
                     return Ok(());
                 }
                 // The key-attempt string absorbs the array bracket too
@@ -2052,11 +2063,7 @@ impl StreamingRepairer {
                 // the attempt discards.
                 if key && c == ']' {
                     text.push(c);
-                    self.pending = Some(Pending::Word {
-                        text,
-                        key: true,
-                        from_number_run: true,
-                    });
+                    self.pending = Some(Pending::word(text, true, true));
                     return Ok(());
                 }
                 // The KEY-attempt IS the engine's STRING lane: every
@@ -2067,11 +2074,7 @@ impl StreamingRepairer {
                 // `:` commits it (the finish_number render below).
                 if key && c != '}' && c != ':' && c >= ' ' {
                     text.push(c);
-                    self.pending = Some(Pending::Word {
-                        text,
-                        key: true,
-                        from_number_run: true,
-                    });
+                    self.pending = Some(Pending::word(text, true, true));
                     return Ok(());
                 }
                 // A '+'/'-' continues the run only as an exponent sign.
@@ -2105,11 +2108,7 @@ impl StreamingRepairer {
                     // `-` followed by a letter was a stray sign, dropped
                     // at the render (when the word is complete).
                     text.push(c);
-                    self.pending = Some(Pending::Word {
-                        text,
-                        key,
-                        from_number_run: true,
-                    });
+                    self.pending = Some(Pending::word(text, key, true));
                     return Ok(());
                 }
                 let popped = if key {
@@ -2153,6 +2152,7 @@ impl StreamingRepairer {
                 mut text,
                 key,
                 from_number_run,
+                mut comma_split_possible,
             }) => {
                 if key && c == ':' {
                     // The colon proves it was a key: commit it. A bare
@@ -2222,23 +2222,14 @@ impl StreamingRepairer {
                 // the parity assert.
                 if !key
                     && from_number_run
+                    && comma_split_possible
                     && c == ':'
                     && matches!(self.frames.last().map(|f| &f.kind), Some(FrameKind::Obj))
-                    && text.matches(',').count() == 1
                 {
-                    let comma = text.find(',').expect("the count proved one comma");
-                    let (value_part, key_part) = (text[..comma].trim(), text[comma + 1..].trim());
-                    // The engine's bare-key branch: alnum-or-`_` LED, and
-                    // the run to the `:` is bare-key chars ONLY (internal
-                    // whitespace stops the engine's loop short of the `:`
-                    // -- `{"a": 1,7Z x: 8}` keeps the comma -- so the
-                    // trimmed key part admits no ws inside either).
-                    let key_led = key_part
-                        .starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
-                        && key_part
-                            .chars()
-                            .all(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '-');
-                    if key_led {
+                    // The exact bare-key test runs at most once per word:
+                    // when it fails, the `:` below joins the word and no
+                    // later `:` can pass it.
+                    if let Some((value_part, key_part)) = split_comma_key(&text) {
                         self.repair_decided = true;
                         let value = render_word(value_part, true);
                         self.out
@@ -2249,13 +2240,10 @@ impl StreamingRepairer {
                         // separator, so a later dangling-member drop
                         // takes the separator with it).
                         self.begin_common();
-                        self.pending = Some(Pending::Word {
-                            text: key_part.to_string(),
-                            key: true,
-                            from_number_run: false,
-                        });
+                        self.pending = Some(Pending::word(key_part.to_string(), true, false));
                         return self.process(c);
                     }
+                    comma_split_possible = false;
                 }
                 if c == ',' || c == '}' || c == ']' {
                     if key {
@@ -2299,6 +2287,7 @@ impl StreamingRepairer {
                                 text,
                                 key,
                                 from_number_run,
+                                comma_split_possible,
                             });
                             return Ok(());
                         }
@@ -2328,14 +2317,7 @@ impl StreamingRepairer {
                 // and the `)` stays for the group's loop (`(true)` ->
                 // `true`, while a non-literal run swallows the `)`: the
                 // engine's `[(x)]` -> `["x)"]`).
-                if c == ')'
-                    && !key
-                    && !from_number_run
-                    && matches!(
-                        text.trim().to_lowercase().as_str(),
-                        "true" | "false" | "null" | "none"
-                    )
-                {
+                if c == ')' && !key && !from_number_run && is_group_literal(&text) {
                     let value = keyword_or_str(text.trim());
                     self.out
                         .push_str(&serializer::dumps(&value, self.ensure_ascii));
@@ -2360,15 +2342,24 @@ impl StreamingRepairer {
                     text,
                     key,
                     from_number_run,
+                    comma_split_possible,
                 });
                 Ok(())
             }
-            Some(Pending::TopNum { mut text, done }) => {
+            Some(Pending::TopNum {
+                mut text,
+                done,
+                mut alpha_run,
+            }) => {
                 if c.is_whitespace() {
                     // Whitespace after a (terminated) provisional scalar
                     // keeps it provisionally complete: the commit
                     // decision waits for end or the next token.
-                    self.pending = Some(Pending::TopNum { text, done: true });
+                    self.pending = Some(Pending::TopNum {
+                        text,
+                        done: true,
+                        alpha_run,
+                    });
                     return Ok(());
                 }
                 let sign_after_e = matches!(c, '+' | '-')
@@ -2382,13 +2373,24 @@ impl StreamingRepairer {
                 // letters only keeps the provisional scalar alive: the
                 // strict special-float spellings (`-Infinity`) load at
                 // the commit; after a number it is prose (`12abc`).
-                let rest = text.strip_prefix('-').unwrap_or(text.as_str());
-                let special_float_run =
-                    c.is_alphabetic() && rest.chars().all(|x| x.is_alphabetic() || x == '_');
+                // `alpha_run` is the folded per-char answer:
+                // `text.strip_prefix('-')` is all alphabetic-or-`_`.
+                let special_float_run = if c.is_alphabetic() {
+                    #[cfg(test)]
+                    work_seam::note_alpha_run_char();
+                    alpha_run
+                } else {
+                    false
+                };
                 if is_number_char || sign_after_e || special_float_run {
                     if !done {
                         text.push(c);
-                        self.pending = Some(Pending::TopNum { text, done: false });
+                        alpha_run = alpha_run && (c.is_alphabetic() || c == '_');
+                        self.pending = Some(Pending::TopNum {
+                            text,
+                            done: false,
+                            alpha_run,
+                        });
                     } else {
                         // A second run after a terminated scalar: the
                         // whole input is not one strict value: prose.
@@ -3263,6 +3265,7 @@ impl StreamingRepairer {
                 text,
                 key: false,
                 from_number_run,
+                ..
             }) => {
                 // The engine's repair-lane observable for the in-flight
                 // word at the cut: the literal table only — the special
@@ -3435,36 +3438,25 @@ impl StreamingRepairer {
             info[i - 1].member_start = None;
         }
         // The deferred strictly-empty element drops (the engine's array
-        // skip; see `empty_marks`): the marked renderings drain here,
-        // newest first (later spans sit at higher offsets). Every mark
-        // still alive at close time drops, and that is the LOCAL rule
-        // the engine's own decision procedure reduces to: a mark whose
-        // array closed with a TRAILING separator where a value was
-        // required stays alive (`dropped` recorded at that array's pop
-        // -- a trailing comma is never strict-valid, so no fast path
-        // can cover the array and the repair lane's skip fired), and a
-        // CUT root (the root never closed) drains every mark still
-        // alive, the properly-closed arrays' marks included -- the
-        // engine's repair lane decided the whole parse there (the
-        // whole-input `json.loads` fast path and the strict-suffix
-        // probe both need a closed root or a decodable container). A
-        // mark whose array closed PROPERLY was resolved-keep at the
-        // root's own close (`pop_frame`'s retain) and never gets here.
-        // The one-char decision still armed (`empty_pending`: the
-        // element was the input's last token) joins the marks as the
-        // newest span: the element was pending at the cut, the cut
-        // class. The demotion: a dropped FIRST element promotes the
-        // next one to the frame's first slot, and its deferred
-        // separator goes with the drop.
+        // skip; see `empty_marks`). Every mark still alive at close time
+        // drops, and that is the LOCAL rule the engine's own decision
+        // procedure reduces to: a mark whose array closed with a
+        // TRAILING separator where a value was required stays alive
+        // (`dropped` recorded at that array's pop -- a trailing comma is
+        // never strict-valid, so no fast path can cover the array and the
+        // repair lane's skip fired), and a CUT root (the root never
+        // closed) drains every mark still alive, the properly-closed
+        // arrays' marks included -- the engine's repair lane decided the
+        // whole parse there (the whole-input `json.loads` fast path and
+        // the strict-suffix probe both need a closed root or a decodable
+        // container). A mark whose array closed PROPERLY was
+        // resolved-keep at the root's own close (`pop_frame`'s retain)
+        // and never gets here. The one-char decision still armed
+        // (`empty_pending`: the element was the input's last token) joins
+        // the marks as the newest span: the element was pending at the
+        // cut, the cut class.
         {
-            let pending_mark = self.empty_pending.as_ref().map(|p| EmptyMark {
-                start: shift(p.start),
-                end: shift(p.end),
-                was_first: p.was_first,
-                frame: p.frame,
-                dropped: Some(true), // the element was pending at the cut
-            });
-            let empty_marks: Vec<EmptyMark> = self
+            let mut marks: Vec<EmptyMark> = self
                 .empty_marks
                 .iter()
                 .map(|m| EmptyMark {
@@ -3475,61 +3467,16 @@ impl StreamingRepairer {
                     dropped: m.dropped,
                 })
                 .collect();
-            for mark in pending_mark.iter().chain(empty_marks.iter().rev()) {
-                let (start, end) = (mark.start, mark.end);
-                if end > s.len() || start >= end {
-                    continue;
-                }
-                // The marked frame's own bookkeeping first, on the
-                // ORIGINAL coordinates: the marked element was the
-                // frame's last member exactly when the member_start
-                // still points into the span.
-                if let Some(f) = info.get_mut(mark.frame) {
-                    f.member_count = f.member_count.saturating_sub(1);
-                    if f.member_start.is_some_and(|ms| ms >= start && ms < end) {
-                        f.member_start = None;
-                    }
-                    if let Some(p) = &mut f.paren {
-                        p.elems = p.elems.saturating_sub(1);
-                    }
-                }
-                // The span's drain: every position at/after its end
-                // shifts left by the span's length.
-                s.drain(start..end);
-                let span = end - start;
-                for f in info.iter_mut() {
-                    if f.member_start.is_some_and(|ms| ms >= end) {
-                        f.member_start = f.member_start.map(|ms| ms - span);
-                    }
-                    if f.brace_pos >= end {
-                        f.brace_pos -= span;
-                    }
-                    if let Some(p) = &mut f.paren
-                        && p.brace_pos >= end
-                    {
-                        p.brace_pos -= span;
-                    }
-                }
-                // The demotion: a dropped FIRST element promotes the
-                // next one to the frame's first slot, and its deferred
-                // separator (the two chars now at the slot) goes too.
-                if mark.was_first && s[start..].starts_with(", ") {
-                    s.drain(start..start + 2);
-                    for f in info.iter_mut() {
-                        if f.member_start.is_some_and(|ms| ms >= start + 2) {
-                            f.member_start = f.member_start.map(|ms| ms - 2);
-                        }
-                        if f.brace_pos >= start + 2 {
-                            f.brace_pos -= 2;
-                        }
-                        if let Some(p) = &mut f.paren
-                            && p.brace_pos >= start + 2
-                        {
-                            p.brace_pos -= 2;
-                        }
-                    }
-                }
+            if let Some(p) = self.empty_pending.as_ref() {
+                marks.push(EmptyMark {
+                    start: shift(p.start),
+                    end: shift(p.end),
+                    was_first: p.was_first,
+                    frame: p.frame,
+                    dropped: Some(true), // the element was pending at the cut
+                });
             }
+            drop_marked_elements(&mut s, &mut info, &marks);
         }
         // The retraction floor: the lowest truncate-point of the walk.
         // A frame's brace_pos at/above it pointed into rendering that
@@ -3635,6 +3582,179 @@ impl StreamingRepairer {
         }
         s
     }
+}
+
+/// Drain every marked strictly-empty element's rendering out of the closed
+/// text and re-base the frame bookkeeping with it. `marks` is ascending (the
+/// deferred marks in arm order, the still-armed one-char decision last) and
+/// every span holds exactly `[]`/`{}`/`""`; a marked FIRST element's drop
+/// promotes the next element into the frame's first slot, so its deferred
+/// `", "` separator goes with the drop.
+///
+/// The drops are planned first (the spans, then the separators, merged into
+/// one ascending list of disjoint intervals) and the text is then compacted
+/// in ONE pass, so a document full of pruned empty values costs the same
+/// single pass as one: the per-mark `String::drain` shape re-shifted the tail
+/// on every mark (quadratic in the mark count). Every tracked offset re-bases
+/// through the prefix sums of the same intervals, answering `offset -> the
+/// bytes that survive below it` with a binary search.
+fn drop_marked_elements(s: &mut String, info: &mut [FrameInfo], marks: &[EmptyMark]) {
+    debug_assert!(
+        marks.windows(2).all(|w| w[0].end <= w[1].start),
+        "mark spans ascend and never overlap: the plan's merge depends on it"
+    );
+    // A mark whose span left the text (a mid-stream retract or the
+    // deferred-escape rebuild moved it) can no longer be addressed.
+    let live: Vec<&EmptyMark> = marks
+        .iter()
+        .filter(|m| m.end <= s.len() && m.start < m.end)
+        .collect();
+    if live.is_empty() {
+        return;
+    }
+    // The marked frame's own bookkeeping first, on the ORIGINAL
+    // coordinates: the marked element was the frame's last member exactly
+    // when the member_start still points into the span.
+    for mark in &live {
+        if let Some(f) = info.get_mut(mark.frame) {
+            f.member_count = f.member_count.saturating_sub(1);
+            if f.member_start
+                .is_some_and(|ms| ms >= mark.start && ms < mark.end)
+            {
+                f.member_start = None;
+            }
+            if let Some(p) = &mut f.paren {
+                p.elems = p.elems.saturating_sub(1);
+            }
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(live.len());
+    for mark in &live {
+        push_dropped_span(&mut spans, mark.start, mark.end);
+    }
+    // The demotion's separator: a dropped FIRST element promotes the next
+    // element into the frame's first slot, and the deferred `", "` that
+    // starts the next survivor's rendering goes with it -- read on the
+    // text the span drops leave behind, at the first byte that survives.
+    // The separator sits wholly above the drop (an element's rendering is
+    // at least two bytes), so the strips' positions ascend with the marks
+    // and never disturb one another's read.
+    let mut separators: Vec<(usize, usize)> = Vec::new();
+    let mut next_span = 0usize;
+    for mark in live.iter().filter(|m| m.was_first) {
+        // Both sequences ascend, so one cursor finds every first surviving
+        // position in linear total time.
+        while spans
+            .get(next_span)
+            .is_some_and(|&(_, end)| end <= mark.end)
+        {
+            #[cfg(test)]
+            work_seam::note_close_survivor_step();
+            next_span += 1;
+        }
+        let at = match spans.get(next_span) {
+            Some(&(start, end)) if start <= mark.end => end,
+            _ => mark.end,
+        };
+        if s[at..].starts_with(", ") {
+            push_dropped_span(&mut separators, at, at + 2);
+        }
+    }
+    let dropped = merge_dropped_spans(&spans, &separators);
+    // One ascending pass for the offsets: `cumulative[i]` sums every drop up
+    // to and including interval `i`, so a coordinate's surviving position is
+    // the coordinate minus the drops that END at or below it (below).
+    let mut cumulative: Vec<usize> = Vec::with_capacity(dropped.len());
+    let mut removed = 0usize;
+    for &(start, end) in &dropped {
+        removed += end - start;
+        cumulative.push(removed);
+    }
+    // One ascending pass for the text: the surviving segments between the
+    // dropped spans, each copied once into an exactly sized buffer.
+    let mut compacted = String::with_capacity(s.len() - removed);
+    let mut cursor = 0usize;
+    for &(start, end) in &dropped {
+        compacted.push_str(&s[cursor..start]);
+        cursor = end;
+    }
+    compacted.push_str(&s[cursor..]);
+    #[cfg(test)]
+    work_seam::note_close_compaction_bytes(compacted.len());
+    // The re-base: a coordinate inside a dropped rendering (the next
+    // member's `member_start` pointing at a `", "` the cascade then took, or
+    // at a span merged with one) lands on the slot the drop opened, which is
+    // where the per-mark drain left it.
+    let rebase = |q: usize| -> usize {
+        let containing = dropped.partition_point(|&(start, _)| start <= q);
+        if let Some(&(start, end)) = containing.checked_sub(1).and_then(|i| dropped.get(i))
+            && q < end
+        {
+            let before = if containing >= 2 {
+                cumulative[containing - 2]
+            } else {
+                0
+            };
+            return start - before;
+        }
+        let ended = dropped.partition_point(|&(_, end)| end <= q);
+        q - if ended == 0 { 0 } else { cumulative[ended - 1] }
+    };
+    *s = compacted;
+    for f in info.iter_mut() {
+        f.member_start = f.member_start.map(rebase);
+        f.brace_pos = rebase(f.brace_pos);
+        if let Some(p) = &mut f.paren {
+            p.brace_pos = rebase(p.brace_pos);
+        }
+    }
+}
+
+/// Record one drop interval, merging it into the previous one when the two
+/// touch or overlap (adjacent empty mark spans sit in the buffer back to
+/// back, and a stripped separator abuts the span it follows).
+fn push_dropped_span(intervals: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if let Some(last) = intervals.last_mut()
+        && start <= last.1
+    {
+        last.1 = last.1.max(end);
+        return;
+    }
+    intervals.push((start, end));
+}
+
+/// Merge the ascending, internally disjoint span and separator lists into
+/// one ascending list, coalescing intervals that touch.
+fn merge_dropped_spans(
+    spans: &[(usize, usize)],
+    separators: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len() + separators.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        let next = match (spans.get(i), separators.get(j)) {
+            (Some(a), Some(b)) => {
+                if b.0 <= a.0 {
+                    j += 1;
+                    *b
+                } else {
+                    i += 1;
+                    *a
+                }
+            }
+            (Some(a), None) => {
+                i += 1;
+                *a
+            }
+            (None, Some(b)) => {
+                j += 1;
+                *b
+            }
+            (None, None) => break,
+        };
+        push_dropped_span(&mut merged, next.0, next.1);
+    }
+    merged
 }
 
 /// Does this closed string's raw source hold an escape the repair lane's
@@ -4256,12 +4376,138 @@ fn literal_or_str(word: &str) -> Value {
     }
 }
 
+/// Is this word one of the literal spellings the paren group's `)` lane
+/// commits (`(true)` -> `true`, while `(x)` swallows the `)`)? The spellings
+/// are 4-5 ASCII letters, so the check is the case-insensitive ASCII compare
+/// bounded by the longest spelling: the previous spelling lowercased the
+/// WHOLE accumulated word on every `)` (quadratic on a cut `[aaaa...)…)`
+/// stream). Non-ASCII chars cannot lowercase into a spelling -- see
+/// `no_non_ascii_char_lowercases_into_a_group_literal` -- so the ASCII
+/// compare is the same answer the Unicode lowercase gave.
+fn is_group_literal(word: &str) -> bool {
+    const SPELLINGS: [&str; 4] = ["true", "false", "null", "none"];
+    let word = word.trim();
+    #[cfg(test)]
+    work_seam::note_literal_bytes(word.len().min(5));
+    word.len() <= 5 && SPELLINGS.iter().any(|s| word.eq_ignore_ascii_case(s))
+}
+
+/// The object-lane comma-key split: a rewind-born word holding the number
+/// run's ONE absorbed comma, meeting the `:` that proves the post-comma text
+/// a KEY (the engine's `classify_object_value_comma` re-decision: `{"a":
+/// 1,7Z: 8}` -> `{"a": "1", "7Z": 8}`). `Some((value, key))` when the
+/// engine's bare-key branch admits the split, `None` when it cannot be a
+/// split at all. The gate is all in hand at the `:` (no lookahead): exactly
+/// one absorbed comma (a second one is the engine's "string"
+/// classification), the object lane (the comma only ever glues there), and a
+/// key part that is bare-key chars ONLY -- alnum-or-`_` LED, then
+/// alnum/`_`/`-` (internal whitespace stops the engine's loop short of the
+/// `:`, so the trimmed key part admits none: `{"a": 1,7Z x: 8}` keeps the
+/// comma).
+///
+/// The RESIDUAL (the half the linear machine cannot see at the `:`): the
+/// engine's recoverable-value check needs the post-colon value's own tail to
+/// the object's `}` -- a value led by a bare word whose tail holds a quote,
+/// or a CUT before the object's close, flips the engine to keep-the-comma
+/// where the split already fired (`{"a": 1,b: x"y}`, `{"a": 1,b: x`);
+/// those stay the documented divergence, the fuzz Scan's comma gate keeps
+/// them out of the parity assert.
+fn split_comma_key(word: &str) -> Option<(&str, &str)> {
+    #[cfg(test)]
+    work_seam::note_comma_key_bytes(word.len());
+    let (value_part, key_part) = word.split_once(',')?;
+    if key_part.contains(',') {
+        return None;
+    }
+    let (value_part, key_part) = (value_part.trim(), key_part.trim());
+    let bare_key = key_part.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        && key_part
+            .chars()
+            .all(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '-');
+    bare_key.then_some((value_part, key_part))
+}
+
+/// The test-only counting seam behind the pending-token and close-time
+/// linearity pins, per thread (the suite's tests run in parallel; production
+/// builds compile none of this):
+///
+/// - `LITERAL_BYTES` / `COMMA_KEY_BYTES`: bytes the literal and comma-key
+///   gates compared (bounded by a spelling length, and by one scan per word);
+/// - `ALPHA_RUN_CHARS`: chars the special-float guard classified (one each);
+/// - `CLOSE_COMPACTION_BYTES`: bytes the close-time empty-mark compaction
+///   copied;
+/// - `CLOSE_SURVIVOR_STEPS`: span inspections while locating promoted members' separators.
+#[cfg(test)]
+mod work_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LITERAL_BYTES: Cell<usize> = const { Cell::new(0) };
+        static COMMA_KEY_BYTES: Cell<usize> = const { Cell::new(0) };
+        static ALPHA_RUN_CHARS: Cell<usize> = const { Cell::new(0) };
+        static CLOSE_COMPACTION_BYTES: Cell<usize> = const { Cell::new(0) };
+        static CLOSE_SURVIVOR_STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        LITERAL_BYTES.with(|c| c.set(0));
+        COMMA_KEY_BYTES.with(|c| c.set(0));
+        ALPHA_RUN_CHARS.with(|c| c.set(0));
+        CLOSE_COMPACTION_BYTES.with(|c| c.set(0));
+        CLOSE_SURVIVOR_STEPS.with(|c| c.set(0));
+    }
+
+    pub fn literal_bytes() -> usize {
+        LITERAL_BYTES.with(Cell::get)
+    }
+
+    pub fn comma_key_bytes() -> usize {
+        COMMA_KEY_BYTES.with(Cell::get)
+    }
+
+    pub fn alpha_run_chars() -> usize {
+        ALPHA_RUN_CHARS.with(Cell::get)
+    }
+
+    pub fn close_compaction_bytes() -> usize {
+        CLOSE_COMPACTION_BYTES.with(Cell::get)
+    }
+
+    pub fn close_survivor_steps() -> usize {
+        CLOSE_SURVIVOR_STEPS.with(Cell::get)
+    }
+
+    pub fn note_literal_bytes(bytes: usize) {
+        LITERAL_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub fn note_comma_key_bytes(bytes: usize) {
+        COMMA_KEY_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub fn note_alpha_run_char() {
+        ALPHA_RUN_CHARS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_close_compaction_bytes(bytes: usize) {
+        CLOSE_COMPACTION_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub fn note_close_survivor_step() {
+        CLOSE_SURVIVOR_STEPS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn streamed(text: &str, chunk: usize) -> String {
-        let mut r = StreamingRepairer::new(true);
+        streamed_with_ascii(text, chunk, true)
+    }
+
+    fn streamed_with_ascii(text: &str, chunk: usize, ensure_ascii: bool) -> String {
+        let mut r = StreamingRepairer::new(ensure_ascii);
         let chars: Vec<char> = text.chars().collect();
         for group in chars.chunks(chunk.max(1)) {
             let s: String = group.iter().collect();
@@ -4279,6 +4525,294 @@ mod tests {
         }
         r.push(&text[prev..]).unwrap();
         r.end().unwrap()
+    }
+
+    /// The engine's observable for a whole document, in the streaming
+    /// surface's spelling (the nothing-recoverable sentinel renders bare).
+    fn engine(text: &str) -> String {
+        engine_with_ascii(text, true)
+    }
+
+    fn engine_with_ascii(text: &str, ensure_ascii: bool) -> String {
+        let (value, _) = super::super::repair(text, &super::super::RepairConfig::default())
+            .expect("engine repair succeeds");
+        match &value {
+            Value::Str(empty) if empty.is_empty() => String::new(),
+            _ => serializer::dumps(&value, ensure_ascii),
+        }
+    }
+
+    /// A reproducible xorshift for the generated cascade corpus.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn the_deferred_empty_mark_drops_match_the_engine_on_cascading_runs() {
+        // The close-time plan compacts every marked strictly-empty element
+        // out in one pass. The shapes that decide it: a dropped FIRST
+        // element promoting the next one into the first slot (its deferred
+        // `", "` goes with the drop), several such promotions cascading
+        // behind each other, dropped marks mixed with surviving siblings,
+        // nested frames whose marks drain at one close, and documents cut
+        // before the root closes. The engine is the reference for all of
+        // them.
+        for doc in [
+            // a dropped first element whose separator is the next dropped
+            // span's own prefix: the promotion walks the whole merged run
+            "[{}  , []  , [{} ,]",
+            "[[{} , [], ,[[]], 1 , {} , [], , [[], 1], [] , 1  ,]]",
+            // two cascading promotions before a survivor
+            "[[], [], 1",
+            "[[], [], 1]",
+            "[[], [] , 1]",
+            "[[], {}, \"\" , 1]",
+        ] {
+            let want = engine(doc);
+            for chunk in [1, 2, 7, usize::MAX] {
+                assert_eq!(streamed(doc, chunk), want, "chunk {chunk} on {doc:?}");
+            }
+        }
+        let elements = [
+            "[]", "{}", "\"\"", "1", "\"x\"", "null", "[[]]", "[[], 1]", "[1]",
+        ];
+        let separators = [",", ", ", " ,", " , ", "  , "];
+        let tails = ["", ",", " ,", ", "];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        work_seam::reset();
+        for _ in 0..400 {
+            let n = 1 + (xorshift(&mut state) % 5) as usize;
+            let mut body = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    body.push_str(
+                        separators[(xorshift(&mut state) % separators.len() as u64) as usize],
+                    );
+                }
+                body.push_str(elements[(xorshift(&mut state) % elements.len() as u64) as usize]);
+            }
+            body.push_str(tails[(xorshift(&mut state) % tails.len() as u64) as usize]);
+            let closer = if xorshift(&mut state).is_multiple_of(2) {
+                "]"
+            } else {
+                ""
+            };
+            let doc = match xorshift(&mut state) % 3 {
+                0 => format!("[{body}{closer}"),
+                1 => format!("{{\"a\": [{body}]}}"),
+                _ => format!("[[{body}{closer}]]"),
+            };
+            let want = engine(&doc);
+            for chunk in [1, 3, usize::MAX] {
+                assert_eq!(streamed(&doc, chunk), want, "chunk {chunk} on {doc:?}");
+            }
+        }
+        // Positive control: the generated shapes reached the close-time drop
+        // pass (otherwise the parity above would only prove nothing ran).
+        assert!(
+            work_seam::close_compaction_bytes() > 0,
+            "no generated document exercised a close-time empty-mark drop"
+        );
+    }
+
+    #[test]
+    fn the_close_time_drops_rebase_after_escape_growth() {
+        // Escape resolution grows spans before the empty-mark plan runs.
+        // Coordinates on both sides of several replacements, including
+        // independent nested first-member promotions, must all re-base.
+        for doc in [
+            "[\"é\\f\", [] , {}, \"é\\/\" , 1",
+            "{\"a\": [[{} , [] , \"é\\f\", 1], [] , 2",
+            "[[[] , \"é\\f\", 1], [{} , \"é\\/\", 2], [] , 3",
+            "[[] , \"é\\f\", 1,]",
+        ] {
+            for ensure_ascii in [true, false] {
+                let want = engine_with_ascii(doc, ensure_ascii);
+                for chunk in [1, 7, usize::MAX] {
+                    assert_eq!(
+                        streamed_with_ascii(doc, chunk, ensure_ascii),
+                        want,
+                        "chunk {chunk}, ensure_ascii {ensure_ascii} on {doc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_close_time_empty_mark_compaction_stays_one_pass() {
+        // The close-time drop used to re-shift the tail once per mark
+        // (`String::drain` per span): quadratic in the mark count. The
+        // seam pins the survivor copy to one pass over the rendered text
+        // (the positive half proves the drops actually ran).
+        let n = 400;
+        let text = format!("[{}]", "[] , ".repeat(n));
+        assert_eq!(engine(&text), "[]");
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), "[]");
+        let copied = work_seam::close_compaction_bytes();
+        assert!(
+            copied > 0 && copied <= 2 * text.len(),
+            "the close copied {copied} bytes for {} input bytes: the drop pass \
+             re-shifted the tail per mark instead of compacting once",
+            text.len()
+        );
+        // A mixed run (dropped marks around survivors) drops only the
+        // marks and keeps the survivors in order, still one pass.
+        let mixed = format!("[{}]", "[] , 1 , ".repeat(n / 2));
+        work_seam::reset();
+        assert_eq!(streamed(&mixed, 5), engine(&mixed));
+        let copied = work_seam::close_compaction_bytes();
+        assert!(copied > 0 && copied <= 2 * mixed.len(), "copied {copied}");
+    }
+
+    #[test]
+    fn the_close_time_first_member_promotions_stay_linear() {
+        // Independent nested arrays can each contribute a dropped first
+        // element. Locating every promoted sibling's separator must walk the
+        // ascending spans once, not binary-search the whole list per mark.
+        let n = 400;
+        let text = format!("[{}", "[[] , 1] , ".repeat(n));
+        work_seam::reset();
+        assert_eq!(streamed(&text, 7), engine(&text));
+        let steps = work_seam::close_survivor_steps();
+        assert!(
+            steps > 0 && steps <= 2 * n,
+            "{steps} span inspections for {n} first-member promotions"
+        );
+    }
+
+    #[test]
+    fn no_non_ascii_char_lowercases_into_a_group_literal() {
+        // `is_group_literal` compares case-insensitively in ASCII (bounded,
+        // zero-allocation) where the previous spelling lowercased the word
+        // through Unicode. The two agree exactly as long as no non-ASCII
+        // char's full lowercase expansion contributes a letter of a
+        // spelling: then any word whose lowercase spells one of them is
+        // pure ASCII, and the ASCII compare is the same answer. Exhaustive
+        // over every scalar value.
+        const SPELLINGS: [&str; 4] = ["true", "false", "null", "none"];
+        let spelling_letters: String = SPELLINGS.concat();
+        for code in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            if c.is_ascii() {
+                continue;
+            }
+            for lowered in c.to_lowercase() {
+                assert!(
+                    !spelling_letters.contains(lowered),
+                    "U+{code:04X} lowercases to {lowered:?}, which spells a group literal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_group_literal_gate_commits_the_literal_family() {
+        for (word, literal) in [
+            ("true", true),
+            ("TRUE", true),
+            ("tRuE", true),
+            ("false", true),
+            ("FALSE", true),
+            ("null", true),
+            ("None", true),
+            ("nOnE", true),
+            ("tru", false),
+            ("trues", false),
+            ("falser", false),
+            ("", false),
+            ("  true  ", true),
+            ("tr ue", false),
+            ("\u{212a}", false),
+        ] {
+            assert_eq!(is_group_literal(word), literal, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn the_group_literal_gate_inspects_a_bounded_prefix_per_word() {
+        // A word of n letters followed by n `)`: the old spelling
+        // lowercased the whole accumulated word on every `)`, so the compares
+        // cost n^2/2 bytes. The gate is a spelling-length compare, so the
+        // whole stream's compares stay linear in the input.
+        let n = 3_000;
+        let text = format!("[{}{}]", "a".repeat(n), ")".repeat(n));
+        work_seam::reset();
+        let out = streamed(&text, 7);
+        assert_eq!(out, engine(&text));
+        let compared = work_seam::literal_bytes();
+        assert!(
+            compared > 0 && compared <= 5 * n,
+            "{compared} bytes compared for {n} `)` on one word: the literal gate \
+             re-lowercased the accumulated word instead of comparing a bounded prefix"
+        );
+    }
+
+    #[test]
+    fn the_comma_key_split_gate_scans_once_per_word() {
+        // The object-lane comma-glue split test is exact only at a `:`, and
+        // a failed `:` joins the word, so no later `:` can pass it: the scan
+        // runs once per word. Repeated `:` behind an invalid key part is the
+        // adversarial shape that rescanned the whole run per `:`.
+        let n = 3_000;
+        let text = format!("{{\"a\": 1,x.{} }}", ":".repeat(n));
+        work_seam::reset();
+        let out = streamed(&text, 5);
+        assert_eq!(streamed(&text, 1), out, "chunking changed the answer");
+        let compared = work_seam::comma_key_bytes();
+        assert!(
+            compared > 0 && compared <= text.len(),
+            "{compared} bytes scanned for {} input bytes: the comma-key gate \
+             re-scanned the word on every `:`",
+            text.len()
+        );
+        // The split itself still fires where the engine's bare-key branch
+        // admits it, and stays put where it does not.
+        for doc in [
+            r#"{"a": 1,7Z: 8}"#,
+            r#"{Z7:8,7Z:8"#,
+            r#"{"a": 1,x.::1}"#,
+            r#"{"a": 1, , 2}"#,
+        ] {
+            assert_eq!(streamed(doc, 1), engine(doc), "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn the_special_float_guard_folds_each_char_once() {
+        // The `-Infinity` guard used to re-scan the whole run
+        // (`text.strip_prefix('-')…all(...)`) on every alphabetic char:
+        // quadratic on a long alphabetic prefix. The folded `alpha_run`
+        // classifies each char once.
+        let n = 3_000;
+        let text = format!("-{}", "a".repeat(n));
+        work_seam::reset();
+        let out = streamed(&text, 7);
+        assert_eq!(out, engine(&text));
+        let compared = work_seam::alpha_run_chars();
+        assert!(
+            compared > 0 && compared <= text.chars().count(),
+            "{compared} chars inspected for {} input chars: the special-float \
+             guard re-scanned the run per char",
+            text.chars().count()
+        );
+        // The spellings the folded flag has to keep alive.
+        for doc in [
+            "-Infinity",
+            "-infinity",
+            "-Infinityx",
+            "-abc",
+            "-_a",
+            "12abc",
+        ] {
+            assert_eq!(streamed(doc, 1), engine(doc), "{doc:?}");
+        }
     }
 
     #[test]
