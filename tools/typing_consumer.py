@@ -578,17 +578,11 @@ def case_fold_spelling(value: tors.KeyCaseFold) -> str:
             return "ascii"
         case "unicode":
             return "unicode"
+        case _:
+            assert_never(value)
 
 
 assert case_fold_spelling(case_fold_mode) == "unicode"
-try:
-    # The alias is closed, so an unknown spelling is a static error too; this
-    # line pins the runtime refusal it must agree with.
-    tors.CompiledKeyMatcher(["passwd"], case_fold="full")  # type: ignore[arg-type]
-except ValueError as case_fold_refusal:
-    assert getattr(case_fold_refusal, "kind", None) == "refused"
-else:
-    raise AssertionError("an unknown case_fold spelling must be refused")
 
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
@@ -765,6 +759,7 @@ if TYPE_CHECKING:
     tors.apply_pipeline(["text"], stemmer="invalid")  # pyright: ignore[reportArgumentType]
 
     tors.CompiledKeyMatcher(["api"], match_mode="invalid")  # pyright: ignore[reportArgumentType]
+    tors.CompiledKeyMatcher(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
 

@@ -572,14 +572,14 @@ from reference import (
 
 # The timing lane: almost every test in this module is a measurement cell
 # (worst heartbeat-gap bands over multi-MiB corpora), slow and load-sensitive,
-# so CI's matrix legs deselect it (`-m "not timing"`) and one dedicated step
-# on the 3.12 leg runs it (`-m timing`): the GIL contracts still gate every
-# push, once, instead of being paid on every matrix leg. The one cell that is
-# not a wall-clock band is the GIL-ownership probe for `CompiledKeyMatcher`
-# compilation, whose few-millisecond build sits below the heartbeat floor; it
-# rides this lane because a host that never schedules the probe thread would
-# misread the release. Locally a bare ``pytest`` (and ``make test``) run
-# everything, marker or not.
+# so CI's matrix legs deselect it (`-m "not timing and not sweep"`) and the
+# dedicated `test-heavy` job runs it (`-m timing`): the GIL contracts still
+# gate every push, once, instead of being paid on every matrix leg. The one
+# cell that is not a wall-clock band is the GIL-ownership probe for
+# `CompiledKeyMatcher` compilation, whose few-millisecond build sits below the
+# heartbeat floor; it rides this lane because a host that never schedules the
+# probe thread would misread the release. Locally a bare ``pytest`` (and
+# ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 
 _PING_S = 0.01
