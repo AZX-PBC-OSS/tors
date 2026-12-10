@@ -32,12 +32,11 @@ All hostility here is pure Python: cheap, bounded, in-process.
 from __future__ import annotations
 
 import json
-import time
 from typing import Any
 
 import pytest
 
-from loop_harness import assert_bounded
+from loop_harness import assert_bounded, min_thread_cpu_ms
 from tors import repair_json, repair_json_diagnostics, repair_json_loads
 
 # The union schema the branch-aliasing gate is about: the string branch's
@@ -265,8 +264,8 @@ class TestWideSchemaPropertyLookups:
         n= 4_000    12 ms  (empty-doc same size: 9.5 ms)
 
     The pre-fix per-key work is isolated by the LOAD-FAIR ratio the
-    chunking scaling cell established (each size's matching-document wall
-    divided by that same process's empty-document wall — the shared
+    chunking scaling cell established (each size's matching-document cost
+    divided by that same process's empty-document cost — the shared
     schema-preparation cost inflates both sides together, so the ratio
     carries only the per-key work): flat ~1.1-1.3x after (8k vs 32k),
     growing ~2.7x -> ~30x before over the same sizes — ~4.5x per
@@ -277,22 +276,14 @@ class TestWideSchemaPropertyLookups:
     jsonschema crate's validator compile over the wide schema plus the
     draft-normalization pass, paid even by the empty document; that
     floor is what the second cell pins, so a dep bump that regresses it
-    is a reviewed event too. All cells are ratio-shaped (never absolute
-    times) and min-of-N after warmup."""
-
-    @staticmethod
-    def _min_wall_ms(fn, /, *args, samples: int = 5, **kwargs) -> float:
-        """Min-of-N wall milliseconds after one warmup call (extension
-        init, allocator, cache): the fastest of several draws approximates
-        the uncontended cost, the same measurement discipline the repo's
-        other wall cells apply."""
-        fn(*args, **kwargs)
-        best = float("inf")
-        for _ in range(samples):
-            started = time.perf_counter()
-            fn(*args, **kwargs)
-            best = min(best, time.perf_counter() - started)
-        return best * 1000
+    is a reviewed event too. Both cells are ratio-shaped (never absolute
+    times) and measured in the calling thread's CPU time
+    (``loop_harness.min_thread_cpu_ms``): schema preparation and the
+    per-key walk are single-threaded CPU work, and separately measured
+    walls on a saturated runner inflate one side at a time (at load ~106
+    the 32k factor read 5.81x against the 2.5x gate, and 0.97-3.01x across
+    consecutive windows of the same code), where the CPU readings hold
+    ~1.2-1.3x."""
 
     @staticmethod
     def _repro(n: int, *, empty: bool) -> None:
@@ -306,9 +297,9 @@ class TestWideSchemaPropertyLookups:
         repair_json(doc, schema=schema)
 
     @pytest.mark.timing
-    def test_matching_document_walls_stay_load_fair_across_sizes(self) -> None:
+    def test_matching_document_costs_stay_load_fair_across_sizes(self) -> None:
         """The scaling curve, load-fair: normalize each size's
-        matching-document wall by that same process's empty-document wall
+        matching-document cost by that same process's empty-document cost
         (both pay the identical schema-preparation floor), then require
         the factor to stay small and flat as the input quadruples.
         Post-fix the factor is ~1.1-1.3x at both sizes (flatness growth
@@ -318,16 +309,19 @@ class TestWideSchemaPropertyLookups:
         (measured ~2.7x at 2.5k -> ~30.7x at 40k, ~4.5x/doubling,
         red-proofed through this API before the fix): any pass that goes
         back to consulting the schema properties (or the document keys)
-        by linear scan per key trips this."""
-        walls = {
+        by linear scan per key trips this. Measured in the calling thread's
+        CPU time, so a co-tenant stall cannot move one side of the factor."""
+        cpu_ms = {
             empty: {
-                n: self._min_wall_ms(self._repro, n, empty=empty)
+                n: min_thread_cpu_ms(
+                    lambda n=n, empty=empty: self._repro(n, empty=empty)
+                )
                 for n in (8_000, 32_000)
             }
             for empty in (False, True)
         }
-        factor_small = walls[False][8_000] / walls[True][8_000]
-        factor_big = walls[False][32_000] / walls[True][32_000]
+        factor_small = cpu_ms[False][8_000] / cpu_ms[True][8_000]
+        factor_big = cpu_ms[False][32_000] / cpu_ms[True][32_000]
         assert factor_big < 2.5, (
             f"matching-doc factor {factor_big:.2f}x at 32k (band ~1.1-1.3x): "
             "the per-key work grew superlinear in the schema/document size"
@@ -346,13 +340,19 @@ class TestWideSchemaPropertyLookups:
         ~3x/doubling (9x across the 4x cell; measured ~6.6x) so a dep
         bump or a preparation change that relapses it toward quadratic
         (16x) is caught, with the honest caveat in the class docs: this
-        is the residual, not the fix."""
-        small = self._min_wall_ms(self._repro, 8_000, empty=True)
-        big = self._min_wall_ms(self._repro, 32_000, empty=True)
-        assert big < 9.0 * small, (
-            f"empty-doc floor grew {small:.1f}ms -> {big:.1f}ms over 4x the schema "
-            f"(~{(big / small) ** 0.5:.1f}x/doubling; band ~2.1-2.7x): the schema "
-            "preparation went quadratic"
+        is the residual, not the fix.
+
+        Measured in the calling thread's CPU time (the class docs carry the
+        saturation evidence): the floor reads ~15.5ms -> ~79ms of CPU over
+        the 4x schema (~5.1x, stable at any load), where separately measured
+        walls read 15.2ms -> 226ms (14.9x against this 9x gate) on a
+        saturated runner with no code change."""
+        small_ms = min_thread_cpu_ms(lambda: self._repro(8_000, empty=True))
+        big_ms = min_thread_cpu_ms(lambda: self._repro(32_000, empty=True))
+        assert big_ms < 9.0 * small_ms, (
+            f"empty-doc floor grew {small_ms:.1f}ms -> {big_ms:.1f}ms of CPU over "
+            f"4x the schema (~{(big_ms / small_ms) ** 0.5:.1f}x/doubling; band "
+            "~2.1-2.7x): the schema preparation went quadratic"
         )
 
     def test_wide_schema_unknown_keys_and_remaps_work_without_deadline(self) -> None:

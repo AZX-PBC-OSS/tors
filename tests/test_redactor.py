@@ -1193,8 +1193,9 @@ def test_builtin_pg_detail_lines_matches_the_sequential_builtin_chain(text: str)
 
 def test_direct_builder_closed_value_annotations_match_the_public_contract() -> None:
     assert get_type_hints(tors.Rule.context)["redact_target"] == Literal["value", "full"]
-    assert get_type_hints(tors.Rule.kv)["key_match"] == Literal["exact", "segment", "substring"]
+    assert get_type_hints(tors.Rule.kv)["key_match"] == tors.RedactorMatchMode
     parameters = inspect.signature(tors.Rule.kv).parameters
+    assert parameters["key_match"].default == "exact"
     assert parameters["anchors"].default == ("query", "conninfo")
     assert parameters["quote_modes"].default == ("single", "double", "unquoted")
 

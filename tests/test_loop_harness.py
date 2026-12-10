@@ -14,6 +14,9 @@ disarm the cells that lean on it.
 - ``first_clean`` red side: a check that never passes fails with every
   sample's detail; a check that passes on a later sample returns that
   sample's result (the retry discipline itself).
+- ``min_thread_cpu_ms``: descheduled wall time must not move the reading,
+  while four times the on-CPU work must, so the primitive cannot silently
+  degrade into a wall measurement.
 - The all-samples-dirty verdict's starvation discriminator
   (``_gap_was_starved``, the 2026-10 CI flake class): a window the loop
   thread spent runnable-but-unrun (runner starvation) is excused; a window
@@ -38,12 +41,31 @@ from loop_harness import (
     assert_bounded,
     assert_heartbeat_clean,
     first_clean,
+    first_clean_ratio,
     gap_and_wall,
+    min_thread_cpu_ms,
+    min_wall_pair_ms,
 )
 
 
+class _FakeClock:
+    """The harness's measurement boundary, doubled: the ops under test
+    advance ``now``, so the timing arithmetic is verified without sleeps or
+    runner load."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.cpu = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def thread_time(self) -> float:
+        return self.cpu
+
+
 @pytest.mark.timing
-def test_heartbeat_harness_fails_a_gil_held_pass() -> None:
+def test_heartbeat_measurement_sees_a_gil_held_pass() -> None:
     """Red side: a pure-Python CPU loop in a thread holds the GIL; the
     heartbeat must see it (measured: worst gap ~= the whole wall, ratio
     ~1.0, every sample -- the loop thread cannot tick while the C call
@@ -61,16 +83,19 @@ def test_heartbeat_harness_fails_a_gil_held_pass() -> None:
     def gil_held_c_call() -> str:
         return re.sub("x", "y", "x" * 30_000_000)
 
-    observed = [
-        gap_and_wall(lambda: asyncio.to_thread(gil_held_c_call)) for _ in range(2)
-    ]
-    for worst, wall, *_ in observed:
+    def measure() -> tuple[float, float, float, float, float]:
+        return gap_and_wall(lambda: asyncio.to_thread(gil_held_c_call))
+
+    def check(sample: tuple[float, float, float, float, float]) -> None:
+        worst, wall, *_ = sample
         assert wall > 0 and worst / wall >= 0.9, (
             f"the GIL-held red side measured a tick during the hold "
             f"({worst * 1000:.0f}ms of a {wall * 1000:.0f}ms wall): the "
             "measurement cannot see a held GIL, so every verdict built on "
             "it is blind (tests/loop_harness.py)"
         )
+
+    first_clean(measure, check, samples=3, label="the GIL-held measurement")
 
 
 @pytest.mark.timing
@@ -168,7 +193,7 @@ def test_heartbeat_verdict_excuses_a_starved_block_and_keeps_the_gil_teeth() -> 
     the advisory wall pin it is, because the ratio against the operation's
     own wall held.
 
-    red (the teeth): kept by ``test_heartbeat_harness_fails_a_gil_held_pass``
+    red (the teeth): kept by ``test_heartbeat_measurement_sees_a_gil_held_pass``
     above -- a GIL-held ``re.sub`` burns the process CPU through the very
     window whose ticks went missing while the loop thread never ran
     runnable, the combination only a GIL hold produces, and no amount of
@@ -228,3 +253,180 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
     monkeypatch.setattr(loop_harness, "gap_and_wall", fake_control_free)
     with pytest.raises(AssertionError, match="missed the heartbeat budgets"):
         assert_heartbeat_clean(lambda: None, samples=3)
+
+
+def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypatch) -> None:
+    """``min_thread_cpu_ms`` reads the thread clock, not the wall clock:
+    time descheduled advances only the wall, while four times the on-CPU work
+    advances the result fourfold. The doubled clock makes that contract
+    independent of cold-draw CPU frequency and runner load."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+
+    def burn() -> None:
+        clock.cpu += 0.002
+
+    def descheduled() -> None:
+        burn()
+        clock.now += 0.05
+
+    alone_ms = min_thread_cpu_ms(burn, samples=1, warmup=0)
+    quad_ms = min_thread_cpu_ms(
+        lambda: [burn() for _ in range(4)], samples=1, warmup=0
+    )
+    descheduled_ms = min_thread_cpu_ms(descheduled, samples=1, warmup=0)
+
+    assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
+
+
+def test_pair_wall_repeats_the_short_side_to_the_long_side_span(monkeypatch) -> None:
+    """The equal-span contract, pinned on a doubled clock (the harness's
+    measurement boundary): the short side runs ``long/short`` times per
+    sample and the returned small wall is its per-call average, so a
+    caller's growth ratio is the ops' cost ratio rather than the repeat
+    count times it — and an equal-span pair cannot be skewed by the two
+    sides covering different walls."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.now += 0.002
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.now += 0.008
+
+    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((2.0, 8.0))
+    # One warmup draw + two calibration draws per side, then 2 samples x 4 repeats.
+    assert calls["small"] == 11, calls["small"]
+    assert calls["large"] == 5, calls["large"]
+
+
+def test_pair_wall_repeats_the_second_side_when_it_is_shorter(monkeypatch) -> None:
+    """Equal-span measurement does not depend on argument order: when the
+    second operation is faster, it is the one repeated to the first one's
+    span, while both returned walls remain per-call costs."""
+    clock = _FakeClock()
+    monkeypatch.setattr(loop_harness, "time", clock)
+    calls = {"small": 0, "large": 0}
+
+    def small() -> None:
+        calls["small"] += 1
+        clock.now += 0.008
+
+    def large() -> None:
+        calls["large"] += 1
+        clock.now += 0.002
+
+    small_ms, large_ms = min_wall_pair_ms(small, large, samples=2)
+
+    assert (small_ms, large_ms) == pytest.approx((8.0, 2.0))
+    assert calls["small"] == 5, calls["small"]
+    # One warmup draw + two calibration draws, then 2 samples x 4 repeats.
+    assert calls["large"] == 11, calls["large"]
+
+
+def test_ratio_cell_keeps_its_teeth_on_a_stable_dirty_measurement() -> None:
+    """The unjudgeable-runner verdict's red side: a measurement whose own
+    draws agree (a stable superlinear shape) must raise, never be excused."""
+    stable = iter([10.0, 40.0, 10.4, 41.0, 9.8, 39.0])
+
+    def measure() -> list[float]:
+        return [next(stable), next(stable)]
+
+    def check(walls: list[float]) -> None:
+        assert walls[1] < 3.0 * walls[0], walls
+
+    with pytest.raises(AssertionError, match="dirty in every one of 3 samples"):
+        first_clean_ratio(measure, check, samples=3, label="the stable dirty cell")
+
+
+def test_ratio_cell_does_not_let_an_unstable_pair_hide_a_stable_regression() -> None:
+    """Each independent pair keeps its own red side: a stable superlinear
+    pair must still raise when a different pair's runner noise is severe
+    enough to excuse that pair."""
+    measurements = iter(
+        [
+            [10.0, 40.0, 3.0, 30.0],
+            [10.0, 40.0, 13.0, 33.0],
+            [10.0, 40.0, 12.0, 31.0],
+        ]
+    )
+
+    def check(walls: list[float]) -> None:
+        small, large = walls
+        assert large < 3.0 * small, walls
+
+    with pytest.raises(AssertionError, match="dirty in every one of 3 samples"):
+        first_clean_ratio(
+            lambda: next(measurements),
+            check,
+            samples=3,
+            label="the mixed stability cell",
+        )
+
+
+def test_ratio_cell_can_excuse_an_unstable_pair_beside_a_clean_pair(recwarn) -> None:
+    """A clean pair does not block the visible runner verdict for an
+    independent pair whose own draws swing past the judging spread."""
+    measurements = iter(
+        [
+            [10.0, 10.0, 3.0, 30.0],
+            [10.0, 10.0, 13.0, 33.0],
+            [10.0, 10.0, 12.0, 31.0],
+        ]
+    )
+
+    def check(walls: list[float]) -> None:
+        small, large = walls
+        assert large < 2.0 * small, walls
+
+    first_clean_ratio(
+        lambda: next(measurements),
+        check,
+        samples=3,
+        label="the partly unjudgeable cell",
+    )
+
+    messages = [str(warning.message) for warning in recwarn]
+    assert len(messages) == 1, messages
+    assert "4.3x on side 2" in messages[0]
+
+
+def test_ratio_cell_rejects_a_nested_measurement_with_a_naming_error() -> None:
+    """A measure that hands the cell pairs of numbers instead of one draw per
+    side would otherwise die inside the disagreement verdict (tuple-vs-float).
+    Reject it at the measurement boundary with an error that names the
+    flattening, before judging or excusing anything."""
+
+    def measure() -> list[tuple[float, float]]:
+        return [(10.0, 50.0)]
+
+    with pytest.raises(TypeError, match="every measured draw must be a number"):
+        first_clean_ratio(measure, lambda _walls: None, samples=1, label="the nested cell")
+
+
+def test_ratio_cell_excuses_a_measurement_the_runner_cannot_judge(recwarn) -> None:
+    """The green side of the same verdict: when one side's OWN draws swing
+    by more than the judging spread across the samples, the ratio compares
+    two process states rather than two sizes, so the cell is excused with a
+    visible warning instead of failing a diff with no code change. The
+    record carries the caller's measurement unit."""
+    swinging = iter([3.0, 30.0, 13.0, 33.0, 12.0, 31.0])
+
+    def measure() -> list[float]:
+        return [next(swinging), next(swinging)]
+
+    def check(walls: list[float]) -> None:
+        assert walls[1] < 2.0 * walls[0], walls
+
+    first_clean_ratio(measure, check, samples=3, label="the swinging cell", unit="us")
+
+    messages = [str(warning.message) for warning in recwarn]
+    assert len(messages) == 1, messages
+    assert "cannot judge a wall ratio" in messages[0]
+    assert "4.3x on side 0 (3.0-13.0us)" in messages[0]

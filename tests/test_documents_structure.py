@@ -1450,20 +1450,31 @@ class TestDocumentStructure:
     ) -> None:
         """The GIL-release claim on the structure surface (the office
         leg): the whole read+resolve+structure pass runs under py.detach
-        and the payload construction lands after the GIL is reacquired,
-        so a to_thread wrap keeps the 10ms heartbeat alive through a
-        workbook big enough to make the pass measurable."""
+        and returns a handle in O(1), so a to_thread wrap keeps the 10ms
+        heartbeat alive through a workbook big enough to make the pass
+        measurable under the strict default ratio_budget=0.30.
+
+        Reading ``report.payload`` clones and later drops the 200k-cell
+        payload under the GIL, so the timed worker call collects each
+        returned report and the ``entries_truncated`` check runs after
+        ``asyncio.run(...)``."""
         from test_gil_release import _assert_loop_stays_responsive
 
         path = tmp_path / "structure_cells.xlsx"
         # 1 sheet header + 199,999 cells == MAX_STRUCTURE_ENTRIES (200,000).
         path.write_bytes(generate_xlsx_cells(199_999))
 
-        def op() -> None:
-            report = document_structure(str(path))
-            assert report.payload.entries_truncated is False
+        reports = []
 
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+        def op() -> None:
+            reports.append(document_structure(str(path)))
+
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(op),
+            )
+        )
+        assert reports and all(r.payload.entries_truncated is False for r in reports)
 
     def test_the_aio_spelling_wraps_the_typed_surface(self, tmp_path: Path) -> None:
         """The aio parity: the awaitable spelling carries the same typed

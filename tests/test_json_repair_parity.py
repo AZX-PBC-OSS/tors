@@ -722,7 +722,7 @@ class TestLoneSurrogateEscapeDivergence:
         # The diagnostics spelling is the loads spelling on every shape and
         # lane — the full 16x2 matrix — AND the oracle split is pinned here,
         # not just tors↔tors internal consistency: tors value != oracle
-        # loads on every shape. Diagnostics stay empty on this arm (P1
+        # loads on every shape. Diagnostics stay empty on this arm (the
         # telescope note: distinct lone halves collapse to one U+FFFD with
         # no diagnostic emitted — documented at call time).
         kwargs: dict[str, Any] = {} if lane == "default" else {"skip_json_loads": True}
@@ -732,9 +732,9 @@ class TestLoneSurrogateEscapeDivergence:
         assert diags == []
 
     def test_fffd_telescope_collapses_distinct_halves_with_empty_diagnostics(self) -> None:
-        # P1 pre-existing telescope pin: distinct lone halves collapse to
-        # one U+FFFD spelling with empty diagnostics — information loss
-        # documented at call time (no surrogate-arm diagnostic exists).
+        # Telescope pin: distinct lone halves collapse to one U+FFFD spelling
+        # with empty diagnostics — information loss documented at call time
+        # (no surrogate-arm diagnostic exists).
         assert tors.repair_json('["\\ud800"]', skip_json_loads=True) == '["\\ufffd"]'
         assert tors.repair_json('["\\udc00"]', skip_json_loads=True) == '["\\ufffd"]'
         assert tors.repair_json_loads('["\\ud800"]', skip_json_loads=True) == ["\ufffd"]
@@ -746,7 +746,7 @@ class TestLoneSurrogateEscapeDivergence:
 
     @pytest.mark.parametrize("lane", ["default", "skip_json_loads"])
     def test_schema_pattern_enum_flip_on_fffd(self, lane: str) -> None:
-        # P3 pin: a schema constraining the FFFD spelling flips validation
+        # A schema constraining the FFFD spelling flips validation
         # against the oracle, because the repaired VALUE differs. Tors holds
         # U+FFFD so pattern "^\\ufffd$" / enum ["\ufffd"] pass; the oracle
         # holds the raw surrogate so both raise ValueError.

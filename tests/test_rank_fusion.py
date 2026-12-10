@@ -38,7 +38,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean
+from loop_harness import first_clean_ratio, min_wall_pair_ms
 from tors import mrr, ndcg_at_k, precision_at_k, rank_fuse, recall_at_k
 
 # Ids: arbitrary hashable text, CJK/emoji included (the fusion and the
@@ -1438,94 +1438,128 @@ class TestAioTwins:
 # ---------------------------------------------------------------------------
 
 
-def _min_wall_ms(fn, samples: int = 5) -> float:
-    fn()
-    best = float("inf")
-    for _ in range(samples):
-        started = time.monotonic()
-        fn()
-        best = min(best, time.monotonic() - started)
-    return best * 1e3
+class _Collide:
+    """An id that hashes to 0 but compares unequal: every one of them lands in
+    CPython's own dict's linear-probe chain, which is the interpreter's
+    quadratic the hostile-id pin rides on."""
+
+    __slots__ = ("i",)
+
+    def __init__(self, i: int) -> None:
+        self.i = i
+
+    def __hash__(self) -> int:
+        return 0
+
+    def __eq__(self, o: object) -> bool:
+        return isinstance(o, _Collide) and o.i == self.i
+
+
+# The hostile-id pin's bound: tors's walk may cost a multiple of the
+# interpreter's own dict over the same ids (it does more per id: a dict get,
+# the score extraction and the output tuple), but not a large one. Measured
+# band on a quiet box: 1.93-2.01x at n=600 and n=1200 under the equal-span
+# measurement, so 6.0 leaves ~3x headroom while convicting a walk that has
+# grown a per-id factor of its own.
+_HOSTILE_ID_WALK_BOUND = 6.0
+
+
+def _assert_hostile_id_walk_within_bound(dict_ms: float, tors_ms: float) -> None:
+    assert tors_ms < _HOSTILE_ID_WALK_BOUND * dict_ms, (
+        f"rank_fuse {tors_ms:.1f}ms vs the interpreter dict's "
+        f"{dict_ms:.1f}ms: the walk is worse than the dict it rides on"
+    )
+
+
+def _hostile_id_pair(n: int) -> tuple[float, float]:
+    """tors's walk and the interpreter's own dict over the same n hostile ids,
+    both measured over the SAME wall (the cheaper dict side repeated to
+    tors's span). A separately measured pair is duration-asymmetric: a
+    co-tenant stall on tors's longer draws read 8.35x (253.8ms vs the dict's
+    clean 30.4ms), against the steady ~2.0x band this shape holds when both
+    sides carry the same exposure (measured quiet: 7.0ms -> 14.0ms at n=600,
+    28.3ms -> 55.9ms at n=1200)."""
+    ids = [_Collide(i) for i in range(n)]
+    rows = [[collide] for collide in ids]
+    return min_wall_pair_ms(
+        lambda: dict.fromkeys(ids),
+        lambda: rank_fuse(rows),
+    )
 
 
 class TestPerfCliffs:
     @pytest.mark.timing
     def test_many_tiny_lists_scale_like_one_big_list(self) -> None:
-        # The two axis extremes at equal total entries: 10k lists x 1
-        # doc (per-list overhead + output marshalling dominate) vs 1
-        # list x 10k docs (pure walk). Each must stay inside the 3.0x
-        # per-doubling gate at a 4x input. Load robustness
-        # (tests/loop_harness.py): a real superlinear regression holds
-        # the ratio in every measurement window (the ratio is
-        # load-independent), so the cell passes on the first clean
-        # window over up to 3; one asymmetrically-preempted window on a
-        # shared runner (the small side keeps its clean floor while the
-        # large side's draws all hit bursts) no longer fails the cell.
-        shapes = (
+        # The two axis extremes at equal total entries: 100k lists x 1 doc
+        # (per-list overhead) vs 1 list x 100k docs (pure walk) vs 100 lists
+        # x 1k docs (between), each quadrupled to 400k entries: rank_fuse's
+        # cost per doc is the same linear class in every shape. Measured
+        # walk band (corpora built once, outside the timer, equal-span
+        # pairs): 5.18/4.97/4.33x against the 9.0x gate.
+        #
+        # The corpora are built ONCE, OUTSIDE the timer. The cell used to
+        # time the builder itself (`[[f"d{i}"] for i in range(n)]`), which
+        # pins CPython's allocator rather than tors's walk: in a process
+        # holding a large heap (the full suite, or a co-tenant's memory
+        # pressure) the 400k-list build read 121ms against its clean ~52ms
+        # while the 100k build did not move -- a 12x "superlinear" reading
+        # with no code change (the input-building seam
+        # ``tests/test_scaling_pins.py::_assert_linear_sweep`` documents). Load
+        # robustness (tests/loop_harness.py): equal-span sides plus
+        # ``first_clean_ratio`` over up to 3 windows.
+        builders = (
             lambda n: [[f"d{i}"] for i in range(n)],
             lambda n: [[f"d{i}" for i in range(n)]],
             lambda n: [[f"d{(j * 13 + i) % n}" for i in range(n // 100)] for j in range(100)],
         )
+        corpora = {n: [build(n) for build in builders] for n in (100_000, 400_000)}
 
-        def measure() -> list[tuple[float, float]]:
-            # 100k -> 400k: the small cell's old 25k floor (~1.5-3.5ms)
-            # is sub-scheduler-slice and kept its clean window under
-            # co-tenant load while the large side's draws all hit bursts
-            # (the ratio read 9.18x against the 9.0x gate -- the
-            # test_chunk_text_overlap_scaling.py sub-slice skew, whose
-            # fix is the sizes themselves); both sides now time
-            # multi-slice floors (measured quiet: 10.9/8.6/7.8ms ->
-            # 65.4/23.6/32.1ms, ratios 2.7-6.0x) that inflate together.
-            return [
-                (
-                    _min_wall_ms(lambda s=shape: s(100_000)),
-                    _min_wall_ms(lambda s=shape: s(400_000)),
+        def measure() -> list[float]:
+            walls: list[float] = []
+            for small, large in zip(
+                corpora[100_000], corpora[400_000], strict=True
+            ):
+                small_ms, large_ms = min_wall_pair_ms(
+                    lambda small=small: rank_fuse(small),
+                    lambda large=large: rank_fuse(large),
                 )
-                for shape in shapes
-            ]
+                walls.extend([small_ms, large_ms])
+            return walls
 
-        def check(walls: list[tuple[float, float]]) -> None:
-            for small, large in walls:
-                assert large < 9.0 * small, (
-                    f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
-                    "superlinear in the shape's axis"
-                )
+        def check(walls: list[float]) -> None:
+            small, large = walls
+            assert large < 9.0 * small, (
+                f"{large:.2f}ms for 4x {small:.2f}ms ({large / small:.2f}x): "
+                "superlinear in the shape's axis"
+            )
 
-        first_clean(measure, check, samples=3, label="the many-tiny-lists scaling pin")
+        first_clean_ratio(measure, check, samples=3, label="the many-tiny-lists scaling pin")
 
     @pytest.mark.timing
     def test_constant_hash_hostile_ids_are_no_worse_than_the_interpreters_dict(
         self,
     ) -> None:
-        # ids that all hash to 0 (but compare unequal) degrade CPython's
-        # own dict to linear-probe scans; the interpreter's quadratic,
-        # not tors's (pure-Python dict.fromkeys reproduces it). The pin:
-        # tors's walk must not be MULTIPLECTIVELY worse than the
+        # The pin: tors's walk must not be MULTIPLICATIVELY worse than the
         # interpreter's own dict on the same hostile ids.
-        class Collide:
-            __slots__ = ("i",)
+        def measure() -> list[float]:
+            walls: list[float] = []
+            for n in (600, 1200):
+                walls.extend(_hostile_id_pair(n))
+            return walls
 
-            def __init__(self, i: int) -> None:
-                self.i = i
+        def check(walls: list[float]) -> None:
+            dict_ms, tors_ms = walls
+            _assert_hostile_id_walk_within_bound(dict_ms, tors_ms)
 
-            def __hash__(self) -> int:
-                return 0
+        first_clean_ratio(
+            measure, check, samples=3, label="the hostile-id walk pin"
+        )
 
-            def __eq__(self, o: object) -> bool:
-                return isinstance(o, Collide) and o.i == self.i
-
-        def build(n: int) -> list:
-            return [[Collide(i)] for i in range(n)]
-
-        for n in (600, 1200):
-            ids = [row[0] for row in build(n)]
-            tors_ms = _min_wall_ms(lambda b=build, m=n: rank_fuse(b(m)), samples=2)
-            dict_ms = _min_wall_ms(lambda i=ids: dict.fromkeys(i), samples=2)
-            assert tors_ms < 6.0 * dict_ms, (
-                f"rank_fuse {tors_ms:.1f}ms vs the interpreter dict's "
-                f"{dict_ms:.1f}ms at n={n}: the walk is worse than the "
-                "dict it rides on"
-            )
+    def test_the_hostile_id_pin_convicts_a_multiplied_walk(self) -> None:
+        """The strict 6x bound convicts a multiplied walk; the sibling cell
+        covers the real hostile-id walk at both sizes."""
+        with pytest.raises(AssertionError, match="worse than the dict"):
+            _assert_hostile_id_walk_within_bound(1.0, _HOSTILE_ID_WALK_BOUND)
 
 
 _IDS = st.text(min_size=1, max_size=8)

@@ -58,11 +58,10 @@ Decisions pinned here (from the spec, unchanged by the retarget):
   output).
 - The raised class is the real ``binascii.Error``, constructed via pyo3's
   ``PyErr::from_value`` on the class imported from the ``binascii`` module at
-  raise time (pyo3 0.29 has no ``PyBinasciiError`` (``binascii.Error`` is a
+  raise time (pyo3 has no ``PyBinasciiError`` (``binascii.Error`` is a
   module-level C exception outside the ``PyExc_*`` table), but any exception
-  class is constructible through ``PyErr``; verified in pyo3 0.29.2's
-  ``src/err/mod.rs``). So ``except binascii.Error`` and ``except ValueError``
-  both catch it, and ``type(exc) is binascii.Error``.
+  class is constructible through ``PyErr``). So ``except binascii.Error`` and
+  ``except ValueError`` both catch it, and ``type(exc) is binascii.Error``.
 - The argument must be exactly ``str`` (``bytes`` / ``bytearray`` /
   ``memoryview`` → ``TypeError``): the signature's contract. stdlib also
   accepts bytes-likes; callers holding bytes already have the stdlib spelling

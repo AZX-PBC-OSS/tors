@@ -713,9 +713,9 @@ def _min_wall_ms(n: int, *, samples: int = 3) -> float:
     text and the replacement map built before the clock starts so only
     the splice itself is timed. The minimum of several draws is the
     uncontended cost, so a scheduling hiccup in one draw cannot fail the
-    ratio gate below; the same discipline the repo's other ratio cells
-    apply (tests/test_chunk_text_overlap_scaling.py's min-of-5,
-    tests/test_grounded_performance.py's min-of-5)."""
+    ratio gate below; the same min-of-N discipline tests/loop_harness.py's
+    min_wall_ms carries (test_grounded_performance.py's ratio cells apply
+    it too)."""
     text = "a" * n
     replacements = {"a": "x" * n}
     replace_many_masked(text, replacements, "*")

@@ -100,7 +100,9 @@ import base64
 import hashlib
 import hmac
 import html
+import itertools
 import json
+import math
 import re
 import secrets
 import string
@@ -111,7 +113,7 @@ from collections.abc import Callable
 import pytest
 
 import tors
-from loop_harness import first_clean
+from loop_harness import first_clean, first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
 from reference import (
     contacts,
     content_object,
@@ -186,6 +188,41 @@ def _samples_for(size_bytes: int) -> int:
     return _FAST_CELL_SAMPLES if size_bytes < _FAST_CELL_MAX else _SAMPLES
 
 
+def _beats_reference(
+    measure: Callable[[], tuple[float, float]],
+    *,
+    label: str,
+    claim: str,
+    margin: float = _MARGIN,
+) -> None:
+    """The comparative wall pin's judged verdict: ``measure`` returns this
+    window's ``(native_ms, other_ms)`` and the native side must stay under
+    ``margin`` x the other side.
+
+    Judged over up to 3 windows, pass-on-first-clean
+    (``loop_harness.first_clean_ratio``): a saturated runner cannot judge a
+    competitiveness ratio at all, because the native pass and the reference
+    pipeline lose their CPU share at different rates. Measured on a
+    4x-oversubscribed box (24 spinner processes, load ~50) at the 12 MiB
+    decomposed leg: consecutive windows of the same shape read 1.31 (3
+    draws per side), 1.03 (5), 0.56 (7) -- against its 0.45-0.67 clean band
+    -- so one window's min-of-N says nothing there. The window set as a
+    whole does: under that load a side's own draws swing far past the
+    judging spread, which is the doctrine's unjudgeable-runner verdict (a
+    visible warning, never a silent pass). A STABLE regression -- the native
+    pass losing its advantage for real -- keeps its spread small and still
+    fails every sample."""
+
+    def check(walls: tuple[float, float]) -> None:
+        tors_ms, other_ms = walls
+        assert tors_ms < margin * other_ms, (
+            f"{label}: tors {tors_ms:.1f}ms vs {other_ms:.1f}ms "
+            f"(ratio {tors_ms / other_ms:.2f}): {claim}"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label=label)
+
+
 def _stdlib_b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
@@ -214,12 +251,17 @@ def test_finalize_beats_the_reference_pipeline_on_the_same_corpus(
 ) -> None:
     corpus = {"prose": prose, "decomposed": decomposed, "crlf": crlf}[corpus_kind](size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.finalize, corpus, samples=samples)
-    ref_ms = _min_wall_ms(reference_finalize, corpus, samples=samples)
-    assert tors_ms < _MARGIN * ref_ms, (
-        f"{corpus_kind} {size_bytes // _MIB}MiB: tors {tors_ms:.1f}ms vs "
-        f"reference {ref_ms:.1f}ms (ratio {tors_ms / ref_ms:.2f}): the native pass lost "
-        "more than the tolerance margin to the pure-Python pipeline"
+
+    def measure() -> tuple[float, float]:
+        return (
+            _min_wall_ms(tors.finalize, corpus, samples=samples),
+            _min_wall_ms(reference_finalize, corpus, samples=samples),
+        )
+
+    _beats_reference(
+        measure,
+        label=f"{corpus_kind} {size_bytes // _MIB}MiB finalize vs the reference pipeline",
+        claim=("the native pass lost more than the tolerance margin to the pure-Python pipeline"),
     )
 
 
@@ -234,12 +276,17 @@ def test_b64_encode_bytes_beats_the_stdlib_expression_on_the_same_corpus(
     worst a contended prose 12 MiB cell; see the module docstring)."""
     corpus = corpus_utf8(corpus_kind, size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.b64_encode_bytes, corpus, samples=samples)
-    std_ms = _min_wall_ms(_stdlib_b64, corpus, samples=samples)
-    assert tors_ms < _MARGIN * std_ms, (
-        f"{corpus_kind} {size_bytes // _MIB}MiB: tors {tors_ms:.1f}ms vs "
-        f"stdlib {std_ms:.1f}ms (ratio {tors_ms / std_ms:.2f}): the native b64 pass "
-        "lost more than the tolerance margin to the stdlib expression"
+
+    def measure() -> tuple[float, float]:
+        return (
+            _min_wall_ms(tors.b64_encode_bytes, corpus, samples=samples),
+            _min_wall_ms(_stdlib_b64, corpus, samples=samples),
+        )
+
+    _beats_reference(
+        measure,
+        label=f"{corpus_kind} {size_bytes // _MIB}MiB b64 encode vs the stdlib expression",
+        claim=("the native b64 pass lost more than the tolerance margin to the stdlib expression"),
     )
 
 
@@ -253,13 +300,23 @@ def test_finalize_utf8_beats_the_decode_plus_reference_pipeline_on_the_same_corp
     reference finalize). Measured ratios 0.46-0.75."""
     corpus = corpus_utf8(corpus_kind, size_bytes)
     samples = _samples_for(size_bytes)
-    tors_ms = _min_wall_ms(tors.finalize_utf8, corpus, samples=samples)
-    ref_ms = _min_wall_ms(_stdlib_decode_finalize, corpus, samples=samples)
-    assert tors_ms < _MARGIN * ref_ms, (
-        f"{corpus_kind} {size_bytes // _MIB}MiB: tors {tors_ms:.1f}ms vs "
-        f"decode+reference {ref_ms:.1f}ms (ratio {tors_ms / ref_ms:.2f}): the "
-        "one-call native pass lost more than the tolerance margin to the "
-        "decode-then-finalize pipeline"
+
+    def measure() -> tuple[float, float]:
+        return (
+            _min_wall_ms(tors.finalize_utf8, corpus, samples=samples),
+            _min_wall_ms(_stdlib_decode_finalize, corpus, samples=samples),
+        )
+
+    _beats_reference(
+        measure,
+        label=(
+            f"{corpus_kind} {size_bytes // _MIB}MiB finalize_utf8 vs "
+            "the decode-then-finalize pipeline"
+        ),
+        claim=(
+            "the one-call native pass lost more than the tolerance margin to "
+            "the decode-then-finalize pipeline"
+        ),
     )
 
 
@@ -316,14 +373,25 @@ def test_html_unescape_beats_the_stdlib_on_entity_bearing_prose(
 
     Asserted with the same 0.9 margin as the other wall cells. The measured
     ratios (0.32-0.35, under the heaviest load window in these tables) leave
-    ~2.8x of headroom."""
+    ~2.8x of headroom. The two sides are measured over equal spans and judged
+    over up to 3 windows (``_beats_reference``): measured separately at load
+    ~70 the 12 MiB native side (a ~60ms call) caught a co-tenant stall its
+    ~170-400ms partner's single draw did not, reading 1.13 and failing the
+    cell with no code change."""
     corpus = entities(size_bytes)
-    tors_ms = _min_wall_ms(tors.html_unescape, corpus)
-    std_ms = _min_wall_ms(_stdlib_html_unescape, corpus)
-    assert tors_ms < _MARGIN * std_ms, (
-        f"entities {size_bytes // _MIB}MiB: tors {tors_ms:.1f}ms vs "
-        f"stdlib {std_ms:.1f}ms (ratio {tors_ms / std_ms:.2f}): the native "
-        "entity scan lost more than the tolerance margin to the regex+callback"
+    samples = _samples_for(size_bytes)
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: tors.html_unescape(corpus),
+            lambda: _stdlib_html_unescape(corpus),
+            samples=samples,
+        )
+
+    _beats_reference(
+        measure,
+        label=f"entities {size_bytes // _MIB}MiB html_unescape vs the stdlib",
+        claim="the native entity scan lost more than the tolerance margin to the regex+callback",
     )
 
 
@@ -608,33 +676,89 @@ def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int)
     )
 
 
-@pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
-@pytest.mark.parametrize("size_bytes", [1 * _MIB, 12 * _MIB], ids=["1MiB", "12MiB"])
-def test_grapheme_count_absolute_band_holds(corpus_kind: str, size_bytes: int) -> None:
-    """``tors.grapheme_count`` has no stdlib comparator (the gap is the
-    feature), so its wall cell is an absolute band, a regression ceiling
-    with generous margin, not a race. Measured on the dev box (ambient load
-    8.3, min-of-3 after warmup):
+# The grapheme scan's growth contract: one flat CPU cost per MiB, so 4x the
+# input (3 MiB -> 12 MiB, reusing the replaced absolute band's 12 MiB
+# corpus) may cost at most 2.5x per doubling -- 6.25x over this span. See the
+# cell for the bands.
+_GRAPHEME_SCAN_SMALL_MIB = 3
+_GRAPHEME_SCAN_LARGE_MIB = 12
+_GRAPHEME_SCAN_GATE_PER_DOUBLING = 2.5
 
-        corpus      size    time        throughput
-        prose       1 MiB   ~10ms       ~100 MiB/s
-        decomposed  1 MiB   9.7ms       ~105 MiB/s
-        prose       12 MiB  122.8ms     ~102 MiB/s
-        decomposed  12 MiB  117.6ms     ~104 MiB/s
 
-    The band: 12 MiB must complete under 400ms (~3.3x above the measured
-    118-123ms; the scan is a linear walk, stable under load, so a regression to
-    a quadratic or per-cluster-allocation path blows straight through it).
-    The GIL-release side of this function is pinned separately in
-    tests/test_gil_release.py (worst gaps 10.4-12.8ms at 12 MiB, a single
-    int return with no marshalling class at all)."""
-    corpus = {"prose": prose, "decomposed": decomposed}[corpus_kind](size_bytes)
-    took_ms = _min_wall_ms(tors.grapheme_count, corpus)
-    assert took_ms < 400.0, (
-        f"grapheme_count {corpus_kind} {size_bytes // _MIB}MiB took {took_ms:.0f}ms, "
-        "outside the absolute band (measured ~118-123ms at 12 MiB, ceiling 400ms "
-        "with 3.3x margin); the cluster scan regressed"
+def _assert_grapheme_scan_growth(
+    small_ms: float,
+    large_ms: float,
+    *,
+    size_factor: float,
+    label: str,
+) -> None:
+    """The grapheme scan's growth gate: its cost may rise at most
+    ``_GRAPHEME_SCAN_GATE_PER_DOUBLING`` per doubling of the input. Both walls
+    are thread CPU time (``loop_harness.min_thread_cpu_ms``), so a saturated
+    runner cannot inflate either side; ``size_factor`` is the large corpus's
+    size over the small one's."""
+    allowed = _GRAPHEME_SCAN_GATE_PER_DOUBLING ** math.log2(size_factor)
+    assert large_ms < allowed * small_ms, (
+        f"{label}: the scan grew {small_ms:.2f} -> {large_ms:.2f} ms of CPU over a "
+        f"{size_factor:g}x input ({large_ms / small_ms:.2f}x, allowed {allowed:.1f}x "
+        f"at {_GRAPHEME_SCAN_GATE_PER_DOUBLING}x per doubling): the scan is "
+        "superlinear in the input"
     )
+
+
+@pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
+def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
+    """``tors.grapheme_count`` is one linear UAX #29 walk and has no stdlib
+    comparator (the gap is the feature), so its cell pins the growth class:
+    3 MiB -> 12 MiB may cost at most 2.5x per doubling, measured in the
+    calling thread's CPU time.
+
+    CPU time, not wall: the scan is single-threaded CPU work, and a saturated
+    runner stretches its wall without touching the work (at load 45 the 12 MiB
+    leg drew 408-644ms of wall for the same 112-116ms of thread CPU), which is
+    how an absolute 400ms wall band read 806-1047ms and failed on unchanged
+    code. The measured growth is 3.73-4.32x over the span, on a quiet and a
+    saturated box alike (linear is exactly 4.0x), against the 6.25x allowance,
+    while a per-cluster rescan measures ~15x. Two draws per side suffice: the
+    CPU account's own spread is ~8% where wall draws swing 4x.
+
+    This pins shape, not absolute cost: a throughput ceiling calibrated on one
+    box cannot judge another runner's hardware, so per-byte cost stays the
+    bench lane's (``benches/text.rs``' ``grapheme_count`` ladder). The
+    GIL-release side of this function is pinned separately in
+    tests/test_gil_release.py (worst gaps 10.4-12.8ms at 12 MiB, a single int
+    return with no marshalling class at all)."""
+    make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
+    small = make(_GRAPHEME_SCAN_SMALL_MIB * _MIB)
+    large = make(_GRAPHEME_SCAN_LARGE_MIB * _MIB)
+    _assert_grapheme_scan_growth(
+        min_thread_cpu_ms(tors.grapheme_count, small, samples=2),
+        min_thread_cpu_ms(tors.grapheme_count, large, samples=2),
+        size_factor=_GRAPHEME_SCAN_LARGE_MIB // _GRAPHEME_SCAN_SMALL_MIB,
+        label=f"grapheme_count {corpus_kind}",
+    )
+
+
+def test_the_grapheme_growth_gate_convicts_a_rescan_per_cluster() -> None:
+    """The red side of the cell above, on a real workload of the quadratic
+    class the gate must reject: a scan that rescans the remaining text at
+    every cluster boundary. Measured 14.5-15.7x CPU over a 4x input (64 KiB
+    -> 256 KiB, the span where the rescanned volume dominates the
+    per-iteration overhead) against the 6.25x allowance, so the gate convicts
+    it with 2.3x margin on any box -- both sides are CPU work, so hardware
+    speed cancels."""
+
+    def rescan_per_cluster(text: str) -> int:
+        return sum(len(text[i:]) for i in range(0, len(text), 8))
+
+    small, large = "a" * (64 * 1024), "a" * (256 * 1024)
+    with pytest.raises(AssertionError, match="superlinear in the input"):
+        _assert_grapheme_scan_growth(
+            min_thread_cpu_ms(rescan_per_cluster, small, samples=1, warmup=0),
+            min_thread_cpu_ms(rescan_per_cluster, large, samples=1, warmup=0),
+            size_factor=len(large) // len(small),
+            label="the per-cluster rescan",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1129,9 +1253,15 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
       doubling -- the level's build is one linear byte walk (memoized),
       every window's cut is one binary search over its cut list, the
       same shape the paragraph level pins. Measured (whole-document
-      budgets, min-of-3): 1 MiB ~2.3ms, 2 MiB ~4.9ms (2.1x), 4 MiB
+      budgets): 1 MiB ~2.3ms, 2 MiB ~4.9ms (2.1x), 4 MiB
       ~11.1ms (2.3x), 8 MiB ~19.4ms (1.75x -- the last doubling rides
-      cache effects; the ceiling is 3.0x per doubling).
+      cache effects; the ceiling is 3.0x per doubling). Each adjacent
+      pair is measured over the SAME wall (the smaller document repeated to
+      the larger one's span): the 2 MiB side alone is a ~4-5ms draw, so a
+      separated pair let one co-tenant stall set the whole ratio (a loaded
+      box read 4.2ms -> 14.9ms, 3.5x against this 3.0x ceiling, with no code
+      change), and the judged verdict (``first_clean_ratio``) takes the
+      first clean window over up to 3.
     * SECTION INTEGRITY: under a whole-document budget the sections come
       back separate -- one chunk per section, each starting at its own
       heading line -- the demotion cell the zero-build pin above excludes
@@ -1142,17 +1272,28 @@ def test_chunk_hierarchical_heading_dense_is_linear_and_sections_never_merge() -
         "## Section heading here\n\n"
         "Body paragraph with a few words of content follows the heading.\n\n"
     )
-    prev_ms = None
-    for size in (2 * _MIB, 4 * _MIB, 8 * _MIB):
-        corpus = (section * (size // len(section) + 1))[:size]
-        ms = _min_wall_ms(lambda s: chunk_hierarchical(s, len(s)), corpus)
-        if prev_ms is not None:
-            assert ms < 3.0 * prev_ms, (
-                f"chunk_hierarchical heading-dense {size // _MIB}MiB took {ms:.1f}ms, "
-                f"{ms / prev_ms:.1f}x the half-size input's {prev_ms:.1f}ms; "
-                "the heading level's cost went superlinear"
+    sized = (2 * _MIB, 4 * _MIB, 8 * _MIB)
+    corpora = {size: (section * (size // len(section) + 1))[:size] for size in sized}
+
+    def measure() -> list[float]:
+        walls: list[float] = []
+        for small, large in itertools.pairwise(sized):
+            small_ms, large_ms = min_wall_pair_ms(
+                lambda c=corpora[small]: chunk_hierarchical(c, len(c)),
+                lambda c=corpora[large]: chunk_hierarchical(c, len(c)),
             )
-        prev_ms = ms
+            walls.extend([small_ms, large_ms])
+        return walls
+
+    def check(walls: list[float]) -> None:
+        small_ms, large_ms = walls
+        assert large_ms < 3.0 * small_ms, (
+            f"chunk_hierarchical heading-dense adjacent pair took {small_ms:.1f}ms "
+            f"-> {large_ms:.1f}ms ({large_ms / small_ms:.1f}x); the heading "
+            "level's cost went superlinear"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label="the heading-dense chunking pin")
     # The integrity half, on the 1 MiB shape (11,651 sections measured):
     # one chunk per section, every chunk starting at its heading.
     corpus = (section * (_MIB // len(section) + 1))[:_MIB]
@@ -1183,14 +1324,24 @@ def test_chunk_hierarchical_default_hierarchy_is_its_own_segmentation_walks() ->
     removed it measured ~9.4x (the grapheme hash set dominated the
     segmentation it was filtering). The assertion is the standing ceiling in
     the other direction: whatever levels a budget does consult, the machinery
-    around the walks must not dominate them."""
+    around the walks must not dominate them. Both sides are measured over
+    equal spans and judged over up to 3 windows (``_beats_reference``): the
+    ~400ms hierarchy and the ~310ms reference sum lose CPU share at different
+    rates, and at load ~70 the separated measurement read 2519ms against
+    1243ms (2.0x, against this gate) with no code change."""
     corpus = prose(12 * _MIB)
-    tors_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 100), corpus)
-    walks_ms = _min_wall_ms(tors.word_count, corpus) + _min_wall_ms(tors.sentence_count, corpus)
-    assert tors_ms < 2.0 * walks_ms, (
-        f"chunk_hierarchical default 12MiB took {tors_ms:.0f}ms against "
-        f"{walks_ms:.0f}ms of its own segmentation walks "
-        f"({tors_ms / walks_ms:.1f}x); per-call machinery is dominating the walks"
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: chunk_hierarchical(corpus, 100),
+            lambda: tors.word_count(corpus) + tors.sentence_count(corpus),
+        )
+
+    _beats_reference(
+        measure,
+        label="chunk_hierarchical default 12MiB vs its own segmentation walks",
+        margin=2.0,
+        claim="per-call machinery is dominating the walks",
     )
 
 
@@ -1211,19 +1362,24 @@ def test_chunk_hierarchical_default_hierarchy_builds_only_the_levels_the_budget_
     this reference) -- the exact regression class the 3.0x ceiling is
     positioned to catch."""
     corpus = prose(12 * _MIB)
-    default_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 2000), corpus)
-    literal_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 2000, ["\n\n"]), corpus)
-    assert default_ms < 3.0 * literal_ms, (
-        f"chunk_hierarchical default @2000 12MiB took {default_ms:.1f}ms against "
-        f"{literal_ms:.1f}ms for the paragraph-literal-only hierarchy "
-        f"({default_ms / literal_ms:.1f}x); a budget the lower levels never "
-        "answer is building them anyway"
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: chunk_hierarchical(corpus, 2000),
+            lambda: chunk_hierarchical(corpus, 2000, ["\n\n"]),
+        )
+
+    _beats_reference(
+        measure,
+        label="chunk_hierarchical default @2000 12MiB vs the paragraph-literal-only hierarchy",
+        margin=3.0,
+        claim="a budget the lower levels never answer is building them anyway",
     )
 
 
 def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt() -> None:
     """The dedup contract at slot construction, load-fair ratios (both
-    sides in the same process, min-of-3 after warmup): duplicate entries
+    sides in equal-span pairs, min-of-3 after warmup): duplicate entries
     in a custom separator list are collapsed when the slot list is
     built -- a second ``None`` never re-splices the default hierarchy, a
     repeated literal never re-pays its scan -- so ``[None] * 8`` must
@@ -1246,22 +1402,32 @@ def test_chunk_hierarchical_duplicate_separator_entries_are_deduped_not_rebuilt(
     structural teeth wall time cannot see -- that a duplicate after a
     consulted level adds no builds at all -- are the Rust seam pins
     (the build_seam LEVELS_BUILT counts in
-    src/chunk_hierarchical_impl.rs)."""
+    src/chunk_hierarchical_impl.rs). Equal-span pairs plus
+    ``first_clean_ratio`` keep a co-tenant stall on one side from
+    masquerading as a dedup regression."""
     corpus = prose(6 * _MIB)
-    lone_none_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [None]), corpus)
-    eight_none_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [None] * 8), corpus)
-    assert eight_none_ms < 1.5 * lone_none_ms, (
-        f"chunk_hierarchical [None]*8 @8 6MiB took {eight_none_ms:.1f}ms against "
-        f"{lone_none_ms:.1f}ms for [None] ({eight_none_ms / lone_none_ms:.1f}x); "
-        "duplicate separator entries are being rebuilt per slot instead of deduped"
-    )
-    lone_space_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [" "]), corpus)
-    eight_space_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [" "] * 8), corpus)
-    assert eight_space_ms < 1.5 * lone_space_ms, (
-        f"chunk_hierarchical [' ']*8 @8 6MiB took {eight_space_ms:.1f}ms against "
-        f"{lone_space_ms:.1f}ms for [' '] ({eight_space_ms / lone_space_ms:.1f}x); "
-        "duplicate separator entries are being rebuilt per slot instead of deduped"
-    )
+
+    def measure() -> list[float]:
+        lone_none_ms, eight_none_ms = min_wall_pair_ms(
+            lambda: chunk_hierarchical(corpus, 8, [None]),
+            lambda: chunk_hierarchical(corpus, 8, [None] * 8),
+        )
+        lone_space_ms, eight_space_ms = min_wall_pair_ms(
+            lambda: chunk_hierarchical(corpus, 8, [" "]),
+            lambda: chunk_hierarchical(corpus, 8, [" "] * 8),
+        )
+        return [lone_none_ms, eight_none_ms, lone_space_ms, eight_space_ms]
+
+    def check(walls: list[float]) -> None:
+        lone_ms, eight_ms = walls
+        assert eight_ms < 1.5 * lone_ms, (
+            f"chunk_hierarchical eight duplicate separators @8 6MiB took "
+            f"{eight_ms:.1f}ms against {lone_ms:.1f}ms for one "
+            f"({eight_ms / lone_ms:.1f}x); duplicate separator entries are "
+            "being rebuilt per slot instead of deduped"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label="the duplicate-separator dedup pin")
 
 
 def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budgets() -> None:
@@ -1304,21 +1470,24 @@ def test_chunk_hierarchical_none_splice_duplicates_are_inert_at_documented_budge
     moves the ceiling's headroom, not the ratio legs (both sides pay the
     same walk).
 
-    Load robustness (tests/loop_harness.py): the ratio gates hold a
-    regression in every measurement window (the ratio of a real dedup
-    loss is load-independent), so the cell measures both legs inside one
-    window and passes on the first clean window (up to 3); one
-    asymmetrically-preempted window no longer fails the cell on a
-    shared runner, and the dedup-loss red side still fails in every
-    window."""
+    Load robustness (tests/loop_harness.py): each leg uses an equal-span
+    pair, and the cell passes on the first clean window (up to 3); one
+    asymmetrically-preempted window no longer fails the cell on a shared
+    runner, and the dedup-loss red side still fails in every window. The
+    absolute ceiling stays under ``first_clean``, so ratio arbitration cannot
+    excuse it."""
     corpus = prose(6 * _MIB)
     small = prose(1 * _MIB)
 
     def measure() -> tuple[float, float, float, float]:
-        lone_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 2000, [None]), corpus)
-        hundred_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 2000, [None] * 100), corpus)
-        lone8_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [None]), small)
-        hundred8_ms = _min_wall_ms(lambda s: chunk_hierarchical(s, 8, [None] * 100), small)
+        lone_ms, hundred_ms = min_wall_pair_ms(
+            lambda: chunk_hierarchical(corpus, 2000, [None]),
+            lambda: chunk_hierarchical(corpus, 2000, [None] * 100),
+        )
+        lone8_ms, hundred8_ms = min_wall_pair_ms(
+            lambda: chunk_hierarchical(small, 8, [None]),
+            lambda: chunk_hierarchical(small, 8, [None] * 100),
+        )
         return lone_ms, hundred_ms, lone8_ms, hundred8_ms
 
     def check(walls: tuple[float, float, float, float]) -> None:
@@ -1348,79 +1517,103 @@ def test_chunk_by_words_is_its_own_word_walk() -> None:
     """chunk_by_words' per-call cost contract: the word walk it is for,
     plus only marginal machinery (the grapheme index build, the merge, the
     streaming token filter). Measured ~165ms against ~132ms of word_count
-    (ratio ~1.25) after the fix; the former spelling measured ~14.6x."""
+    (ratio ~1.25) after the fix; the former spelling measured ~14.6x. Both
+    sides are measured over equal spans and judged over up to 3 windows
+    (``_beats_reference``), so a co-tenant burst on one side cannot read as
+    the merge machinery dominating the walk."""
     corpus = prose(12 * _MIB)
-    tors_ms = _min_wall_ms(lambda s: chunk_by_words(s, 200), corpus)
-    walk_ms = _min_wall_ms(tors.word_count, corpus)
-    assert tors_ms < 2.5 * walk_ms, (
-        f"chunk_by_words 12MiB took {tors_ms:.0f}ms against a {walk_ms:.0f}ms "
-        f"word walk ({tors_ms / walk_ms:.1f}x); the merge/filter machinery is "
-        "dominating the segmentation it windows"
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: chunk_by_words(corpus, 200),
+            lambda: tors.word_count(corpus),
+        )
+
+    _beats_reference(
+        measure,
+        label="chunk_by_words 12MiB vs its own word walk",
+        margin=2.5,
+        claim="the merge/filter machinery is dominating the segmentation it windows",
     )
 
 
 def test_chunk_by_sentences_is_its_own_sentence_walk() -> None:
     """chunk_by_sentences' cost contract, same shape as chunk_by_words':
     measured ~200ms against ~188ms of sentence_count (ratio ~1.07) after
-    the fix; the former spelling measured ~7.1x."""
+    the fix; the former spelling measured ~7.1x. Equal-span pair and judged
+    verdict, as above."""
     corpus = prose(12 * _MIB)
-    tors_ms = _min_wall_ms(lambda s: chunk_by_sentences(s, 10), corpus)
-    walk_ms = _min_wall_ms(tors.sentence_count, corpus)
-    assert tors_ms < 2.5 * walk_ms, (
-        f"chunk_by_sentences 12MiB took {tors_ms:.0f}ms against a "
-        f"{walk_ms:.0f}ms sentence walk ({tors_ms / walk_ms:.1f}x); the merge "
-        "machinery is dominating the segmentation it windows"
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: chunk_by_sentences(corpus, 10),
+            lambda: tors.sentence_count(corpus),
+        )
+
+    _beats_reference(
+        measure,
+        label="chunk_by_sentences 12MiB vs its own sentence walk",
+        margin=2.5,
+        claim="the merge machinery is dominating the segmentation it windows",
     )
 
 
 def test_chunk_by_paragraphs_absolute_band_holds() -> None:
     """``chunk_by_paragraphs`` has no stdlib comparator (a paragraph here
-    is tors's own documented 2+-newline heuristic), so like
-    ``grapheme_count`` its wall cell is an absolute regression ceiling
-    with generous margin, not a race. Measured (min-of-3 after warmup,
-    the helper's own sample count): ~0.5ms at 12 MiB of prose against
-    the current byte-level scanner (the pre-fast-path per-char spelling
-    measured ~10.4ms at the same corpus on the box that calibrated this
-    cell, and 12.8ms on a CRLF-dense log there). The ceiling is 10ms
-    (~20x margin over the current measurement), positioned so that a
-    regression back to the per-char decode loop fails this cell: the old
-    spelling's ~10.4ms blows straight through 10ms, where the former
-    30ms ceiling would have absorbed it silently. This cell guards against
-    silent codegen regressions (a prior change moved this function's wall by
-    +23-28%, 8.55ms -> 10.96ms at the criterion level, without any existing
-    cell noticing)."""
+    is tors's own documented 2+-newline heuristic), so its cell is an
+    absolute regression ceiling with generous margin, not a race (the
+    ``chunk_by_lines`` cell below shares the shape; the ``grapheme_count``
+    cell pins a growth ratio in thread CPU time instead, because no ceiling
+    separates its linear band from a regressed one across hardware).
+
+    The ceiling is measured in the calling thread's CPU time
+    (``loop_harness.min_thread_cpu_ms``): the scan is single-threaded CPU
+    work, so a wall ceiling cannot judge it on a shared runner -- at load 89
+    this call's wall read 10.5ms against the same 0.58ms of CPU it costs
+    when quiet, straight through the 10ms band with no code change.
+    Measured: 0.58ms of CPU at 12 MiB of prose against the current
+    byte-level scanner (the pre-fast-path per-char spelling measured ~10.4ms
+    of wall at the same corpus on the box that calibrated this cell, and
+    12.8ms on a CRLF-dense log there; it is CPU-bound work, so this ceiling
+    convicts it exactly as the wall band did). 10ms is a ~17x margin over the
+    current cost, positioned so that a regression back to the per-char
+    decode loop fails this cell where the former 30ms ceiling would have
+    absorbed it silently. This cell guards against silent codegen
+    regressions (a prior change moved this function's wall by +23-28%,
+    8.55ms -> 10.96ms at the criterion level, without any existing cell
+    noticing)."""
     corpus = prose(12 * _MIB)
-    took_ms = _min_wall_ms(lambda s: chunk_by_paragraphs(s, 200), corpus)
+    took_ms = min_thread_cpu_ms(chunk_by_paragraphs, corpus, 200)
     assert took_ms < 10.0, (
-        f"chunk_by_paragraphs 12MiB took {took_ms:.1f}ms, outside the absolute "
-        "band (measured ~0.5ms at 12 MiB, ceiling 10ms; the pre-fast-path "
-        "per-char spelling measured ~10.4ms and must fail this "
+        f"chunk_by_paragraphs 12MiB took {took_ms:.2f}ms of CPU, outside the "
+        "absolute band (measured ~0.58ms at 12 MiB, ceiling 10ms; the "
+        "pre-fast-path per-char spelling measured ~10.4ms and must fail this "
         "cell); the paragraph scan regressed"
     )
 
 
 def test_chunk_by_lines_absolute_band_holds() -> None:
     """``chunk_by_lines``' cell, same absolute-band shape as
-    ``chunk_by_paragraphs``' (no stdlib comparator, one fused linear
-    scan): measured ~0.6ms at 12 MiB of prose (min-of-3 after warmup,
-    the helper's own sample count) against the current byte-level
-    scanner; the pre-fast-path per-char spelling measured ~13.6ms at
-    the same corpus on the box that calibrated this cell (a CRLF-dense
-    log ran 12.8ms there). Ceiling 10ms (~16x margin over the current
-    measurement), positioned so that a regression back to the per-char
-    decode loop fails it: the old spelling's ~13.6ms blows straight
-    through 10ms,
-    where the former 40ms ceiling would have absorbed it silently. The
+    ``chunk_by_paragraphs``' (no stdlib comparator, one fused linear scan),
+    measured the same load-independent way: in the calling thread's CPU
+    time, so a saturated runner stretches the wall without touching the
+    reading. Measured 0.59ms of CPU at 12 MiB of prose against the current
+    byte-level scanner; the pre-fast-path per-char spelling measured ~13.6ms
+    of wall at the same corpus on the box that calibrated this cell (a
+    CRLF-dense log ran 12.8ms there), CPU-bound work this ceiling convicts
+    as the wall band did. 10ms is a ~17x margin over the current cost,
+    positioned so that a regression back to the per-char decode loop fails
+    it where the former 40ms ceiling would have absorbed it silently. The
     scan and the real-line filter are one pass with O(1) memory beyond
     the output, so only a class regression (a per-line allocation, a
     lost fusion, a lost fast path) reaches the ceiling."""
     corpus = prose(12 * _MIB)
-    took_ms = _min_wall_ms(lambda s: chunk_by_lines(s, 200), corpus)
+    took_ms = min_thread_cpu_ms(chunk_by_lines, corpus, 200)
     assert took_ms < 10.0, (
-        f"chunk_by_lines 12MiB took {took_ms:.1f}ms, outside the absolute band "
-        "(measured ~0.6ms at 12 MiB, ceiling 10ms; the pre-fast-path per-char "
-        "spelling measured ~13.6ms and must fail this cell); the "
-        "line scan regressed"
+        f"chunk_by_lines 12MiB took {took_ms:.2f}ms of CPU, outside the "
+        "absolute band (measured ~0.59ms at 12 MiB, ceiling 10ms; the "
+        "pre-fast-path per-char spelling measured ~13.6ms and must fail this "
+        "cell); the line scan regressed"
     )
 
 

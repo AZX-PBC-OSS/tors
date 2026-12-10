@@ -16,13 +16,12 @@
 //! cross-feature helper set.
 //!
 //! The walks take a `run` closure rather than returning the borrows:
-//! pyo3's `&str`/`&[u8]` extraction hands back a borrow tied to the
-//! handle it was extracted from (pyo3 0.29's
-//! `impl<'a> FromPyObject<'a, '_> for &'a str`), so a walk that returned
-//! `(handles, borrows-of-handles)` would be returning a value that
-//! references data it also owns, the self-referential-return shape safe
-//! Rust cannot express. Running `run` inside the walk's scope solves
-//! that and pays a safety dividend: the handles are alive across
+//! pyo3's `&str`/`&[u8]` extraction hands back a borrow tied to the handle it
+//! was extracted from (pyo3's `impl<'a> FromPyObject<'a, '_> for &'a str`), so
+//! a walk that returned `(handles, borrows-of-handles)` would be returning a
+//! value that references data it also owns, the self-referential-return shape
+//! safe Rust cannot express. Running `run` inside the walk's scope solves that
+//! and pays a safety dividend: the handles are alive across
 //! everything `run` does, any `py.detach` included, by construction
 //! rather than by call-site discipline.
 
@@ -254,7 +253,7 @@ pub(crate) const MAX_LIST_ITEMS: usize = 100_000;
 ///
 /// The per-item extraction is the caller's `push` closure (the module's
 /// run-closure convention, the same reason [`borrow_str_list`] takes
-/// `run`: the element types differ per call site, and pyo3 0.29's
+/// `run`: the element types differ per call site, and pyo3's
 /// `FromPyObject` lifetimes do not generalize over them here), called
 /// once per yielded item BEFORE the cap check so extraction errors
 /// propagate in the same per-item order pyo3's own iteration raised

@@ -51,10 +51,8 @@ fn decode_error_into_pyerr(py: Python<'_>, raw: &[u8], err: decode_impl::DecodeE
 /// CPython's exact U+FFFD placements. The zero-copy `PyBytes` borrow and the
 /// return marshalling are the call's only GIL-held residue; see the crate GIL
 /// model above. Valid input marshals straight from the decode result's borrow of
-/// the argument (no intermediate owned copy); the return type is spelled
-/// `Py<PyAny>` rather than `Bound<'py, PyString>` because pyo3 0.29's
-/// pyfunction-return machinery is ambiguous for `PyResult<Bound<'py, T>>` with
-/// an explicit `'py` parameter.
+/// the argument (no intermediate owned copy); the return is an owned
+/// `Py<PyAny>`, so the token parameter stays elided (`py: Python<'_>`).
 #[pyfunction(signature = (raw, *, errors = "strict"))]
 pub fn decode_utf8(py: Python<'_>, raw: &[u8], errors: &str) -> PyResult<Py<PyAny>> {
     let decoded = match parse_errors_mode(errors)? {
@@ -122,14 +120,14 @@ pub fn b64_encode_bytes(py: Python<'_>, raw: &[u8]) -> String {
 }
 
 /// Raise the real `binascii.Error`, the exact class `base64.b64decode` raises,
-/// not a stand-in. pyo3 0.29 has no typed exception for it (`binascii.Error`
-/// is a module-level C exception outside the `PyExc_*` table pyo3's
-/// `exceptions.rs` is generated from: verified in pyo3 0.29.2's source), but
-/// `PyErr::from_value` accepts any exception *instance*: import `binascii`,
-/// call `Error(message)`. The result satisfies `except binascii.Error` and
-/// `except ValueError` alike (the subclass relation the parity contract rests
-/// on), and `type(exc) is binascii.Error`. The import runs at raise time only,
-/// under the GIL, against a stdlib builtin: negligible on the error path.
+/// not a stand-in. pyo3 has no typed exception for it (`binascii.Error` is a
+/// module-level C exception outside the `PyExc_*` table pyo3's `exceptions.rs`
+/// is generated from), but `PyErr::from_value` accepts any exception *instance*:
+/// import `binascii`, call `Error(message)`. The result satisfies `except
+/// binascii.Error` and `except ValueError` alike (the subclass relation the
+/// parity contract rests on), and `type(exc) is binascii.Error`. The import
+/// runs at raise time only, under the GIL, against a stdlib builtin:
+/// negligible on the error path.
 fn binascii_error(py: Python<'_>, message: String) -> PyErr {
     let instance = PyModule::import(py, "binascii")
         .and_then(|binascii| binascii.getattr("Error"))

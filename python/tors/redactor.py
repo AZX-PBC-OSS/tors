@@ -32,6 +32,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
+from tors._types import RedactorMatchMode
+
 # The native boundary's config-sequence backstop. Builders copy through the
 # same bound so an unbounded input cannot hang before compilation.
 _MAX_SEQUENCE_ITEMS = 100_000
@@ -344,7 +346,7 @@ class Rule:
         name: str,
         keys: Sequence[str],
         *,
-        key_match: Literal["exact", "segment", "substring"] = "exact",
+        key_match: RedactorMatchMode = "exact",
         separators: str = "._-",
         anchors: Sequence[str] = ("query", "conninfo"),
         allow_spaces: bool = False,
