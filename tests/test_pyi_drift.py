@@ -361,9 +361,9 @@ def test_redactor_match_mode_literal_covers_the_runtime_closed_set() -> None:
 
 def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `FoldMode` folds through `fold_with_offsets` (sync
-    and `tors.aio` twin), `CompiledRedactor.scrub_folded`, and
-    `CompiledRedactor.contains_folded`, and each entry point's invalid-mode
-    error reports exactly the advertised set."""
+    and `tors.aio` twin), `CompiledRedactor.scrub_folded`,
+    `CompiledRedactor.contains_folded`, and `CompiledRedactor.find_spans_folded`,
+    and each entry point's invalid-mode error reports exactly the advertised set."""
     from typing import get_args
 
     published = set(get_args(tors.FoldMode))
@@ -376,6 +376,7 @@ def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
         assert isinstance(asyncio.run(tors.aio.fold_with_offsets(text, mode=mode)), tors.FoldedText)
         assert isinstance(redactor.scrub_folded(text, mode=mode), str)
         assert redactor.contains_folded(text, mode=mode) is True
+        assert isinstance(redactor.find_spans_folded(text, mode=mode), list)
 
     folded_entry_points = (
         ("fold_with_offsets", lambda: tors.fold_with_offsets(text, mode="__invalid__")),
@@ -385,6 +386,7 @@ def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
         ),
         ("scrub_folded", lambda: redactor.scrub_folded(text, mode="__invalid__")),
         ("contains_folded", lambda: redactor.contains_folded(text, mode="__invalid__")),
+        ("find_spans_folded", lambda: redactor.find_spans_folded(text, mode="__invalid__")),
     )
     for name, call in folded_entry_points:
         with pytest.raises(ValueError, match="must be one of") as exc_info:
