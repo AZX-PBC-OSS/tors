@@ -523,8 +523,8 @@ never full folding: `ß` does not match `ss` and `ﬁ` does not match `fi`.
 Folding is fold-first, so registered entries and the key are folded before
 separator recognition, while `splitCamelCase` boundaries stay the key's raw
 ASCII transitions (a `K` or an `ı` never splits). A match still returns the
-entry's registration spelling, and an ASCII key stays on the fold-free fast
-path the default fold uses.
+entry's registration spelling, and an ASCII query keeps the raw-haystack fast
+path the default fold uses, without allocating a folded haystack.
 
 ```ts
 const folded = CompiledKeyMatcher.fromKeys(["passwd", "api_key"], {

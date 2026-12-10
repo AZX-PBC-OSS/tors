@@ -3436,6 +3436,9 @@ def test_portable_limits_spec_matches_python_observations() -> None:
         # an unknown field (a typo would otherwise be a silently missing rule)
         {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
          "allow_prefix": ["safe"]},
+        # Rule.kv has its own ASCII-only matcher; the CompiledKeyMatcher-only
+        # case_fold option must not become an accepted, ignored kv field.
+        {"kind": "kv", "name": "x", "keys": ["password"], "case_fold": "unicode"},
         # neither a prefix nor a tail
         {"kind": "prefix", "name": "x", "prefixes": [], "min_tail": 1},
     ],
@@ -4028,6 +4031,33 @@ def test_key_matcher_folds_before_recognizing_separators() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "folded"),
+    [
+        ("\u023a", "\u2c65"),
+        ("\u023e", "\u2c66"),
+        ("\u212a", "k"),
+        ("\u017f", "s"),
+        ("\u0130", "i"),
+        ("\u0131", "i"),
+        ("\u1e9e", "\u00df"),
+        ("\u03a9", "\u03c9"),
+    ],
+    ids=["grow-a", "grow-t", "kelvin", "long-s", "dotted-i", "dotless-i", "sharp-s", "omega"],
+)
+def test_key_matcher_unicode_fold_maps_width_changes_through_camel_pass(
+    source: str, folded: str
+) -> None:
+    """A folded scalar inside a camel-span keeps the raw match coordinates."""
+    matcher = tors.CompiledKeyMatcher(
+        [f"a{folded}b_key"],
+        split_camel_case=True,
+        separator_equivalence=True,
+        case_fold="unicode",
+    )
+    assert matcher.matching_key(f"xA{source}bKey") == f"a{folded}b_key"
+
+
 def test_key_matcher_unicode_fold_keeps_raw_camel_boundaries() -> None:
     """Camel-case boundaries are the raw ASCII transitions, detected before
     folding: a folded non-ASCII letter is not a boundary."""
@@ -4169,6 +4199,15 @@ def test_key_matcher_unicode_fold_matches_cpython_re_ignorecase() -> None:
     matcher = tors.CompiledKeyMatcher(
         representatives, match_mode="exact", case_fold="unicode"
     )
+    # The other modes exercise the same folded automaton with different
+    # boundary checks. NUL and dots cannot belong to a cased class, so their
+    # framing cannot introduce a second candidate.
+    substring_matcher = tors.CompiledKeyMatcher(
+        representatives, match_mode="substring", case_fold="unicode"
+    )
+    segment_matcher = tors.CompiledKeyMatcher(
+        representatives, match_mode="segment", separators=".", case_fold="unicode"
+    )
     # `exact_keys` has its own folded-spelling binary search, rather than
     # using the automaton above. Diff that path over the same classes too.
     exact_matcher = tors.CompiledKeyMatcher(
@@ -4178,10 +4217,14 @@ def test_key_matcher_unicode_fold_matches_cpython_re_ignorecase() -> None:
         expected = group_of[char]
         matched = matcher.matching_key(char)
         assert matched == expected, (char, matched, expected)
+        substring_matched = substring_matcher.matching_key(f"\0{char}\0")
+        assert substring_matched == expected, (char, substring_matched, expected)
+        segment_matched = segment_matcher.matching_key(f".{char}.")
+        assert segment_matched == expected, (char, segment_matched, expected)
         exact_matched = exact_matcher.matching_key(char)
         assert exact_matched == expected, (char, exact_matched, expected)
 
-    # UCD 17.0.0 added exactly one case pair after the UCD 16.0.0 that
+    # This representative UCD 17.0.0 pair is after the UCD 16.0.0 that
     # CPython 3.14 carries, so the interpreter cannot see it there (both
     # scalars are unassigned) while the engine must.
     ucd_17_upper, ucd_17_lower = "\U00016ea0", "\U00016ebb"

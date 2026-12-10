@@ -558,8 +558,8 @@ export class CompiledKeyMatcher implements Disposable {
       {
         keys,
         // Every optional field is omitted when unset so the engine's own default
-        // applies; the engine accepts `null` for `exact_keys` alone, so a uniform
-        // omission is the one spelling that is right for all seven.
+        // applies; the engine accepts `null` for `exact_keys` alone, so uniform
+        // omission is the one spelling that is right for every optional field.
         exact_keys: resolved.exactKeys,
         match_mode: keyMatcherString(resolved.matchMode, "matchMode"),
         separators: keyMatcherString(resolved.separators, "separators"),

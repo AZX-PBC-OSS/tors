@@ -3716,9 +3716,10 @@ that separator (`separators="s"` makes `ſ` a separator too). The exception is
 `split_camel_case`, which stays strictly ASCII and reads the key as written:
 `K` and `ı` never split a segment even though they fold to `k` and `i`.
 Matches still report the entry's registration spelling, and a
-`case_fold="unicode"` matcher keeps a pure-ASCII key on the fold-free fast
-path the `"ascii"` matcher uses (no fold-specific heap allocation or
-per-scalar folding).
+`case_fold="unicode"` matcher keeps a pure-ASCII query on the raw-haystack
+fast path the `"ascii"` matcher uses, without allocating a folded haystack.
+Literal-spelling resolution against a non-ASCII registration still compares
+folded scalars.
 Because Unicode folding is a case-insensitive notion, `case_fold="unicode"`
 with `case_insensitive=False` is refused; naming the default `"ascii"`
 explicitly with `case_insensitive=False` is legal. An unknown spelling raises
