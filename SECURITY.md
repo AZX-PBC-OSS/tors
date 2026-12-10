@@ -84,8 +84,12 @@ When reporting, include:
    trailer nesting `[` arrays 10,659 deep SIGSEGV'd every PDF entry point,
    exit -11, uncatchable from Python). `pdf_impl::open()` refuses
    over-nested documents before pdf_oxide parses them: a linear raw-byte
-   nesting scan (100-level cap, pdf_oxide's own intended value), the same
-   scan re-run over FlateDecode object-stream and xref-stream payloads
+   nesting scan (100-level cap, pdf_oxide's own intended value; array and
+   dictionary nesting counted separately, with the walk's dictionary
+   rescans and `Length`-gap skips charged against the scanned size, so
+   overlapping dictionaries and shared whitespace runs cannot multiply its
+   work), the same scan re-run over FlateDecode object-stream and
+   xref-stream payloads
    after inflating them under a hard 256 MiB inflated-bytes ceiling (the
    compressed shape the raw scan cannot see, measured still SIGSEGV-ing
    pre-fix), and the pass itself on a 256 MiB-stack thread with panic

@@ -80,17 +80,28 @@
 //! afterwards as defense-in-depth (a future upstream cap and these agree on
 //! the 100 value by construction):
 //!
-//! 1. **Raw nesting scan** ([`scan_document`]): one linear, allocation-free
-//!    byte walk before `PdfDocument::from_bytes`, counting `[`/`]` and
+//! 1. **Raw nesting scan** ([`scan_document`]): one linear byte walk before
+//!    `PdfDocument::from_bytes`, counting `[`/`]` and
 //!    `<<`/`>>` nesting (a `<<` is a dictionary open, never a hex-string
 //!    open) and skipping the regions pdf_oxide's parser never recurses
 //!    through: `stream…endstream` payloads, literal strings `(…)` (escape-
 //!    and nesting-aware), hex strings, and `%` comments. It is a region
 //!    lexer (normal, comment, literal string, hex string, stream payload)
-//!    with no object model: O(bytes) time and O(1) state (a depth counter
-//!    and three indices; the walk allocates nothing), so over-depth comes
-//!    back as a catchable `InvalidPdf` refusal (the malformed-document
-//!    `ValueError` shape) instead of signal death. The cap is
+//!    with no object model: O(bytes) time and O(nesting) state (one array
+//!    counter plus the stack of open `<<` offsets, both capped by
+//!    [`MAX_OBJECT_NESTING`]), so over-depth comes back as a catchable
+//!    `InvalidPdf` refusal (the malformed-document `ValueError` shape)
+//!    instead of signal death. The two nesting kinds are counted
+//!    separately: a `]` decrements only the array counter, so a mismatched
+//!    `<<]` sequence cannot keep dictionary opens unbounded. Each
+//!    stream's dictionary is rescanned from its own `<<` to its `>>`, so a
+//!    pass also refuses once cumulative rescanned dictionary bytes exceed
+//!    twice the scanned size: dictionary rescan work stays bounded by the
+//!    input size no matter how many dictionaries overlap. The whitespace and
+//!    comments skipped to validate a declared `/Length` are bounded the same
+//!    way: many streams can point a mismatched length into one long shared
+//!    run, and each would walk it again before falling back to `endstream`.
+//!    The cap is
 //!    [`MAX_OBJECT_NESTING`], pdf_oxide's own dead-config value. Measured
 //!    (release, this box, load ~1.5): ~1.0 ms/MiB, flat across 0.2/1.6/
 //!    6.5 MiB mixed-token fixtures (±15%); a depth bomb exits at the cap,
@@ -445,6 +456,31 @@ fn nesting_refusal() -> PdfError {
          pdf_oxide 0.3.78's object parser has no depth cap (its ParserConfig::max_nesting is \
          dead code; the parser cap lands upstream in 0.3.79, commit 68da2cf8) and would exhaust \
          the native stack and kill the process, so the document is refused here, before parsing"
+    ))
+}
+
+/// The scan's refusal when its stream-dictionary rescans would grow past
+/// twice the scanned size. Each `>>stream` rescans its dictionary from the
+/// matching `<<`, and open dictionaries can overlap, so without a cumulative
+/// ceiling the rescan work would multiply by the nesting depth.
+fn dict_scan_refusal(ceiling: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's stream dictionaries need more than {ceiling} cumulative dictionary \
+         bytes re-scanned (twice the scanned size): refused before parsing, because overlapping \
+         dictionaries would otherwise be re-scanned once per close"
+    ))
+}
+
+/// The scan's refusal when the whitespace/comments skipped while validating
+/// declared stream lengths grow past twice the scanned size. A direct
+/// `/Length` whose end lands in a long whitespace or comment run is skipped to
+/// the next token before the walk falls back to `endstream`, so many streams
+/// can each walk the same shared run.
+fn length_scan_refusal(ceiling: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's stream length checks need more than {ceiling} cumulative bytes skipped \
+         (twice the scanned size): refused before parsing, because many streams can declare \
+         their end inside the same whitespace or comment run"
     ))
 }
 
@@ -852,33 +888,39 @@ fn stream_payload_start(bytes: &[u8], i: usize) -> usize {
 /// indirect, out-of-bounds, or disagrees with the stream terminator. Never
 /// found: the payload runs to EOF and the walk ends.
 fn endstream_at(bytes: &[u8], from: usize) -> usize {
-    let mut k = from;
-    while k + b"endstream".len() <= bytes.len() {
-        if bytes[k..k + b"endstream".len()] == *b"endstream" {
-            return k;
-        }
-        k += 1;
-    }
-    bytes.len()
+    let Some(tail) = bytes.get(from..) else {
+        return bytes.len();
+    };
+    memchr::memmem::find(tail, b"endstream").map_or(bytes.len(), |pos| from + pos)
 }
 
 /// Resolve a stream's `(payload_end, resume_pos)`: honors direct `/Length`
 /// when it lands before `endstream` (over optional whitespace/comments), so
 /// valid streams containing literal `endstream` bytes are never split early
 /// and fake object markers inside stream data are skipped; falls back to
-/// [`endstream_at`] when `/Length` is absent, indirect, or invalid.
+/// [`endstream_at`] when `/Length` is absent, indirect, or invalid. The
+/// whitespace/comments skipped here are charged against the pass's
+/// `length_scan_bytes`: a declared end that lands in a long shared run makes
+/// every stream walk that run again before falling back.
 fn stream_payload_extent(
     bytes: &[u8],
     payload_start: usize,
     declared_length: Option<usize>,
-) -> (usize, usize) {
+    length_scan_bytes: &mut usize,
+) -> Result<(usize, usize), PdfError> {
     if let Some(len) = declared_length
         && let Some(end) = payload_start.checked_add(len)
         && end <= bytes.len()
     {
         let after_ws = skip_ws_and_comments(bytes, end);
+        let planned = length_scan_bytes.saturating_add(after_ws - end);
+        let ceiling = bytes.len().saturating_mul(2);
+        if planned > ceiling {
+            return Err(length_scan_refusal(ceiling));
+        }
+        *length_scan_bytes = planned;
         if bytes[after_ws..].starts_with(b"endstream") {
-            return (end, after_ws + b"endstream".len());
+            return Ok((end, after_ws + b"endstream".len()));
         }
     }
     let pos = endstream_at(bytes, payload_start);
@@ -887,7 +929,7 @@ fn stream_payload_extent(
     } else {
         bytes.len()
     };
-    (pos, next_i)
+    Ok((pos, next_i))
 }
 
 /// The filter names pdf_oxide resolves and decodes (its decoders/mod.rs:
@@ -1071,14 +1113,32 @@ fn inflate_capped(payload: &[u8], budget: &mut ScanBudget) -> Result<Vec<u8>, Pd
 }
 
 /// The walk itself. `budget = Some(...)` marks the top-level pass (layers 1+2
-/// together); the nested pass over an inflated payload is depth-only (`None`).
+/// together); the nested pass over an inflated or unfiltered payload owns its
+/// own dictionary-rescan and length-skip ceilings and no shared scan budgets
+/// (`None`).
 fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), PdfError> {
     let n = bytes.len();
+    // The cumulative ceiling on dictionary bytes re-scanned by this pass.
+    // Each `>>stream` rescans the dictionary it closes, and nested open
+    // dictionaries make those ranges overlap, so the pass bounds the total
+    // rather than each dictionary alone.
+    let dict_scan_ceiling = n.saturating_mul(2);
+    let mut dict_scan_bytes = 0usize;
+    // Cumulative whitespace/comments skipped while validating declared stream
+    // lengths. Each check skips from its declared end to the next non-
+    // whitespace byte; a mismatched length that lands in a long shared run
+    // makes every stream walk that run again before falling back to
+    // `endstream`, so the pass bounds the total.
+    let mut length_scan_bytes = 0usize;
     let mut i = 0usize;
-    let mut depth = 0usize;
+    // Array and dictionary nesting are counted separately: `]` and `>>` each
+    // close only their own kind, so a mismatched `<<]` cannot keep `<<` opens
+    // growing while the shared depth stays flat.
+    let mut array_depth = 0usize;
     // Stack of open `<<` offsets so a matching `>>` always pairs with its own
     // dictionary open even if unreferenced bytes earlier in the file contained
-    // unmatched `[` or `<<` tokens.
+    // unmatched `[` or `<<` tokens. Bounded by [`MAX_OBJECT_NESTING`] together
+    // with `array_depth`.
     let mut dict_opens: Vec<usize> = Vec::new();
     // Set when a `>>` closes a dictionary; preserved across PDF whitespace and
     // `%` comments (pdf_oxide's lexer skips both before `stream`), cleared on
@@ -1107,11 +1167,10 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             // A dictionary open (`<<`, two bytes: a lone `<` is a hex string).
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
                 pending_stream_dict = None;
-                depth += 1;
-                if depth > MAX_OBJECT_NESTING {
+                dict_opens.push(i);
+                if array_depth.saturating_add(dict_opens.len()) > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
                 }
-                dict_opens.push(i);
                 i += 2;
             }
             // A hex string `<…>`: a token, not nesting; skip to its close.
@@ -1121,7 +1180,6 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             }
             b'>' if bytes.get(i + 1) == Some(&b'>') => {
                 pending_stream_dict = dict_opens.pop().map(|open| (open, i + 2));
-                depth = depth.saturating_sub(1);
                 i += 2;
             }
             // A lone `>` (a hex close handled at its `<`, or stray junk).
@@ -1131,8 +1189,8 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             }
             b'[' => {
                 pending_stream_dict = None;
-                depth += 1;
-                if depth > MAX_OBJECT_NESTING {
+                array_depth += 1;
+                if array_depth.saturating_add(dict_opens.len()) > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
                 }
                 i += 1;
@@ -1141,16 +1199,25 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             // (xref gaps, comment tails) can never manufacture depth.
             b']' => {
                 pending_stream_dict = None;
-                depth = depth.saturating_sub(1);
+                array_depth = array_depth.saturating_sub(1);
                 i += 1;
             }
             b's' if pending_stream_dict.is_some() && bytes[i..].starts_with(b"stream") => {
                 if let Some((dict_start, dict_end)) = pending_stream_dict.take() {
                     let dict = &bytes[dict_start..dict_end];
+                    let planned = dict_scan_bytes.saturating_add(dict.len());
+                    if planned > dict_scan_ceiling {
+                        return Err(dict_scan_refusal(dict_scan_ceiling));
+                    }
+                    dict_scan_bytes = planned;
                     let payload_start = stream_payload_start(bytes, i);
                     let meta = parse_stream_dict_meta(dict);
-                    let (payload_end, next_i) =
-                        stream_payload_extent(bytes, payload_start, meta.length);
+                    let (payload_end, next_i) = stream_payload_extent(
+                        bytes,
+                        payload_start,
+                        meta.length,
+                        &mut length_scan_bytes,
+                    )?;
                     if let Some(scan_budget) = budget.as_deref_mut() {
                         scan_stream_object(&meta, &bytes[payload_start..payload_end], scan_budget)?;
                     }
@@ -5777,6 +5844,181 @@ mod tests {
         assert!(message.contains("100"), "{message}");
         assert!(message.contains("depth cap"), "{message}");
         assert!(matches!(err, PdfError::InvalidPdf(_)));
+    }
+
+    /// `]` retires an array only and `>>` a dictionary only, so the two
+    /// nesting kinds cannot borrow each other's closes: a mismatched `<<]`
+    /// leaves the dictionary open and the ceiling still fires.
+    #[test]
+    fn mismatched_array_closes_cannot_unbind_dictionary_nesting() {
+        assert!(scan_walk(&b"<<]".repeat(MAX_OBJECT_NESTING), None).is_ok());
+        let over = b"<<]".repeat(MAX_OBJECT_NESTING + 1);
+        let err = scan_walk(&over, None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("nests arrays/dictionaries"),
+            "{err}"
+        );
+    }
+
+    /// Nested dictionaries have overlapping byte ranges, so closing each with
+    /// `>>stream` rescans their shared prefixes repeatedly. The pass refuses
+    /// once its cumulative rescans pass twice its own length; a short run of
+    /// the identical shape stays inside that ceiling.
+    #[test]
+    fn repeated_stream_dictionary_rescans_are_bounded() {
+        let rescans = |count: usize| {
+            let mut doc = b"<<]".repeat(MAX_OBJECT_NESTING);
+            doc.extend_from_slice(&b">>streamendstream".repeat(count));
+            doc
+        };
+
+        scan_walk(&rescans(3), None).unwrap();
+
+        let err = scan_walk(&rescans(100), None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative dictionary bytes"),
+            "{err}"
+        );
+    }
+
+    fn direct_length_shared_suffix_document(count: usize, suffix_len: usize) -> Vec<u8> {
+        const LEN_WIDTH: usize = 10;
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        let mut fields: Vec<(usize, usize, usize)> = Vec::new();
+        for _ in 0..count {
+            doc.extend_from_slice(b"<< /Length ");
+            let field_start = doc.len();
+            doc.extend(std::iter::repeat_n(b' ', LEN_WIDTH));
+            let field_end = doc.len();
+            doc.extend_from_slice(b" >>\nstream\nX\nendstream\n");
+            fields.push((field_start, field_end, field_end + b" >>\nstream\n".len()));
+        }
+        let suffix_start = doc.len();
+        doc.extend(std::iter::repeat_n(b' ', suffix_len));
+        // Point every declared end one byte into the shared run; each stream's
+        // real payload still ends at its immediate `endstream`, so the
+        // fallback is cheap and the walk reaches the next stream.
+        for (field_start, field_end, payload_start) in fields {
+            let len = suffix_start + 1 - payload_start;
+            let digits = format!("{len:0width$}", width = LEN_WIDTH);
+            assert!(digits.len() <= field_end - field_start);
+            doc[field_start..field_start + digits.len()].copy_from_slice(digits.as_bytes());
+        }
+        doc
+    }
+
+    /// A mismatched direct `/Length` whose end lands in a shared whitespace
+    /// run is skipped to the next token before the walk falls back to the
+    /// stream's own immediate `endstream`. Many streams can point at one run,
+    /// so the pass caps the cumulative skip at twice its own length.
+    #[test]
+    fn direct_length_checks_share_one_skip_budget() {
+        // A short run stays well inside the budget and is accepted.
+        scan_walk(&direct_length_shared_suffix_document(3, 64), None).unwrap();
+
+        // Every stream re-walks the shared run before falling back, so the
+        // cumulative skip passes twice the document and the pass refuses.
+        let err =
+            scan_walk(&direct_length_shared_suffix_document(100, 4 * 1024), None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative bytes skipped"),
+            "{err}"
+        );
+    }
+
+    /// A valid direct `/Length` that ends before a long whitespace gap is
+    /// charged once and the walk jumps past it, so the new budget never
+    /// refuses a legal long gap.
+    #[test]
+    fn a_valid_length_over_a_long_whitespace_gap_is_accepted() {
+        let mut doc = b"%PDF-1.7\n<< /Length 1 >>\nstream\nX".to_vec();
+        doc.extend(std::iter::repeat_n(b' ', 32 * 1024));
+        doc.extend_from_slice(b"endstream\n");
+        scan_document(&doc).unwrap();
+    }
+
+    /// Length validation inside an inflated payload uses that payload's size
+    /// and a fresh counter, independently of the outer document and sibling
+    /// payloads.
+    #[test]
+    fn inflated_payload_length_checks_use_independent_budgets() {
+        let object_stream = |payload: &[u8]| {
+            stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(payload),
+            )
+        };
+
+        // The large outer buffer must not raise the inner payload's ceiling.
+        let mut doc = vec![b' '; 256 * 1024];
+        doc.extend_from_slice(&object_stream(&direct_length_shared_suffix_document(
+            100,
+            4 * 1024,
+        )));
+        let err = scan_document(&doc).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative bytes skipped"),
+            "{err}"
+        );
+
+        // Each small payload fits its own ceiling; their combined charge does
+        // not, so a counter shared between payloads would refuse the second.
+        let mut two_payloads = b"%PDF-1.7\n".to_vec();
+        for _ in 0..2 {
+            two_payloads.extend_from_slice(&object_stream(&direct_length_shared_suffix_document(
+                3, 256,
+            )));
+        }
+        scan_document(&two_payloads).unwrap();
+    }
+
+    /// The pass over an inflated stream payload owns its own
+    /// rescanned-dictionary ceiling: a shared one derived from the outer
+    /// document would let a large file pay for an inner payload whose rescan
+    /// work is heavy relative to its own length.
+    #[test]
+    fn an_inflated_payload_rescans_under_its_own_dictionary_budget() {
+        let payload = |count: usize| {
+            let mut payload = b"<<]".repeat(MAX_OBJECT_NESTING);
+            payload.extend_from_slice(&b">>streamendstream".repeat(count));
+            payload
+        };
+        let document = |payload: &[u8]| {
+            let objstm = stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(payload),
+            );
+            let mut doc = b"%PDF-1.7\n".to_vec();
+            // Padding far past the inflated payload's size: a ceiling shared
+            // with the outer walk would let the inner rescans through.
+            doc.extend_from_slice(&vec![b' '; 64 * 1024]);
+            doc.extend_from_slice(&objstm);
+            doc
+        };
+
+        scan_document(&document(&payload(3))).unwrap();
+
+        // Nine closes fit one payload's own ceiling, but two such payloads
+        // exceed it if either one inherits the other's accumulated charge.
+        let mut two_payloads = b"%PDF-1.7\n".to_vec();
+        for _ in 0..2 {
+            two_payloads.extend_from_slice(&stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(&payload(9)),
+            ));
+        }
+        scan_document(&two_payloads).unwrap();
+
+        let err = scan_document(&document(&payload(100))).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative dictionary bytes"),
+            "{err}"
+        );
     }
 
     /// Layer 2: a bomb hidden inside a FlateDecode object stream (the
@@ -11915,6 +12157,33 @@ mod tests {
         assert!(
             err.to_string().contains("nests arrays/dictionaries"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn prescan_falls_back_to_endstream_when_length_is_indirect() {
+        // An indirect `/Length` is unresolvable to the byte walk, so the stream
+        // extent comes from `endstream`; the engine resolves the reference, so
+        // a document using one still opens and extracts.
+        let content = b"BT /F1 12 Tf 50 700 Td (Indirect length) Tj ET";
+        let mut stream = b"<< /Length 6 0 R >>\nstream\n".to_vec();
+        stream.extend_from_slice(content);
+        stream.extend_from_slice(b"\nendstream");
+        let length_object = content.len().to_string().into_bytes();
+        let pdf = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+               /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+            &length_object,
+        ]);
+
+        scan_document(&pdf).unwrap();
+        assert_eq!(
+            extract(pdf, None).unwrap().pages,
+            vec!["Indirect length".to_string()]
         );
     }
 

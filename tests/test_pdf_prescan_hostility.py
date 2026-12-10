@@ -33,6 +33,15 @@ exists to guard. The benign shapes (a legal ObjStm spelled ``/Fl``, the
 array form, odd ``/Type`` whitespace, ``endstream`` with trailing junk,
 an indirect filter reference) must keep converting or keep failing
 catchably where they already did.
+
+The scan also owns its own complexity bounds, pinned at the end of this
+module: array and dictionary nesting are counted separately (a mismatched
+``<<]`` decrements only array nesting, never the dictionary open), the
+dictionary bytes it re-scans for each ``>>stream`` are capped at twice the
+scanned size, and the whitespace skipped to validate a declared ``/Length``
+is capped the same way. Overlapping dictionaries and streams that point a
+mismatched length into one shared run are refused instead of multiplying
+the walk's work.
 """
 
 from __future__ import annotations
@@ -44,6 +53,7 @@ import zlib
 
 import pytest
 
+from documents import _pdf_from_objects
 from tors.documents import (
     page_geometry,
     page_images,
@@ -65,6 +75,10 @@ from tors.documents import (
 
 def _row(type_: int, a: int, b: int) -> bytes:
     return bytes([type_]) + a.to_bytes(4, "big") + b.to_bytes(2, "big")
+
+
+_CATALOG = b"<< /Type /Catalog /Pages 2 0 R >>"
+_EMPTY_PAGES = b"<< /Type /Pages /Kids [] /Count 0 >>"
 
 
 def _objstm_document(
@@ -326,3 +340,68 @@ class TestTheDictShapes:
         for fn in _ENTRY_POINTS:
             with pytest.raises(ValueError, match="nests arrays/dictionaries"):
                 fn(data=blob, password=None)
+
+
+class TestTheScanBounds:
+    """The pre-scan's own complexity bounds: nesting counts arrays and
+    dictionaries separately and refuses past its ceiling, the dictionary
+    bytes it re-scans for each ``>>stream`` are capped at twice the scanned
+    size, and so are the whitespace bytes skipped to validate a declared
+    ``/Length``. All are catchable ``ValueError`` refusals before the engine
+    opens the file."""
+
+    def test_the_nesting_ceiling_is_exact(self) -> None:
+        """Exactly the ceiling passes (and the document converts), one level
+        more refuses with the nesting message."""
+        at_ceiling = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 100 + b"]" * 100])
+        assert pdf_page_count(data=at_ceiling) == 0
+
+        over_ceiling = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 101 + b"]" * 101])
+        with pytest.raises(ValueError, match="nests arrays/dictionaries"):
+            pdf_page_count(data=over_ceiling)
+
+    def test_mismatched_array_closes_cannot_hide_dictionary_nesting(self) -> None:
+        """``<<]`` decrements only array nesting, never the dictionary open:
+        past the ceiling the document is refused rather than letting opens grow
+        without bound while a shared depth counter stays flat."""
+        blob = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"<<]" * 101])
+        with pytest.raises(ValueError, match="nests arrays/dictionaries"):
+            pdf_page_count(data=blob)
+
+    def test_repeated_stream_dictionary_rescans_refuse_fail_closed(self) -> None:
+        """Nested dictionaries have overlapping byte ranges, so closing each
+        with ``>>stream`` re-scans their shared prefixes; past twice the
+        document's size the refusal lands instead of the repeated work."""
+        blob = _pdf_from_objects(
+            [_CATALOG, _EMPTY_PAGES, b"<<]" * 100 + b">>streamendstream" * 100]
+        )
+        with pytest.raises(ValueError, match="cumulative dictionary bytes"):
+            pdf_page_count(data=blob)
+
+    def test_direct_length_checks_share_one_skip_budget(self) -> None:
+        """Every stream can declare a direct ``/Length`` whose end lands in
+        one long shared whitespace run, so each one walks that run before the
+        fallback; past twice the document's size the refusal lands instead of
+        the repeated walk. The scan refuses before the engine parses, so the
+        raw blob is enough here."""
+        width = 10
+        head = b"%PDF-1.7\n"
+        body = b"<< /Length " + b" " * width + b" >>\nstream\nX\nendstream\n"
+        parts = [head]
+        fields: list[tuple[int, int]] = []
+        offset = len(head)
+        for _ in range(100):
+            payload_start = offset + len(body) - len(b"X\nendstream\n")
+            fields.append((offset + len(b"<< /Length "), payload_start))
+            parts.append(body)
+            offset += len(body)
+        suffix = b" " * 4096
+        blob = bytearray(b"".join(parts) + suffix)
+        suffix_start = len(blob) - len(suffix)
+        for field_start, payload_start in fields:
+            length = suffix_start + 1 - payload_start
+            digits = f"{length:0{width}d}".encode()
+            assert len(digits) == width, "the patch must not shift later offsets"
+            blob[field_start : field_start + width] = digits
+        with pytest.raises(ValueError, match="cumulative bytes skipped"):
+            pdf_page_count(data=bytes(blob))
