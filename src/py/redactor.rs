@@ -1056,6 +1056,7 @@ impl CompiledKeyMatcher {
                 case_insensitive,
                 split_camel_case,
                 separator_equivalence,
+                ..KeyMatcherOptions::default()
             },
         )
         .map_err(|err| value_error(py, err))?;

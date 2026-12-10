@@ -813,7 +813,7 @@ fn fold_nfkc<'a>(
             let folded = if fold_fullstop && expanded == IDEOGRAPHIC_FULL_STOP {
                 ASCII_FULL_STOP
             } else if rules.folds_turkish_i() && matches!(expanded, '\u{0130}' | '\u{0131}') {
-                // Unicode simple case-folding outliers NFKC leaves
+                // CPython `re.IGNORECASE` case-folding outliers NFKC leaves
                 // non-ASCII: both Turkish I spellings fold to the ASCII
                 // letter, so `admİn` and `admın` both reach the `admin` a
                 // detector scans for. Every other letter keeps its case
