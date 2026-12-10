@@ -51,9 +51,11 @@ When reporting, include:
   office_oxide's 512 MiB per-part cap plus the tors-documents seam's own
   512 MiB total-across-parts audit on the oxide lane (`backend="oxide"`),
   which refuses a container whose parts inflate past the ceiling in sum
-  (declared sizes summed, then the parts re-inflated under a hard per-part
-  bound so a lying header cannot get past it). A bypass, degradation, or
-  regression of those caps is a security finding here, not just a bug.
+  (declared sizes summed, then the parts re-inflated under a hard bound of
+  one byte past what the earlier parts left, so a lying header cannot get
+  past it and the audit inflates at most one byte past the ceiling). A
+  bypass, degradation, or regression of those caps is a security finding
+  here, not just a bug.
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry

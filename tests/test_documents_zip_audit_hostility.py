@@ -69,7 +69,7 @@ import struct
 import subprocess
 import sys
 import zlib
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import pytest
@@ -171,6 +171,32 @@ def _meta_entries() -> list[_Entry]:
 def _small_document() -> _Entry:
     prefix, suffix = _WRAPS[b"word/document.xml"]
     return _Entry(b"word/document.xml", prefix + b"hello" + suffix, method=0)
+
+
+_MIB = 1024 * 1024
+
+# The 512 MiB the oxide lane allows one container across all parts, from
+# `OXIDE_MAX_TOTAL_DECOMPRESSED`: the number the refusal message names.
+_OXIDE_CEILING = 512 * _MIB
+
+
+@cache
+def _deflated_zeros(name: bytes, size: int, declare: int) -> _Entry:
+    """One part whose stream inflates to `size` zero bytes while declaring
+    `declare`: the shape that makes the audit's actual pass do the work. The
+    payload is streamed through `zlib` in megabyte blocks, so neither
+    building the fixture nor auditing it ever holds `size` bytes of
+    content."""
+    compressor = zlib.compressobj(1, zlib.DEFLATED, -15)
+    compressed = bytearray()
+    remaining = size
+    block = bytes(_MIB)
+    while remaining:
+        chunk = min(remaining, len(block))
+        compressed += compressor.compress(block[:chunk])
+        remaining -= chunk
+    compressed += compressor.flush()
+    return _Entry(name, b"", method=8, declare=declare, comp_override=bytes(compressed))
 
 
 @lru_cache(maxsize=1)
@@ -818,3 +844,43 @@ class TestTheStandingConversions:
             )
         with pytest.raises(ValueError, match="central-directory audit budget"):
             to_text(data=base + tail, format="docx", backend="oxide")
+
+
+class TestTheRemainingBudgetInflate:
+    """The actual pass counts each part's inflate under what the earlier
+    parts left of the ceiling, not under the whole ceiling again. The
+    observable half is the refusal: a part reached with no budget left must
+    produce exactly the message a part reached with budget left produces, so
+    the bound moved without the contract moving. The work half — one byte
+    past the remaining budget instead of a whole part — is pinned directly
+    on the audit's counting in ``documents_impl``'s unit tests, because a
+    container cannot report how much of it was inflated."""
+
+    def test_a_part_with_no_budget_left_refuses_like_one_with_budget_left(self) -> None:
+        """Both containers declare the same total and both inflate one byte
+        past the ceiling: the first crosses it on the second of the cached
+        two 300 MiB parts, which still had 212 MiB of budget to inflate
+        under, the second on a part reached after a flat ceiling's worth had
+        been spent, leaving its cap at `0 + 1` bytes. The refusal is the same
+        message, byte for byte — a spent budget changes the work, not the
+        answer."""
+        metadata_declared = sum(len(body) for _, body in _META)
+        with_budget_left = _assemble(_meta_entries() + _bomb_entries())
+        with_none_left = _assemble(
+            [
+                _deflated_zeros(
+                    b"word/document.xml", _OXIDE_CEILING, declare=metadata_declared
+                ),
+                _Entry(b"word/header1.xml", b"x", method=8, declare=2_000),
+            ]
+        )
+        messages = []
+        for blob in (with_budget_left, with_none_left):
+            with pytest.raises(ValueError) as caught:
+                to_text(data=blob, format="docx", backend="oxide")
+            messages.append(str(caught.value))
+        assert "536870912-byte ceiling across all parts" in messages[0], messages[0]
+        assert (
+            f"declared sizes sum to only {metadata_declared + 2_000}" in messages[0]
+        ), messages[0]
+        assert messages[0] == messages[1], messages

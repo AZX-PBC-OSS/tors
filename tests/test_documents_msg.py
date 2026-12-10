@@ -449,6 +449,23 @@ class TestMsgConversion:
             with pytest.raises(ValueError, match="CRC-32"):
                 convert(data=raw)
 
+    def test_a_body_over_its_stream_ceiling_fails_by_declared_size(self) -> None:
+        """A value stream declaring more than its 16 MiB body ceiling is
+        refused on the declaration, naming both numbers, before the stream is
+        read. The other two bounds `read_stream` checks — a spent cumulative
+        read budget, and a declaration the remaining budget cannot cover —
+        are internal state the public surface cannot drive, so
+        `msg_impl`'s own tests pin their order."""
+        ceiling = 16 * 1024 * 1024
+        # A `PtypString` value is UTF-16LE plus its terminating NUL.
+        raw = MsgBuilder().string(0x1000, "x" * (ceiling // 2)).build()
+        for convert in (to_markdown, to_text):
+            with pytest.raises(ValueError) as caught:
+                convert(data=raw)
+            assert f"{ceiling + 2} bytes, over its {ceiling}-byte ceiling" in str(caught.value), (
+                caught.value
+            )
+
 
 @pytest.mark.parametrize("convert", [to_markdown, to_text], ids=["to_markdown", "to_text"])
 class TestMsgArgumentRefusals:

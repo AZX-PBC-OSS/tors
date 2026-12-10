@@ -848,12 +848,11 @@ pub fn to_markdown_with<'a>(
 
 /// [`to_markdown_with`], borrowing the caller's buffer instead of taking
 /// ownership of it: the binding layer's entry, so a `data=` call hands the
-/// caller's `PyBytes` through as [`Cow::Borrowed`]. Every borrow-only lane
-/// (anydoc, HTML, `.msg`) and every pre-engine refusal reads that memory
-/// directly; only the two engines whose readers require an owned buffer
-/// (`pdf_oxide`, `office_oxide`) call [`Cow::into_owned`], after all route,
-/// refusal, and ceiling checks have passed. `tors-documents` is its production
-/// caller, hence the hidden surface.
+/// caller's `PyBytes` through as [`Cow::Borrowed`]. The ordinary anydoc, HTML,
+/// and `.msg` lanes and every pre-engine refusal read that memory directly;
+/// `pdf_oxide`, `office_oxide`, and anydoc's guarded zero-slide PPTX fallback
+/// call [`Cow::into_owned`], after all route, refusal, and ceiling checks have
+/// passed. `tors-documents` is its production caller, hence the hidden surface.
 #[doc(hidden)]
 pub fn to_markdown_with_cow<'a>(
     bytes: Cow<'_, [u8]>,
@@ -1076,8 +1075,8 @@ fn enforce_msg_sniffing_ceiling(
 /// bytes are already in hand: the payload read the `path=` (or took the
 /// caller's `data=`) before calling here, so no IO happens in this seam.
 /// They arrive as a [`Cow`] because none of `route`'s work needs to own
-/// them: only [`render`]'s two engine legs that require an owned buffer
-/// take the copy.
+/// them: [`render`]'s PDF/office legs and anydoc's guarded zero-slide PPTX
+/// fallback are the only paths that take the copy.
 fn convert(
     bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
@@ -1191,9 +1190,9 @@ fn route(
 }
 
 /// Render the bytes on the routed engine: the one engine match in
-/// [`convert`]. The two engines whose readers take an owned buffer
-/// (`pdf_oxide`'s page loader and `office_oxide`'s `from_reader`) call
-/// [`Cow::into_owned`]; every other lane reads the caller's bytes in place.
+/// [`convert`]. The `pdf_oxide` page loader and `office_oxide` reader take an
+/// owned buffer, as does anydoc's guarded zero-slide PPTX fallback; every other
+/// lane reads the caller's bytes in place.
 fn render(
     engine: Engine,
     bytes: Cow<'_, [u8]>,
@@ -1227,10 +1226,14 @@ fn render(
                     // theirs would corrupt text that contains `&amp;`.
                     unescape_entities: true,
                 }),
-                Err(AnydocError::Malformed { ref detail, .. })
+                Err(err)
                     if kind == Kind::Pptx
-                        && detail == "presentation has no slide list"
-                        && is_valid_empty_pptx(&bytes) =>
+                        && matches!(
+                            &err,
+                            AnydocError::Malformed { detail, .. }
+                                if detail == "presentation has no slide list"
+                        )
+                        && is_valid_empty_pptx(bytes) =>
                 {
                     Ok(Rendered::Whole {
                         markdown: String::new(),
@@ -1281,36 +1284,54 @@ fn message_markdown(bytes: &[u8]) -> Result<Rendered, DocumentError> {
 /// Confirm that a PPTX container rejected by anydoc for having no slide list
 /// is actually a valid zero-slide PresentationML package (`<p:sldIdLst>`
 /// absent or empty), never a corrupt presentation with dangling slide
-/// relationships. Audits the container before opening it with office_oxide.
-fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
-    if audit_oxide_container(bytes).is_err() {
+/// relationships.
+///
+/// The cheap checks — the container audit and the presentation part's
+/// relationship list — run first, on the borrowed bytes: a genuinely empty
+/// deck has no slide relationships at all, whereas a corrupt or partially
+/// written presentation carrying dangling/orphaned slide relationships must
+/// fail closed rather than returning empty output. Only then does the
+/// engine read the package, and it reads it through
+/// [`office_oxide::Document::from_reader`], whose `Read + Seek + Send +
+/// 'static` reader bound is what forces the one copy of the caller's buffer;
+/// that call also parses on office_oxide's own 16 MiB stack, whereas the
+/// format-specific `PptxDocument::from_reader` would recurse on whatever
+/// stack this thread happens to have.
+fn is_valid_empty_pptx(bytes: Cow<'_, [u8]>) -> bool {
+    if audit_oxide_container(&bytes).is_err() {
         return false;
     }
-    let Ok(doc) = office_oxide::pptx::PptxDocument::from_reader(Cursor::new(bytes)) else {
-        return false;
+    // Scoped so the OPC reader's borrow of `bytes` ends here: the parse
+    // below needs the buffer owned.
+    let declares_a_slide = {
+        let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes.as_ref()))
+        else {
+            return false;
+        };
+        let Ok(main_part) = opc.main_document_part() else {
+            return false;
+        };
+        let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
+            return false;
+        };
+        pres_rels
+            .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
+            .is_some()
     };
-    if !doc.presentation.slides.is_empty()
-        || !doc.slides.is_empty()
-        || !doc.unreadable_parts.is_empty()
-    {
+    if declares_a_slide {
         return false;
     }
-    // Audit the presentation part's relationships (`ppt/_rels/presentation.xml.rels`):
-    // a genuinely empty deck has no slide relationships at all, whereas a corrupt
-    // or partially written presentation carrying dangling/orphaned slide
-    // relationships must fail closed rather than returning empty output.
-    let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes)) else {
+    let Ok(doc) = office_oxide::Document::from_reader(
+        Cursor::new(bytes.into_owned()),
+        office_oxide::DocumentFormat::Pptx,
+    ) else {
         return false;
     };
-    let Ok(main_part) = opc.main_document_part() else {
-        return false;
-    };
-    let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
-        return false;
-    };
-    pres_rels
-        .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
-        .is_none()
+    doc.as_pptx().is_some_and(|pptx| {
+        pptx.slides.is_empty()
+            && pptx.presentation.slides.is_empty()
+            && pptx.unreadable_parts.is_empty()
+    })
 }
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
@@ -1875,7 +1896,8 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 ///    and inflate-ratio caps plus a 2 GiB package-wide account, tors
 ///    independently enforces its stricter 512 MiB total ceiling before
 ///    parsing): it re-inflates every part itself, each under a hard
-///    `take(ceiling + 1)`, counts the bytes through a 64 KiB scratch
+///    `take(remaining + 1)` where `remaining` is what the earlier parts
+///    left of the ceiling, counts the bytes through a 64 KiB scratch
 ///    (nothing is ever materialized at part size), and refuses when the
 ///    running sum passes the ceiling. office_oxide reads a subset of the
 ///    entries audited here, so a container this audit passes cannot hand
@@ -1910,6 +1932,14 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 /// office_oxide reads them through its own CFB reader, whose sector
 /// addressing is bounded by the input length.
 fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
+    audit_oxide_container_within(bytes, OXIDE_MAX_TOTAL_DECOMPRESSED)
+}
+
+/// [`audit_oxide_container`] against an explicit total-inflate ceiling.
+/// Production always passes [`OXIDE_MAX_TOTAL_DECOMPRESSED`]; the tests
+/// drive fixture-scale ceilings so the remaining-budget arithmetic runs
+/// over real containers instead of 512 MiB of inflated bytes.
+fn audit_oxide_container_within(bytes: &[u8], ceiling: u64) -> Result<(), DocumentError> {
     if is_ole_container(bytes) {
         return Ok(());
     }
@@ -1921,7 +1951,7 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
     let mut declared_total: u64 = 0;
     for part in &parts {
         declared_total = declared_total.saturating_add(part.uncompressed_size);
-        if declared_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
+        if declared_total > ceiling {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: part '{}' declares {} uncompressed \
                  bytes ({} across all parts), over this lane's {}-byte total ceiling across all \
@@ -1929,21 +1959,26 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
                 String::from_utf8_lossy(part.name),
                 part.uncompressed_size,
                 declared_total,
-                OXIDE_MAX_TOTAL_DECOMPRESSED,
+                ceiling,
             )));
         }
     }
     // Stage 2: the inflated bytes themselves, the bound the declared sizes
-    // cannot give.
+    // cannot give. Each part inflates only up to the budget the earlier
+    // parts left (`remaining + 1` bytes, the one byte past the ceiling that
+    // proves the breach), so the work here is bounded by the ceiling rather
+    // than by parts × per-part cap.
     let mut inflated_total: u64 = 0;
     for part in &parts {
-        inflated_total = inflated_total.saturating_add(part_inflated_bytes(bytes, part)?);
-        if inflated_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
+        let remaining = ceiling.saturating_sub(inflated_total);
+        inflated_total =
+            inflated_total.saturating_add(part_inflated_bytes(bytes, part, remaining)?);
+        if inflated_total > ceiling {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: the container's parts inflate past \
                  this lane's {}-byte ceiling across all parts while their declared sizes sum to \
                  only {} (a declared size does not bound what a part inflates to)",
-                OXIDE_MAX_TOTAL_DECOMPRESSED, declared_total,
+                ceiling, declared_total,
             )));
         }
     }
@@ -2937,24 +2972,32 @@ fn part_compressed_span<'a>(
 }
 
 /// The bytes one part inflates to, counted (never materialized: the only
-/// buffer is a 64 KiB scratch) under a hard per-part
-/// `take(ceiling + 1)`. The span is the reader's own: data located
-/// through the LOCAL header (its name/extra lengths are the ones that
-/// matter and can differ from the central record's), sized by the
-/// central directory's compressed size, which is what the reader's
-/// `find_content` takes its compressed stream to. An entry the audit
-/// cannot bound (encrypted, an unsupported compression method: both are
-/// reader errors today) is refused here, before it can reach the engine.
-fn part_inflated_bytes(bytes: &[u8], part: &ZipPart<'_>) -> Result<u64, DocumentError> {
+/// buffer is a 64 KiB scratch) under a hard
+/// `take(remaining + 1)`. `remaining` is what the parts audited before this
+/// one left of the ceiling: stopping one byte past it is enough for the
+/// caller to refuse, so a container of many parts inflates at most
+/// `ceiling + 1` bytes in total instead of `ceiling + 1` per part. The span
+/// is the reader's own: data located through the LOCAL header (its
+/// name/extra lengths are the ones that matter and can differ from the
+/// central record's), sized by the central directory's compressed size,
+/// which is what the reader's `find_content` takes its compressed stream
+/// to. An entry the audit cannot bound (encrypted, an unsupported
+/// compression method: both are reader errors today) is refused here,
+/// before it can reach the engine.
+fn part_inflated_bytes(
+    bytes: &[u8],
+    part: &ZipPart<'_>,
+    remaining: u64,
+) -> Result<u64, DocumentError> {
     let span = part_compressed_span(bytes, part)?;
     match part.method {
         // Stored: the inflated bytes are the span.
         0 => Ok(span.len() as u64),
-        // Deflated: count the inflate under the per-part ceiling.
+        // Deflated: count the inflate under the remaining budget.
         8 => {
             use std::io::Read as _;
             let decoder = flate2::read::DeflateDecoder::new(span);
-            let mut capped = decoder.take(OXIDE_MAX_TOTAL_DECOMPRESSED + 1);
+            let mut capped = decoder.take(remaining.saturating_add(1));
             let mut scratch = [0u8; 64 * 1024];
             let mut count: u64 = 0;
             loop {
@@ -13091,8 +13134,8 @@ mod tests {
     #[test]
     fn oxide_audit_counts_the_inflated_bytes_exactly() {
         // The actual pass's number is the inflated count (the reader's own
-        // per-part take discipline, mirrored): a deflated part counts its
-        // content length, a stored one its span.
+        // take discipline, mirrored): a deflated part counts its content
+        // length, a stored one its span.
         let mut content = Vec::new();
         for _ in 0..6_000 {
             content.extend_from_slice(b"<w:t>quarterly</w:t>");
@@ -13100,14 +13143,85 @@ mod tests {
         let container = zip_container(&[("word/document.xml", 8, &content, None)]);
         let parts = zip_parts(&container).unwrap().unwrap();
         assert_eq!(parts.len(), 1);
-        let count = part_inflated_bytes(&container, &parts[0]).unwrap();
+        let count = part_inflated_bytes(&container, &parts[0], u64::MAX).unwrap();
         assert_eq!(count, content.len() as u64);
         let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
         let parts = zip_parts(&stored).unwrap().unwrap();
         assert_eq!(
-            part_inflated_bytes(&stored, &parts[0]).unwrap(),
+            part_inflated_bytes(&stored, &parts[0], u64::MAX).unwrap(),
             content.len() as u64
         );
+    }
+
+    #[test]
+    fn oxide_audit_inflates_only_one_byte_past_the_remaining_budget() {
+        // The per-part inflate stops at `remaining + 1` bytes: that one byte
+        // is what lets the audit refuse, and reading further only burns CPU
+        // on a container already known to be over the ceiling. The stored
+        // path stays O(1) whatever the budget (`span.len()`), because a
+        // stored part's size is its span, not an inflate to perform.
+        let mut content = Vec::new();
+        for _ in 0..6_000 {
+            content.extend_from_slice(b"<w:t>quarterly</w:t>");
+        }
+        let container = zip_container(&[("word/document.xml", 8, &content, None)]);
+        let parts = zip_parts(&container).unwrap().unwrap();
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], 1024).unwrap(),
+            1025,
+            "a deflated part counts at most `remaining + 1` bytes"
+        );
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], 0).unwrap(),
+            1,
+            "a spent budget still proves the breach with one byte"
+        );
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], content.len() as u64 + 7).unwrap(),
+            content.len() as u64,
+            "a budget the part fits in returns the part's own size"
+        );
+        let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
+        let parts = zip_parts(&stored).unwrap().unwrap();
+        assert_eq!(
+            part_inflated_bytes(&stored, &parts[0], 0).unwrap(),
+            content.len() as u64,
+            "a stored part's count is its span, whatever the budget"
+        );
+    }
+
+    #[test]
+    fn oxide_audit_refuses_past_the_ceiling_with_the_remaining_budget_spent() {
+        // Fixture-scale ceilings drive the real two-stage audit over real
+        // containers: a first part that spends the whole ceiling leaves the
+        // second one no budget, and the outer refusal is the same message a
+        // part inflating past a healthy budget produces. The empty part case
+        // is the boundary: nothing more inflates, so the container is not
+        // refused for inflation (the engine's own missing-part error is what
+        // such a container meets next).
+        const CEILING: u64 = 64 * 1024;
+        let filler = b"x".repeat(CEILING as usize);
+        let document = b"<w:document/>".as_slice();
+        let container = zip_container(&[
+            ("word/header1.xml", 8, &filler, Some(4)),
+            ("word/document.xml", 8, document, Some(4)),
+        ]);
+        let Err(DocumentError::Convert(what)) = audit_oxide_container_within(&container, CEILING)
+        else {
+            panic!("a part past a spent budget must be refused");
+        };
+        assert!(
+            what.contains("the container's parts inflate past"),
+            "{what}"
+        );
+        assert!(what.contains(&format!("{CEILING}-byte ceiling")), "{what}");
+        assert!(what.contains("declared sizes sum to only 8"), "{what}");
+
+        let empty_part = zip_container(&[
+            ("word/header1.xml", 8, &filler, Some(4)),
+            ("word/document.xml", 8, b"".as_slice(), Some(0)),
+        ]);
+        assert!(audit_oxide_container_within(&empty_part, CEILING).is_ok());
     }
 
     #[test]
@@ -16844,6 +16958,54 @@ mod tests {
             close_unterminated_script_or_style(plain),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn deeply_nested_empty_pptx_answers_catchably() {
+        let pptx_with_presentation = |presentation: &[u8]| -> Vec<u8> {
+            zip_of(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                ("ppt/presentation.xml", presentation),
+            ])
+        };
+        let nested = |depth: usize| -> Vec<u8> {
+            pptx_with_presentation(
+                format!(
+                    "<?xml version=\"1.0\"?><p:presentation \
+                     xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
+                     <p:sldIdLst/>{}{}</p:presentation>",
+                    "<p:extLst>".repeat(depth),
+                    "</p:extLst>".repeat(depth),
+                )
+                .as_bytes(),
+            )
+        };
+
+        // Nesting anydoc tolerates: the fallback parses the package through
+        // office_oxide's guarded reader and answers the empty deck.
+        // `p:extLst` nests far deeper than either reader recurses, so this is
+        // the shape the parse stack exists for.
+        let nested_but_readable = nested(200);
+        for backend in [Backend::Auto, Backend::Anydoc, Backend::Oxide] {
+            let md = to_markdown(nested_but_readable.clone(), None, None, backend, None).unwrap();
+            assert_eq!((md.format, md.output.as_str()), ("pptx", ""), "{backend:?}");
+        }
+
+        // Past anydoc's own nesting bound the deck is a catchable refusal,
+        // never empty output and never an abort: the fallback does not get to
+        // answer for a package no reader could have walked.
+        let past_the_bound = nested(5_000);
+        for backend in [Backend::Auto, Backend::Anydoc] {
+            to_markdown(past_the_bound.clone(), None, None, backend, None)
+                .expect_err("a deck past the readers' nesting bound is refused");
+        }
     }
 
     #[test]

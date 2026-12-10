@@ -269,12 +269,14 @@ The rules in brief:
   512 MiB total across entries). The oxide lane runs a decompression audit
   at the seam before its engine parses anything: a container whose parts
   inflate past 512 MiB in total (declared sizes summed, then the parts
-  themselves re-inflated under a hard per-part bound, so a lying header
-  cannot get past it) is refused with `ValueError` naming the ceiling, and
-  office_oxide's own 512 MiB per-part cap stands underneath it, alongside its
-  package-wide, inflate-ratio, nesting, and truncate-with-notice text budgets.
-  Conversion has no further tors-level output-size cap; `document_structure`
-  separately bounds entry counts and XLSX emitted cell text as described below.
+  themselves re-inflated under a hard bound of one byte past what the
+  earlier parts left of that 512 MiB, so a lying header cannot get past it
+  and no part inflates a second ceiling's worth) is refused with
+  `ValueError` naming the ceiling, and office_oxide's own 512 MiB per-part
+  cap stands underneath it, alongside its package-wide, inflate-ratio,
+  nesting, and truncate-with-notice text budgets. Conversion has no further
+  tors-level output-size cap; `document_structure` separately bounds entry
+  counts and XLSX emitted cell text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -390,8 +392,10 @@ normalizes back). The opt-in lane carries its own bounds: the 32 MiB input
 ceiling (or the caller's `max_bytes=`), office_oxide's 512 MiB per-part
 cap, and the seam's decompression audit refusing any container whose parts
 inflate past 512 MiB in total (declared sizes summed first, then the parts
-re-inflated under a hard per-part bound: a lying header cannot get past
-it), the multi-part shape every per-part cap alone slips under.
+re-inflated under a hard remaining-budget bound of one byte past what the
+earlier parts left, so a lying header cannot get past it and the audit
+never inflates a second ceiling's worth), the multi-part shape every
+per-part cap alone slips under.
 
 No engine already in the dependency tree reads MS-OXMSG. Standalone
 third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
@@ -1257,8 +1261,8 @@ conversion, and `to_text`'s strip) inside `py.detach` (the capability-probing
 surfaces take two: the pre-read probe and the authoritative read), with only
 the argument borrow, validation, and the O(output) return marshalling under
 the GIL. A `data=` call's bytes are borrowed from the caller's `bytes`, so the
-borrow-only lanes pay no copy at all; only the pdf and office engines, whose
-readers require an owned buffer, copy, and that copy rides inside the detach
+ordinary anydoc, HTML, and msg lanes pay no copy at all. The pdf and office
+engines, plus anydoc's guarded zero-slide PPTX fallback, copy inside the detach
 with the rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The
 official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
 gap 23.6 ms on a 9-page document, growing with document size), so this

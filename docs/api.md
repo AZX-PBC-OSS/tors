@@ -10107,7 +10107,7 @@ reads MS-OXMSG). The comparison and its fixtures are documented in the
 | HTML | html-to-markdown-rs 3.19.1 | drops `<script>`/`<style>` by construction (the disqualifying failure of the alternatives, which leak CSS/JS text into the body); padded GFM tables, indented nested lists, clean code fences |
 | office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.5 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
 | Outlook `.msg` | the crate's own MS-OXMSG reader | no engine in the tree reads MS-OXMSG, and the format shares the OLE magic with the legacy office containers: the bounded CFB/MAPI reader (codepage/UTF-16LE decoding, bounded LZFu/MELA decompression) is the lane `auto` routes, and the forced third-party backends are capability refusals |
-| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: seam decompression audit refusing containers whose parts inflate past 512 MiB in total — declared sizes summed, then parts re-inflated under a hard per-part bound — with office_oxide's own 512 MiB per-part cap underneath; details in the `max_bytes=` paragraph below) |
+| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: seam decompression audit refusing containers whose parts inflate past 512 MiB in total — declared sizes summed, then parts re-inflated under a hard remaining-budget bound — with office_oxide's own 512 MiB per-part cap underneath; details in the `max_bytes=` paragraph below) |
 
 **The input is `path` OR `data`**: every path-taking function also accepts the
 document as `data=` bytes, the in-memory caller's entry, so an upload already held
@@ -10118,10 +10118,10 @@ resolution rests on `format=` and the content markers alone.
 
 **GIL model, every function in this section**: argument marshalling
 (validation) happens under the GIL; a `data=` call's bytes are borrowed from
-the caller's immutable `bytes` object, so the borrow-only lanes (HTML,
-anydoc, `.msg`, the no-geometry rows) and every pre-engine refusal read that
-memory in place, while the two engines whose readers require an owned buffer
-(pdf_oxide, office_oxide) copy it — inside the authoritative read's detach,
+the caller's immutable `bytes` object, so the ordinary anydoc, HTML, and
+`.msg` lanes, the no-geometry rows, and every pre-engine refusal read that
+memory in place. The pdf_oxide and office_oxide lanes, plus anydoc's guarded
+zero-slide PPTX fallback, copy it — inside the authoritative read's detach,
 where the rest of the pass runs (a 400 MB `data=` copy there leaves a 1 ms
 monitor thread at heartbeat granularity, max gap ~1.1 ms, where a GIL-side
 copy starved the same ping for ~78 ms); the whole native pass (file read when
@@ -10301,15 +10301,16 @@ The opt-in `backend="oxide"` lane's decompression posture (office_oxide
 0.1.17, locked): the seam runs a decompression audit before office_oxide
 parses anything, refusing any container whose parts inflate past 512 MiB in
 total (declared sizes summed first, then the parts themselves re-inflated
-under a hard per-part bound so a lying header cannot bypass it) with
-`ValueError` naming the ceiling. Underneath that seam audit stand
-office_oxide's own 512 MiB per-part caps (declared and actual), a 2 GiB
-package-wide decompressed-byte account, a 1,000× inflate-ratio cap past a
-64 MiB floor, embedded-OOXML recursion bounds, and an XML nesting cap of 100
-on a 16 MiB parse stack. Its per-document text budget (256 Mi-character
-ceiling, scaled down for small inputs) truncates with an explicit notice;
-tors adds no further general output-size cap. anydoc caps decompression
-engine-side as well:
+under a hard bound of one byte past what the earlier parts left of that
+512 MiB, so a lying header cannot bypass it and no part inflates a second
+ceiling's worth) with `ValueError` naming the ceiling. Underneath that
+seam audit stand office_oxide's own 512 MiB per-part caps (declared and
+actual), a 2 GiB package-wide decompressed-byte account, a 1,000×
+inflate-ratio cap past a 64 MiB floor, embedded-OOXML recursion bounds,
+and an XML nesting cap of 100 on a 16 MiB parse stack. Its per-document
+text budget (256 Mi-character ceiling, scaled down for small inputs)
+truncates with an explicit notice; tors adds no further general
+output-size cap. anydoc caps decompression engine-side as well:
 128 MiB per entry, 512 MiB total; a zip-bomb fixture lane in the suite pins
 both engines' caps firing.
 
